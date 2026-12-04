@@ -88,6 +88,18 @@ struct ParsedConfig {
 type MacroResult<T> = Result<T, (Span, String)>;
 
 fn compile_error_at(span: Span, message: &str) -> TokenStream {
+    let mut c1 = Punct::new(':', Spacing::Joint);
+    c1.set_span(span);
+    let mut c2 = Punct::new(':', Spacing::Alone);
+    c2.set_span(span);
+    let core_ident = Ident::new("core", span);
+    let mut c3 = Punct::new(':', Spacing::Joint);
+    c3.set_span(span);
+    let mut c4 = Punct::new(':', Spacing::Alone);
+    c4.set_span(span);
+    let ident = Ident::new("compile_error", span);
+    let mut bang = Punct::new('!', Spacing::Alone);
+    bang.set_span(span);
     let mut msg_lit = Literal::string(message);
     msg_lit.set_span(span);
     let mut group = Group::new(
@@ -95,12 +107,14 @@ fn compile_error_at(span: Span, message: &str) -> TokenStream {
         TokenStream::from(TokenTree::Literal(msg_lit)),
     );
     group.set_span(span);
-    let mut bang = Punct::new('!', Spacing::Alone);
-    bang.set_span(span);
     let mut semi = Punct::new(';', Spacing::Alone);
     semi.set_span(span);
-    let ident = Ident::new("compile_error", span);
     TokenStream::from_iter([
+        TokenTree::Punct(c1),
+        TokenTree::Punct(c2),
+        TokenTree::Ident(core_ident),
+        TokenTree::Punct(c3),
+        TokenTree::Punct(c4),
         TokenTree::Ident(ident),
         TokenTree::Punct(bang),
         TokenTree::Group(group),
@@ -116,7 +130,12 @@ fn expand_bindgen(input: TokenStream) -> MacroResult<TokenStream> {
             if raw_path.trim().is_empty() {
                 return Err((path_span, "bindgen!: `path` must not be empty".to_owned()));
             }
-            let resolved = resolve_manifest_path(&raw_path);
+            let resolved = resolve_manifest_path(&raw_path).map_err(|err| {
+                (
+                    path_span,
+                    format!("bindgen!: failed to resolve WIT path '{raw_path}': {err}"),
+                )
+            })?;
             let resolved_str = resolved.to_str().ok_or_else(|| {
                 (
                     path_span,
@@ -183,14 +202,21 @@ fn expand_bindgen(input: TokenStream) -> MacroResult<TokenStream> {
     Ok(out)
 }
 
-fn resolve_manifest_path(raw: &str) -> PathBuf {
+fn resolve_manifest_path(raw: &str) -> std::io::Result<PathBuf> {
     let p = Path::new(raw);
     if p.is_absolute() {
-        return p.to_path_buf();
+        return Ok(p.to_path_buf());
     }
     match env::var_os("CARGO_MANIFEST_DIR") {
-        Some(dir) => PathBuf::from(dir).join(p),
-        None => p.to_path_buf(),
+        Some(dir) if !dir.is_empty() => {
+            let base = PathBuf::from(dir);
+            if base.is_absolute() {
+                Ok(base.join(p))
+            } else {
+                Ok(env::current_dir()?.join(base).join(p))
+            }
+        }
+        _ => Ok(env::current_dir()?.join(p)),
     }
 }
 
@@ -473,16 +499,22 @@ fn unescape_rust_string_literal(raw: &str) -> Result<String, String> {
         let Some(inner_and_end) = after_hashes.strip_prefix('"') else {
             return Err(format!("expected string literal, found `{raw}`"));
         };
-        let suffix_len = 1 + hashes;
-        if inner_and_end.len() < suffix_len {
-            return Err("unterminated raw string literal".to_owned());
+        for (idx, _) in inner_and_end.match_indices('"') {
+            let after_quote = &inner_and_end[idx + 1..];
+            if after_quote.len() >= hashes
+                && after_quote.as_bytes()[..hashes].iter().all(|&b| b == b'#')
+            {
+                let trailing = &after_quote[hashes..];
+                if !trailing.is_empty() {
+                    return Err(format!(
+                        "unexpected suffix `{trailing}` on raw string literal"
+                    ));
+                }
+                let body = &inner_and_end[..idx];
+                return Ok(body.replace("\r\n", "\n"));
+            }
         }
-        let split_at = inner_and_end.len() - suffix_len;
-        let (body, suffix) = inner_and_end.split_at(split_at);
-        if !suffix.starts_with('"') || !suffix[1..].bytes().all(|b| b == b'#') {
-            return Err("unterminated raw string literal".to_owned());
-        }
-        return Ok(body.replace("\r\n", "\n"));
+        return Err("unterminated raw string literal".to_owned());
     }
 
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
@@ -603,5 +635,14 @@ mod tests {
         assert!(unescape_rust_string_literal("b\"bytes\"").is_err());
         assert!(unescape_rust_string_literal("42").is_err());
         assert!(unescape_rust_string_literal("\"\\x80\"").is_err());
+        // Multi-byte UTF-8 and ASCII suffixes on raw/standard strings must reject cleanly without panicking.
+        assert!(unescape_rust_string_literal("r\"world foo {}\"é").is_err());
+        assert!(unescape_rust_string_literal("r#\"world foo {}\"#é").is_err());
+        assert!(unescape_rust_string_literal("r\"world foo {}\"suf").is_err());
+        assert!(unescape_rust_string_literal("\"world foo {}\"é").is_err());
+        assert_eq!(
+            unescape_rust_string_literal("r#\"a \"quoted\" b\"#").unwrap(),
+            "a \"quoted\" b"
+        );
     }
 }

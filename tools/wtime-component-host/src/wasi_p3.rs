@@ -6,15 +6,17 @@
 //! - `wasi:clocks/types@0.3.0`
 //! - `wasi:clocks/monotonic-clock@0.3.0` (cooperative `wait-for` / `wait-until` on the
 //!   `BinaryHeap` timer wheel with zero spawned threads)
-//! - `wasi:clocks/wall-clock@0.3.0`
+//! - `wasi:clocks/system-clock@0.3.0`
 //! - `wasi:random/random@0.3.0`, `wasi:random/insecure@0.3.0`, `wasi:random/insecure-seed@0.3.0`
 //! - `wasi:cli/types@0.3.0`, `wasi:cli/environment@0.3.0`, `wasi:cli/exit@0.3.0`,
-//!   `wasi:cli/stdin@0.3.0`, `wasi:cli/stdout@0.3.0`, `wasi:cli/stderr@0.3.0` (native WASI 0.3
+//!   `wasi:cli/stdin@0.3.0`, `wasi:cli/stdout@0.3.0`, `wasi:cli/stderr@0.3.0`,
+//!   `wasi:cli/terminal-{input,output,stdin,stdout,stderr}@0.3.0` (native WASI 0.3
 //!   `stream<u8>` + `future<result<_, error-code>>` stdio streaming)
 //! - `wasi:filesystem/types@0.3.0`, `wasi:filesystem/preopens@0.3.0` (OS handle-relative confined
 //!   preopens via [`WasiHostCtx`] with native `stream<u8>` and `stream<directory-entry>`)
 //! - `wasi:sockets/types@0.3.0`, `wasi:sockets/ip-name-lookup@0.3.0` (capability-gated via
-//!   [`WasiNetPolicy`], cooperative TCP `connect`/`send`/`receive`/`listen` over [`OsReactor`])
+//!   [`WasiNetPolicy`], cooperative TCP `connect`/`send`/`receive`/`listen` and UDP `send`/`receive`
+//!   over [`OsReactor`])
 //! - `wasi:http/types@0.3.0`, `wasi:http/client@0.3.0` (capability-gated HTTP/1.1 + optional TLS
 //!   outbound client delivering response bodies over native WASI 0.3 `stream<u8>`)
 //!
@@ -29,33 +31,37 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, IsTerminal, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
 };
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
-    Extern, Func, Linker as CoreLinker, Memory, MemoryType, Result, Store, StoreContextMut, Val,
+    AsContextMut, Config as AotConfig, Engine as AotEngine, Extern, Func, Linker as CoreLinker,
+    Memory, MemoryType, Result, Store, StoreContextMut, Val,
 };
 use wtime_component::{
-    AsyncEventCode, AsyncResultCode, AsyncStateTable, ComponentError, ComponentFuncType,
-    ComponentType, ComponentVal, HOST_ASYNC_INSTANCE_ID, ResourceHandle, ResourceTable,
-    ResourceTypeId, ValType, VariantCase, WaitableEvent, fresh_resource_type_id,
+    AsyncEventCode, AsyncResultCode, AsyncStateTable, ComponentError, ComponentErrorKind,
+    ComponentFuncType, ComponentType, ComponentVal, HOST_ASYNC_INSTANCE_ID, ResourceHandle,
+    ResourceTable, ResourceTypeId, ValType, VariantCase, WaitableEvent, fresh_resource_type_id,
 };
 use wtime_wasi_host::{
     ClockId, DirReadCursor, Errno, OsReactor, ReactorEvent, ReactorInterest, ReactorToken,
-    WASI_SNAPSHOT_PREVIEW1, WasiExit, WasiHostCtx, add_to_linker as add_wasi_p1_to_linker, fdflags,
-    lookupflags, rights,
+    WASI_SNAPSHOT_PREVIEW1, WasiExit, WasiHostCtx, WasiHostCtxBuilder,
+    add_to_linker as add_wasi_p1_to_linker, fdflags, fstflags, lookupflags, poll as p1_poll,
+    rights,
 };
 
 use crate::async_rt::{
-    ComponentCallAsync, ReactorIoGuard, TimerRegistration, register_current_tcp_stream, sleep_until,
+    ComponentCallAsync, ReactorIoGuard, TimerRegistration, register_current_tcp_stream,
+    register_current_udp_socket, sleep_until,
 };
 use crate::canon::{async_state_for_resources, register_resource_async_state};
 use crate::instance::NativeComponentInstance;
@@ -65,9 +71,7 @@ use crate::wasi_http::{
     HttpErrorCode, HttpResponse, http_error_code_type, is_valid_http_header_name,
     is_valid_http_header_value, parse_http1_response, serialize_http1_request,
 };
-use crate::wasi_net::{
-    NetErrorCode, SocketQuota, SocketSlotGuard, WasiNetPolicy, WasiP2Config, net_error_code_type,
-};
+use crate::wasi_net::{SocketQuota, SocketSlotGuard, WasiNetPolicy, WasiP2Config};
 
 // -----------------------------------------------------------------------------
 // Canonical WASI Preview 3 (`0.3.0`) Interface Name Constants
@@ -77,8 +81,8 @@ use crate::wasi_net::{
 pub const WASI_P3_CLOCKS_TYPES: &str = "wasi:clocks/types@0.3.0";
 /// Interface name for `wasi:clocks/monotonic-clock@0.3.0`.
 pub const WASI_P3_CLOCKS_MONOTONIC: &str = "wasi:clocks/monotonic-clock@0.3.0";
-/// Interface name for `wasi:clocks/wall-clock@0.3.0`.
-pub const WASI_P3_CLOCKS_WALL: &str = "wasi:clocks/wall-clock@0.3.0";
+/// Interface name for `wasi:clocks/system-clock@0.3.0`.
+pub const WASI_P3_CLOCKS_SYSTEM: &str = "wasi:clocks/system-clock@0.3.0";
 /// Interface name for `wasi:random/random@0.3.0`.
 pub const WASI_P3_RANDOM: &str = "wasi:random/random@0.3.0";
 /// Interface name for `wasi:random/insecure@0.3.0`.
@@ -97,6 +101,16 @@ pub const WASI_P3_CLI_STDIN: &str = "wasi:cli/stdin@0.3.0";
 pub const WASI_P3_CLI_STDOUT: &str = "wasi:cli/stdout@0.3.0";
 /// Interface name for `wasi:cli/stderr@0.3.0`.
 pub const WASI_P3_CLI_STDERR: &str = "wasi:cli/stderr@0.3.0";
+/// Interface name for `wasi:cli/terminal-input@0.3.0`.
+pub const WASI_P3_CLI_TERMINAL_INPUT: &str = "wasi:cli/terminal-input@0.3.0";
+/// Interface name for `wasi:cli/terminal-output@0.3.0`.
+pub const WASI_P3_CLI_TERMINAL_OUTPUT: &str = "wasi:cli/terminal-output@0.3.0";
+/// Interface name for `wasi:cli/terminal-stdin@0.3.0`.
+pub const WASI_P3_CLI_TERMINAL_STDIN: &str = "wasi:cli/terminal-stdin@0.3.0";
+/// Interface name for `wasi:cli/terminal-stdout@0.3.0`.
+pub const WASI_P3_CLI_TERMINAL_STDOUT: &str = "wasi:cli/terminal-stdout@0.3.0";
+/// Interface name for `wasi:cli/terminal-stderr@0.3.0`.
+pub const WASI_P3_CLI_TERMINAL_STDERR: &str = "wasi:cli/terminal-stderr@0.3.0";
 /// Interface name for `wasi:cli/run@0.3.0`.
 pub const WASI_P3_CLI_RUN: &str = "wasi:cli/run@0.3.0";
 /// Interface name for `wasi:filesystem/types@0.3.0`.
@@ -114,8 +128,8 @@ pub const WASI_P3_HTTP_CLIENT: &str = "wasi:http/client@0.3.0";
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHUNK_ITEMS: usize = 16 * 1024;
-const MAX_STREAM_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RANDOM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 const DIR_READDIR_CHUNK_BYTES: usize = 4 * 1024;
 const DIR_READDIR_MAX_ENTRIES: usize = 64;
 const INITIAL_SCRATCH_PAGES: u32 = 4;
@@ -127,10 +141,16 @@ type GetWasiCtx<T> = Arc<dyn Fn(&mut T) -> &mut WasiHostCtx + Send + Sync>;
 /// Nominal resource type IDs allocated and registered for WASI Preview 3 (`0.3.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WasiP3Types {
+    /// `wasi:cli/terminal-input@0.3.0::terminal-input`
+    pub terminal_input: ResourceTypeId,
+    /// `wasi:cli/terminal-output@0.3.0::terminal-output`
+    pub terminal_output: ResourceTypeId,
     /// `wasi:filesystem/types@0.3.0::descriptor`
     pub descriptor: ResourceTypeId,
     /// `wasi:sockets/types@0.3.0::tcp-socket`
     pub tcp_socket: ResourceTypeId,
+    /// `wasi:sockets/types@0.3.0::udp-socket`
+    pub udp_socket: ResourceTypeId,
     /// `wasi:http/types@0.3.0::fields`
     pub http_fields: ResourceTypeId,
     /// `wasi:http/types@0.3.0::request`
@@ -144,8 +164,11 @@ pub struct WasiP3Types {
 impl WasiP3Types {
     fn fresh() -> Self {
         Self {
+            terminal_input: fresh_resource_type_id(),
+            terminal_output: fresh_resource_type_id(),
             descriptor: fresh_resource_type_id(),
             tcp_socket: fresh_resource_type_id(),
+            udp_socket: fresh_resource_type_id(),
             http_fields: fresh_resource_type_id(),
             http_request: fresh_resource_type_id(),
             http_request_options: fresh_resource_type_id(),
@@ -474,9 +497,259 @@ impl Wake for CondvarWaker {
     }
 }
 
+/// RAII cleanup guard for a host-owned readable future handle and optional temporary waitable set.
+struct HostFutureReaderGuard {
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    readable: Option<u32>,
+    waitable_set: Option<u32>,
+    joined: bool,
+    pending_read: bool,
+}
+
+impl HostFutureReaderGuard {
+    fn new(async_state: Arc<Mutex<AsyncStateTable>>, readable: u32) -> Self {
+        Self {
+            async_state,
+            readable: Some(readable),
+            waitable_set: None,
+            joined: false,
+            pending_read: false,
+        }
+    }
+
+    fn ensure_waitable_set(&mut self) -> Result<u32> {
+        if let Some(set) = self.waitable_set {
+            return Ok(set);
+        }
+        let mut guard = self
+            .async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let set = guard.waitable_set_new().map_err(component_err)?;
+        if let Some(r) = self.readable {
+            guard.waitable_join(r, set).map_err(component_err)?;
+            self.joined = true;
+        }
+        self.waitable_set = Some(set);
+        Ok(set)
+    }
+
+    fn finish(mut self) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        let Ok(mut guard) = self.async_state.lock() else {
+            self.readable = None;
+            self.waitable_set = None;
+            return;
+        };
+        if let Some(r) = self.readable.take() {
+            if self.pending_read {
+                let _ = guard.future_cancel_read(r);
+                self.pending_read = false;
+            }
+            if self.joined {
+                let _ = guard.waitable_join(r, 0);
+                self.joined = false;
+            }
+            let _ = guard.future_drop_readable(r);
+        }
+        if let Some(set) = self.waitable_set.take() {
+            let _ = guard.waitable_set_drop(set);
+        }
+    }
+}
+
+impl Drop for HostFutureReaderGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Cooperatively awaits a host-owned `future<T>` handle, returning `Ok(Some(val))` on completion
+/// or `Ok(None)` if the writable end was dropped without writing.
+async fn read_future_async(
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    readable: u32,
+) -> Result<Option<ComponentVal>> {
+    let mut reader = HostFutureReaderGuard::new(async_state, readable);
+    let step = {
+        let mut guard = reader
+            .async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        guard.future_read(readable).map_err(component_err)?
+    };
+    let (code, val) = step;
+    if !AsyncResultCode::is_blocked(code) {
+        reader.finish();
+        return Ok(val);
+    }
+    reader.pending_read = true;
+    let set = reader.ensure_waitable_set()?;
+    loop {
+        let ev = HostWaitableReadyFuture::new(Arc::clone(&reader.async_state), set).await?;
+        if ev.code == AsyncEventCode::FutureRead {
+            reader.pending_read = false;
+            let status = AsyncResultCode::status(ev.payload);
+            let out = if status == AsyncResultCode::COMPLETED {
+                let mut guard = reader.async_state.lock().map_err(|_| {
+                    component_err(ComponentError::resource("async state lock poisoned"))
+                })?;
+                guard
+                    .future_take_delivered(readable)
+                    .map_err(component_err)?
+            } else {
+                None
+            };
+            reader.finish();
+            return Ok(out);
+        }
+    }
+}
+
+fn alloc_completion_future(guard: &mut AsyncStateTable, elem_ty: ValType) -> Result<(u32, u32)> {
+    match guard.future_new_reserved(Some(elem_ty.clone())) {
+        Ok(pair) => Ok(pair),
+        Err(err) if err.kind == ComponentErrorKind::LimitExceeded => {
+            guard.future_new(Some(elem_ty)).map_err(component_err)
+        }
+        Err(err) => Err(component_err(err)),
+    }
+}
+
+fn write_future_reliably_on_thread(
+    weak_table: &Weak<Mutex<AsyncStateTable>>,
+    fut_w: u32,
+    val: ComponentVal,
+    notify: &Arc<CondvarWaker>,
+) {
+    let waker = Waker::from(Arc::clone(notify));
+    let mut buf_tok: Option<u64> = None;
+    loop {
+        let Some(table) = weak_table.upgrade() else {
+            return;
+        };
+        let wait_needed = {
+            let Ok(mut guard) = table.lock() else {
+                return;
+            };
+            if let Some(tok) = buf_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            if !guard.future_has_readable(fut_w).unwrap_or(false) {
+                let _ = guard.future_drop_writable(fut_w);
+                return;
+            }
+            match guard.future_write(fut_w, Some(val.clone())) {
+                Ok(_) => {
+                    let _ = guard.future_drop_writable(fut_w);
+                    return;
+                }
+                Err(e) if e.kind == ComponentErrorKind::LimitExceeded => {
+                    buf_tok = Some(guard.register_buffer_waker(waker.clone()));
+                    true
+                }
+                Err(_) => {
+                    let _ = guard.future_drop_writable(fut_w);
+                    return;
+                }
+            }
+        };
+        if wait_needed {
+            notify.wait_timeout(Duration::from_millis(25));
+        }
+    }
+}
+
+fn write_future_reliably_sync(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    fut_w: u32,
+    val: ComponentVal,
+) {
+    let needs_retry = {
+        let Ok(mut guard) = async_state.lock() else {
+            return;
+        };
+        if !guard.future_has_readable(fut_w).unwrap_or(false) {
+            let _ = guard.future_drop_writable(fut_w);
+            return;
+        }
+        match guard.future_write(fut_w, Some(val.clone())) {
+            Ok(_) => {
+                let _ = guard.future_drop_writable(fut_w);
+                false
+            }
+            Err(e) if e.kind == ComponentErrorKind::LimitExceeded => true,
+            Err(_) => {
+                let _ = guard.future_drop_writable(fut_w);
+                false
+            }
+        }
+    };
+    if needs_retry {
+        let weak_table = Arc::downgrade(async_state);
+        thread::spawn(move || {
+            let notify = CondvarWaker::new();
+            write_future_reliably_on_thread(&weak_table, fut_w, val, &notify);
+        });
+    }
+}
+
+fn collect_own_handles(val: &ComponentVal, out: &mut Vec<ResourceHandle>) {
+    match val {
+        ComponentVal::Own(h) => out.push(*h),
+        ComponentVal::List(items) | ComponentVal::Tuple(items) => {
+            for it in items {
+                collect_own_handles(it, out);
+            }
+        }
+        ComponentVal::Record(fields) => {
+            for (_, fv) in fields {
+                collect_own_handles(fv, out);
+            }
+        }
+        ComponentVal::Variant {
+            payload: Some(inner),
+            ..
+        }
+        | ComponentVal::Option(Some(inner))
+        | ComponentVal::Result(Ok(Some(inner)) | Err(Some(inner))) => {
+            collect_own_handles(inner, out);
+        }
+        _ => {}
+    }
+}
+
+fn drop_undelivered_resources(weak_res: &Weak<Mutex<ResourceTable>>, items: Vec<ComponentVal>) {
+    let mut handles = Vec::new();
+    for item in items {
+        collect_own_handles(&item, &mut handles);
+    }
+    if handles.is_empty() {
+        return;
+    }
+    let Some(res_table) = weak_res.upgrade() else {
+        return;
+    };
+    let mut pending_dtors = Vec::with_capacity(handles.len());
+    if let Ok(mut rguard) = res_table.lock() {
+        for h in handles {
+            if let Ok(Some(dtor)) = rguard.drop_handle(h.type_id, h.table_id) {
+                pending_dtors.push(dtor);
+            }
+        }
+    }
+    for dtor in pending_dtors {
+        let _ = dtor.invoke_host_or_into_guest();
+    }
+}
+
 /// Feeds a sequence of [`ComponentVal`] items into a newly allocated `(stream<T>, future<R>)` pair
 /// in `async_state`. Small streams fit inline with zero threads; streams exceeding the table's
 /// immediate buffer space continue streaming via a wake-driven feeder without busy-polling.
+/// Completion future capacity is reserved so the completion value is never dropped under pressure.
 fn create_populated_stream_and_future(
     async_state: &Arc<Mutex<AsyncStateTable>>,
     elem_ty: ValType,
@@ -489,76 +762,101 @@ fn create_populated_stream_and_future(
             .lock()
             .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
         let (sr, sw) = guard.stream_new(Some(elem_ty)).map_err(component_err)?;
-        let (fr, fw) = match guard.future_new(Some(future_ty)) {
+        let (fr, fw) = match alloc_completion_future(&mut guard, future_ty) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = guard.stream_drop_writable(sw);
                 let _ = guard.stream_drop_readable(sr);
-                return Err(component_err(e));
+                return Err(e);
             }
         };
         (sr, sw, fr, fw)
     };
 
     if items.is_empty() {
-        let mut guard = async_state
-            .lock()
-            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
-        let _ = guard.stream_drop_writable(stream_w);
-        let _ = guard.future_write(fut_w, Some(completion_val));
-        let _ = guard.future_drop_writable(fut_w);
+        {
+            let mut guard = async_state.lock().map_err(|_| {
+                component_err(ComponentError::resource("async state lock poisoned"))
+            })?;
+            let _ = guard.stream_drop_writable(stream_w);
+        }
+        write_future_reliably_sync(async_state, fut_w, completion_val);
         return Ok((stream_r, fut_r));
     }
 
-    let total_len = items.len();
-    let inline_fit = {
-        let guard = async_state
+    let mut items = items;
+    let inline_done = {
+        let mut guard = async_state
             .lock()
             .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
         let free = guard
             .max_buffered_items()
             .saturating_sub(guard.buffered_items());
-        total_len <= STREAM_CHUNK_ITEMS && total_len <= free
-    };
-
-    if inline_fit {
-        let mut guard = async_state
-            .lock()
-            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
-        match guard.stream_write(stream_w, items) {
-            Ok(code) if !AsyncResultCode::is_blocked(code) => {
-                let _ = guard.stream_drop_writable(stream_w);
-                let _ = guard.future_write(fut_w, Some(completion_val));
-                let _ = guard.future_drop_writable(fut_w);
-                return Ok((stream_r, fut_r));
+        if items.len() <= STREAM_CHUNK_ITEMS && items.len() <= free {
+            let want = items.len();
+            match guard.stream_write(stream_w, items.clone()) {
+                Ok(code) if !AsyncResultCode::is_blocked(code) => {
+                    let written = AsyncResultCode::count(code) as usize;
+                    if written >= want
+                        || AsyncResultCode::status(code) == AsyncResultCode::DROPPED
+                        || AsyncResultCode::status(code) == AsyncResultCode::CANCELLED
+                    {
+                        let _ = guard.stream_drop_writable(stream_w);
+                        true
+                    } else {
+                        items.drain(..written);
+                        false
+                    }
+                }
+                Ok(_) => {
+                    let _ = guard.stream_cancel_write(stream_w);
+                    false
+                }
+                Err(e) => {
+                    let _ = guard.stream_drop_writable(stream_w);
+                    let _ = guard.stream_drop_readable(stream_r);
+                    let _ = guard.future_drop_writable(fut_w);
+                    let _ = guard.future_drop_readable(fut_r);
+                    return Err(component_err(e));
+                }
             }
-            Ok(_) => {
-                let _ = guard.stream_cancel_write(stream_w);
-                let _ = guard.stream_drop_writable(stream_w);
-                let _ = guard.future_write(fut_w, Some(completion_val));
-                let _ = guard.future_drop_writable(fut_w);
-                return Ok((stream_r, fut_r));
-            }
-            Err(e) => {
-                let _ = guard.stream_drop_writable(stream_w);
-                let _ = guard.stream_drop_readable(stream_r);
-                let _ = guard.future_drop_writable(fut_w);
-                let _ = guard.future_drop_readable(fut_r);
-                return Err(component_err(e));
-            }
+        } else {
+            false
         }
+    };
+    if inline_done {
+        write_future_reliably_sync(async_state, fut_w, completion_val);
+        return Ok((stream_r, fut_r));
     }
 
     // Large payload (> STREAM_CHUNK_ITEMS or currently constrained table budget): stream chunks
     // incrementally using a wake-driven feeder joined to `stream_w`'s waitable set.
+    let notify = CondvarWaker::new();
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    {
+        let rc = Arc::clone(&reader_closed);
+        let n = Arc::clone(&notify);
+        if let Ok(mut guard) = async_state.lock() {
+            let _ = guard.stream_set_on_readable_drop(stream_w, move |_| {
+                rc.store(true, Ordering::Release);
+                n.wake_by_ref();
+            });
+        }
+    }
+
     let weak_table = Arc::downgrade(async_state);
     thread::spawn(move || {
         let mut queue: VecDeque<ComponentVal> = items.into();
-        let notify = CondvarWaker::new();
         let waker = Waker::from(Arc::clone(&notify));
         let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut buf_waker_tok: Option<u64> = None;
+        let mut pending_write = false;
 
-        'outer: while !queue.is_empty() {
+        'outer: while pending_write || !queue.is_empty() {
+            if reader_closed.load(Ordering::Acquire) {
+                break;
+            }
             let Some(table) = weak_table.upgrade() else {
                 return;
             };
@@ -566,83 +864,127 @@ fn create_populated_stream_and_future(
                 let Ok(mut guard) = table.lock() else {
                     return;
                 };
-                let free = guard
-                    .max_buffered_items()
-                    .saturating_sub(guard.buffered_items());
-                let take_n = queue.len().min(STREAM_CHUNK_ITEMS).min(free);
-                if take_n == 0 {
-                    true
+                if let Some(tok) = buf_waker_tok.take() {
+                    guard.unregister_buffer_waker(tok);
+                }
+                if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                    guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                }
+                if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                    break 'outer;
+                }
+                if pending_write {
+                    if let Some(set) = set_opt
+                        && let Ok(Some(ev)) = guard.waitable_set_poll(set)
+                        && ev.code == AsyncEventCode::StreamWrite
+                    {
+                        pending_write = false;
+                        let status = AsyncResultCode::status(ev.payload);
+                        if status == AsyncResultCode::DROPPED
+                            || status == AsyncResultCode::CANCELLED
+                        {
+                            break 'outer;
+                        }
+                        false
+                    } else {
+                        if let Some(set) = set_opt {
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    waker.clone(),
+                                )
+                                .ok();
+                        }
+                        true
+                    }
                 } else {
-                    let chunk: Vec<ComponentVal> = queue.drain(..take_n).collect();
-                    match guard.stream_write(stream_w, chunk) {
-                        Ok(code) if AsyncResultCode::is_blocked(code) => {
-                            let set = match set_opt {
-                                Some(s) => s,
-                                None => match guard.waitable_set_new() {
-                                    Ok(s) => {
-                                        if guard.waitable_join(stream_w, s).is_ok() {
-                                            set_opt = Some(s);
-                                            s
-                                        } else {
-                                            let _ = guard.waitable_set_drop(s);
+                    let free = guard
+                        .max_buffered_items()
+                        .saturating_sub(guard.buffered_items());
+                    let take_n = queue.len().min(STREAM_CHUNK_ITEMS).min(free);
+                    if take_n == 0 {
+                        buf_waker_tok = Some(guard.register_buffer_waker(waker.clone()));
+                        true
+                    } else {
+                        let chunk: Vec<ComponentVal> = queue.drain(..take_n).collect();
+                        match guard.stream_write(stream_w, chunk.clone()) {
+                            Ok(code) if AsyncResultCode::is_blocked(code) => {
+                                pending_write = true;
+                                let set = match set_opt {
+                                    Some(s) => s,
+                                    None => match guard.waitable_set_new() {
+                                        Ok(s) => {
+                                            if guard.waitable_join(stream_w, s).is_ok() {
+                                                set_opt = Some(s);
+                                                s
+                                            } else {
+                                                let _ = guard.waitable_set_drop(s);
+                                                let _ = guard.stream_cancel_write(stream_w);
+                                                pending_write = false;
+                                                break 'outer;
+                                            }
+                                        }
+                                        Err(_) => {
                                             let _ = guard.stream_cancel_write(stream_w);
+                                            pending_write = false;
                                             break 'outer;
                                         }
-                                    }
-                                    Err(_) => {
-                                        let _ = guard.stream_cancel_write(stream_w);
-                                        break 'outer;
-                                    }
-                                },
-                            };
-                            let _ = guard.register_waitable_set_waker_in(
-                                HOST_ASYNC_INSTANCE_ID,
-                                set,
-                                waker.clone(),
-                            );
-                            true
-                        }
-                        Ok(code) => {
-                            let status = AsyncResultCode::status(code);
-                            if status == AsyncResultCode::DROPPED
-                                || status == AsyncResultCode::CANCELLED
-                            {
-                                break 'outer;
+                                    },
+                                };
+                                ws_waker_tok = guard
+                                    .register_waitable_set_waker_in(
+                                        HOST_ASYNC_INSTANCE_ID,
+                                        set,
+                                        waker.clone(),
+                                    )
+                                    .ok();
+                                true
                             }
-                            false
+                            Ok(code) => {
+                                let status = AsyncResultCode::status(code);
+                                let written = AsyncResultCode::count(code) as usize;
+                                if written < chunk.len() {
+                                    for item in chunk.into_iter().skip(written).rev() {
+                                        queue.push_front(item);
+                                    }
+                                }
+                                if status == AsyncResultCode::DROPPED
+                                    || status == AsyncResultCode::CANCELLED
+                                {
+                                    break 'outer;
+                                }
+                                false
+                            }
+                            Err(_) => break 'outer,
                         }
-                        Err(_) => break 'outer,
                     }
                 }
             };
             if wait_needed {
-                notify.wait_timeout(Duration::from_millis(20));
-                if let Some(table) = weak_table.upgrade()
-                    && let Ok(mut guard) = table.lock()
-                    && let Some(set) = set_opt
-                    && let Ok(Some(ev)) = guard.waitable_set_poll(set)
-                    && ev.code == AsyncEventCode::StreamWrite
-                {
-                    let status = AsyncResultCode::status(ev.payload);
-                    if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
-                        break 'outer;
-                    }
-                }
+                notify.wait_timeout(Duration::from_millis(25));
             }
         }
 
         if let Some(table) = weak_table.upgrade()
             && let Ok(mut guard) = table.lock()
         {
-            let _ = guard.stream_cancel_write(stream_w);
+            if let Some(tok) = buf_waker_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending_write {
+                let _ = guard.stream_cancel_write(stream_w);
+            }
             if let Some(set) = set_opt {
                 let _ = guard.waitable_join(stream_w, 0);
                 let _ = guard.waitable_set_drop(set);
             }
             let _ = guard.stream_drop_writable(stream_w);
-            let _ = guard.future_write(fut_w, Some(completion_val));
-            let _ = guard.future_drop_writable(fut_w);
         }
+        write_future_reliably_on_thread(&weak_table, fut_w, completion_val, &notify);
     });
 
     Ok((stream_r, fut_r))
@@ -656,6 +998,613 @@ fn create_populated_byte_stream_and_future(
 ) -> Result<(u32, u32)> {
     let items: Vec<ComponentVal> = bytes.into_iter().map(ComponentVal::U8).collect();
     create_populated_stream_and_future(async_state, ValType::U8, future_ty, items, completion_val)
+}
+
+/// Streams directory entries incrementally from a [`DirReadCursor`] until true EOF (no entry-count
+/// truncation), waking on reader backpressure and stopping immediately if the reader drops.
+fn spawn_dir_cursor_feeder(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    elem_ty: ValType,
+    future_ty: ValType,
+    cursor: DirReadCursor,
+    initial_items: Vec<ComponentVal>,
+) -> Result<(u32, u32)> {
+    let (stream_r, stream_w, fut_r, fut_w) = {
+        let mut guard = async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let (sr, sw) = guard.stream_new(Some(elem_ty)).map_err(component_err)?;
+        let (fr, fw) = match alloc_completion_future(&mut guard, future_ty) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = guard.stream_drop_writable(sw);
+                let _ = guard.stream_drop_readable(sr);
+                return Err(e);
+            }
+        };
+        (sr, sw, fr, fw)
+    };
+
+    let notify = CondvarWaker::new();
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    {
+        let rc = Arc::clone(&reader_closed);
+        let n = Arc::clone(&notify);
+        if let Ok(mut guard) = async_state.lock() {
+            let _ = guard.stream_set_on_readable_drop(stream_w, move |_| {
+                rc.store(true, Ordering::Release);
+                Waker::from(Arc::clone(&n)).wake();
+            });
+        }
+    }
+
+    let weak_table = Arc::downgrade(async_state);
+    thread::spawn(move || {
+        let mut queue: VecDeque<ComponentVal> = initial_items.into();
+        let mut eof = false;
+        let mut completion = ComponentVal::ok(None);
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut buf_waker_tok: Option<u64> = None;
+        let mut pending_write = false;
+
+        'outer: loop {
+            if reader_closed.load(Ordering::Acquire) {
+                break;
+            }
+            if !pending_write && queue.is_empty() {
+                if eof {
+                    break;
+                }
+                match cursor.read_batch(DIR_READDIR_MAX_ENTRIES, DIR_READDIR_CHUNK_BYTES) {
+                    Ok((batch, is_eof)) => {
+                        for entry in batch {
+                            queue.push_back(ComponentVal::Record(vec![
+                                ("type".into(), p1_filetype_to_val(entry.filetype as u8)),
+                                ("name".into(), ComponentVal::String(entry.name)),
+                            ]));
+                        }
+                        eof = is_eof;
+                        if queue.is_empty() && eof {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        completion = ComponentVal::err(Some(errno_to_fs_error_val(e)));
+                        break;
+                    }
+                }
+            }
+
+            let Some(table) = weak_table.upgrade() else {
+                return;
+            };
+            let wait_needed = {
+                let Ok(mut guard) = table.lock() else {
+                    return;
+                };
+                if let Some(tok) = buf_waker_tok.take() {
+                    guard.unregister_buffer_waker(tok);
+                }
+                if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                    guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                }
+                if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                    break 'outer;
+                }
+                if pending_write {
+                    if let Some(set) = set_opt
+                        && let Ok(Some(ev)) = guard.waitable_set_poll(set)
+                        && ev.code == AsyncEventCode::StreamWrite
+                    {
+                        pending_write = false;
+                        let status = AsyncResultCode::status(ev.payload);
+                        if status == AsyncResultCode::DROPPED
+                            || status == AsyncResultCode::CANCELLED
+                        {
+                            break 'outer;
+                        }
+                        false
+                    } else {
+                        if let Some(set) = set_opt {
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    waker.clone(),
+                                )
+                                .ok();
+                        }
+                        true
+                    }
+                } else {
+                    let free = guard
+                        .max_buffered_items()
+                        .saturating_sub(guard.buffered_items());
+                    let take_n = queue.len().min(STREAM_CHUNK_ITEMS).min(free);
+                    if take_n == 0 {
+                        buf_waker_tok = Some(guard.register_buffer_waker(waker.clone()));
+                        true
+                    } else {
+                        let chunk: Vec<ComponentVal> = queue.drain(..take_n).collect();
+                        match guard.stream_write(stream_w, chunk.clone()) {
+                            Ok(code) if AsyncResultCode::is_blocked(code) => {
+                                pending_write = true;
+                                let set = match set_opt {
+                                    Some(s) => s,
+                                    None => match guard.waitable_set_new() {
+                                        Ok(s) => {
+                                            if guard.waitable_join(stream_w, s).is_ok() {
+                                                set_opt = Some(s);
+                                                s
+                                            } else {
+                                                let _ = guard.waitable_set_drop(s);
+                                                let _ = guard.stream_cancel_write(stream_w);
+                                                pending_write = false;
+                                                break 'outer;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = guard.stream_cancel_write(stream_w);
+                                            pending_write = false;
+                                            break 'outer;
+                                        }
+                                    },
+                                };
+                                ws_waker_tok = guard
+                                    .register_waitable_set_waker_in(
+                                        HOST_ASYNC_INSTANCE_ID,
+                                        set,
+                                        waker.clone(),
+                                    )
+                                    .ok();
+                                true
+                            }
+                            Ok(code) => {
+                                let status = AsyncResultCode::status(code);
+                                let written = AsyncResultCode::count(code) as usize;
+                                if written < chunk.len() {
+                                    for item in chunk.into_iter().skip(written).rev() {
+                                        queue.push_front(item);
+                                    }
+                                }
+                                if status == AsyncResultCode::DROPPED
+                                    || status == AsyncResultCode::CANCELLED
+                                {
+                                    break 'outer;
+                                }
+                                false
+                            }
+                            Err(_) => break 'outer,
+                        }
+                    }
+                }
+            };
+            if wait_needed {
+                notify.wait_timeout(Duration::from_millis(25));
+            }
+        }
+
+        if let Some(table) = weak_table.upgrade()
+            && let Ok(mut guard) = table.lock()
+        {
+            if let Some(tok) = buf_waker_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending_write {
+                let _ = guard.stream_cancel_write(stream_w);
+            }
+            if let Some(set) = set_opt {
+                let _ = guard.waitable_join(stream_w, 0);
+                let _ = guard.waitable_set_drop(set);
+            }
+            let _ = guard.stream_drop_writable(stream_w);
+        }
+        write_future_reliably_on_thread(&weak_table, fut_w, completion, &notify);
+    });
+
+    Ok((stream_r, fut_r))
+}
+
+/// Immediately returns `(stream<u8>, future<result<_, error-code>>)` for inherited host `stdin`
+/// and drives reads on a dedicated helper thread (exiting promptly when the reader closes).
+fn spawn_inherited_stdin_feeder(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    future_ty: ValType,
+) -> Result<(u32, u32)> {
+    let (stream_r, stream_w, fut_r, fut_w) = {
+        let mut guard = async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let (sr, sw) = guard.stream_new(Some(ValType::U8)).map_err(component_err)?;
+        let (fr, fw) = match alloc_completion_future(&mut guard, future_ty) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = guard.stream_drop_writable(sw);
+                let _ = guard.stream_drop_readable(sr);
+                return Err(e);
+            }
+        };
+        (sr, sw, fr, fw)
+    };
+
+    let notify = CondvarWaker::new();
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    let reactor = OsReactor::new().ok();
+    #[cfg(unix)]
+    let stdin_registered = reactor.as_ref().is_some_and(|r| {
+        r.register_fd(&io::stdin(), ReactorToken(1), ReactorInterest::READABLE)
+            .is_ok()
+    });
+    #[cfg(not(unix))]
+    let stdin_registered = false;
+
+    let wake_target: Waker = if let Some(r) = &reactor {
+        Waker::from(Arc::new(ReactorWakerAdapter(r.waker())))
+    } else {
+        Waker::from(Arc::clone(&notify))
+    };
+
+    {
+        let rc = Arc::clone(&reader_closed);
+        let wt = wake_target.clone();
+        let n = Arc::clone(&notify);
+        if let Ok(mut guard) = async_state.lock() {
+            let _ = guard.stream_set_on_readable_drop(stream_w, move |_| {
+                rc.store(true, Ordering::Release);
+                wt.wake_by_ref();
+                Waker::from(Arc::clone(&n)).wake();
+            });
+        }
+    }
+
+    let weak_table = Arc::downgrade(async_state);
+    thread::spawn(move || {
+        let mut pending: VecDeque<u8> = VecDeque::new();
+        let mut buf = [0u8; 8192];
+        let mut events: Vec<ReactorEvent> = Vec::with_capacity(4);
+        let mut completion = ComponentVal::ok(None);
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut buf_waker_tok: Option<u64> = None;
+        let mut pending_write = false;
+
+        'stdin: loop {
+            if reader_closed.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(table) = weak_table.upgrade() else {
+                return;
+            };
+
+            if pending_write || !pending.is_empty() {
+                let wait_needed = {
+                    let Ok(mut guard) = table.lock() else {
+                        return;
+                    };
+                    if let Some(tok) = buf_waker_tok.take() {
+                        guard.unregister_buffer_waker(tok);
+                    }
+                    if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                        guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                    }
+                    if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                        break 'stdin;
+                    }
+                    if pending_write {
+                        if let Some(set) = set_opt
+                            && let Ok(Some(ev)) = guard.waitable_set_poll(set)
+                            && ev.code == AsyncEventCode::StreamWrite
+                        {
+                            pending_write = false;
+                            let status = AsyncResultCode::status(ev.payload);
+                            if status == AsyncResultCode::DROPPED
+                                || status == AsyncResultCode::CANCELLED
+                            {
+                                break 'stdin;
+                            }
+                            false
+                        } else {
+                            if let Some(set) = set_opt {
+                                ws_waker_tok = guard
+                                    .register_waitable_set_waker_in(
+                                        HOST_ASYNC_INSTANCE_ID,
+                                        set,
+                                        wake_target.clone(),
+                                    )
+                                    .ok();
+                            }
+                            true
+                        }
+                    } else {
+                        let free = guard
+                            .max_buffered_items()
+                            .saturating_sub(guard.buffered_items());
+                        let take_n = pending.len().min(STREAM_CHUNK_ITEMS).min(free);
+                        if take_n == 0 {
+                            buf_waker_tok = Some(guard.register_buffer_waker(wake_target.clone()));
+                            true
+                        } else {
+                            let bytes: Vec<u8> = pending.drain(..take_n).collect();
+                            let chunk: Vec<ComponentVal> =
+                                bytes.iter().copied().map(ComponentVal::U8).collect();
+                            match guard.stream_write(stream_w, chunk) {
+                                Ok(code) if AsyncResultCode::is_blocked(code) => {
+                                    pending_write = true;
+                                    let set = match set_opt {
+                                        Some(s) => s,
+                                        None => match guard.waitable_set_new() {
+                                            Ok(s) => {
+                                                if guard.waitable_join(stream_w, s).is_ok() {
+                                                    set_opt = Some(s);
+                                                    s
+                                                } else {
+                                                    let _ = guard.waitable_set_drop(s);
+                                                    let _ = guard.stream_cancel_write(stream_w);
+                                                    pending_write = false;
+                                                    break 'stdin;
+                                                }
+                                            }
+                                            Err(_) => {
+                                                let _ = guard.stream_cancel_write(stream_w);
+                                                pending_write = false;
+                                                break 'stdin;
+                                            }
+                                        },
+                                    };
+                                    ws_waker_tok = guard
+                                        .register_waitable_set_waker_in(
+                                            HOST_ASYNC_INSTANCE_ID,
+                                            set,
+                                            wake_target.clone(),
+                                        )
+                                        .ok();
+                                    true
+                                }
+                                Ok(code) => {
+                                    let status = AsyncResultCode::status(code);
+                                    let written = AsyncResultCode::count(code) as usize;
+                                    if written < bytes.len() {
+                                        for b in bytes.into_iter().skip(written).rev() {
+                                            pending.push_front(b);
+                                        }
+                                    }
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        break 'stdin;
+                                    }
+                                    false
+                                }
+                                Err(_) => break 'stdin,
+                            }
+                        }
+                    }
+                };
+                if wait_needed {
+                    if let Some(r) = &reactor {
+                        let _ = r.poll(&mut events, Some(Duration::from_millis(25)));
+                    } else {
+                        notify.wait_timeout(Duration::from_millis(25));
+                    }
+                }
+                continue;
+            }
+
+            if stdin_registered && let Some(r) = &reactor {
+                let _ = r.poll(&mut events, Some(Duration::from_millis(50)));
+                if reader_closed.load(Ordering::Acquire) {
+                    break 'stdin;
+                }
+                let ready = events.iter().any(|ev| ev.token == ReactorToken(1));
+                if !ready {
+                    continue;
+                }
+            }
+
+            match io::stdin().read(&mut buf) {
+                Ok(0) => {
+                    completion = ComponentVal::ok(None);
+                    break 'stdin;
+                }
+                Ok(n) => pending.extend(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    completion = ComponentVal::err(Some(io_err_to_cli_error_val(&e)));
+                    break 'stdin;
+                }
+            }
+        }
+
+        if stdin_registered && let Some(r) = &reactor {
+            let _ = r.deregister_token(ReactorToken(1));
+        }
+        if let Some(table) = weak_table.upgrade()
+            && let Ok(mut guard) = table.lock()
+        {
+            if let Some(tok) = buf_waker_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending_write {
+                let _ = guard.stream_cancel_write(stream_w);
+            }
+            if let Some(set) = set_opt {
+                let _ = guard.waitable_join(stream_w, 0);
+                let _ = guard.waitable_set_drop(set);
+            }
+            let _ = guard.stream_drop_writable(stream_w);
+        }
+        write_future_reliably_on_thread(&weak_table, fut_w, completion, &notify);
+    });
+
+    Ok((stream_r, fut_r))
+}
+
+fn io_err_to_cli_error_val(err: &io::Error) -> ComponentVal {
+    match err.kind() {
+        io::ErrorKind::BrokenPipe => ComponentVal::enum_val(2, "pipe"),
+        io::ErrorKind::InvalidData => ComponentVal::enum_val(1, "illegal-byte-sequence"),
+        _ => ComponentVal::enum_val(0, "io"),
+    }
+}
+
+/// Drains a host-owned readable `stream<u8>` on a wake-driven background thread into `on_chunk`,
+/// then resolves `fut_w` reliably when EOF or an error occurs.
+fn spawn_byte_stream_sink(
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    readable: u32,
+    fut_w: u32,
+    mut on_chunk: impl FnMut(Vec<u8>) -> std::result::Result<(), ComponentVal> + Send + 'static,
+    on_finish: impl FnOnce() + Send + 'static,
+) {
+    let weak_table = Arc::downgrade(&async_state);
+    thread::spawn(move || {
+        let notify = CondvarWaker::new();
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut pending_read = false;
+        let mut completion = ComponentVal::ok(None);
+
+        'drain: loop {
+            let Some(table) = weak_table.upgrade() else {
+                on_finish();
+                return;
+            };
+            let chunk_opt = {
+                let Ok(mut guard) = table.lock() else {
+                    on_finish();
+                    return;
+                };
+                if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                    guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                }
+                if pending_read {
+                    if let Some(set) = set_opt
+                        && let Ok(Some(ev)) = guard.waitable_set_poll(set)
+                        && ev.code == AsyncEventCode::StreamRead
+                    {
+                        pending_read = false;
+                        let count = AsyncResultCode::count(ev.payload);
+                        if count > 0 {
+                            match guard.stream_take_delivered(readable) {
+                                Ok(items) => {
+                                    let mut bytes = Vec::with_capacity(items.len());
+                                    if decode_u8_items(items, &mut bytes).is_err() {
+                                        break 'drain;
+                                    }
+                                    Some(bytes)
+                                }
+                                Err(_) => break 'drain,
+                            }
+                        } else {
+                            let status = AsyncResultCode::status(ev.payload);
+                            if status == AsyncResultCode::DROPPED
+                                || status == AsyncResultCode::CANCELLED
+                            {
+                                break 'drain;
+                            }
+                            None
+                        }
+                    } else {
+                        if let Some(set) = set_opt {
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    waker.clone(),
+                                )
+                                .ok();
+                        }
+                        None
+                    }
+                } else {
+                    match guard.stream_read(readable, STREAM_CHUNK_ITEMS) {
+                        Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                            pending_read = true;
+                            let set = match set_opt {
+                                Some(s) => s,
+                                None => match guard.waitable_set_new() {
+                                    Ok(s) => {
+                                        if guard.waitable_join(readable, s).is_ok() {
+                                            set_opt = Some(s);
+                                            s
+                                        } else {
+                                            let _ = guard.waitable_set_drop(s);
+                                            break 'drain;
+                                        }
+                                    }
+                                    Err(_) => break 'drain,
+                                },
+                            };
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    waker.clone(),
+                                )
+                                .ok();
+                            None
+                        }
+                        Ok((code, items)) => {
+                            if !items.is_empty() {
+                                let mut bytes = Vec::with_capacity(items.len());
+                                if decode_u8_items(items, &mut bytes).is_err() {
+                                    break 'drain;
+                                }
+                                Some(bytes)
+                            } else {
+                                let status = AsyncResultCode::status(code);
+                                if status == AsyncResultCode::DROPPED
+                                    || status == AsyncResultCode::CANCELLED
+                                {
+                                    break 'drain;
+                                }
+                                None
+                            }
+                        }
+                        Err(_) => break 'drain,
+                    }
+                }
+            };
+
+            if let Some(chunk) = chunk_opt {
+                if let Err(err_val) = on_chunk(chunk) {
+                    completion = ComponentVal::err(Some(err_val));
+                    break 'drain;
+                }
+                continue;
+            }
+            if pending_read {
+                notify.wait_timeout(Duration::from_millis(25));
+            }
+        }
+
+        if let Some(table) = weak_table.upgrade()
+            && let Ok(mut guard) = table.lock()
+        {
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending_read {
+                let _ = guard.stream_cancel_read(readable);
+            }
+            if let Some(set) = set_opt {
+                let _ = guard.waitable_join(readable, 0);
+                let _ = guard.waitable_set_drop(set);
+            }
+            let _ = guard.stream_drop_readable(readable);
+        }
+        on_finish();
+        write_future_reliably_on_thread(&weak_table, fut_w, completion, &notify);
+    });
 }
 
 // -----------------------------------------------------------------------------
@@ -673,12 +1622,15 @@ struct P3BridgeHandles {
     clock_time_get: Func,
     random_get: Func,
     proc_exit: Func,
+    poll_oneoff: Func,
+    fd_advise: Func,
     fd_close: Func,
     fd_datasync: Func,
     fd_fdstat_get: Func,
     fd_fdstat_set_flags: Func,
     fd_filestat_get: Func,
     fd_filestat_set_size: Func,
+    fd_filestat_set_times: Func,
     fd_pread: Func,
     fd_prestat_get: Func,
     fd_prestat_dir_name: Func,
@@ -688,10 +1640,184 @@ struct P3BridgeHandles {
     fd_write: Func,
     path_create_directory: Func,
     path_filestat_get: Func,
+    path_filestat_set_times: Func,
+    path_link: Func,
     path_open: Func,
+    path_readlink: Func,
     path_remove_directory: Func,
     path_rename: Func,
+    path_symlink: Func,
     path_unlink_file: Func,
+}
+
+enum P3PendingIoOp {
+    StdioWrite {
+        fd: u32,
+        bytes: Vec<u8>,
+    },
+    FilePwrite {
+        fd: u32,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    FileAppend {
+        fd: u32,
+        bytes: Vec<u8>,
+    },
+    ReleaseFd(Arc<P3SharedFd>),
+}
+
+/// Per-instance queue of background byte-stream sink operations waiting to be applied on the
+/// store thread against the confined [`WasiHostCtx`] file descriptor table.
+struct P3PendingIoQueue {
+    ops: Mutex<VecDeque<P3PendingIoOp>>,
+    active_sinks: Mutex<usize>,
+    sink_cv: Condvar,
+}
+
+impl P3PendingIoQueue {
+    fn new() -> Self {
+        Self {
+            ops: Mutex::new(VecDeque::new()),
+            active_sinks: Mutex::new(0),
+            sink_cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, op: P3PendingIoOp) {
+        if let Ok(mut guard) = self.ops.lock() {
+            guard.push_back(op);
+        }
+    }
+
+    fn begin_sink(&self) {
+        if let Ok(mut count) = self.active_sinks.lock() {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn end_sink(&self) {
+        if let Ok(mut count) = self.active_sinks.lock() {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.sink_cv.notify_all();
+            }
+        }
+    }
+
+    fn wait_sinks_brief(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        let Ok(mut count) = self.active_sinks.lock() else {
+            return;
+        };
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let Ok((next, _)) = self
+                .sink_cv
+                .wait_timeout(count, deadline.saturating_duration_since(now))
+            else {
+                break;
+            };
+            count = next;
+        }
+    }
+
+    fn flush<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        handles: &P3BridgeHandles,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+    ) {
+        let ops: VecDeque<P3PendingIoOp> = {
+            let Ok(mut guard) = self.ops.lock() else {
+                return;
+            };
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        for op in ops {
+            match op {
+                P3PendingIoOp::StdioWrite { fd, bytes } => {
+                    let _ = handles.fd_write(store, get_ctx, fd, &bytes);
+                }
+                P3PendingIoOp::FilePwrite { fd, offset, bytes } => {
+                    let _ = handles.fd_pwrite(store, get_ctx, fd, offset, &bytes);
+                }
+                P3PendingIoOp::FileAppend { fd, bytes } => {
+                    if let Ok(st) = handles.fd_fdstat_get(store, get_ctx, fd)
+                        && (st.flags & fdflags::APPEND) == 0
+                    {
+                        let _ = handles.fd_fdstat_set_flags(
+                            store,
+                            get_ctx,
+                            fd,
+                            st.flags | fdflags::APPEND,
+                        );
+                    }
+                    let _ = handles.fd_write(store, get_ctx, fd, &bytes);
+                }
+                P3PendingIoOp::ReleaseFd(shared) => {
+                    shared.release_with_fn(store, get_ctx);
+                }
+            }
+        }
+    }
+}
+
+struct P3PendingIoRegistryEntry {
+    resources: Weak<Mutex<ResourceTable>>,
+    handles: P3BridgeHandles,
+    queue: Arc<P3PendingIoQueue>,
+}
+
+fn pending_io_registry() -> &'static Mutex<Vec<P3PendingIoRegistryEntry>> {
+    static REGISTRY: OnceLock<Mutex<Vec<P3PendingIoRegistryEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_pending_io_queue(
+    resources: &Arc<Mutex<ResourceTable>>,
+    handles: P3BridgeHandles,
+    queue: &Arc<P3PendingIoQueue>,
+) {
+    let target_ptr = Arc::as_ptr(resources);
+    if let Ok(mut guard) = pending_io_registry().lock() {
+        guard.retain(|e| e.resources.strong_count() > 0);
+        if !guard.iter().any(|e| e.resources.as_ptr() == target_ptr) {
+            guard.push(P3PendingIoRegistryEntry {
+                resources: Arc::downgrade(resources),
+                handles,
+                queue: Arc::clone(queue),
+            });
+        }
+    }
+}
+
+fn flush_pending_io_for_resources<T>(
+    store: &mut StoreContextMut<'_, T>,
+    resources: &Arc<Mutex<ResourceTable>>,
+    get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+    wait_brief: bool,
+) {
+    let target_ptr = Arc::as_ptr(resources);
+    let found = pending_io_registry().lock().ok().and_then(|mut guard| {
+        guard.retain(|e| e.resources.strong_count() > 0);
+        guard
+            .iter()
+            .find(|e| e.resources.as_ptr() == target_ptr)
+            .map(|e| (e.handles, Arc::clone(&e.queue)))
+    });
+    if let Some((handles, queue)) = found {
+        if wait_brief {
+            queue.wait_sinks_brief(Duration::from_millis(50));
+        }
+        queue.flush(store, &handles, get_ctx);
+    }
 }
 
 struct P3InsecureRandomState {
@@ -712,6 +1838,7 @@ struct P3BridgeCacheEntry {
     resources: Weak<Mutex<ResourceTable>>,
     handles: P3BridgeHandles,
     insecure_random: Arc<P3InsecureRandomState>,
+    pending_io: Arc<P3PendingIoQueue>,
 }
 
 struct P3BridgeFactory<T> {
@@ -733,28 +1860,45 @@ impl<T: 'static> P3BridgeFactory<T> {
         &self,
         store: &mut StoreContextMut<'_, T>,
         resources: &Arc<Mutex<ResourceTable>>,
-    ) -> Result<(P3BridgeHandles, Arc<P3InsecureRandomState>)> {
+    ) -> Result<(
+        P3BridgeHandles,
+        Arc<P3InsecureRandomState>,
+        Arc<P3PendingIoQueue>,
+    )> {
         let target_ptr = Arc::as_ptr(resources);
         if let Ok(mut guard) = self.cache.lock() {
             guard.retain(|e| e.resources.strong_count() > 0);
             if let Some(e) = guard.iter().find(|e| e.resources.as_ptr() == target_ptr) {
-                return Ok((e.handles, Arc::clone(&e.insecure_random)));
+                let handles = e.handles;
+                let random = Arc::clone(&e.insecure_random);
+                let pending = Arc::clone(&e.pending_io);
+                drop(guard);
+                pending.flush(store, &handles, self.get_ctx.as_ref());
+                return Ok((handles, random, pending));
             }
         }
         let handles = P3BridgeHandles::create(&self.p1_linker, store)?;
         let insecure_random = Arc::new(P3InsecureRandomState::new());
+        let pending_io = Arc::new(P3PendingIoQueue::new());
         if let Ok(mut guard) = self.cache.lock() {
             guard.retain(|e| e.resources.strong_count() > 0);
             if let Some(e) = guard.iter().find(|e| e.resources.as_ptr() == target_ptr) {
-                return Ok((e.handles, Arc::clone(&e.insecure_random)));
+                let h = e.handles;
+                let r = Arc::clone(&e.insecure_random);
+                let p = Arc::clone(&e.pending_io);
+                drop(guard);
+                p.flush(store, &h, self.get_ctx.as_ref());
+                return Ok((h, r, p));
             }
             guard.push(P3BridgeCacheEntry {
                 resources: Arc::downgrade(resources),
                 handles,
                 insecure_random: Arc::clone(&insecure_random),
+                pending_io: Arc::clone(&pending_io),
             });
         }
-        Ok((handles, insecure_random))
+        register_pending_io_queue(resources, handles, &pending_io);
+        Ok((handles, insecure_random, pending_io))
     }
 
     fn handles_for(
@@ -762,7 +1906,15 @@ impl<T: 'static> P3BridgeFactory<T> {
         store: &mut StoreContextMut<'_, T>,
         resources: &Arc<Mutex<ResourceTable>>,
     ) -> Result<P3BridgeHandles> {
-        self.entry_for(store, resources).map(|(h, _)| h)
+        self.entry_for(store, resources).map(|(h, _, _)| h)
+    }
+
+    fn handles_and_queue_for(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        resources: &Arc<Mutex<ResourceTable>>,
+    ) -> Result<(P3BridgeHandles, Arc<P3PendingIoQueue>)> {
+        self.entry_for(store, resources).map(|(h, _, q)| (h, q))
     }
 }
 
@@ -785,7 +1937,15 @@ impl P3SharedFd {
         })
     }
 
-    fn release<T>(&self, store: &mut StoreContextMut<'_, T>, get_ctx: &GetWasiCtx<T>) {
+    fn retain(&self) {
+        self.refs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn release_with_fn<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+    ) {
         let prev = self.refs.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 && !self.is_preopen {
             (get_ctx)(store.data_mut()).set_memory(self.scratch_mem);
@@ -795,10 +1955,16 @@ impl P3SharedFd {
                 .call(&mut *store, &[Val::I32(self.fd as i32)], &mut res);
         }
     }
+
+    fn release<T>(&self, store: &mut StoreContextMut<'_, T>, get_ctx: &GetWasiCtx<T>) {
+        self.release_with_fn(store, get_ctx.as_ref());
+    }
 }
 
 struct P3Descriptor {
     shared: Arc<P3SharedFd>,
+    handles: P3BridgeHandles,
+    pending_io: Arc<P3PendingIoQueue>,
 }
 
 struct P3OwnedFdGuard<'a, T> {
@@ -831,7 +1997,9 @@ impl<'a, T> P3OwnedFdGuard<'a, T> {
 impl<T> Drop for P3OwnedFdGuard<'_, T> {
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {
-            let _ = self.handles.fd_close(&mut self.store, self.get_ctx, fd);
+            let _ = self
+                .handles
+                .fd_close(&mut self.store, self.get_ctx.as_ref(), fd);
         }
     }
 }
@@ -845,12 +2013,108 @@ struct P3FdStatInfo {
 
 #[derive(Clone, Copy, Debug)]
 struct P3FileStatInfo {
+    dev: u64,
+    ino: u64,
     filetype: u8,
     nlink: u64,
     size: u64,
     atim: u64,
     mtim: u64,
     ctim: u64,
+}
+
+/// Private fallback OS CSPRNG built on `wtime-wasi-host`'s default [`WasiHostCtxBuilder`]
+/// (`RandomSource::Os` -> `getrandom`/`arc4random_buf`/`BCryptGenRandom`), used on non-Unix
+/// platforms or restricted Unix chroots without `/dev/urandom`.
+struct OsCsprngFallback {
+    store: Store<WasiHostCtx>,
+    mem: Memory,
+    random_get: Func,
+}
+
+impl OsCsprngFallback {
+    fn new() -> Result<Self> {
+        let engine = AotEngine::new(&AotConfig::new())?;
+        let mut linker = CoreLinker::new(&engine);
+        add_wasi_p1_to_linker(&mut linker, |ctx: &mut WasiHostCtx| ctx)?;
+        let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
+        let mem = Memory::new(&mut store, MemoryType::new(2, Some(4)))?;
+        store.data_mut().set_memory(mem);
+        let random_get = match linker.get(&mut store, WASI_SNAPSHOT_PREVIEW1, "random_get")? {
+            Extern::Func(f) => f,
+            _ => {
+                return Err(component_err(ComponentError::link(
+                    "WASI P1 export 'random_get' is not a function",
+                )));
+            }
+        };
+        Ok(Self {
+            store,
+            mem,
+            random_get,
+        })
+    }
+
+    fn fill(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut written = 0usize;
+        while written < out.len() {
+            let chunk = (out.len() - written).min(IO_CHUNK_BYTES);
+            self.store.data_mut().set_memory(self.mem);
+            let mut res = [Val::I32(0)];
+            self.random_get.call(
+                &mut self.store,
+                &[Val::I32(0), Val::I32(chunk as i32)],
+                &mut res,
+            )?;
+            if !matches!(res[0], Val::I32(0)) {
+                return Err(component_err(ComponentError::canon(
+                    "OS CSPRNG fallback random_get failed",
+                )));
+            }
+            self.mem
+                .read(&self.store, 0, &mut out[written..written + chunk])
+                .map_err(|_| {
+                    component_err(ComponentError::canon("OS CSPRNG fallback read failed"))
+                })?;
+            written += chunk;
+        }
+        Ok(())
+    }
+}
+
+/// Generates `len` cryptographically secure random bytes from the host OS CSPRNG, completely
+/// independent of any per-Store `deterministic_random` seed configured on the guest [`WasiHostCtx`].
+fn os_csprng_bytes(len: usize) -> Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > MAX_RANDOM_BYTES {
+        return Err(component_err(ComponentError::limit(format!(
+            "random byte request {len} exceeds maximum {MAX_RANDOM_BYTES}"
+        ))));
+    }
+    let mut out = vec![0u8; len];
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut out).is_ok()
+        {
+            return Ok(out);
+        }
+    }
+    static FALLBACK: OnceLock<Mutex<Option<OsCsprngFallback>>> = OnceLock::new();
+    let cell = FALLBACK.get_or_init(|| Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("OS CSPRNG lock poisoned")))?;
+    if guard.is_none() {
+        *guard = Some(OsCsprngFallback::new()?);
+    }
+    guard
+        .as_mut()
+        .expect("initialized OS CSPRNG fallback")
+        .fill(&mut out)?;
+    Ok(out)
 }
 
 impl P3BridgeHandles {
@@ -880,12 +2144,15 @@ impl P3BridgeHandles {
             clock_time_get: get_fn(store, "clock_time_get")?,
             random_get: get_fn(store, "random_get")?,
             proc_exit: get_fn(store, "proc_exit")?,
+            poll_oneoff: get_fn(store, "poll_oneoff")?,
+            fd_advise: get_fn(store, "fd_advise")?,
             fd_close: get_fn(store, "fd_close")?,
             fd_datasync: get_fn(store, "fd_datasync")?,
             fd_fdstat_get: get_fn(store, "fd_fdstat_get")?,
             fd_fdstat_set_flags: get_fn(store, "fd_fdstat_set_flags")?,
             fd_filestat_get: get_fn(store, "fd_filestat_get")?,
             fd_filestat_set_size: get_fn(store, "fd_filestat_set_size")?,
+            fd_filestat_set_times: get_fn(store, "fd_filestat_set_times")?,
             fd_pread: get_fn(store, "fd_pread")?,
             fd_prestat_get: get_fn(store, "fd_prestat_get")?,
             fd_prestat_dir_name: get_fn(store, "fd_prestat_dir_name")?,
@@ -895,15 +2162,23 @@ impl P3BridgeHandles {
             fd_write: get_fn(store, "fd_write")?,
             path_create_directory: get_fn(store, "path_create_directory")?,
             path_filestat_get: get_fn(store, "path_filestat_get")?,
+            path_filestat_set_times: get_fn(store, "path_filestat_set_times")?,
+            path_link: get_fn(store, "path_link")?,
             path_open: get_fn(store, "path_open")?,
+            path_readlink: get_fn(store, "path_readlink")?,
             path_remove_directory: get_fn(store, "path_remove_directory")?,
             path_rename: get_fn(store, "path_rename")?,
+            path_symlink: get_fn(store, "path_symlink")?,
             path_unlink_file: get_fn(store, "path_unlink_file")?,
             mem,
         })
     }
 
-    fn bind_scratch<T>(&self, store: &mut StoreContextMut<'_, T>, get_ctx: &GetWasiCtx<T>) {
+    fn bind_scratch<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+    ) {
         (get_ctx)(store.data_mut()).set_memory(self.mem);
     }
 
@@ -931,7 +2206,7 @@ impl P3BridgeHandles {
     fn call_errno<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         func: Func,
         args: &[Val],
     ) -> std::result::Result<(), Errno> {
@@ -992,10 +2267,69 @@ impl P3BridgeHandles {
         u64::from_le_bytes(b)
     }
 
+    /// Probes without blocking whether a standard I/O descriptor (`0`, `1`, or `2`) on
+    /// [`WasiHostCtx`] is backed by an inherited OS stdio stream (`StdinStream::Inherit` /
+    /// `StdoutStream::InheritStdout` / `StdoutStream::InheritStderr`) rather than `Null` or an
+    /// in-memory `Pipe`.
+    ///
+    /// Submits `[sub0 = FD_READ/WRITE(fd, userdata=10), sub1 = CLOCK(MONOTONIC, rel=0, userdata=20)]`
+    /// to `poll_oneoff`: in `wtime-wasi-host`, `Null`/`Pipe` emit `userdata=10` immediately before
+    /// the zero-timeout clock (`userdata=20`), whereas `Inherit*` queues an OS poll item after
+    /// `ready_events` so event 0 has `userdata == 20`.
+    fn poll_stdio_is_inherited<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        fd: u32,
+        is_write: bool,
+    ) -> bool {
+        let mut subs = [0u8; 96];
+        // Subscription 0: FD_READ or FD_WRITE with userdata = 10.
+        subs[0..8].copy_from_slice(&10u64.to_le_bytes());
+        subs[8] = if is_write {
+            p1_poll::EVENTTYPE_FD_WRITE
+        } else {
+            p1_poll::EVENTTYPE_FD_READ
+        };
+        subs[16..20].copy_from_slice(&fd.to_le_bytes());
+        // Subscription 1: CLOCK(MONOTONIC, relative timeout = 0) with userdata = 20.
+        subs[48..56].copy_from_slice(&20u64.to_le_bytes());
+        subs[56] = p1_poll::EVENTTYPE_CLOCK;
+        subs[64..68].copy_from_slice(&(ClockId::Monotonic as u32).to_le_bytes());
+        // timeout (72..80), precision (80..88), flags (88..90) are all 0.
+
+        let in_off = 0u32;
+        let out_off = 128u32;
+        let nevents_off = 256u32;
+        if self.write_bytes(store, in_off, &subs).is_err()
+            || self.ensure_scratch(store, 320).is_err()
+        {
+            return false;
+        }
+        if self
+            .call_errno(
+                store,
+                get_ctx,
+                self.poll_oneoff,
+                &[
+                    Val::I32(in_off as i32),
+                    Val::I32(out_off as i32),
+                    Val::I32(2),
+                    Val::I32(nevents_off as i32),
+                ],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let nevents = self.read_u32(store, nevents_off);
+        nevents >= 1 && self.read_u64(store, out_off) == 20
+    }
+
     fn get_string_table<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         sizes_fn: Func,
         get_fn: Func,
     ) -> Result<Vec<String>> {
@@ -1051,7 +2385,7 @@ impl P3BridgeHandles {
     fn get_args<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
     ) -> Result<Vec<String>> {
         self.get_string_table(store, get_ctx, self.args_sizes_get, self.args_get)
     }
@@ -1059,7 +2393,7 @@ impl P3BridgeHandles {
     fn get_env<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
     ) -> Result<Vec<(String, String)>> {
         let raw =
             self.get_string_table(store, get_ctx, self.environ_sizes_get, self.environ_get)?;
@@ -1075,7 +2409,7 @@ impl P3BridgeHandles {
     fn clock_time<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         id: ClockId,
     ) -> Result<u64> {
         self.call_errno(
@@ -1095,7 +2429,7 @@ impl P3BridgeHandles {
     fn clock_res<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         id: ClockId,
     ) -> Result<u64> {
         self.call_errno(
@@ -1115,7 +2449,7 @@ impl P3BridgeHandles {
     fn random_bytes<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         len: usize,
     ) -> Result<Vec<u8>> {
         if len > MAX_RANDOM_BYTES {
@@ -1152,7 +2486,7 @@ impl P3BridgeHandles {
     fn proc_exit<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         code: i32,
     ) -> Result<()> {
         self.bind_scratch(store, get_ctx);
@@ -1164,7 +2498,7 @@ impl P3BridgeHandles {
     fn fd_read<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         len: usize,
     ) -> std::result::Result<Vec<u8>, Errno> {
@@ -1188,7 +2522,7 @@ impl P3BridgeHandles {
     fn fd_pread<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         offset: u64,
         len: usize,
@@ -1219,7 +2553,7 @@ impl P3BridgeHandles {
     fn fd_write<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         data: &[u8],
     ) -> std::result::Result<usize, Errno> {
@@ -1250,7 +2584,7 @@ impl P3BridgeHandles {
     fn fd_pwrite<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         offset: u64,
         data: &[u8],
@@ -1289,16 +2623,38 @@ impl P3BridgeHandles {
     fn fd_close<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
     ) -> std::result::Result<(), Errno> {
         self.call_errno(store, get_ctx, self.fd_close, &[Val::I32(fd as i32)])
     }
 
+    fn fd_advise<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        fd: u32,
+        offset: u64,
+        len: u64,
+        advice: u32,
+    ) -> std::result::Result<(), Errno> {
+        self.call_errno(
+            store,
+            get_ctx,
+            self.fd_advise,
+            &[
+                Val::I32(fd as i32),
+                Val::I64(offset as i64),
+                Val::I64(len as i64),
+                Val::I32(advice as i32),
+            ],
+        )
+    }
+
     fn fd_fdstat_get<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
     ) -> std::result::Result<P3FdStatInfo, Errno> {
         self.call_errno(
@@ -1318,7 +2674,7 @@ impl P3BridgeHandles {
     fn fd_fdstat_set_flags<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         flags: u16,
     ) -> std::result::Result<(), Errno> {
@@ -1333,7 +2689,7 @@ impl P3BridgeHandles {
     fn fd_filestat_get<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
     ) -> std::result::Result<P3FileStatInfo, Errno> {
         self.call_errno(
@@ -1348,7 +2704,7 @@ impl P3BridgeHandles {
     fn path_filestat_get<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         dir_fd: u32,
         lookup_flags: u32,
         path: &str,
@@ -1375,8 +2731,12 @@ impl P3BridgeHandles {
         store: &StoreContextMut<'_, T>,
         off: u32,
     ) -> std::result::Result<P3FileStatInfo, Errno> {
+        let dev = self.read_u64(store, off);
+        let ino = self.read_u64(store, off + 8);
         let filetype = self.read_bytes(store, off + 16, 1)?[0];
         Ok(P3FileStatInfo {
+            dev,
+            ino,
             filetype,
             nlink: self.read_u64(store, off + 24),
             size: self.read_u64(store, off + 32),
@@ -1389,7 +2749,7 @@ impl P3BridgeHandles {
     fn preopens<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
     ) -> Vec<(u32, String)> {
         let mut out = Vec::new();
         for fd in 3u32..1024u32 {
@@ -1441,7 +2801,7 @@ impl P3BridgeHandles {
     fn path_open<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         dir_fd: u32,
         dirflags: u32,
         path: &str,
@@ -1474,7 +2834,7 @@ impl P3BridgeHandles {
     fn path_create_directory<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         dir_fd: u32,
         path: &str,
     ) -> std::result::Result<(), Errno> {
@@ -1495,7 +2855,7 @@ impl P3BridgeHandles {
     fn path_unlink_file<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         dir_fd: u32,
         path: &str,
     ) -> std::result::Result<(), Errno> {
@@ -1516,7 +2876,7 @@ impl P3BridgeHandles {
     fn path_remove_directory<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         dir_fd: u32,
         path: &str,
     ) -> std::result::Result<(), Errno> {
@@ -1537,7 +2897,7 @@ impl P3BridgeHandles {
     fn path_rename<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         old_fd: u32,
         old_path: &str,
         new_fd: u32,
@@ -1565,10 +2925,114 @@ impl P3BridgeHandles {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn path_link<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        old_fd: u32,
+        old_flags: u32,
+        old_path: &str,
+        new_fd: u32,
+        new_path: &str,
+    ) -> std::result::Result<(), Errno> {
+        let old_off = 32u32;
+        self.write_bytes(store, old_off, old_path.as_bytes())?;
+        let new_off = old_off
+            .checked_add(old_path.len() as u32)
+            .and_then(|v| v.checked_add(16))
+            .ok_or(Errno::Overflow)?;
+        self.write_bytes(store, new_off, new_path.as_bytes())?;
+        self.call_errno(
+            store,
+            get_ctx,
+            self.path_link,
+            &[
+                Val::I32(old_fd as i32),
+                Val::I32(old_flags as i32),
+                Val::I32(old_off as i32),
+                Val::I32(old_path.len() as i32),
+                Val::I32(new_fd as i32),
+                Val::I32(new_off as i32),
+                Val::I32(new_path.len() as i32),
+            ],
+        )
+    }
+
+    fn path_readlink<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        dir_fd: u32,
+        path: &str,
+    ) -> std::result::Result<String, Errno> {
+        let path_off = 32u32;
+        self.write_bytes(store, path_off, path.as_bytes())?;
+        let buf_off = path_off
+            .checked_add(path.len() as u32)
+            .and_then(|v| v.checked_add(16))
+            .ok_or(Errno::Overflow)?;
+        let mut buf_len = 4096usize;
+        loop {
+            let end = (buf_off as usize)
+                .checked_add(buf_len)
+                .ok_or(Errno::Overflow)?;
+            self.ensure_scratch(store, end)?;
+            self.call_errno(
+                store,
+                get_ctx,
+                self.path_readlink,
+                &[
+                    Val::I32(dir_fd as i32),
+                    Val::I32(path_off as i32),
+                    Val::I32(path.len() as i32),
+                    Val::I32(buf_off as i32),
+                    Val::I32(buf_len as i32),
+                    Val::I32(0),
+                ],
+            )?;
+            let used = self.read_u32(store, 0) as usize;
+            if used < buf_len || buf_len >= 65_536 {
+                let bytes = self.read_bytes(store, buf_off, used.min(buf_len))?;
+                return String::from_utf8(bytes).map_err(|_| Errno::Ilseq);
+            }
+            buf_len = (buf_len * 2).min(65_536);
+        }
+    }
+
+    fn path_symlink<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        old_path: &str,
+        dir_fd: u32,
+        new_path: &str,
+    ) -> std::result::Result<(), Errno> {
+        let old_off = 32u32;
+        self.write_bytes(store, old_off, old_path.as_bytes())?;
+        let new_off = old_off
+            .checked_add(old_path.len() as u32)
+            .and_then(|v| v.checked_add(16))
+            .ok_or(Errno::Overflow)?;
+        self.write_bytes(store, new_off, new_path.as_bytes())?;
+        self.call_errno(
+            store,
+            get_ctx,
+            self.path_symlink,
+            &[
+                Val::I32(old_off as i32),
+                Val::I32(old_path.len() as i32),
+                Val::I32(dir_fd as i32),
+                Val::I32(new_off as i32),
+                Val::I32(new_path.len() as i32),
+            ],
+        )
+    }
+
     fn fd_filestat_set_size<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
         size: u64,
     ) -> std::result::Result<(), Errno> {
@@ -1580,10 +3044,62 @@ impl P3BridgeHandles {
         )
     }
 
+    fn fd_filestat_set_times<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        fd: u32,
+        atim: u64,
+        mtim: u64,
+        fst_flags: u32,
+    ) -> std::result::Result<(), Errno> {
+        self.call_errno(
+            store,
+            get_ctx,
+            self.fd_filestat_set_times,
+            &[
+                Val::I32(fd as i32),
+                Val::I64(atim as i64),
+                Val::I64(mtim as i64),
+                Val::I32(fst_flags as i32),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn path_filestat_set_times<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
+        dir_fd: u32,
+        lookup_flags: u32,
+        path: &str,
+        atim: u64,
+        mtim: u64,
+        fst_flags: u32,
+    ) -> std::result::Result<(), Errno> {
+        let path_off = 32u32;
+        self.write_bytes(store, path_off, path.as_bytes())?;
+        self.call_errno(
+            store,
+            get_ctx,
+            self.path_filestat_set_times,
+            &[
+                Val::I32(dir_fd as i32),
+                Val::I32(lookup_flags as i32),
+                Val::I32(path_off as i32),
+                Val::I32(path.len() as i32),
+                Val::I64(atim as i64),
+                Val::I64(mtim as i64),
+                Val::I32(fst_flags as i32),
+            ],
+        )
+    }
+
     fn fd_sync<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
     ) -> std::result::Result<(), Errno> {
         self.call_errno(store, get_ctx, self.fd_sync, &[Val::I32(fd as i32)])
@@ -1592,7 +3108,7 @@ impl P3BridgeHandles {
     fn fd_datasync<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
+        get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
         fd: u32,
     ) -> std::result::Result<(), Errno> {
         self.call_errno(store, get_ctx, self.fd_datasync, &[Val::I32(fd as i32)])
@@ -1603,16 +3119,19 @@ impl P3BridgeHandles {
 // WASI 0.3 Shared Component Value Types & Error Conversions
 // -----------------------------------------------------------------------------
 
-fn datetime_type() -> ValType {
+fn instant_type() -> ValType {
     ValType::Record(vec![
-        ("seconds".into(), ValType::U64),
+        ("seconds".into(), ValType::S64),
         ("nanoseconds".into(), ValType::U32),
     ])
 }
 
-fn ns_to_datetime_val(ns: u64) -> ComponentVal {
+fn ns_to_instant_val(ns: u64) -> ComponentVal {
     ComponentVal::Record(vec![
-        ("seconds".into(), ComponentVal::U64(ns / 1_000_000_000)),
+        (
+            "seconds".into(),
+            ComponentVal::S64((ns / 1_000_000_000).min(i64::MAX as u64) as i64),
+        ),
         (
             "nanoseconds".into(),
             ComponentVal::U32((ns % 1_000_000_000) as u32),
@@ -1636,28 +3155,52 @@ fn errno_to_cli_error_val(errno: Errno) -> ComponentVal {
     }
 }
 
-fn descriptor_type_enum() -> ValType {
-    ValType::Enum(vec![
-        "unknown".into(),
-        "block-device".into(),
-        "character-device".into(),
-        "directory".into(),
-        "fifo".into(),
-        "symbolic-link".into(),
-        "regular-file".into(),
-        "socket".into(),
+fn descriptor_type_variant() -> ValType {
+    ValType::Variant(vec![
+        VariantCase {
+            name: "block-device".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "character-device".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "directory".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "fifo".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "symbolic-link".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "regular-file".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "socket".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "other".into(),
+            ty: Some(ValType::option(ValType::String)),
+        },
     ])
 }
 
 fn p1_filetype_to_val(ft: u8) -> ComponentVal {
     match ft {
-        1 => ComponentVal::enum_val(1, "block-device"),
-        2 => ComponentVal::enum_val(2, "character-device"),
-        3 => ComponentVal::enum_val(3, "directory"),
-        4 => ComponentVal::enum_val(6, "regular-file"),
-        5 | 6 => ComponentVal::enum_val(7, "socket"),
-        7 => ComponentVal::enum_val(5, "symbolic-link"),
-        _ => ComponentVal::enum_val(0, "unknown"),
+        1 => ComponentVal::variant(0, "block-device", None),
+        2 => ComponentVal::variant(1, "character-device", None),
+        3 => ComponentVal::variant(2, "directory", None),
+        4 => ComponentVal::variant(5, "regular-file", None),
+        5 | 6 => ComponentVal::variant(6, "socket", None),
+        7 => ComponentVal::variant(4, "symbolic-link", None),
+        _ => ComponentVal::variant(7, "other", Some(ComponentVal::none())),
     }
 }
 
@@ -1685,71 +3228,183 @@ fn open_flags_type() -> ValType {
     ])
 }
 
-fn fs_error_code_enum() -> ValType {
+fn advice_enum() -> ValType {
     ValType::Enum(vec![
-        "access".into(),
-        "would-block".into(),
-        "already".into(),
-        "bad-descriptor".into(),
-        "busy".into(),
-        "deadlock".into(),
-        "quota".into(),
-        "exist".into(),
-        "file-too-large".into(),
-        "illegal-byte-sequence".into(),
-        "in-progress".into(),
-        "interrupted".into(),
-        "invalid".into(),
-        "io".into(),
-        "is-directory".into(),
-        "loop".into(),
-        "too-many-links".into(),
-        "message-size".into(),
-        "name-too-long".into(),
-        "no-device".into(),
-        "no-entry".into(),
-        "no-lock".into(),
-        "insufficient-memory".into(),
-        "insufficient-space".into(),
-        "not-directory".into(),
-        "not-empty".into(),
-        "not-recoverable".into(),
-        "unsupported".into(),
-        "no-tty".into(),
-        "no-such-device".into(),
-        "overflow".into(),
-        "not-permitted".into(),
-        "pipe".into(),
-        "read-only".into(),
-        "invalid-seek".into(),
-        "text-file-busy".into(),
-        "cross-device".into(),
+        "normal".into(),
+        "sequential".into(),
+        "random".into(),
+        "will-need".into(),
+        "dont-need".into(),
+        "no-reuse".into(),
     ])
+}
+
+fn new_timestamp_type() -> ValType {
+    ValType::Variant(vec![
+        VariantCase {
+            name: "no-change".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "now".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "timestamp".into(),
+            ty: Some(instant_type()),
+        },
+    ])
+}
+
+fn metadata_hash_value_type() -> ValType {
+    ValType::Record(vec![
+        ("lower".into(), ValType::U64),
+        ("upper".into(), ValType::U64),
+    ])
+}
+
+fn parse_new_timestamp(
+    v: Option<&ComponentVal>,
+    is_mtime: bool,
+) -> Result<std::result::Result<(u64, u32), Errno>> {
+    let Some(ComponentVal::Variant {
+        discriminant,
+        payload,
+        ..
+    }) = v
+    else {
+        return Err(component_err(ComponentError::canon(
+            "expected new-timestamp variant",
+        )));
+    };
+    match discriminant {
+        0 => Ok(Ok((0, 0))),
+        1 => Ok(Ok((
+            0,
+            if is_mtime {
+                u32::from(fstflags::MTIM_NOW)
+            } else {
+                u32::from(fstflags::ATIM_NOW)
+            },
+        ))),
+        2 => {
+            let Some(ComponentVal::Record(fields)) = payload.as_deref() else {
+                return Err(component_err(ComponentError::canon(
+                    "expected instant record for new-timestamp::timestamp",
+                )));
+            };
+            let mut secs: Option<i64> = None;
+            let mut nanos: Option<u32> = None;
+            for (k, fv) in fields {
+                match (k.as_str(), fv) {
+                    ("seconds", ComponentVal::S64(s)) => secs = Some(*s),
+                    ("nanoseconds", ComponentVal::U32(n)) => nanos = Some(*n),
+                    _ => {}
+                }
+            }
+            let (Some(s), Some(n)) = (secs, nanos) else {
+                return Err(component_err(ComponentError::canon(
+                    "malformed instant record",
+                )));
+            };
+            if s < 0 || n >= 1_000_000_000 {
+                return Ok(Err(Errno::Inval));
+            }
+            let Some(total_ns) = (s as u64)
+                .checked_mul(1_000_000_000)
+                .and_then(|v| v.checked_add(u64::from(n)))
+            else {
+                return Ok(Err(Errno::Overflow));
+            };
+            let flag = if is_mtime {
+                u32::from(fstflags::MTIM)
+            } else {
+                u32::from(fstflags::ATIM)
+            };
+            Ok(Ok((total_ns, flag)))
+        }
+        _ => Err(component_err(ComponentError::canon(
+            "invalid new-timestamp discriminant",
+        ))),
+    }
+}
+
+fn fs_error_code_variant() -> ValType {
+    const UNIT_CASES: &[&str] = &[
+        "access",
+        "already",
+        "bad-descriptor",
+        "busy",
+        "deadlock",
+        "quota",
+        "exist",
+        "file-too-large",
+        "illegal-byte-sequence",
+        "in-progress",
+        "interrupted",
+        "invalid",
+        "io",
+        "is-directory",
+        "loop",
+        "too-many-links",
+        "message-size",
+        "name-too-long",
+        "no-device",
+        "no-entry",
+        "no-lock",
+        "insufficient-memory",
+        "insufficient-space",
+        "not-directory",
+        "not-empty",
+        "not-recoverable",
+        "unsupported",
+        "no-tty",
+        "no-such-device",
+        "overflow",
+        "not-permitted",
+        "pipe",
+        "read-only",
+        "invalid-seek",
+        "text-file-busy",
+        "cross-device",
+    ];
+    let mut cases: Vec<VariantCase> = UNIT_CASES
+        .iter()
+        .map(|&name| VariantCase {
+            name: name.into(),
+            ty: None,
+        })
+        .collect();
+    cases.push(VariantCase {
+        name: "other".into(),
+        ty: Some(ValType::option(ValType::String)),
+    });
+    ValType::Variant(cases)
 }
 
 fn descriptor_stat_type() -> ValType {
     ValType::Record(vec![
-        ("type".into(), descriptor_type_enum()),
+        ("type".into(), descriptor_type_variant()),
         ("link-count".into(), ValType::U64),
         ("size".into(), ValType::U64),
         (
             "data-access-timestamp".into(),
-            ValType::option(datetime_type()),
+            ValType::option(instant_type()),
         ),
         (
             "data-modification-timestamp".into(),
-            ValType::option(datetime_type()),
+            ValType::option(instant_type()),
         ),
         (
             "status-change-timestamp".into(),
-            ValType::option(datetime_type()),
+            ValType::option(instant_type()),
         ),
     ])
 }
 
 fn directory_entry_type() -> ValType {
     ValType::Record(vec![
-        ("type".into(), descriptor_type_enum()),
+        ("type".into(), descriptor_type_variant()),
         ("name".into(), ValType::String),
     ])
 }
@@ -1759,7 +3414,7 @@ fn filestat_to_val(info: P3FileStatInfo) -> ComponentVal {
         if ns == 0 {
             ComponentVal::none()
         } else {
-            ComponentVal::some(ns_to_datetime_val(ns))
+            ComponentVal::some(ns_to_instant_val(ns))
         }
     };
     ComponentVal::Record(vec![
@@ -1818,46 +3473,54 @@ fn errno_from_raw(code: u16) -> Errno {
 }
 
 fn errno_to_fs_error_val(errno: Errno) -> ComponentVal {
+    if matches!(errno, Errno::Again) {
+        return ComponentVal::variant(
+            36,
+            "other",
+            Some(ComponentVal::some(ComponentVal::String(
+                "would-block".into(),
+            ))),
+        );
+    }
     let (disc, name) = match errno {
         Errno::Acces | Errno::NotCapable => (0, "access"),
-        Errno::Again => (1, "would-block"),
-        Errno::Already => (2, "already"),
-        Errno::Badf => (3, "bad-descriptor"),
-        Errno::Busy => (4, "busy"),
-        Errno::Deadlk => (5, "deadlock"),
-        Errno::Dquot => (6, "quota"),
-        Errno::Exist => (7, "exist"),
-        Errno::FBig => (8, "file-too-large"),
-        Errno::Ilseq => (9, "illegal-byte-sequence"),
-        Errno::InProgress => (10, "in-progress"),
-        Errno::Intr => (11, "interrupted"),
-        Errno::Inval => (12, "invalid"),
-        Errno::IsDir => (14, "is-directory"),
-        Errno::Loop => (15, "loop"),
-        Errno::MLink => (16, "too-many-links"),
-        Errno::MsgSize => (17, "message-size"),
-        Errno::NameTooLong => (18, "name-too-long"),
-        Errno::NoDev => (19, "no-device"),
-        Errno::NoEnt => (20, "no-entry"),
-        Errno::NoLck => (21, "no-lock"),
-        Errno::NoMem => (22, "insufficient-memory"),
-        Errno::NoSpc => (23, "insufficient-space"),
-        Errno::NotDir => (24, "not-directory"),
-        Errno::NotEmpty => (25, "not-empty"),
-        Errno::NotRecoverable => (26, "not-recoverable"),
-        Errno::NotSup | Errno::NoSys => (27, "unsupported"),
-        Errno::Notty => (28, "no-tty"),
-        Errno::Nxio => (29, "no-such-device"),
-        Errno::Overflow => (30, "overflow"),
-        Errno::Perm => (31, "not-permitted"),
-        Errno::Pipe => (32, "pipe"),
-        Errno::Rofs => (33, "read-only"),
-        Errno::SPipe => (34, "invalid-seek"),
-        Errno::TxtBsy => (35, "text-file-busy"),
-        Errno::Xdev => (36, "cross-device"),
-        _ => (13, "io"),
+        Errno::Already => (1, "already"),
+        Errno::Badf => (2, "bad-descriptor"),
+        Errno::Busy => (3, "busy"),
+        Errno::Deadlk => (4, "deadlock"),
+        Errno::Dquot => (5, "quota"),
+        Errno::Exist => (6, "exist"),
+        Errno::FBig => (7, "file-too-large"),
+        Errno::Ilseq => (8, "illegal-byte-sequence"),
+        Errno::InProgress => (9, "in-progress"),
+        Errno::Intr => (10, "interrupted"),
+        Errno::Inval => (11, "invalid"),
+        Errno::IsDir => (13, "is-directory"),
+        Errno::Loop => (14, "loop"),
+        Errno::MLink => (15, "too-many-links"),
+        Errno::MsgSize => (16, "message-size"),
+        Errno::NameTooLong => (17, "name-too-long"),
+        Errno::NoDev => (18, "no-device"),
+        Errno::NoEnt => (19, "no-entry"),
+        Errno::NoLck => (20, "no-lock"),
+        Errno::NoMem => (21, "insufficient-memory"),
+        Errno::NoSpc => (22, "insufficient-space"),
+        Errno::NotDir => (23, "not-directory"),
+        Errno::NotEmpty => (24, "not-empty"),
+        Errno::NotRecoverable => (25, "not-recoverable"),
+        Errno::NotSup | Errno::NoSys => (26, "unsupported"),
+        Errno::Notty => (27, "no-tty"),
+        Errno::Nxio => (28, "no-such-device"),
+        Errno::Overflow => (29, "overflow"),
+        Errno::Perm => (30, "not-permitted"),
+        Errno::Pipe => (31, "pipe"),
+        Errno::Rofs => (32, "read-only"),
+        Errno::SPipe => (33, "invalid-seek"),
+        Errno::TxtBsy => (34, "text-file-busy"),
+        Errno::Xdev => (35, "cross-device"),
+        _ => (12, "io"),
     };
-    ComponentVal::enum_val(disc, name)
+    ComponentVal::variant(disc, name, None)
 }
 
 fn flags_word(v: Option<&ComponentVal>) -> Result<u32> {
@@ -1866,6 +3529,24 @@ fn flags_word(v: Option<&ComponentVal>) -> Result<u32> {
         _ => Err(component_err(ComponentError::canon(
             "expected flags argument",
         ))),
+    }
+}
+
+fn expect_bool(v: Option<&ComponentVal>, name: &str) -> Result<bool> {
+    match v {
+        Some(ComponentVal::Bool(b)) => Ok(*b),
+        _ => Err(component_err(ComponentError::canon(format!(
+            "expected bool argument '{name}'"
+        )))),
+    }
+}
+
+fn expect_u32(v: Option<&ComponentVal>, name: &str) -> Result<u32> {
+    match v {
+        Some(ComponentVal::U32(n)) => Ok(*n),
+        _ => Err(component_err(ComponentError::canon(format!(
+            "expected u32 argument '{name}'"
+        )))),
     }
 }
 
@@ -1966,13 +3647,13 @@ fn ensure_insecure_seed<T: 'static>(
     store: &mut StoreContextMut<'_, T>,
     resources: &Arc<Mutex<ResourceTable>>,
 ) -> Result<((u64, u64), Arc<P3InsecureRandomState>)> {
-    let (handles, state) = factory.entry_for(store, resources)?;
+    let (handles, state, _) = factory.entry_for(store, resources)?;
     if let Ok(guard) = state.seeded.lock()
         && let Some(seed) = *guard
     {
         return Ok((seed, Arc::clone(&state)));
     }
-    let raw = handles.random_bytes(store, &factory.get_ctx, 16)?;
+    let raw = handles.random_bytes(store, factory.get_ctx.as_ref(), 16)?;
     let s0 = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
     let s1 = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
     let mut guard = state
@@ -2027,48 +3708,179 @@ impl P3IpAddressFamily {
     }
 }
 
-fn net_error_to_val(code: NetErrorCode) -> ComponentVal {
-    let name = match code {
-        NetErrorCode::Unknown => "unknown",
-        NetErrorCode::AccessDenied => "access-denied",
-        NetErrorCode::NotSupported => "not-supported",
-        NetErrorCode::InvalidArgument => "invalid-argument",
-        NetErrorCode::OutOfMemory => "out-of-memory",
-        NetErrorCode::Timeout => "timeout",
-        NetErrorCode::ConcurrencyConflict => "concurrency-conflict",
-        NetErrorCode::NotInProgress => "not-in-progress",
-        NetErrorCode::WouldBlock => "would-block",
-        NetErrorCode::InvalidState => "invalid-state",
-        NetErrorCode::NewSocketLimit => "new-socket-limit",
-        NetErrorCode::AddressNotBindable => "address-not-bindable",
-        NetErrorCode::AddressInUse => "address-in-use",
-        NetErrorCode::RemoteUnreachable => "remote-unreachable",
-        NetErrorCode::ConnectionRefused => "connection-refused",
-        NetErrorCode::ConnectionReset => "connection-reset",
-        NetErrorCode::ConnectionAborted => "connection-aborted",
-        NetErrorCode::DatagramTooLarge => "datagram-too-large",
-        NetErrorCode::NameUnresolvable => "name-unresolvable",
-        NetErrorCode::TemporaryResolverFailure => "temporary-resolver-failure",
-        NetErrorCode::PermanentResolverFailure => "permanent-resolver-failure",
-    };
-    ComponentVal::enum_val(code as u32, name)
+/// Official `wasi:sockets/types@0.3.0::error-code` variant cases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum P3SocketErrorCode {
+    AccessDenied,
+    NotSupported,
+    InvalidArgument,
+    OutOfMemory,
+    Timeout,
+    InvalidState,
+    AddressNotBindable,
+    AddressInUse,
+    RemoteUnreachable,
+    ConnectionRefused,
+    ConnectionBroken,
+    ConnectionReset,
+    ConnectionAborted,
+    DatagramTooLarge,
+    Other(Option<String>),
 }
 
-fn io_err_to_net_error(err: &io::Error) -> NetErrorCode {
-    match err.kind() {
-        io::ErrorKind::PermissionDenied => NetErrorCode::AccessDenied,
-        io::ErrorKind::AddrInUse => NetErrorCode::AddressInUse,
-        io::ErrorKind::AddrNotAvailable => NetErrorCode::AddressNotBindable,
-        io::ErrorKind::ConnectionRefused => NetErrorCode::ConnectionRefused,
-        io::ErrorKind::ConnectionReset => NetErrorCode::ConnectionReset,
-        io::ErrorKind::ConnectionAborted => NetErrorCode::ConnectionAborted,
-        io::ErrorKind::WouldBlock => NetErrorCode::WouldBlock,
-        io::ErrorKind::TimedOut => NetErrorCode::Timeout,
-        io::ErrorKind::InvalidInput => NetErrorCode::InvalidArgument,
-        io::ErrorKind::Unsupported => NetErrorCode::NotSupported,
-        io::ErrorKind::OutOfMemory => NetErrorCode::OutOfMemory,
-        _ => NetErrorCode::Unknown,
+impl P3SocketErrorCode {
+    fn to_val(&self) -> ComponentVal {
+        match self {
+            Self::AccessDenied => ComponentVal::variant(0, "access-denied", None),
+            Self::NotSupported => ComponentVal::variant(1, "not-supported", None),
+            Self::InvalidArgument => ComponentVal::variant(2, "invalid-argument", None),
+            Self::OutOfMemory => ComponentVal::variant(3, "out-of-memory", None),
+            Self::Timeout => ComponentVal::variant(4, "timeout", None),
+            Self::InvalidState => ComponentVal::variant(5, "invalid-state", None),
+            Self::AddressNotBindable => ComponentVal::variant(6, "address-not-bindable", None),
+            Self::AddressInUse => ComponentVal::variant(7, "address-in-use", None),
+            Self::RemoteUnreachable => ComponentVal::variant(8, "remote-unreachable", None),
+            Self::ConnectionRefused => ComponentVal::variant(9, "connection-refused", None),
+            Self::ConnectionBroken => ComponentVal::variant(10, "connection-broken", None),
+            Self::ConnectionReset => ComponentVal::variant(11, "connection-reset", None),
+            Self::ConnectionAborted => ComponentVal::variant(12, "connection-aborted", None),
+            Self::DatagramTooLarge => ComponentVal::variant(13, "datagram-too-large", None),
+            Self::Other(msg) => ComponentVal::variant(
+                14,
+                "other",
+                Some(match msg {
+                    Some(s) => ComponentVal::some(ComponentVal::String(s.clone())),
+                    None => ComponentVal::none(),
+                }),
+            ),
+        }
     }
+}
+
+fn p3_socket_error_type() -> ValType {
+    const UNIT_CASES: &[&str] = &[
+        "access-denied",
+        "not-supported",
+        "invalid-argument",
+        "out-of-memory",
+        "timeout",
+        "invalid-state",
+        "address-not-bindable",
+        "address-in-use",
+        "remote-unreachable",
+        "connection-refused",
+        "connection-broken",
+        "connection-reset",
+        "connection-aborted",
+        "datagram-too-large",
+    ];
+    let mut cases: Vec<VariantCase> = UNIT_CASES
+        .iter()
+        .map(|&name| VariantCase {
+            name: name.into(),
+            ty: None,
+        })
+        .collect();
+    cases.push(VariantCase {
+        name: "other".into(),
+        ty: Some(ValType::option(ValType::String)),
+    });
+    ValType::Variant(cases)
+}
+
+fn io_err_to_p3_socket_error(err: &io::Error) -> P3SocketErrorCode {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => P3SocketErrorCode::AccessDenied,
+        io::ErrorKind::AddrInUse => P3SocketErrorCode::AddressInUse,
+        io::ErrorKind::AddrNotAvailable => P3SocketErrorCode::AddressNotBindable,
+        io::ErrorKind::ConnectionRefused => P3SocketErrorCode::ConnectionRefused,
+        io::ErrorKind::BrokenPipe => P3SocketErrorCode::ConnectionBroken,
+        io::ErrorKind::ConnectionReset => P3SocketErrorCode::ConnectionReset,
+        io::ErrorKind::ConnectionAborted => P3SocketErrorCode::ConnectionAborted,
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown => P3SocketErrorCode::RemoteUnreachable,
+        io::ErrorKind::TimedOut => P3SocketErrorCode::Timeout,
+        io::ErrorKind::InvalidInput => P3SocketErrorCode::InvalidArgument,
+        io::ErrorKind::Unsupported => P3SocketErrorCode::NotSupported,
+        io::ErrorKind::OutOfMemory => P3SocketErrorCode::OutOfMemory,
+        _ => {
+            // Detect EMSGSIZE across platforms without unsafe code.
+            #[cfg(target_os = "linux")]
+            if err.raw_os_error() == Some(90) {
+                return P3SocketErrorCode::DatagramTooLarge;
+            }
+            #[cfg(target_os = "macos")]
+            if err.raw_os_error() == Some(40) {
+                return P3SocketErrorCode::DatagramTooLarge;
+            }
+            #[cfg(windows)]
+            if err.raw_os_error() == Some(10040) {
+                return P3SocketErrorCode::DatagramTooLarge;
+            }
+            P3SocketErrorCode::Other(Some(err.to_string()))
+        }
+    }
+}
+
+/// Official `wasi:sockets/ip-name-lookup@0.3.0::error-code` variant cases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum P3DnsErrorCode {
+    AccessDenied,
+    InvalidArgument,
+    NameUnresolvable,
+    #[allow(dead_code)]
+    TemporaryResolverFailure,
+    #[allow(dead_code)]
+    PermanentResolverFailure,
+    #[allow(dead_code)]
+    Other(Option<String>),
+}
+
+impl P3DnsErrorCode {
+    fn to_val(&self) -> ComponentVal {
+        match self {
+            Self::AccessDenied => ComponentVal::variant(0, "access-denied", None),
+            Self::InvalidArgument => ComponentVal::variant(1, "invalid-argument", None),
+            Self::NameUnresolvable => ComponentVal::variant(2, "name-unresolvable", None),
+            Self::TemporaryResolverFailure => {
+                ComponentVal::variant(3, "temporary-resolver-failure", None)
+            }
+            Self::PermanentResolverFailure => {
+                ComponentVal::variant(4, "permanent-resolver-failure", None)
+            }
+            Self::Other(msg) => ComponentVal::variant(
+                5,
+                "other",
+                Some(match msg {
+                    Some(s) => ComponentVal::some(ComponentVal::String(s.clone())),
+                    None => ComponentVal::none(),
+                }),
+            ),
+        }
+    }
+}
+
+fn p3_dns_error_type() -> ValType {
+    const UNIT_CASES: &[&str] = &[
+        "access-denied",
+        "invalid-argument",
+        "name-unresolvable",
+        "temporary-resolver-failure",
+        "permanent-resolver-failure",
+    ];
+    let mut cases: Vec<VariantCase> = UNIT_CASES
+        .iter()
+        .map(|&name| VariantCase {
+            name: name.into(),
+            ty: None,
+        })
+        .collect();
+    cases.push(VariantCase {
+        name: "other".into(),
+        ty: Some(ValType::option(ValType::String)),
+    });
+    ValType::Variant(cases)
 }
 
 fn ip_address_family_type() -> ValType {
@@ -2132,10 +3944,6 @@ fn ip_socket_address_type() -> ValType {
             ty: Some(ipv6_socket_address_type()),
         },
     ])
-}
-
-fn shutdown_type_enum() -> ValType {
-    ValType::Enum(vec!["receive".into(), "send".into(), "both".into()])
 }
 
 fn ip_addr_to_val(ip: IpAddr) -> ComponentVal {
@@ -2287,11 +4095,36 @@ fn val_to_socket_addr(v: Option<&ComponentVal>) -> Result<SocketAddr> {
     }
 }
 
+/// Chooses an implicit bind address matching `family` and permitted by `policy` (preferring
+/// `0.0.0.0:0` / `[::]:0`, falling back to `127.0.0.1:0` / `[::1]:0` under `AllowLoopbackOnly`).
+fn implicit_bind_addr_for_policy(
+    family: P3IpAddressFamily,
+    policy: &WasiNetPolicy,
+) -> std::result::Result<SocketAddr, P3SocketErrorCode> {
+    let (unspec, loopback) = match family {
+        P3IpAddressFamily::Ipv4 => (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ),
+        P3IpAddressFamily::Ipv6 => (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ),
+    };
+    if policy.permits_socket_addr(unspec) {
+        Ok(unspec)
+    } else if policy.permits_socket_addr(loopback) {
+        Ok(loopback)
+    } else {
+        Err(P3SocketErrorCode::AccessDenied)
+    }
+}
+
 /// Cooperative async TCP connect future waking the active [`crate::AsyncComponentRuntime`]
 /// without blocking the reactor thread.
 struct AsyncTcpConnectFuture {
     done: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<std::result::Result<TcpStream, NetErrorCode>>>>,
+    result: Arc<Mutex<Option<std::result::Result<TcpStream, P3SocketErrorCode>>>>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
 }
 
@@ -2308,9 +4141,9 @@ impl AsyncTcpConnectFuture {
             let outcome = match TcpStream::connect_timeout(&addr, timeout) {
                 Ok(stream) => match stream.set_nonblocking(true) {
                     Ok(()) => Ok(stream),
-                    Err(e) => Err(io_err_to_net_error(&e)),
+                    Err(e) => Err(io_err_to_p3_socket_error(&e)),
                 },
-                Err(e) => Err(io_err_to_net_error(&e)),
+                Err(e) => Err(io_err_to_p3_socket_error(&e)),
             };
             {
                 let mut guard = r.lock().unwrap_or_else(|e| e.into_inner());
@@ -2331,7 +4164,7 @@ impl AsyncTcpConnectFuture {
 }
 
 impl Future for AsyncTcpConnectFuture {
-    type Output = std::result::Result<TcpStream, NetErrorCode>;
+    type Output = std::result::Result<TcpStream, P3SocketErrorCode>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done.load(Ordering::Acquire) {
@@ -2379,7 +4212,7 @@ impl<'a> AsyncTcpWriteAllFuture<'a> {
 }
 
 impl Future for AsyncTcpWriteAllFuture<'_> {
-    type Output = std::result::Result<(), NetErrorCode>;
+    type Output = std::result::Result<(), P3SocketErrorCode>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -2389,14 +4222,14 @@ impl Future for AsyncTcpWriteAllFuture<'_> {
             {
                 this.io_guard = None;
                 this.timer.cancel();
-                return Poll::Ready(Err(NetErrorCode::Timeout));
+                return Poll::Ready(Err(P3SocketErrorCode::Timeout));
             }
             let mut s_ref = this.stream;
             match s_ref.write(&this.data[this.pos..]) {
                 Ok(0) => {
                     this.io_guard = None;
                     this.timer.cancel();
-                    return Poll::Ready(Err(NetErrorCode::ConnectionReset));
+                    return Poll::Ready(Err(P3SocketErrorCode::ConnectionBroken));
                 }
                 Ok(n) => {
                     this.pos += n;
@@ -2421,7 +4254,7 @@ impl Future for AsyncTcpWriteAllFuture<'_> {
                 Err(e) => {
                     this.io_guard = None;
                     this.timer.cancel();
-                    return Poll::Ready(Err(io_err_to_net_error(&e)));
+                    return Poll::Ready(Err(io_err_to_p3_socket_error(&e)));
                 }
             }
         }
@@ -2503,47 +4336,237 @@ impl Future for AsyncTcpReadOnceFuture<'_> {
     }
 }
 
+/// Cooperative nonblocking `UdpSocket` send future multiplexed directly on [`OsReactor`].
+struct AsyncUdpSendFuture<'a> {
+    socket: &'a UdpSocket,
+    data: &'a [u8],
+    target: Option<SocketAddr>,
+    deadline: Option<Instant>,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl<'a> AsyncUdpSendFuture<'a> {
+    fn new(
+        socket: &'a UdpSocket,
+        data: &'a [u8],
+        target: Option<SocketAddr>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            socket,
+            data,
+            target,
+            deadline,
+            io_guard: None,
+            timer: TimerRegistration::new(),
+        }
+    }
+}
+
+impl Future for AsyncUdpSendFuture<'_> {
+    type Output = std::result::Result<(), P3SocketErrorCode>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            if let Some(dl) = this.deadline
+                && Instant::now() >= dl
+            {
+                this.io_guard = None;
+                this.timer.cancel();
+                return Poll::Ready(Err(P3SocketErrorCode::Timeout));
+            }
+            let res = match this.target {
+                Some(addr) => this.socket.send_to(this.data, addr),
+                None => this.socket.send(this.data),
+            };
+            match res {
+                Ok(_) => {
+                    this.io_guard = None;
+                    this.timer.cancel();
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    this.io_guard = None;
+                    if let Some(Ok(guard)) =
+                        register_current_udp_socket(this.socket, ReactorInterest::WRITABLE, cx)
+                    {
+                        this.io_guard = Some(guard);
+                        if let Some(dl) = this.deadline {
+                            this.timer.arm(cx, dl);
+                        }
+                    } else {
+                        let next_wake = Instant::now() + Duration::from_millis(2);
+                        let arm_at = this.deadline.map_or(next_wake, |dl| dl.min(next_wake));
+                        this.timer.arm(cx, arm_at);
+                    }
+                    return Poll::Pending;
+                }
+                Err(e) => {
+                    this.io_guard = None;
+                    this.timer.cancel();
+                    return Poll::Ready(Err(io_err_to_p3_socket_error(&e)));
+                }
+            }
+        }
+    }
+}
+
+/// Cooperative nonblocking `UdpSocket` receive future multiplexed directly on [`OsReactor`].
+struct AsyncUdpRecvFuture<'a> {
+    socket: &'a UdpSocket,
+    connected_remote: Option<SocketAddr>,
+    deadline: Option<Instant>,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl<'a> AsyncUdpRecvFuture<'a> {
+    fn new(
+        socket: &'a UdpSocket,
+        connected_remote: Option<SocketAddr>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            socket,
+            connected_remote,
+            deadline,
+            io_guard: None,
+            timer: TimerRegistration::new(),
+        }
+    }
+}
+
+impl Future for AsyncUdpRecvFuture<'_> {
+    type Output = std::result::Result<(Vec<u8>, SocketAddr), P3SocketErrorCode>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+        loop {
+            if let Some(dl) = this.deadline
+                && Instant::now() >= dl
+            {
+                this.io_guard = None;
+                this.timer.cancel();
+                return Poll::Ready(Err(P3SocketErrorCode::Timeout));
+            }
+            let res = if let Some(remote) = this.connected_remote {
+                this.socket.recv(&mut buf).map(|n| (n, remote))
+            } else {
+                this.socket.recv_from(&mut buf)
+            };
+            match res {
+                Ok((n, peer)) => {
+                    this.io_guard = None;
+                    this.timer.cancel();
+                    buf.truncate(n);
+                    return Poll::Ready(Ok((buf, peer)));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    this.io_guard = None;
+                    if let Some(Ok(guard)) =
+                        register_current_udp_socket(this.socket, ReactorInterest::READABLE, cx)
+                    {
+                        this.io_guard = Some(guard);
+                        if let Some(dl) = this.deadline {
+                            this.timer.arm(cx, dl);
+                        }
+                    } else {
+                        let next_wake = Instant::now() + Duration::from_millis(2);
+                        let arm_at = this.deadline.map_or(next_wake, |dl| dl.min(next_wake));
+                        this.timer.arm(cx, arm_at);
+                    }
+                    return Poll::Pending;
+                }
+                Err(e) => {
+                    this.io_guard = None;
+                    this.timer.cancel();
+                    return Poll::Ready(Err(io_err_to_p3_socket_error(&e)));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct P3TcpSocketOptions {
+    listen_backlog: u64,
+    keep_alive_enabled: bool,
+    keep_alive_idle_ns: u64,
+    keep_alive_interval_ns: u64,
+    keep_alive_count: u32,
+    hop_limit: u8,
+    recv_buf_size: u64,
+    send_buf_size: u64,
+}
+
+impl Default for P3TcpSocketOptions {
+    fn default() -> Self {
+        Self {
+            listen_backlog: 128,
+            keep_alive_enabled: false,
+            keep_alive_idle_ns: 7_200_000_000_000,
+            keep_alive_interval_ns: 75_000_000_000,
+            keep_alive_count: 9,
+            hop_limit: 64,
+            recv_buf_size: 65_536,
+            send_buf_size: 65_536,
+        }
+    }
+}
+
 enum P3TcpState {
     Unbound,
     Bound(TcpListener),
     Listening {
-        listener: TcpListener,
-        stop: Arc<AtomicBool>,
+        listener: Arc<TcpListener>,
     },
     Connecting,
     Connected {
         stream: Arc<TcpStream>,
+        sending: bool,
         receiving: bool,
-        rx_stop: Option<Arc<AtomicBool>>,
     },
     Closed,
 }
 
+/// Shared TCP socket state. Per WASI 0.3.0 shared-ownership semantics, dropping the `tcp-socket`
+/// resource handle does NOT stop derived `listen`/`send`/`receive` pumps; each derived pump holds
+/// an `Arc` to the OS socket and `slot` and stops only when its own stream closes.
 struct P3TcpSocketInner {
     family: P3IpAddressFamily,
     state: P3TcpState,
-    _slot: SocketSlotGuard,
+    opts: P3TcpSocketOptions,
+    slot: Arc<SocketSlotGuard>,
 }
 
 struct P3TcpSocket {
     inner: Arc<Mutex<P3TcpSocketInner>>,
 }
 
-impl Drop for P3TcpSocketInner {
-    fn drop(&mut self) {
-        match &self.state {
-            P3TcpState::Listening { stop, .. } => {
-                stop.store(true, Ordering::Release);
-            }
-            P3TcpState::Connected {
-                rx_stop: Some(stop),
-                ..
-            } => {
-                stop.store(true, Ordering::Release);
-            }
-            _ => {}
-        }
-    }
+enum P3UdpState {
+    Unbound,
+    Bound {
+        socket: Arc<UdpSocket>,
+        remote: Option<SocketAddr>,
+    },
+}
+
+struct P3UdpSocketInner {
+    family: P3IpAddressFamily,
+    state: P3UdpState,
+    unicast_hop_limit: u8,
+    recv_buf_size: u64,
+    send_buf_size: u64,
+    _slot: SocketSlotGuard,
+}
+
+struct P3UdpSocket {
+    inner: Arc<Mutex<P3UdpSocketInner>>,
 }
 
 struct ReactorWakerAdapter(wtime_wasi_host::ReactorWaker);
@@ -2558,116 +4581,188 @@ impl Wake for ReactorWakerAdapter {
     }
 }
 
-/// Pumps incoming bytes from a nonblocking `TcpStream` into a WASI 0.3 `stream<u8>` + completion
-/// `future<result<_, error-code>>` driven by [`OsReactor`].
+/// Pumps incoming bytes from a nonblocking `TcpStream` into a WASI 0.3 `stream<u8>` + reserved
+/// completion `future<result<_, error-code>>` driven by [`OsReactor`].
+///
+/// Preserves every byte under buffer pressure by pausing socket reads while `pending` is non-empty
+/// or a write is in flight, registering at most one waitable-set waker and one buffer waker at a
+/// time, waking immediately when the reader endpoint closes (issuing `Shutdown::Read`), and
+/// keeping `stream` + `_slot` alive independently of the parent `tcp-socket` handle.
 fn spawn_tcp_rx_pump(
     stream: Arc<TcpStream>,
+    _slot: Arc<SocketSlotGuard>,
     async_state: Arc<Mutex<AsyncStateTable>>,
     stream_w: u32,
     fut_w: u32,
-    stop: Arc<AtomicBool>,
+    initial: Vec<u8>,
 ) {
-    let weak_table = Arc::downgrade(&async_state);
-    thread::spawn(move || {
-        let reactor = OsReactor::new().ok();
-        let reactor_waker = reactor
-            .as_ref()
-            .map(|r| Waker::from(Arc::new(ReactorWakerAdapter(r.waker()))));
-        let token = ReactorToken(1);
-        if let Some(r) = &reactor {
-            let _ = r.register_tcp_stream(&stream, token, ReactorInterest::READABLE);
+    let reactor = OsReactor::new().ok();
+    let notify = CondvarWaker::new();
+    let wake_waker = reactor.as_ref().map_or_else(
+        || Waker::from(Arc::clone(&notify)),
+        |r| Waker::from(Arc::new(ReactorWakerAdapter(r.waker()))),
+    );
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    {
+        let closed_flag = Arc::clone(&reader_closed);
+        let stream_for_drop = Arc::clone(&stream);
+        let wake_for_drop = wake_waker.clone();
+        let notify_for_drop = Arc::clone(&notify);
+        if let Ok(mut guard) = async_state.lock() {
+            if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                closed_flag.store(true, Ordering::Release);
+            } else {
+                let _ = guard.stream_set_on_readable_drop(stream_w, move |_| {
+                    closed_flag.store(true, Ordering::Release);
+                    let _ = stream_for_drop.shutdown(Shutdown::Read);
+                    wake_for_drop.wake_by_ref();
+                    notify_for_drop.wake_by_ref();
+                });
+            }
         }
+    }
 
+    let weak_table = Arc::downgrade(&async_state);
+    drop(async_state);
+    thread::spawn(move || {
+        let _keep_slot_alive = _slot;
+
+        let token = ReactorToken(1);
+        let mut socket_registered = false;
         let mut events: Vec<ReactorEvent> = Vec::with_capacity(8);
         let mut buf = [0u8; 8192];
-        let mut pending: VecDeque<u8> = VecDeque::new();
+        let mut pending: VecDeque<u8> = VecDeque::from(initial);
         let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut buf_waker_tok: Option<u64> = None;
+        let mut pending_write = false;
         let mut completion: ComponentVal = ComponentVal::ok(None);
 
         'pump: loop {
-            if stop.load(Ordering::Acquire) {
+            if reader_closed.load(Ordering::Acquire) {
                 break;
             }
             let Some(table) = weak_table.upgrade() else {
                 return;
             };
 
-            // 1) Flush any buffered bytes into `stream_w`.
-            if !pending.is_empty() {
-                let mut blocked_on_guest = false;
+            // 1) Drain any in-flight write or buffered `pending` bytes before reading more from OS.
+            if pending_write || !pending.is_empty() {
+                if socket_registered && let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                    socket_registered = false;
+                }
+                let mut wait_for_guest = false;
                 {
                     let Ok(mut guard) = table.lock() else {
                         return;
                     };
-                    let free = guard
-                        .max_buffered_items()
-                        .saturating_sub(guard.buffered_items());
-                    let take_n = pending.len().min(STREAM_CHUNK_ITEMS).min(free);
-                    if take_n > 0 {
-                        let chunk: Vec<ComponentVal> =
-                            pending.drain(..take_n).map(ComponentVal::U8).collect();
-                        match guard.stream_write(stream_w, chunk) {
-                            Ok(code) if AsyncResultCode::is_blocked(code) => {
-                                blocked_on_guest = true;
-                            }
-                            Ok(code) => {
-                                let status = AsyncResultCode::status(code);
-                                if status == AsyncResultCode::DROPPED
-                                    || status == AsyncResultCode::CANCELLED
-                                {
-                                    break 'pump;
-                                }
-                            }
-                            Err(_) => break 'pump,
-                        }
-                    } else {
-                        blocked_on_guest = true;
+                    if let (Some(s), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                        guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, s, tok);
                     }
-                    if blocked_on_guest && let Some(w) = &reactor_waker {
-                        let set = match set_opt {
-                            Some(s) => Some(s),
-                            None => guard.waitable_set_new().ok().and_then(|s| {
-                                if guard.waitable_join(stream_w, s).is_ok() {
-                                    set_opt = Some(s);
-                                    Some(s)
-                                } else {
-                                    let _ = guard.waitable_set_drop(s);
-                                    None
+                    if let Some(tok) = buf_waker_tok.take() {
+                        guard.unregister_buffer_waker(tok);
+                    }
+                    if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                        break 'pump;
+                    }
+
+                    if pending_write {
+                        if let Some(s) = set_opt
+                            && let Ok(Some(ev)) = guard.waitable_set_poll(s)
+                            && ev.code == AsyncEventCode::StreamWrite
+                        {
+                            pending_write = false;
+                            let status = AsyncResultCode::status(ev.payload);
+                            if status == AsyncResultCode::DROPPED
+                                || status == AsyncResultCode::CANCELLED
+                            {
+                                break 'pump;
+                            }
+                        } else {
+                            if let Some(s) = set_opt {
+                                ws_waker_tok = guard
+                                    .register_waitable_set_waker_in(
+                                        HOST_ASYNC_INSTANCE_ID,
+                                        s,
+                                        wake_waker.clone(),
+                                    )
+                                    .ok();
+                            }
+                            wait_for_guest = true;
+                        }
+                    }
+
+                    if !pending_write && !pending.is_empty() {
+                        let free = guard
+                            .max_buffered_items()
+                            .saturating_sub(guard.buffered_items());
+                        let take_n = pending.len().min(STREAM_CHUNK_ITEMS).min(free);
+                        if take_n > 0 {
+                            let chunk: Vec<ComponentVal> = pending
+                                .iter()
+                                .take(take_n)
+                                .copied()
+                                .map(ComponentVal::U8)
+                                .collect();
+                            match guard.stream_write(stream_w, chunk) {
+                                Ok(code) if AsyncResultCode::is_blocked(code) => {
+                                    // Because `take_n <= free`, all `take_n` items are staged.
+                                    pending.drain(..take_n);
+                                    pending_write = true;
+                                    wait_for_guest = true;
+                                    let set = match set_opt {
+                                        Some(s) => Some(s),
+                                        None => guard.waitable_set_new().ok().and_then(|s| {
+                                            if guard.waitable_join(stream_w, s).is_ok() {
+                                                set_opt = Some(s);
+                                                Some(s)
+                                            } else {
+                                                let _ = guard.waitable_set_drop(s);
+                                                None
+                                            }
+                                        }),
+                                    };
+                                    if let Some(s) = set {
+                                        ws_waker_tok = guard
+                                            .register_waitable_set_waker_in(
+                                                HOST_ASYNC_INSTANCE_ID,
+                                                s,
+                                                wake_waker.clone(),
+                                            )
+                                            .ok();
+                                    }
                                 }
-                            }),
-                        };
-                        if let Some(s) = set {
-                            let _ = guard.register_waitable_set_waker_in(
-                                HOST_ASYNC_INSTANCE_ID,
-                                s,
-                                w.clone(),
-                            );
+                                Ok(code) => {
+                                    let status = AsyncResultCode::status(code);
+                                    let written =
+                                        (AsyncResultCode::count(code) as usize).min(take_n);
+                                    pending.drain(..written);
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        break 'pump;
+                                    }
+                                }
+                                Err(_) => break 'pump,
+                            }
+                        } else {
+                            buf_waker_tok = Some(guard.register_buffer_waker(wake_waker.clone()));
+                            wait_for_guest = true;
                         }
                     }
                 }
-                if blocked_on_guest {
+                if wait_for_guest {
                     if let Some(r) = &reactor {
                         let _ = r.poll(&mut events, Some(Duration::from_millis(25)));
                     } else {
-                        thread::sleep(Duration::from_millis(5));
+                        notify.wait_timeout(Duration::from_millis(25));
                     }
-                    if let Ok(mut guard) = table.lock()
-                        && let Some(s) = set_opt
-                        && let Ok(Some(ev)) = guard.waitable_set_poll(s)
-                        && ev.code == AsyncEventCode::StreamWrite
-                    {
-                        let status = AsyncResultCode::status(ev.payload);
-                        if status == AsyncResultCode::DROPPED
-                            || status == AsyncResultCode::CANCELLED
-                        {
-                            break 'pump;
-                        }
-                    }
-                    continue;
                 }
+                continue;
             }
 
-            // 2) Try nonblocking socket read.
+            // 2) `pending` is empty and no write is pending: attempt nonblocking OS socket read.
             let mut s_ref: &TcpStream = &stream;
             match s_ref.read(&mut buf) {
                 Ok(0) => {
@@ -2680,72 +4775,469 @@ fn spawn_tcp_rx_pump(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(r) = &reactor {
+                        if !socket_registered
+                            && r.register_tcp_stream(&stream, token, ReactorInterest::READABLE)
+                                .is_ok()
+                        {
+                            socket_registered = true;
+                        }
                         let _ = r.poll(&mut events, Some(Duration::from_millis(50)));
                     } else {
-                        thread::sleep(Duration::from_millis(5));
+                        notify.wait_timeout(Duration::from_millis(5));
                     }
                 }
                 Err(e) => {
-                    completion = ComponentVal::err(Some(net_error_to_val(io_err_to_net_error(&e))));
+                    completion = ComponentVal::err(Some(io_err_to_p3_socket_error(&e).to_val()));
                     break 'pump;
                 }
             }
         }
 
-        if let Some(r) = &reactor {
+        if socket_registered && let Some(r) = &reactor {
             let _ = r.deregister_token(token);
         }
         if let Some(table) = weak_table.upgrade()
             && let Ok(mut guard) = table.lock()
         {
-            let _ = guard.stream_cancel_write(stream_w);
+            if let (Some(s), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, s, tok);
+            }
+            if let Some(tok) = buf_waker_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            if pending_write {
+                let _ = guard.stream_cancel_write(stream_w);
+            }
             if let Some(s) = set_opt {
                 let _ = guard.waitable_join(stream_w, 0);
                 let _ = guard.waitable_set_drop(s);
             }
             let _ = guard.stream_drop_writable(stream_w);
-            let _ = guard.future_write(fut_w, Some(completion));
-            let _ = guard.future_drop_writable(fut_w);
         }
+        write_future_reliably_on_thread(&weak_table, fut_w, completion, &notify);
+    });
+}
+
+/// Pumps outgoing bytes from a WASI 0.3 `stream<u8>` into a nonblocking `TcpStream`, sending
+/// `Shutdown::Write` (FIN) when the stream reaches EOF and reliably resolving the completion
+/// `future<result<_, error-code>>`.
+fn spawn_tcp_send_pump(
+    stream: Arc<TcpStream>,
+    _slot: Arc<SocketSlotGuard>,
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    readable: u32,
+    fut_w: u32,
+    io_timeout: Duration,
+) {
+    let weak_table = Arc::downgrade(&async_state);
+    thread::spawn(move || {
+        let _keep_slot_alive = _slot;
+        let reactor = OsReactor::new().ok();
+        let notify = CondvarWaker::new();
+        let wake_waker = reactor.as_ref().map_or_else(
+            || Waker::from(Arc::clone(&notify)),
+            |r| Waker::from(Arc::new(ReactorWakerAdapter(r.waker()))),
+        );
+        let token = ReactorToken(1);
+        let mut events: Vec<ReactorEvent> = Vec::with_capacity(8);
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut pending_read = false;
+        let mut completion: ComponentVal = ComponentVal::ok(None);
+        let mut reached_eof = false;
+
+        'send: loop {
+            let Some(table) = weak_table.upgrade() else {
+                return;
+            };
+            let chunk_opt = {
+                let Ok(mut guard) = table.lock() else {
+                    return;
+                };
+                if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                    guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                }
+                if pending_read {
+                    if let Some(set) = set_opt
+                        && let Ok(Some(ev)) = guard.waitable_set_poll(set)
+                        && ev.code == AsyncEventCode::StreamRead
+                    {
+                        pending_read = false;
+                        let count = AsyncResultCode::count(ev.payload);
+                        if count > 0 {
+                            match guard.stream_take_delivered(readable) {
+                                Ok(items) => {
+                                    let mut bytes = Vec::with_capacity(items.len());
+                                    if decode_u8_items(items, &mut bytes).is_err() {
+                                        completion = ComponentVal::err(Some(
+                                            P3SocketErrorCode::InvalidArgument.to_val(),
+                                        ));
+                                        break 'send;
+                                    }
+                                    Some(bytes)
+                                }
+                                Err(_) => break 'send,
+                            }
+                        } else {
+                            let status = AsyncResultCode::status(ev.payload);
+                            if status == AsyncResultCode::DROPPED
+                                || status == AsyncResultCode::CANCELLED
+                            {
+                                reached_eof = true;
+                                break 'send;
+                            }
+                            None
+                        }
+                    } else {
+                        if let Some(set) = set_opt {
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    wake_waker.clone(),
+                                )
+                                .ok();
+                        }
+                        None
+                    }
+                } else {
+                    match guard.stream_read(readable, STREAM_CHUNK_ITEMS) {
+                        Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                            pending_read = true;
+                            let set = match set_opt {
+                                Some(s) => s,
+                                None => match guard.waitable_set_new() {
+                                    Ok(s) => {
+                                        if guard.waitable_join(readable, s).is_ok() {
+                                            set_opt = Some(s);
+                                            s
+                                        } else {
+                                            let _ = guard.waitable_set_drop(s);
+                                            break 'send;
+                                        }
+                                    }
+                                    Err(_) => break 'send,
+                                },
+                            };
+                            ws_waker_tok = guard
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    wake_waker.clone(),
+                                )
+                                .ok();
+                            None
+                        }
+                        Ok((code, items)) => {
+                            if !items.is_empty() {
+                                let mut bytes = Vec::with_capacity(items.len());
+                                if decode_u8_items(items, &mut bytes).is_err() {
+                                    completion = ComponentVal::err(Some(
+                                        P3SocketErrorCode::InvalidArgument.to_val(),
+                                    ));
+                                    break 'send;
+                                }
+                                Some(bytes)
+                            } else {
+                                let status = AsyncResultCode::status(code);
+                                if status == AsyncResultCode::DROPPED
+                                    || status == AsyncResultCode::CANCELLED
+                                {
+                                    reached_eof = true;
+                                    break 'send;
+                                }
+                                None
+                            }
+                        }
+                        Err(_) => break 'send,
+                    }
+                }
+            };
+
+            if let Some(chunk) = chunk_opt {
+                let deadline = Instant::now() + io_timeout;
+                let mut pos = 0usize;
+                let mut write_registered = false;
+                while pos < chunk.len() {
+                    if Instant::now() >= deadline {
+                        if write_registered && let Some(r) = &reactor {
+                            let _ = r.deregister_token(token);
+                        }
+                        completion = ComponentVal::err(Some(P3SocketErrorCode::Timeout.to_val()));
+                        break 'send;
+                    }
+                    let mut s_ref: &TcpStream = &stream;
+                    match s_ref.write(&chunk[pos..]) {
+                        Ok(0) => {
+                            if write_registered && let Some(r) = &reactor {
+                                let _ = r.deregister_token(token);
+                            }
+                            completion = ComponentVal::err(Some(
+                                P3SocketErrorCode::ConnectionBroken.to_val(),
+                            ));
+                            break 'send;
+                        }
+                        Ok(n) => {
+                            pos += n;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            let rem = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25));
+                            if let Some(r) = &reactor {
+                                if !write_registered
+                                    && r.register_tcp_stream(
+                                        &stream,
+                                        token,
+                                        ReactorInterest::WRITABLE,
+                                    )
+                                    .is_ok()
+                                {
+                                    write_registered = true;
+                                }
+                                let _ = r.poll(&mut events, Some(rem));
+                            } else {
+                                notify.wait_timeout(rem.min(Duration::from_millis(5)));
+                            }
+                        }
+                        Err(e) => {
+                            if write_registered && let Some(r) = &reactor {
+                                let _ = r.deregister_token(token);
+                            }
+                            completion =
+                                ComponentVal::err(Some(io_err_to_p3_socket_error(&e).to_val()));
+                            break 'send;
+                        }
+                    }
+                }
+                if write_registered && let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                }
+                continue;
+            }
+
+            if pending_read {
+                if let Some(r) = &reactor {
+                    let _ = r.poll(&mut events, Some(Duration::from_millis(25)));
+                } else {
+                    notify.wait_timeout(Duration::from_millis(25));
+                }
+            }
+        }
+
+        if reached_eof {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+
+        if let Some(table) = weak_table.upgrade()
+            && let Ok(mut guard) = table.lock()
+        {
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending_read {
+                let _ = guard.stream_cancel_read(readable);
+            }
+            if let Some(set) = set_opt {
+                let _ = guard.waitable_join(readable, 0);
+                let _ = guard.waitable_set_drop(set);
+            }
+            let _ = guard.stream_drop_readable(readable);
+        }
+        write_future_reliably_on_thread(&weak_table, fut_w, completion, &notify);
     });
 }
 
 /// Pumps accepted TCP connections from a nonblocking `TcpListener` into a WASI 0.3
 /// `stream<own<tcp-socket>>` driven by [`OsReactor`].
+///
+/// Registers an `on_readable_drop` cleanup hook so dropping the listen stream immediately wakes
+/// the pump AND drops every queued undelivered `own<tcp-socket>` from [`ResourceTable`], freeing
+/// all accepted OS sockets and [`SocketSlotGuard`] quota slots without leaking.
 #[allow(clippy::too_many_arguments)]
 fn spawn_tcp_accept_pump(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
+    _slot: Arc<SocketSlotGuard>,
     family: P3IpAddressFamily,
+    opts: P3TcpSocketOptions,
     quota: SocketQuota,
     tcp_socket_ty: ResourceTypeId,
     resources: Arc<Mutex<ResourceTable>>,
     async_state: Arc<Mutex<AsyncStateTable>>,
     stream_w: u32,
-    stop: Arc<AtomicBool>,
 ) {
     let weak_res = Arc::downgrade(&resources);
     let weak_table = Arc::downgrade(&async_state);
-    thread::spawn(move || {
-        let reactor = OsReactor::new().ok();
-        let token = ReactorToken(1);
-        if let Some(r) = &reactor {
-            let _ = r.register_tcp_listener(&listener, token, ReactorInterest::READABLE);
+    let reactor = OsReactor::new().ok();
+    let notify = CondvarWaker::new();
+    let wake_waker = reactor.as_ref().map_or_else(
+        || Waker::from(Arc::clone(&notify)),
+        |r| Waker::from(Arc::new(ReactorWakerAdapter(r.waker()))),
+    );
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    {
+        let closed_flag = Arc::clone(&reader_closed);
+        let weak_res_for_drop = Weak::clone(&weak_res);
+        let wake_for_drop = wake_waker.clone();
+        let notify_for_drop = Arc::clone(&notify);
+        if let Ok(mut guard) = async_state.lock() {
+            if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                closed_flag.store(true, Ordering::Release);
+            } else {
+                let _ = guard.stream_set_on_readable_drop(stream_w, move |undelivered| {
+                    closed_flag.store(true, Ordering::Release);
+                    drop_undelivered_resources(&weak_res_for_drop, undelivered);
+                    wake_for_drop.wake_by_ref();
+                    notify_for_drop.wake_by_ref();
+                });
+            }
         }
+    }
+    drop(resources);
+    drop(async_state);
+
+    thread::spawn(move || {
+        let _keep_slot_alive = _slot;
+
+        let token = ReactorToken(1);
+        let mut listener_registered = false;
         let mut events: Vec<ReactorEvent> = Vec::with_capacity(8);
+        let mut pending_handle: Option<ResourceHandle> = None;
+        let mut pending_write = false;
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut buf_waker_tok: Option<u64> = None;
 
         'accept: loop {
-            if stop.load(Ordering::Acquire) {
+            if reader_closed.load(Ordering::Acquire) {
                 break;
             }
             let (Some(res_table), Some(table)) = (weak_res.upgrade(), weak_table.upgrade()) else {
-                return;
+                break;
             };
+
+            // 1) Push any pending accepted handle or wait for an in-flight write to complete.
+            if pending_write || pending_handle.is_some() {
+                if listener_registered && let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                    listener_registered = false;
+                }
+                let mut wait_for_guest = false;
+                {
+                    let Ok(mut guard) = table.lock() else {
+                        break 'accept;
+                    };
+                    if let (Some(s), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                        guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, s, tok);
+                    }
+                    if let Some(tok) = buf_waker_tok.take() {
+                        guard.unregister_buffer_waker(tok);
+                    }
+                    if !guard.stream_has_readable(stream_w).unwrap_or(false) {
+                        break 'accept;
+                    }
+
+                    if pending_write {
+                        if let Some(s) = set_opt
+                            && let Ok(Some(ev)) = guard.waitable_set_poll(s)
+                            && ev.code == AsyncEventCode::StreamWrite
+                        {
+                            pending_write = false;
+                            let status = AsyncResultCode::status(ev.payload);
+                            if status == AsyncResultCode::DROPPED
+                                || status == AsyncResultCode::CANCELLED
+                            {
+                                break 'accept;
+                            }
+                        } else {
+                            if let Some(s) = set_opt {
+                                ws_waker_tok = guard
+                                    .register_waitable_set_waker_in(
+                                        HOST_ASYNC_INSTANCE_ID,
+                                        s,
+                                        wake_waker.clone(),
+                                    )
+                                    .ok();
+                            }
+                            wait_for_guest = true;
+                        }
+                    }
+
+                    if !pending_write && let Some(handle) = pending_handle {
+                        let free = guard
+                            .max_buffered_items()
+                            .saturating_sub(guard.buffered_items());
+                        if free > 0 {
+                            match guard.stream_write(stream_w, vec![ComponentVal::Own(handle)]) {
+                                Ok(code) if AsyncResultCode::is_blocked(code) => {
+                                    pending_handle = None;
+                                    pending_write = true;
+                                    wait_for_guest = true;
+                                    let set = match set_opt {
+                                        Some(s) => Some(s),
+                                        None => guard.waitable_set_new().ok().and_then(|s| {
+                                            if guard.waitable_join(stream_w, s).is_ok() {
+                                                set_opt = Some(s);
+                                                Some(s)
+                                            } else {
+                                                let _ = guard.waitable_set_drop(s);
+                                                None
+                                            }
+                                        }),
+                                    };
+                                    if let Some(s) = set {
+                                        ws_waker_tok = guard
+                                            .register_waitable_set_waker_in(
+                                                HOST_ASYNC_INSTANCE_ID,
+                                                s,
+                                                wake_waker.clone(),
+                                            )
+                                            .ok();
+                                    }
+                                }
+                                Ok(code) => {
+                                    let status = AsyncResultCode::status(code);
+                                    if AsyncResultCode::count(code) >= 1 {
+                                        pending_handle = None;
+                                    }
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        break 'accept;
+                                    }
+                                }
+                                Err(_) => break 'accept,
+                            }
+                        } else {
+                            buf_waker_tok = Some(guard.register_buffer_waker(wake_waker.clone()));
+                            wait_for_guest = true;
+                        }
+                    }
+                }
+                if wait_for_guest {
+                    if let Some(r) = &reactor {
+                        let _ = r.poll(&mut events, Some(Duration::from_millis(25)));
+                    } else {
+                        notify.wait_timeout(Duration::from_millis(25));
+                    }
+                }
+                continue;
+            }
+
+            // 2) Ready to accept a new inbound connection.
             match listener.accept() {
                 Ok((stream, _peer)) => {
                     if stream.set_nonblocking(true).is_err() {
                         continue;
                     }
                     let Ok(slot) = quota.try_acquire() else {
+                        // Quota currently saturated; wait briefly instead of busy-spinning.
+                        if let Some(r) = &reactor {
+                            let _ = r.poll(&mut events, Some(Duration::from_millis(25)));
+                        } else {
+                            notify.wait_timeout(Duration::from_millis(25));
+                        }
                         continue;
                     };
                     let sock = P3TcpSocket {
@@ -2753,10 +5245,11 @@ fn spawn_tcp_accept_pump(
                             family,
                             state: P3TcpState::Connected {
                                 stream: Arc::new(stream),
+                                sending: false,
                                 receiving: false,
-                                rx_stop: None,
                             },
-                            _slot: slot,
+                            opts,
+                            slot: Arc::new(slot),
                         })),
                     };
                     let handle = {
@@ -2768,31 +5261,19 @@ fn spawn_tcp_accept_pump(
                             Err(_) => continue,
                         }
                     };
-                    let dropped = {
-                        let Ok(mut aguard) = table.lock() else {
-                            break 'accept;
-                        };
-                        match aguard.stream_write(stream_w, vec![ComponentVal::Own(handle)]) {
-                            Ok(code) => {
-                                let status = AsyncResultCode::status(code);
-                                status == AsyncResultCode::DROPPED
-                                    || status == AsyncResultCode::CANCELLED
-                            }
-                            Err(_) => true,
-                        }
-                    };
-                    if dropped {
-                        if let Ok(mut rguard) = res_table.lock() {
-                            let _ = rguard.drop_handle(handle.type_id, handle.table_id);
-                        }
-                        break 'accept;
-                    }
+                    pending_handle = Some(handle);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(r) = &reactor {
+                        if !listener_registered
+                            && r.register_tcp_listener(&listener, token, ReactorInterest::READABLE)
+                                .is_ok()
+                        {
+                            listener_registered = true;
+                        }
                         let _ = r.poll(&mut events, Some(Duration::from_millis(50)));
                     } else {
-                        thread::sleep(Duration::from_millis(5));
+                        notify.wait_timeout(Duration::from_millis(5));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2800,19 +5281,104 @@ fn spawn_tcp_accept_pump(
             }
         }
 
-        if let Some(r) = &reactor {
+        if listener_registered && let Some(r) = &reactor {
             let _ = r.deregister_token(token);
         }
-        if let Some(table) = weak_table.upgrade()
+        if let Some(h) = pending_handle.take()
+            && let Some(res_table) = weak_res.upgrade()
+            && let Ok(mut rguard) = res_table.lock()
+        {
+            let _ = rguard.drop_handle(h.type_id, h.table_id);
+        }
+        let cancelled_items = if let Some(table) = weak_table.upgrade()
             && let Ok(mut guard) = table.lock()
         {
-            let _ = guard.stream_cancel_write(stream_w);
+            if let (Some(s), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                guard.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, s, tok);
+            }
+            if let Some(tok) = buf_waker_tok.take() {
+                guard.unregister_buffer_waker(tok);
+            }
+            let cancelled = if pending_write {
+                guard
+                    .stream_cancel_write_with_items(stream_w)
+                    .map(|(_, items)| items)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Some(s) = set_opt {
+                let _ = guard.waitable_join(stream_w, 0);
+                let _ = guard.waitable_set_drop(s);
+            }
             let _ = guard.stream_drop_writable(stream_w);
-        }
+            cancelled
+        } else {
+            Vec::new()
+        };
+        drop_undelivered_resources(&weak_res, cancelled_items);
     });
 }
 
-type ResolveOutcomeCell = Arc<Mutex<Option<std::result::Result<Vec<IpAddr>, NetErrorCode>>>>;
+/// Checks whether `policy` permits `ip` for port-independent DNS resolution (e.g.
+/// `wasi:sockets/ip-name-lookup::resolve-addresses`), honoring port-scoped allowlist entries
+/// regardless of port.
+fn policy_permits_ip_any_port(
+    policy: &WasiNetPolicy,
+    ip: IpAddr,
+    queried_host: Option<&str>,
+) -> bool {
+    match policy {
+        WasiNetPolicy::DenyAll => false,
+        WasiNetPolicy::AllowLoopbackOnly => WasiNetPolicy::is_loopback_ip(ip),
+        WasiNetPolicy::AllowAllHosts => true,
+        WasiNetPolicy::AllowList(entries) => entries.iter().any(|(host, _)| {
+            let trimmed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            if let Ok(entry_ip) = trimmed.parse::<IpAddr>() {
+                entry_ip == ip
+            } else if trimmed.eq_ignore_ascii_case("localhost") {
+                WasiNetPolicy::is_loopback_ip(ip)
+            } else {
+                queried_host.is_some_and(|qh| trimmed.eq_ignore_ascii_case(qh))
+            }
+        }),
+    }
+}
+
+/// Checks whether `policy` permits resolved `ip` for a specific destination `(queried_host, port)`.
+fn policy_permits_resolved_ip_port(
+    policy: &WasiNetPolicy,
+    ip: IpAddr,
+    queried_host: &str,
+    port: u16,
+) -> bool {
+    if policy.permits_socket_addr(SocketAddr::new(ip, port)) {
+        return true;
+    }
+    match policy {
+        WasiNetPolicy::AllowList(entries) => entries.iter().any(|(host, allowed_port)| {
+            if let Some(p) = allowed_port
+                && *p != port
+            {
+                return false;
+            }
+            let trimmed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            // Non-IP, non-localhost allowlisted hostnames permit their resolved IPs on the allowed port.
+            trimmed.parse::<IpAddr>().is_err()
+                && !trimmed.eq_ignore_ascii_case("localhost")
+                && trimmed.eq_ignore_ascii_case(queried_host)
+        }),
+        _ => false,
+    }
+}
+
+type ResolveOutcomeCell = Arc<Mutex<Option<std::result::Result<Vec<IpAddr>, P3DnsErrorCode>>>>;
 
 /// Cooperative async DNS resolution future enforcing [`WasiNetPolicy`] on both hostname and
 /// resolved IP addresses.
@@ -2823,7 +5389,7 @@ struct AsyncResolveFuture {
 }
 
 impl AsyncResolveFuture {
-    fn start(name: String, policy: WasiNetPolicy) -> Self {
+    fn start(name: String, policy: WasiNetPolicy, port_filter: Option<u16>) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -2832,23 +5398,31 @@ impl AsyncResolveFuture {
         let r = Arc::clone(&result);
         let w = Arc::clone(&waker_slot);
         thread::spawn(move || {
-            let outcome = match (name.as_str(), 0u16).to_socket_addrs() {
+            let lookup_port = port_filter.unwrap_or(0);
+            let outcome = match (name.as_str(), lookup_port).to_socket_addrs() {
                 Ok(iter) => {
                     let mut ips = Vec::new();
                     for sa in iter {
                         let ip = sa.ip();
-                        if policy.permits_socket_addr(SocketAddr::new(ip, 80)) && !ips.contains(&ip)
-                        {
+                        // Per WASI 0.3 `ip-name-lookup`: never return IPv4-mapped IPv6 addresses.
+                        if matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+                            continue;
+                        }
+                        let allowed = match port_filter {
+                            Some(port) => policy_permits_resolved_ip_port(&policy, ip, &name, port),
+                            None => policy_permits_ip_any_port(&policy, ip, Some(&name)),
+                        };
+                        if allowed && !ips.contains(&ip) {
                             ips.push(ip);
                         }
                     }
                     if ips.is_empty() {
-                        Err(NetErrorCode::NameUnresolvable)
+                        Err(P3DnsErrorCode::NameUnresolvable)
                     } else {
                         Ok(ips)
                     }
                 }
-                Err(_) => Err(NetErrorCode::NameUnresolvable),
+                Err(_) => Err(P3DnsErrorCode::NameUnresolvable),
             };
             {
                 let mut guard = r.lock().unwrap_or_else(|e| e.into_inner());
@@ -2869,7 +5443,7 @@ impl AsyncResolveFuture {
 }
 
 impl Future for AsyncResolveFuture {
-    type Output = std::result::Result<Vec<IpAddr>, NetErrorCode>;
+    type Output = std::result::Result<Vec<IpAddr>, P3DnsErrorCode>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done.load(Ordering::Acquire) {
@@ -2993,6 +5567,27 @@ fn header_err_immutable() -> ComponentVal {
 
 fn header_err_size() -> ComponentVal {
     ComponentVal::variant(3, "size-exceeded", None)
+}
+
+fn http_request_options_error_type() -> ValType {
+    ValType::Variant(vec![
+        VariantCase {
+            name: "not-supported".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "immutable".into(),
+            ty: None,
+        },
+        VariantCase {
+            name: "other".into(),
+            ty: Some(ValType::option(ValType::String)),
+        },
+    ])
+}
+
+fn request_options_err_immutable() -> ComponentVal {
+    ComponentVal::variant(1, "immutable", None)
 }
 
 fn method_str_to_val(method: &str) -> ComponentVal {
@@ -3193,6 +5788,7 @@ impl P3HttpFields {
 
 #[derive(Clone, Debug, Default)]
 struct P3HttpRequestOptions {
+    immutable: bool,
     connect_timeout_ns: Option<u64>,
     first_byte_timeout_ns: Option<u64>,
     between_bytes_timeout_ns: Option<u64>,
@@ -3213,18 +5809,17 @@ struct P3HttpRequest {
 
 impl Drop for P3HttpRequest {
     fn drop(&mut self) {
-        if let Some(table) = self.async_state.as_ref().and_then(Weak::upgrade)
-            && let Ok(mut guard) = table.lock()
-        {
-            if let Some(s) = self.contents.take() {
-                let _ = guard.stream_drop_readable(s);
-            }
-            if let Some(t) = self.trailers.take() {
-                let _ = guard.future_drop_readable(t);
+        if let Some(table) = self.async_state.as_ref().and_then(Weak::upgrade) {
+            if let Ok(mut guard) = table.lock() {
+                if let Some(s) = self.contents.take() {
+                    let _ = guard.stream_drop_readable(s);
+                }
+                if let Some(t) = self.trailers.take() {
+                    let _ = guard.future_drop_readable(t);
+                }
             }
             if let Some(dw) = self.done_w.take() {
-                let _ = guard.future_write(dw, Some(ComponentVal::ok(None)));
-                let _ = guard.future_drop_writable(dw);
+                write_future_reliably_sync(&table, dw, ComponentVal::ok(None));
             }
         }
     }
@@ -3243,21 +5838,213 @@ struct P3HttpResponse {
 
 impl Drop for P3HttpResponse {
     fn drop(&mut self) {
-        if let Some(table) = self.async_state.as_ref().and_then(Weak::upgrade)
-            && let Ok(mut guard) = table.lock()
-        {
-            if let Some(s) = self.body_stream.take() {
-                let _ = guard.stream_drop_readable(s);
-            }
-            if let Some(t) = self.trailers_future.take() {
-                let _ = guard.future_drop_readable(t);
+        if let Some(table) = self.async_state.as_ref().and_then(Weak::upgrade) {
+            if let Ok(mut guard) = table.lock() {
+                if let Some(s) = self.body_stream.take() {
+                    let _ = guard.stream_drop_readable(s);
+                }
+                if let Some(t) = self.trailers_future.take() {
+                    let _ = guard.future_drop_readable(t);
+                }
             }
             if let Some(dw) = self.done_w.take() {
-                let _ = guard.future_write(dw, Some(ComponentVal::ok(None)));
-                let _ = guard.future_drop_writable(dw);
+                write_future_reliably_sync(&table, dw, ComponentVal::ok(None));
             }
         }
     }
+}
+
+/// RAII cleanup guard for `wasi:http/client@0.3.0::send` ensuring extracted request handles and
+/// the request's completion future are ALWAYS resolved/closed even if the async future is
+/// cancelled mid-flight or returns early via `?`.
+struct P3HttpSendGuard {
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    contents: Option<u32>,
+    trailers: Option<u32>,
+    done_w: Option<u32>,
+}
+
+impl P3HttpSendGuard {
+    fn new(
+        async_state: Arc<Mutex<AsyncStateTable>>,
+        contents: Option<u32>,
+        trailers: Option<u32>,
+        done_w: Option<u32>,
+    ) -> Self {
+        Self {
+            async_state,
+            contents,
+            trailers,
+            done_w,
+        }
+    }
+
+    fn take_contents(&mut self) -> Option<u32> {
+        self.contents.take()
+    }
+
+    fn take_trailers(&mut self) -> Option<u32> {
+        self.trailers.take()
+    }
+
+    fn resolve_done(&mut self, val: ComponentVal) {
+        if let Some(dw) = self.done_w.take() {
+            write_future_reliably_sync(&self.async_state, dw, val);
+        }
+    }
+
+    fn resolve_done_code(&mut self, err: Option<&HttpErrorCode>) {
+        let val = match err {
+            None => ComponentVal::ok(None),
+            Some(code) => ComponentVal::err(Some(code.to_val())),
+        };
+        self.resolve_done(val);
+    }
+}
+
+impl Drop for P3HttpSendGuard {
+    fn drop(&mut self) {
+        if let Ok(mut ag) = self.async_state.lock() {
+            if let Some(s) = self.contents.take() {
+                let _ = ag.stream_drop_readable(s);
+            }
+            if let Some(t) = self.trailers.take() {
+                let _ = ag.future_drop_readable(t);
+            }
+        }
+        if let Some(dw) = self.done_w.take() {
+            write_future_reliably_sync(
+                &self.async_state,
+                dw,
+                ComponentVal::err(Some(HttpErrorCode::ConnectionTerminated.to_val())),
+            );
+        }
+    }
+}
+
+/// Forwards the consumer's `res: future<result<_, error-code>>` outcome from `consume-body` into
+/// the producer's `done_w` writable completion future. Uses an inline fast-path when `res` is
+/// already ready or dropped, and spawns a wake-driven forwarder thread when `res` is pending.
+fn forward_http_consume_res(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    res_fut: u32,
+    done_w_opt: Option<u32>,
+) {
+    let Some(done_w) = done_w_opt else {
+        if let Ok(mut ag) = async_state.lock() {
+            let _ = ag.future_drop_readable(res_fut);
+        }
+        return;
+    };
+
+    let inline_outcome = {
+        let Ok(mut ag) = async_state.lock() else {
+            return;
+        };
+        match ag.future_read(res_fut) {
+            Ok((code, val)) if !AsyncResultCode::is_blocked(code) => {
+                let _ = ag.future_drop_readable(res_fut);
+                Some(val)
+            }
+            Ok(_) => None,
+            Err(_) => {
+                let _ = ag.future_drop_readable(res_fut);
+                Some(None)
+            }
+        }
+    };
+
+    if let Some(val_opt) = inline_outcome {
+        match val_opt {
+            Some(val) => write_future_reliably_sync(async_state, done_w, val),
+            None => {
+                if let Ok(mut ag) = async_state.lock() {
+                    let _ = ag.future_drop_writable(done_w);
+                }
+            }
+        }
+        return;
+    }
+
+    let weak_table = Arc::downgrade(async_state);
+    thread::spawn(move || {
+        let notify = CondvarWaker::new();
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut set_opt: Option<u32> = None;
+        let mut ws_waker_tok: Option<u64> = None;
+        let mut pending = true;
+        let mut forwarded: Option<ComponentVal> = None;
+
+        'wait: loop {
+            let Some(table) = weak_table.upgrade() else {
+                return;
+            };
+            {
+                let Ok(mut ag) = table.lock() else {
+                    return;
+                };
+                if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                    ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+                }
+                let set = match set_opt {
+                    Some(s) => s,
+                    None => match ag.waitable_set_new() {
+                        Ok(s) => {
+                            if ag.waitable_join(res_fut, s).is_ok() {
+                                set_opt = Some(s);
+                                s
+                            } else {
+                                let _ = ag.waitable_set_drop(s);
+                                break 'wait;
+                            }
+                        }
+                        Err(_) => break 'wait,
+                    },
+                };
+                if let Ok(Some(ev)) = ag.waitable_set_poll(set)
+                    && ev.code == AsyncEventCode::FutureRead
+                {
+                    pending = false;
+                    let status = AsyncResultCode::status(ev.payload);
+                    if status == AsyncResultCode::COMPLETED {
+                        forwarded = ag.future_take_delivered(res_fut).ok().flatten();
+                    }
+                    break 'wait;
+                }
+                ws_waker_tok = ag
+                    .register_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, waker.clone())
+                    .ok();
+            }
+            notify.wait_timeout(Duration::from_millis(25));
+        }
+
+        if let Some(table) = weak_table.upgrade()
+            && let Ok(mut ag) = table.lock()
+        {
+            if let (Some(set), Some(tok)) = (set_opt, ws_waker_tok.take()) {
+                ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+            if pending {
+                let _ = ag.future_cancel_read(res_fut);
+            }
+            if let Some(set) = set_opt {
+                let _ = ag.waitable_join(res_fut, 0);
+                let _ = ag.waitable_set_drop(set);
+            }
+            let _ = ag.future_drop_readable(res_fut);
+        }
+
+        match forwarded {
+            Some(val) => write_future_reliably_on_thread(&weak_table, done_w, val, &notify),
+            None => {
+                if let Some(table) = weak_table.upgrade()
+                    && let Ok(mut ag) = table.lock()
+                {
+                    let _ = ag.future_drop_writable(done_w);
+                }
+            }
+        }
+    });
 }
 
 struct P3InflightGuard {
@@ -3287,56 +6074,116 @@ fn try_acquire_inflight(active: &Arc<AtomicUsize>, max: usize) -> Option<P3Infli
     }
 }
 
-/// Checks if a buffered plain HTTP/1.1 response is already complete so keep-alive peers do not
-/// stall waiting for EOF.
-fn http1_buffer_looks_complete(buf: &[u8], is_head: bool) -> bool {
-    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
-    let head = &buf[..header_end];
-    let body = &buf[header_end + 4..];
-    let Ok(head_str) = std::str::from_utf8(head) else {
-        return false;
-    };
-    let mut lines = head_str.split("\r\n");
-    let Some(status_line) = lines.next() else {
-        return false;
-    };
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if (100..200).contains(&status) {
-        return false;
-    }
-    if is_head || status == 204 || status == 304 {
-        return true;
-    }
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(n) = v.parse::<usize>() {
-                    content_length = Some(n);
+/// Strictly validates whether an HTTP/1.1 chunked transfer-coding body (including optional
+/// trailer fields and the terminating empty CRLF line) is complete in `body`, without ever
+/// substring-matching inside chunk payload bytes.
+fn http1_chunked_body_looks_complete(body: &[u8]) -> bool {
+    let mut i = 0usize;
+    loop {
+        let Some(rel_crlf) = body[i..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = &body[i..i + rel_crlf];
+        let hex_part = match size_line.iter().position(|&b| b == b';') {
+            Some(semi) => &size_line[..semi],
+            None => size_line,
+        };
+        let Ok(hex_str) = std::str::from_utf8(hex_part) else {
+            return true;
+        };
+        let hex_trimmed = hex_str.trim();
+        if hex_trimmed.is_empty() {
+            return true;
+        }
+        let Ok(chunk_len) = usize::from_str_radix(hex_trimmed, 16) else {
+            return true;
+        };
+        i += rel_crlf + 2;
+        if chunk_len == 0 {
+            loop {
+                let Some(tr_crlf) = body[i..].windows(2).position(|w| w == b"\r\n") else {
+                    return false;
+                };
+                i += tr_crlf + 2;
+                if tr_crlf == 0 {
+                    return true;
                 }
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
             }
         }
+        let Some(after_data) = i.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
+            return true;
+        };
+        if body.len() < after_data {
+            return false;
+        }
+        if &body[i + chunk_len..after_data] != b"\r\n" {
+            return true;
+        }
+        i = after_data;
     }
-    if let Some(cl) = content_length {
-        return body.len() >= cl;
+}
+
+/// Checks if a buffered plain HTTP/1.1 response is already complete so keep-alive peers do not
+/// stall waiting for EOF, properly skipping leading `1xx` informational responses and parsing
+/// chunked framing lengths + trailers strictly.
+fn http1_buffer_looks_complete(buf: &[u8], is_head: bool) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let slice = &buf[pos..];
+        let Some(rel_end) = slice.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = &slice[..rel_end];
+        let body_start = pos + rel_end + 4;
+        let Ok(head_str) = std::str::from_utf8(head) else {
+            return true;
+        };
+        let mut lines = head_str.split("\r\n");
+        let Some(status_line) = lines.next() else {
+            return true;
+        };
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if status == 101 {
+            return true;
+        }
+        if (100..200).contains(&status) {
+            pos = body_start;
+            continue;
+        }
+        if is_head || status == 204 || status == 304 {
+            return true;
+        }
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    if let Ok(n) = v.parse::<usize>() {
+                        content_length = Some(n);
+                    }
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+        let body = &buf[body_start..];
+        if is_chunked {
+            return http1_chunked_body_looks_complete(body);
+        }
+        if let Some(cl) = content_length {
+            return body.len() >= cl;
+        }
+        return false;
     }
-    if is_chunked {
-        return body.ends_with(b"0\r\n\r\n") || body.windows(5).any(|w| w == b"\r\n0\r\n");
-    }
-    false
 }
 
 type HttpClientOutcome =
@@ -3345,14 +6192,17 @@ type HttpClientOutcome =
 type HttpClientOutcomeCell = Arc<Mutex<Option<HttpClientOutcome>>>;
 
 /// Executes a plain HTTP/1.1 outbound request cooperatively on [`crate::AsyncComponentRuntime`]'s
-/// [`OsReactor`] + [`TimerRegistration`].
+/// [`OsReactor`] + [`TimerRegistration`], enforcing `connect_timeout`, `write_timeout`,
+/// `first_byte_timeout`, and per-chunk `between_bytes_timeout` independently.
 #[allow(clippy::too_many_arguments)]
 async fn execute_http1_plain_async(
     addrs: Vec<SocketAddr>,
     wire_req: Vec<u8>,
     is_head: bool,
     connect_timeout: Duration,
-    io_timeout: Duration,
+    write_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
@@ -3365,18 +6215,20 @@ async fn execute_http1_plain_async(
                 stream_opt = Some(s);
                 break;
             }
-            Err(NetErrorCode::Timeout) => last_err = HttpErrorCode::ConnectionTimeout,
-            Err(NetErrorCode::ConnectionRefused) => last_err = HttpErrorCode::ConnectionRefused,
+            Err(P3SocketErrorCode::Timeout) => last_err = HttpErrorCode::ConnectionTimeout,
+            Err(P3SocketErrorCode::ConnectionRefused) => {
+                last_err = HttpErrorCode::ConnectionRefused;
+            }
             Err(_) => last_err = HttpErrorCode::ConnectionTerminated,
         }
     }
     let stream = stream_opt.ok_or(last_err)?;
-    let deadline = Instant::now() + io_timeout;
+    let write_deadline = Instant::now() + write_timeout;
 
-    AsyncTcpWriteAllFuture::new(&stream, &wire_req, Some(deadline))
+    AsyncTcpWriteAllFuture::new(&stream, &wire_req, Some(write_deadline))
         .await
         .map_err(|e| match e {
-            NetErrorCode::Timeout => HttpErrorCode::ConnectionWriteTimeout,
+            P3SocketErrorCode::Timeout => HttpErrorCode::ConnectionWriteTimeout,
             _ => HttpErrorCode::ConnectionTerminated,
         })?;
 
@@ -3385,13 +6237,21 @@ async fn execute_http1_plain_async(
         .saturating_add(64 * 1024);
     let mut raw_resp = Vec::new();
     let mut tmp = [0u8; 8192];
+    let first_byte_deadline = Instant::now() + first_byte_timeout;
+    let mut received_first_byte = false;
     loop {
         if http1_buffer_looks_complete(&raw_resp, is_head) {
             break;
         }
-        match AsyncTcpReadOnceFuture::new(&stream, &mut tmp, Some(deadline)).await {
+        let read_deadline = if received_first_byte {
+            Instant::now() + between_bytes_timeout
+        } else {
+            first_byte_deadline
+        };
+        match AsyncTcpReadOnceFuture::new(&stream, &mut tmp, Some(read_deadline)).await {
             Ok(0) => break,
             Ok(n) => {
+                received_first_byte = true;
                 if raw_resp.len().saturating_add(n) > max_raw {
                     return Err(HttpErrorCode::HttpResponseBodySize(Some(
                         max_body_bytes as u64,
@@ -3416,13 +6276,51 @@ async fn execute_http1_plain_async(
 }
 
 #[cfg(feature = "tls")]
+struct TimedTlsReader<'a> {
+    tls: &'a mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    first_byte_deadline: Instant,
+    between_bytes_timeout: Duration,
+    received_first_byte: bool,
+}
+
+#[cfg(feature = "tls")]
+impl Read for TimedTlsReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = if self.received_first_byte {
+            self.between_bytes_timeout
+        } else {
+            let now = Instant::now();
+            if now >= self.first_byte_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "first-byte timeout",
+                ));
+            }
+            self.first_byte_deadline.saturating_duration_since(now)
+        };
+        let _ = self
+            .tls
+            .sock
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
+        let n = self.tls.read(buf)?;
+        if n > 0 {
+            self.received_first_byte = true;
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
 async fn execute_http1_tls_async(
     host: String,
     addrs: Vec<SocketAddr>,
     wire_req: Vec<u8>,
     is_head: bool,
     connect_timeout: Duration,
-    io_timeout: Duration,
+    write_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
     config: WasiP2Config,
 ) -> HttpClientOutcome {
     let done = Arc::new(AtomicBool::new(false));
@@ -3481,17 +6379,40 @@ async fn execute_http1_tls_async(
                 }
             }
             let tcp = tcp_opt.ok_or(last_err)?;
-            let _ = tcp.set_read_timeout(Some(io_timeout));
-            let _ = tcp.set_write_timeout(Some(io_timeout));
+            let _ = tcp.set_read_timeout(Some(write_timeout));
+            let _ = tcp.set_write_timeout(Some(write_timeout));
 
             let conn = rustls::ClientConnection::new(Arc::new(tls_cfg), server_name)
                 .map_err(|_| HttpErrorCode::TlsProtocolError)?;
             let mut tls = rustls::StreamOwned::new(conn, tcp);
-            tls.write_all(&wire_req)
-                .map_err(|_| HttpErrorCode::TlsProtocolError)?;
-            tls.flush().map_err(|_| HttpErrorCode::TlsProtocolError)?;
+            tls.write_all(&wire_req).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    HttpErrorCode::ConnectionWriteTimeout
+                } else {
+                    HttpErrorCode::TlsProtocolError
+                }
+            })?;
+            tls.flush().map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    HttpErrorCode::ConnectionWriteTimeout
+                } else {
+                    HttpErrorCode::TlsProtocolError
+                }
+            })?;
+            let mut timed = TimedTlsReader {
+                tls: &mut tls,
+                first_byte_deadline: Instant::now() + first_byte_timeout,
+                between_bytes_timeout,
+                received_first_byte: false,
+            };
             parse_http1_response(
-                &mut tls,
+                &mut timed,
                 is_head,
                 config.max_http_headers,
                 config.max_http_header_bytes,
@@ -3572,7 +6493,7 @@ pub fn add_wasi_p3_with_config_to_linker<T: Send + 'static>(
 
     register_clocks(linker, &factory)?;
     register_random(linker, &factory)?;
-    register_cli(linker, &factory)?;
+    register_cli(linker, &factory, &config, types)?;
     register_filesystem(linker, &factory, types)?;
     register_sockets(linker, &config, types)?;
     register_http(linker, &config, types)?;
@@ -3605,6 +6526,10 @@ pub fn run_wasi_p3_command_async<'a, T: Send + 'static>(
         let res = run_func
             .call_async(&mut *store, instance.native_resources(), &[])
             .await;
+        {
+            let mut store_ctx = store.as_context_mut();
+            flush_pending_io_for_resources(&mut store_ctx, instance.resources(), &get_ctx, true);
+        }
         match res {
             Ok(Some(ComponentVal::Result(Ok(_)))) | Ok(None) => {
                 Ok(get_ctx(store.data_mut()).exit_code().unwrap_or(0))
@@ -3627,7 +6552,7 @@ pub fn run_wasi_p3_command_async<'a, T: Send + 'static>(
 }
 
 // -----------------------------------------------------------------------------
-// 1. `wasi:clocks/{types,monotonic-clock,wall-clock}@0.3.0`
+// 1. `wasi:clocks/{types,monotonic-clock,system-clock}@0.3.0`
 // -----------------------------------------------------------------------------
 
 fn register_clocks<T: Send + 'static>(
@@ -3636,14 +6561,12 @@ fn register_clocks<T: Send + 'static>(
 ) -> Result<()> {
     {
         let inst = linker.instance(WASI_P3_CLOCKS_TYPES);
-        inst.ty("duration", ComponentType::Val(ValType::U64))
-            .ty("instant", ComponentType::Val(ValType::U64))
-            .ty("datetime", ComponentType::Val(datetime_type()));
+        inst.ty("duration", ComponentType::Val(ValType::U64));
     }
 
     {
         let inst = linker.instance(WASI_P3_CLOCKS_MONOTONIC);
-        inst.ty("instant", ComponentType::Val(ValType::U64))
+        inst.ty("mark", ComponentType::Val(ValType::U64))
             .ty("duration", ComponentType::Val(ValType::U64));
 
         let f = Arc::clone(factory);
@@ -3653,7 +6576,7 @@ fn register_clocks<T: Send + 'static>(
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let ns = handles.clock_time(&mut store, &f.get_ctx, ClockId::Monotonic)?;
+                let ns = handles.clock_time(&mut store, f.get_ctx.as_ref(), ClockId::Monotonic)?;
                 Ok(Some(ComponentVal::U64(ns)))
             },
         )?;
@@ -3665,7 +6588,7 @@ fn register_clocks<T: Send + 'static>(
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let ns = handles.clock_res(&mut store, &f.get_ctx, ClockId::Monotonic)?;
+                let ns = handles.clock_res(&mut store, f.get_ctx.as_ref(), ClockId::Monotonic)?;
                 Ok(Some(ComponentVal::U64(ns)))
             },
         )?;
@@ -3699,7 +6622,7 @@ fn register_clocks<T: Send + 'static>(
                     let now_ns = {
                         let (mut store, resources) = ctx.split();
                         let handles = f.handles_for(&mut store, resources)?;
-                        handles.clock_time(&mut store, &f.get_ctx, ClockId::Monotonic)?
+                        handles.clock_time(&mut store, f.get_ctx.as_ref(), ClockId::Monotonic)?
                     };
                     if when > now_ns {
                         let delta = Duration::from_nanos(when - now_ns);
@@ -3715,30 +6638,31 @@ fn register_clocks<T: Send + 'static>(
     }
 
     {
-        let inst = linker.instance(WASI_P3_CLOCKS_WALL);
-        inst.ty("datetime", ComponentType::Val(datetime_type()));
+        let inst = linker.instance(WASI_P3_CLOCKS_SYSTEM);
+        inst.ty("duration", ComponentType::Val(ValType::U64))
+            .ty("instant", ComponentType::Val(instant_type()));
 
         let f = Arc::clone(factory);
         inst.func(
             "now",
-            ComponentFuncType::new(vec![], Some(datetime_type())),
+            ComponentFuncType::new(vec![], Some(instant_type())),
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let ns = handles.clock_time(&mut store, &f.get_ctx, ClockId::Realtime)?;
-                Ok(Some(ns_to_datetime_val(ns)))
+                let ns = handles.clock_time(&mut store, f.get_ctx.as_ref(), ClockId::Realtime)?;
+                Ok(Some(ns_to_instant_val(ns)))
             },
         )?;
 
         let f = Arc::clone(factory);
         inst.func(
             "get-resolution",
-            ComponentFuncType::new(vec![], Some(datetime_type())),
+            ComponentFuncType::new(vec![], Some(ValType::U64)),
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let ns = handles.clock_res(&mut store, &f.get_ctx, ClockId::Realtime)?;
-                Ok(Some(ns_to_datetime_val(ns)))
+                let ns = handles.clock_res(&mut store, f.get_ctx.as_ref(), ClockId::Realtime)?;
+                Ok(Some(ComponentVal::U64(ns)))
             },
         )?;
     }
@@ -3756,33 +6680,27 @@ fn register_random<T: Send + 'static>(
 ) -> Result<()> {
     {
         let inst = linker.instance(WASI_P3_RANDOM);
-        let f = Arc::clone(factory);
         inst.func(
             "get-random-bytes",
             ComponentFuncType::new(
-                vec![("len".into(), ValType::U64)],
+                vec![("max-len".into(), ValType::U64)],
                 Some(ValType::list(ValType::U8)),
             ),
-            move |ctx, args| {
-                let len = expect_u64(args.first(), "len")?;
-                let len_usize = usize::try_from(len).map_err(|_| {
-                    component_err(ComponentError::limit("random byte length overflow"))
-                })?;
-                let (mut store, resources) = ctx.split();
-                let handles = f.handles_for(&mut store, resources)?;
-                let bytes = handles.random_bytes(&mut store, &f.get_ctx, len_usize)?;
+            move |_ctx, args| {
+                let max_len = expect_u64(args.first(), "max-len")?;
+                // Clamp before usize conversion so legal requests > MAX_RANDOM_BYTES return a
+                // valid short chunk instead of trapping. Always uses host OS CSPRNG.
+                let len = max_len.min(MAX_RANDOM_BYTES as u64) as usize;
+                let bytes = os_csprng_bytes(len)?;
                 Ok(Some(ComponentVal::bytes(&bytes)))
             },
         )?;
 
-        let f = Arc::clone(factory);
         inst.func(
             "get-random-u64",
             ComponentFuncType::new(vec![], Some(ValType::U64)),
-            move |ctx, _args| {
-                let (mut store, resources) = ctx.split();
-                let handles = f.handles_for(&mut store, resources)?;
-                let bytes = handles.random_bytes(&mut store, &f.get_ctx, 8)?;
+            move |_ctx, _args| {
+                let bytes = os_csprng_bytes(8)?;
                 let val = u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
                 Ok(Some(ComponentVal::U64(val)))
             },
@@ -3795,25 +6713,18 @@ fn register_random<T: Send + 'static>(
         inst.func(
             "get-insecure-random-bytes",
             ComponentFuncType::new(
-                vec![("len".into(), ValType::U64)],
+                vec![("max-len".into(), ValType::U64)],
                 Some(ValType::list(ValType::U8)),
             ),
             move |ctx, args| {
-                let len = expect_u64(args.first(), "len")?;
-                let len_usize = usize::try_from(len).map_err(|_| {
-                    component_err(ComponentError::limit("random byte length overflow"))
-                })?;
-                if len_usize > MAX_RANDOM_BYTES {
-                    return Err(component_err(ComponentError::limit(format!(
-                        "random byte request {len_usize} exceeds maximum {MAX_RANDOM_BYTES}"
-                    ))));
-                }
+                let max_len = expect_u64(args.first(), "max-len")?;
+                let len = max_len.min(MAX_RANDOM_BYTES as u64) as usize;
                 let (mut store, resources) = ctx.split();
                 let (_, state) = ensure_insecure_seed(&f, &mut store, resources)?;
-                let mut out = Vec::with_capacity(len_usize);
-                while out.len() < len_usize {
+                let mut out = Vec::with_capacity(len);
+                while out.len() < len {
                     let word = splitmix64_next(&state.prng_state).to_le_bytes();
-                    let take = (len_usize - out.len()).min(8);
+                    let take = (len - out.len()).min(8);
                     out.extend_from_slice(&word[..take]);
                 }
                 Ok(Some(ComponentVal::bytes(&out)))
@@ -3856,12 +6767,18 @@ fn register_random<T: Send + 'static>(
 }
 
 // -----------------------------------------------------------------------------
-// 3. `wasi:cli/{types,environment,exit,stdin,stdout,stderr}@0.3.0`
+// 3. `wasi:cli/{types,environment,exit,stdin,stdout,stderr,terminal-*}@0.3.0`
 // -----------------------------------------------------------------------------
 
+struct P3TerminalInput;
+struct P3TerminalOutput;
+
+#[allow(clippy::too_many_lines)]
 fn register_cli<T: Send + 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<P3BridgeFactory<T>>,
+    config: &WasiP2Config,
+    types: WasiP3Types,
 ) -> Result<()> {
     {
         let inst = linker.instance(WASI_P3_CLI_TYPES);
@@ -3883,7 +6800,7 @@ fn register_cli<T: Send + 'static>(
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let pairs = handles.get_env(&mut store, &f.get_ctx)?;
+                let pairs = handles.get_env(&mut store, f.get_ctx.as_ref())?;
                 Ok(Some(ComponentVal::List(
                     pairs
                         .into_iter()
@@ -3905,7 +6822,7 @@ fn register_cli<T: Send + 'static>(
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                let args = handles.get_args(&mut store, &f.get_ctx)?;
+                let args = handles.get_args(&mut store, f.get_ctx.as_ref())?;
                 Ok(Some(ComponentVal::List(
                     args.into_iter().map(ComponentVal::String).collect(),
                 )))
@@ -3937,7 +6854,7 @@ fn register_cli<T: Send + 'static>(
                 };
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                handles.proc_exit(&mut store, &f.get_ctx, code)?;
+                handles.proc_exit(&mut store, f.get_ctx.as_ref(), code)?;
                 Ok(None)
             },
         )?;
@@ -3950,8 +6867,95 @@ fn register_cli<T: Send + 'static>(
                 let code = expect_u8(args.first(), "status-code")? as i32;
                 let (mut store, resources) = ctx.split();
                 let handles = f.handles_for(&mut store, resources)?;
-                handles.proc_exit(&mut store, &f.get_ctx, code)?;
+                handles.proc_exit(&mut store, f.get_ctx.as_ref(), code)?;
                 Ok(None)
+            },
+        )?;
+    }
+
+    // `wasi:cli/terminal-{input,output,stdin,stdout,stderr}@0.3.0`
+    {
+        let inst = linker.instance(WASI_P3_CLI_TERMINAL_INPUT);
+        inst.resource(
+            "terminal-input",
+            types.terminal_input,
+            NativeResourceDestructor::None,
+        )?;
+    }
+    {
+        let inst = linker.instance(WASI_P3_CLI_TERMINAL_OUTPUT);
+        inst.resource(
+            "terminal-output",
+            types.terminal_output,
+            NativeResourceDestructor::None,
+        )?;
+    }
+    {
+        let detect = config.detect_host_terminals;
+        let override_flag = config.terminal_stdin;
+        let inst = linker.instance(WASI_P3_CLI_TERMINAL_STDIN);
+        inst.func(
+            "get-terminal-stdin",
+            ComponentFuncType::new(
+                vec![],
+                Some(ValType::option(ValType::Own(types.terminal_input))),
+            ),
+            move |ctx, _args| {
+                let is_tty = override_flag.unwrap_or_else(|| detect && io::stdin().is_terminal());
+                if is_tty {
+                    let h = ctx.with_resources(|table| {
+                        table.new_host_own(types.terminal_input, P3TerminalInput)
+                    })?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
+            },
+        )?;
+    }
+    {
+        let detect = config.detect_host_terminals;
+        let override_flag = config.terminal_stdout;
+        let inst = linker.instance(WASI_P3_CLI_TERMINAL_STDOUT);
+        inst.func(
+            "get-terminal-stdout",
+            ComponentFuncType::new(
+                vec![],
+                Some(ValType::option(ValType::Own(types.terminal_output))),
+            ),
+            move |ctx, _args| {
+                let is_tty = override_flag.unwrap_or_else(|| detect && io::stdout().is_terminal());
+                if is_tty {
+                    let h = ctx.with_resources(|table| {
+                        table.new_host_own(types.terminal_output, P3TerminalOutput)
+                    })?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
+            },
+        )?;
+    }
+    {
+        let detect = config.detect_host_terminals;
+        let override_flag = config.terminal_stderr;
+        let inst = linker.instance(WASI_P3_CLI_TERMINAL_STDERR);
+        inst.func(
+            "get-terminal-stderr",
+            ComponentFuncType::new(
+                vec![],
+                Some(ValType::option(ValType::Own(types.terminal_output))),
+            ),
+            move |ctx, _args| {
+                let is_tty = override_flag.unwrap_or_else(|| detect && io::stderr().is_terminal());
+                if is_tty {
+                    let h = ctx.with_resources(|table| {
+                        table.new_host_own(types.terminal_output, P3TerminalOutput)
+                    })?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
             },
         )?;
     }
@@ -3976,14 +6980,21 @@ fn register_cli<T: Send + 'static>(
                 let async_state = require_async_state(resources)?;
                 let handles = f.handles_for(&mut store, resources)?;
 
+                // Inherited host stdin can block indefinitely; return handles immediately and
+                // drive blocking reads on a background feeder thread that exits on reader drop.
+                if handles.poll_stdio_is_inherited(&mut store, f.get_ctx.as_ref(), 0, false) {
+                    let (sr, fr) = spawn_inherited_stdin_feeder(&async_state, res_ty.clone())?;
+                    return Ok(Some(ComponentVal::Tuple(vec![
+                        ComponentVal::Stream(sr),
+                        ComponentVal::Future(fr),
+                    ])));
+                }
+
+                // In-memory pipe or Null stdin: drain to true EOF without arbitrary truncation.
                 let mut data = Vec::new();
                 let mut completion = ComponentVal::ok(None);
                 loop {
-                    if data.len() >= MAX_STREAM_DRAIN_BYTES {
-                        break;
-                    }
-                    let want = IO_CHUNK_BYTES.min(MAX_STREAM_DRAIN_BYTES - data.len());
-                    match handles.fd_read(&mut store, &f.get_ctx, 0, want) {
+                    match handles.fd_read(&mut store, f.get_ctx.as_ref(), 0, IO_CHUNK_BYTES) {
                         Ok(chunk) if chunk.is_empty() => break,
                         Ok(chunk) => data.extend_from_slice(&chunk),
                         Err(e) => {
@@ -4008,47 +7019,172 @@ fn register_cli<T: Send + 'static>(
     }
 
     // `wasi:cli/stdout@0.3.0::write-via-stream` and `wasi:cli/stderr@0.3.0::write-via-stream`
+    // Per official `cli.wit`, BOTH are synchronous functions returning `future<result<_, error-code>>`.
     for &(iface_name, fd) in &[(WASI_P3_CLI_STDOUT, 1u32), (WASI_P3_CLI_STDERR, 2u32)] {
         let inst = linker.instance(iface_name);
         inst.ty("error-code", ComponentType::Val(cli_error_code_type()));
         let f = Arc::clone(factory);
-        inst.func_async(
+        let res_ty = ValType::result(None, Some(cli_error_code_type()));
+        inst.func(
             "write-via-stream",
-            ComponentFuncType::new_async(
+            ComponentFuncType::new(
                 vec![("data".into(), ValType::stream(Some(ValType::U8)))],
-                Some(ValType::result(None, Some(cli_error_code_type()))),
+                Some(ValType::future(Some(res_ty.clone()))),
             ),
-            move |mut ctx, args| {
-                let f = Arc::clone(&f);
-                Box::pin(async move {
-                    let readable = expect_stream(args.first(), "data")?;
-                    let async_state = require_async_state(ctx.resources())?;
-                    let mut reader = HostStreamReaderGuard::new(async_state, readable);
-                    let mut total = 0usize;
-                    while let Some(chunk) =
-                        read_next_byte_chunk_async(&mut reader, STREAM_CHUNK_ITEMS).await?
-                    {
-                        total = total.saturating_add(chunk.len());
-                        if total > MAX_STREAM_DRAIN_BYTES {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(errno_to_cli_error_val(Errno::Io)))),
-                            ));
+            move |ctx, args| {
+                let readable = expect_stream(args.first(), "data")?;
+                let (mut store, resources) = ctx.split();
+                let async_state = require_async_state(resources)?;
+                let (handles, pending_io) = f.handles_and_queue_for(&mut store, resources)?;
+
+                let (fut_r, fut_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
+                        component_err(ComponentError::resource("async state lock poisoned"))
+                    })?;
+                    alloc_completion_future(&mut ag, res_ty.clone())?
+                };
+
+                // Validate destination fd upfront.
+                let fdstat = handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), fd);
+                match fdstat {
+                    Ok(st) if (st.rights_base & rights::FD_WRITE) != 0 => {}
+                    Ok(_) => {
+                        if let Ok(mut ag) = async_state.lock() {
+                            let _ = ag.stream_drop_readable(readable);
                         }
-                        let (mut store, resources) = ctx.split();
-                        let handles = f.handles_for(&mut store, resources)?;
-                        if let Err(e) = handles.fd_write(&mut store, &f.get_ctx, fd, &chunk) {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(errno_to_cli_error_val(e)))),
-                            ));
-                        }
+                        write_future_reliably_sync(
+                            &async_state,
+                            fut_w,
+                            ComponentVal::err(Some(errno_to_cli_error_val(Errno::NotCapable))),
+                        );
+                        return Ok(Some(ComponentVal::Future(fut_r)));
                     }
-                    reader.finish();
-                    Ok((ctx, Some(ComponentVal::ok(None))))
-                })
+                    Err(e) => {
+                        if let Ok(mut ag) = async_state.lock() {
+                            let _ = ag.stream_drop_readable(readable);
+                        }
+                        write_future_reliably_sync(
+                            &async_state,
+                            fut_w,
+                            ComponentVal::err(Some(errno_to_cli_error_val(e))),
+                        );
+                        return Ok(Some(ComponentVal::Future(fut_r)));
+                    }
+                }
+
+                // Fast-path: synchronously drain any already-buffered chunks so already-populated
+                // closed streams complete inline with zero threads and exact error propagation.
+                let mut stream_done = false;
+                let mut sync_err: Option<Errno> = None;
+                loop {
+                    let step = {
+                        let mut ag = async_state.lock().map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?;
+                        match ag.stream_read(readable, STREAM_CHUNK_ITEMS) {
+                            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                                let _ = ag.stream_cancel_read(readable);
+                                None
+                            }
+                            Ok((code, items)) => {
+                                if !items.is_empty() {
+                                    let mut bytes = Vec::with_capacity(items.len());
+                                    if decode_u8_items(items, &mut bytes).is_err() {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        Some(Err(Errno::Inval))
+                                    } else {
+                                        Some(Ok(bytes))
+                                    }
+                                } else {
+                                    let status = AsyncResultCode::status(code);
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        stream_done = true;
+                                        None
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ag.stream_drop_readable(readable);
+                                stream_done = true;
+                                None
+                            }
+                        }
+                    };
+                    match step {
+                        Some(Ok(bytes)) => {
+                            if let Err(e) =
+                                handles.fd_write(&mut store, f.get_ctx.as_ref(), fd, &bytes)
+                            {
+                                if let Ok(mut ag) = async_state.lock() {
+                                    let _ = ag.stream_drop_readable(readable);
+                                }
+                                sync_err = Some(e);
+                                stream_done = true;
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            sync_err = Some(e);
+                            stream_done = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+
+                if stream_done {
+                    let completion = match sync_err {
+                        None => ComponentVal::ok(None),
+                        Some(e) => ComponentVal::err(Some(errno_to_cli_error_val(e))),
+                    };
+                    write_future_reliably_sync(&async_state, fut_w, completion);
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                }
+
+                // Stream is still open (`BLOCKED`): return `fut_r` immediately and drain asynchronously.
+                let is_inherited =
+                    handles.poll_stdio_is_inherited(&mut store, f.get_ctx.as_ref(), fd, true);
+                if is_inherited {
+                    spawn_byte_stream_sink(
+                        async_state,
+                        readable,
+                        fut_w,
+                        move |chunk| {
+                            let res = if fd == 1 {
+                                let mut out = io::stdout().lock();
+                                out.write_all(&chunk).and_then(|()| out.flush())
+                            } else {
+                                let mut out = io::stderr().lock();
+                                out.write_all(&chunk).and_then(|()| out.flush())
+                            };
+                            res.map_err(|e| io_err_to_cli_error_val(&e))
+                        },
+                        || {},
+                    );
+                } else {
+                    pending_io.begin_sink();
+                    let q_chunk = Arc::clone(&pending_io);
+                    let q_done = Arc::clone(&pending_io);
+                    spawn_byte_stream_sink(
+                        async_state,
+                        readable,
+                        fut_w,
+                        move |chunk| {
+                            q_chunk.push(P3PendingIoOp::StdioWrite { fd, bytes: chunk });
+                            Ok(())
+                        },
+                        move || {
+                            q_done.end_sink();
+                        },
+                    );
+                }
+
+                Ok(Some(ComponentVal::Future(fut_r)))
             },
         )?;
     }
@@ -4091,22 +7227,25 @@ fn register_filesystem<T: Send + 'static>(
         if let Some(boxed) = payload
             && let Ok(desc) = boxed.downcast::<P3Descriptor>()
         {
+            desc.pending_io
+                .flush(store, &desc.handles, get_for_dtor.as_ref());
             desc.shared.release(store, &get_for_dtor);
         }
         Ok(())
     });
 
-    let err_ty = fs_error_code_enum();
+    let err_ty = fs_error_code_variant();
     let res_void_err = ValType::result(None, Some(err_ty.clone()));
     let dir_entry_ty = directory_entry_type();
 
     {
         let inst = linker.instance(WASI_P3_FILESYSTEM_TYPES);
         inst.resource("descriptor", types.descriptor, descriptor_dtor)?;
-        inst.ty("filesize", ComponentType::Val(ValType::U64))
+        inst.ty("instant", ComponentType::Val(instant_type()))
+            .ty("filesize", ComponentType::Val(ValType::U64))
             .ty(
                 "descriptor-type",
-                ComponentType::Val(descriptor_type_enum()),
+                ComponentType::Val(descriptor_type_variant()),
             )
             .ty(
                 "descriptor-flags",
@@ -4114,12 +7253,19 @@ fn register_filesystem<T: Send + 'static>(
             )
             .ty("path-flags", ComponentType::Val(path_flags_type()))
             .ty("open-flags", ComponentType::Val(open_flags_type()))
+            .ty("link-count", ComponentType::Val(ValType::U64))
             .ty("error-code", ComponentType::Val(err_ty.clone()))
             .ty(
                 "descriptor-stat",
                 ComponentType::Val(descriptor_stat_type()),
             )
-            .ty("directory-entry", ComponentType::Val(dir_entry_ty.clone()));
+            .ty("new-timestamp", ComponentType::Val(new_timestamp_type()))
+            .ty("directory-entry", ComponentType::Val(dir_entry_ty.clone()))
+            .ty("advice", ComponentType::Val(advice_enum()))
+            .ty(
+                "metadata-hash-value",
+                ComponentType::Val(metadata_hash_value_type()),
+            );
 
         // `[method]descriptor.read-via-stream`
         let f = Arc::clone(factory);
@@ -4148,11 +7294,13 @@ fn register_filesystem<T: Send + 'static>(
                 let mut cur_off = offset;
                 let mut completion = ComponentVal::ok(None);
                 loop {
-                    if data.len() >= MAX_STREAM_DRAIN_BYTES {
-                        break;
-                    }
-                    let want = IO_CHUNK_BYTES.min(MAX_STREAM_DRAIN_BYTES - data.len());
-                    match handles.fd_pread(&mut store, &f.get_ctx, shared.fd, cur_off, want) {
+                    match handles.fd_pread(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        cur_off,
+                        IO_CHUNK_BYTES,
+                    ) {
                         Ok(chunk) if chunk.is_empty() => break,
                         Ok(chunk) => {
                             cur_off = cur_off.saturating_add(chunk.len() as u64);
@@ -4178,129 +7326,327 @@ fn register_filesystem<T: Send + 'static>(
         )?;
 
         // `[method]descriptor.write-via-stream`
+        // Per official `filesystem.wit`, synchronous returning `future<result<_, error-code>>`.
         let f = Arc::clone(factory);
-        inst.func_async(
+        let write_fut_res_ty = res_void_err.clone();
+        inst.func(
             "[method]descriptor.write-via-stream",
-            ComponentFuncType::new_async(
+            ComponentFuncType::new(
                 vec![
                     ("self".into(), ValType::Borrow(types.descriptor)),
                     ("data".into(), ValType::stream(Some(ValType::U8))),
                     ("offset".into(), ValType::U64),
                 ],
-                Some(res_void_err.clone()),
+                Some(ValType::future(Some(write_fut_res_ty.clone()))),
             ),
-            move |mut ctx, args| {
-                let f = Arc::clone(&f);
-                Box::pin(async move {
-                    let handle =
-                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
-                    let readable = expect_stream(args.get(1), "data")?;
-                    let mut cur_off = expect_u64(args.get(2), "offset")?;
-                    let shared = get_descriptor_shared_async(&ctx, handle)?;
-                    let async_state = require_async_state(ctx.resources())?;
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                let readable = expect_stream(args.get(1), "data")?;
+                let mut cur_off = expect_u64(args.get(2), "offset")?;
+                let shared = get_descriptor_shared(ctx, handle)?;
+                let (mut store, resources) = ctx.split();
+                let async_state = require_async_state(resources)?;
+                let (handles, pending_io) = f.handles_and_queue_for(&mut store, resources)?;
 
-                    let mut reader = HostStreamReaderGuard::new(async_state, readable);
-                    let mut total = 0usize;
-                    while let Some(chunk) =
-                        read_next_byte_chunk_async(&mut reader, STREAM_CHUNK_ITEMS).await?
-                    {
-                        total = total.saturating_add(chunk.len());
-                        if total > MAX_STREAM_DRAIN_BYTES {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(errno_to_fs_error_val(Errno::FBig)))),
-                            ));
-                        }
-                        let (mut store, resources) = ctx.split();
-                        let handles = f.handles_for(&mut store, resources)?;
-                        match handles.fd_pwrite(&mut store, &f.get_ctx, shared.fd, cur_off, &chunk)
-                        {
-                            Ok(n) => {
-                                cur_off = cur_off.saturating_add(n as u64);
-                            }
-                            Err(e) => {
-                                reader.finish();
-                                return Ok((
-                                    ctx,
-                                    Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
-                                ));
-                            }
-                        }
+                let (fut_r, fut_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
+                        component_err(ComponentError::resource("async state lock poisoned"))
+                    })?;
+                    alloc_completion_future(&mut ag, write_fut_res_ty.clone())?
+                };
+
+                // Validate write permissions and file type upfront.
+                let fdstat = handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd);
+                let invalid_err = match fdstat {
+                    Ok(st) if st.filetype == 3 => Some(Errno::IsDir),
+                    Ok(st) if (st.rights_base & rights::FD_WRITE) == 0 => Some(Errno::NotCapable),
+                    Ok(_) => None,
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = invalid_err {
+                    if let Ok(mut ag) = async_state.lock() {
+                        let _ = ag.stream_drop_readable(readable);
                     }
-                    reader.finish();
-                    Ok((ctx, Some(ComponentVal::ok(None))))
-                })
+                    write_future_reliably_sync(
+                        &async_state,
+                        fut_w,
+                        ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    );
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                }
+
+                // Fast-path: synchronously drain any already-buffered chunks directly via fd_pwrite.
+                let mut stream_done = false;
+                let mut sync_err: Option<Errno> = None;
+                loop {
+                    let step = {
+                        let mut ag = async_state.lock().map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?;
+                        match ag.stream_read(readable, STREAM_CHUNK_ITEMS) {
+                            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                                let _ = ag.stream_cancel_read(readable);
+                                None
+                            }
+                            Ok((code, items)) => {
+                                if !items.is_empty() {
+                                    let mut bytes = Vec::with_capacity(items.len());
+                                    if decode_u8_items(items, &mut bytes).is_err() {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        Some(Err(Errno::Inval))
+                                    } else {
+                                        Some(Ok(bytes))
+                                    }
+                                } else {
+                                    let status = AsyncResultCode::status(code);
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        stream_done = true;
+                                        None
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ag.stream_drop_readable(readable);
+                                stream_done = true;
+                                None
+                            }
+                        }
+                    };
+                    match step {
+                        Some(Ok(bytes)) => {
+                            match handles.fd_pwrite(
+                                &mut store,
+                                f.get_ctx.as_ref(),
+                                shared.fd,
+                                cur_off,
+                                &bytes,
+                            ) {
+                                Ok(n) => cur_off = cur_off.saturating_add(n as u64),
+                                Err(e) => {
+                                    if let Ok(mut ag) = async_state.lock() {
+                                        let _ = ag.stream_drop_readable(readable);
+                                    }
+                                    sync_err = Some(e);
+                                    stream_done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            sync_err = Some(e);
+                            stream_done = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+
+                if stream_done {
+                    let completion = match sync_err {
+                        None => ComponentVal::ok(None),
+                        Some(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    write_future_reliably_sync(&async_state, fut_w, completion);
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                }
+
+                // Stream is still open (`BLOCKED`): keep fd alive until background drain completes.
+                shared.retain();
+                pending_io.begin_sink();
+                let fd_num = shared.fd;
+                let q_chunk = Arc::clone(&pending_io);
+                let q_done = Arc::clone(&pending_io);
+                let shared_for_done = Arc::clone(&shared);
+                spawn_byte_stream_sink(
+                    async_state,
+                    readable,
+                    fut_w,
+                    move |chunk| {
+                        let len = chunk.len() as u64;
+                        let Some(next_off) = cur_off.checked_add(len) else {
+                            return Err(errno_to_fs_error_val(Errno::Overflow));
+                        };
+                        q_chunk.push(P3PendingIoOp::FilePwrite {
+                            fd: fd_num,
+                            offset: cur_off,
+                            bytes: chunk,
+                        });
+                        cur_off = next_off;
+                        Ok(())
+                    },
+                    move || {
+                        q_done.push(P3PendingIoOp::ReleaseFd(shared_for_done));
+                        q_done.end_sink();
+                    },
+                );
+                Ok(Some(ComponentVal::Future(fut_r)))
             },
         )?;
 
         // `[method]descriptor.append-via-stream`
+        // Per official `filesystem.wit`, synchronous returning `future<result<_, error-code>>`.
         let f = Arc::clone(factory);
-        inst.func_async(
+        let append_fut_res_ty = res_void_err.clone();
+        inst.func(
             "[method]descriptor.append-via-stream",
-            ComponentFuncType::new_async(
+            ComponentFuncType::new(
                 vec![
                     ("self".into(), ValType::Borrow(types.descriptor)),
                     ("data".into(), ValType::stream(Some(ValType::U8))),
                 ],
-                Some(res_void_err.clone()),
+                Some(ValType::future(Some(append_fut_res_ty.clone()))),
             ),
-            move |mut ctx, args| {
-                let f = Arc::clone(&f);
-                Box::pin(async move {
-                    let handle =
-                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
-                    let readable = expect_stream(args.get(1), "data")?;
-                    let shared = get_descriptor_shared_async(&ctx, handle)?;
-                    let async_state = require_async_state(ctx.resources())?;
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                let readable = expect_stream(args.get(1), "data")?;
+                let shared = get_descriptor_shared(ctx, handle)?;
+                let (mut store, resources) = ctx.split();
+                let async_state = require_async_state(resources)?;
+                let (handles, pending_io) = f.handles_and_queue_for(&mut store, resources)?;
 
-                    // Ensure O_APPEND flag is set atomically before writing.
-                    {
-                        let (mut store, resources) = ctx.split();
-                        let handles = f.handles_for(&mut store, resources)?;
-                        if let Ok(st) = handles.fd_fdstat_get(&mut store, &f.get_ctx, shared.fd)
-                            && (st.flags & fdflags::APPEND) == 0
-                        {
+                let (fut_r, fut_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
+                        component_err(ComponentError::resource("async state lock poisoned"))
+                    })?;
+                    alloc_completion_future(&mut ag, append_fut_res_ty.clone())?
+                };
+
+                // Validate write permissions and enable O_APPEND upfront.
+                let fdstat = handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd);
+                let invalid_err = match fdstat {
+                    Ok(st) if st.filetype == 3 => Some(Errno::IsDir),
+                    Ok(st) if (st.rights_base & rights::FD_WRITE) == 0 => Some(Errno::NotCapable),
+                    Ok(st) => {
+                        if (st.flags & fdflags::APPEND) == 0 {
                             let _ = handles.fd_fdstat_set_flags(
                                 &mut store,
-                                &f.get_ctx,
+                                f.get_ctx.as_ref(),
                                 shared.fd,
                                 st.flags | fdflags::APPEND,
                             );
                         }
+                        None
                     }
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = invalid_err {
+                    if let Ok(mut ag) = async_state.lock() {
+                        let _ = ag.stream_drop_readable(readable);
+                    }
+                    write_future_reliably_sync(
+                        &async_state,
+                        fut_w,
+                        ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    );
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                }
 
-                    let mut reader = HostStreamReaderGuard::new(async_state, readable);
-                    let mut total = 0usize;
-                    while let Some(chunk) =
-                        read_next_byte_chunk_async(&mut reader, STREAM_CHUNK_ITEMS).await?
-                    {
-                        total = total.saturating_add(chunk.len());
-                        if total > MAX_STREAM_DRAIN_BYTES {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(errno_to_fs_error_val(Errno::FBig)))),
-                            ));
+                // Fast-path: synchronously drain any already-buffered chunks directly via fd_write.
+                let mut stream_done = false;
+                let mut sync_err: Option<Errno> = None;
+                loop {
+                    let step = {
+                        let mut ag = async_state.lock().map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?;
+                        match ag.stream_read(readable, STREAM_CHUNK_ITEMS) {
+                            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                                let _ = ag.stream_cancel_read(readable);
+                                None
+                            }
+                            Ok((code, items)) => {
+                                if !items.is_empty() {
+                                    let mut bytes = Vec::with_capacity(items.len());
+                                    if decode_u8_items(items, &mut bytes).is_err() {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        Some(Err(Errno::Inval))
+                                    } else {
+                                        Some(Ok(bytes))
+                                    }
+                                } else {
+                                    let status = AsyncResultCode::status(code);
+                                    if status == AsyncResultCode::DROPPED
+                                        || status == AsyncResultCode::CANCELLED
+                                    {
+                                        let _ = ag.stream_drop_readable(readable);
+                                        stream_done = true;
+                                        None
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ag.stream_drop_readable(readable);
+                                stream_done = true;
+                                None
+                            }
                         }
-                        let (mut store, resources) = ctx.split();
-                        let handles = f.handles_for(&mut store, resources)?;
-                        if let Err(e) = handles.fd_write(&mut store, &f.get_ctx, shared.fd, &chunk)
-                        {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
-                            ));
+                    };
+                    match step {
+                        Some(Ok(bytes)) => {
+                            if let Err(e) =
+                                handles.fd_write(&mut store, f.get_ctx.as_ref(), shared.fd, &bytes)
+                            {
+                                if let Ok(mut ag) = async_state.lock() {
+                                    let _ = ag.stream_drop_readable(readable);
+                                }
+                                sync_err = Some(e);
+                                stream_done = true;
+                                break;
+                            }
                         }
+                        Some(Err(e)) => {
+                            sync_err = Some(e);
+                            stream_done = true;
+                            break;
+                        }
+                        None => break,
                     }
-                    reader.finish();
-                    Ok((ctx, Some(ComponentVal::ok(None))))
-                })
+                }
+
+                if stream_done {
+                    let completion = match sync_err {
+                        None => ComponentVal::ok(None),
+                        Some(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    write_future_reliably_sync(&async_state, fut_w, completion);
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                }
+
+                shared.retain();
+                pending_io.begin_sink();
+                let fd_num = shared.fd;
+                let q_chunk = Arc::clone(&pending_io);
+                let q_done = Arc::clone(&pending_io);
+                let shared_for_done = Arc::clone(&shared);
+                spawn_byte_stream_sink(
+                    async_state,
+                    readable,
+                    fut_w,
+                    move |chunk| {
+                        q_chunk.push(P3PendingIoOp::FileAppend {
+                            fd: fd_num,
+                            bytes: chunk,
+                        });
+                        Ok(())
+                    },
+                    move || {
+                        q_done.push(P3PendingIoOp::ReleaseFd(shared_for_done));
+                        q_done.end_sink();
+                    },
+                );
+                Ok(Some(ComponentVal::Future(fut_r)))
             },
         )?;
 
         // `[method]descriptor.read-directory`
+        // Drives `DirReadCursor` incrementally until true EOF (NO 16,384-entry truncation!).
         let f = Arc::clone(factory);
         let dir_fut_ty = res_void_err.clone();
         let dir_elem_ty = dir_entry_ty.clone();
@@ -4318,43 +7664,67 @@ fn register_filesystem<T: Send + 'static>(
                 let shared = get_descriptor_shared(ctx, handle)?;
                 let (mut store, resources) = ctx.split();
                 let async_state = require_async_state(resources)?;
+                // Flush any pending directory/file ops first.
+                let _ = f.handles_for(&mut store, resources)?;
 
                 let cursor_res: std::result::Result<DirReadCursor, Errno> =
                     (f.get_ctx)(store.data_mut()).open_dir_cursor(shared.fd);
-                let mut entries = Vec::new();
-                let mut completion = ComponentVal::ok(None);
-                match cursor_res {
-                    Ok(cursor) => loop {
-                        match cursor.read_batch(DIR_READDIR_MAX_ENTRIES, DIR_READDIR_CHUNK_BYTES) {
-                            Ok((batch, eof)) => {
-                                for entry in batch {
-                                    entries.push(ComponentVal::Record(vec![
+                let (sr, fr) = match cursor_res {
+                    Ok(cursor) => match cursor
+                        .read_batch(DIR_READDIR_MAX_ENTRIES, DIR_READDIR_CHUNK_BYTES)
+                    {
+                        Ok((batch, true)) => {
+                            let entries: Vec<ComponentVal> = batch
+                                .into_iter()
+                                .map(|entry| {
+                                    ComponentVal::Record(vec![
                                         ("type".into(), p1_filetype_to_val(entry.filetype as u8)),
                                         ("name".into(), ComponentVal::String(entry.name)),
-                                    ]));
-                                }
-                                if eof || entries.len() >= 16_384 {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                completion = ComponentVal::err(Some(errno_to_fs_error_val(e)));
-                                break;
-                            }
+                                    ])
+                                })
+                                .collect();
+                            create_populated_stream_and_future(
+                                &async_state,
+                                dir_elem_ty.clone(),
+                                dir_fut_ty.clone(),
+                                entries,
+                                ComponentVal::ok(None),
+                            )?
                         }
+                        Ok((batch, false)) => {
+                            let initial: Vec<ComponentVal> = batch
+                                .into_iter()
+                                .map(|entry| {
+                                    ComponentVal::Record(vec![
+                                        ("type".into(), p1_filetype_to_val(entry.filetype as u8)),
+                                        ("name".into(), ComponentVal::String(entry.name)),
+                                    ])
+                                })
+                                .collect();
+                            spawn_dir_cursor_feeder(
+                                &async_state,
+                                dir_elem_ty.clone(),
+                                dir_fut_ty.clone(),
+                                cursor,
+                                initial,
+                            )?
+                        }
+                        Err(e) => create_populated_stream_and_future(
+                            &async_state,
+                            dir_elem_ty.clone(),
+                            dir_fut_ty.clone(),
+                            Vec::new(),
+                            ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                        )?,
                     },
-                    Err(e) => {
-                        completion = ComponentVal::err(Some(errno_to_fs_error_val(e)));
-                    }
-                }
-
-                let (sr, fr) = create_populated_stream_and_future(
-                    &async_state,
-                    dir_elem_ty.clone(),
-                    dir_fut_ty.clone(),
-                    entries,
-                    completion,
-                )?;
+                    Err(e) => create_populated_stream_and_future(
+                        &async_state,
+                        dir_elem_ty.clone(),
+                        dir_fut_ty.clone(),
+                        Vec::new(),
+                        ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    )?,
+                };
                 Ok(Some(ComponentVal::Tuple(vec![
                     ComponentVal::Stream(sr),
                     ComponentVal::Future(fr),
@@ -4395,22 +7765,27 @@ fn register_filesystem<T: Send + 'static>(
                     } else {
                         0
                     };
+                    // IMPORTANT: do NOT request `FD_SYNC | FD_DATASYNC` on read-only opens, as
+                    // `wtime-wasi-host` treats sync rights as write capabilities and would reject
+                    // read-only opens under read-only preopens with `NotCapable`.
                     let mut p1_rights: u64 = rights::FD_FILESTAT_GET
                         | rights::FD_FDSTAT_SET_FLAGS
-                        | rights::FD_SYNC
-                        | rights::FD_DATASYNC
                         | rights::FD_READDIR
                         | rights::PATH_OPEN
-                        | rights::PATH_FILESTAT_GET;
+                        | rights::PATH_FILESTAT_GET
+                        | rights::PATH_READLINK;
                     if (dflags & 1) != 0 {
-                        p1_rights |= rights::FD_READ | rights::FD_SEEK | rights::FD_TELL;
+                        p1_rights |=
+                            rights::FD_READ | rights::FD_SEEK | rights::FD_TELL | rights::FD_ADVISE;
                     }
                     if (dflags & 2) != 0 {
                         p1_rights |= rights::FD_WRITE
                             | rights::FD_SEEK
                             | rights::FD_TELL
                             | rights::FD_FILESTAT_SET_SIZE
-                            | rights::FD_FILESTAT_SET_TIMES;
+                            | rights::FD_FILESTAT_SET_TIMES
+                            | rights::FD_SYNC
+                            | rights::FD_DATASYNC;
                     }
                     if (dflags & 32) != 0 {
                         p1_rights |= rights::PATH_CREATE_DIRECTORY
@@ -4421,7 +7796,10 @@ fn register_filesystem<T: Send + 'static>(
                             | rights::PATH_RENAME_TARGET
                             | rights::PATH_LINK_SOURCE
                             | rights::PATH_LINK_TARGET
-                            | rights::PATH_SYMLINK;
+                            | rights::PATH_SYMLINK
+                            | rights::PATH_FILESTAT_SET_TIMES
+                            | rights::FD_SYNC
+                            | rights::FD_DATASYNC;
                     }
                     let mut p1_fdflags: u32 = 0;
                     if (dflags & 4) != 0 {
@@ -4435,10 +7813,17 @@ fn register_filesystem<T: Send + 'static>(
                     }
 
                     let (mut store, resources) = ctx.split();
-                    let handles = f.handles_for(&mut store, resources)?;
+                    let (handles, pending_io) = f.handles_and_queue_for(&mut store, resources)?;
                     let fd = match handles.path_open(
-                        &mut store, &f.get_ctx, shared.fd, dirflags, &path, oflags, p1_rights,
-                        p1_rights, p1_fdflags,
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        dirflags,
+                        &path,
+                        oflags,
+                        p1_rights,
+                        p1_rights,
+                        p1_fdflags,
                     ) {
                         Ok(fd) => fd,
                         Err(e) => {
@@ -4459,6 +7844,8 @@ fn register_filesystem<T: Send + 'static>(
                                 types.descriptor,
                                 P3Descriptor {
                                     shared: child_shared,
+                                    handles,
+                                    pending_io,
                                 },
                             )
                             .map_err(component_err)?
@@ -4469,6 +7856,297 @@ fn register_filesystem<T: Send + 'static>(
                         ctx,
                         Some(ComponentVal::ok(Some(ComponentVal::Own(child_handle)))),
                     ))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.readlink-at`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.readlink-at",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("path".into(), ValType::String),
+                ],
+                Some(ValType::result(Some(ValType::String), Some(err_ty.clone()))),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let path = expect_string(args.get(1), "path")?.to_owned();
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.path_readlink(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        &path,
+                    ) {
+                        Ok(target) => ComponentVal::ok(Some(ComponentVal::String(target))),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.symlink-at`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.symlink-at",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("old-path".into(), ValType::String),
+                    ("new-path".into(), ValType::String),
+                ],
+                Some(res_void_err.clone()),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let old_path = expect_string(args.get(1), "old-path")?.to_owned();
+                    let new_path = expect_string(args.get(2), "new-path")?.to_owned();
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.path_symlink(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        &old_path,
+                        shared.fd,
+                        &new_path,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.link-at`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.link-at",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("old-path-flags".into(), path_flags_type()),
+                    ("old-path".into(), ValType::String),
+                    ("new-descriptor".into(), ValType::Borrow(types.descriptor)),
+                    ("new-path".into(), ValType::String),
+                ],
+                Some(res_void_err.clone()),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let old_h = expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let old_pflags = flags_word(args.get(1))?;
+                    let old_path = expect_string(args.get(2), "old-path")?.to_owned();
+                    let new_h = expect_borrow_handle(args.get(3), types.descriptor, "descriptor")?;
+                    let new_path = expect_string(args.get(4), "new-path")?.to_owned();
+                    let old_shared = get_descriptor_shared_async(&ctx, old_h)?;
+                    let new_shared = get_descriptor_shared_async(&ctx, new_h)?;
+                    let lookup = if (old_pflags & 1) != 0 {
+                        lookupflags::SYMLINK_FOLLOW
+                    } else {
+                        0
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.path_link(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        old_shared.fd,
+                        lookup,
+                        &old_path,
+                        new_shared.fd,
+                        &new_path,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.advise`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.advise",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("offset".into(), ValType::U64),
+                    ("length".into(), ValType::U64),
+                    ("advice".into(), advice_enum()),
+                ],
+                Some(res_void_err.clone()),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let offset = expect_u64(args.get(1), "offset")?;
+                    let length = expect_u64(args.get(2), "length")?;
+                    let advice = match args.get(3) {
+                        Some(ComponentVal::Enum { discriminant, .. }) if *discriminant <= 5 => {
+                            *discriminant
+                        }
+                        _ => {
+                            return Err(component_err(ComponentError::canon(
+                                "expected advice enum",
+                            )));
+                        }
+                    };
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.fd_advise(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        offset,
+                        length,
+                        advice,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.set-times`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.set-times",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("data-access-timestamp".into(), new_timestamp_type()),
+                    ("data-modification-timestamp".into(), new_timestamp_type()),
+                ],
+                Some(res_void_err.clone()),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let atim_parsed = parse_new_timestamp(args.get(1), false)?;
+                    let mtim_parsed = parse_new_timestamp(args.get(2), true)?;
+                    let (atim, aflag) = match atim_parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
+                            ));
+                        }
+                    };
+                    let (mtim, mflag) = match mtim_parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
+                            ));
+                        }
+                    };
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.fd_filestat_set_times(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        atim,
+                        mtim,
+                        aflag | mflag,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.set-times-at`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.set-times-at",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("path-flags".into(), path_flags_type()),
+                    ("path".into(), ValType::String),
+                    ("data-access-timestamp".into(), new_timestamp_type()),
+                    ("data-modification-timestamp".into(), new_timestamp_type()),
+                ],
+                Some(res_void_err.clone()),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let pflags = flags_word(args.get(1))?;
+                    let path = expect_string(args.get(2), "path")?.to_owned();
+                    let atim_parsed = parse_new_timestamp(args.get(3), false)?;
+                    let mtim_parsed = parse_new_timestamp(args.get(4), true)?;
+                    let (atim, aflag) = match atim_parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
+                            ));
+                        }
+                    };
+                    let (mtim, mflag) = match mtim_parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(errno_to_fs_error_val(e)))),
+                            ));
+                        }
+                    };
+                    let lookup = if (pflags & 1) != 0 {
+                        lookupflags::SYMLINK_FOLLOW
+                    } else {
+                        0
+                    };
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.path_filestat_set_times(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        lookup,
+                        &path,
+                        atim,
+                        mtim,
+                        aflag | mflag,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
                 })
             },
         )?;
@@ -4492,10 +8170,11 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles.fd_filestat_get(&mut store, &f.get_ctx, shared.fd) {
-                        Ok(info) => ComponentVal::ok(Some(filestat_to_val(info))),
-                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
-                    };
+                    let out =
+                        match handles.fd_filestat_get(&mut store, f.get_ctx.as_ref(), shared.fd) {
+                            Ok(info) => ComponentVal::ok(Some(filestat_to_val(info))),
+                            Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                        };
                     Ok((ctx, Some(out)))
                 })
             },
@@ -4531,9 +8210,13 @@ fn register_filesystem<T: Send + 'static>(
                     };
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles
-                        .path_filestat_get(&mut store, &f.get_ctx, shared.fd, lookup, &path)
-                    {
+                    let out = match handles.path_filestat_get(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        lookup,
+                        &path,
+                    ) {
                         Ok(info) => ComponentVal::ok(Some(filestat_to_val(info))),
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
@@ -4549,7 +8232,7 @@ fn register_filesystem<T: Send + 'static>(
             ComponentFuncType::new_async(
                 vec![("self".into(), ValType::Borrow(types.descriptor))],
                 Some(ValType::result(
-                    Some(descriptor_type_enum()),
+                    Some(descriptor_type_variant()),
                     Some(err_ty.clone()),
                 )),
             ),
@@ -4561,7 +8244,8 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles.fd_fdstat_get(&mut store, &f.get_ctx, shared.fd) {
+                    let out = match handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd)
+                    {
                         Ok(st) => ComponentVal::ok(Some(p1_filetype_to_val(st.filetype))),
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
@@ -4589,7 +8273,8 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles.fd_fdstat_get(&mut store, &f.get_ctx, shared.fd) {
+                    let out = match handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd)
+                    {
                         Ok(st) => {
                             let mut bits = 0u32;
                             if (st.rights_base & rights::FD_READ) != 0 {
@@ -4624,6 +8309,121 @@ fn register_filesystem<T: Send + 'static>(
             },
         )?;
 
+        // `[method]descriptor.is-same-object`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.is-same-object",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("other".into(), ValType::Borrow(types.descriptor)),
+                ],
+                Some(ValType::Bool),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let h1 = expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let h2 = expect_borrow_handle(args.get(1), types.descriptor, "descriptor")?;
+                    let s1 = get_descriptor_shared_async(&ctx, h1)?;
+                    let s2 = get_descriptor_shared_async(&ctx, h2)?;
+                    if s1.fd == s2.fd {
+                        return Ok((ctx, Some(ComponentVal::Bool(true))));
+                    }
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let same = match (
+                        handles.fd_filestat_get(&mut store, f.get_ctx.as_ref(), s1.fd),
+                        handles.fd_filestat_get(&mut store, f.get_ctx.as_ref(), s2.fd),
+                    ) {
+                        (Ok(a), Ok(b)) => a.dev == b.dev && a.ino == b.ino && a.ino != 0,
+                        _ => false,
+                    };
+                    Ok((ctx, Some(ComponentVal::Bool(same))))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.metadata-hash`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.metadata-hash",
+            ComponentFuncType::new_async(
+                vec![("self".into(), ValType::Borrow(types.descriptor))],
+                Some(ValType::result(
+                    Some(metadata_hash_value_type()),
+                    Some(err_ty.clone()),
+                )),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out =
+                        match handles.fd_filestat_get(&mut store, f.get_ctx.as_ref(), shared.fd) {
+                            Ok(info) => ComponentVal::ok(Some(ComponentVal::Record(vec![
+                                ("lower".into(), ComponentVal::U64(info.ino)),
+                                ("upper".into(), ComponentVal::U64(info.dev)),
+                            ]))),
+                            Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                        };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        // `[method]descriptor.metadata-hash-at`
+        let f = Arc::clone(factory);
+        inst.func_async(
+            "[method]descriptor.metadata-hash-at",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.descriptor)),
+                    ("path-flags".into(), path_flags_type()),
+                    ("path".into(), ValType::String),
+                ],
+                Some(ValType::result(
+                    Some(metadata_hash_value_type()),
+                    Some(err_ty.clone()),
+                )),
+            ),
+            move |mut ctx, args| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.descriptor, "descriptor")?;
+                    let pflags = flags_word(args.get(1))?;
+                    let path = expect_string(args.get(2), "path")?.to_owned();
+                    let shared = get_descriptor_shared_async(&ctx, handle)?;
+                    let lookup = if (pflags & 1) != 0 {
+                        lookupflags::SYMLINK_FOLLOW
+                    } else {
+                        0
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = f.handles_for(&mut store, resources)?;
+                    let out = match handles.path_filestat_get(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        lookup,
+                        &path,
+                    ) {
+                        Ok(info) => ComponentVal::ok(Some(ComponentVal::Record(vec![
+                            ("lower".into(), ComponentVal::U64(info.ino)),
+                            ("upper".into(), ComponentVal::U64(info.dev)),
+                        ]))),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
         // `[method]descriptor.create-directory-at`
         let f = Arc::clone(factory);
         inst.func_async(
@@ -4644,9 +8444,12 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles
-                        .path_create_directory(&mut store, &f.get_ctx, shared.fd, &path)
-                    {
+                    let out = match handles.path_create_directory(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        &path,
+                    ) {
                         Ok(()) => ComponentVal::ok(None),
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
@@ -4675,11 +8478,15 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out =
-                        match handles.path_unlink_file(&mut store, &f.get_ctx, shared.fd, &path) {
-                            Ok(()) => ComponentVal::ok(None),
-                            Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
-                        };
+                    let out = match handles.path_unlink_file(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        &path,
+                    ) {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                    };
                     Ok((ctx, Some(out)))
                 })
             },
@@ -4705,9 +8512,12 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles
-                        .path_remove_directory(&mut store, &f.get_ctx, shared.fd, &path)
-                    {
+                    let out = match handles.path_remove_directory(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        &path,
+                    ) {
                         Ok(()) => ComponentVal::ok(None),
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
@@ -4742,7 +8552,7 @@ fn register_filesystem<T: Send + 'static>(
                     let handles = f.handles_for(&mut store, resources)?;
                     let out = match handles.path_rename(
                         &mut store,
-                        &f.get_ctx,
+                        f.get_ctx.as_ref(),
                         old_shared.fd,
                         &old_path,
                         new_shared.fd,
@@ -4776,9 +8586,12 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles
-                        .fd_filestat_set_size(&mut store, &f.get_ctx, shared.fd, size)
-                    {
+                    let out = match handles.fd_filestat_set_size(
+                        &mut store,
+                        f.get_ctx.as_ref(),
+                        shared.fd,
+                        size,
+                    ) {
                         Ok(()) => ComponentVal::ok(None),
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
@@ -4803,8 +8616,13 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles.fd_sync(&mut store, &f.get_ctx, shared.fd) {
-                        Ok(()) => ComponentVal::ok(None),
+                    let out = match handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd)
+                    {
+                        Ok(st) if (st.rights_base & rights::FD_SYNC) == 0 => ComponentVal::ok(None),
+                        Ok(_) => match handles.fd_sync(&mut store, f.get_ctx.as_ref(), shared.fd) {
+                            Ok(()) => ComponentVal::ok(None),
+                            Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                        },
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
                     Ok((ctx, Some(out)))
@@ -4827,8 +8645,17 @@ fn register_filesystem<T: Send + 'static>(
                     let shared = get_descriptor_shared_async(&ctx, handle)?;
                     let (mut store, resources) = ctx.split();
                     let handles = f.handles_for(&mut store, resources)?;
-                    let out = match handles.fd_datasync(&mut store, &f.get_ctx, shared.fd) {
-                        Ok(()) => ComponentVal::ok(None),
+                    let out = match handles.fd_fdstat_get(&mut store, f.get_ctx.as_ref(), shared.fd)
+                    {
+                        Ok(st) if (st.rights_base & rights::FD_DATASYNC) == 0 => {
+                            ComponentVal::ok(None)
+                        }
+                        Ok(_) => {
+                            match handles.fd_datasync(&mut store, f.get_ctx.as_ref(), shared.fd) {
+                                Ok(()) => ComponentVal::ok(None),
+                                Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
+                            }
+                        }
                         Err(e) => ComponentVal::err(Some(errno_to_fs_error_val(e))),
                     };
                     Ok((ctx, Some(out)))
@@ -4852,8 +8679,8 @@ fn register_filesystem<T: Send + 'static>(
             ),
             move |ctx, _args| {
                 let (mut store, resources) = ctx.split();
-                let handles = f.handles_for(&mut store, resources)?;
-                let dirs = handles.preopens(&mut store, &f.get_ctx);
+                let (handles, pending_io) = f.handles_and_queue_for(&mut store, resources)?;
+                let dirs = handles.preopens(&mut store, f.get_ctx.as_ref());
                 let mut rguard = resources.lock().map_err(|_| {
                     component_err(ComponentError::resource("resource table lock poisoned"))
                 })?;
@@ -4861,7 +8688,14 @@ fn register_filesystem<T: Send + 'static>(
                 for (fd, guest_path) in dirs {
                     let shared = P3SharedFd::new(fd, true, handles.fd_close, handles.mem);
                     let handle = rguard
-                        .new_host_own(types.descriptor, P3Descriptor { shared })
+                        .new_host_own(
+                            types.descriptor,
+                            P3Descriptor {
+                                shared,
+                                handles,
+                                pending_io: Arc::clone(&pending_io),
+                            },
+                        )
                         .map_err(component_err)?;
                     out.push(ComponentVal::Tuple(vec![
                         ComponentVal::Own(handle),
@@ -4891,9 +8725,10 @@ fn register_sockets<T: Send + 'static>(
     let connect_timeout = config.connect_timeout;
     let io_timeout = config.io_timeout;
 
-    let net_err_ty = net_error_code_type();
-    let res_void_net_err = ValType::result(None, Some(net_err_ty.clone()));
+    let sock_err_ty = p3_socket_error_type();
+    let res_void_sock_err = ValType::result(None, Some(sock_err_ty.clone()));
     let sock_addr_ty = ip_socket_address_type();
+    let dns_err_ty = p3_dns_error_type();
 
     {
         let inst = linker.instance(WASI_P3_SOCKETS_TYPES);
@@ -4902,7 +8737,13 @@ fn register_sockets<T: Send + 'static>(
             types.tcp_socket,
             NativeResourceDestructor::None,
         )?;
-        inst.ty("error-code", ComponentType::Val(net_err_ty.clone()))
+        inst.resource(
+            "udp-socket",
+            types.udp_socket,
+            NativeResourceDestructor::None,
+        )?;
+        inst.ty("duration", ComponentType::Val(ValType::U64))
+            .ty("error-code", ComponentType::Val(sock_err_ty.clone()))
             .ty(
                 "ip-address-family",
                 ComponentType::Val(ip_address_family_type()),
@@ -4921,8 +8762,9 @@ fn register_sockets<T: Send + 'static>(
             .ty(
                 "ip-socket-address",
                 ComponentType::Val(sock_addr_ty.clone()),
-            )
-            .ty("shutdown-type", ComponentType::Val(shutdown_type_enum()));
+            );
+
+        // --- `tcp-socket` ---
 
         // `[static]tcp-socket.create`
         let q = quota.clone();
@@ -4932,22 +8774,25 @@ fn register_sockets<T: Send + 'static>(
                 vec![("address-family".into(), ip_address_family_type())],
                 Some(ValType::result(
                     Some(ValType::Own(types.tcp_socket)),
-                    Some(net_err_ty.clone()),
+                    Some(sock_err_ty.clone()),
                 )),
             ),
             move |ctx, args| {
                 let family = P3IpAddressFamily::from_val(args.first())?;
                 let slot = match q.try_acquire() {
                     Ok(s) => s,
-                    Err(code) => {
-                        return Ok(Some(ComponentVal::err(Some(net_error_to_val(code)))));
+                    Err(_) => {
+                        return Ok(Some(ComponentVal::err(Some(
+                            P3SocketErrorCode::OutOfMemory.to_val(),
+                        ))));
                     }
                 };
                 let sock = P3TcpSocket {
                     inner: Arc::new(Mutex::new(P3TcpSocketInner {
                         family,
                         state: P3TcpState::Unbound,
-                        _slot: slot,
+                        opts: P3TcpSocketOptions::default(),
+                        slot: Arc::new(slot),
                     })),
                 };
                 let handle =
@@ -4965,7 +8810,7 @@ fn register_sockets<T: Send + 'static>(
                     ("self".into(), ValType::Borrow(types.tcp_socket)),
                     ("local-address".into(), sock_addr_ty.clone()),
                 ],
-                Some(res_void_net_err.clone()),
+                Some(res_void_sock_err.clone()),
             ),
             move |ctx, args| {
                 let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
@@ -4979,47 +8824,52 @@ fn register_sockets<T: Send + 'static>(
                     component_err(ComponentError::resource("tcp-socket lock poisoned"))
                 })?;
                 if !matches!(guard.state, P3TcpState::Unbound) {
-                    return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        NetErrorCode::InvalidState,
-                    )))));
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
                 }
                 if !guard.family.matches_addr(addr) {
-                    return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        NetErrorCode::InvalidArgument,
-                    )))));
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
                 }
                 if !pol.permits_socket_addr(addr) {
-                    return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        NetErrorCode::AccessDenied,
-                    )))));
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::AccessDenied.to_val(),
+                    ))));
                 }
                 let listener = match TcpListener::bind(addr) {
                     Ok(l) => l,
                     Err(e) => {
-                        return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                            io_err_to_net_error(&e),
-                        )))));
+                        return Ok(Some(ComponentVal::err(Some(
+                            io_err_to_p3_socket_error(&e).to_val(),
+                        ))));
                     }
                 };
                 if let Err(e) = listener.set_nonblocking(true) {
-                    return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        io_err_to_net_error(&e),
-                    )))));
+                    return Ok(Some(ComponentVal::err(Some(
+                        io_err_to_p3_socket_error(&e).to_val(),
+                    ))));
                 }
+                let _ = listener.set_ttl(u32::from(guard.opts.hop_limit));
                 guard.state = P3TcpState::Bound(listener);
                 Ok(Some(ComponentVal::ok(None)))
             },
         )?;
 
         // `[method]tcp-socket.listen`
+        // Allows BOTH explicitly `Bound` sockets and `Unbound` sockets (performing a policy-checked
+        // implicit bind per `sockets.wit`). Dropping the parent `tcp-socket` handle does NOT kill
+        // the returned accept stream.
         let q = quota.clone();
+        let pol = policy.clone();
         inst.func(
             "[method]tcp-socket.listen",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.tcp_socket))],
                 Some(ValType::result(
                     Some(ValType::stream(Some(ValType::Own(types.tcp_socket)))),
-                    Some(net_err_ty.clone()),
+                    Some(sock_err_ty.clone()),
                 )),
             ),
             move |ctx, args| {
@@ -5033,52 +8883,81 @@ fn register_sockets<T: Send + 'static>(
                 let mut guard = inner.lock().map_err(|_| {
                     component_err(ComponentError::resource("tcp-socket lock poisoned"))
                 })?;
+                let family = guard.family;
+                let opts = guard.opts;
+                let slot = Arc::clone(&guard.slot);
                 let prev = std::mem::replace(&mut guard.state, P3TcpState::Closed);
-                let P3TcpState::Bound(listener) = prev else {
-                    guard.state = prev;
-                    return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        NetErrorCode::InvalidState,
-                    )))));
-                };
-                let listener_clone = match listener.try_clone() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        guard.state = P3TcpState::Bound(listener);
-                        return Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                            io_err_to_net_error(&e),
-                        )))));
+                let listener = match prev {
+                    P3TcpState::Bound(l) => l,
+                    P3TcpState::Unbound => {
+                        let bind_addr = match implicit_bind_addr_for_policy(family, &pol) {
+                            Ok(a) => a,
+                            Err(code) => {
+                                guard.state = P3TcpState::Unbound;
+                                return Ok(Some(ComponentVal::err(Some(code.to_val()))));
+                            }
+                        };
+                        let l = match TcpListener::bind(bind_addr) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                guard.state = P3TcpState::Unbound;
+                                return Ok(Some(ComponentVal::err(Some(
+                                    io_err_to_p3_socket_error(&e).to_val(),
+                                ))));
+                            }
+                        };
+                        if let Err(e) = l.set_nonblocking(true) {
+                            guard.state = P3TcpState::Unbound;
+                            return Ok(Some(ComponentVal::err(Some(
+                                io_err_to_p3_socket_error(&e).to_val(),
+                            ))));
+                        }
+                        let _ = l.set_ttl(u32::from(opts.hop_limit));
+                        l
+                    }
+                    other => {
+                        guard.state = other;
+                        return Ok(Some(ComponentVal::err(Some(
+                            P3SocketErrorCode::InvalidState.to_val(),
+                        ))));
                     }
                 };
-                let (sr, sw) = async_state
+                let (sr, sw) = match async_state
                     .lock()
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
                     .stream_new(Some(ValType::Own(types.tcp_socket)))
-                    .map_err(component_err)?;
-                let stop = Arc::new(AtomicBool::new(false));
-                let family = guard.family;
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        guard.state = P3TcpState::Bound(listener);
+                        return Err(component_err(e));
+                    }
+                };
+                let listener = Arc::new(listener);
                 guard.state = P3TcpState::Listening {
-                    listener,
-                    stop: Arc::clone(&stop),
+                    listener: Arc::clone(&listener),
                 };
                 drop(guard);
 
                 spawn_tcp_accept_pump(
-                    listener_clone,
+                    listener,
+                    slot,
                     family,
+                    opts,
                     q.clone(),
                     types.tcp_socket,
                     Arc::clone(ctx.resources()),
                     async_state,
                     sw,
-                    stop,
                 );
                 Ok(Some(ComponentVal::ok(Some(ComponentVal::Stream(sr)))))
             },
         )?;
 
         // `[method]tcp-socket.connect`
+        // Allows BOTH `Unbound` and explicitly `Bound` sockets per `sockets.wit`.
         let pol = policy.clone();
         inst.func_async(
             "[method]tcp-socket.connect",
@@ -5087,7 +8966,7 @@ fn register_sockets<T: Send + 'static>(
                     ("self".into(), ValType::Borrow(types.tcp_socket)),
                     ("remote-address".into(), sock_addr_ty.clone()),
                 ],
-                Some(res_void_net_err.clone()),
+                Some(res_void_sock_err.clone()),
             ),
             move |ctx, args| {
                 let pol = pol.clone();
@@ -5101,36 +8980,41 @@ fn register_sockets<T: Send + 'static>(
                         ))
                     })?;
 
-                    {
+                    let hop_limit = {
                         let mut guard = inner.lock().map_err(|_| {
                             component_err(ComponentError::resource("tcp-socket lock poisoned"))
                         })?;
-                        if !matches!(guard.state, P3TcpState::Unbound) {
+                        if !matches!(guard.state, P3TcpState::Unbound | P3TcpState::Bound(_)) {
                             return Ok((
                                 ctx,
-                                Some(ComponentVal::err(Some(net_error_to_val(
-                                    NetErrorCode::InvalidState,
-                                )))),
+                                Some(ComponentVal::err(Some(
+                                    P3SocketErrorCode::InvalidState.to_val(),
+                                ))),
                             ));
                         }
-                        if !guard.family.matches_addr(addr) || addr.port() == 0 {
+                        if !guard.family.matches_addr(addr)
+                            || addr.port() == 0
+                            || addr.ip().is_unspecified()
+                        {
                             return Ok((
                                 ctx,
-                                Some(ComponentVal::err(Some(net_error_to_val(
-                                    NetErrorCode::InvalidArgument,
-                                )))),
+                                Some(ComponentVal::err(Some(
+                                    P3SocketErrorCode::InvalidArgument.to_val(),
+                                ))),
                             ));
                         }
                         if !pol.permits_socket_addr(addr) {
                             return Ok((
                                 ctx,
-                                Some(ComponentVal::err(Some(net_error_to_val(
-                                    NetErrorCode::AccessDenied,
-                                )))),
+                                Some(ComponentVal::err(Some(
+                                    P3SocketErrorCode::AccessDenied.to_val(),
+                                ))),
                             ));
                         }
+                        // Releases any pre-bound `TcpListener` placeholder before dialing.
                         guard.state = P3TcpState::Connecting;
-                    }
+                        guard.opts.hop_limit
+                    };
 
                     let outcome = AsyncTcpConnectFuture::start(addr, connect_timeout).await;
                     let mut guard = inner.lock().map_err(|_| {
@@ -5138,16 +9022,17 @@ fn register_sockets<T: Send + 'static>(
                     })?;
                     match outcome {
                         Ok(stream) => {
+                            let _ = stream.set_ttl(u32::from(hop_limit));
                             guard.state = P3TcpState::Connected {
                                 stream: Arc::new(stream),
+                                sending: false,
                                 receiving: false,
-                                rx_stop: None,
                             };
                             Ok((ctx, Some(ComponentVal::ok(None))))
                         }
                         Err(code) => {
                             guard.state = P3TcpState::Closed;
-                            Ok((ctx, Some(ComponentVal::err(Some(net_error_to_val(code))))))
+                            Ok((ctx, Some(ComponentVal::err(Some(code.to_val())))))
                         }
                     }
                 })
@@ -5155,69 +9040,70 @@ fn register_sockets<T: Send + 'static>(
         )?;
 
         // `[method]tcp-socket.send`
-        inst.func_async(
+        // Per official `sockets.wit`, synchronous returning `future<result<_, error-code>>`,
+        // enforcing at-most-once `send` per socket and issuing `Shutdown::Write` on stream EOF.
+        let send_fut_res_ty = res_void_sock_err.clone();
+        inst.func(
             "[method]tcp-socket.send",
-            ComponentFuncType::new_async(
+            ComponentFuncType::new(
                 vec![
                     ("self".into(), ValType::Borrow(types.tcp_socket)),
                     ("data".into(), ValType::stream(Some(ValType::U8))),
                 ],
-                Some(res_void_net_err.clone()),
+                Some(ValType::future(Some(send_fut_res_ty.clone()))),
             ),
             move |ctx, args| {
-                Box::pin(async move {
-                    let handle =
-                        expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
-                    let readable = expect_stream(args.get(1), "data")?;
-                    let async_state = require_async_state(ctx.resources())?;
-                    let inner = ctx.with_resources(|table| {
-                        Ok(Arc::clone(
-                            &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
-                        ))
-                    })?;
-                    let stream = {
-                        let guard = inner.lock().map_err(|_| {
-                            component_err(ComponentError::resource("tcp-socket lock poisoned"))
-                        })?;
-                        match &guard.state {
-                            P3TcpState::Connected { stream, .. } => Arc::clone(stream),
-                            _ => {
-                                if let Ok(mut ag) = async_state.lock() {
-                                    let _ = ag.stream_drop_readable(readable);
-                                }
-                                return Ok((
-                                    ctx,
-                                    Some(ComponentVal::err(Some(net_error_to_val(
-                                        NetErrorCode::InvalidState,
-                                    )))),
-                                ));
-                            }
-                        }
-                    };
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let readable = expect_stream(args.get(1), "data")?;
+                let async_state = require_async_state(ctx.resources())?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
 
-                    let mut reader = HostStreamReaderGuard::new(async_state, readable);
-                    let deadline = Some(Instant::now() + io_timeout);
-                    while let Some(chunk) =
-                        read_next_byte_chunk_async(&mut reader, STREAM_CHUNK_ITEMS).await?
-                    {
-                        if let Err(code) =
-                            AsyncTcpWriteAllFuture::new(&stream, &chunk, deadline).await
-                        {
-                            reader.finish();
-                            return Ok((
-                                ctx,
-                                Some(ComponentVal::err(Some(net_error_to_val(code)))),
-                            ));
+                let (fut_r, fut_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
+                        component_err(ComponentError::resource("async state lock poisoned"))
+                    })?;
+                    alloc_completion_future(&mut ag, send_fut_res_ty.clone())?
+                };
+
+                let stream_and_slot = {
+                    let mut guard = inner.lock().map_err(|_| {
+                        component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                    })?;
+                    let slot = Arc::clone(&guard.slot);
+                    match &mut guard.state {
+                        P3TcpState::Connected {
+                            stream, sending, ..
+                        } if !*sending => {
+                            *sending = true;
+                            Some((Arc::clone(stream), slot))
                         }
+                        _ => None,
                     }
-                    reader.finish();
-                    Ok((ctx, Some(ComponentVal::ok(None))))
-                })
+                };
+
+                let Some((stream, slot)) = stream_and_slot else {
+                    if let Ok(mut ag) = async_state.lock() {
+                        let _ = ag.stream_drop_readable(readable);
+                    }
+                    write_future_reliably_sync(
+                        &async_state,
+                        fut_w,
+                        ComponentVal::err(Some(P3SocketErrorCode::InvalidState.to_val())),
+                    );
+                    return Ok(Some(ComponentVal::Future(fut_r)));
+                };
+
+                spawn_tcp_send_pump(stream, slot, async_state, readable, fut_w, io_timeout);
+                Ok(Some(ComponentVal::Future(fut_r)))
             },
         )?;
 
         // `[method]tcp-socket.receive`
-        let rx_fut_ty = res_void_net_err.clone();
+        let rx_fut_ty = res_void_sock_err.clone();
         inst.func(
             "[method]tcp-socket.receive",
             ComponentFuncType::new(
@@ -5236,31 +9122,28 @@ fn register_sockets<T: Send + 'static>(
                     ))
                 })?;
 
-                let stream_opt = {
+                let stream_and_slot = {
                     let mut guard = inner.lock().map_err(|_| {
                         component_err(ComponentError::resource("tcp-socket lock poisoned"))
                     })?;
+                    let slot = Arc::clone(&guard.slot);
                     match &mut guard.state {
                         P3TcpState::Connected {
-                            stream,
-                            receiving,
-                            rx_stop,
+                            stream, receiving, ..
                         } if !*receiving => {
                             *receiving = true;
-                            let stop = Arc::new(AtomicBool::new(false));
-                            *rx_stop = Some(Arc::clone(&stop));
-                            Some((Arc::clone(stream), stop))
+                            Some((Arc::clone(stream), slot))
                         }
                         _ => None,
                     }
                 };
 
-                let Some((stream, stop)) = stream_opt else {
+                let Some((stream, slot)) = stream_and_slot else {
                     let (sr, fr) = create_populated_byte_stream_and_future(
                         &async_state,
                         rx_fut_ty.clone(),
                         Vec::new(),
-                        ComponentVal::err(Some(net_error_to_val(NetErrorCode::InvalidState))),
+                        ComponentVal::err(Some(P3SocketErrorCode::InvalidState.to_val())),
                     )?;
                     return Ok(Some(ComponentVal::Tuple(vec![
                         ComponentVal::Stream(sr),
@@ -5289,9 +9172,9 @@ fn register_sockets<T: Send + 'static>(
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
-                            done_status = Some(ComponentVal::err(Some(net_error_to_val(
-                                io_err_to_net_error(&e),
-                            ))));
+                            done_status = Some(ComponentVal::err(Some(
+                                io_err_to_p3_socket_error(&e).to_val(),
+                            )));
                             break;
                         }
                     }
@@ -5315,23 +9198,20 @@ fn register_sockets<T: Send + 'static>(
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
                     let (sr, sw) = ag.stream_new(Some(ValType::U8)).map_err(component_err)?;
-                    let (fr, fw) = match ag.future_new(Some(rx_fut_ty.clone())) {
+                    let (fr, fw) = match alloc_completion_future(&mut ag, rx_fut_ty.clone()) {
                         Ok(pair) => pair,
                         Err(e) => {
                             let _ = ag.stream_drop_writable(sw);
                             let _ = ag.stream_drop_readable(sr);
-                            return Err(component_err(e));
+                            return Err(e);
                         }
                     };
-                    if !initial.is_empty() {
-                        let items: Vec<ComponentVal> =
-                            initial.into_iter().map(ComponentVal::U8).collect();
-                        let _ = ag.stream_write(sw, items);
-                    }
                     (sr, sw, fr, fw)
                 };
 
-                spawn_tcp_rx_pump(stream, async_state, sw, fw, stop);
+                // Hand `initial` directly into the pump's pending queue so buffer pressure can
+                // NEVER drop initial bytes.
+                spawn_tcp_rx_pump(stream, slot, async_state, sw, fw, initial);
                 Ok(Some(ComponentVal::Tuple(vec![
                     ComponentVal::Stream(sr),
                     ComponentVal::Future(fr),
@@ -5339,14 +9219,14 @@ fn register_sockets<T: Send + 'static>(
             },
         )?;
 
-        // `[method]tcp-socket.local-address`
+        // `[method]tcp-socket.get-local-address`
         inst.func(
-            "[method]tcp-socket.local-address",
+            "[method]tcp-socket.get-local-address",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.tcp_socket))],
                 Some(ValType::result(
                     Some(sock_addr_ty.clone()),
-                    Some(net_err_ty.clone()),
+                    Some(sock_err_ty.clone()),
                 )),
             ),
             move |ctx, args| {
@@ -5360,29 +9240,32 @@ fn register_sockets<T: Send + 'static>(
                     component_err(ComponentError::resource("tcp-socket lock poisoned"))
                 })?;
                 let addr_res = match &guard.state {
-                    P3TcpState::Bound(l) | P3TcpState::Listening { listener: l, .. } => {
-                        l.local_addr().map_err(|e| io_err_to_net_error(&e))
+                    P3TcpState::Bound(l) => {
+                        l.local_addr().map_err(|e| io_err_to_p3_socket_error(&e))
                     }
-                    P3TcpState::Connected { stream, .. } => {
-                        stream.local_addr().map_err(|e| io_err_to_net_error(&e))
-                    }
-                    _ => Err(NetErrorCode::InvalidState),
+                    P3TcpState::Listening { listener } => listener
+                        .local_addr()
+                        .map_err(|e| io_err_to_p3_socket_error(&e)),
+                    P3TcpState::Connected { stream, .. } => stream
+                        .local_addr()
+                        .map_err(|e| io_err_to_p3_socket_error(&e)),
+                    _ => Err(P3SocketErrorCode::InvalidState),
                 };
                 Ok(Some(match addr_res {
                     Ok(a) => ComponentVal::ok(Some(socket_addr_to_val(a))),
-                    Err(c) => ComponentVal::err(Some(net_error_to_val(c))),
+                    Err(c) => ComponentVal::err(Some(c.to_val())),
                 }))
             },
         )?;
 
-        // `[method]tcp-socket.remote-address`
+        // `[method]tcp-socket.get-remote-address`
         inst.func(
-            "[method]tcp-socket.remote-address",
+            "[method]tcp-socket.get-remote-address",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.tcp_socket))],
                 Some(ValType::result(
-                    Some(sock_addr_ty),
-                    Some(net_err_ty.clone()),
+                    Some(sock_addr_ty.clone()),
+                    Some(sock_err_ty.clone()),
                 )),
             ),
             move |ctx, args| {
@@ -5396,21 +9279,45 @@ fn register_sockets<T: Send + 'static>(
                     component_err(ComponentError::resource("tcp-socket lock poisoned"))
                 })?;
                 let addr_res = match &guard.state {
-                    P3TcpState::Connected { stream, .. } => {
-                        stream.peer_addr().map_err(|e| io_err_to_net_error(&e))
-                    }
-                    _ => Err(NetErrorCode::InvalidState),
+                    P3TcpState::Connected { stream, .. } => stream
+                        .peer_addr()
+                        .map_err(|e| io_err_to_p3_socket_error(&e)),
+                    _ => Err(P3SocketErrorCode::InvalidState),
                 };
                 Ok(Some(match addr_res {
                     Ok(a) => ComponentVal::ok(Some(socket_addr_to_val(a))),
-                    Err(c) => ComponentVal::err(Some(net_error_to_val(c))),
+                    Err(c) => ComponentVal::err(Some(c.to_val())),
                 }))
             },
         )?;
 
-        // `[method]tcp-socket.address-family`
+        // `[method]tcp-socket.get-is-listening`
         inst.func(
-            "[method]tcp-socket.address-family",
+            "[method]tcp-socket.get-is-listening",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::Bool),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                Ok(Some(ComponentVal::Bool(matches!(
+                    guard.state,
+                    P3TcpState::Listening { .. }
+                ))))
+            },
+        )?;
+
+        // `[method]tcp-socket.get-address-family`
+        inst.func(
+            "[method]tcp-socket.get-address-family",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.tcp_socket))],
                 Some(ip_address_family_type()),
@@ -5429,34 +9336,59 @@ fn register_sockets<T: Send + 'static>(
             },
         )?;
 
-        // `[method]tcp-socket.shutdown`
+        // `[method]tcp-socket.set-listen-backlog-size`
         inst.func(
-            "[method]tcp-socket.shutdown",
+            "[method]tcp-socket.set-listen-backlog-size",
             ComponentFuncType::new(
                 vec![
                     ("self".into(), ValType::Borrow(types.tcp_socket)),
-                    ("shutdown-type".into(), shutdown_type_enum()),
+                    ("value".into(), ValType::U64),
                 ],
-                Some(res_void_net_err),
+                Some(res_void_sock_err.clone()),
             ),
             move |ctx, args| {
                 let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
-                let how = match args.get(1) {
-                    Some(ComponentVal::Enum {
-                        discriminant: 0, ..
-                    }) => Shutdown::Read,
-                    Some(ComponentVal::Enum {
-                        discriminant: 1, ..
-                    }) => Shutdown::Write,
-                    Some(ComponentVal::Enum {
-                        discriminant: 2, ..
-                    }) => Shutdown::Both,
-                    _ => {
-                        return Err(component_err(ComponentError::canon(
-                            "expected shutdown-type enum",
-                        )));
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                match guard.state {
+                    P3TcpState::Unbound | P3TcpState::Bound(_) => {
+                        guard.opts.listen_backlog = value;
+                        Ok(Some(ComponentVal::ok(None)))
                     }
-                };
+                    P3TcpState::Listening { .. } => Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::NotSupported.to_val(),
+                    )))),
+                    _ => Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    )))),
+                }
+            },
+        )?;
+
+        // `[method]tcp-socket.get/set-keep-alive-*`, `hop-limit`, `receive/send-buffer-size`
+        inst.func(
+            "[method]tcp-socket.get-keep-alive-enabled",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::Bool),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
                 let inner = ctx.with_resources(|table| {
                     Ok(Arc::clone(
                         &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
@@ -5465,17 +9397,1111 @@ fn register_sockets<T: Send + 'static>(
                 let guard = inner.lock().map_err(|_| {
                     component_err(ComponentError::resource("tcp-socket lock poisoned"))
                 })?;
-                match &guard.state {
-                    P3TcpState::Connected { stream, .. } => match stream.shutdown(how) {
-                        Ok(()) => Ok(Some(ComponentVal::ok(None))),
-                        Err(e) => Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                            io_err_to_net_error(&e),
-                        ))))),
-                    },
-                    _ => Ok(Some(ComponentVal::err(Some(net_error_to_val(
-                        NetErrorCode::InvalidState,
-                    ))))),
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
                 }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::Bool(
+                    guard.opts.keep_alive_enabled,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-keep-alive-enabled",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::Bool),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_bool(args.get(1), "value")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.keep_alive_enabled = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-keep-alive-idle-time",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U64),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.opts.keep_alive_idle_ns,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-keep-alive-idle-time",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.keep_alive_idle_ns = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-keep-alive-interval",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U64),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.opts.keep_alive_interval_ns,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-keep-alive-interval",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.keep_alive_interval_ns = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-keep-alive-count",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U32),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U32(
+                    guard.opts.keep_alive_count,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-keep-alive-count",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U32),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u32(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.keep_alive_count = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-hop-limit",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U8),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                let live_ttl = match &guard.state {
+                    P3TcpState::Bound(l) => l.ttl().ok().and_then(|v| u8::try_from(v).ok()),
+                    P3TcpState::Listening { listener } => {
+                        listener.ttl().ok().and_then(|v| u8::try_from(v).ok())
+                    }
+                    P3TcpState::Connected { stream, .. } => {
+                        stream.ttl().ok().and_then(|v| u8::try_from(v).ok())
+                    }
+                    _ => None,
+                };
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U8(
+                    live_ttl.unwrap_or(guard.opts.hop_limit),
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-hop-limit",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U8),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u8(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                let res = match &guard.state {
+                    P3TcpState::Bound(l) => l.set_ttl(u32::from(value)),
+                    P3TcpState::Listening { listener } => listener.set_ttl(u32::from(value)),
+                    P3TcpState::Connected { stream, .. } => stream.set_ttl(u32::from(value)),
+                    _ => Ok(()),
+                };
+                if let Err(e) = res {
+                    return Ok(Some(ComponentVal::err(Some(
+                        io_err_to_p3_socket_error(&e).to_val(),
+                    ))));
+                }
+                guard.opts.hop_limit = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-receive-buffer-size",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U64),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.opts.recv_buf_size,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-receive-buffer-size",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.recv_buf_size = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.get-send-buffer-size",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.tcp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U64),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.opts.send_buf_size,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]tcp-socket.set-send-buffer-size",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.tcp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.tcp_socket, "tcp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3TcpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("tcp-socket lock poisoned"))
+                })?;
+                if matches!(guard.state, P3TcpState::Closed) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                guard.opts.send_buf_size = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        // --- `udp-socket` ---
+
+        let q = quota;
+        inst.func(
+            "[static]udp-socket.create",
+            ComponentFuncType::new(
+                vec![("address-family".into(), ip_address_family_type())],
+                Some(ValType::result(
+                    Some(ValType::Own(types.udp_socket)),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let family = P3IpAddressFamily::from_val(args.first())?;
+                let slot = match q.try_acquire() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return Ok(Some(ComponentVal::err(Some(
+                            P3SocketErrorCode::OutOfMemory.to_val(),
+                        ))));
+                    }
+                };
+                let sock = P3UdpSocket {
+                    inner: Arc::new(Mutex::new(P3UdpSocketInner {
+                        family,
+                        state: P3UdpState::Unbound,
+                        unicast_hop_limit: 64,
+                        recv_buf_size: 65_536,
+                        send_buf_size: 65_536,
+                        _slot: slot,
+                    })),
+                };
+                let handle =
+                    ctx.with_resources(|table| table.new_host_own(types.udp_socket, sock))?;
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(handle)))))
+            },
+        )?;
+
+        let pol = policy.clone();
+        inst.func(
+            "[method]udp-socket.bind",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("local-address".into(), sock_addr_ty.clone()),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let addr = val_to_socket_addr(args.get(1))?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                if !matches!(guard.state, P3UdpState::Unbound) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    ))));
+                }
+                if !guard.family.matches_addr(addr) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                if !pol.permits_socket_addr(addr) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::AccessDenied.to_val(),
+                    ))));
+                }
+                let sock = match UdpSocket::bind(addr) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(Some(ComponentVal::err(Some(
+                            io_err_to_p3_socket_error(&e).to_val(),
+                        ))));
+                    }
+                };
+                if let Err(e) = sock.set_nonblocking(true) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        io_err_to_p3_socket_error(&e).to_val(),
+                    ))));
+                }
+                let _ = sock.set_ttl(u32::from(guard.unicast_hop_limit));
+                guard.state = P3UdpState::Bound {
+                    socket: Arc::new(sock),
+                    remote: None,
+                };
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        let pol = policy.clone();
+        inst.func(
+            "[method]udp-socket.connect",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("remote-address".into(), sock_addr_ty.clone()),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let addr = val_to_socket_addr(args.get(1))?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                if !guard.family.matches_addr(addr)
+                    || addr.port() == 0
+                    || addr.ip().is_unspecified()
+                {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                if !pol.permits_socket_addr(addr) {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::AccessDenied.to_val(),
+                    ))));
+                }
+                if matches!(guard.state, P3UdpState::Unbound) {
+                    let bind_addr = match implicit_bind_addr_for_policy(guard.family, &pol) {
+                        Ok(a) => a,
+                        Err(code) => return Ok(Some(ComponentVal::err(Some(code.to_val())))),
+                    };
+                    let sock = match UdpSocket::bind(bind_addr) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(Some(ComponentVal::err(Some(
+                                io_err_to_p3_socket_error(&e).to_val(),
+                            ))));
+                        }
+                    };
+                    if let Err(e) = sock.set_nonblocking(true) {
+                        return Ok(Some(ComponentVal::err(Some(
+                            io_err_to_p3_socket_error(&e).to_val(),
+                        ))));
+                    }
+                    let _ = sock.set_ttl(u32::from(guard.unicast_hop_limit));
+                    guard.state = P3UdpState::Bound {
+                        socket: Arc::new(sock),
+                        remote: Some(addr),
+                    };
+                } else if let P3UdpState::Bound { remote, .. } = &mut guard.state {
+                    *remote = Some(addr);
+                }
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.disconnect",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                match &mut guard.state {
+                    P3UdpState::Bound { remote, .. } if remote.is_some() => {
+                        *remote = None;
+                        Ok(Some(ComponentVal::ok(None)))
+                    }
+                    _ => Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidState.to_val(),
+                    )))),
+                }
+            },
+        )?;
+
+        let pol = policy.clone();
+        inst.func_async(
+            "[method]udp-socket.send",
+            ComponentFuncType::new_async(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("data".into(), ValType::list(ValType::U8)),
+                    (
+                        "remote-address".into(),
+                        ValType::option(sock_addr_ty.clone()),
+                    ),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let pol = pol.clone();
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                    let data = args
+                        .get(1)
+                        .ok_or_else(|| component_err(ComponentError::canon("missing udp data")))?
+                        .as_bytes()
+                        .map_err(component_err)?;
+                    let explicit_remote = match args.get(2) {
+                        Some(ComponentVal::Option(None)) => None,
+                        Some(ComponentVal::Option(Some(inner))) => {
+                            Some(val_to_socket_addr(Some(inner.as_ref()))?)
+                        }
+                        _ => {
+                            return Err(component_err(ComponentError::canon(
+                                "expected option<ip-socket-address>",
+                            )));
+                        }
+                    };
+                    if data.len() > MAX_UDP_DATAGRAM_BYTES {
+                        return Ok((
+                            ctx,
+                            Some(ComponentVal::err(Some(
+                                P3SocketErrorCode::DatagramTooLarge.to_val(),
+                            ))),
+                        ));
+                    }
+                    let inner = ctx.with_resources(|table| {
+                        Ok(Arc::clone(
+                            &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                        ))
+                    })?;
+                    let (socket, target) = {
+                        let mut guard = inner.lock().map_err(|_| {
+                            component_err(ComponentError::resource("udp-socket lock poisoned"))
+                        })?;
+                        let connected_remote = match &guard.state {
+                            P3UdpState::Bound { remote, .. } => *remote,
+                            P3UdpState::Unbound => None,
+                        };
+                        let target = match (connected_remote, explicit_remote) {
+                            (Some(c), None) => c,
+                            (Some(c), Some(r)) if c == r => c,
+                            (Some(_), Some(_)) => {
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::err(Some(
+                                        P3SocketErrorCode::InvalidArgument.to_val(),
+                                    ))),
+                                ));
+                            }
+                            (None, Some(r)) => r,
+                            (None, None) => {
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::err(Some(
+                                        P3SocketErrorCode::InvalidArgument.to_val(),
+                                    ))),
+                                ));
+                            }
+                        };
+                        if !guard.family.matches_addr(target)
+                            || target.port() == 0
+                            || target.ip().is_unspecified()
+                        {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(
+                                    P3SocketErrorCode::InvalidArgument.to_val(),
+                                ))),
+                            ));
+                        }
+                        if !pol.permits_socket_addr(target) {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(
+                                    P3SocketErrorCode::AccessDenied.to_val(),
+                                ))),
+                            ));
+                        }
+                        if matches!(guard.state, P3UdpState::Unbound) {
+                            let bind_addr = match implicit_bind_addr_for_policy(guard.family, &pol)
+                            {
+                                Ok(a) => a,
+                                Err(code) => {
+                                    return Ok((ctx, Some(ComponentVal::err(Some(code.to_val())))));
+                                }
+                            };
+                            let sock = match UdpSocket::bind(bind_addr) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    return Ok((
+                                        ctx,
+                                        Some(ComponentVal::err(Some(
+                                            io_err_to_p3_socket_error(&e).to_val(),
+                                        ))),
+                                    ));
+                                }
+                            };
+                            if let Err(e) = sock.set_nonblocking(true) {
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::err(Some(
+                                        io_err_to_p3_socket_error(&e).to_val(),
+                                    ))),
+                                ));
+                            }
+                            let _ = sock.set_ttl(u32::from(guard.unicast_hop_limit));
+                            guard.state = P3UdpState::Bound {
+                                socket: Arc::new(sock),
+                                remote: None,
+                            };
+                        }
+                        let P3UdpState::Bound { socket, .. } = &guard.state else {
+                            unreachable!();
+                        };
+                        (Arc::clone(socket), target)
+                    };
+                    let deadline = Some(Instant::now() + io_timeout);
+                    let out = match AsyncUdpSendFuture::new(&socket, &data, Some(target), deadline)
+                        .await
+                    {
+                        Ok(()) => ComponentVal::ok(None),
+                        Err(code) => ComponentVal::err(Some(code.to_val())),
+                    };
+                    Ok((ctx, Some(out)))
+                })
+            },
+        )?;
+
+        inst.func_async(
+            "[method]udp-socket.receive",
+            ComponentFuncType::new_async(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(
+                    Some(ValType::Tuple(vec![
+                        ValType::list(ValType::U8),
+                        sock_addr_ty.clone(),
+                    ])),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                Box::pin(async move {
+                    let handle =
+                        expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                    let inner = ctx.with_resources(|table| {
+                        Ok(Arc::clone(
+                            &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                        ))
+                    })?;
+                    let (socket, connected_remote) = {
+                        let guard = inner.lock().map_err(|_| {
+                            component_err(ComponentError::resource("udp-socket lock poisoned"))
+                        })?;
+                        match &guard.state {
+                            P3UdpState::Bound { socket, remote } => (Arc::clone(socket), *remote),
+                            P3UdpState::Unbound => {
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::err(Some(
+                                        P3SocketErrorCode::InvalidState.to_val(),
+                                    ))),
+                                ));
+                            }
+                        }
+                    };
+                    let deadline = Some(Instant::now() + io_timeout);
+                    loop {
+                        match AsyncUdpRecvFuture::new(&socket, None, deadline).await {
+                            Ok((bytes, peer)) => {
+                                if let Some(expected) = connected_remote
+                                    && peer != expected
+                                {
+                                    continue;
+                                }
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::ok(Some(ComponentVal::Tuple(vec![
+                                        ComponentVal::bytes(&bytes),
+                                        socket_addr_to_val(peer),
+                                    ])))),
+                                ));
+                            }
+                            Err(code) => {
+                                return Ok((ctx, Some(ComponentVal::err(Some(code.to_val())))));
+                            }
+                        }
+                    }
+                })
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-local-address",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(
+                    Some(sock_addr_ty.clone()),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                let res = match &guard.state {
+                    P3UdpState::Bound { socket, .. } => socket
+                        .local_addr()
+                        .map_err(|e| io_err_to_p3_socket_error(&e)),
+                    P3UdpState::Unbound => Err(P3SocketErrorCode::InvalidState),
+                };
+                Ok(Some(match res {
+                    Ok(a) => ComponentVal::ok(Some(socket_addr_to_val(a))),
+                    Err(c) => ComponentVal::err(Some(c.to_val())),
+                }))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-remote-address",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(
+                    Some(sock_addr_ty),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                let res = match &guard.state {
+                    P3UdpState::Bound {
+                        remote: Some(a), ..
+                    } => Ok(*a),
+                    _ => Err(P3SocketErrorCode::InvalidState),
+                };
+                Ok(Some(match res {
+                    Ok(a) => ComponentVal::ok(Some(socket_addr_to_val(a))),
+                    Err(c) => ComponentVal::err(Some(c.to_val())),
+                }))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-address-family",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ip_address_family_type()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                Ok(Some(guard.family.to_val()))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-unicast-hop-limit",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U8),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                let live_ttl = match &guard.state {
+                    P3UdpState::Bound { socket, .. } => {
+                        socket.ttl().ok().and_then(|v| u8::try_from(v).ok())
+                    }
+                    P3UdpState::Unbound => None,
+                };
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U8(
+                    live_ttl.unwrap_or(guard.unicast_hop_limit),
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.set-unicast-hop-limit",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("value".into(), ValType::U8),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let value = expect_u8(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                if let P3UdpState::Bound { socket, .. } = &guard.state
+                    && let Err(e) = socket.set_ttl(u32::from(value))
+                {
+                    return Ok(Some(ComponentVal::err(Some(
+                        io_err_to_p3_socket_error(&e).to_val(),
+                    ))));
+                }
+                guard.unicast_hop_limit = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-receive-buffer-size",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(
+                    Some(ValType::U64),
+                    Some(sock_err_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.recv_buf_size,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.set-receive-buffer-size",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err.clone()),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                guard.recv_buf_size = value;
+                Ok(Some(ComponentVal::ok(None)))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.get-send-buffer-size",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.udp_socket))],
+                Some(ValType::result(Some(ValType::U64), Some(sock_err_ty))),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
+                    guard.send_buf_size,
+                )))))
+            },
+        )?;
+
+        inst.func(
+            "[method]udp-socket.set-send-buffer-size",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(types.udp_socket)),
+                    ("value".into(), ValType::U64),
+                ],
+                Some(res_void_sock_err),
+            ),
+            move |ctx, args| {
+                let handle = expect_borrow_handle(args.first(), types.udp_socket, "udp-socket")?;
+                let value = expect_u64(args.get(1), "value")?;
+                if value == 0 {
+                    return Ok(Some(ComponentVal::err(Some(
+                        P3SocketErrorCode::InvalidArgument.to_val(),
+                    ))));
+                }
+                let inner = ctx.with_resources(|table| {
+                    Ok(Arc::clone(
+                        &table.get_host_payload::<P3UdpSocket>(handle)?.inner,
+                    ))
+                })?;
+                let mut guard = inner.lock().map_err(|_| {
+                    component_err(ComponentError::resource("udp-socket lock poisoned"))
+                })?;
+                guard.send_buf_size = value;
+                Ok(Some(ComponentVal::ok(None)))
             },
         )?;
     }
@@ -5483,7 +10509,7 @@ fn register_sockets<T: Send + 'static>(
     // `wasi:sockets/ip-name-lookup@0.3.0::resolve-addresses`
     {
         let inst = linker.instance(WASI_P3_SOCKETS_IP_NAME_LOOKUP);
-        inst.ty("error-code", ComponentType::Val(net_err_ty.clone()))
+        inst.ty("error-code", ComponentType::Val(dns_err_ty.clone()))
             .ty("ip-address", ComponentType::Val(ip_address_type()));
 
         let pol = policy;
@@ -5493,7 +10519,7 @@ fn register_sockets<T: Send + 'static>(
                 vec![("name".into(), ValType::String)],
                 Some(ValType::result(
                     Some(ValType::list(ip_address_type())),
-                    Some(net_err_ty),
+                    Some(dns_err_ty),
                 )),
             ),
             move |ctx, args| {
@@ -5503,26 +10529,38 @@ fn register_sockets<T: Send + 'static>(
                     if name.is_empty() || name.contains('\0') || name.contains('/') {
                         return Ok((
                             ctx,
-                            Some(ComponentVal::err(Some(net_error_to_val(
-                                NetErrorCode::InvalidArgument,
-                            )))),
+                            Some(ComponentVal::err(Some(
+                                P3DnsErrorCode::InvalidArgument.to_val(),
+                            ))),
                         ));
                     }
                     if !pol.permits_hostname(&name) {
                         return Ok((
                             ctx,
-                            Some(ComponentVal::err(Some(net_error_to_val(
-                                NetErrorCode::AccessDenied,
-                            )))),
+                            Some(ComponentVal::err(Some(
+                                P3DnsErrorCode::AccessDenied.to_val(),
+                            ))),
                         ));
                     }
-                    if let Ok(ip) = name.parse::<IpAddr>() {
-                        if !pol.permits_socket_addr(SocketAddr::new(ip, 80)) {
+                    let trimmed = name
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(name.as_str());
+                    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                        if matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
                             return Ok((
                                 ctx,
-                                Some(ComponentVal::err(Some(net_error_to_val(
-                                    NetErrorCode::AccessDenied,
-                                )))),
+                                Some(ComponentVal::err(Some(
+                                    P3DnsErrorCode::InvalidArgument.to_val(),
+                                ))),
+                            ));
+                        }
+                        if !policy_permits_ip_any_port(&pol, ip, Some(&name)) {
+                            return Ok((
+                                ctx,
+                                Some(ComponentVal::err(Some(
+                                    P3DnsErrorCode::AccessDenied.to_val(),
+                                ))),
                             ));
                         }
                         return Ok((
@@ -5532,12 +10570,12 @@ fn register_sockets<T: Send + 'static>(
                             ])))),
                         ));
                     }
-                    let outcome = AsyncResolveFuture::start(name, pol).await;
+                    let outcome = AsyncResolveFuture::start(name, pol, None).await;
                     let val = match outcome {
                         Ok(ips) => ComponentVal::ok(Some(ComponentVal::List(
                             ips.into_iter().map(ip_addr_to_val).collect(),
                         ))),
-                        Err(code) => ComponentVal::err(Some(net_error_to_val(code))),
+                        Err(code) => ComponentVal::err(Some(code.to_val())),
                     };
                     Ok((ctx, Some(val)))
                 })
@@ -5562,6 +10600,7 @@ fn register_http<T: Send + 'static>(
     let inflight = Arc::new(AtomicUsize::new(0));
     let http_err_ty = http_error_code_type();
     let header_err_ty = http_header_error_type();
+    let req_opts_err_ty = http_request_options_error_type();
     let method_ty = http_method_type();
     let scheme_ty = http_scheme_type();
     let field_val_ty = ValType::list(ValType::U8);
@@ -5593,6 +10632,10 @@ fn register_http<T: Send + 'static>(
             .ty("scheme", ComponentType::Val(scheme_ty.clone()))
             .ty("error-code", ComponentType::Val(http_err_ty.clone()))
             .ty("header-error", ComponentType::Val(header_err_ty.clone()))
+            .ty(
+                "request-options-error",
+                ComponentType::Val(req_opts_err_ty.clone()),
+            )
             .ty("status-code", ComponentType::Val(ValType::U16))
             .ty("field-name", ComponentType::Val(ValType::String))
             .ty("field-value", ComponentType::Val(field_val_ty.clone()));
@@ -5799,7 +10842,7 @@ fn register_http<T: Send + 'static>(
         )?;
 
         inst.func(
-            "[method]fields.entries",
+            "[method]fields.copy-all",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.http_fields))],
                 Some(ValType::list(ValType::Tuple(vec![
@@ -5855,6 +10898,27 @@ fn register_http<T: Send + 'static>(
         )?;
 
         inst.func(
+            "[method]request-options.clone",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.http_request_options))],
+                Some(ValType::Own(types.http_request_options)),
+            ),
+            move |ctx, args| {
+                let h = expect_borrow_handle(
+                    args.first(),
+                    types.http_request_options,
+                    "request-options",
+                )?;
+                let cloned = ctx.with_resources(|table| {
+                    let mut opts = table.get_host_payload::<P3HttpRequestOptions>(h)?.clone();
+                    opts.immutable = false;
+                    table.new_host_own(types.http_request_options, opts)
+                })?;
+                Ok(Some(ComponentVal::Own(cloned)))
+            },
+        )?;
+
+        inst.func(
             "[method]request-options.get-connect-timeout",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(types.http_request_options))],
@@ -5885,7 +10949,7 @@ fn register_http<T: Send + 'static>(
                     ("self".into(), ValType::Borrow(types.http_request_options)),
                     ("duration".into(), ValType::option(ValType::U64)),
                 ],
-                Some(ValType::result(None, None)),
+                Some(ValType::result(None, Some(req_opts_err_ty.clone()))),
             ),
             move |ctx, args| {
                 let h = expect_borrow_handle(
@@ -5904,12 +10968,15 @@ fn register_http<T: Send + 'static>(
                         )));
                     }
                 };
-                ctx.with_resources(|table| {
+                let out = ctx.with_resources(|table| {
                     let opts = table.get_host_payload_mut::<P3HttpRequestOptions>(h)?;
+                    if opts.immutable {
+                        return Ok(ComponentVal::err(Some(request_options_err_immutable())));
+                    }
                     opts.connect_timeout_ns = val;
-                    Ok(())
+                    Ok(ComponentVal::ok(None))
                 })?;
-                Ok(Some(ComponentVal::ok(None)))
+                Ok(Some(out))
             },
         )?;
 
@@ -5944,7 +11011,7 @@ fn register_http<T: Send + 'static>(
                     ("self".into(), ValType::Borrow(types.http_request_options)),
                     ("duration".into(), ValType::option(ValType::U64)),
                 ],
-                Some(ValType::result(None, None)),
+                Some(ValType::result(None, Some(req_opts_err_ty.clone()))),
             ),
             move |ctx, args| {
                 let h = expect_borrow_handle(
@@ -5963,12 +11030,15 @@ fn register_http<T: Send + 'static>(
                         )));
                     }
                 };
-                ctx.with_resources(|table| {
+                let out = ctx.with_resources(|table| {
                     let opts = table.get_host_payload_mut::<P3HttpRequestOptions>(h)?;
+                    if opts.immutable {
+                        return Ok(ComponentVal::err(Some(request_options_err_immutable())));
+                    }
                     opts.first_byte_timeout_ns = val;
-                    Ok(())
+                    Ok(ComponentVal::ok(None))
                 })?;
-                Ok(Some(ComponentVal::ok(None)))
+                Ok(Some(out))
             },
         )?;
 
@@ -6003,7 +11073,7 @@ fn register_http<T: Send + 'static>(
                     ("self".into(), ValType::Borrow(types.http_request_options)),
                     ("duration".into(), ValType::option(ValType::U64)),
                 ],
-                Some(ValType::result(None, None)),
+                Some(ValType::result(None, Some(req_opts_err_ty))),
             ),
             move |ctx, args| {
                 let h = expect_borrow_handle(
@@ -6022,12 +11092,15 @@ fn register_http<T: Send + 'static>(
                         )));
                     }
                 };
-                ctx.with_resources(|table| {
+                let out = ctx.with_resources(|table| {
                     let opts = table.get_host_payload_mut::<P3HttpRequestOptions>(h)?;
+                    if opts.immutable {
+                        return Ok(ComponentVal::err(Some(request_options_err_immutable())));
+                    }
                     opts.between_bytes_timeout_ns = val;
-                    Ok(())
+                    Ok(ComponentVal::ok(None))
                 })?;
-                Ok(Some(ComponentVal::ok(None)))
+                Ok(Some(out))
             },
         )?;
 
@@ -6083,31 +11156,36 @@ fn register_http<T: Send + 'static>(
                 };
                 let async_state = require_async_state(ctx.resources())?;
 
-                let headers = ctx.with_resources(|table| {
+                let (headers, _drop_hdrs) = ctx.with_resources(|table| {
                     let entries = table
                         .get_host_payload::<P3HttpFields>(headers_h)?
                         .entries
                         .clone();
-                    let _ = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
-                    Ok(entries)
+                    let dtor = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
+                    Ok((entries, dtor))
                 })?;
+                drop(_drop_hdrs);
                 let options = if let Some(oh) = opts_h {
-                    ctx.with_resources(|table| {
+                    let (o, _drop_opts) = ctx.with_resources(|table| {
                         let o = table.get_host_payload::<P3HttpRequestOptions>(oh)?.clone();
-                        let _ = table.drop_handle(oh.type_id, oh.table_id)?;
-                        Ok(o)
-                    })?
+                        let dtor = table.drop_handle(oh.type_id, oh.table_id)?;
+                        Ok((o, dtor))
+                    })?;
+                    drop(_drop_opts);
+                    o
                 } else {
                     P3HttpRequestOptions::default()
                 };
 
-                let (done_r, done_w) = async_state
-                    .lock()
-                    .map_err(|_| {
+                let (done_r, done_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
-                    })?
-                    .future_new(Some(ValType::result(None, Some(req_err_ty.clone()))))
-                    .map_err(component_err)?;
+                    })?;
+                    alloc_completion_future(
+                        &mut ag,
+                        ValType::result(None, Some(req_err_ty.clone())),
+                    )?
+                };
 
                 let req = P3HttpRequest {
                     method: "GET".into(),
@@ -6361,6 +11439,8 @@ fn register_http<T: Send + 'static>(
         )?;
 
         // `[static]request.consume-body`
+        // Forwards the consumer's `res` future outcome directly to the producer's completion future
+        // and preserves the real `trailers` future independently of whether `contents` is `none`.
         let req_consume_done_ty = done_fut_ty.clone();
         let req_consume_tr_ty = trailers_fut_ty.clone();
         let req_consume_tr_val_ty = ValType::result(
@@ -6383,24 +11463,17 @@ fn register_http<T: Send + 'static>(
                 let req_h = expect_own_handle(args.first(), types.http_request, "request")?;
                 let res_fut = expect_future(args.get(1), "res")?;
                 let async_state = require_async_state(ctx.resources())?;
-                {
-                    let mut ag = async_state.lock().map_err(|_| {
-                        component_err(ComponentError::resource("async state lock poisoned"))
-                    })?;
-                    let _ = ag.future_drop_readable(res_fut);
-                }
-                let (contents, trailers, done_w) = ctx.with_resources(|table| {
+
+                let ((contents, trailers, done_w), _drop_req) = ctx.with_resources(|table| {
                     let req = table.get_host_payload_mut::<P3HttpRequest>(req_h)?;
                     let pair = (req.contents.take(), req.trailers.take(), req.done_w.take());
-                    let _ = table.drop_handle(req_h.type_id, req_h.table_id)?;
-                    Ok(pair)
+                    let dtor = table.drop_handle(req_h.type_id, req_h.table_id)?;
+                    Ok((pair, dtor))
                 })?;
-                if let Some(dw) = done_w
-                    && let Ok(mut ag) = async_state.lock()
-                {
-                    let _ = ag.future_write(dw, Some(ComponentVal::ok(None)));
-                    let _ = ag.future_drop_writable(dw);
-                }
+                drop(_drop_req);
+
+                forward_http_consume_res(&async_state, res_fut, done_w);
+
                 let sr = match contents {
                     Some(s) => s,
                     None => {
@@ -6415,15 +11488,17 @@ fn register_http<T: Send + 'static>(
                 let tr = match trailers {
                     Some(t) => t,
                     None => {
-                        let mut ag = async_state.lock().map_err(|_| {
-                            component_err(ComponentError::resource("async state lock poisoned"))
-                        })?;
-                        let (fr, fw) = ag
-                            .future_new(Some(req_consume_tr_val_ty.clone()))
-                            .map_err(component_err)?;
-                        let _ =
-                            ag.future_write(fw, Some(ComponentVal::ok(Some(ComponentVal::none()))));
-                        let _ = ag.future_drop_writable(fw);
+                        let (fr, fw) = {
+                            let mut ag = async_state.lock().map_err(|_| {
+                                component_err(ComponentError::resource("async state lock poisoned"))
+                            })?;
+                            alloc_completion_future(&mut ag, req_consume_tr_val_ty.clone())?
+                        };
+                        write_future_reliably_sync(
+                            &async_state,
+                            fw,
+                            ComponentVal::ok(Some(ComponentVal::none())),
+                        );
                         fr
                     }
                 };
@@ -6469,22 +11544,25 @@ fn register_http<T: Send + 'static>(
                 let trailers = expect_future(args.get(2), "trailers")?;
                 let async_state = require_async_state(ctx.resources())?;
 
-                let headers = ctx.with_resources(|table| {
+                let (headers, _drop_hdrs) = ctx.with_resources(|table| {
                     let entries = table
                         .get_host_payload::<P3HttpFields>(headers_h)?
                         .entries
                         .clone();
-                    let _ = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
-                    Ok(entries)
+                    let dtor = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
+                    Ok((entries, dtor))
                 })?;
+                drop(_drop_hdrs);
 
-                let (done_r, done_w) = async_state
-                    .lock()
-                    .map_err(|_| {
+                let (done_r, done_w) = {
+                    let mut ag = async_state.lock().map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
-                    })?
-                    .future_new(Some(ValType::result(None, Some(resp_err_ty.clone()))))
-                    .map_err(component_err)?;
+                    })?;
+                    alloc_completion_future(
+                        &mut ag,
+                        ValType::result(None, Some(resp_err_ty.clone())),
+                    )?
+                };
 
                 let resp = P3HttpResponse {
                     status: 200,
@@ -6568,6 +11646,8 @@ fn register_http<T: Send + 'static>(
         )?;
 
         // `[static]response.consume-body`
+        // Forwards caller's `res` future outcome to the producer's completion future AND preserves
+        // the real `trailers_future` even when a guest-created response has `contents: none`.
         let trailers_val_ty = ValType::result(
             Some(ValType::option(ValType::Own(types.http_fields))),
             Some(http_err_ty.clone()),
@@ -6589,16 +11669,8 @@ fn register_http<T: Send + 'static>(
                 let res_fut = expect_future(args.get(1), "res")?;
                 let async_state = require_async_state(ctx.resources())?;
 
-                // Drop caller's result future handle cleanly.
-                {
-                    let mut ag = async_state.lock().map_err(|_| {
-                        component_err(ComponentError::resource("async state lock poisoned"))
-                    })?;
-                    let _ = ag.future_drop_readable(res_fut);
-                }
-
-                let (body_bytes, body_stream, trailers_data, trailers_future, done_w) = ctx
-                    .with_resources(|table| {
+                let ((body_bytes, body_stream, trailers_data, trailers_future, done_w), _drop_resp) =
+                    ctx.with_resources(|table| {
                         let resp = table.get_host_payload_mut::<P3HttpResponse>(resp_h)?;
                         let data = (
                             resp.body_bytes.take(),
@@ -6607,33 +11679,52 @@ fn register_http<T: Send + 'static>(
                             resp.trailers_future.take(),
                             resp.done_w.take(),
                         );
-                        let _ = table.drop_handle(resp_h.type_id, resp_h.table_id)?;
-                        Ok(data)
+                        let dtor = table.drop_handle(resp_h.type_id, resp_h.table_id)?;
+                        Ok((data, dtor))
                     })?;
+                drop(_drop_resp);
 
-                if let Some(dw) = done_w
-                    && let Ok(mut ag) = async_state.lock()
-                {
-                    let _ = ag.future_write(dw, Some(ComponentVal::ok(None)));
-                    let _ = ag.future_drop_writable(dw);
-                }
+                forward_http_consume_res(&async_state, res_fut, done_w);
 
-                // Case A: guest-constructed response carrying pre-existing stream & trailers future.
-                if let (Some(sr), Some(tr)) = (body_stream, trailers_future) {
+                // Case A: guest-constructed response (carries a real `trailers_future` and/or
+                // `body_stream`, never `body_bytes`). Handle `body_stream` and `trailers_future`
+                // independently so `contents: none` preserves the real `trailers_future`!
+                if body_stream.is_some() || trailers_future.is_some() {
+                    let sr = match body_stream {
+                        Some(s) => s,
+                        None => {
+                            let mut ag = async_state.lock().map_err(|_| {
+                                component_err(ComponentError::resource("async state lock poisoned"))
+                            })?;
+                            let (sr, sw) =
+                                ag.stream_new(Some(ValType::U8)).map_err(component_err)?;
+                            let _ = ag.stream_drop_writable(sw);
+                            sr
+                        }
+                    };
+                    let tr = match trailers_future {
+                        Some(t) => t,
+                        None => {
+                            let (fr, fw) = {
+                                let mut ag = async_state.lock().map_err(|_| {
+                                    component_err(ComponentError::resource(
+                                        "async state lock poisoned",
+                                    ))
+                                })?;
+                                alloc_completion_future(&mut ag, trailers_val_ty.clone())?
+                            };
+                            write_future_reliably_sync(
+                                &async_state,
+                                fw,
+                                ComponentVal::ok(Some(ComponentVal::none())),
+                            );
+                            fr
+                        }
+                    };
                     return Ok(Some(ComponentVal::Tuple(vec![
                         ComponentVal::Stream(sr),
                         ComponentVal::Future(tr),
                     ])));
-                }
-                if let Some(sr) = body_stream
-                    && let Ok(mut ag) = async_state.lock()
-                {
-                    let _ = ag.stream_drop_readable(sr);
-                }
-                if let Some(tf) = trailers_future
-                    && let Ok(mut ag) = async_state.lock()
-                {
-                    let _ = ag.future_drop_readable(tf);
                 }
 
                 // Case B: outbound HTTP response delivered by `wasi:http/client@0.3.0::send`.
@@ -6687,8 +11778,9 @@ fn register_http<T: Send + 'static>(
                     let req_h = expect_own_handle(args.first(), types.http_request, "request")?;
                     let async_state = require_async_state(ctx.resources())?;
 
-                    // Extract and remove the request resource immediately.
-                    let req = ctx.with_resources(|table| {
+                    // Extract and remove the request resource immediately (dropping PendingDtor
+                    // outside the resource table lock).
+                    let (req, _drop_req) = ctx.with_resources(|table| {
                         let r = table.get_host_payload_mut::<P3HttpRequest>(req_h)?;
                         let extracted = (
                             r.method.clone(),
@@ -6701,9 +11793,10 @@ fn register_http<T: Send + 'static>(
                             r.done_w.take(),
                             r.options.clone(),
                         );
-                        let _ = table.drop_handle(req_h.type_id, req_h.table_id)?;
-                        Ok(extracted)
+                        let dtor = table.drop_handle(req_h.type_id, req_h.table_id)?;
+                        Ok((extracted, dtor))
                     })?;
+                    drop(_drop_req);
                     let (
                         method,
                         scheme_opt,
@@ -6716,36 +11809,21 @@ fn register_http<T: Send + 'static>(
                         req_opts,
                     ) = req;
 
-                    let resolve_req_done = |err: Option<&HttpErrorCode>| {
-                        if let Some(dw) = done_w_opt
-                            && let Ok(mut ag) = async_state.lock()
-                        {
-                            let val = match err {
-                                None => ComponentVal::ok(None),
-                                Some(code) => ComponentVal::err(Some(code.to_val())),
-                            };
-                            let _ = ag.future_write(dw, Some(val));
-                            let _ = ag.future_drop_writable(dw);
-                        }
-                    };
-                    let cleanup_req_handles = |contents: Option<u32>, trailers: Option<u32>| {
-                        if let Ok(mut ag) = async_state.lock() {
-                            if let Some(s) = contents {
-                                let _ = ag.stream_drop_readable(s);
-                            }
-                            if let Some(t) = trailers {
-                                let _ = ag.future_drop_readable(t);
-                            }
-                        }
-                    };
+                    // RAII guard ensures `contents`, `trailers`, and `done_w` are ALWAYS cleaned
+                    // up and resolved even on early `?` returns or async cancellation!
+                    let mut send_guard = P3HttpSendGuard::new(
+                        Arc::clone(&async_state),
+                        contents_opt,
+                        trailers_opt,
+                        done_w_opt,
+                    );
 
                     let _inflight_guard =
                         match try_acquire_inflight(&inflight, cfg.max_inflight_http_requests) {
                             Some(g) => g,
                             None => {
-                                cleanup_req_handles(contents_opt, trailers_opt);
                                 let err = HttpErrorCode::ConnectionLimitReached;
-                                resolve_req_done(Some(&err));
+                                send_guard.resolve_done_code(Some(&err));
                                 return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                             }
                         };
@@ -6756,37 +11834,33 @@ fn register_http<T: Send + 'static>(
                     } else if scheme.eq_ignore_ascii_case("https") {
                         true
                     } else {
-                        cleanup_req_handles(contents_opt, trailers_opt);
                         let err = HttpErrorCode::HttpRequestUriInvalid;
-                        resolve_req_done(Some(&err));
+                        send_guard.resolve_done_code(Some(&err));
                         return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                     };
 
                     let Some(authority) = authority_opt else {
-                        cleanup_req_handles(contents_opt, trailers_opt);
                         let err = HttpErrorCode::HttpRequestUriInvalid;
-                        resolve_req_done(Some(&err));
+                        send_guard.resolve_done_code(Some(&err));
                         return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                     };
                     let default_port = if is_https { 443 } else { 80 };
                     let (host, port) = match parse_authority(&authority, default_port) {
                         Ok(hp) => hp,
                         Err(err) => {
-                            cleanup_req_handles(contents_opt, trailers_opt);
-                            resolve_req_done(Some(&err));
+                            send_guard.resolve_done_code(Some(&err));
                             return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                         }
                     };
 
                     if !cfg.net_policy.permits_host_port(&host, port) {
-                        cleanup_req_handles(contents_opt, trailers_opt);
                         let err = HttpErrorCode::HttpRequestDenied;
-                        resolve_req_done(Some(&err));
+                        send_guard.resolve_done_code(Some(&err));
                         return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                     }
 
                     // Drain optional request body stream cooperatively.
-                    let body = if let Some(sr) = contents_opt {
+                    let body = if let Some(sr) = send_guard.take_contents() {
                         match read_all_bytes_from_stream_async(
                             Arc::clone(&async_state),
                             sr,
@@ -6796,9 +11870,8 @@ fn register_http<T: Send + 'static>(
                         {
                             Ok(bytes) => bytes,
                             Err(limit) => {
-                                cleanup_req_handles(None, trailers_opt);
                                 let err = HttpErrorCode::HttpRequestBodySize(Some(limit as u64));
-                                resolve_req_done(Some(&err));
+                                send_guard.resolve_done_code(Some(&err));
                                 return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                             }
                         }
@@ -6806,71 +11879,83 @@ fn register_http<T: Send + 'static>(
                         Vec::new()
                     };
 
-                    // Drop caller's trailers readable handle (or consume ready trailers if provided).
+                    // Cooperatively await trailers after the body stream closes, propagating any
+                    // trailer error back to both `client.send` and the request's completion future.
                     let req_trailers: Option<Vec<(String, Vec<u8>)>> = if let Some(tf) =
-                        trailers_opt
+                        send_guard.take_trailers()
                     {
-                        let read_res = {
-                            let mut ag = async_state.lock().map_err(|_| {
-                                component_err(ComponentError::resource("async state lock poisoned"))
-                            })?;
-                            let (code, val) = ag.future_read(tf).map_err(component_err)?;
-                            if AsyncResultCode::is_blocked(code) {
-                                let _ = ag.future_cancel_read(tf);
+                        match read_future_async(Arc::clone(&async_state), tf).await? {
+                            Some(ComponentVal::Result(Ok(Some(inner)))) => {
+                                if let ComponentVal::Option(Some(h_val)) = *inner
+                                    && let ComponentVal::Own(fh) = *h_val
+                                {
+                                    let (entries, _drop_tr) = ctx.with_resources(|table| {
+                                        let entries = table
+                                            .get_host_payload::<P3HttpFields>(fh)?
+                                            .entries
+                                            .clone();
+                                        let dtor = table.drop_handle(fh.type_id, fh.table_id)?;
+                                        Ok((entries, dtor))
+                                    })?;
+                                    drop(_drop_tr);
+                                    Some(entries)
+                                } else {
+                                    None
+                                }
                             }
-                            let _ = ag.future_drop_readable(tf);
-                            val
-                        };
-                        if let Some(ComponentVal::Result(Ok(Some(inner)))) = read_res
-                            && let ComponentVal::Option(Some(h_val)) = *inner
-                            && let ComponentVal::Own(fh) = *h_val
-                        {
-                            ctx.with_resources(|table| {
-                                let entries =
-                                    table.get_host_payload::<P3HttpFields>(fh)?.entries.clone();
-                                let _ = table.drop_handle(fh.type_id, fh.table_id)?;
-                                Ok(Some(entries))
-                            })?
-                        } else {
-                            None
+                            Some(ComponentVal::Result(Err(Some(err_val)))) => {
+                                let err_inner = *err_val;
+                                send_guard.resolve_done(ComponentVal::err(Some(err_inner.clone())));
+                                return Ok((ctx, Some(ComponentVal::err(Some(err_inner)))));
+                            }
+                            _ => None,
                         }
                     } else {
                         None
                     };
 
-                    // Resolve host addresses asynchronously and re-verify against WasiNetPolicy
-                    // (DNS rebinding defense).
+                    // Resolve host addresses asynchronously using the ACTUAL destination port and
+                    // re-verify against WasiNetPolicy (DNS rebinding defense).
                     let resolved_ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
                         if !cfg
                             .net_policy
                             .permits_socket_addr(SocketAddr::new(ip, port))
                         {
                             let err = HttpErrorCode::DestinationIpProhibited;
-                            resolve_req_done(Some(&err));
+                            send_guard.resolve_done_code(Some(&err));
                             return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                         }
                         vec![ip]
                     } else {
-                        match AsyncResolveFuture::start(host.clone(), cfg.net_policy.clone()).await
+                        match AsyncResolveFuture::start(
+                            host.clone(),
+                            cfg.net_policy.clone(),
+                            Some(port),
+                        )
+                        .await
                         {
                             Ok(ips) => {
                                 let allowed: Vec<IpAddr> = ips
                                     .into_iter()
                                     .filter(|&ip| {
-                                        cfg.net_policy
-                                            .permits_socket_addr(SocketAddr::new(ip, port))
+                                        policy_permits_resolved_ip_port(
+                                            &cfg.net_policy,
+                                            ip,
+                                            &host,
+                                            port,
+                                        )
                                     })
                                     .collect();
                                 if allowed.is_empty() {
                                     let err = HttpErrorCode::DestinationIpProhibited;
-                                    resolve_req_done(Some(&err));
+                                    send_guard.resolve_done_code(Some(&err));
                                     return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                                 }
                                 allowed
                             }
                             Err(_) => {
                                 let err = HttpErrorCode::DestinationNotFound;
-                                resolve_req_done(Some(&err));
+                                send_guard.resolve_done_code(Some(&err));
                                 return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                             }
                         }
@@ -6897,19 +11982,25 @@ fn register_http<T: Send + 'static>(
                     ) {
                         Ok(w) => w,
                         Err(err) => {
-                            resolve_req_done(Some(&err));
+                            send_guard.resolve_done_code(Some(&err));
                             return Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))));
                         }
                     };
 
+                    // Track connect, write, first-byte, and between-bytes timeouts independently.
                     let connect_timeout = req_opts
                         .connect_timeout_ns
                         .map(Duration::from_nanos)
                         .unwrap_or(cfg.connect_timeout)
                         .min(cfg.connect_timeout);
-                    let io_timeout = req_opts
+                    let write_timeout = cfg.io_timeout;
+                    let first_byte_timeout = req_opts
                         .first_byte_timeout_ns
-                        .or(req_opts.between_bytes_timeout_ns)
+                        .map(Duration::from_nanos)
+                        .unwrap_or(cfg.io_timeout)
+                        .min(cfg.io_timeout);
+                    let between_bytes_timeout = req_opts
+                        .between_bytes_timeout_ns
                         .map(Duration::from_nanos)
                         .unwrap_or(cfg.io_timeout)
                         .min(cfg.io_timeout);
@@ -6924,7 +12015,9 @@ fn register_http<T: Send + 'static>(
                                 wire_req,
                                 is_head,
                                 connect_timeout,
-                                io_timeout,
+                                write_timeout,
+                                first_byte_timeout,
+                                between_bytes_timeout,
                                 cfg.clone(),
                             )
                             .await
@@ -6939,7 +12032,9 @@ fn register_http<T: Send + 'static>(
                             wire_req,
                             is_head,
                             connect_timeout,
-                            io_timeout,
+                            write_timeout,
+                            first_byte_timeout,
+                            between_bytes_timeout,
                             cfg.max_http_headers,
                             cfg.max_http_header_bytes,
                             cfg.max_http_body_bytes,
@@ -6949,7 +12044,7 @@ fn register_http<T: Send + 'static>(
 
                     match outcome {
                         Ok((resp, resp_trailers)) => {
-                            resolve_req_done(None);
+                            send_guard.resolve_done_code(None);
                             let p3_resp = P3HttpResponse {
                                 status: resp.status,
                                 headers: resp.headers,
@@ -6966,7 +12061,7 @@ fn register_http<T: Send + 'static>(
                             Ok((ctx, Some(ComponentVal::ok(Some(ComponentVal::Own(resp_h))))))
                         }
                         Err(err) => {
-                            resolve_req_done(Some(&err));
+                            send_guard.resolve_done_code(Some(&err));
                             Ok((ctx, Some(ComponentVal::err(Some(err.to_val())))))
                         }
                     }

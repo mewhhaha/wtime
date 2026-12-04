@@ -2,44 +2,55 @@
 //! End-to-end native AOT integration and security tests for WASI Preview 3 (`0.3.0`) host
 //! interfaces in `wtime-component-host`:
 //!
-//! 1. `wasi:clocks/{types,monotonic-clock,wall-clock}@0.3.0` — cooperative `wait-for` / `wait-until`
+//! 1. `wasi:clocks/{types,monotonic-clock,system-clock}@0.3.0` — cooperative `wait-for` / `wait-until`
 //!    multiplexing multiple concurrent AOT components on a single `AsyncComponentRuntime` thread's
-//!    `BinaryHeap` timer wheel without spawning threads or blocking.
-//! 2. `wasi:cli/{types,environment,exit,stdin,stdout,stderr}@0.3.0` — native WASI 0.3 `stream<u8>`
-//!    stdin/stdout/stderr streaming, env/args/cwd queries, and `exit`/`exit-with-code` via
+//!    `BinaryHeap` timer wheel without spawning threads or blocking, plus `system-clock` signed
+//!    `instant` and `get-resolution`.
+//! 2. `wasi:cli/{types,environment,exit,stdin,stdout,stderr,terminal-*}@0.3.0` — native WASI 0.3
+//!    `stream<u8>` stdin/stdout/stderr streaming (synchronous `write-via-stream` returning
+//!    `future<result<_, error-code>>`), env/args/cwd queries, and `exit`/`exit-with-code` via
 //!    `run_wasi_p3_command_async`.
-//! 3. `wasi:random/{random,insecure,insecure-seed}@0.3.0` — bounded random bytes/u64 and strict
-//!    per-Store isolation of insecure random streams and seeds.
+//! 3. `wasi:random/{random,insecure,insecure-seed}@0.3.0` — OS CSPRNG random bytes/u64, `max-len`
+//!    clamping, and strict per-Store isolation of insecure random streams and seeds.
 //! 4. `wasi:filesystem/{types,preopens}@0.3.0` — OS-confined `get-directories`, `open-at`,
-//!    `write-via-stream`, `read-via-stream`, `stat`, `create-directory-at`, `read-directory`
-//!    (`stream<directory-entry>`), `unlink-file-at`, `remove-directory-at`, and `../` sandbox
-//!    escape rejection.
+//!    `write-via-stream`, `append-via-stream`, `read-via-stream`, `stat`, `readlink-at`,
+//!    `create-directory-at`, incremental `read-directory` (`stream<directory-entry>`),
+//!    `unlink-file-at`, `remove-directory-at`, read-only preopens, and `../` sandbox escape
+//!    rejection.
 //! 5. `wasi:sockets/{types,ip-name-lookup}@0.3.0` — default-deny `WasiNetPolicy::DenyAll`
-//!    rejection, async loopback TCP `connect`/`send`/`receive`/`local-address`/`remote-address`/
-//!    `shutdown` over `OsReactor`, `bind`/`listen` (`stream<own<tcp-socket>>`), and async DNS
-//!    `resolve-addresses`.
+//!    rejection, async loopback TCP `connect`/`send`/`receive`/`get-local-address`/
+//!    `get-remote-address` over `OsReactor`, `bind`/`listen` (`stream<own<tcp-socket>>`),
+//!    `udp-socket`, and async DNS `resolve-addresses`.
 //! 6. `wasi:http/{types,client}@0.3.0` — default-deny policy enforcement, async loopback HTTP
-//!    `client::send` streaming request & response bodies via native WASI 0.3 `stream<u8>` (plus
-//!    optional `--features tls` loopback HTTPS test).
+//!    `client::send` streaming request & response bodies via native WASI 0.3 `stream<u8>`,
+//!    `fields.copy-all`, `request-options-error`, `consume-body` forwarding & trailers, 1xx +
+//!    chunked trailer framing, distinct first-byte / between-bytes timeouts, cancellation cleanup,
+//!    and optional `--features tls` loopback HTTPS test.
 
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Store};
 use wtime_component_host::{
-    AsyncComponentRuntime, COMPONENT_HEADER, CORE_WASM_HEADER, ComponentVal, DirPerms, FilePerms,
-    NativeComponent, NativeComponentLinker, WASI_P3_CLI_ENVIRONMENT, WASI_P3_CLI_EXIT,
-    WASI_P3_CLI_RUN, WASI_P3_CLI_STDERR, WASI_P3_CLI_STDIN, WASI_P3_CLI_STDOUT,
-    WASI_P3_CLOCKS_MONOTONIC, WASI_P3_CLOCKS_WALL, WASI_P3_FILESYSTEM_PREOPENS,
-    WASI_P3_FILESYSTEM_TYPES, WASI_P3_HTTP_CLIENT, WASI_P3_HTTP_TYPES, WASI_P3_RANDOM,
-    WASI_P3_RANDOM_INSECURE, WASI_P3_RANDOM_INSECURE_SEED, WASI_P3_SOCKETS_IP_NAME_LOOKUP,
-    WASI_P3_SOCKETS_TYPES, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
-    add_wasi_p3_to_linker, add_wasi_p3_with_config_to_linker, run_wasi_p3_command_async,
+    AsyncComponentRuntime, AsyncEventCode, AsyncResultCode, AsyncStateTable, COMPONENT_HEADER,
+    CORE_WASM_HEADER, ComponentLimits, ComponentVal, DirPerms, FilePerms, NativeComponent,
+    NativeComponentInstance, NativeComponentLinker, ResourceHandle, ValType,
+    WASI_P3_CLI_ENVIRONMENT, WASI_P3_CLI_EXIT, WASI_P3_CLI_RUN, WASI_P3_CLI_STDERR,
+    WASI_P3_CLI_STDIN, WASI_P3_CLI_STDOUT, WASI_P3_CLI_TERMINAL_STDERR, WASI_P3_CLI_TERMINAL_STDIN,
+    WASI_P3_CLI_TERMINAL_STDOUT, WASI_P3_CLOCKS_MONOTONIC, WASI_P3_CLOCKS_SYSTEM,
+    WASI_P3_FILESYSTEM_PREOPENS, WASI_P3_FILESYSTEM_TYPES, WASI_P3_HTTP_CLIENT, WASI_P3_HTTP_TYPES,
+    WASI_P3_RANDOM, WASI_P3_RANDOM_INSECURE, WASI_P3_RANDOM_INSECURE_SEED,
+    WASI_P3_SOCKETS_IP_NAME_LOOKUP, WASI_P3_SOCKETS_TYPES, WasiHostCtx, WasiHostCtxBuilder,
+    WasiNetPolicy, WasiP2Config, add_wasi_p3_to_linker, add_wasi_p3_with_config_to_linker,
+    attach_wasi_p3_instance, run_wasi_p3_command_async,
 };
 
 // =============================================================================
@@ -53,6 +64,7 @@ const COMP_BOOL: u8 = 0x7f;
 const COMP_U8: u8 = 0x7d;
 const COMP_U16: u8 = 0x7b;
 const COMP_U32: u8 = 0x79;
+const COMP_S64: u8 = 0x78;
 const COMP_U64: u8 = 0x77;
 const COMP_STRING: u8 = 0x73;
 
@@ -686,71 +698,89 @@ fn opt_async() -> Vec<u8> {
     vec![0x06]
 }
 
-fn enc_fs_error_enum() -> Vec<u8> {
-    enc_enum(&[
-        "access",
-        "would-block",
-        "already",
-        "bad-descriptor",
-        "busy",
-        "deadlock",
-        "quota",
-        "exist",
-        "file-too-large",
-        "illegal-byte-sequence",
-        "in-progress",
-        "interrupted",
-        "invalid",
-        "io",
-        "is-directory",
-        "loop",
-        "too-many-links",
-        "message-size",
-        "name-too-long",
-        "no-device",
-        "no-entry",
-        "no-lock",
-        "insufficient-memory",
-        "insufficient-space",
-        "not-directory",
-        "not-empty",
-        "not-recoverable",
-        "unsupported",
-        "no-tty",
-        "no-such-device",
-        "overflow",
-        "not-permitted",
-        "pipe",
-        "read-only",
-        "invalid-seek",
-        "text-file-busy",
-        "cross-device",
+fn enc_fs_descriptor_type_variant(opt_str_idx: u32) -> Vec<u8> {
+    enc_variant(&[
+        ("block-device", None),
+        ("character-device", None),
+        ("directory", None),
+        ("fifo", None),
+        ("symbolic-link", None),
+        ("regular-file", None),
+        ("socket", None),
+        ("other", Some(Vt::Idx(opt_str_idx))),
     ])
 }
 
-fn enc_net_error_enum() -> Vec<u8> {
-    enc_enum(&[
-        "unknown",
-        "access-denied",
-        "not-supported",
-        "invalid-argument",
-        "out-of-memory",
-        "timeout",
-        "concurrency-conflict",
-        "not-in-progress",
-        "would-block",
-        "invalid-state",
-        "new-socket-limit",
-        "address-not-bindable",
-        "address-in-use",
-        "remote-unreachable",
-        "connection-refused",
-        "connection-reset",
-        "connection-aborted",
-        "datagram-too-large",
-        "name-unresolvable",
-        "temporary-resolver-failure",
-        "permanent-resolver-failure",
+fn enc_fs_error_variant(opt_str_idx: u32) -> Vec<u8> {
+    enc_variant(&[
+        ("access", None),
+        ("already", None),
+        ("bad-descriptor", None),
+        ("busy", None),
+        ("deadlock", None),
+        ("quota", None),
+        ("exist", None),
+        ("file-too-large", None),
+        ("illegal-byte-sequence", None),
+        ("in-progress", None),
+        ("interrupted", None),
+        ("invalid", None),
+        ("io", None),
+        ("is-directory", None),
+        ("loop", None),
+        ("too-many-links", None),
+        ("message-size", None),
+        ("name-too-long", None),
+        ("no-device", None),
+        ("no-entry", None),
+        ("no-lock", None),
+        ("insufficient-memory", None),
+        ("insufficient-space", None),
+        ("not-directory", None),
+        ("not-empty", None),
+        ("not-recoverable", None),
+        ("unsupported", None),
+        ("no-tty", None),
+        ("no-such-device", None),
+        ("overflow", None),
+        ("not-permitted", None),
+        ("pipe", None),
+        ("read-only", None),
+        ("invalid-seek", None),
+        ("text-file-busy", None),
+        ("cross-device", None),
+        ("other", Some(Vt::Idx(opt_str_idx))),
+    ])
+}
+
+fn enc_socket_error_variant(opt_str_idx: u32) -> Vec<u8> {
+    enc_variant(&[
+        ("access-denied", None),
+        ("not-supported", None),
+        ("invalid-argument", None),
+        ("out-of-memory", None),
+        ("timeout", None),
+        ("invalid-state", None),
+        ("address-not-bindable", None),
+        ("address-in-use", None),
+        ("remote-unreachable", None),
+        ("connection-refused", None),
+        ("connection-broken", None),
+        ("connection-reset", None),
+        ("connection-aborted", None),
+        ("datagram-too-large", None),
+        ("other", Some(Vt::Idx(opt_str_idx))),
+    ])
+}
+
+fn enc_dns_error_variant(opt_str_idx: u32) -> Vec<u8> {
+    enc_variant(&[
+        ("access-denied", None),
+        ("invalid-argument", None),
+        ("name-unresolvable", None),
+        ("temporary-resolver-failure", None),
+        ("permanent-resolver-failure", None),
+        ("other", Some(Vt::Idx(opt_str_idx))),
     ])
 }
 
@@ -849,12 +879,12 @@ fn build_clocks_p3_component() -> Vec<u8> {
     let f_mono_res = core.imp_fn("env", "mono_res", ty_void_i64);
     let f_wait_for = core.imp_fn("env", "wait_for", ty_i64_i32);
     let f_wait_until = core.imp_fn("env", "wait_until", ty_i64_i32);
-    let f_wall_now = core.imp_fn("env", "wall_now", ty_i32_void);
-    let f_wall_res = core.imp_fn("env", "wall_res", ty_i32_void);
+    let f_sys_now = core.imp_fn("env", "sys_now", ty_i32_void);
+    let f_sys_res = core.imp_fn("env", "sys_res", ty_void_i64);
     let f_task_ret = core.imp_fn("env", "task_ret_u64", ty_i64_void);
 
     // sleep_and_check(how_long: i64) -> task.return(elapsed_ns)
-    // Also queries wall-clock::now, wall-clock::get-resolution, and monotonic::get-resolution
+    // Also queries system-clock::now, system-clock::get-resolution, and monotonic::get-resolution
     // (trapping if any are nonsensical).
     let mut b_for = Vec::new();
     // Call mono_res -> drop (ensure > 0)
@@ -862,22 +892,24 @@ fn build_clocks_p3_component() -> Vec<u8> {
     i64_const(&mut b_for, 0);
     b_for.push(0x51); // i64.eq
     b_for.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]); // if == 0 { unreachable }
-    // Call wall_now(retptr=64) -> verify seconds > 0 and nanos < 1_000_000_000
+    // Call sys_now(retptr=64) -> verify seconds > 0 and nanos < 1_000_000_000
     i32_const(&mut b_for, 64);
-    call(&mut b_for, f_wall_now);
+    call(&mut b_for, f_sys_now);
     i32_const(&mut b_for, 64);
     i64_load(&mut b_for, 0);
     i64_const(&mut b_for, 0);
-    b_for.push(0x51);
+    b_for.push(0x54); // i64.le_s (trap if seconds <= 0)
     b_for.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     i32_const(&mut b_for, 64);
     i32_load(&mut b_for, 8);
     i32_const(&mut b_for, 1_000_000_000);
     b_for.push(0x4f); // i32.ge_u
     b_for.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
-    // Call wall_res(retptr=80)
-    i32_const(&mut b_for, 80);
-    call(&mut b_for, f_wall_res);
+    // Call sys_res() -> duration (ensure > 0)
+    call(&mut b_for, f_sys_res);
+    i64_const(&mut b_for, 0);
+    b_for.push(0x51); // i64.eq
+    b_for.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     // t0 = mono_now()
     call(&mut b_for, f_mono_now);
     local_set(&mut b_for, 1);
@@ -932,17 +964,18 @@ fn build_clocks_p3_component() -> Vec<u8> {
     ib_mono.export_func("wait-until", t_wu);
     let ty_mono_inst = ib_mono.finish();
 
-    // 1: wall-clock instance
-    let mut ib_wall = InstTypeBuilder::new();
-    let t_dt = ib_wall.ty(enc_record(&[
-        ("seconds", Vt::Prim(COMP_U64)),
+    // 1: system-clock instance
+    let mut ib_sys = InstTypeBuilder::new();
+    let t_inst = ib_sys.ty(enc_record(&[
+        ("seconds", Vt::Prim(COMP_S64)),
         ("nanoseconds", Vt::Prim(COMP_U32)),
     ]));
-    let t_dt_exp = ib_wall.export_eq_type("datetime", t_dt);
-    let t_wall_fn = ib_wall.ty(enc_func_ty(false, &[], Some(Vt::Idx(t_dt_exp))));
-    ib_wall.export_func("now", t_wall_fn);
-    ib_wall.export_func("get-resolution", t_wall_fn);
-    let ty_wall_inst = ib_wall.finish();
+    let t_inst_exp = ib_sys.export_eq_type("instant", t_inst);
+    let t_sys_now = ib_sys.ty(enc_func_ty(false, &[], Some(Vt::Idx(t_inst_exp))));
+    let t_sys_res = ib_sys.ty(enc_func_ty(false, &[], Some(Vt::Prim(COMP_U64))));
+    ib_sys.export_func("now", t_sys_now);
+    ib_sys.export_func("get-resolution", t_sys_res);
+    let ty_sys_inst = ib_sys.finish();
 
     // 2: exported async func(ns: u64) -> u64
     let ty_exp = enc_func_ty(
@@ -954,7 +987,7 @@ fn build_clocks_p3_component() -> Vec<u8> {
     push_section(
         &mut comp,
         7,
-        &encode_vec(&[ty_mono_inst, ty_wall_inst, ty_exp]),
+        &encode_vec(&[ty_mono_inst, ty_sys_inst, ty_exp]),
     );
 
     push_section(
@@ -962,7 +995,7 @@ fn build_clocks_p3_component() -> Vec<u8> {
         10,
         &encode_vec(&[
             import_inst(WASI_P3_CLOCKS_MONOTONIC, 0),
-            import_inst(WASI_P3_CLOCKS_WALL, 1),
+            import_inst(WASI_P3_CLOCKS_SYSTEM, 1),
         ]),
     );
 
@@ -989,7 +1022,7 @@ fn build_clocks_p3_component() -> Vec<u8> {
             canon_lower(2, &[opt_mem(0), opt_async()]),
             canon_lower(3, &[opt_mem(0), opt_async()]),
             canon_lower(4, &[opt_mem(0)]),
-            canon_lower(5, &[opt_mem(0)]),
+            canon_lower(5, &[]),
             vec![0x09, 0x00, COMP_U64, 0x00],
         ]),
     );
@@ -1001,8 +1034,8 @@ fn build_clocks_p3_component() -> Vec<u8> {
             ("mono_res", 2),
             ("wait_for", 3),
             ("wait_until", 4),
-            ("wall_now", 5),
-            ("wall_res", 6),
+            ("sys_now", 5),
+            ("sys_res", 6),
             ("task_ret_u64", 7),
         ],
     );
@@ -1123,8 +1156,8 @@ fn build_cli_p3_component() -> Vec<u8> {
     let ty_v_v = core.ty(&[], &[]);
 
     let f_stdin_read = core.imp_fn("env", "stdin_read", ty_i32_v);
-    let f_stdout_write = core.imp_fn("env", "stdout_write", ty_2i32_i32);
-    let f_stderr_write = core.imp_fn("env", "stderr_write", ty_2i32_i32);
+    let f_stdout_write = core.imp_fn("env", "stdout_write", ty_i32_i32);
+    let f_stderr_write = core.imp_fn("env", "stderr_write", ty_i32_i32);
     let f_get_env = core.imp_fn("env", "get_env", ty_i32_v);
     let f_get_args = core.imp_fn("env", "get_args", ty_i32_v);
     let f_get_cwd = core.imp_fn("env", "get_cwd", ty_i32_v);
@@ -1200,9 +1233,13 @@ fn build_cli_p3_component() -> Vec<u8> {
     local_get(&mut b, 5);
     call(&mut b, f_s_drop_w);
     local_get(&mut b, 4);
-    i32_const(&mut b, 96);
     call(&mut b, f_stdout_write);
+    local_tee(&mut b, 6);
+    i32_const(&mut b, 96);
+    call(&mut b, f_f_read);
     b.push(0x1a);
+    local_get(&mut b, 6);
+    call(&mut b, f_f_drop_r);
     i32_const(&mut b, 96);
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
@@ -1225,9 +1262,16 @@ fn build_cli_p3_component() -> Vec<u8> {
     local_get(&mut b, 5);
     call(&mut b, f_s_drop_w);
     local_get(&mut b, 4);
-    i32_const(&mut b, 112);
     call(&mut b, f_stderr_write);
+    local_tee(&mut b, 6);
+    i32_const(&mut b, 112);
+    call(&mut b, f_f_read);
     b.push(0x1a);
+    local_get(&mut b, 6);
+    call(&mut b, f_f_drop_r);
+    i32_const(&mut b, 112);
+    i32_load8_u(&mut b, 0);
+    b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
 
     // Query args -> [128]=(ptr, len), env -> [144]=(ptr, len), cwd -> [160]=(tag, ...)
     i32_const(&mut b, 128);
@@ -1298,14 +1342,14 @@ fn build_cli_p3_component() -> Vec<u8> {
     ib_in.export_func("read-via-stream", ti_fn);
     let ty_stdin_inst = ib_in.finish();
 
-    // 5: stdout/stderr instance
+    // 5: stdout/stderr instance (synchronous returning future<result<_, error-code>>)
     let mut ib_out = InstTypeBuilder::new();
     let to_s = ib_out.alias_outer_ty(1);
-    let to_r = ib_out.alias_outer_ty(2);
+    let to_f = ib_out.alias_outer_ty(3);
     let to_fn = ib_out.ty(enc_func_ty(
-        true,
+        false,
         &[("data", Vt::Idx(to_s))],
-        Some(Vt::Idx(to_r)),
+        Some(Vt::Idx(to_f)),
     ));
     ib_out.export_func("write-via-stream", to_fn);
     let ty_out_inst = ib_out.finish();
@@ -1393,8 +1437,8 @@ fn build_cli_p3_component() -> Vec<u8> {
         8,
         &encode_vec(&[
             canon_lower(0, &[opt_mem(0)]),
-            canon_lower(1, &[opt_mem(0), opt_async()]),
-            canon_lower(2, &[opt_mem(0), opt_async()]),
+            canon_lower(1, &[]),
+            canon_lower(2, &[]),
             canon_lower(3, &[opt_mem(0), opt_realloc(0)]),
             canon_lower(4, &[opt_mem(0), opt_realloc(0)]),
             canon_lower(5, &[opt_mem(0), opt_realloc(0)]),
@@ -1593,7 +1637,7 @@ fn build_random_p3_component() -> Vec<u8> {
     let tr_list = ib_r.ty(enc_list(Vt::Prim(COMP_U8)));
     let tr_bytes = ib_r.ty(enc_func_ty(
         false,
-        &[("len", Vt::Prim(COMP_U64))],
+        &[("max-len", Vt::Prim(COMP_U64))],
         Some(Vt::Idx(tr_list)),
     ));
     let tr_u64 = ib_r.ty(enc_func_ty(false, &[], Some(Vt::Prim(COMP_U64))));
@@ -1604,7 +1648,7 @@ fn build_random_p3_component() -> Vec<u8> {
     let ti_list = ib_i.ty(enc_list(Vt::Prim(COMP_U8)));
     let ti_bytes = ib_i.ty(enc_func_ty(
         false,
-        &[("len", Vt::Prim(COMP_U64))],
+        &[("max-len", Vt::Prim(COMP_U64))],
         Some(Vt::Idx(ti_list)),
     ));
     let ti_u64 = ib_i.ty(enc_func_ty(false, &[], Some(Vt::Prim(COMP_U64))));
@@ -1725,7 +1769,7 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     let ty_i32_v = core.ty(&[CORE_I32], &[]);
     let ty_2i32_i32 = core.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
     let ty_i32_i64_i32_v = core.ty(&[CORE_I32, CORE_I64, CORE_I32], &[]);
-    let ty_2i32_i64_i32_i32 = core.ty(&[CORE_I32, CORE_I32, CORE_I64, CORE_I32], &[CORE_I32]);
+    let ty_2i32_i64_i32 = core.ty(&[CORE_I32, CORE_I32, CORE_I64], &[CORE_I32]);
     let ty_4i32_i32 = core.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[CORE_I32]);
     let ty_3i32_i32 = core.ty(&[CORE_I32, CORE_I32, CORE_I32], &[CORE_I32]);
     let ty_2i32_v = core.ty(&[CORE_I32, CORE_I32], &[]);
@@ -1737,7 +1781,7 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     let f_mkdir = core.imp_fn("env", "mkdir", ty_4i32_i32);
     let f_unlink = core.imp_fn("env", "unlink", ty_4i32_i32);
     let f_rmdir = core.imp_fn("env", "rmdir", ty_4i32_i32);
-    let f_write_stream = core.imp_fn("env", "write_stream", ty_2i32_i64_i32_i32);
+    let f_write_stream = core.imp_fn("env", "write_stream", ty_2i32_i64_i32);
     let f_read_stream = core.imp_fn("env", "read_stream", ty_i32_i64_i32_v);
     let f_read_dir = core.imp_fn("env", "read_dir", ty_2i32_v);
     let f_desc_drop = core.imp_fn("env", "desc_drop", ty_i32_v);
@@ -1874,18 +1918,23 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     local_get(&mut b, 1);
     local_get(&mut b, 2);
     i64_const(&mut b, 0);
-    i32_const(&mut b, 260);
     call(&mut b, f_write_stream);
+    local_set(&mut b, 4);
+    local_get(&mut b, 4);
+    i32_const(&mut b, 260);
+    call(&mut b, f_f_read);
     b.push(0x1a);
+    local_get(&mut b, 4);
+    call(&mut b, f_f_drop_r);
     i32_const(&mut b, 260);
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
 
     // 6. stat(file_desc, retptr=320) -> result<descriptor-stat, error-code>
     // descriptor-stat align=8 -> payload at +8:
-    //   +8: type (u8 == 6 regular-file)
-    //   +16: link-count (u64)
-    //   +24: size (u64 == 14)
+    //   +8: type variant (size 16, disc == 5 regular-file)
+    //   +24: link-count (u64)
+    //   +32: size (u64 == 14)
     local_get(&mut b, 1);
     i32_const(&mut b, 320);
     call(&mut b, f_stat);
@@ -1895,11 +1944,11 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     i32_const(&mut b, 320);
     i32_load8_u(&mut b, 8);
-    i32_const(&mut b, 6); // regular-file
+    i32_const(&mut b, 5); // regular-file
     b.push(0x47);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     i32_const(&mut b, 320);
-    i64_load(&mut b, 24);
+    i64_load(&mut b, 32);
     i64_const(&mut b, 14);
     b.push(0x52);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
@@ -1935,35 +1984,35 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
 
-    // 8. read-directory(root_desc, retptr=480) -> verify >= 1 directory entry ("sub")
+    // 8. read-directory(root_desc, retptr=496) -> verify >= 1 directory entry ("sub")
     local_get(&mut b, 0);
-    i32_const(&mut b, 480);
+    i32_const(&mut b, 496);
     call(&mut b, f_read_dir);
-    i32_const(&mut b, 480);
+    i32_const(&mut b, 496);
     i32_load(&mut b, 0);
     local_set(&mut b, 2);
-    i32_const(&mut b, 480);
+    i32_const(&mut b, 496);
     i32_load(&mut b, 4);
     local_set(&mut b, 4);
-    // Read up to 4 directory-entry structs (size 12 each, align 4) into 512
+    // Read up to 4 directory-entry structs (size 24 each, align 4) into 544
     local_get(&mut b, 2);
-    i32_const(&mut b, 512);
+    i32_const(&mut b, 544);
     i32_const(&mut b, 4);
     call(&mut b, f_sdir_read);
     i32_const(&mut b, 4);
     b.push(0x76);
     b.push(0x45); // trap if 0 entries
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
-    // Verify entry 0 type == directory (3)
-    i32_const(&mut b, 512);
+    // Verify entry 0 type == directory (2)
+    i32_const(&mut b, 544);
     i32_load8_u(&mut b, 0);
-    i32_const(&mut b, 3);
+    i32_const(&mut b, 2);
     b.push(0x47);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     local_get(&mut b, 2);
     call(&mut b, f_sdir_drop_r);
     local_get(&mut b, 4);
-    i32_const(&mut b, 496);
+    i32_const(&mut b, 512);
     call(&mut b, f_f_read);
     b.push(0x1a);
     local_get(&mut b, 4);
@@ -1975,19 +2024,19 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     local_get(&mut b, 0);
     i32_const(&mut b, 1040);
     i32_const(&mut b, 13);
-    i32_const(&mut b, 600);
+    i32_const(&mut b, 640);
     call(&mut b, f_unlink);
     b.push(0x1a);
-    i32_const(&mut b, 600);
+    i32_const(&mut b, 640);
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     local_get(&mut b, 0);
     i32_const(&mut b, 1024);
     i32_const(&mut b, 3);
-    i32_const(&mut b, 616);
+    i32_const(&mut b, 672);
     call(&mut b, f_rmdir);
     b.push(0x1a);
-    i32_const(&mut b, 616);
+    i32_const(&mut b, 672);
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
     local_get(&mut b, 0);
@@ -2013,50 +2062,43 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     );
 
     // Top-level component types:
-    // 0: fs error-code
-    let t_err = enc_fs_error_enum();
-    // 1: stream<u8>
+    // 0: option<string>
+    let t_ostr = enc_option(Vt::Prim(COMP_STRING));
+    // 1: fs error-code variant
+    let t_err = enc_fs_error_variant(0);
+    // 2: stream<u8>
     let t_su8 = enc_stream(Some(Vt::Prim(COMP_U8)));
-    // 2: result<_, fs_err>
-    let t_res_err = enc_result(None, Some(Vt::Idx(0)));
-    // 3: future<result<_, fs_err>>
-    let t_fut_err = enc_future(Some(Vt::Idx(2)));
-    // 4: descriptor-type enum
-    let t_dtype = enc_enum(&[
-        "unknown",
-        "block-device",
-        "character-device",
-        "directory",
-        "fifo",
-        "symbolic-link",
-        "regular-file",
-        "socket",
-    ]);
-    // 5: directory-entry record
-    let t_dirent = enc_record(&[("type", Vt::Idx(4)), ("name", Vt::Prim(COMP_STRING))]);
-    // 6: stream<directory-entry>
-    let t_sdir = enc_stream(Some(Vt::Idx(5)));
-    // 7: datetime
-    let t_dt = enc_record(&[
-        ("seconds", Vt::Prim(COMP_U64)),
+    // 3: result<_, fs_err>
+    let t_res_err = enc_result(None, Some(Vt::Idx(1)));
+    // 4: future<result<_, fs_err>>
+    let t_fut_err = enc_future(Some(Vt::Idx(3)));
+    // 5: descriptor-type variant
+    let t_dtype = enc_fs_descriptor_type_variant(0);
+    // 6: directory-entry record
+    let t_dirent = enc_record(&[("type", Vt::Idx(5)), ("name", Vt::Prim(COMP_STRING))]);
+    // 7: stream<directory-entry>
+    let t_sdir = enc_stream(Some(Vt::Idx(6)));
+    // 8: system-clock instant
+    let t_inst = enc_record(&[
+        ("seconds", Vt::Prim(COMP_S64)),
         ("nanoseconds", Vt::Prim(COMP_U32)),
     ]);
-    // 8: option<datetime>
-    let t_odt = enc_option(Vt::Idx(7));
-    // 9: descriptor-stat
+    // 9: option<instant>
+    let t_oinst = enc_option(Vt::Idx(8));
+    // 10: descriptor-stat
     let t_stat = enc_record(&[
-        ("type", Vt::Idx(4)),
+        ("type", Vt::Idx(5)),
         ("link-count", Vt::Prim(COMP_U64)),
         ("size", Vt::Prim(COMP_U64)),
-        ("data-access-timestamp", Vt::Idx(8)),
-        ("data-modification-timestamp", Vt::Idx(8)),
-        ("status-change-timestamp", Vt::Idx(8)),
+        ("data-access-timestamp", Vt::Idx(9)),
+        ("data-modification-timestamp", Vt::Idx(9)),
+        ("status-change-timestamp", Vt::Idx(9)),
     ]);
-    // 10: path-flags
+    // 11: path-flags
     let t_pflags = enc_flags(&["symlink-follow"]);
-    // 11: open-flags
+    // 12: open-flags
     let t_oflags = enc_flags(&["create", "directory", "exclusive", "truncate"]);
-    // 12: descriptor-flags
+    // 13: descriptor-flags
     let t_dflags = enc_flags(&[
         "read",
         "write",
@@ -2066,20 +2108,20 @@ fn build_filesystem_p3_component() -> Vec<u8> {
         "mutate-directory",
     ]);
 
-    // 13: wasi:filesystem/types@0.3.0 instance type
+    // 14: wasi:filesystem/types@0.3.0 instance type
     let mut ib_ft = InstTypeBuilder::new();
     let r_desc = ib_ft.export_resource("descriptor");
     let b_desc = ib_ft.ty(enc_borrow(r_desc));
     let o_desc = ib_ft.ty(enc_own(r_desc));
-    let i_err = ib_ft.alias_outer_ty(0);
-    let i_su8 = ib_ft.alias_outer_ty(1);
-    let i_res_err = ib_ft.alias_outer_ty(2);
-    let i_fut_err = ib_ft.alias_outer_ty(3);
-    let i_sdir = ib_ft.alias_outer_ty(6);
-    let i_stat = ib_ft.alias_outer_ty(9);
-    let i_pf = ib_ft.alias_outer_ty(10);
-    let i_of = ib_ft.alias_outer_ty(11);
-    let i_df = ib_ft.alias_outer_ty(12);
+    let i_err = ib_ft.alias_outer_ty(1);
+    let i_su8 = ib_ft.alias_outer_ty(2);
+    let i_res_err = ib_ft.alias_outer_ty(3);
+    let i_fut_err = ib_ft.alias_outer_ty(4);
+    let i_sdir = ib_ft.alias_outer_ty(7);
+    let i_stat = ib_ft.alias_outer_ty(10);
+    let i_pf = ib_ft.alias_outer_ty(11);
+    let i_of = ib_ft.alias_outer_ty(12);
+    let i_df = ib_ft.alias_outer_ty(13);
     let i_res_desc = ib_ft.ty(enc_result(Some(Vt::Idx(o_desc)), Some(Vt::Idx(i_err))));
     let i_res_stat = ib_ft.ty(enc_result(Some(Vt::Idx(i_stat)), Some(Vt::Idx(i_err))));
     let i_tup_ru8 = ib_ft.ty(enc_tuple(&[Vt::Idx(i_su8), Vt::Idx(i_fut_err)]));
@@ -2107,13 +2149,13 @@ fn build_filesystem_p3_component() -> Vec<u8> {
         Some(Vt::Idx(i_res_err)),
     ));
     let tf_wvs = ib_ft.ty(enc_func_ty(
-        true,
+        false,
         &[
             ("self", Vt::Idx(b_desc)),
             ("data", Vt::Idx(i_su8)),
             ("offset", Vt::Prim(COMP_U64)),
         ],
-        Some(Vt::Idx(i_res_err)),
+        Some(Vt::Idx(i_fut_err)),
     ));
     let tf_rvs = ib_ft.ty(enc_func_ty(
         false,
@@ -2139,6 +2181,7 @@ fn build_filesystem_p3_component() -> Vec<u8> {
         &mut comp,
         7,
         &encode_vec(&[
+            t_ostr,
             t_err,
             t_su8,
             t_res_err,
@@ -2146,8 +2189,8 @@ fn build_filesystem_p3_component() -> Vec<u8> {
             t_dtype,
             t_dirent,
             t_sdir,
-            t_dt,
-            t_odt,
+            t_inst,
+            t_oinst,
             t_stat,
             t_pflags,
             t_oflags,
@@ -2160,15 +2203,15 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     push_section(
         &mut comp,
         10,
-        &encode_vec(&[import_inst(WASI_P3_FILESYSTEM_TYPES, 13)]),
+        &encode_vec(&[import_inst(WASI_P3_FILESYSTEM_TYPES, 14)]),
     );
 
-    // Alias resource type 14 = descriptor from instance 0
+    // Alias resource type 15 = descriptor from instance 0
     push_section(&mut comp, 6, &encode_vec(&[alias_comp_ty(0, "descriptor")]));
 
-    // Type 15: wasi:filesystem/preopens@0.3.0 instance, Type 16: async func() -> string
+    // Type 16: wasi:filesystem/preopens@0.3.0 instance, Type 17: async func() -> string
     let mut ib_pre = InstTypeBuilder::new();
-    let p_desc = ib_pre.alias_outer_ty(14);
+    let p_desc = ib_pre.alias_outer_ty(15);
     let p_own = ib_pre.ty(enc_own(p_desc));
     let p_tup = ib_pre.ty(enc_tuple(&[Vt::Idx(p_own), Vt::Prim(COMP_STRING)]));
     let p_list = ib_pre.ty(enc_list(Vt::Idx(p_tup)));
@@ -2182,7 +2225,7 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     push_section(
         &mut comp,
         10,
-        &encode_vec(&[import_inst(WASI_P3_FILESYSTEM_PREOPENS, 15)]),
+        &encode_vec(&[import_inst(WASI_P3_FILESYSTEM_PREOPENS, 16)]),
     );
 
     // Alias comp funcs 0..=8
@@ -2202,30 +2245,30 @@ fn build_filesystem_p3_component() -> Vec<u8> {
         ]),
     );
 
-    // Core funcs: 0=realloc, 1..=9=lowered imports, 10=resource.drop(14), 11..=19=async builtins, 20=task.return string
+    // Core funcs: 0=realloc, 1..=9=lowered imports, 10=resource.drop(15), 11..=19=async builtins, 20=task.return string
     push_section(
         &mut comp,
         8,
         &encode_vec(&[
             canon_lower(0, &[opt_mem(0), opt_realloc(0)]),
-            canon_lower(1, &[opt_mem(0), opt_async()]),
-            canon_lower(2, &[opt_mem(0), opt_async()]),
-            canon_lower(3, &[opt_mem(0), opt_async()]),
-            canon_lower(4, &[opt_mem(0), opt_async()]),
-            canon_lower(5, &[opt_mem(0), opt_async()]),
-            canon_lower(6, &[opt_mem(0), opt_async()]),
+            canon_lower(1, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(2, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(3, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(4, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(5, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(6, &[]),
             canon_lower(7, &[opt_mem(0)]),
             canon_lower(8, &[opt_mem(0)]),
-            vec![0x03, 14],                     // 10: resource.drop descriptor
-            vec![0x0e, 0x01],                   // 11: stream.new u8
-            vec![0x10, 0x01, 0x01, 0x03, 0x00], // 12: stream.write u8
-            vec![0x0f, 0x01, 0x01, 0x03, 0x00], // 13: stream.read u8
-            vec![0x13, 0x01],                   // 14: stream.drop-readable u8
-            vec![0x14, 0x01],                   // 15: stream.drop-writable u8
-            vec![0x0f, 0x06, 0x02, 0x03, 0x00, 0x04, 0x00], // 16: stream.read dirent (mem 0, realloc 0)
-            vec![0x13, 0x06],                               // 17: stream.drop-readable dirent
-            vec![0x16, 0x03, 0x01, 0x03, 0x00],             // 18: future.read
-            vec![0x1a, 0x03],                               // 19: future.drop-readable
+            vec![0x03, 15],                     // 10: resource.drop descriptor
+            vec![0x0e, 0x02],                   // 11: stream.new u8
+            vec![0x10, 0x02, 0x01, 0x03, 0x00], // 12: stream.write u8
+            vec![0x0f, 0x02, 0x01, 0x03, 0x00], // 13: stream.read u8
+            vec![0x13, 0x02],                   // 14: stream.drop-readable u8
+            vec![0x14, 0x02],                   // 15: stream.drop-writable u8
+            vec![0x0f, 0x07, 0x02, 0x03, 0x00, 0x04, 0x00], // 16: stream.read dirent (mem 0, realloc 0)
+            vec![0x13, 0x07],                               // 17: stream.drop-readable dirent
+            vec![0x16, 0x04, 0x02, 0x03, 0x00, 0x04, 0x00], // 18: future.read (mem 0, realloc 0)
+            vec![0x1a, 0x04],                               // 19: future.drop-readable
             vec![0x09, 0x00, COMP_STRING, 0x01, 0x03, 0x00], // 20: task.return string (mem 0)
         ]),
     );
@@ -2264,7 +2307,7 @@ fn build_filesystem_p3_component() -> Vec<u8> {
     push_section(
         &mut comp,
         8,
-        &encode_vec(&[canon_lift(21, &[opt_mem(0), opt_async()], 16)]),
+        &encode_vec(&[canon_lift(21, &[opt_mem(0), opt_async()], 17)]),
     );
 
     let mut exp = vec![0x00];
@@ -2323,16 +2366,14 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     let ty_2i32_v = core.ty(&[CORE_I32, CORE_I32], &[]);
     let ty_2i32_i32 = core.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
     let ty_3i32_i32 = core.ty(&[CORE_I32, CORE_I32, CORE_I32], &[CORE_I32]);
-    let ty_3i32_v = core.ty(&[CORE_I32, CORE_I32, CORE_I32], &[]);
     let ty_bind = core.ty(&[CORE_I32; 14], &[]);
 
     let f_create = core.imp_fn("env", "tcp_create", ty_2i32_v);
     let f_connect = core.imp_fn("env", "tcp_connect", ty_2i32_i32);
-    let f_send = core.imp_fn("env", "tcp_send", ty_3i32_i32);
+    let f_send = core.imp_fn("env", "tcp_send", ty_2i32_i32);
     let f_receive = core.imp_fn("env", "tcp_receive", ty_2i32_v);
     let f_local_addr = core.imp_fn("env", "tcp_local", ty_2i32_v);
     let f_remote_addr = core.imp_fn("env", "tcp_remote", ty_2i32_v);
-    let f_shutdown = core.imp_fn("env", "tcp_shutdown", ty_3i32_v);
     let f_bind = core.imp_fn("env", "tcp_bind", ty_bind);
     let f_listen = core.imp_fn("env", "tcp_listen", ty_2i32_v);
     let f_resolve = core.imp_fn("env", "resolve", ty_3i32_i32); // (ptr, len, retptr) -> i32
@@ -2418,7 +2459,9 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     b.push(0x47);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
 
-    // send("ping-p3")
+    // send("ping-p3") -> synchronous returning future<result<_, error-code>>; EOF triggers FIN
+    call(&mut b, f_wset_new);
+    local_set(&mut b, 5);
     call(&mut b, f_su8_new);
     local_tee(&mut b, 8);
     b.push(0xa7);
@@ -2437,17 +2480,30 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     call(&mut b, f_su8_drop_w);
     local_get(&mut b, 1);
     local_get(&mut b, 2);
-    i32_const(&mut b, 352);
     call(&mut b, f_send);
+    local_set(&mut b, 4);
+    local_get(&mut b, 4);
+    local_get(&mut b, 5);
+    call(&mut b, f_wjoin);
+    local_get(&mut b, 4);
+    i32_const(&mut b, 352);
+    call(&mut b, f_f_read);
+    i32_const(&mut b, -1);
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    local_get(&mut b, 5);
+    i32_const(&mut b, 400);
+    call(&mut b, f_wwait);
     b.push(0x1a);
+    b.push(0x0b);
+    local_get(&mut b, 4);
+    i32_const(&mut b, 0);
+    call(&mut b, f_wjoin);
+    local_get(&mut b, 4);
+    call(&mut b, f_f_drop_r);
     i32_const(&mut b, 352);
     i32_load8_u(&mut b, 0);
     b.extend_from_slice(&[0x04, 0x40, 0x00, 0x0b]);
-
-    local_get(&mut b, 1);
-    i32_const(&mut b, 1);
-    i32_const(&mut b, 368);
-    call(&mut b, f_shutdown);
 
     // receive()
     local_get(&mut b, 1);
@@ -2460,8 +2516,6 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     i32_load(&mut b, 4);
     local_set(&mut b, 4);
 
-    call(&mut b, f_wset_new);
-    local_set(&mut b, 5);
     local_get(&mut b, 2);
     local_get(&mut b, 5);
     call(&mut b, f_wjoin);
@@ -2596,15 +2650,15 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     i32_const(&mut bd, 1);
     bd.push(0x46);
     i32_const(&mut bd, 240);
-    i32_load8_u(&mut bd, 1);
-    i32_const(&mut bd, 1);
+    i32_load8_u(&mut bd, 4);
+    i32_const(&mut bd, 0); // access-denied = 0
     bd.push(0x46);
     bd.push(0x71);
     local_set(&mut bd, 2);
     local_get(&mut bd, 1);
     call(&mut bd, f_sock_drop);
 
-    // bind(127.0.0.1:0) denied -> 14 flat args: self, disc=0, port=0, 127, 0, 0, 1, 0,0,0,0,0,0, retptr=248
+    // bind(127.0.0.1:0) denied -> 14 flat args: self, disc=0, port=0, 127, 0, 0, 1, 0,0,0,0,0,0, retptr=272
     i32_const(&mut bd, 0);
     i32_const(&mut bd, 64);
     call(&mut bd, f_create);
@@ -2620,15 +2674,15 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     for _ in 0..6 {
         i32_const(&mut bd, 0);
     }
-    i32_const(&mut bd, 248);
+    i32_const(&mut bd, 272);
     call(&mut bd, f_bind);
-    i32_const(&mut bd, 248);
+    i32_const(&mut bd, 272);
     i32_load8_u(&mut bd, 0);
     i32_const(&mut bd, 1);
     bd.push(0x46);
-    i32_const(&mut bd, 248);
-    i32_load8_u(&mut bd, 1);
-    i32_const(&mut bd, 1);
+    i32_const(&mut bd, 272);
+    i32_load8_u(&mut bd, 4);
+    i32_const(&mut bd, 0); // access-denied = 0
     bd.push(0x46);
     bd.push(0x71);
     i32_const(&mut bd, 2);
@@ -2642,16 +2696,16 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     // resolve("localhost") denied
     i32_const(&mut bd, 1040);
     i32_const(&mut bd, 9);
-    i32_const(&mut bd, 260);
+    i32_const(&mut bd, 304);
     call(&mut bd, f_resolve);
     bd.push(0x1a);
-    i32_const(&mut bd, 260);
+    i32_const(&mut bd, 304);
     i32_load8_u(&mut bd, 0);
     i32_const(&mut bd, 1);
     bd.push(0x46);
-    i32_const(&mut bd, 260);
+    i32_const(&mut bd, 304);
     i32_load8_u(&mut bd, 4);
-    i32_const(&mut bd, 1);
+    i32_const(&mut bd, 0); // access-denied = 0
     bd.push(0x46);
     bd.push(0x71);
     i32_const(&mut bd, 4);
@@ -2810,17 +2864,19 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         &encode_vec(&[alias_core_mem(0, "memory"), alias_core_fn(0, "realloc")]),
     );
 
-    let t_nerr = enc_net_error_enum(); // 0
-    let t_su8 = enc_stream(Some(Vt::Prim(COMP_U8))); // 1
-    let t_res_nerr = enc_result(None, Some(Vt::Idx(0))); // 2
-    let t_fut_nerr = enc_future(Some(Vt::Idx(2))); // 3
-    let t_fam = enc_enum(&["ipv4", "ipv6"]); // 4
+    let t_ostr = enc_option(Vt::Prim(COMP_STRING)); // 0
+    let t_serr = enc_socket_error_variant(0); // 1
+    let t_derr = enc_dns_error_variant(0); // 2
+    let t_su8 = enc_stream(Some(Vt::Prim(COMP_U8))); // 3
+    let t_res_serr = enc_result(None, Some(Vt::Idx(1))); // 4
+    let t_fut_serr = enc_future(Some(Vt::Idx(4))); // 5
+    let t_fam = enc_enum(&["ipv4", "ipv6"]); // 6
     let t_v4 = enc_tuple(&[
         Vt::Prim(COMP_U8),
         Vt::Prim(COMP_U8),
         Vt::Prim(COMP_U8),
         Vt::Prim(COMP_U8),
-    ]); // 5
+    ]); // 7
     let t_v6 = enc_tuple(&[
         Vt::Prim(COMP_U16),
         Vt::Prim(COMP_U16),
@@ -2830,34 +2886,32 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         Vt::Prim(COMP_U16),
         Vt::Prim(COMP_U16),
         Vt::Prim(COMP_U16),
-    ]); // 6
-    let t_ip = enc_variant(&[("ipv4", Some(Vt::Idx(5))), ("ipv6", Some(Vt::Idx(6)))]); // 7
-    let t_v4s = enc_record(&[("port", Vt::Prim(COMP_U16)), ("address", Vt::Idx(5))]); // 8
+    ]); // 8
+    let t_ip = enc_variant(&[("ipv4", Some(Vt::Idx(7))), ("ipv6", Some(Vt::Idx(8)))]); // 9
+    let t_v4s = enc_record(&[("port", Vt::Prim(COMP_U16)), ("address", Vt::Idx(7))]); // 10
     let t_v6s = enc_record(&[
         ("port", Vt::Prim(COMP_U16)),
         ("flow-info", Vt::Prim(COMP_U32)),
-        ("address", Vt::Idx(6)),
+        ("address", Vt::Idx(8)),
         ("scope-id", Vt::Prim(COMP_U32)),
-    ]); // 9
-    let t_sa = enc_variant(&[("ipv4", Some(Vt::Idx(8))), ("ipv6", Some(Vt::Idx(9)))]); // 10
-    let t_shut = enc_enum(&["receive", "send", "both"]); // 11
+    ]); // 11
+    let t_sa = enc_variant(&[("ipv4", Some(Vt::Idx(10))), ("ipv6", Some(Vt::Idx(11)))]); // 12
 
     let mut ib_st = InstTypeBuilder::new();
     let r_tcp = ib_st.export_resource("tcp-socket");
     let o_tcp = ib_st.ty(enc_own(r_tcp));
     let b_tcp = ib_st.ty(enc_borrow(r_tcp));
-    let i_nerr = ib_st.alias_outer_ty(0);
-    let i_su8 = ib_st.alias_outer_ty(1);
-    let i_res_nerr = ib_st.alias_outer_ty(2);
-    let i_fut_nerr = ib_st.alias_outer_ty(3);
-    let i_fam = ib_st.alias_outer_ty(4);
-    let i_sa = ib_st.alias_outer_ty(10);
-    let i_shut = ib_st.alias_outer_ty(11);
-    let i_res_tcp = ib_st.ty(enc_result(Some(Vt::Idx(o_tcp)), Some(Vt::Idx(i_nerr))));
-    let i_res_sa = ib_st.ty(enc_result(Some(Vt::Idx(i_sa)), Some(Vt::Idx(i_nerr))));
+    let i_serr = ib_st.alias_outer_ty(1);
+    let i_su8 = ib_st.alias_outer_ty(3);
+    let i_res_serr = ib_st.alias_outer_ty(4);
+    let i_fut_serr = ib_st.alias_outer_ty(5);
+    let i_fam = ib_st.alias_outer_ty(6);
+    let i_sa = ib_st.alias_outer_ty(12);
+    let i_res_tcp = ib_st.ty(enc_result(Some(Vt::Idx(o_tcp)), Some(Vt::Idx(i_serr))));
+    let i_res_sa = ib_st.ty(enc_result(Some(Vt::Idx(i_sa)), Some(Vt::Idx(i_serr))));
     let i_s_tcp = ib_st.ty(enc_stream(Some(Vt::Idx(o_tcp))));
-    let i_res_stcp = ib_st.ty(enc_result(Some(Vt::Idx(i_s_tcp)), Some(Vt::Idx(i_nerr))));
-    let i_rx_tup = ib_st.ty(enc_tuple(&[Vt::Idx(i_su8), Vt::Idx(i_fut_nerr)]));
+    let i_res_stcp = ib_st.ty(enc_result(Some(Vt::Idx(i_s_tcp)), Some(Vt::Idx(i_serr))));
+    let i_rx_tup = ib_st.ty(enc_tuple(&[Vt::Idx(i_su8), Vt::Idx(i_fut_serr)]));
 
     let tf_create = ib_st.ty(enc_func_ty(
         false,
@@ -2867,7 +2921,7 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     let tf_bind = ib_st.ty(enc_func_ty(
         false,
         &[("self", Vt::Idx(b_tcp)), ("local-address", Vt::Idx(i_sa))],
-        Some(Vt::Idx(i_res_nerr)),
+        Some(Vt::Idx(i_res_serr)),
     ));
     let tf_listen = ib_st.ty(enc_func_ty(
         false,
@@ -2877,12 +2931,12 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
     let tf_connect = ib_st.ty(enc_func_ty(
         true,
         &[("self", Vt::Idx(b_tcp)), ("remote-address", Vt::Idx(i_sa))],
-        Some(Vt::Idx(i_res_nerr)),
+        Some(Vt::Idx(i_res_serr)),
     ));
     let tf_send = ib_st.ty(enc_func_ty(
-        true,
+        false,
         &[("self", Vt::Idx(b_tcp)), ("data", Vt::Idx(i_su8))],
-        Some(Vt::Idx(i_res_nerr)),
+        Some(Vt::Idx(i_fut_serr)),
     ));
     let tf_recv = ib_st.ty(enc_func_ty(
         false,
@@ -2894,25 +2948,19 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         &[("self", Vt::Idx(b_tcp))],
         Some(Vt::Idx(i_res_sa)),
     ));
-    let tf_shut = ib_st.ty(enc_func_ty(
-        false,
-        &[("self", Vt::Idx(b_tcp)), ("shutdown-type", Vt::Idx(i_shut))],
-        Some(Vt::Idx(i_res_nerr)),
-    ));
     ib_st.export_func("[static]tcp-socket.create", tf_create);
     ib_st.export_func("[method]tcp-socket.bind", tf_bind);
     ib_st.export_func("[method]tcp-socket.listen", tf_listen);
     ib_st.export_func("[method]tcp-socket.connect", tf_connect);
     ib_st.export_func("[method]tcp-socket.send", tf_send);
     ib_st.export_func("[method]tcp-socket.receive", tf_recv);
-    ib_st.export_func("[method]tcp-socket.local-address", tf_addr);
-    ib_st.export_func("[method]tcp-socket.remote-address", tf_addr);
-    ib_st.export_func("[method]tcp-socket.shutdown", tf_shut);
-    let ty_sock_types = ib_st.finish(); // 12
+    ib_st.export_func("[method]tcp-socket.get-local-address", tf_addr);
+    ib_st.export_func("[method]tcp-socket.get-remote-address", tf_addr);
+    let ty_sock_types = ib_st.finish(); // 13
 
     let mut ib_dns = InstTypeBuilder::new();
-    let d_err = ib_dns.alias_outer_ty(0);
-    let d_ip = ib_dns.alias_outer_ty(7);
+    let d_err = ib_dns.alias_outer_ty(2);
+    let d_ip = ib_dns.alias_outer_ty(9);
     let d_lip = ib_dns.ty(enc_list(Vt::Idx(d_ip)));
     let d_res = ib_dns.ty(enc_result(Some(Vt::Idx(d_lip)), Some(Vt::Idx(d_err))));
     let d_fn = ib_dns.ty(enc_func_ty(
@@ -2921,28 +2969,30 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         Some(Vt::Idx(d_res)),
     ));
     ib_dns.export_func("resolve-addresses", d_fn);
-    let ty_dns = ib_dns.finish(); // 13
+    let ty_dns = ib_dns.finish(); // 14
 
     let ty_echo_exp = enc_func_ty(
         true,
         &[("port", Vt::Prim(COMP_U16))],
         Some(Vt::Prim(COMP_STRING)),
-    ); // 14
+    ); // 15
     let ty_denied_exp = enc_func_ty(
         true,
         &[("port", Vt::Prim(COMP_U16))],
         Some(Vt::Prim(COMP_U32)),
-    ); // 15
-    let ty_listen_exp = enc_func_ty(true, &[], Some(Vt::Prim(COMP_U32))); // 16
+    ); // 16
+    let ty_listen_exp = enc_func_ty(true, &[], Some(Vt::Prim(COMP_U32))); // 17
 
     push_section(
         &mut comp,
         7,
         &encode_vec(&[
-            t_nerr,
+            t_ostr,
+            t_serr,
+            t_derr,
             t_su8,
-            t_res_nerr,
-            t_fut_nerr,
+            t_res_serr,
+            t_fut_serr,
             t_fam,
             t_v4,
             t_v6,
@@ -2950,7 +3000,6 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
             t_v4s,
             t_v6s,
             t_sa,
-            t_shut,
             ty_sock_types,
             ty_dns,
             ty_echo_exp,
@@ -2963,12 +3012,12 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         &mut comp,
         10,
         &encode_vec(&[
-            import_inst(WASI_P3_SOCKETS_TYPES, 12),
-            import_inst(WASI_P3_SOCKETS_IP_NAME_LOOKUP, 13),
+            import_inst(WASI_P3_SOCKETS_TYPES, 13),
+            import_inst(WASI_P3_SOCKETS_IP_NAME_LOOKUP, 14),
         ]),
     );
 
-    // Alias tcp-socket resource -> type 17, and comp funcs 0..=9
+    // Alias tcp-socket resource -> type 18, and comp funcs 0..=8
     push_section(
         &mut comp,
         6,
@@ -2978,53 +3027,51 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
             alias_comp_fn(0, "[method]tcp-socket.connect"),
             alias_comp_fn(0, "[method]tcp-socket.send"),
             alias_comp_fn(0, "[method]tcp-socket.receive"),
-            alias_comp_fn(0, "[method]tcp-socket.local-address"),
-            alias_comp_fn(0, "[method]tcp-socket.remote-address"),
-            alias_comp_fn(0, "[method]tcp-socket.shutdown"),
+            alias_comp_fn(0, "[method]tcp-socket.get-local-address"),
+            alias_comp_fn(0, "[method]tcp-socket.get-remote-address"),
             alias_comp_fn(0, "[method]tcp-socket.bind"),
             alias_comp_fn(0, "[method]tcp-socket.listen"),
             alias_comp_fn(1, "resolve-addresses"),
         ]),
     );
 
-    // Types 18=own<tcp-socket>, 19=stream<own<tcp-socket>>
+    // Types 19=own<tcp-socket>, 20=stream<own<tcp-socket>>
     push_section(
         &mut comp,
         7,
-        &encode_vec(&[enc_own(17), enc_stream(Some(Vt::Idx(18)))]),
+        &encode_vec(&[enc_own(18), enc_stream(Some(Vt::Idx(19)))]),
     );
 
-    // Core funcs: 0=realloc, 1..=10=lowered imports, 11=resource.drop(17), 12..=24=async builtins, 25..=26=task.return
+    // Core funcs: 0=realloc, 1..=9=lowered imports, 10=resource.drop(18), 11..=23=async builtins, 24..=25=task.return
     push_section(
         &mut comp,
         8,
         &encode_vec(&[
-            canon_lower(0, &[opt_mem(0)]),
-            canon_lower(1, &[opt_mem(0), opt_async()]),
-            canon_lower(2, &[opt_mem(0), opt_async()]),
+            canon_lower(0, &[opt_mem(0), opt_realloc(0)]),
+            canon_lower(1, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            canon_lower(2, &[]),
             canon_lower(3, &[opt_mem(0)]),
-            canon_lower(4, &[opt_mem(0)]),
-            canon_lower(5, &[opt_mem(0)]),
-            canon_lower(6, &[opt_mem(0)]),
-            canon_lower(7, &[opt_mem(0)]),
-            canon_lower(8, &[opt_mem(0)]),
-            canon_lower(9, &[opt_mem(0), opt_realloc(0), opt_async()]),
-            vec![0x03, 17],                     // 11: resource.drop tcp-socket
-            vec![0x0e, 0x01],                   // 12: stream.new u8
-            vec![0x10, 0x01, 0x01, 0x03, 0x00], // 13: stream.write u8
-            vec![0x0f, 0x01, 0x01, 0x03, 0x00], // 14: stream.read u8
-            vec![0x13, 0x01],                   // 15: stream.drop-readable u8
-            vec![0x14, 0x01],                   // 16: stream.drop-writable u8
-            vec![0x0f, 19, 0x01, 0x03, 0x00],   // 17: stream.read own<tcp-socket>
-            vec![0x13, 19],                     // 18: stream.drop-readable own<tcp-socket>
-            vec![0x16, 0x03, 0x01, 0x03, 0x00], // 19: future.read
-            vec![0x1a, 0x03],                   // 20: future.drop-readable
-            vec![0x1f],                         // 21: waitable-set.new
-            vec![0x23],                         // 22: waitable.join
-            vec![0x20, 0x00, 0x00],             // 23: waitable-set.wait
-            vec![0x22],                         // 24: waitable-set.drop
-            vec![0x09, 0x00, COMP_STRING, 0x01, 0x03, 0x00], // 25: task.return string
-            vec![0x09, 0x00, COMP_U32, 0x00],   // 26: task.return u32
+            canon_lower(4, &[opt_mem(0), opt_realloc(0)]),
+            canon_lower(5, &[opt_mem(0), opt_realloc(0)]),
+            canon_lower(6, &[opt_mem(0), opt_realloc(0)]),
+            canon_lower(7, &[opt_mem(0), opt_realloc(0)]),
+            canon_lower(8, &[opt_mem(0), opt_realloc(0), opt_async()]),
+            vec![0x03, 18],                     // 10: resource.drop tcp-socket
+            vec![0x0e, 0x03],                   // 11: stream.new u8
+            vec![0x10, 0x03, 0x01, 0x03, 0x00], // 12: stream.write u8
+            vec![0x0f, 0x03, 0x01, 0x03, 0x00], // 13: stream.read u8
+            vec![0x13, 0x03],                   // 14: stream.drop-readable u8
+            vec![0x14, 0x03],                   // 15: stream.drop-writable u8
+            vec![0x0f, 20, 0x01, 0x03, 0x00],   // 16: stream.read own<tcp-socket>
+            vec![0x13, 20],                     // 17: stream.drop-readable own<tcp-socket>
+            vec![0x16, 0x05, 0x02, 0x03, 0x00, 0x04, 0x00], // 18: future.read (mem 0, realloc 0)
+            vec![0x1a, 0x05],                   // 19: future.drop-readable
+            vec![0x1f],                         // 20: waitable-set.new
+            vec![0x23],                         // 21: waitable.join
+            vec![0x20, 0x00, 0x00],             // 22: waitable-set.wait
+            vec![0x22],                         // 23: waitable-set.drop
+            vec![0x09, 0x00, COMP_STRING, 0x01, 0x03, 0x00], // 24: task.return string
+            vec![0x09, 0x00, COMP_U32, 0x00],   // 25: task.return u32
         ]),
     );
 
@@ -3037,26 +3084,25 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
             ("tcp_receive", 4),
             ("tcp_local", 5),
             ("tcp_remote", 6),
-            ("tcp_shutdown", 7),
-            ("tcp_bind", 8),
-            ("tcp_listen", 9),
-            ("resolve", 10),
-            ("sock_drop", 11),
-            ("su8_new", 12),
-            ("su8_write", 13),
-            ("su8_read", 14),
-            ("su8_drop_r", 15),
-            ("su8_drop_w", 16),
-            ("stcp_read", 17),
-            ("stcp_drop_r", 18),
-            ("f_read", 19),
-            ("f_drop_r", 20),
-            ("wset_new", 21),
-            ("wjoin", 22),
-            ("wwait", 23),
-            ("wset_drop", 24),
-            ("task_ret_str", 25),
-            ("task_ret_u32", 26),
+            ("tcp_bind", 7),
+            ("tcp_listen", 8),
+            ("resolve", 9),
+            ("sock_drop", 10),
+            ("su8_new", 11),
+            ("su8_write", 12),
+            ("su8_read", 13),
+            ("su8_drop_r", 14),
+            ("su8_drop_w", 15),
+            ("stcp_read", 16),
+            ("stcp_drop_r", 17),
+            ("f_read", 18),
+            ("f_drop_r", 19),
+            ("wset_new", 20),
+            ("wjoin", 21),
+            ("wwait", 22),
+            ("wset_drop", 23),
+            ("task_ret_str", 24),
+            ("task_ret_u32", 25),
         ],
     );
     push_section(
@@ -3075,22 +3121,22 @@ fn build_sockets_p3_client_component() -> Vec<u8> {
         ]),
     );
 
-    // Lift core funcs 27, 28, 29 -> comp funcs 10, 11, 12
+    // Lift core funcs 26, 27, 28 -> comp funcs 9, 10, 11
     push_section(
         &mut comp,
         8,
         &encode_vec(&[
-            canon_lift(27, &[opt_mem(0), opt_async()], 14),
-            canon_lift(28, &[opt_mem(0), opt_async()], 15),
-            canon_lift(29, &[opt_mem(0), opt_async()], 16),
+            canon_lift(26, &[opt_mem(0), opt_async()], 15),
+            canon_lift(27, &[opt_mem(0), opt_async()], 16),
+            canon_lift(28, &[opt_mem(0), opt_async()], 17),
         ]),
     );
 
     let mut exps = Vec::new();
     for &(n, idx) in &[
-        ("tcp-echo", 10u32),
-        ("check-denied", 11u32),
-        ("tcp-listen-accept", 12u32),
+        ("tcp-echo", 9u32),
+        ("check-denied", 10u32),
+        ("tcp-listen-accept", 11u32),
     ] {
         let mut e = vec![0x00];
         push_str(&mut e, n);
@@ -4009,5 +4055,2448 @@ fn wasi_p3_http_client_send_over_https_tls_with_custom_ca() {
         .expect("https fetch");
     server.join().expect("https server");
     assert_eq!(body, Some(ComponentVal::String("hello-https-p3".into())));
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+}
+
+// =============================================================================
+// 7. Regression Suite for Official WASI 0.3.0 WIT Alignment & Async Lifecycles
+// =============================================================================
+
+/// Builds a lightweight component binary that imports and re-exports the requested WASI 0.3
+/// interfaces directly, enabling high-precision end-to-end tests of every WASI 0.3 host contract.
+fn build_reexport_p3_component(interfaces: &[&str]) -> Vec<u8> {
+    let mut comp = COMPONENT_HEADER.to_vec();
+    let empty_inst_ty = InstTypeBuilder::new().finish();
+    push_section(&mut comp, 7, &encode_vec(&[empty_inst_ty]));
+    let imps: Vec<Vec<u8>> = interfaces
+        .iter()
+        .map(|iface| import_inst(iface, 0))
+        .collect();
+    push_section(&mut comp, 10, &encode_vec(&imps));
+    let mut exps = Vec::new();
+    for (i, iface) in interfaces.iter().enumerate() {
+        let mut e = vec![0x00];
+        push_str(&mut e, iface);
+        e.push(0x05); // Sort::Instance
+        push_u32(&mut e, i as u32);
+        e.push(0x00);
+        exps.push(e);
+    }
+    push_section(&mut comp, 11, &encode_vec(&exps));
+    comp
+}
+
+fn instantiate_p3_harness(
+    interfaces: &[&str],
+    config: WasiP2Config,
+    limits: Option<ComponentLimits>,
+    ctx: WasiHostCtx,
+) -> (Store<WasiHostCtx>, NativeComponentInstance<WasiHostCtx>) {
+    let engine = Engine::new(&Config::new()).expect("engine");
+    let component = NativeComponent::from_binary(&engine, &build_reexport_p3_component(interfaces))
+        .expect("compile reexport component");
+    let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+    if let Some(lim) = limits {
+        linker = linker.with_limits(lim);
+    }
+    add_wasi_p3_with_config_to_linker(&mut linker, config, |c| c).expect("add wasi p3");
+    let mut store = Store::new(&engine, ctx);
+    let inst = linker
+        .instantiate(&mut store, &component)
+        .expect("instantiate reexport component");
+    attach_wasi_p3_instance(&inst);
+    (store, inst)
+}
+
+fn drop_res(
+    inst: &NativeComponentInstance<WasiHostCtx>,
+    store: &mut Store<WasiHostCtx>,
+    h: ResourceHandle,
+) {
+    inst.native_resources()
+        .drop_handle(store, h.type_id, h.rep)
+        .expect("drop resource handle");
+}
+
+fn assert_handles_drain_to_zero(async_state: &Arc<Mutex<AsyncStateTable>>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let live = async_state.lock().unwrap().live_handles();
+        if live == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected async live_handles() to reach 0, still {live}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn read_future_blocking(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    fut_r: u32,
+    timeout: Duration,
+) -> ComponentVal {
+    let deadline = Instant::now() + timeout;
+    let set = {
+        let mut ag = async_state.lock().unwrap();
+        match ag.future_read(fut_r) {
+            Ok((code, Some(v))) if !AsyncResultCode::is_blocked(code) => {
+                let _ = ag.future_drop_readable(fut_r);
+                return v;
+            }
+            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                let set = ag.waitable_set_new().expect("waitable_set_new");
+                ag.waitable_join(fut_r, set).expect("waitable_join");
+                set
+            }
+            other => panic!("unexpected future_read({fut_r}): {other:?}"),
+        }
+    };
+    loop {
+        {
+            let mut ag = async_state.lock().unwrap();
+            if let Ok(Some(ev)) = ag.waitable_set_poll(set) {
+                assert_eq!(ev.code, AsyncEventCode::FutureRead);
+                let v = ag
+                    .future_take_delivered(fut_r)
+                    .expect("future_take_delivered")
+                    .expect("future payload");
+                let _ = ag.waitable_join(fut_r, 0);
+                let _ = ag.waitable_set_drop(set);
+                let _ = ag.future_drop_readable(fut_r);
+                return v;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for future {fut_r}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn drain_stream_blocking(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    sr: u32,
+    max_chunk: usize,
+    timeout: Duration,
+) -> Vec<ComponentVal> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut set_opt: Option<u32> = None;
+    let mut pending = false;
+
+    loop {
+        if pending {
+            let mut ag = async_state.lock().unwrap();
+            let set = set_opt.unwrap();
+            if let Ok(Some(ev)) = ag.waitable_set_poll(set) {
+                assert_eq!(ev.code, AsyncEventCode::StreamRead);
+                pending = false;
+                let count = AsyncResultCode::count(ev.payload);
+                if count > 0 {
+                    out.extend(ag.stream_take_delivered(sr).expect("stream_take_delivered"));
+                }
+                let st = AsyncResultCode::status(ev.payload);
+                if st == AsyncResultCode::DROPPED || st == AsyncResultCode::CANCELLED {
+                    break;
+                }
+                continue;
+            }
+            drop(ag);
+            assert!(
+                Instant::now() < deadline,
+                "timed out draining stream {sr} (collected {} items)",
+                out.len()
+            );
+            thread::sleep(Duration::from_millis(2));
+        } else {
+            let mut ag = async_state.lock().unwrap();
+            match ag.stream_read(sr, max_chunk) {
+                Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                    pending = true;
+                    if set_opt.is_none() {
+                        let set = ag.waitable_set_new().expect("waitable_set_new");
+                        ag.waitable_join(sr, set).expect("waitable_join");
+                        set_opt = Some(set);
+                    }
+                }
+                Ok((code, items)) => {
+                    out.extend(items);
+                    let st = AsyncResultCode::status(code);
+                    if st == AsyncResultCode::DROPPED || st == AsyncResultCode::CANCELLED {
+                        break;
+                    }
+                }
+                Err(e) => panic!("stream_read({sr}) failed: {e}"),
+            }
+        }
+    }
+
+    let mut ag = async_state.lock().unwrap();
+    if let Some(set) = set_opt {
+        let _ = ag.waitable_join(sr, 0);
+        let _ = ag.waitable_set_drop(set);
+    }
+    let _ = ag.stream_drop_readable(sr);
+    out
+}
+
+fn drain_u8_stream_blocking(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    sr: u32,
+    max_chunk: usize,
+    timeout: Duration,
+) -> Vec<u8> {
+    drain_stream_blocking(async_state, sr, max_chunk, timeout)
+        .into_iter()
+        .map(|v| match v {
+            ComponentVal::U8(b) => b,
+            other => panic!("expected u8 stream item, got {other:?}"),
+        })
+        .collect()
+}
+
+fn write_u8_stream_blocking(
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    sw: u32,
+    data: &[u8],
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let mut offset = 0usize;
+    let mut set_opt: Option<u32> = None;
+    let mut pending = false;
+
+    while offset < data.len() || pending {
+        if pending {
+            let mut ag = async_state.lock().unwrap();
+            let set = set_opt.unwrap();
+            if let Ok(Some(ev)) = ag.waitable_set_poll(set) {
+                assert_eq!(ev.code, AsyncEventCode::StreamWrite);
+                pending = false;
+                let written = AsyncResultCode::count(ev.payload) as usize;
+                offset += written;
+                let st = AsyncResultCode::status(ev.payload);
+                if st == AsyncResultCode::DROPPED {
+                    break;
+                }
+                continue;
+            }
+            drop(ag);
+            assert!(
+                Instant::now() < deadline,
+                "timed out writing stream {sw} ({offset}/{})",
+                data.len()
+            );
+            thread::sleep(Duration::from_millis(2));
+        } else {
+            let items: Vec<ComponentVal> = data[offset..]
+                .iter()
+                .map(|&b| ComponentVal::U8(b))
+                .collect();
+            let mut ag = async_state.lock().unwrap();
+            let code = ag.stream_write(sw, items).expect("stream_write");
+            if AsyncResultCode::is_blocked(code) {
+                pending = true;
+                if set_opt.is_none() {
+                    let set = ag.waitable_set_new().expect("waitable_set_new");
+                    ag.waitable_join(sw, set).expect("waitable_join");
+                    set_opt = Some(set);
+                }
+            } else {
+                let written = AsyncResultCode::count(code) as usize;
+                offset += written;
+                if AsyncResultCode::status(code) == AsyncResultCode::DROPPED {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(set) = set_opt {
+        let mut ag = async_state.lock().unwrap();
+        let _ = ag.waitable_join(sw, 0);
+        let _ = ag.waitable_set_drop(set);
+    }
+}
+
+fn http_trailers_elem_ty(inst: &NativeComponentInstance<WasiHostCtx>) -> ValType {
+    let f = inst
+        .get_interface_func(WASI_P3_HTTP_TYPES, "[static]request.new")
+        .expect("request.new");
+    match &f.ty().params[2].1 {
+        ValType::Future(Some(inner)) => (**inner).clone(),
+        other => panic!("expected future trailers param, got {other:?}"),
+    }
+}
+
+fn http_done_elem_ty(inst: &NativeComponentInstance<WasiHostCtx>) -> ValType {
+    let f = inst
+        .get_interface_func(WASI_P3_HTTP_TYPES, "[static]request.consume-body")
+        .expect("request.consume-body");
+    match &f.ty().params[1].1 {
+        ValType::Future(Some(inner)) => (**inner).clone(),
+        other => panic!("expected future res param, got {other:?}"),
+    }
+}
+
+fn ipv4_socket_addr_val(ip: [u8; 4], port: u16) -> ComponentVal {
+    ComponentVal::variant(
+        0,
+        "ipv4",
+        Some(ComponentVal::Record(vec![
+            ("port".into(), ComponentVal::U16(port)),
+            (
+                "address".into(),
+                ComponentVal::Tuple(vec![
+                    ComponentVal::U8(ip[0]),
+                    ComponentVal::U8(ip[1]),
+                    ComponentVal::U8(ip[2]),
+                    ComponentVal::U8(ip[3]),
+                ]),
+            ),
+        ])),
+    )
+}
+
+fn extract_ipv4_port(val: &ComponentVal) -> u16 {
+    match val {
+        ComponentVal::Variant {
+            discriminant: 0,
+            payload: Some(p),
+            ..
+        } => match p.as_ref() {
+            ComponentVal::Record(fields) => fields
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("port", ComponentVal::U16(port)) => Some(*port),
+                    _ => None,
+                })
+                .expect("port field"),
+            other => panic!("expected ipv4 socket record, got {other:?}"),
+        },
+        other => panic!("expected ipv4 ip-socket-address variant, got {other:?}"),
+    }
+}
+
+fn unwrap_ok_own(val: Option<ComponentVal>) -> ResourceHandle {
+    match val {
+        Some(ComponentVal::Result(Ok(Some(inner)))) => match *inner {
+            ComponentVal::Own(h) => h,
+            other => panic!("expected Own handle, got {other:?}"),
+        },
+        other => panic!("expected Result::Ok(Own), got {other:?}"),
+    }
+}
+
+fn unwrap_variant_name(val: &ComponentVal) -> &str {
+    match val {
+        ComponentVal::Variant { name, .. } => name.as_str(),
+        other => panic!("expected Variant, got {other:?}"),
+    }
+}
+
+#[test]
+fn wasi_p3_sync_stream_writers_drive_async_drain_concurrently() {
+    let root = fresh_temp_dir("sync_writers");
+    fs::create_dir_all(&root).expect("create temp dir");
+
+    let mut builder = WasiHostCtxBuilder::new();
+    builder
+        .preopened_dir(&root, "/work", DirPerms::all(), FilePerms::all())
+        .expect("preopen");
+
+    let (mut store, inst) = instantiate_p3_harness(
+        &[
+            WASI_P3_CLI_STDOUT,
+            WASI_P3_CLI_ENVIRONMENT,
+            WASI_P3_FILESYSTEM_PREOPENS,
+            WASI_P3_FILESYSTEM_TYPES,
+        ],
+        WasiP2Config::new(),
+        None,
+        builder.build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    // 1) Synchronous `stdout::write-via-stream` returns future immediately while writer is still open.
+    let (sr, sw) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream_new");
+    let Some(ComponentVal::Future(fut_r)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_CLI_STDOUT,
+            "write-via-stream",
+            &[ComponentVal::Stream(sr)],
+        )
+        .expect("stdout write-via-stream")
+    else {
+        panic!("expected future from synchronous stdout::write-via-stream");
+    };
+    write_u8_stream_blocking(inst.async_state(), sw, b"chunk-1-", Duration::from_secs(2));
+    write_u8_stream_blocking(inst.async_state(), sw, b"chunk-2", Duration::from_secs(2));
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(sw)
+        .expect("drop sw");
+    let done = read_future_blocking(inst.async_state(), fut_r, Duration::from_secs(2));
+    assert!(
+        matches!(done, ComponentVal::Result(Ok(None))),
+        "done={done:?}"
+    );
+    // Trigger pending IO queue flush via any WASI call.
+    let _ = inst
+        .call_interface(&mut store, WASI_P3_CLI_ENVIRONMENT, "get-arguments", &[])
+        .expect("flush via get-arguments");
+    assert_eq!(store.data().stdout_string(), "chunk-1-chunk-2");
+
+    // 2) Synchronous `descriptor.write-via-stream` + `descriptor.append-via-stream` with live writer.
+    let preopens = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_PREOPENS,
+            "get-directories",
+            &[],
+        )
+        .expect("get-directories");
+    let root_h = match preopens {
+        Some(ComponentVal::List(entries)) => match &entries[0] {
+            ComponentVal::Tuple(t) => match t[0] {
+                ComponentVal::Own(h) => h,
+                ref other => panic!("expected descriptor own, got {other:?}"),
+            },
+            other => panic!("expected preopen tuple, got {other:?}"),
+        },
+        other => panic!("expected preopen list, got {other:?}"),
+    };
+
+    let open_res = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(root_h),
+                ComponentVal::Flags(vec![0]),
+                ComponentVal::String("streamed.txt".into()),
+                ComponentVal::Flags(vec![1 | 8]), // create | truncate
+                ComponentVal::Flags(vec![1 | 2]), // read | write
+            ],
+        ))
+        .expect("open-at");
+    let file_h = unwrap_ok_own(open_res);
+
+    let (sr_w, sw_w) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream_new");
+    let Some(ComponentVal::Future(wf_r)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.write-via-stream",
+            &[
+                ComponentVal::Borrow(file_h),
+                ComponentVal::Stream(sr_w),
+                ComponentVal::U64(0),
+            ],
+        )
+        .expect("write-via-stream")
+    else {
+        panic!("expected future from descriptor.write-via-stream");
+    };
+    write_u8_stream_blocking(inst.async_state(), sw_w, b"hello-", Duration::from_secs(2));
+    write_u8_stream_blocking(inst.async_state(), sw_w, b"async", Duration::from_secs(2));
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(sw_w)
+        .expect("drop sw_w");
+    let w_done = read_future_blocking(inst.async_state(), wf_r, Duration::from_secs(2));
+    assert!(
+        matches!(w_done, ComponentVal::Result(Ok(None))),
+        "w_done={w_done:?}"
+    );
+
+    // Now append via `append-via-stream` while writer is open.
+    let (sr_a, sw_a) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream_new");
+    let Some(ComponentVal::Future(af_r)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.append-via-stream",
+            &[ComponentVal::Borrow(file_h), ComponentVal::Stream(sr_a)],
+        )
+        .expect("append-via-stream")
+    else {
+        panic!("expected future from descriptor.append-via-stream");
+    };
+    write_u8_stream_blocking(
+        inst.async_state(),
+        sw_a,
+        b"-appended!",
+        Duration::from_secs(2),
+    );
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(sw_a)
+        .expect("drop sw_a");
+    let a_done = read_future_blocking(inst.async_state(), af_r, Duration::from_secs(2));
+    assert!(
+        matches!(a_done, ComponentVal::Result(Ok(None))),
+        "a_done={a_done:?}"
+    );
+
+    // Dropping descriptors flushes pending file ops before closing fds.
+    drop_res(&inst, &mut store, file_h);
+    drop_res(&inst, &mut store, root_h);
+
+    let on_disk = fs::read_to_string(root.join("streamed.txt")).expect("read streamed.txt");
+    assert_eq!(on_disk, "hello-async-appended!");
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+    assert_eq!(inst.async_state().lock().unwrap().buffered_items(), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wasi_p3_clocks_system_clock_and_terminal_interfaces() {
+    let (mut store, inst) = instantiate_p3_harness(
+        &[
+            WASI_P3_CLOCKS_SYSTEM,
+            WASI_P3_CLOCKS_MONOTONIC,
+            WASI_P3_CLI_TERMINAL_STDIN,
+            WASI_P3_CLI_TERMINAL_STDOUT,
+            WASI_P3_CLI_TERMINAL_STDERR,
+        ],
+        WasiP2Config::new(),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+
+    let now = inst
+        .call_interface(&mut store, WASI_P3_CLOCKS_SYSTEM, "now", &[])
+        .expect("system-clock.now");
+    match now {
+        Some(ComponentVal::Record(fields)) => {
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[0].0, "seconds");
+            match fields[0].1 {
+                ComponentVal::S64(sec) => assert!(sec > 1_500_000_000, "sec={sec}"),
+                ref other => panic!("system-clock.now seconds must be s64, got {other:?}"),
+            }
+            assert_eq!(fields[1].0, "nanoseconds");
+            match fields[1].1 {
+                ComponentVal::U32(ns) => assert!(ns < 1_000_000_000, "ns={ns}"),
+                ref other => panic!("system-clock.now nanoseconds must be u32, got {other:?}"),
+            }
+        }
+        other => panic!("expected instant record, got {other:?}"),
+    }
+
+    let sys_res = inst
+        .call_interface(&mut store, WASI_P3_CLOCKS_SYSTEM, "get-resolution", &[])
+        .expect("system-clock.get-resolution");
+    assert!(matches!(sys_res, Some(ComponentVal::U64(r)) if r > 0));
+
+    let mono_res = inst
+        .call_interface(&mut store, WASI_P3_CLOCKS_MONOTONIC, "get-resolution", &[])
+        .expect("monotonic-clock.get-resolution");
+    assert!(matches!(mono_res, Some(ComponentVal::U64(r)) if r > 0));
+
+    for &(iface, func) in &[
+        (WASI_P3_CLI_TERMINAL_STDIN, "get-terminal-stdin"),
+        (WASI_P3_CLI_TERMINAL_STDOUT, "get-terminal-stdout"),
+        (WASI_P3_CLI_TERMINAL_STDERR, "get-terminal-stderr"),
+    ] {
+        let term = inst
+            .call_interface(&mut store, iface, func, &[])
+            .expect(func);
+        assert_eq!(term, Some(ComponentVal::Option(None)));
+    }
+}
+
+#[test]
+fn wasi_p3_filesystem_readonly_open_readlink_and_unbounded_readdir() {
+    let root = fresh_temp_dir("fs_ro_readdir");
+    let many = root.join("many");
+    fs::create_dir_all(&many).expect("create many dir");
+    fs::write(root.join("hello.txt"), b"read-only-content").expect("write hello.txt");
+    // Write a 150 KiB file to verify multi-chunk incremental `read-via-stream`.
+    let big_bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    fs::write(root.join("big.bin"), &big_bytes).expect("write big.bin");
+    // Create 140 files (> 2x DIR_READDIR_MAX_ENTRIES = 64) to verify incremental cursor paging.
+    for i in 0..140u32 {
+        fs::write(many.join(format!("f_{i:03}.txt")), b"x").expect("write many file");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("hello.txt", root.join("link.txt")).expect("symlink");
+
+    let mut builder = WasiHostCtxBuilder::new();
+    builder
+        .preopened_dir(&root, "/ro", DirPerms::READ, FilePerms::READ)
+        .expect("preopen ro");
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_FILESYSTEM_PREOPENS, WASI_P3_FILESYSTEM_TYPES],
+        WasiP2Config::new(),
+        None,
+        builder.build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    let preopens = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_PREOPENS,
+            "get-directories",
+            &[],
+        )
+        .expect("get-directories");
+    let root_h = match preopens {
+        Some(ComponentVal::List(entries)) => match &entries[0] {
+            ComponentVal::Tuple(t) => match t[0] {
+                ComponentVal::Own(h) => h,
+                ref other => panic!("expected own descriptor, got {other:?}"),
+            },
+            other => panic!("expected tuple, got {other:?}"),
+        },
+        other => panic!("expected list, got {other:?}"),
+    };
+
+    // 1) Read-only `open-at` MUST succeed on a read-only preopen!
+    let open_ro = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(root_h),
+                ComponentVal::Flags(vec![0]),
+                ComponentVal::String("hello.txt".into()),
+                ComponentVal::Flags(vec![0]), // no create/truncate
+                ComponentVal::Flags(vec![1]), // read only
+            ],
+        ))
+        .expect("open-at hello.txt");
+    let file_h = unwrap_ok_own(open_ro);
+
+    // Read file content via stream.
+    let Some(ComponentVal::Tuple(pair)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.read-via-stream",
+            &[ComponentVal::Borrow(file_h), ComponentVal::U64(0)],
+        )
+        .expect("read-via-stream")
+    else {
+        panic!("expected (stream, future)");
+    };
+    let (ComponentVal::Stream(sr), ComponentVal::Future(fr)) = (&pair[0], &pair[1]) else {
+        panic!("expected stream & future");
+    };
+    let got = drain_u8_stream_blocking(inst.async_state(), *sr, 64, Duration::from_secs(2));
+    let done = read_future_blocking(inst.async_state(), *fr, Duration::from_secs(2));
+    assert_eq!(got, b"read-only-content");
+    assert!(matches!(done, ComponentVal::Result(Ok(None))));
+
+    // `sync` and `sync-data` on a read-only descriptor succeed.
+    let sync_res = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.sync",
+            &[ComponentVal::Borrow(file_h)],
+        ))
+        .expect("sync");
+    assert!(matches!(sync_res, Some(ComponentVal::Result(Ok(None)))));
+
+    // Writing to a read-only descriptor yields an error on its completion future.
+    let (wsr, wsw) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream_new");
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(wsw)
+        .expect("drop wsw");
+    let Some(ComponentVal::Future(wf_r)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.write-via-stream",
+            &[
+                ComponentVal::Borrow(file_h),
+                ComponentVal::Stream(wsr),
+                ComponentVal::U64(0),
+            ],
+        )
+        .expect("write-via-stream ro")
+    else {
+        panic!("expected future");
+    };
+    let wf_res = read_future_blocking(inst.async_state(), wf_r, Duration::from_secs(2));
+    assert!(
+        matches!(wf_res, ComponentVal::Result(Err(Some(_)))),
+        "wf_res={wf_res:?}"
+    );
+    drop_res(&inst, &mut store, file_h);
+
+    // 2) Multi-chunk incremental `read-via-stream` on 150 KiB file.
+    let big_h = unwrap_ok_own(
+        rt.block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(root_h),
+                ComponentVal::Flags(vec![0]),
+                ComponentVal::String("big.bin".into()),
+                ComponentVal::Flags(vec![0]),
+                ComponentVal::Flags(vec![1]),
+            ],
+        ))
+        .expect("open big.bin"),
+    );
+    let Some(ComponentVal::Tuple(bpair)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.read-via-stream",
+            &[ComponentVal::Borrow(big_h), ComponentVal::U64(0)],
+        )
+        .expect("read big.bin")
+    else {
+        panic!("expected (stream, future)");
+    };
+    let (ComponentVal::Stream(bsr), ComponentVal::Future(bfr)) = (&bpair[0], &bpair[1]) else {
+        panic!("expected stream & future");
+    };
+    let got_big = drain_u8_stream_blocking(inst.async_state(), *bsr, 4096, Duration::from_secs(5));
+    let bdone = read_future_blocking(inst.async_state(), *bfr, Duration::from_secs(2));
+    assert_eq!(got_big.len(), big_bytes.len());
+    assert_eq!(got_big, big_bytes);
+    assert!(matches!(bdone, ComponentVal::Result(Ok(None))));
+    drop_res(&inst, &mut store, big_h);
+
+    // 3) `readlink-at` on symlink under read-only preopen.
+    #[cfg(unix)]
+    {
+        let rl = rt
+            .block_on(inst.call_interface_async(
+                &mut store,
+                WASI_P3_FILESYSTEM_TYPES,
+                "[method]descriptor.readlink-at",
+                &[
+                    ComponentVal::Borrow(root_h),
+                    ComponentVal::String("link.txt".into()),
+                ],
+            ))
+            .expect("readlink-at");
+        assert_eq!(
+            rl,
+            Some(ComponentVal::ok(Some(ComponentVal::String(
+                "hello.txt".into()
+            ))))
+        );
+    }
+
+    // 4) Incremental `read-directory` across multiple pages (140 entries > 64 per chunk).
+    let many_h = unwrap_ok_own(
+        rt.block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(root_h),
+                ComponentVal::Flags(vec![0]),
+                ComponentVal::String("many".into()),
+                ComponentVal::Flags(vec![2]), // directory
+                ComponentVal::Flags(vec![1]), // read
+            ],
+        ))
+        .expect("open many"),
+    );
+    let Some(ComponentVal::Tuple(dpair)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_FILESYSTEM_TYPES,
+            "[method]descriptor.read-directory",
+            &[ComponentVal::Borrow(many_h)],
+        )
+        .expect("read-directory")
+    else {
+        panic!("expected (stream, future)");
+    };
+    let (ComponentVal::Stream(dsr), ComponentVal::Future(dfr)) = (&dpair[0], &dpair[1]) else {
+        panic!("expected stream & future");
+    };
+    let entries = drain_stream_blocking(inst.async_state(), *dsr, 16, Duration::from_secs(5));
+    let ddone = read_future_blocking(inst.async_state(), *dfr, Duration::from_secs(2));
+    assert!(
+        matches!(ddone, ComponentVal::Result(Ok(None))),
+        "ddone={ddone:?}"
+    );
+    assert_eq!(
+        entries.len(),
+        140,
+        "all 140 directory entries must be streamed"
+    );
+
+    drop_res(&inst, &mut store, many_h);
+    drop_res(&inst, &mut store, root_h);
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wasi_p3_random_os_csprng_and_max_len_clamping() {
+    let mut b1 = WasiHostCtxBuilder::new();
+    b1.deterministic_random(0xdead_beef_cafe_babe);
+    let (mut s1, i1) = instantiate_p3_harness(
+        &[WASI_P3_RANDOM, WASI_P3_RANDOM_INSECURE],
+        WasiP2Config::new(),
+        None,
+        b1.build(),
+    );
+
+    let mut b2 = WasiHostCtxBuilder::new();
+    b2.deterministic_random(0xdead_beef_cafe_babe);
+    let (mut s2, i2) = instantiate_p3_harness(
+        &[WASI_P3_RANDOM, WASI_P3_RANDOM_INSECURE],
+        WasiP2Config::new(),
+        None,
+        b2.build(),
+    );
+
+    // Identical `deterministic_random` seeds MUST NOT make `wasi:random/random` deterministic!
+    let r1 = i1
+        .call_interface(
+            &mut s1,
+            WASI_P3_RANDOM,
+            "get-random-bytes",
+            &[ComponentVal::U64(32)],
+        )
+        .expect("r1");
+    let r2 = i2
+        .call_interface(
+            &mut s2,
+            WASI_P3_RANDOM,
+            "get-random-bytes",
+            &[ComponentVal::U64(32)],
+        )
+        .expect("r2");
+    assert_ne!(
+        r1, r2,
+        "wasi:random/random@0.3.0 must use OS CSPRNG entropy, never deterministic seed"
+    );
+
+    // Requests with `max-len > 16 MiB` (including `u64::MAX`) MUST clamp instead of trapping!
+    let clamped_secure = i1
+        .call_interface(
+            &mut s1,
+            WASI_P3_RANDOM,
+            "get-random-bytes",
+            &[ComponentVal::U64(16 * 1024 * 1024 + 4096)],
+        )
+        .expect("clamped get-random-bytes must not trap");
+    let secure_len = clamped_secure
+        .as_ref()
+        .and_then(|v| v.as_bytes().ok())
+        .expect("bytes")
+        .len();
+    assert_eq!(secure_len, 16 * 1024 * 1024);
+
+    let clamped_insecure = i1
+        .call_interface(
+            &mut s1,
+            WASI_P3_RANDOM_INSECURE,
+            "get-insecure-random-bytes",
+            &[ComponentVal::U64(u64::MAX)],
+        )
+        .expect("clamped get-insecure-random-bytes must not trap");
+    let insecure_len = clamped_insecure
+        .as_ref()
+        .and_then(|v| v.as_bytes().ok())
+        .expect("bytes")
+        .len();
+    assert_eq!(insecure_len, 16 * 1024 * 1024);
+}
+
+#[test]
+fn wasi_p3_tcp_drop_preserves_derived_receive_and_listen_streams() {
+    // Part A: Dropping `tcp-socket` after `receive()` keeps the receive stream & completion alive.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        thread::sleep(Duration::from_millis(30));
+        conn.write_all(b"survived-socket-drop").expect("write");
+        conn.flush().expect("flush");
+    });
+
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_SOCKETS_TYPES],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    let sock_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create"),
+    );
+    let conn_res = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.connect",
+            &[
+                ComponentVal::Borrow(sock_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], port),
+            ],
+        ))
+        .expect("connect");
+    assert!(matches!(conn_res, Some(ComponentVal::Result(Ok(None)))));
+
+    let Some(ComponentVal::Tuple(rx_pair)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.receive",
+            &[ComponentVal::Borrow(sock_h)],
+        )
+        .expect("receive")
+    else {
+        panic!("expected (stream, future)");
+    };
+    let (ComponentVal::Stream(rx_sr), ComponentVal::Future(rx_fr)) = (&rx_pair[0], &rx_pair[1])
+    else {
+        panic!("expected stream & future");
+    };
+
+    // Drop the `tcp-socket` BEFORE the server even sends its bytes!
+    drop_res(&inst, &mut store, sock_h);
+
+    let received = drain_u8_stream_blocking(inst.async_state(), *rx_sr, 64, Duration::from_secs(3));
+    let rx_done = read_future_blocking(inst.async_state(), *rx_fr, Duration::from_secs(2));
+    server.join().expect("server");
+    assert_eq!(received, b"survived-socket-drop");
+    assert!(
+        matches!(rx_done, ComponentVal::Result(Ok(None))),
+        "rx_done={rx_done:?}"
+    );
+
+    // Part B: Dropping listening `tcp-socket` after `listen()` keeps the accept stream alive!
+    let srv_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create srv"),
+    );
+    let bind_res = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.bind",
+            &[
+                ComponentVal::Borrow(srv_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], 0),
+            ],
+        )
+        .expect("bind");
+    assert!(matches!(bind_res, Some(ComponentVal::Result(Ok(None)))));
+    let local_res = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.get-local-address",
+            &[ComponentVal::Borrow(srv_h)],
+        )
+        .expect("get-local-address");
+    let srv_port = match local_res {
+        Some(ComponentVal::Result(Ok(Some(v)))) => extract_ipv4_port(&v),
+        other => panic!("expected Ok(addr), got {other:?}"),
+    };
+    let listen_res = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.listen",
+            &[ComponentVal::Borrow(srv_h)],
+        )
+        .expect("listen");
+    let acc_sr = match listen_res {
+        Some(ComponentVal::Result(Ok(Some(v)))) => match *v {
+            ComponentVal::Stream(s) => s,
+            other => panic!("expected stream, got {other:?}"),
+        },
+        other => panic!("expected Ok(stream), got {other:?}"),
+    };
+
+    // Drop the listening `tcp-socket` immediately!
+    drop_res(&inst, &mut store, srv_h);
+
+    // External client connects after listener handle was dropped.
+    let _client = TcpStream::connect(("127.0.0.1", srv_port)).expect("connect to dropped listener");
+
+    // Read 1 accepted socket from `acc_sr`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let set = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .waitable_set_new()
+        .expect("wset");
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .waitable_join(acc_sr, set)
+        .expect("join");
+    let acc_sock = {
+        let mut ag = inst.async_state().lock().unwrap();
+        match ag.stream_read(acc_sr, 1) {
+            Ok((code, items)) if !AsyncResultCode::is_blocked(code) && !items.is_empty() => {
+                match items.into_iter().next().unwrap() {
+                    ComponentVal::Own(h) => h,
+                    other => panic!("expected Own(tcp-socket), got {other:?}"),
+                }
+            }
+            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                drop(ag);
+                loop {
+                    let mut ag2 = inst.async_state().lock().unwrap();
+                    if let Ok(Some(ev)) = ag2.waitable_set_poll(set) {
+                        assert_eq!(ev.code, AsyncEventCode::StreamRead);
+                        let items = ag2.stream_take_delivered(acc_sr).expect("delivered");
+                        break match items.into_iter().next().unwrap() {
+                            ComponentVal::Own(h) => h,
+                            other => panic!("expected Own(tcp-socket), got {other:?}"),
+                        };
+                    }
+                    drop(ag2);
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out accepting on dropped listener"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            other => panic!("unexpected accept stream_read: {other:?}"),
+        }
+    };
+    {
+        let mut ag = inst.async_state().lock().unwrap();
+        let _ = ag.waitable_join(acc_sr, 0);
+        let _ = ag.waitable_set_drop(set);
+        let _ = ag.stream_drop_readable(acc_sr);
+    }
+    drop_res(&inst, &mut store, acc_sock);
+    assert_handles_drain_to_zero(inst.async_state(), Duration::from_secs(2));
+}
+
+#[test]
+fn wasi_p3_listen_stream_drop_releases_queued_accepted_sockets_and_quota() {
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_SOCKETS_TYPES],
+        WasiP2Config::new()
+            .with_net_policy(WasiNetPolicy::AllowLoopbackOnly)
+            .with_max_sockets(3),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+
+    // 1 slot used by listening socket.
+    let srv_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create srv"),
+    );
+    let _ = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.bind",
+            &[
+                ComponentVal::Borrow(srv_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], 0),
+            ],
+        )
+        .expect("bind");
+    let srv_port = match inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.get-local-address",
+            &[ComponentVal::Borrow(srv_h)],
+        )
+        .expect("get-local-address")
+    {
+        Some(ComponentVal::Result(Ok(Some(v)))) => extract_ipv4_port(&v),
+        other => panic!("expected Ok(addr), got {other:?}"),
+    };
+    let acc_sr = match inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.listen",
+            &[ComponentVal::Borrow(srv_h)],
+        )
+        .expect("listen")
+    {
+        Some(ComponentVal::Result(Ok(Some(v)))) => match *v {
+            ComponentVal::Stream(s) => s,
+            other => panic!("expected stream, got {other:?}"),
+        },
+        other => panic!("expected Ok(stream), got {other:?}"),
+    };
+
+    // Connect 2 external clients so 2 accepted `Own(tcp-socket)` handles are queued inside `acc_sr`
+    // (occupying the remaining 2 of 3 quota slots!).
+    let _c1 = TcpStream::connect(("127.0.0.1", srv_port)).expect("client 1");
+    let _c2 = TcpStream::connect(("127.0.0.1", srv_port)).expect("client 2");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while inst.async_state().lock().unwrap().buffered_items() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "accept pump did not buffer 2 sockets"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // All 3 quota slots are now occupied -> creating a 4th socket must fail with out-of-memory.
+    let over_quota = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create over quota");
+    match over_quota {
+        Some(ComponentVal::Result(Err(Some(err)))) => {
+            assert_eq!(unwrap_variant_name(&err), "out-of-memory");
+        }
+        other => panic!("expected out-of-memory when quota is full, got {other:?}"),
+    }
+
+    // Drop the listen stream WITHOUT reading the 2 queued accepted sockets, and drop listener.
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_readable(acc_sr)
+        .expect("drop acc_sr");
+    drop_res(&inst, &mut store, srv_h);
+
+    // Wait briefly for the accept pump thread to release its Arc<SocketSlotGuard>.
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    let mut fresh = Vec::new();
+    loop {
+        match inst
+            .call_interface(
+                &mut store,
+                WASI_P3_SOCKETS_TYPES,
+                "[static]tcp-socket.create",
+                &[ComponentVal::enum_val(0, "ipv4")],
+            )
+            .expect("create fresh")
+        {
+            Some(ComponentVal::Result(Ok(Some(v)))) => {
+                if let ComponentVal::Own(h) = *v {
+                    fresh.push(h);
+                    if fresh.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                assert!(
+                    Instant::now() < release_deadline,
+                    "queued accepted sockets leaked quota slots (recovered only {}/3)",
+                    fresh.len()
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    assert_eq!(fresh.len(), 3, "all 3 socket quota slots must be reclaimed");
+    for h in fresh {
+        drop_res(&inst, &mut store, h);
+    }
+    assert_eq!(inst.async_state().lock().unwrap().buffered_items(), 0);
+}
+
+#[test]
+fn wasi_p3_tcp_state_machine_single_send_eof_fin_and_udp_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+    let server_port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut received = Vec::new();
+        // `read_to_end` ONLY completes when the client sends FIN via Shutdown::Write on stream EOF!
+        conn.read_to_end(&mut received).expect("read_to_end");
+        assert_eq!(received, b"hello-fin");
+    });
+
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_SOCKETS_TYPES],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    // 1) Explicit `bind` followed by `connect` MUST succeed!
+    let sock_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create"),
+    );
+    let bind_res = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.bind",
+            &[
+                ComponentVal::Borrow(sock_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], 0),
+            ],
+        )
+        .expect("bind");
+    assert!(matches!(bind_res, Some(ComponentVal::Result(Ok(None)))));
+
+    let conn_res = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.connect",
+            &[
+                ComponentVal::Borrow(sock_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], server_port),
+            ],
+        ))
+        .expect("connect after bind");
+    assert!(
+        matches!(conn_res, Some(ComponentVal::Result(Ok(None)))),
+        "connect after explicit bind must succeed, got {conn_res:?}"
+    );
+
+    // 2) Single `send` enforcement + EOF FIN.
+    let (sr1, sw1) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream 1");
+    let Some(ComponentVal::Future(fut1)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.send",
+            &[ComponentVal::Borrow(sock_h), ComponentVal::Stream(sr1)],
+        )
+        .expect("send 1")
+    else {
+        panic!("expected future from send 1");
+    };
+
+    // Second `send` on the same TCP socket MUST resolve to Err(invalid-state)!
+    let (sr2, sw2) = inst
+        .async_state()
+        .lock()
+        .unwrap()
+        .stream_new(Some(ValType::U8))
+        .expect("stream 2");
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(sw2)
+        .expect("drop sw2");
+    let Some(ComponentVal::Future(fut2)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.send",
+            &[ComponentVal::Borrow(sock_h), ComponentVal::Stream(sr2)],
+        )
+        .expect("send 2")
+    else {
+        panic!("expected future from send 2");
+    };
+    let res2 = read_future_blocking(inst.async_state(), fut2, Duration::from_secs(2));
+    match res2 {
+        ComponentVal::Result(Err(Some(err))) => {
+            assert_eq!(unwrap_variant_name(&err), "invalid-state");
+        }
+        other => panic!("second tcp-socket.send must fail with invalid-state, got {other:?}"),
+    }
+
+    // Feed bytes into first send stream and close it -> server's `read_to_end` observes FIN.
+    write_u8_stream_blocking(
+        inst.async_state(),
+        sw1,
+        b"hello-fin",
+        Duration::from_secs(2),
+    );
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_writable(sw1)
+        .expect("drop sw1");
+    let res1 = read_future_blocking(inst.async_state(), fut1, Duration::from_secs(2));
+    assert!(
+        matches!(res1, ComponentVal::Result(Ok(None))),
+        "res1={res1:?}"
+    );
+    server.join().expect("server observed FIN");
+    drop_res(&inst, &mut store, sock_h);
+
+    // 3) Calling `listen()` directly on an UNBOUND socket performs implicit bind!
+    let unbound_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create unbound"),
+    );
+    let acc_sr = match inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.listen",
+            &[ComponentVal::Borrow(unbound_h)],
+        )
+        .expect("listen unbound")
+    {
+        Some(ComponentVal::Result(Ok(Some(v)))) => match *v {
+            ComponentVal::Stream(s) => s,
+            other => panic!("expected stream, got {other:?}"),
+        },
+        other => panic!("implicit bind on listen() must succeed, got {other:?}"),
+    };
+    let is_listening = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.get-is-listening",
+            &[ComponentVal::Borrow(unbound_h)],
+        )
+        .expect("get-is-listening");
+    assert_eq!(is_listening, Some(ComponentVal::Bool(true)));
+    let implicit_port = match inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.get-local-address",
+            &[ComponentVal::Borrow(unbound_h)],
+        )
+        .expect("get-local-address")
+    {
+        Some(ComponentVal::Result(Ok(Some(v)))) => extract_ipv4_port(&v),
+        other => panic!("expected Ok(addr), got {other:?}"),
+    };
+    assert!(implicit_port > 0, "implicit bind must assign non-zero port");
+    inst.async_state()
+        .lock()
+        .unwrap()
+        .stream_drop_readable(acc_sr)
+        .expect("drop acc_sr");
+    drop_res(&inst, &mut store, unbound_h);
+
+    // 4) UDP socket loopback send & receive!
+    let udp_rx = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]udp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create udp rx"),
+    );
+    let udp_tx = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]udp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create udp tx"),
+    );
+    let ubind = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]udp-socket.bind",
+            &[
+                ComponentVal::Borrow(udp_rx),
+                ipv4_socket_addr_val([127, 0, 0, 1], 0),
+            ],
+        )
+        .expect("udp bind");
+    assert!(matches!(ubind, Some(ComponentVal::Result(Ok(None)))));
+    let udp_port = match inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]udp-socket.get-local-address",
+            &[ComponentVal::Borrow(udp_rx)],
+        )
+        .expect("udp local addr")
+    {
+        Some(ComponentVal::Result(Ok(Some(v)))) => extract_ipv4_port(&v),
+        other => panic!("expected Ok(udp addr), got {other:?}"),
+    };
+    let usend = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]udp-socket.send",
+            &[
+                ComponentVal::Borrow(udp_tx),
+                ComponentVal::bytes(b"udp-p3-hello"),
+                ComponentVal::some(ipv4_socket_addr_val([127, 0, 0, 1], udp_port)),
+            ],
+        ))
+        .expect("udp send");
+    assert!(
+        matches!(usend, Some(ComponentVal::Result(Ok(None)))),
+        "usend={usend:?}"
+    );
+    let urecv = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]udp-socket.receive",
+            &[ComponentVal::Borrow(udp_rx)],
+        ))
+        .expect("udp receive");
+    match urecv {
+        Some(ComponentVal::Result(Ok(Some(inner)))) => match *inner {
+            ComponentVal::Tuple(t) => {
+                assert_eq!(t[0].as_bytes().expect("udp payload"), b"udp-p3-hello");
+                assert!(extract_ipv4_port(&t[1]) > 0);
+            }
+            other => panic!("expected tuple, got {other:?}"),
+        },
+        other => panic!("expected Ok(datagram), got {other:?}"),
+    }
+    drop_res(&inst, &mut store, udp_rx);
+    drop_res(&inst, &mut store, udp_tx);
+    assert_handles_drain_to_zero(inst.async_state(), Duration::from_secs(2));
+}
+
+#[test]
+fn wasi_p3_port_specific_allowlist_for_dns_and_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
+    let allowed_port = listener.local_addr().unwrap().port();
+    let denied_port = if allowed_port == u16::MAX {
+        allowed_port - 1
+    } else {
+        allowed_port + 1
+    };
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+        stream.write_all(resp.as_bytes()).expect("write");
+        stream.flush().expect("flush");
+    });
+
+    let cfg = WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowList(vec![(
+        "localhost".into(),
+        Some(allowed_port),
+    )]));
+    let (mut store, inst) = instantiate_p3_harness(
+        &[
+            WASI_P3_SOCKETS_IP_NAME_LOOKUP,
+            WASI_P3_HTTP_TYPES,
+            WASI_P3_HTTP_CLIENT,
+        ],
+        cfg,
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    // 1) DNS `resolve-addresses("localhost")` MUST succeed under a port-specific allowlist!
+    let dns = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_IP_NAME_LOOKUP,
+            "resolve-addresses",
+            &[ComponentVal::String("localhost".into())],
+        ))
+        .expect("resolve-addresses");
+    match dns {
+        Some(ComponentVal::Result(Ok(Some(v)))) => match *v {
+            ComponentVal::List(addrs) => assert!(!addrs.is_empty()),
+            other => panic!("expected address list, got {other:?}"),
+        },
+        other => panic!("port-specific allowlist must permit DNS resolution, got {other:?}"),
+    }
+
+    // Helper to build a simple GET request to localhost:<port>.
+    let make_get = |store: &mut Store<WasiHostCtx>, port: u16| -> (ResourceHandle, u32) {
+        let Some(ComponentVal::Own(hdrs)) = inst
+            .call_interface(&mut *store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("fields")
+        else {
+            panic!("expected fields");
+        };
+        let (tr_r, tr_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_trailers_elem_ty(&inst)))
+            .expect("future_new");
+        inst.async_state()
+            .lock()
+            .unwrap()
+            .future_write(tr_w, Some(ComponentVal::ok(Some(ComponentVal::none()))))
+            .expect("future_write trailers");
+        let _ = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_drop_writable(tr_w);
+        let Some(ComponentVal::Tuple(t)) = inst
+            .call_interface(
+                &mut *store,
+                WASI_P3_HTTP_TYPES,
+                "[static]request.new",
+                &[
+                    ComponentVal::Own(hdrs),
+                    ComponentVal::none(),
+                    ComponentVal::Future(tr_r),
+                    ComponentVal::none(),
+                ],
+            )
+            .expect("request.new")
+        else {
+            panic!("expected request tuple");
+        };
+        let (ComponentVal::Own(req), ComponentVal::Future(done_r)) = (t[0].clone(), t[1].clone())
+        else {
+            panic!("expected req & done_r");
+        };
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-scheme",
+            &[
+                ComponentVal::Borrow(req),
+                ComponentVal::some(ComponentVal::variant(0, "HTTP", None)),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-authority",
+            &[
+                ComponentVal::Borrow(req),
+                ComponentVal::some(ComponentVal::String(format!("localhost:{port}"))),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-path-with-query",
+            &[
+                ComponentVal::Borrow(req),
+                ComponentVal::some(ComponentVal::String("/ok".into())),
+            ],
+        );
+        (req, done_r)
+    };
+
+    // 2) HTTP request to allowed port MUST succeed.
+    let (req_ok, done_ok) = make_get(&mut store, allowed_port);
+    let resp_ok = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_HTTP_CLIENT,
+            "send",
+            &[ComponentVal::Own(req_ok)],
+        ))
+        .expect("send allowed");
+    let resp_h = unwrap_ok_own(resp_ok);
+    let _ = read_future_blocking(inst.async_state(), done_ok, Duration::from_secs(2));
+    drop_res(&inst, &mut store, resp_h);
+    server.join().expect("server");
+
+    // 3) HTTP request to non-allowed port MUST be denied with HTTP-request-denied!
+    let (req_no, done_no) = make_get(&mut store, denied_port);
+    let resp_no = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_HTTP_CLIENT,
+            "send",
+            &[ComponentVal::Own(req_no)],
+        ))
+        .expect("send denied");
+    let _ = read_future_blocking(inst.async_state(), done_no, Duration::from_secs(2));
+    match resp_no {
+        Some(ComponentVal::Result(Err(Some(err)))) => {
+            assert_eq!(unwrap_variant_name(&err), "HTTP-request-denied");
+        }
+        other => panic!("expected HTTP-request-denied for disallowed port, got {other:?}"),
+    }
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+}
+
+#[test]
+fn wasi_p3_tcp_receive_preserves_all_bytes_under_tight_buffer_pressure() {
+    let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        conn.write_all(&payload).expect("write 4096");
+        conn.flush().expect("flush");
+    });
+
+    // Deliberately tiny buffer budget (64 items!) to force heavy backpressure & partial writes.
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_SOCKETS_TYPES],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    *inst.async_state().lock().unwrap() = AsyncStateTable::new(1024, 64);
+    let rt = AsyncComponentRuntime::new();
+
+    let sock_h = unwrap_ok_own(
+        inst.call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[static]tcp-socket.create",
+            &[ComponentVal::enum_val(0, "ipv4")],
+        )
+        .expect("create"),
+    );
+    let conn_res = rt
+        .block_on(inst.call_interface_async(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.connect",
+            &[
+                ComponentVal::Borrow(sock_h),
+                ipv4_socket_addr_val([127, 0, 0, 1], port),
+            ],
+        ))
+        .expect("connect");
+    assert!(matches!(conn_res, Some(ComponentVal::Result(Ok(None)))));
+
+    let Some(ComponentVal::Tuple(rx_pair)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_SOCKETS_TYPES,
+            "[method]tcp-socket.receive",
+            &[ComponentVal::Borrow(sock_h)],
+        )
+        .expect("receive")
+    else {
+        panic!("expected (stream, future)");
+    };
+    let (ComponentVal::Stream(rx_sr), ComponentVal::Future(rx_fr)) = (&rx_pair[0], &rx_pair[1])
+    else {
+        panic!("expected stream & future");
+    };
+
+    // Pause briefly so the pump saturates the 64-item buffer cap before the consumer drains!
+    thread::sleep(Duration::from_millis(25));
+    let got = drain_u8_stream_blocking(inst.async_state(), *rx_sr, 32, Duration::from_secs(5));
+    let rx_done = read_future_blocking(inst.async_state(), *rx_fr, Duration::from_secs(2));
+    server.join().expect("server");
+
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "no bytes may be lost under buffer pressure"
+    );
+    assert_eq!(got, expected);
+    assert!(
+        matches!(rx_done, ComponentVal::Result(Ok(None))),
+        "completion future must resolve Ok(()) even under buffer pressure, got {rx_done:?}"
+    );
+    drop_res(&inst, &mut store, sock_h);
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+}
+
+#[test]
+fn wasi_p3_http_wit_alignment_consume_body_trailers_and_cancellation() {
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_HTTP_TYPES, WASI_P3_HTTP_CLIENT],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    // 1) `fields.copy-all` & `request-options.set-*-timeout` returning `result<_, request-options-error>`.
+    let Some(ComponentVal::Own(fh)) = inst
+        .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+        .expect("fields")
+    else {
+        panic!("expected fields");
+    };
+    let _ = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]fields.append",
+            &[
+                ComponentVal::Borrow(fh),
+                ComponentVal::String("x-one".into()),
+                ComponentVal::bytes(b"1"),
+            ],
+        )
+        .expect("append 1");
+    let _ = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]fields.append",
+            &[
+                ComponentVal::Borrow(fh),
+                ComponentVal::String("x-two".into()),
+                ComponentVal::bytes(b"2"),
+            ],
+        )
+        .expect("append 2");
+    let copied = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]fields.copy-all",
+            &[ComponentVal::Borrow(fh)],
+        )
+        .expect("fields.copy-all");
+    match copied {
+        Some(ComponentVal::List(entries)) => assert_eq!(entries.len(), 2),
+        other => panic!("expected 2 entries from fields.copy-all, got {other:?}"),
+    }
+    drop_res(&inst, &mut store, fh);
+
+    let Some(ComponentVal::Own(opts_h)) = inst
+        .call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[constructor]request-options",
+            &[],
+        )
+        .expect("request-options")
+    else {
+        panic!("expected request-options");
+    };
+    for method in &[
+        "[method]request-options.set-connect-timeout",
+        "[method]request-options.set-first-byte-timeout",
+        "[method]request-options.set-between-bytes-timeout",
+    ] {
+        let r = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                method,
+                &[
+                    ComponentVal::Borrow(opts_h),
+                    ComponentVal::some(ComponentVal::U64(100_000_000)),
+                ],
+            )
+            .expect(method);
+        assert!(
+            matches!(r, Some(ComponentVal::Result(Ok(None)))),
+            "{method}: {r:?}"
+        );
+    }
+    drop_res(&inst, &mut store, opts_h);
+
+    // 2) `request.consume-body` & `response.consume-body`:
+    //    - preserves REAL `trailers` future even when `contents: none`!
+    //    - forwards caller's `res` future `Err(HTTP-protocol-error)` to producer's `done` future!
+    for &(ctor, consume) in &[
+        ("[static]request.new", "[static]request.consume-body"),
+        ("[static]response.new", "[static]response.consume-body"),
+    ] {
+        let Some(ComponentVal::Own(hdrs)) = inst
+            .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("fields")
+        else {
+            panic!("expected fields");
+        };
+        let (tr_r, tr_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_trailers_elem_ty(&inst)))
+            .expect("trailers future");
+        let args = if ctor == "[static]request.new" {
+            vec![
+                ComponentVal::Own(hdrs),
+                ComponentVal::none(), // contents: none!
+                ComponentVal::Future(tr_r),
+                ComponentVal::none(),
+            ]
+        } else {
+            vec![
+                ComponentVal::Own(hdrs),
+                ComponentVal::none(), // contents: none!
+                ComponentVal::Future(tr_r),
+            ]
+        };
+        let Some(ComponentVal::Tuple(created)) = inst
+            .call_interface(&mut store, WASI_P3_HTTP_TYPES, ctor, &args)
+            .expect(ctor)
+        else {
+            panic!("expected tuple from {ctor}");
+        };
+        let (ComponentVal::Own(msg_h), ComponentVal::Future(done_r)) =
+            (created[0].clone(), created[1].clone())
+        else {
+            panic!("expected (own, future)");
+        };
+
+        // Caller's `res` future will resolve to `Err(HTTP-protocol-error)`.
+        let (res_r, res_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_done_elem_ty(&inst)))
+            .expect("res future");
+
+        let Some(ComponentVal::Tuple(consumed)) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                consume,
+                &[ComponentVal::Own(msg_h), ComponentVal::Future(res_r)],
+            )
+            .expect(consume)
+        else {
+            panic!("expected tuple from {consume}");
+        };
+        let (ComponentVal::Stream(body_sr), ComponentVal::Future(out_tr_r)) =
+            (consumed[0].clone(), consumed[1].clone())
+        else {
+            panic!("expected (stream, future)");
+        };
+
+        // Body stream is empty.
+        let body =
+            drain_u8_stream_blocking(inst.async_state(), body_sr, 16, Duration::from_secs(2));
+        assert!(body.is_empty());
+
+        // Write a real trailer fields handle into `tr_w` and verify it arrives on `out_tr_r`!
+        let Some(ComponentVal::Own(tr_fields)) = inst
+            .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("trailer fields")
+        else {
+            panic!("expected trailer fields");
+        };
+        let _ = inst.call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]fields.append",
+            &[
+                ComponentVal::Borrow(tr_fields),
+                ComponentVal::String("x-preserved".into()),
+                ComponentVal::bytes(b"yes"),
+            ],
+        );
+        {
+            let mut ag = inst.async_state().lock().unwrap();
+            ag.future_write(
+                tr_w,
+                Some(ComponentVal::ok(Some(ComponentVal::some(
+                    ComponentVal::Own(tr_fields),
+                )))),
+            )
+            .expect("write trailers");
+            let _ = ag.future_drop_writable(tr_w);
+        }
+        let got_tr = read_future_blocking(inst.async_state(), out_tr_r, Duration::from_secs(2));
+        match got_tr {
+            ComponentVal::Result(Ok(Some(opt))) => match *opt {
+                ComponentVal::Option(Some(inner)) => match *inner {
+                    ComponentVal::Own(h) => {
+                        let has = inst
+                            .call_interface(
+                                &mut store,
+                                WASI_P3_HTTP_TYPES,
+                                "[method]fields.has",
+                                &[
+                                    ComponentVal::Borrow(h),
+                                    ComponentVal::String("x-preserved".into()),
+                                ],
+                            )
+                            .expect("has");
+                        assert_eq!(has, Some(ComponentVal::Bool(true)));
+                        drop_res(&inst, &mut store, h);
+                    }
+                    other => panic!("expected Own(fields), got {other:?}"),
+                },
+                other => panic!("expected Some(fields), got {other:?}"),
+            },
+            other => panic!("real trailers future was lost on contents:none: {other:?}"),
+        }
+
+        // Write `Err(HTTP-protocol-error)` to caller's `res_w` -> producer's `done_r` MUST receive it!
+        {
+            let mut ag = inst.async_state().lock().unwrap();
+            ag.future_write(
+                res_w,
+                Some(ComponentVal::err(Some(ComponentVal::variant(
+                    35,
+                    "HTTP-protocol-error",
+                    None,
+                )))),
+            )
+            .expect("write res err");
+            let _ = ag.future_drop_writable(res_w);
+        }
+        let done_val = read_future_blocking(inst.async_state(), done_r, Duration::from_secs(2));
+        match done_val {
+            ComponentVal::Result(Err(Some(err))) => {
+                assert_eq!(
+                    unwrap_variant_name(&err),
+                    "HTTP-protocol-error",
+                    "consume-body must forward caller res error into producer done future"
+                );
+            }
+            other => panic!("expected forwarded Err(HTTP-protocol-error), got {other:?}"),
+        }
+    }
+
+    // 3) `client.send` awaits async request `trailers` and propagates trailer errors!
+    {
+        let Some(ComponentVal::Own(hdrs)) = inst
+            .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("fields")
+        else {
+            panic!("expected fields");
+        };
+        let (tr_r, tr_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_trailers_elem_ty(&inst)))
+            .expect("trailers future");
+        let Some(ComponentVal::Tuple(created)) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[static]request.new",
+                &[
+                    ComponentVal::Own(hdrs),
+                    ComponentVal::none(),
+                    ComponentVal::Future(tr_r),
+                    ComponentVal::none(),
+                ],
+            )
+            .expect("request.new")
+        else {
+            panic!("expected tuple");
+        };
+        let (ComponentVal::Own(req_h), ComponentVal::Future(done_r)) =
+            (created[0].clone(), created[1].clone())
+        else {
+            panic!("expected (own, future)");
+        };
+        let _ = inst.call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-scheme",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::variant(0, "HTTP", None)),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-authority",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::String("127.0.0.1:9".into())),
+            ],
+        );
+
+        let ag_bg = Arc::clone(inst.async_state());
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let mut ag = ag_bg.lock().unwrap();
+            ag.future_write(
+                tr_w,
+                Some(ComponentVal::err(Some(ComponentVal::variant(
+                    35,
+                    "HTTP-protocol-error",
+                    None,
+                )))),
+            )
+            .expect("write trailer err");
+            let _ = ag.future_drop_writable(tr_w);
+        });
+
+        let send_res = rt
+            .block_on(inst.call_interface_async(
+                &mut store,
+                WASI_P3_HTTP_CLIENT,
+                "send",
+                &[ComponentVal::Own(req_h)],
+            ))
+            .expect("client.send");
+        writer.join().expect("writer");
+        match send_res {
+            Some(ComponentVal::Result(Err(Some(err)))) => {
+                assert_eq!(unwrap_variant_name(&err), "HTTP-protocol-error");
+            }
+            other => panic!("expected trailer error propagation, got {other:?}"),
+        }
+        let done_val = read_future_blocking(inst.async_state(), done_r, Duration::from_secs(2));
+        assert!(matches!(done_val, ComponentVal::Result(Err(Some(_)))));
+    }
+
+    // 4) Cancelling `client.send` mid-flight MUST resolve request's `done` future and leak 0 handles!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall server");
+        let stall_port = listener.local_addr().unwrap().port();
+        let (acc_tx, acc_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_conn, _) = listener.accept().expect("accept");
+            let _ = acc_tx.send(());
+            let _ = stop_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let Some(ComponentVal::Own(hdrs)) = inst
+            .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("fields")
+        else {
+            panic!("expected fields");
+        };
+        let (tr_r, tr_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_trailers_elem_ty(&inst)))
+            .expect("trailers future");
+        {
+            let mut ag = inst.async_state().lock().unwrap();
+            let _ = ag.future_write(tr_w, Some(ComponentVal::ok(Some(ComponentVal::none()))));
+            let _ = ag.future_drop_writable(tr_w);
+        }
+        let Some(ComponentVal::Tuple(created)) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[static]request.new",
+                &[
+                    ComponentVal::Own(hdrs),
+                    ComponentVal::none(),
+                    ComponentVal::Future(tr_r),
+                    ComponentVal::none(),
+                ],
+            )
+            .expect("request.new")
+        else {
+            panic!("expected tuple");
+        };
+        let (ComponentVal::Own(req_h), ComponentVal::Future(done_r)) =
+            (created[0].clone(), created[1].clone())
+        else {
+            panic!("expected (own, future)");
+        };
+        let _ = inst.call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-scheme",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::variant(0, "HTTP", None)),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-authority",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::String(format!("127.0.0.1:{stall_port}"))),
+            ],
+        );
+
+        // Poll `client.send` until the server has accepted and the future returns Poll::Pending,
+        // then cancel by dropping the future!
+        {
+            let mut fut = Box::pin(inst.call_interface_async(
+                &mut store,
+                WASI_P3_HTTP_CLIENT,
+                "send",
+                &[ComponentVal::Own(req_h)],
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Pending => {
+                        if acc_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "server did not accept in time");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Poll::Ready(other) => {
+                        panic!("expected stalling client.send to return Pending, got {other:?}")
+                    }
+                }
+            }
+            // Cancel `client.send` right here by dropping `fut`!
+            drop(fut);
+        }
+        let _ = stop_tx.send(());
+        server.join().expect("stall server");
+
+        // The request's `done` future MUST be resolved (NOT stranded)!
+        let done_val = read_future_blocking(inst.async_state(), done_r, Duration::from_secs(2));
+        assert!(
+            matches!(done_val, ComponentVal::Result(Err(Some(_)))),
+            "cancelled client.send must resolve request done future with an error, got {done_val:?}"
+        );
+    }
+
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+}
+
+#[test]
+fn wasi_p3_http_1xx_chunked_framing_trailers_and_distinct_timeouts() {
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_HTTP_TYPES, WASI_P3_HTTP_CLIENT],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    let send_get = |store: &mut Store<WasiHostCtx>,
+                    port: u16,
+                    first_byte_ms: Option<u64>,
+                    between_bytes_ms: Option<u64>| {
+        let Some(ComponentVal::Own(hdrs)) = inst
+            .call_interface(&mut *store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+            .expect("fields")
+        else {
+            panic!("expected fields");
+        };
+        let opts_arg = if first_byte_ms.is_some() || between_bytes_ms.is_some() {
+            let Some(ComponentVal::Own(opts)) = inst
+                .call_interface(
+                    &mut *store,
+                    WASI_P3_HTTP_TYPES,
+                    "[constructor]request-options",
+                    &[],
+                )
+                .expect("opts")
+            else {
+                panic!("expected opts");
+            };
+            if let Some(ms) = first_byte_ms {
+                let _ = inst.call_interface(
+                    &mut *store,
+                    WASI_P3_HTTP_TYPES,
+                    "[method]request-options.set-first-byte-timeout",
+                    &[
+                        ComponentVal::Borrow(opts),
+                        ComponentVal::some(ComponentVal::U64(ms * 1_000_000)),
+                    ],
+                );
+            }
+            if let Some(ms) = between_bytes_ms {
+                let _ = inst.call_interface(
+                    &mut *store,
+                    WASI_P3_HTTP_TYPES,
+                    "[method]request-options.set-between-bytes-timeout",
+                    &[
+                        ComponentVal::Borrow(opts),
+                        ComponentVal::some(ComponentVal::U64(ms * 1_000_000)),
+                    ],
+                );
+            }
+            ComponentVal::some(ComponentVal::Own(opts))
+        } else {
+            ComponentVal::none()
+        };
+
+        let (tr_r, tr_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_trailers_elem_ty(&inst)))
+            .expect("tr");
+        {
+            let mut ag = inst.async_state().lock().unwrap();
+            ag.future_write(tr_w, Some(ComponentVal::ok(Some(ComponentVal::none()))))
+                .expect("write tr");
+            let _ = ag.future_drop_writable(tr_w);
+        }
+        let Some(ComponentVal::Tuple(created)) = inst
+            .call_interface(
+                &mut *store,
+                WASI_P3_HTTP_TYPES,
+                "[static]request.new",
+                &[
+                    ComponentVal::Own(hdrs),
+                    ComponentVal::none(),
+                    ComponentVal::Future(tr_r),
+                    opts_arg,
+                ],
+            )
+            .expect("request.new")
+        else {
+            panic!("expected tuple");
+        };
+        let (ComponentVal::Own(req_h), ComponentVal::Future(done_r)) =
+            (created[0].clone(), created[1].clone())
+        else {
+            panic!("expected (own, future)");
+        };
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-scheme",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::variant(0, "HTTP", None)),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-authority",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::String(format!("127.0.0.1:{port}"))),
+            ],
+        );
+        let _ = inst.call_interface(
+            &mut *store,
+            WASI_P3_HTTP_TYPES,
+            "[method]request.set-path-with-query",
+            &[
+                ComponentVal::Borrow(req_h),
+                ComponentVal::some(ComponentVal::String("/test".into())),
+            ],
+        );
+        let res = rt
+            .block_on(inst.call_interface_async(
+                &mut *store,
+                WASI_P3_HTTP_CLIENT,
+                "send",
+                &[ComponentVal::Own(req_h)],
+            ))
+            .expect("send");
+        let _ = read_future_blocking(inst.async_state(), done_r, Duration::from_secs(2));
+        res
+    };
+
+    // 1) 1xx informational response + chunked body containing literal `\r\n0\r\n\r\n` + real
+    //    chunked trailers on a keep-alive connection (server does NOT close immediately!).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 1xx server");
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = conn.read(&mut req);
+            let tricky_payload = b"before\r\n0\r\n\r\nafter";
+            let chunk_header = format!("{:x}\r\n", tricky_payload.len());
+            conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .expect("100");
+            conn.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .expect("200");
+            conn.write_all(chunk_header.as_bytes()).expect("chunk hdr");
+            conn.write_all(tricky_payload).expect("chunk payload");
+            conn.write_all(b"\r\n0\r\nx-end-trailer: ok-p3\r\n\r\n")
+                .expect("end + trailer");
+            conn.flush().expect("flush");
+            // Keep socket open until client finishes to prove framing did NOT wait for EOF!
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let resp_h = unwrap_ok_own(send_get(&mut store, port, Some(1500), Some(1500)));
+        let _ = done_tx.send(());
+        server.join().expect("1xx server");
+
+        let status = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]response.get-status-code",
+                &[ComponentVal::Borrow(resp_h)],
+            )
+            .expect("status");
+        assert_eq!(status, Some(ComponentVal::U16(200)));
+
+        let (res_r, res_w) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(http_done_elem_ty(&inst)))
+            .expect("res");
+        {
+            let mut ag = inst.async_state().lock().unwrap();
+            ag.future_write(res_w, Some(ComponentVal::ok(None)))
+                .expect("write res ok");
+            let _ = ag.future_drop_writable(res_w);
+        }
+        let Some(ComponentVal::Tuple(consumed)) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[static]response.consume-body",
+                &[ComponentVal::Own(resp_h), ComponentVal::Future(res_r)],
+            )
+            .expect("consume-body")
+        else {
+            panic!("expected tuple");
+        };
+        let (ComponentVal::Stream(bsr), ComponentVal::Future(tr_r)) =
+            (consumed[0].clone(), consumed[1].clone())
+        else {
+            panic!("expected stream & future");
+        };
+        let body = drain_u8_stream_blocking(inst.async_state(), bsr, 64, Duration::from_secs(2));
+        assert_eq!(body, b"before\r\n0\r\n\r\nafter");
+
+        let tr_val = read_future_blocking(inst.async_state(), tr_r, Duration::from_secs(2));
+        match tr_val {
+            ComponentVal::Result(Ok(Some(opt))) => match *opt {
+                ComponentVal::Option(Some(inner)) => match *inner {
+                    ComponentVal::Own(tf_h) => {
+                        let got = inst
+                            .call_interface(
+                                &mut store,
+                                WASI_P3_HTTP_TYPES,
+                                "[method]fields.get",
+                                &[
+                                    ComponentVal::Borrow(tf_h),
+                                    ComponentVal::String("x-end-trailer".into()),
+                                ],
+                            )
+                            .expect("trailer get");
+                        assert_eq!(
+                            got,
+                            Some(ComponentVal::List(vec![ComponentVal::bytes(b"ok-p3")]))
+                        );
+                        drop_res(&inst, &mut store, tf_h);
+                    }
+                    other => panic!("expected trailer fields handle, got {other:?}"),
+                },
+                other => panic!("expected Some(trailers), got {other:?}"),
+            },
+            other => panic!("expected Ok(Some(trailers)), got {other:?}"),
+        }
+    }
+
+    // 2) Distinct `first-byte-timeout` vs `between-bytes-timeout`:
+    //    Case A: 4 chunks spaced 45ms apart (total 180ms > between-bytes=130ms, but each gap < 130ms)
+    //    MUST SUCCEED because `between-bytes-timeout` resets after each read!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind steady server");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = conn.read(&mut req);
+            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n")
+                .expect("hdr");
+            conn.flush().expect("flush");
+            for chunk in [b"aa", b"bb", b"cc", b"dd"] {
+                thread::sleep(Duration::from_millis(45));
+                conn.write_all(chunk).expect("chunk");
+                conn.flush().expect("flush");
+            }
+        });
+
+        let resp_h = unwrap_ok_own(send_get(&mut store, port, Some(300), Some(130)));
+        server.join().expect("steady server");
+        drop_res(&inst, &mut store, resp_h);
+    }
+
+    //    Case B: Headers sent immediately, then 250ms stall mid-body with `first-byte-timeout=600ms`
+    //    and `between-bytes-timeout=70ms` MUST fail with `connection-read-timeout`!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow-gap server");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = conn.read(&mut req);
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhi");
+            let _ = conn.flush();
+            thread::sleep(Duration::from_millis(250));
+            let _ = conn.write_all(b"12345678");
+        });
+
+        let res = send_get(&mut store, port, Some(600), Some(70));
+        server.join().expect("slow-gap server");
+        match res {
+            Some(ComponentVal::Result(Err(Some(err)))) => {
+                assert_eq!(
+                    unwrap_variant_name(&err),
+                    "connection-read-timeout",
+                    "between-bytes-timeout stall must trigger connection-read-timeout"
+                );
+            }
+            other => panic!("expected connection-read-timeout, got {other:?}"),
+        }
+    }
+
     assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
 }

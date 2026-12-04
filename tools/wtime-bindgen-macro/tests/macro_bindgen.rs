@@ -688,6 +688,16 @@ fn malformed_invocations_emit_clean_compile_errors_without_panicking() {
             r#"wtime_bindgen_macro::bindgen!({ inline: "package a:b;", async_exports: "yes" });"#,
             "expected `true` or `false`",
         ),
+        (
+            "unicode_raw_string_suffix",
+            "wtime_bindgen_macro::bindgen!(r\"world foo {}\"é);",
+            "unexpected suffix `é` on raw string literal",
+        ),
+        (
+            "shadowed_compile_error_macro",
+            "macro_rules! compile_error { ($($t:tt)*) => {}; }\nwtime_bindgen_macro::bindgen!();",
+            "expected a WIT string literal",
+        ),
     ];
 
     let dir = std::env::temp_dir().join(format!(
@@ -731,4 +741,93 @@ fn malformed_invocations_emit_clean_compile_errors_without_panicking() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn find_rlib_artifact(deps_dir: &Path, crate_prefix: &str) -> PathBuf {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(deps_dir).expect("read deps dir").flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".rlib") && name.starts_with(crate_prefix) {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+        .unwrap_or_else(|| panic!("locate compiled {crate_prefix}*.rlib in target deps"))
+}
+
+#[test]
+fn relative_wit_path_without_cargo_manifest_dir_resolves_consistently_with_include_bytes() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let current_exe = std::env::current_exe().expect("current_exe");
+    let deps_dir = current_exe.parent().expect("deps dir");
+    let macro_lib = find_proc_macro_artifact(deps_dir);
+    let host_rlib = find_rlib_artifact(deps_dir, "libwtime_component_host");
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "wtime-bindgen-macro-relpath-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    let wit_dir = work_dir.join("wit_files");
+    let src_dir = work_dir.join("nested").join("src");
+    fs::create_dir_all(&wit_dir).expect("create wit_dir");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+
+    fs::write(
+        wit_dir.join("demo.wit"),
+        "package demo:rel@0.1.0;\ninterface types { record pt { x: u32, y: u32 } }\n",
+    )
+    .expect("write wit");
+
+    // Source file is inside `nested/src/`, whereas `path: "wit_files/demo.wit"` is relative to
+    // `current_dir` (`work_dir`). Without resolving once to an absolute path, `include_bytes!`
+    // would look in `nested/src/wit_files/demo.wit` and fail to compile!
+    let src_file = src_dir.join("lib.rs");
+    fs::write(
+        &src_file,
+        r#"
+            pub mod generated {
+                wtime_bindgen_macro::bindgen!({
+                    path: "wit_files/demo.wit",
+                    module_prefix: "wtime_component_host",
+                });
+            }
+        "#,
+    )
+    .expect("write lib.rs");
+
+    let output = Command::new("rustc")
+        .current_dir(&work_dir)
+        .env_remove("CARGO_MANIFEST_DIR")
+        .arg("--edition=2024")
+        .arg("--crate-type=lib")
+        .arg("--emit=metadata")
+        .arg("-o")
+        .arg(work_dir.join("relpath.rmeta"))
+        .arg("-L")
+        .arg(format!("dependency={}", deps_dir.display()))
+        .arg("--extern")
+        .arg(format!("wtime_bindgen_macro={}", macro_lib.display()))
+        .arg("--extern")
+        .arg(format!("wtime_component_host={}", host_rlib.display()))
+        .arg(&src_file)
+        .output()
+        .expect("spawn rustc");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "relative WIT path without CARGO_MANIFEST_DIR failed to compile:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&work_dir);
 }

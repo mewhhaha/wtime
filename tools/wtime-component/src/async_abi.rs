@@ -7,6 +7,7 @@
 //! (`wtime-component`) and native AOT component runtimes (`wtime-component-host`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::task::Waker;
 
 use crate::types::{ComponentError, ComponentResult, ValType};
@@ -377,13 +378,29 @@ enum FutureState {
     WritableDropped,
 }
 
+type StreamDropItemsCallback = Arc<dyn Fn(Vec<ComponentVal>) + Send + Sync>;
+
+#[derive(Clone)]
+struct StreamDropItemsHook(StreamDropItemsCallback);
+
+impl std::fmt::Debug for StreamDropItemsHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamDropItemsHook(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FutureChannel {
     elem_ty: Option<ValType>,
     readable: Option<(u64, u32)>,
     writable: Option<(u64, u32)>,
     state: FutureState,
+    reserved_slot: bool,
 }
+
+/// Return value of [`AsyncStateTable::stream_drop_readable_with_items_in`]:
+/// `(blocked_writer_handle, undelivered_buffered_items)`.
+pub type StreamDropReadableOutcome = (Option<(u64, u32)>, Vec<ComponentVal>);
 
 #[derive(Clone, Debug)]
 struct StreamChannel {
@@ -395,6 +412,7 @@ struct StreamChannel {
     pending_read_max: Option<usize>,
     delivered_read: Vec<ComponentVal>,
     pending_write: Option<Vec<ComponentVal>>,
+    on_readable_drop: Option<StreamDropItemsHook>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -472,6 +490,7 @@ pub struct AsyncStateTable {
     futures: BTreeMap<u32, FutureChannel>,
     streams: BTreeMap<u32, StreamChannel>,
     error_contexts: BTreeMap<u32, ErrorContextEntry>,
+    buffer_wakers: Vec<(u64, Waker)>,
 
     legacy_task_return: Option<Option<ComponentVal>>,
 }
@@ -502,6 +521,7 @@ impl AsyncStateTable {
             futures: BTreeMap::new(),
             streams: BTreeMap::new(),
             error_contexts: BTreeMap::new(),
+            buffer_wakers: Vec::new(),
             legacy_task_return: None,
         }
     }
@@ -883,7 +903,28 @@ impl AsyncStateTable {
     }
 
     fn sub_buffered(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
         self.buffered_items = self.buffered_items.saturating_sub(count);
+        let wakers = std::mem::take(&mut self.buffer_wakers);
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Registers a one-shot [`Waker`] notified the next time buffered capacity is freed in this
+    /// table, returning a token that may be passed to [`Self::unregister_buffer_waker`].
+    pub fn register_buffer_waker(&mut self, waker: Waker) -> u64 {
+        let token = self.next_waker_id;
+        self.next_waker_id = self.next_waker_id.saturating_add(1);
+        self.buffer_wakers.push((token, waker));
+        token
+    }
+
+    /// Unregisters a previously registered buffer-capacity waker token.
+    pub fn unregister_buffer_waker(&mut self, token: u64) {
+        self.buffer_wakers.retain(|(id, _)| *id != token);
     }
 
     fn notify_waitable(&mut self, target: (u64, u32), event: WaitableEvent) {
@@ -1217,9 +1258,97 @@ impl AsyncStateTable {
                 readable: Some((instance_id, readable)),
                 writable: Some((instance_id, writable)),
                 state: FutureState::Empty,
+                reserved_slot: false,
             },
         );
         Ok((readable, writable))
+    }
+
+    /// Allocates a new future `(readable, writable)` handle pair in `instance_id` while
+    /// pre-reserving 1 buffered-item slot so a subsequent `future.write` on this channel cannot
+    /// fail due to `max_buffered_items` saturation.
+    pub fn future_new_reserved_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<ValType>,
+    ) -> ComponentResult<(u32, u32)> {
+        self.ensure_handle_capacity(2)?;
+        let _ = self.instance(instance_id)?;
+        self.add_buffered(1)?;
+        let channel_id = match self.alloc_channel_id() {
+            Ok(id) => id,
+            Err(e) => {
+                self.sub_buffered(1);
+                return Err(e);
+            }
+        };
+        let readable = match self.alloc_handle_in(
+            instance_id,
+            HandleEntry::FutureReadable { channel_id },
+            true,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                self.sub_buffered(1);
+                return Err(e);
+            }
+        };
+        let writable = match self.alloc_handle_in(
+            instance_id,
+            HandleEntry::FutureWritable { channel_id },
+            true,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                self.detach_and_remove_waitable_in(instance_id, readable);
+                self.sub_buffered(1);
+                return Err(e);
+            }
+        };
+        self.futures.insert(
+            channel_id,
+            FutureChannel {
+                elem_ty,
+                readable: Some((instance_id, readable)),
+                writable: Some((instance_id, writable)),
+                state: FutureState::Empty,
+                reserved_slot: true,
+            },
+        );
+        Ok((readable, writable))
+    }
+
+    /// Allocates a new future `(readable, writable)` handle pair in the host namespace with a
+    /// pre-reserved buffered slot.
+    pub fn future_new_reserved(&mut self, elem_ty: Option<ValType>) -> ComponentResult<(u32, u32)> {
+        self.future_new_reserved_in(HOST_ASYNC_INSTANCE_ID, elem_ty)
+    }
+
+    /// Returns `true` if the readable end of the future channel referenced by `handle` in
+    /// `instance_id` is still open.
+    pub fn future_has_readable_in(&self, instance_id: u64, handle: u32) -> ComponentResult<bool> {
+        let channel_id = match self.instance(instance_id)?.handles.get(&handle) {
+            Some(
+                HandleEntry::FutureReadable { channel_id }
+                | HandleEntry::FutureWritable { channel_id },
+            ) => *channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid future handle {handle}"
+                )));
+            }
+        };
+        let ch = self
+            .futures
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+        Ok(ch.readable.is_some())
+    }
+
+    /// Returns `true` if the readable end of the future channel referenced by `handle` in the
+    /// host namespace is still open.
+    pub fn future_has_readable(&self, handle: u32) -> ComponentResult<bool> {
+        self.future_has_readable_in(HOST_ASYNC_INSTANCE_ID, handle)
     }
 
     /// Allocates a new future `(readable, writable)` handle pair in the host namespace.
@@ -1341,21 +1470,25 @@ impl AsyncStateTable {
             )));
         };
 
-        let (readable_opt, is_pending_read, is_empty) = {
+        let (readable_opt, is_pending_read, is_empty, was_reserved) = {
             let ch = self
                 .futures
-                .get(&channel_id)
+                .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
             if let Some(expected) = expected_elem_ty {
                 check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.write")?;
             }
             validate_opt_val_against_type(value.as_ref(), ch.elem_ty.as_ref())?;
             if ch.readable.is_none() {
+                let release_reserved = std::mem::take(&mut ch.reserved_slot);
+                if release_reserved {
+                    self.sub_buffered(1);
+                }
                 return Ok(AsyncResultCode::DROPPED);
             }
             match ch.state {
-                FutureState::Empty => (ch.readable, false, true),
-                FutureState::PendingRead => (ch.readable, true, false),
+                FutureState::Empty => (ch.readable, false, true, ch.reserved_slot),
+                FutureState::PendingRead => (ch.readable, true, false, ch.reserved_slot),
                 FutureState::ValueReady(_)
                 | FutureState::PendingWrite(_)
                 | FutureState::DeliveredToReader(_)
@@ -1372,7 +1505,13 @@ impl AsyncStateTable {
             }
         };
 
-        self.add_buffered(1)?;
+        if was_reserved {
+            if let Some(ch) = self.futures.get_mut(&channel_id) {
+                ch.reserved_slot = false;
+            }
+        } else {
+            self.add_buffered(1)?;
+        }
         if is_pending_read {
             if let Some(ch) = self.futures.get_mut(&channel_id) {
                 ch.state = FutureState::DeliveredToReader(value);
@@ -1651,13 +1790,16 @@ impl AsyncStateTable {
                 ));
             }
             ch.readable = None;
+            let reserved = usize::from(std::mem::take(&mut ch.reserved_slot));
             let (notify, buffered) = match std::mem::replace(&mut ch.state, FutureState::Completed)
             {
-                FutureState::PendingWrite(_) => (ch.writable, 1usize),
-                FutureState::ValueReady(_) | FutureState::DeliveredToReader(_) => (None, 1usize),
+                FutureState::PendingWrite(_) => (ch.writable, 1usize + reserved),
+                FutureState::ValueReady(_) | FutureState::DeliveredToReader(_) => {
+                    (None, 1usize + reserved)
+                }
                 other => {
                     ch.state = other;
-                    (None, 0usize)
+                    (None, reserved)
                 }
             };
             (notify, buffered, ch.writable.is_none())
@@ -1706,7 +1848,7 @@ impl AsyncStateTable {
             )));
         };
 
-        let (notify_reader, remove_channel) = {
+        let (notify_reader, drop_reserved, remove_channel) = {
             let ch = self
                 .futures
                 .get_mut(&channel_id)
@@ -1724,6 +1866,7 @@ impl AsyncStateTable {
                 ));
             }
             ch.writable = None;
+            let drop_reserved = usize::from(std::mem::take(&mut ch.reserved_slot));
             let notify = match ch.state {
                 FutureState::Empty => {
                     ch.state = FutureState::WritableDropped;
@@ -1739,8 +1882,12 @@ impl AsyncStateTable {
                 | FutureState::WritableDropped => None,
                 FutureState::PendingWrite(_) => unreachable!(),
             };
-            (notify, ch.readable.is_none())
+            (notify, drop_reserved, ch.readable.is_none())
         };
+
+        if drop_reserved > 0 {
+            self.sub_buffered(drop_reserved);
+        }
 
         self.detach_and_remove_waitable_in(instance_id, writable);
         if let Some((r_inst, r_handle)) = notify_reader {
@@ -1814,9 +1961,81 @@ impl AsyncStateTable {
                 pending_read_max: None,
                 delivered_read: Vec::new(),
                 pending_write: None,
+                on_readable_drop: None,
             },
         );
         Ok((readable, writable))
+    }
+
+    /// Registers a cleanup/wakeup callback invoked when the readable end of the stream referenced
+    /// by `handle` in `instance_id` is dropped, receiving any undelivered buffered items (such as
+    /// owned resource handles) so the caller can release them cleanly.
+    ///
+    /// If the readable end has already been dropped, `hook` is invoked immediately with an empty
+    /// item vector so wakeups are never lost.
+    pub fn stream_set_on_readable_drop_in(
+        &mut self,
+        instance_id: u64,
+        handle: u32,
+        hook: impl Fn(Vec<ComponentVal>) + Send + Sync + 'static,
+    ) -> ComponentResult<()> {
+        let channel_id = match self.instance(instance_id)?.handles.get(&handle) {
+            Some(
+                HandleEntry::StreamReadable { channel_id }
+                | HandleEntry::StreamWritable { channel_id },
+            ) => *channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid stream handle {handle}"
+                )));
+            }
+        };
+        let ch = self
+            .streams
+            .get_mut(&channel_id)
+            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        if ch.readable.is_none() {
+            hook(Vec::new());
+        } else {
+            ch.on_readable_drop = Some(StreamDropItemsHook(Arc::new(hook)));
+        }
+        Ok(())
+    }
+
+    /// Registers a readable-end drop cleanup/wakeup callback for a host-namespace stream handle.
+    pub fn stream_set_on_readable_drop(
+        &mut self,
+        handle: u32,
+        hook: impl Fn(Vec<ComponentVal>) + Send + Sync + 'static,
+    ) -> ComponentResult<()> {
+        self.stream_set_on_readable_drop_in(HOST_ASYNC_INSTANCE_ID, handle, hook)
+    }
+
+    /// Returns `true` if the readable end of the stream referenced by `handle` in `instance_id`
+    /// is still open.
+    pub fn stream_has_readable_in(&self, instance_id: u64, handle: u32) -> ComponentResult<bool> {
+        let channel_id = match self.instance(instance_id)?.handles.get(&handle) {
+            Some(
+                HandleEntry::StreamReadable { channel_id }
+                | HandleEntry::StreamWritable { channel_id },
+            ) => *channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid stream handle {handle}"
+                )));
+            }
+        };
+        let ch = self
+            .streams
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        Ok(ch.readable.is_some())
+    }
+
+    /// Returns `true` if the readable end of the stream referenced by `handle` in the host
+    /// namespace is still open.
+    pub fn stream_has_readable(&self, handle: u32) -> ComponentResult<bool> {
+        self.stream_has_readable_in(HOST_ASYNC_INSTANCE_ID, handle)
     }
 
     /// Allocates a new stream `(readable, writable)` handle pair in the host namespace with an
@@ -2257,13 +2476,14 @@ impl AsyncStateTable {
         self.stream_cancel_read_in(HOST_ASYNC_INSTANCE_ID, readable, None)
     }
 
-    /// Cancels a pending write on a stream's writable end in `instance_id` (`stream.cancel-write`).
-    pub fn stream_cancel_write_in(
+    /// Cancels a pending write on a stream's writable end in `instance_id` (`stream.cancel-write`),
+    /// returning both the result code and any staged undelivered items that were cancelled.
+    pub fn stream_cancel_write_with_items_in(
         &mut self,
         instance_id: u64,
         writable: u32,
         expected_elem_ty: Option<Option<&ValType>>,
-    ) -> ComponentResult<u32> {
+    ) -> ComponentResult<(u32, Vec<ComponentVal>)> {
         let Some(HandleEntry::StreamWritable { channel_id }) =
             self.instance(instance_id)?.handles.get(&writable).copied()
         else {
@@ -2271,7 +2491,7 @@ impl AsyncStateTable {
                 "invalid stream writable handle {writable}"
             )));
         };
-        let (result, dropped_staged) = {
+        let (result, cancelled_items) = {
             let ch = self
                 .streams
                 .get_mut(&channel_id)
@@ -2280,19 +2500,39 @@ impl AsyncStateTable {
                 check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.cancel-write")?;
             }
             if let Some(staged) = ch.pending_write.take() {
-                (AsyncResultCode::CANCELLED, staged.len())
+                (AsyncResultCode::CANCELLED, staged)
             } else if ch.readable.is_none() {
-                (AsyncResultCode::DROPPED, 0)
+                (AsyncResultCode::DROPPED, Vec::new())
             } else {
                 return Err(ComponentError::resource(
                     "stream.cancel-write called with no pending write",
                 ));
             }
         };
-        if dropped_staged > 0 {
-            self.sub_buffered(dropped_staged);
+        if !cancelled_items.is_empty() {
+            self.sub_buffered(cancelled_items.len());
         }
-        Ok(result)
+        Ok((result, cancelled_items))
+    }
+
+    /// Cancels a pending write on a stream's writable end in the host namespace, returning any
+    /// staged undelivered items.
+    pub fn stream_cancel_write_with_items(
+        &mut self,
+        writable: u32,
+    ) -> ComponentResult<(u32, Vec<ComponentVal>)> {
+        self.stream_cancel_write_with_items_in(HOST_ASYNC_INSTANCE_ID, writable, None)
+    }
+
+    /// Cancels a pending write on a stream's writable end in `instance_id` (`stream.cancel-write`).
+    pub fn stream_cancel_write_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<u32> {
+        self.stream_cancel_write_with_items_in(instance_id, writable, expected_elem_ty)
+            .map(|(code, _)| code)
     }
 
     /// Cancels a pending write on a stream's writable end in the host namespace.
@@ -2300,16 +2540,13 @@ impl AsyncStateTable {
         self.stream_cancel_write_in(HOST_ASYNC_INSTANCE_ID, writable, None)
     }
 
-    /// Drops the readable end of a stream in `instance_id` (`stream.drop-readable`).
-    ///
-    /// Returns `Some((writer_instance_id, writer_handle))` if a blocked writer was notified with
-    /// `DROPPED` (allowing the runtime to roll back any staged write journal).
-    pub fn stream_drop_readable_in(
+    fn stream_drop_readable_core(
         &mut self,
         instance_id: u64,
         readable: u32,
         expected_elem_ty: Option<Option<&ValType>>,
-    ) -> ComponentResult<Option<(u64, u32)>> {
+        invoke_hook_with_items: bool,
+    ) -> ComponentResult<StreamDropReadableOutcome> {
         let Some(HandleEntry::StreamReadable { channel_id }) =
             self.instance(instance_id)?.handles.get(&readable).copied()
         else {
@@ -2318,7 +2555,7 @@ impl AsyncStateTable {
             )));
         };
 
-        let (notify_writer, dropped_items, remove_channel) = {
+        let (notify_writer, undelivered, drop_hook, remove_channel) = {
             let ch = self
                 .streams
                 .get_mut(&channel_id)
@@ -2337,19 +2574,22 @@ impl AsyncStateTable {
             }
             ch.readable = None;
             let staged_len = ch.pending_write.as_ref().map_or(0, Vec::len);
-            let dropped_items = ch.buffer.len() + ch.delivered_read.len() + staged_len;
-            ch.buffer.clear();
-            ch.delivered_read.clear();
-            let notify = if ch.pending_write.take().is_some() {
+            let mut undelivered =
+                Vec::with_capacity(ch.buffer.len() + ch.delivered_read.len() + staged_len);
+            undelivered.extend(ch.buffer.drain(..));
+            undelivered.append(&mut ch.delivered_read);
+            let notify = if let Some(staged) = ch.pending_write.take() {
+                undelivered.extend(staged);
                 ch.writable
             } else {
                 None
             };
-            (notify, dropped_items, ch.writable.is_none())
+            let drop_hook = ch.on_readable_drop.take();
+            (notify, undelivered, drop_hook, ch.writable.is_none())
         };
 
-        if dropped_items > 0 {
-            self.sub_buffered(dropped_items);
+        if !undelivered.is_empty() {
+            self.sub_buffered(undelivered.len());
         }
         self.detach_and_remove_waitable_in(instance_id, readable);
         if let Some((w_inst, w_handle)) = notify_writer {
@@ -2365,7 +2605,54 @@ impl AsyncStateTable {
         if remove_channel {
             self.streams.remove(&channel_id);
         }
-        Ok(notify_writer)
+        let returned_items = if let Some(hook) = drop_hook {
+            if invoke_hook_with_items {
+                (hook.0)(undelivered);
+                Vec::new()
+            } else {
+                (hook.0)(Vec::new());
+                undelivered
+            }
+        } else {
+            undelivered
+        };
+        Ok((notify_writer, returned_items))
+    }
+
+    /// Drops the readable end of a stream in `instance_id` (`stream.drop-readable`), returning
+    /// any blocked writer handle AND all undelivered buffered items that were discarded.
+    pub fn stream_drop_readable_with_items_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<StreamDropReadableOutcome> {
+        self.stream_drop_readable_core(instance_id, readable, expected_elem_ty, false)
+    }
+
+    /// Drops the readable end of a stream in the host namespace, returning any undelivered
+    /// buffered items that were discarded.
+    pub fn stream_drop_readable_with_items(
+        &mut self,
+        readable: u32,
+    ) -> ComponentResult<Vec<ComponentVal>> {
+        self.stream_drop_readable_with_items_in(HOST_ASYNC_INSTANCE_ID, readable, None)
+            .map(|(_, items)| items)
+    }
+
+    /// Drops the readable end of a stream in `instance_id` (`stream.drop-readable`).
+    ///
+    /// Returns `Some((writer_instance_id, writer_handle))` if a blocked writer was notified with
+    /// `DROPPED` (allowing the runtime to roll back any staged write journal). Any registered
+    /// readable-drop cleanup hook receives all undelivered buffered items before returning.
+    pub fn stream_drop_readable_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<Option<(u64, u32)>> {
+        self.stream_drop_readable_core(instance_id, readable, expected_elem_ty, true)
+            .map(|(notify, _)| notify)
     }
 
     /// Drops the readable end of a stream in the host namespace.
@@ -2981,5 +3268,125 @@ fn validate_opt_val_against_type(
         (Some(_), Some(t)) => Err(ComponentError::canon(format!(
             "value does not match expected type {t:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Wake, Waker};
+
+    use super::*;
+    use crate::resource::fresh_resource_type_id;
+    use crate::value::ResourceHandle;
+
+    struct CountWaker(AtomicUsize);
+
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn stream_drop_readable_invokes_cleanup_hook_with_undelivered_own_items() {
+        let mut tbl = AsyncStateTable::new(32, 8);
+        let ty = fresh_resource_type_id();
+        let (sr, sw) = tbl.stream_new(Some(ValType::Own(ty))).unwrap();
+
+        let captured: Arc<Mutex<Vec<ComponentVal>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        tbl.stream_set_on_readable_drop(sw, move |items| {
+            cap_clone.lock().unwrap().extend(items);
+        })
+        .unwrap();
+
+        let h1 = ResourceHandle::own(ty, 10, 10);
+        let h2 = ResourceHandle::own(ty, 20, 20);
+        let code = tbl
+            .stream_write(sw, vec![ComponentVal::Own(h1), ComponentVal::Own(h2)])
+            .unwrap();
+        assert_eq!(AsyncResultCode::count(code), 2);
+        assert_eq!(tbl.buffered_items(), 2);
+
+        tbl.stream_drop_readable(sr).unwrap();
+        assert_eq!(tbl.buffered_items(), 0);
+        assert!(!tbl.stream_has_readable(sw).unwrap());
+
+        let dropped = captured.lock().unwrap().clone();
+        assert_eq!(dropped, vec![ComponentVal::Own(h1), ComponentVal::Own(h2)]);
+        tbl.stream_drop_writable(sw).unwrap();
+        assert_eq!(tbl.live_handles(), 0);
+    }
+
+    #[test]
+    fn future_new_reserved_succeeds_under_full_buffer_pressure_and_releases_on_drop() {
+        let mut tbl = AsyncStateTable::new(32, 4);
+        let (sr, sw) = tbl.stream_new(Some(ValType::U8)).unwrap();
+        let (fr, fw) = tbl.future_new_reserved(Some(ValType::U32)).unwrap();
+        assert_eq!(tbl.buffered_items(), 1);
+
+        // Fill the remaining 3 slots of the 4-slot table.
+        let code = tbl
+            .stream_write(
+                sw,
+                vec![
+                    ComponentVal::U8(1),
+                    ComponentVal::U8(2),
+                    ComponentVal::U8(3),
+                ],
+            )
+            .unwrap();
+        assert_eq!(AsyncResultCode::count(code), 3);
+        assert_eq!(tbl.buffered_items(), 4);
+
+        // Reserved future write must succeed even while buffered_items == max_buffered_items.
+        let fcode = tbl.future_write(fw, Some(ComponentVal::U32(99))).unwrap();
+        assert_eq!(fcode, AsyncResultCode::COMPLETED);
+        assert_eq!(tbl.buffered_items(), 4);
+
+        // Dropping a reserved future without writing releases its reserved slot.
+        let (code_r, items) = tbl.stream_read(sr, 3).unwrap();
+        assert_eq!(AsyncResultCode::count(code_r), 3);
+        assert_eq!(items.len(), 3);
+        assert_eq!(tbl.buffered_items(), 1);
+
+        let (fr2, fw2) = tbl.future_new_reserved(Some(ValType::U32)).unwrap();
+        assert_eq!(tbl.buffered_items(), 2);
+        tbl.future_drop_writable(fw2).unwrap();
+        assert_eq!(tbl.buffered_items(), 1);
+        tbl.future_drop_readable(fr2).unwrap();
+
+        let (r_code, val) = tbl.future_read(fr).unwrap();
+        assert_eq!(r_code, AsyncResultCode::COMPLETED);
+        assert_eq!(val, Some(ComponentVal::U32(99)));
+        assert_eq!(tbl.buffered_items(), 0);
+
+        tbl.future_drop_readable(fr).unwrap();
+        tbl.future_drop_writable(fw).unwrap();
+        tbl.stream_drop_readable(sr).unwrap();
+        tbl.stream_drop_writable(sw).unwrap();
+        assert_eq!(tbl.live_handles(), 0);
+    }
+
+    #[test]
+    fn buffer_waker_fires_when_buffered_space_frees() {
+        let mut tbl = AsyncStateTable::new(32, 2);
+        let (sr, sw) = tbl.stream_new(Some(ValType::U8)).unwrap();
+        tbl.stream_write(sw, vec![ComponentVal::U8(7), ComponentVal::U8(8)])
+            .unwrap();
+
+        let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let tok = tbl.register_buffer_waker(Waker::from(Arc::clone(&wakes)));
+        tbl.unregister_buffer_waker(tok);
+        let _tok2 = tbl.register_buffer_waker(Waker::from(Arc::clone(&wakes)));
+
+        let _ = tbl.stream_read(sr, 1).unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     }
 }
