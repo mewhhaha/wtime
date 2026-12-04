@@ -69,6 +69,31 @@ pub(super) fn rotate_counted_loops(
         }
     }
 
+    // Precompute cross-block uses indexed by defining block once in O(blocks + insts)
+    // so checking outside uses per loop visits only uses of values defined in that loop
+    // instead of rescanning the entire function CFG on every loop.
+    let mut ext_uses_of_block: Vec<Vec<(u32, Val)>> = vec![Vec::new(); ir.blocks.len()];
+    for (b_idx, bb) in ir.blocks.iter().enumerate() {
+        let use_bb = b_idx as u32;
+        for inst in &bb.insts {
+            inst.op.for_each_use(&ir.val_pool, |v| {
+                let db = def_block[v.0 as usize];
+                if db != u32::MAX && db != use_bb {
+                    ext_uses_of_block[db as usize].push((use_bb, v));
+                }
+            });
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+            let db = def_block[v.0 as usize];
+            if db != u32::MAX && db != use_bb {
+                ext_uses_of_block[db as usize].push((use_bb, v));
+            }
+        });
+    }
+
+    let max_ir_vals = budget.map_or(MAX_IR_VALS_PER_FN, |b| b.fn_limits().max_ir_vals_per_fn);
+    let max_val_pool = budget.map_or(MAX_VAL_POOL_PER_FN, |b| b.fn_limits().max_val_pool_per_fn);
+
     let mut rotated_any = false;
     let mut touched: HashSet<u32> = fx_set();
     let mut scan_steps = 0usize;
@@ -205,68 +230,30 @@ pub(super) fn rotate_counted_loops(
             });
         let mut promoted_hdr_vals: Vec<Val> = Vec::new();
         let mut rewrite_blocks: Vec<usize> = Vec::new();
+        let mut rewrite_blocks_seen: HashSet<u32> = fx_set();
         let mut outside_ok = true;
-        for b_idx in 0..ir.blocks.len() {
-            scan_steps += 1;
-            if let Some(bg) = budget
-                && scan_steps >= 4096
-            {
-                scan_steps = 0;
-                bg.check_deadline()?;
-            }
-            if body_set.contains(&(b_idx as u32)) {
-                continue;
-            }
-            let mut block_uses_body = false;
-            let check_one = |v: Val,
-                             outside_ok: &mut bool,
-                             block_uses_body: &mut bool,
-                             promoted: &mut Vec<Val>| {
-                if !*outside_ok {
-                    return;
+        'outside_check: for &db in body {
+            for &(use_bb, v) in &ext_uses_of_block[db as usize] {
+                scan_steps += 1;
+                if let Some(bg) = budget
+                    && scan_steps >= 4096
+                {
+                    scan_steps = 0;
+                    bg.check_deadline()?;
                 }
-                let db = def_block[v.0 as usize];
-                if db != u32::MAX && body_set.contains(&db) {
-                    if db != hdr || !exit_preds_ok || !dom.dominates(exit_bb.0, b_idx as u32) {
-                        *outside_ok = false;
-                        return;
-                    }
-                    *block_uses_body = true;
-                    if !promoted.contains(&v) {
-                        promoted.push(v);
-                    }
+                if body_set.contains(&use_bb) {
+                    continue;
                 }
-            };
-            for inst in &ir.blocks[b_idx].insts {
-                inst.op.for_each_use(&ir.val_pool, |v| {
-                    check_one(
-                        v,
-                        &mut outside_ok,
-                        &mut block_uses_body,
-                        &mut promoted_hdr_vals,
-                    );
-                });
-                if !outside_ok {
-                    break;
+                if db != hdr || !exit_preds_ok || !dom.dominates(exit_bb.0, use_bb) {
+                    outside_ok = false;
+                    break 'outside_check;
                 }
-            }
-            if outside_ok {
-                ir.blocks[b_idx]
-                    .term
-                    .for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                        check_one(
-                            v,
-                            &mut outside_ok,
-                            &mut block_uses_body,
-                            &mut promoted_hdr_vals,
-                        );
-                    });
-            }
-            if !outside_ok {
-                break;
-            }
-            if block_uses_body {
-                rewrite_blocks.push(b_idx);
+                if !promoted_hdr_vals.contains(&v) {
+                    promoted_hdr_vals.push(v);
+                }
+                if rewrite_blocks_seen.insert(use_bb) {
+                    rewrite_blocks.push(use_bb as usize);
+                }
             }
         }
         if !outside_ok {
@@ -284,8 +271,8 @@ pub(super) fn rotate_counted_loops(
         let needed_pool = hdr_params_len * (1 + latches.len())
             + exit_extra_len * (1 + latches.len())
             + other_exit_pool;
-        if ir.val_tys.len() + added_vals > MAX_IR_VALS_PER_FN
-            || ir.val_pool.len() + needed_pool > MAX_VAL_POOL_PER_FN
+        if ir.val_tys.len() + added_vals > max_ir_vals
+            || ir.val_pool.len() + needed_pool > max_val_pool
         {
             continue;
         }
@@ -316,7 +303,7 @@ pub(super) fn rotate_counted_loops(
         let hdr_then_args = if hdr_params.is_empty() {
             ValRange::EMPTY
         } else {
-            let Ok(r) = ir.push_pool(&hdr_params) else {
+            let Ok(r) = ir.push_pool_with_cap(&hdr_params, max_val_pool) else {
                 continue;
             };
             r
@@ -327,7 +314,7 @@ pub(super) fn rotate_counted_loops(
             let mut v = Vec::with_capacity(old_exit_args.len() + promoted_hdr_vals.len());
             v.extend_from_slice(&old_exit_args);
             v.extend_from_slice(&promoted_hdr_vals);
-            let Ok(r) = ir.push_pool(&v) else {
+            let Ok(r) = ir.push_pool_with_cap(&v, max_val_pool) else {
                 continue;
             };
             r
@@ -359,7 +346,7 @@ pub(super) fn rotate_counted_loops(
             let latch_then_args = if rew_bargs.is_empty() {
                 ValRange::EMPTY
             } else {
-                match ir.push_pool(&rew_bargs) {
+                match ir.push_pool_with_cap(&rew_bargs, max_val_pool) {
                     Ok(r) => r,
                     Err(_) => {
                         pool_ok = false;
@@ -377,7 +364,7 @@ pub(super) fn rotate_counted_loops(
                 for &hp in &promoted_hdr_vals {
                     v.push(subst_hdr(hp));
                 }
-                match ir.push_pool(&v) {
+                match ir.push_pool_with_cap(&v, max_val_pool) {
                     Ok(r) => r,
                     Err(_) => {
                         pool_ok = false;
@@ -404,23 +391,27 @@ pub(super) fn rotate_counted_loops(
 
         // Rewrite all uses of `hdr.params` inside `body \ {hdr}` to `body_entry.params`.
         if !hdr_params.is_empty() {
-            let mut subst: Vec<Val> = (0..ir.val_tys.len() as u32).map(Val).collect();
-            for (&hp, &bp) in hdr_params.iter().zip(&body_params) {
-                subst[hp.0 as usize] = bp;
-            }
             let mut pool = std::mem::take(&mut ir.val_pool);
             for &bb_id in body {
                 if bb_id == hdr {
                     continue;
                 }
                 for inst in &mut ir.blocks[bb_id as usize].insts {
-                    rewrite_op_uses(&mut inst.op, &mut pool, &subst);
+                    rewrite_op_uses_with(&mut inst.op, &mut pool, |v| {
+                        if let Some(&bp) = body_val_map.get(v) {
+                            *v = bp;
+                        }
+                    });
                 }
-                rewrite_term_uses(
+                rewrite_term_uses_with(
                     &mut ir.blocks[bb_id as usize].term,
                     &mut pool,
                     &ir.br_tables,
-                    &subst,
+                    |v| {
+                        if let Some(&bp) = body_val_map.get(v) {
+                            *v = bp;
+                        }
+                    },
                 );
             }
             ir.val_pool = pool;
@@ -440,6 +431,12 @@ pub(super) fn rotate_counted_loops(
             else_args: hdr_else_args,
         };
         for (lp, term) in latch_new_terms {
+            term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+                let db = def_block[v.0 as usize];
+                if db != u32::MAX && db != lp {
+                    ext_uses_of_block[db as usize].push((lp, v));
+                }
+            });
             ir.blocks[lp as usize].term = term;
         }
 
@@ -456,7 +453,7 @@ pub(super) fn rotate_counted_loops(
                         Term::Jump { target, args } if target == exit_bb => {
                             let mut v = ir.pool_slice(args).to_vec();
                             v.extend_from_slice(&promoted_body_vals);
-                            let nr = ir.push_pool(&v)?;
+                            let nr = ir.push_pool_with_cap(&v, max_val_pool)?;
                             ir.blocks[ep as usize].term = Term::Jump { target, args: nr };
                         }
                         Term::BranchIf {
@@ -469,12 +466,12 @@ pub(super) fn rotate_counted_loops(
                             if then_bb == exit_bb {
                                 let mut v = ir.pool_slice(then_args).to_vec();
                                 v.extend_from_slice(&promoted_body_vals);
-                                then_args = ir.push_pool(&v)?;
+                                then_args = ir.push_pool_with_cap(&v, max_val_pool)?;
                             }
                             if else_bb == exit_bb {
                                 let mut v = ir.pool_slice(else_args).to_vec();
                                 v.extend_from_slice(&promoted_body_vals);
-                                else_args = ir.push_pool(&v)?;
+                                else_args = ir.push_pool_with_cap(&v, max_val_pool)?;
                             }
                             ir.blocks[ep as usize].term = Term::BranchIf {
                                 cond,
@@ -496,12 +493,12 @@ pub(super) fn rotate_counted_loops(
                             if then_bb == exit_bb {
                                 let mut v = ir.pool_slice(then_args).to_vec();
                                 v.extend_from_slice(&promoted_body_vals);
-                                then_args = ir.push_pool(&v)?;
+                                then_args = ir.push_pool_with_cap(&v, max_val_pool)?;
                             }
                             if else_bb == exit_bb {
                                 let mut v = ir.pool_slice(else_args).to_vec();
                                 v.extend_from_slice(&promoted_body_vals);
-                                else_args = ir.push_pool(&v)?;
+                                else_args = ir.push_pool_with_cap(&v, max_val_pool)?;
                             }
                             ir.blocks[ep as usize].term = Term::CmpBranch {
                                 kind,
@@ -517,20 +514,27 @@ pub(super) fn rotate_counted_loops(
                     }
                 }
             }
-            let mut subst: Vec<Val> = (0..ir.val_tys.len() as u32).map(Val).collect();
+            let mut promoted_val_map: HashMap<Val, Val> = fx_map_cap(promoted_hdr_vals.len());
             for &hp in &promoted_hdr_vals {
                 let np = ir.push_val(ir.val_tys[hp.0 as usize]);
                 def_block.push(exit_bb.0);
                 ir.blocks[exit_bb.0 as usize].params.push(np);
-                subst.push(np);
-                subst[hp.0 as usize] = np;
+                promoted_val_map.insert(hp, np);
             }
             let mut pool = std::mem::take(&mut ir.val_pool);
             for b_idx in rewrite_blocks {
                 for inst in &mut ir.blocks[b_idx].insts {
-                    rewrite_op_uses(&mut inst.op, &mut pool, &subst);
+                    rewrite_op_uses_with(&mut inst.op, &mut pool, |v| {
+                        if let Some(&np) = promoted_val_map.get(v) {
+                            *v = np;
+                        }
+                    });
                 }
-                rewrite_term_uses(&mut ir.blocks[b_idx].term, &mut pool, &ir.br_tables, &subst);
+                rewrite_term_uses_with(&mut ir.blocks[b_idx].term, &mut pool, &ir.br_tables, |v| {
+                    if let Some(&np) = promoted_val_map.get(v) {
+                        *v = np;
+                    }
+                });
             }
             ir.val_pool = pool;
         }
