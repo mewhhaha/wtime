@@ -228,6 +228,52 @@ Median of 7 rounds (`10,000` calls/round for `string`, `5,000` calls/round for `
 
 ---
 
+## 3e. `v0.4.0` Benchmarks
+
+Measured `2026-12-04` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 threads, AVX-512, Linux `7.3.5-2-cachyos x86_64`, `rustc 1.99.0`, pinned to CPU 0 via `taskset -c 0`, release profile `--release`). Every benchmark verifies **100% bit-exact output parity** across compared paths and uses interleaved paired rounds.
+
+### `wtime-component-host`: Zero-Allocation `TypedComponentFunc<P, R>` & Core-to-Core Flat Bypass
+
+Median of 7 interleaved paired rounds (`200k` calls/round for `add(s32, s32) -> s32`, `50k` calls/round for 68-byte UTF-8 `echo-str`, `500k` inner cross-component calls/round for composed direct core-to-core flat scalar adapter bypass):
+
+| Component Model Workload | Boxed `ComponentVal` | `TypedComponentFunc` / Bypass | Speedup / Throughput |
+| --- | ---: | ---: | --- |
+| `add(s32, s32) -> s32` | 288.0 ns/call | **16.2 ns/call** | **17.76×** (**61.7M calls/s**; within `0.1 ns` of raw core `TypedFunc::call`) |
+| `echo-str` (`68 B` UTF-8) | 554.0 ns/call | **116.1 ns/call** | **4.77×** (**8.61M calls/s**; direct linear-memory lift/lower, zero `ComponentVal`) |
+| Composed cross-component core-to-core flat scalar bypass (`500k` inner calls) | — | **0.633 ms** (**1.27 ns/call**) | **790M cross-component calls/s** (direct native AOT call, zero host trampoline; hash `0x2a70a610`) |
+
+### Live `WTPGO2` (`--pgo-gen` → `--pgo-use`) Polymorphic IC Devirtualization (`StoreCdylib` x86-64)
+
+Live-trained via an executed `--pgo-gen` native binary emitting a `WTPGO2` profile (`ci_targets = [0, 1]`, `4` recorded CFG edges), then recompiled into `wtime-aot-host` `StoreCdylib` (`1,000,000` iterations of 75/25 2-target polymorphic `call_indirect` + 99.6/0.4 skewed branch; median of 9 interleaved paired rounds):
+
+| Mode | Median time | Speedup | Parity hash |
+| --- | ---: | ---: | --- |
+| Baseline (`pgo_profile: None`) | 5.564 ms | 1.00× | `0x0000019f2fb78474` |
+| **Live `WTPGO2` (`pgo_profile: Some(prof)`)** | **1.712 ms** | **3.25×** | `0x0000019f2fb78474` |
+
+### `wtime-aot-host`: Incremental Tri-Color SATB Major GC Marking Slices
+
+`20,000` live promoted Old-Gen GC structs (`16 MiB` heap), comparing full stop-the-world `Store::gc(None)` (median of 15 cycles) against `Config::incremental_gc_marking(true)` driven via `Store::gc_incremental_step(512)` (7 full cycles = `40` slices/cycle):
+
+| GC Mode | Median pause | Tail (`p99`) / Remark | Mark-slice pause reduction |
+| --- | ---: | --- | --- |
+| Full STW Major GC (`store.gc(None)`) | 181.0 µs | — | 1.00× |
+| **Incremental SATB mark slice (`512` objs)** | **2.8 µs** | `p99 = 16.9 µs`; Final Remark + Sweep `68.7 µs` | **65.82×** smaller per-slice mark pause |
+
+### Core `wtime-runtime` `register-executor` `v0.4.0` Completeness (WasmGC Alloc/Cast/Descriptors, `try_table` EH, & Atomics)
+
+7 interleaved paired rounds comparing opt-in `ExecutionPolicy::Register` against `ExecutionPolicy::Decoded` with `100%` bit-exact output parity:
+
+| Kernel | `Decoded` | `Register` | Speedup | Parity hash |
+| --- | ---: | ---: | ---: | --- |
+| `try_table`-guarded hot compute + rare `throw` (`200k` iters, `196` throws) | 21.313 ms | **2.686 ms** | **7.94×** | `0x0000000df5ed98b8` |
+| Shared-memory atomics `i32.atomic.rmw.add` + `i32.atomic.load` (`200k` iters) | 29.541 ms | **11.094 ms** | **2.66×** | `0x0000000006fc2640` |
+| WasmGC `struct.new_desc` + `ref.cast_desc_eq` + `ref.get_desc` (`50k` iters) | 19.674 ms | **9.532 ms** | **2.06×** | `0x000000012a3fedc0` |
+| `try_table` + `throw` tight catch loop (`2,000` throws) | 9.446 ms | **8.093 ms** | **1.17×** | `0x00000000001ee628` |
+| WasmGC `array.new_default` + `array.fill` + `array.copy` (`2,000 × 128` elems) | 6.318 ms | **5.692 ms** | **1.11×** | `0x000000000280d2c8` |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).

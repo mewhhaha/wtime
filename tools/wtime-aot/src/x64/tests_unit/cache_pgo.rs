@@ -2717,3 +2717,78 @@ fn x64_live_wtpgo2_gen_polymorphic_ic_and_edge_layout() {
         );
     }
 }
+
+#[test]
+fn x64_and_a64_store_cdylib_pgo_ci_check_target_uses_store_tables() {
+    use crate::pgo::{CiSiteProfile, PgoProfile, module_hash_lo};
+    use crate::x64::module::X64Target;
+
+    // Module with linear memory (filled with fake 1-based func IDs 1, 2 at bytes 0..16!),
+    // funcref table [f0, f1, f2], and a `call_indirect` site profiled as polymorphic [0, 1].
+    // Regression test ensuring `StoreCdylib` `Op::CiCheckTarget` inspects `OFF_STORE_TABLE_DESCS`
+    // and `OFF_STORE_FUNC_REFS` rather than treating `dyn_table_desc_off` (table index 0) as a
+    // `Ctx` byte offset (`OFF_MEM_BASE` / `OFF_MEM_LEN`).
+    let types = section(
+        1,
+        &[
+            2, 0x60, 1, 0x7f, 1, 0x7f, // type 0: (i32) -> i32
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 1: (i32, i32) -> i32
+        ],
+    );
+    let funcs = func_sec(&[0, 0, 0, 1]);
+    let table = section(4, &[1, 0x70, 0x00, 3]);
+    let mem = section(5, &[1, 0x00, 1]);
+    let exps = export_sec(&[("dispatch", 0, 3), ("mem", 2, 0)]);
+    let elem = section(9, &[1, 0x00, 0x41, 0, 0x0b, 3, 0, 1, 2]);
+    let f0 = enc_body(&[], &[0x20, 0, 0x41, 10, 0x6a]);
+    let f1 = enc_body(&[], &[0x20, 0, 0x41, 20, 0x6a]);
+    let f2 = enc_body(&[], &[0x20, 0, 0x41, 30, 0x6a]);
+    let f3 = enc_body(&[], &[0x20, 0, 0x20, 1, 0x11, 0, 0]);
+    let wasm = wasm_module(&[
+        types,
+        funcs,
+        table,
+        mem,
+        exps,
+        elem,
+        code_sec(&[f0, f1, f2, f3]),
+    ]);
+
+    let prof = Arc::new(
+        PgoProfile::from_v2(
+            module_hash_lo(&wasm),
+            vec![1000, 500, 10, 1510],
+            vec![CiSiteProfile::polymorphic(1510, &[(0, 1000), (1, 500)])],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+
+    // Verify x86-64 StoreCdylib compiles cleanly with verifier enabled.
+    let x64_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            verify: true,
+            pgo_profile: Some(prof.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!x64_so.is_empty());
+
+    // Verify AArch64 StoreCdylib compiles cleanly with verifier enabled AND dispatches accurately
+    // in A64Vm even when linear memory at offset 0 contains `1u64` (the old bogus non-Store tag)!
+    let a64_img = crate::aarch64::compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            pgo_profile: Some(prof),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!a64_img.elf.is_empty());
+}

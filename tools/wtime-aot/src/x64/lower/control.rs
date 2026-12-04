@@ -1561,7 +1561,61 @@ impl<'a> Lower<'a> {
                 let d = self.gp_write_reg(r);
                 let lbl_false = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
-                if ci.is_call_ref {
+                if self.layout.is_store {
+                    if ci.is_call_ref {
+                        self.asm.mov_rm(
+                            true,
+                            SCRATCH_GP1,
+                            Mem::base_disp(Gp::R15, OFF_STORE_FUNC_REFS),
+                        );
+                        self.asm.cmp_rm(
+                            true,
+                            SCRATCH_GP2,
+                            Mem::base_disp(SCRATCH_GP1, (expected_func as i32) * 8),
+                        );
+                        self.asm.setcc(Cond::E, d);
+                        self.asm.movzx_rr8(d, d);
+                        self.asm.jmp(lbl_done);
+                    } else {
+                        let tbl = ci.dyn_table_desc_off;
+                        self.asm.mov_rm(
+                            true,
+                            SCRATCH_GP1,
+                            Mem::base_disp(Gp::R15, OFF_STORE_TABLE_DESCS),
+                        );
+                        self.asm
+                            .mov_rm(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP1, tbl * 8));
+                        if ci.table_is64 {
+                            self.asm.mov_rm(false, d, Mem::base_disp(SCRATCH_GP1, 8));
+                            self.asm.cmp_rr(true, SCRATCH_GP2, d);
+                        } else {
+                            self.asm
+                                .cmp_rm(false, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 8));
+                        }
+                        self.asm.jcc(Cond::Ae, lbl_false);
+                        self.emit_speculation_barrier();
+                        self.asm
+                            .mov_rm(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP1, 0));
+                        self.asm.mov_rm(
+                            true,
+                            SCRATCH_GP2,
+                            Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 8, 0),
+                        );
+                        self.asm.mov_rm(
+                            true,
+                            SCRATCH_GP1,
+                            Mem::base_disp(Gp::R15, OFF_STORE_FUNC_REFS),
+                        );
+                        self.asm.cmp_rm(
+                            true,
+                            SCRATCH_GP2,
+                            Mem::base_disp(SCRATCH_GP1, (expected_func as i32) * 8),
+                        );
+                        self.asm.setcc(Cond::E, d);
+                        self.asm.movzx_rr8(d, d);
+                        self.asm.jmp(lbl_done);
+                    }
+                } else if ci.is_call_ref {
                     self.asm.mov_ri64(SCRATCH_GP1, u64::from(expected_func) + 1);
                     self.asm.cmp_rr(true, SCRATCH_GP2, SCRATCH_GP1);
                     self.asm.setcc(Cond::E, d);

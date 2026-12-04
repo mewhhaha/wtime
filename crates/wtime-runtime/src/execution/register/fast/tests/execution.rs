@@ -5911,3 +5911,111 @@ fn fast_register_shared_and_memory64_atomics_full_parity() {
         );
     }
 }
+
+#[test]
+fn fast_register_array_new_and_array_fill_do_not_clobber_computed_val_slot() {
+    // Regression test: when `val` is a computed `VVal::Slot` and `at`/`len` are `VVal::Imm32`,
+    // materializing `len` must use `len_v.slot_off` rather than overwriting `val_v.slot_off`
+    // (covering both 1-slot `i32` and 2-slot `v128` elements for `array.new` and `array.fill`).
+    let mut types = vec![
+        4, // 4 types:
+        0x5e, 0x7f, 1, // type 0: array (mut i32)
+        0x5e, 0x7b, 1, // type 1: array (mut v128)
+        0x60, 1, 0x7f, 1, 0x7e, // type 2: (i32) -> i64
+        0x60, 1, 0x7f, 1, 0x7e, // type 3: (i32) -> i64
+    ];
+    let _ = &mut types;
+    let mut funcs = vec![2, 2, 3];
+    let _ = &mut funcs;
+    let mut exps = vec![2];
+    exps.push(8);
+    exps.extend_from_slice(b"test_i32");
+    exps.extend_from_slice(&[0x00, 0]);
+    exps.push(9);
+    exps.extend_from_slice(b"test_v128");
+    exps.extend_from_slice(&[0x00, 1]);
+
+    // f0: test_i32(x) ->
+    //   a = array.new 0 (x * 7 + 3, 16)         // computed val + imm len
+    //   b = array.new_default 0 (16)
+    //   array.fill 0 (b, 0, x * 11 + 5, 16)     // imm at + computed val + imm len
+    //   return i64(a[0] + a[15] + b[0] + b[15])
+    let mut c0 = vec![
+        // a = array.new 0 (x * 7 + 3, 16)
+        0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a, 0x41, 16, 0xfb, 0x06, 0, 0x21, 1,
+        // b = array.new_default 0 (16)
+        0x41, 16, 0xfb, 0x07, 0, 0x21, 2, // array.fill 0 (b, 0, x * 11 + 5, 16)
+        0x20, 2, 0x41, 0, 0x20, 0, 0x41, 11, 0x6c, 0x41, 5, 0x6a, 0x41, 16, 0xfb, 0x10, 0,
+        // sum a[0] + a[15] + b[0] + b[15]
+        0x20, 1, 0x41, 0, 0xfb, 0x0b, 0, 0x20, 1, 0x41, 15, 0xfb, 0x0b, 0, 0x6a, 0x20, 2, 0x41, 0,
+        0xfb, 0x0b, 0, 0x6a, 0x20, 2, 0x41, 15, 0xfb, 0x0b, 0, 0x6a, 0xac,
+    ];
+    let mut b0 = vec![2, 1, 0x63, 0, 1, 0x63, 0];
+    b0.append(&mut c0);
+    b0.push(0x0b);
+    let mut enc0 = Vec::new();
+    leb_u32(&mut enc0, b0.len() as u32);
+    enc0.extend_from_slice(&b0);
+
+    // f1: test_v128(x) ->
+    //   a = array.new 1 (i32x4.splat(x * 3 + 1), 8)
+    //   b = array.new_default 1 (8)
+    //   array.fill 1 (b, 0, i32x4.splat(x * 5 + 2), 8)
+    //   return i64(lane0(a[7]) + lane3(b[7]))
+    let mut c1 = vec![
+        0x20, 0, 0x41, 3, 0x6c, 0x41, 1, 0x6a, 0xfd, 0x11, // i32x4.splat
+        0x41, 8, 0xfb, 0x06, 1, 0x21, 1, 0x41, 8, 0xfb, 0x07, 1, 0x21, 2, 0x20, 2, 0x41, 0, 0x20,
+        0, 0x41, 5, 0x6c, 0x41, 2, 0x6a, 0xfd, 0x11, // i32x4.splat
+        0x41, 8, 0xfb, 0x10, 1, 0x20, 1, 0x41, 7, 0xfb, 0x0b, 1, 0xfd, 0x1b,
+        0, // i32x4.extract_lane 0
+        0x20, 2, 0x41, 7, 0xfb, 0x0b, 1, 0xfd, 0x1b, 3, // i32x4.extract_lane 3
+        0x6a, 0xac,
+    ];
+    let mut b1 = vec![2, 1, 0x63, 1, 1, 0x63, 1];
+    b1.append(&mut c1);
+    b1.push(0x0b);
+    let mut enc1 = Vec::new();
+    leb_u32(&mut enc1, b1.len() as u32);
+    enc1.extend_from_slice(&b1);
+
+    let mut code = vec![2];
+    code.extend_from_slice(&enc0);
+    code.extend_from_slice(&enc1);
+    let wasm = wasm_mod(&[
+        sec(1, &types),
+        sec(3, &funcs),
+        sec(7, &exps),
+        sec(10, &code),
+    ]);
+
+    let run = |policy: ExecutionPolicy| {
+        let cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let External::Func(f0) = ins.export(&st, "test_i32").unwrap() else {
+            panic!();
+        };
+        let External::Func(f1) = ins.export(&st, "test_v128").unwrap() else {
+            panic!();
+        };
+        let r0 = st.invoke(f0, &[Value::I32(19)]).unwrap();
+        let r1 = st.invoke(f1, &[Value::I32(19)]).unwrap();
+        (r0, r1)
+    };
+    let dec = run(ExecutionPolicy::Decoded);
+    let reg = run(ExecutionPolicy::Register);
+    assert_eq!(dec, reg);
+    assert_eq!(
+        reg.0,
+        RunOutcome::Returned(vec![Value::I64(2 * (19 * 7 + 3) + 2 * (19 * 11 + 5))])
+    );
+    assert_eq!(
+        reg.1,
+        RunOutcome::Returned(vec![Value::I64((19 * 3 + 1) + (19 * 5 + 2))])
+    );
+}

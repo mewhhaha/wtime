@@ -4449,8 +4449,6 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 let fkind = gc_field_kind(storage, false);
                 let len_v = vstack.pop()?;
                 let val_v = vstack.pop()?;
-                let base_tmp = slot_top(&vstack);
-                let r_len = mat(len_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
                 let r_val = if val_v.ty == FastType::Ref {
                     let (VVal::Slot(s) | VVal::Local(s)) = val_v.src else {
                         return None;
@@ -4459,12 +4457,19 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 } else {
                     mat(
                         val_v.src,
-                        base_tmp + 1,
+                        val_v.slot_off,
                         &mut max_slots,
                         &mut ops,
                         &mut consts,
                     )
                 };
+                let r_len = mat(
+                    len_v.src,
+                    len_v.slot_off,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
                 let (dst, consumed, is_tee) =
                     try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
                 let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
@@ -4741,11 +4746,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
                     return None;
                 };
-                let base_tmp = slot_top(&vstack);
-                let r_at = mat(at_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
-                let r_len = mat(
-                    len_v.src,
-                    base_tmp + 1,
+                let r_at = mat(
+                    at_v.src,
+                    at_v.slot_off,
                     &mut max_slots,
                     &mut ops,
                     &mut consts,
@@ -4758,12 +4761,19 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 } else {
                     mat(
                         val_v.src,
-                        base_tmp + 2,
+                        val_v.slot_off,
                         &mut max_slots,
                         &mut ops,
                         &mut consts,
                     )
                 };
+                let r_len = mat(
+                    len_v.src,
+                    len_v.slot_off,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
                 let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
                 gc_alloc_args.push(GcAllocArg {
                     type_idx,

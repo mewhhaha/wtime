@@ -46,14 +46,17 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p wtime-cli
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
-          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+          cargo build --release --locked --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
+          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run
           if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run
           fi
       - name: Smoke test built binaries
         run: |
           ./target/release/wtime-cli --help >/dev/null
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
+          ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
+          ./tools/wtime-component-host/target/release/wtime-run --version >/dev/null
       - name: Package tarballs and checksums
         run: |
           set -euo pipefail
@@ -69,12 +72,16 @@ jobs:
           cp tools/wtime-aot/target/release/wtime-aot LICENSE-MIT LICENSE-APACHE tools/wtime-aot/README.md "stage/wtime-aot/"
           tar -C "stage/wtime-aot" -czf "dist/wtime-aot-${TAG}-${TARGET}.tar.gz" wtime-aot LICENSE-MIT LICENSE-APACHE README.md
 
+          mkdir -p "stage/wtime-run"
+          cp tools/wtime-component-host/target/release/wtime-run LICENSE-MIT LICENSE-APACHE tools/wtime-component-host/README.md "stage/wtime-run/"
+          tar -C "stage/wtime-run" -czf "dist/wtime-run-${TAG}-${TARGET}.tar.gz" wtime-run LICENSE-MIT LICENSE-APACHE README.md
+
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             else
-              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             fi
           )
       - uses: actions/upload-artifact@v4
@@ -107,6 +114,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test built Windows binaries
         shell: pwsh
         run: |
@@ -114,6 +123,10 @@ jobs:
           .\target\release\wtime-cli.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-aot\target\release\wtime-aot.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-component-host\target\release\wtime-run.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package zip archives and checksums
         shell: pwsh
@@ -123,17 +136,21 @@ jobs:
           $target = "x86_64-pc-windows-msvc"
           $cliArchive = "wtime-cli-$tag-$target.zip"
           $aotArchive = "wtime-aot-$tag-$target.zip"
-          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot | Out-Null
+          $runArchive = "wtime-run-$tag-$target.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run | Out-Null
           Copy-Item target\release\wtime-cli.exe, LICENSE-MIT, LICENSE-APACHE, README.md -Destination stage\wtime-cli\
           Compress-Archive -Path stage\wtime-cli\wtime-cli.exe, stage\wtime-cli\LICENSE-MIT, stage\wtime-cli\LICENSE-APACHE, stage\wtime-cli\README.md -DestinationPath "dist\$cliArchive" -Force
           Copy-Item tools\wtime-aot\target\release\wtime-aot.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-aot\README.md -Destination stage\wtime-aot\
           Compress-Archive -Path stage\wtime-aot\wtime-aot.exe, stage\wtime-aot\LICENSE-MIT, stage\wtime-aot\LICENSE-APACHE, stage\wtime-aot\README.md -DestinationPath "dist\$aotArchive" -Force
+          Copy-Item tools\wtime-component-host\target\release\wtime-run.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-component-host\README.md -Destination stage\wtime-run\
+          Compress-Archive -Path stage\wtime-run\wtime-run.exe, stage\wtime-run\LICENSE-MIT, stage\wtime-run\LICENSE-APACHE, stage\wtime-run\README.md -DestinationPath "dist\$runArchive" -Force
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cliArchive").Hash.ToLowerInvariant()
           $aotHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$aotArchive").Hash.ToLowerInvariant()
+          $runHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$runArchive").Hash.ToLowerInvariant()
           $distDir = (Resolve-Path dist).Path
           [System.IO.File]::WriteAllText(
             (Join-Path $distDir "SHA256SUMS-$target.txt"),
-            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n",
+            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n",
             (New-Object System.Text.UTF8Encoding($false))
           )
       - uses: actions/upload-artifact@v4
@@ -165,6 +182,7 @@ jobs:
             cd dist
             cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
             rm -f SHA256SUMS-*.txt
+            test "$(wc -l < SHA256SUMS.txt)" -eq 12
             sha256sum -c SHA256SUMS.txt
           )
           if gh release view "${TAG}" >/dev/null 2>&1; then

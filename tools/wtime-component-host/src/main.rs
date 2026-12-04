@@ -63,7 +63,8 @@ Usage:
   wtime-run serve [SERVE OPTIONS] <component.wasm>
 
 Run a WebAssembly binary natively via wtime-aot-host with an OS handle-relative
-confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS).
+confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS,
+handle-anchored Win32 on Windows).
 
 Automatically detects the binary format from its 8-byte header:
   - Core Wasm (\\0asm\\x01\\x00\\x00\\x00)      -> WASI Preview 1 (_start)

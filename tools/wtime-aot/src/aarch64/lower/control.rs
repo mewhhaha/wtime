@@ -1578,7 +1578,78 @@ impl<'a> LowerA64<'a> {
                 let d = self.gp_write_reg(r);
                 let lbl_false = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
-                if ci.is_call_ref {
+                if self.layout.is_store {
+                    if ci.is_call_ref {
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_FUNC_REFS,
+                            SGP3,
+                        );
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            SGP1,
+                            (expected_func as i32) * 8,
+                            SGP3,
+                        );
+                        self.asm.cmp_r(true, SGP2, SGP1);
+                        self.asm.cset(false, d, Cond::Eq);
+                        self.asm.b(lbl_done);
+                    } else {
+                        let tbl = ci.dyn_table_desc_off;
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_TABLE_DESCS,
+                            SGP3,
+                        );
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            SGP1,
+                            tbl * 8,
+                            SGP3,
+                        );
+                        self.asm.ldr_uimm(false, SGP3, SGP1, 8);
+                        self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+                        self.asm.b_cond(Cond::Hs, lbl_false);
+                        self.emit_speculation_barrier();
+                        self.asm.ldr_uimm(true, SGP1, SGP1, 0);
+                        self.asm.ldr_reg_scaled(true, SGP2, SGP1, SGP2, true);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_FUNC_REFS,
+                            SGP3,
+                        );
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            SGP1,
+                            (expected_func as i32) * 8,
+                            SGP3,
+                        );
+                        self.asm.cmp_r(true, SGP2, SGP1);
+                        self.asm.cset(false, d, Cond::Eq);
+                        self.asm.b(lbl_done);
+                    }
+                } else if ci.is_call_ref {
                     self.asm.mov_imm64(SGP1, u64::from(expected_func) + 1);
                     self.asm.cmp_r(true, SGP2, SGP1);
                     self.asm.cset(false, d, Cond::Eq);
