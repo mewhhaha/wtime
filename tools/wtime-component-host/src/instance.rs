@@ -81,6 +81,79 @@ fn compile_decoded_tree(engine: &Engine, decoded: &DecodedComponent) -> Result<C
     })
 }
 
+pub(crate) fn collect_compiled_modules_dfs<'a>(
+    compiled: &'a CompiledComponent,
+    out: &mut Vec<([u8; 32], &'a Module)>,
+) -> Result<()> {
+    let mut mod_idx = 0usize;
+    let mut nested_idx = 0usize;
+    for section in &compiled.decoded.sections {
+        match section {
+            DecodedSection::CoreModule(bytes) => {
+                let module = compiled.core_modules.get(mod_idx).ok_or_else(|| {
+                    Error::msg(
+                        "internal error: compiled core module count mismatch during serialization",
+                    )
+                })?;
+                let digest = wtime_aot_host::bundle::sha256_digest(bytes);
+                out.push((digest, module));
+                mod_idx += 1;
+            }
+            DecodedSection::Component(_) => {
+                let nested = compiled.nested_components.get(nested_idx).ok_or_else(|| {
+                    Error::msg(
+                        "internal error: nested component count mismatch during serialization",
+                    )
+                })?;
+                collect_compiled_modules_dfs(nested, out)?;
+                nested_idx += 1;
+            }
+            _ => {}
+        }
+    }
+    if mod_idx != compiled.core_modules.len() || nested_idx != compiled.nested_components.len() {
+        return Err(Error::msg(
+            "internal error: trailing compiled artifacts during component serialization",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn reconstruct_compiled_tree_dfs(
+    decoded: &DecodedComponent,
+    modules: &mut std::vec::IntoIter<([u8; 32], Module)>,
+) -> Result<CompiledComponent> {
+    let mut core_modules = Vec::new();
+    let mut nested_components = Vec::new();
+    for section in &decoded.sections {
+        match section {
+            DecodedSection::CoreModule(bytes) => {
+                let (recorded_sha, module) = modules.next().ok_or_else(|| {
+                    Error::msg(
+                        "precompiled component bundle has fewer core modules than component binary",
+                    )
+                })?;
+                let expected_sha = wtime_aot_host::bundle::sha256_digest(bytes);
+                if recorded_sha != expected_sha {
+                    return Err(Error::msg(
+                        "precompiled component bundle core module SHA-256 mismatch against embedded Wasm binary",
+                    ));
+                }
+                core_modules.push(module);
+            }
+            DecodedSection::Component(nested) => {
+                nested_components.push(reconstruct_compiled_tree_dfs(nested, modules)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(CompiledComponent {
+        decoded: decoded.clone(),
+        core_modules,
+        nested_components,
+    })
+}
+
 /// A decoded, validated, and natively AOT-compiled WebAssembly Component ready for instantiation.
 ///
 /// Embedded core WebAssembly modules are compiled once via [`wtime_aot_host::Module::new`], so a
@@ -89,6 +162,7 @@ fn compile_decoded_tree(engine: &Engine, decoded: &DecodedComponent) -> Result<C
 #[derive(Clone)]
 pub struct NativeComponent {
     engine: Engine,
+    raw_bytes: Arc<[u8]>,
     component: Component,
     compiled: Arc<CompiledComponent>,
 }
@@ -126,9 +200,32 @@ impl NativeComponent {
         let compiled = Arc::new(compile_decoded_tree(engine, component.decoded())?);
         Ok(Self {
             engine: engine.clone(),
+            raw_bytes: Arc::from(bytes),
             component,
             compiled,
         })
+    }
+
+    pub(crate) fn from_precompiled_parts(
+        engine: Engine,
+        raw_bytes: Arc<[u8]>,
+        component: Component,
+        compiled: Arc<CompiledComponent>,
+    ) -> Self {
+        Self {
+            engine,
+            raw_bytes,
+            component,
+            compiled,
+        }
+    }
+
+    pub(crate) fn raw_bytes(&self) -> &[u8] {
+        &self.raw_bytes
+    }
+
+    pub(crate) fn compiled(&self) -> &CompiledComponent {
+        &self.compiled
     }
 
     /// Returns the [`Engine`] that compiled this component's native core modules.

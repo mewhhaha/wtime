@@ -1,13 +1,13 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{Arc, Barrier};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Instant;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use wtime_aot_host::{CiSiteProfile, OptLevel, PgoProfile, Trap, pgo_module_hash_lo};
 use wtime_aot_host::{Config, Engine, Instance, Module, Store};
 
@@ -50,15 +50,28 @@ impl Drop for TempDir {
             }
         }
         #[cfg(not(unix))]
-        if let Ok(rd) = std::fs::read_dir(&self.path) {
-            for ent in rd.flatten() {
-                if let Ok(meta) = ent.metadata() {
+        {
+            fn clear_readonly_recursive(path: &Path) {
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return;
+                };
+                if meta.file_type().is_symlink() {
+                    return;
+                }
+                if meta.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(path) {
+                        for ent in rd.flatten() {
+                            clear_readonly_recursive(&ent.path());
+                        }
+                    }
+                } else {
                     let mut p = meta.permissions();
                     #[allow(clippy::permissions_set_readonly_false)]
                     p.set_readonly(false);
-                    let _ = std::fs::set_permissions(ent.path(), p);
+                    let _ = std::fs::set_permissions(path, p);
                 }
             }
+            clear_readonly_recursive(&self.path);
         }
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -104,7 +117,7 @@ fn eval_run(engine: &Engine, module: &Module, input: i32) -> i32 {
     f.call(&mut store, input).unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn artifact_cache_cold_miss_warm_hit_parity_permissions_and_speedup() {
     let root = TempDir::new("cold-warm");
@@ -152,6 +165,16 @@ fn artifact_cache_cold_miss_warm_hit_parity_permissions_and_speedup() {
             "published .wtaot artifact must be read-only (0o444)"
         );
     }
+    #[cfg(windows)]
+    {
+        assert!(
+            std::fs::symlink_metadata(&files[0])
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "published Windows .wtaot artifact must be read-only"
+        );
+    }
 
     // Warm hit on a fresh Engine with the same config!
     let engine2 = Engine::new(&cfg).unwrap();
@@ -168,7 +191,7 @@ fn artifact_cache_cold_miss_warm_hit_parity_permissions_and_speedup() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn artifact_cache_isolates_engine_config_changes() {
     let root = TempDir::new("config-isolation");
@@ -262,7 +285,7 @@ fn artifact_cache_isolates_engine_config_changes() {
     assert_eq!(list_wtaot_files(&cache_dir).len(), 8);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn artifact_cache_rejects_corrupt_tampered_entries_and_recovers() {
     let root = TempDir::new("corrupt-recovery");
@@ -418,7 +441,7 @@ fn artifact_cache_rejects_symlinks_on_unix() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn artifact_cache_isolates_distinct_wtpgo2_profiles() {
     let root = TempDir::new("wtpgo2-isolation");
@@ -488,7 +511,7 @@ fn artifact_cache_isolates_distinct_wtpgo2_profiles() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn artifact_cache_is_cleanly_bypassed_on_non_unix() {
     let root = TempDir::new("non-unix-bypass");
@@ -507,7 +530,7 @@ fn artifact_cache_is_cleanly_bypassed_on_non_unix() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn artifact_cache_concurrent_multithreaded_compilation() {
     let root = TempDir::new("concurrent");

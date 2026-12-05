@@ -1,8 +1,8 @@
-//! Raw Win32 `kernel32` virtual-memory, stack-limit, mitigation-policy, and Vectored Exception
-//! Handling bindings.
+//! Raw Win32 `kernel32`, `advapi32`, and `ntdll` virtual-memory, stack-limit, mitigation-policy,
+//! Vectored Exception Handling, and hardened artifact-cache security/file-I/O bindings.
 //!
-//! Zero external dependencies: declares only the minimal `#[link(name = "kernel32")]` FFI
-//! surface required by `wtime-aot-host` on Windows x86-64.
+//! Zero external dependencies: declares only the minimal Win32/NT FFI surface required by
+//! `wtime-aot-host` on Windows.
 
 /// `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY::EnableUserShadowStack` (bit 0).
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
@@ -11,6 +11,204 @@ const ENABLE_USER_SHADOW_STACK_BIT: u32 = 1 << 0;
 /// `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY::EnableUserShadowStackStrictMode` (bit 4).
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 const ENABLE_USER_SHADOW_STACK_STRICT_MODE_BIT: u32 = 1 << 4;
+
+/// Win32 `FILE_ATTRIBUTE_READONLY`.
+pub(crate) const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+/// Win32 `FILE_ATTRIBUTE_DIRECTORY`.
+pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+/// Win32 `FILE_ATTRIBUTE_NORMAL`.
+#[cfg(windows)]
+pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+/// Win32 `FILE_ATTRIBUTE_REPARSE_POINT`.
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+/// Win32 `INHERIT_ONLY_ACE` flag in `ACE_HEADER.AceFlags`.
+pub(crate) const INHERIT_ONLY_ACE: u8 = 0x08;
+
+/// Platform-independent summary of a single Windows DACL Access Control Entry (ACE), enabling
+/// deterministic unit testing of the cache ACL policy on both Unix and Windows hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AceSummary {
+    /// `ACCESS_ALLOWED_ACE_TYPE` (`0x00`).
+    AccessAllowed {
+        flags: u8,
+        mask: u32,
+        is_owner_sid: bool,
+    },
+    /// `ACCESS_DENIED_ACE_TYPE` (`0x01`).
+    AccessDenied {
+        flags: u8,
+        mask: u32,
+        is_owner_sid: bool,
+    },
+    /// Any object, callback, compound, or unrecognized ACE type (fails closed).
+    Other { ace_type: u8 },
+}
+
+/// Evaluates whether a Windows DACL enforces strict owner-only access (Windows equivalent of Unix
+/// `0o700` private cache directories / owner-only cache artifacts).
+///
+/// Fails closed if:
+/// - the DACL is missing or NULL (world-accessible to `Everyone`),
+/// - `require_protected` is `true` and `SE_DACL_PROTECTED` is not set (allowing parent ACL
+///   inheritance),
+/// - the DACL is empty,
+/// - any `ACCESS_ALLOWED` ACE targets a SID other than the current user owner SID (including
+///   inherit-only ACEs that would grant access to newly created child files),
+/// - any `ACCESS_DENIED` or non-standard (`Other`) ACE is present, or
+/// - the owner SID lacks an effective (non-`INHERIT_ONLY_ACE`) non-zero access mask.
+pub(crate) fn evaluate_private_dacl(
+    dacl_present: bool,
+    dacl_protected: bool,
+    aces: &[AceSummary],
+    require_protected: bool,
+) -> bool {
+    if !dacl_present || (require_protected && !dacl_protected) || aces.is_empty() {
+        return false;
+    }
+    let mut owner_has_effective_allow = false;
+    for &ace in aces {
+        match ace {
+            AceSummary::AccessAllowed {
+                flags,
+                mask,
+                is_owner_sid,
+            } => {
+                if !is_owner_sid {
+                    return false;
+                }
+                if (flags & INHERIT_ONLY_ACE) == 0 && mask != 0 {
+                    owner_has_effective_allow = true;
+                }
+            }
+            AceSummary::AccessDenied { .. } | AceSummary::Other { .. } => {
+                return false;
+            }
+        }
+    }
+    owner_has_effective_allow
+}
+
+/// Validates handle-queried Windows file metadata for a cached `.wtaot` artifact:
+/// must be a regular non-reparse file with link count 1 and size within `[min_size, max_size]`.
+pub(crate) const fn evaluate_windows_file_metadata(
+    attrs: u32,
+    num_links: u32,
+    size: u64,
+    min_size: u64,
+    max_size: u64,
+) -> bool {
+    (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+        && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && num_links == 1
+        && size >= min_size
+        && size <= max_size
+}
+
+/// Validates a single relative leaf filename passed to handle-anchored `NtCreateFile` /
+/// `NtSetInformationFile` inside the cache directory.
+pub(crate) fn validate_windows_leaf_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    !name
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'/' | b':'))
+}
+
+#[inline]
+const fn is_win_sep(u: u16) -> bool {
+    u == b'\\' as u16 || u == b'/' as u16
+}
+
+#[inline]
+const fn is_ascii_alpha_u16(u: u16) -> bool {
+    (u >= b'A' as u16 && u <= b'Z' as u16) || (u >= b'a' as u16 && u <= b'z' as u16)
+}
+
+/// Normalizes a Windows cache directory UTF-16 path by rejecting empty/NUL inputs and stripping
+/// trailing `\` / `/` separators and terminal `\.` / `/.` components while preserving drive roots
+/// (`C:\`), extended-length drive roots (`\\?\C:\`), UNC share roots (`\\server\share\`), and
+/// standalone `.` or `\`.
+///
+/// This prevents trailing-slash and terminal-dot aliases (e.g. `C:\tmp\junction\` or
+/// `C:\tmp\junction\.`) from bypassing `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub(crate) fn normalize_windows_cache_dir_units(
+    units: &[u16],
+) -> std::result::Result<Vec<u16>, &'static str> {
+    if units.is_empty() {
+        return Err("artifact cache directory path must not be empty");
+    }
+    if units.contains(&0) {
+        return Err("artifact cache directory path contains NUL character");
+    }
+
+    let min_len = if units.len() >= 7
+        && is_win_sep(units[0])
+        && is_win_sep(units[1])
+        && (units[2] == b'?' as u16 || units[2] == b'.' as u16)
+        && is_win_sep(units[3])
+        && is_ascii_alpha_u16(units[4])
+        && units[5] == b':' as u16
+        && is_win_sep(units[6])
+    {
+        // Extended-length or device drive root (`\\?\C:\` or `\\.\C:\`).
+        7
+    } else if units.len() >= 3
+        && is_ascii_alpha_u16(units[0])
+        && units[1] == b':' as u16
+        && is_win_sep(units[2])
+    {
+        // Standard drive root (`C:\` or `C:/`).
+        3
+    } else if units.len() >= 2
+        && is_win_sep(units[0])
+        && is_win_sep(units[1])
+        && !(units.len() >= 4
+            && (units[2] == b'?' as u16 || units[2] == b'.' as u16)
+            && is_win_sep(units[3]))
+    {
+        // UNC root (`\\server\share\`).
+        let mut i = 2;
+        while i < units.len() && !is_win_sep(units[i]) {
+            i += 1;
+        }
+        if i < units.len() && is_win_sep(units[i]) {
+            i += 1;
+            while i < units.len() && !is_win_sep(units[i]) {
+                i += 1;
+            }
+            if i < units.len() && is_win_sep(units[i]) {
+                i + 1
+            } else {
+                units.len()
+            }
+        } else {
+            units.len()
+        }
+    } else {
+        1
+    };
+
+    let mut cur = units;
+    loop {
+        let prev_len = cur.len();
+        while cur.len() > min_len && is_win_sep(cur[cur.len() - 1]) {
+            cur = &cur[..cur.len() - 1];
+        }
+        if cur.len() >= 2 && cur[cur.len() - 1] == b'.' as u16 && is_win_sep(cur[cur.len() - 2]) {
+            if cur.len() - 2 >= min_len {
+                cur = &cur[..cur.len() - 2];
+            } else if cur.len() - 1 == min_len {
+                cur = &cur[..min_len];
+            }
+        }
+        if cur.len() == prev_len {
+            break;
+        }
+    }
+
+    Ok(cur.to_vec())
+}
 
 /// Parses `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY.Flags` and returns `true` when
 /// hardware-enforced CET user-mode shadow stacks are active (`EnableUserShadowStack == 1`).
@@ -256,8 +454,57 @@ mod imp {
 
         pub(crate) fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
 
-        #[cfg(target_arch = "x86_64")]
         pub(crate) fn GetCurrentProcess() -> *mut c_void;
+
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+
+        fn GetLastError() -> u32;
+
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> i32;
+
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+
+        fn ReOpenFile(
+            h_original_file: *mut c_void,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            dw_flags_and_attributes: u32,
+        ) -> *mut c_void;
+
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+
+        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+
+        fn SetFileInformationByHandle(
+            h_file: *mut c_void,
+            file_information_class: i32,
+            lp_file_information: *const c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
 
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn GetProcessMitigationPolicy(
@@ -520,11 +767,1136 @@ mod imp {
             let _ = FlushInstructionCache(current_process, addr, len);
         }
     }
+
+    // =========================================================================
+    // Hardened Artifact Cache Security, Reparse-Safe Open, and Atomic Publish
+    // =========================================================================
+
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_REVISION: u32 = 2;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const OBJECT_INHERIT_ACE: u32 = 0x0000_0001;
+    const CONTAINER_INHERIT_ACE: u32 = 0x0000_0002;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+    const DELETE: u32 = 0x0001_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_OPEN: u32 = 0x0000_0001;
+    const FILE_CREATE: u32 = 0x0000_0002;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
+    const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
+
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+
+    const NT_FILE_RENAME_INFORMATION: u32 = 10;
+    const NT_FILE_RENAME_INFORMATION_EX: u32 = 65;
+
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
+
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
+    const STATUS_INVALID_HANDLE: i32 = 0xC000_0008_u32 as i32;
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+    const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
+    const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
+    const STATUS_NAME_TOO_LONG: i32 = 0xC000_0106_u32 as i32;
+
+    pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub(crate) const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_INVALID_FUNCTION: u32 = 1;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<SecurityAttributes>() == 24);
+        assert!(offset_of!(SecurityAttributes, lp_security_descriptor) == 8);
+    };
+
+    #[repr(C)]
+    struct SecurityDescriptor {
+        revision: u8,
+        sbz1: u8,
+        control: u16,
+        owner: *mut c_void,
+        group: *mut c_void,
+        sacl: *mut Acl,
+        dacl: *mut Acl,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<SecurityDescriptor>() == 40);
+        assert!(offset_of!(SecurityDescriptor, dacl) == 32);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Acl {
+        acl_revision: u8,
+        sbz1: u8,
+        acl_size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+
+    const _: () = {
+        assert!(size_of::<Acl>() == 8);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<AclSizeInformation>() == 12);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    const _: () = {
+        assert!(size_of::<AceHeader>() == 4);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<AccessAllowedAce>() == 12);
+        assert!(offset_of!(AccessAllowedAce, sid_start) == 8);
+    };
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<TokenUser>() == 16);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct ByHandleFileInformation {
+        pub(crate) dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        pub(crate) n_file_size_high: u32,
+        pub(crate) n_file_size_low: u32,
+        pub(crate) n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<ByHandleFileInformation>() == 52);
+        assert!(offset_of!(ByHandleFileInformation, n_number_of_links) == 40);
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+        _pad: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<FileBasicInfo>() == 40);
+        assert!(offset_of!(FileBasicInfo, file_attributes) == 32);
+    };
+
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
+
+    const _: () = {
+        assert!(size_of::<FileDispositionInfo>() == 1);
+    };
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<FileDispositionInfoEx>() == 4);
+    };
+
+    #[repr(C)]
+    struct FileRenameInfoHeader {
+        flags_or_replace: u32,
+        root_directory: *mut c_void,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<FileRenameInfoHeader>() == 24);
+        assert!(offset_of!(FileRenameInfoHeader, root_directory) == 8);
+        assert!(offset_of!(FileRenameInfoHeader, file_name_length) == 16);
+        assert!(offset_of!(FileRenameInfoHeader, file_name) == 20);
+    };
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<UnicodeString>() == 16);
+        assert!(offset_of!(UnicodeString, buffer) == 8);
+    };
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<ObjectAttributes>() == 48);
+        assert!(offset_of!(ObjectAttributes, root_directory) == 8);
+        assert!(offset_of!(ObjectAttributes, object_name) == 16);
+        assert!(offset_of!(ObjectAttributes, security_descriptor) == 32);
+    };
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<IoStatusBlock>() == 16);
+    };
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+
+        fn IsValidSid(p_sid: *const c_void) -> i32;
+        fn GetLengthSid(p_sid: *const c_void) -> u32;
+        fn CopySid(
+            n_destination_sid_length: u32,
+            p_destination_sid: *mut c_void,
+            p_source_sid: *const c_void,
+        ) -> i32;
+        fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> i32;
+
+        fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut c_void,
+            dw_revision: u32,
+        ) -> i32;
+
+        fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            b_dacl_present: i32,
+            p_dacl: *const Acl,
+            b_dacl_defaulted: i32,
+        ) -> i32;
+
+        fn SetSecurityDescriptorControl(
+            p_security_descriptor: *mut c_void,
+            control_bits_of_interest: u16,
+            control_bits_to_set: u16,
+        ) -> i32;
+
+        fn GetSecurityDescriptorControl(
+            p_security_descriptor: *const c_void,
+            p_control: *mut u16,
+            lpdw_revision: *mut u32,
+        ) -> i32;
+
+        fn InitializeAcl(p_acl: *mut Acl, n_acl_length: u32, dw_acl_revision: u32) -> i32;
+
+        fn AddAccessAllowedAceEx(
+            p_acl: *mut Acl,
+            dw_ace_revision: u32,
+            ace_flags: u32,
+            access_mask: u32,
+            p_sid: *const c_void,
+        ) -> i32;
+
+        fn GetAclInformation(
+            p_acl: *const Acl,
+            p_acl_information: *mut c_void,
+            n_acl_information_length: u32,
+            dw_acl_information_class: u32,
+        ) -> i32;
+
+        fn GetAce(p_acl: *const Acl, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut Acl,
+            pp_sacl: *mut *mut Acl,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *const c_void,
+            psid_group: *const c_void,
+            p_dacl: *const Acl,
+            p_sacl: *const Acl,
+        ) -> u32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut *mut c_void,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+
+        fn NtSetInformationFile(
+            file_handle: *mut c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *const c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    /// Owned Win32 `HANDLE` closed via `CloseHandle` on drop.
+    pub(crate) struct WinHandle(*mut c_void);
+
+    impl WinHandle {
+        #[inline]
+        pub(crate) fn raw(&self) -> *mut c_void {
+            self.0
+        }
+
+        #[inline]
+        pub(crate) fn into_raw(self) -> *mut c_void {
+            let raw = self.0;
+            std::mem::forget(self);
+            raw
+        }
+    }
+
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned Win32 kernel handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for Win32 `LocalAlloc` buffers returned by `GetSecurityInfo`.
+    struct LocalAllocGuard(*mut c_void);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo` with `LocalAlloc`.
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    /// Owned 4-byte-aligned copy of a validated Windows Security Identifier (`SID`).
+    pub(crate) struct OwnedSid {
+        buf: Vec<u32>,
+    }
+
+    impl OwnedSid {
+        #[inline]
+        pub(crate) fn as_ptr(&self) -> *const c_void {
+            self.buf.as_ptr().cast::<c_void>()
+        }
+    }
+
+    /// Owned 4-byte-aligned Windows `ACL` containing a single owner-only `ACCESS_ALLOWED_ACE`.
+    struct OwnerOnlyAcl {
+        buf: Vec<u32>,
+    }
+
+    impl OwnerOnlyAcl {
+        fn new(user_sid: &OwnedSid, access_mask: u32, ace_flags: u32) -> std::io::Result<Self> {
+            // SAFETY: `user_sid` was validated by `IsValidSid` and copied via `CopySid`.
+            let sid_len = unsafe { GetLengthSid(user_sid.as_ptr()) } as usize;
+            let raw_size = size_of::<Acl>()
+                .checked_add(size_of::<AccessAllowedAce>() - size_of::<u32>())
+                .and_then(|v| v.checked_add(sid_len))
+                .ok_or_else(|| std::io::Error::other("ACL size overflow"))?;
+            let acl_size = (raw_size + 3) & !3;
+            let acl_size_u32 = u32::try_from(acl_size)
+                .map_err(|_| std::io::Error::other("ACL size exceeds u32"))?;
+            let mut buf = vec![0u32; acl_size / 4];
+            let acl_ptr = buf.as_mut_ptr().cast::<Acl>();
+            // SAFETY: `buf` is 4-byte aligned and `acl_size_u32` bytes long.
+            if unsafe { InitializeAcl(acl_ptr, acl_size_u32, ACL_REVISION) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `acl_ptr` is an initialized ACL sized for this single ACE + `user_sid`.
+            if unsafe {
+                AddAccessAllowedAceEx(
+                    acl_ptr,
+                    ACL_REVISION,
+                    ace_flags,
+                    access_mask,
+                    user_sid.as_ptr(),
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { buf })
+        }
+
+        #[inline]
+        fn as_ptr(&self) -> *const Acl {
+            self.buf.as_ptr().cast::<Acl>()
+        }
+    }
+
+    fn init_protected_owner_sd(
+        sd: &mut SecurityDescriptor,
+        acl: &OwnerOnlyAcl,
+    ) -> std::io::Result<()> {
+        let sd_ptr = std::ptr::from_mut(sd).cast::<c_void>();
+        // SAFETY: `sd` is a valid aligned `SecurityDescriptor`.
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `sd_ptr` is initialized and `acl` outlives the descriptor use.
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `sd_ptr` is initialized; `SE_DACL_PROTECTED` blocks parent ACE inheritance.
+        if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Queries the current process access token's user SID (`TokenUser`).
+    pub(crate) fn current_process_user_sid() -> std::io::Result<OwnedSid> {
+        let mut raw_token: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if raw_token.is_null() || raw_token == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::other(
+                "OpenProcessToken returned invalid handle",
+            ));
+        }
+        let token = WinHandle(raw_token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: probing required buffer size with NULL buffer is documented Win32 usage.
+        unsafe {
+            let _ = GetTokenInformation(
+                token.raw(),
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        let min_len = size_of::<TokenUser>() as u32;
+        if needed < min_len {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let mut returned: u32 = 0;
+        // SAFETY: `buf` is pointer-aligned and at least `needed` bytes long.
+        if unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `GetTokenInformation(TokenUser)` populated a `TokenUser` at the start of `buf`.
+        let tu = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        if tu.user.sid.is_null() || unsafe { IsValidSid(tu.user.sid) } == 0 {
+            return Err(std::io::Error::other(
+                "current process TokenUser SID is invalid",
+            ));
+        }
+        // SAFETY: `tu.user.sid` was validated by `IsValidSid`.
+        let sid_len = unsafe { GetLengthSid(tu.user.sid) };
+        if sid_len < 8 {
+            return Err(std::io::Error::other(
+                "current process TokenUser SID length too small",
+            ));
+        }
+        let mut sid_buf = vec![0u32; (sid_len as usize).div_ceil(4)];
+        // SAFETY: `sid_buf` is 4-byte aligned and at least `sid_len` bytes long.
+        if unsafe { CopySid(sid_len, sid_buf.as_mut_ptr().cast::<c_void>(), tu.user.sid) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(OwnedSid { buf: sid_buf })
+    }
+
+    /// Creates a new directory with an explicit `SE_DACL_PROTECTED` owner-only DACL granting
+    /// `FILE_ALL_ACCESS` (with `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`) strictly to
+    /// `user_sid`.
+    pub(crate) fn create_private_dir_wide(
+        wide_nul: &[u16],
+        user_sid: &OwnedSid,
+    ) -> std::io::Result<()> {
+        let acl = OwnerOnlyAcl::new(
+            user_sid,
+            FILE_ALL_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )?;
+        let mut sd: SecurityDescriptor = unsafe { std::mem::zeroed() };
+        init_protected_owner_sd(&mut sd, &acl)?;
+        let sa = SecurityAttributes {
+            n_length: size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::addr_of_mut!(sd).cast::<c_void>(),
+            b_inherit_handle: 0,
+        };
+        // SAFETY: `wide_nul` is NUL-terminated UTF-16 and `sa` points to live `sd`/`acl`.
+        if unsafe { CreateDirectoryW(wide_nul.as_ptr(), &sa) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Opens an existing directory without following a terminal reparse point.
+    pub(crate) fn open_existing_dir_no_reparse(wide_nul: &[u16]) -> std::io::Result<WinHandle> {
+        // SAFETY: `wide_nul` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents
+        // silently traversing a leaf symlink/junction.
+        let raw = unsafe {
+            CreateFileW(
+                wide_nul.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(WinHandle(raw))
+    }
+
+    /// Queries `BY_HANDLE_FILE_INFORMATION` on an open handle.
+    pub(crate) fn get_handle_file_info(
+        handle: *mut c_void,
+    ) -> std::io::Result<ByHandleFileInformation> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `handle` is open and `info` is valid for writes.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    /// Result of inspecting an open handle's owner SID and DACL against the private owner-only
+    /// security policy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum HandleSecurityStatus {
+        Hardened,
+        NeedsDaclHardening,
+        WrongOwner,
+    }
+
+    /// Inspects an open file/directory handle's Owner SID and DACL via `GetSecurityInfo`.
+    pub(crate) fn inspect_handle_security(
+        handle: *mut c_void,
+        expected_owner: &OwnedSid,
+        require_protected: bool,
+    ) -> std::io::Result<HandleSecurityStatus> {
+        let mut owner_sid: *mut c_void = std::ptr::null_mut();
+        let mut dacl_ptr: *mut Acl = std::ptr::null_mut();
+        let mut sd_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `handle` is open with `READ_CONTROL`; `sd_ptr` is freed by `LocalAllocGuard`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                &mut dacl_ptr,
+                std::ptr::null_mut(),
+                &mut sd_ptr,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let _sd_guard = LocalAllocGuard(sd_ptr);
+
+        if owner_sid.is_null()
+            || unsafe { IsValidSid(owner_sid) } == 0
+            || unsafe { EqualSid(owner_sid, expected_owner.as_ptr()) } == 0
+        {
+            return Ok(HandleSecurityStatus::WrongOwner);
+        }
+
+        let mut control: u16 = 0;
+        let mut rev: u32 = 0;
+        // SAFETY: `sd_ptr` is the valid self-relative descriptor returned by `GetSecurityInfo`.
+        if unsafe { GetSecurityDescriptorControl(sd_ptr, &mut control, &mut rev) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dacl_present = (control & SE_DACL_PRESENT) != 0 && !dacl_ptr.is_null();
+        let dacl_protected = (control & SE_DACL_PROTECTED) != 0;
+        if !dacl_present {
+            return Ok(HandleSecurityStatus::NeedsDaclHardening);
+        }
+
+        let mut acl_info = AclSizeInformation::default();
+        // SAFETY: `dacl_ptr` is a valid non-null ACL inside `sd_ptr`.
+        if unsafe {
+            GetAclInformation(
+                dacl_ptr,
+                std::ptr::addr_of_mut!(acl_info).cast::<c_void>(),
+                size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let mut aces = Vec::with_capacity(acl_info.ace_count as usize);
+        for i in 0..acl_info.ace_count {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `i < acl_info.ace_count` for valid `dacl_ptr`.
+            if unsafe { GetAce(dacl_ptr, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: every ACE begins with `AceHeader`.
+            let hdr = unsafe { *(ace_ptr.cast::<AceHeader>()) };
+            match hdr.ace_type {
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if usize::from(hdr.ace_size) < size_of::<AccessAllowedAce>() {
+                        aces.push(super::AceSummary::Other {
+                            ace_type: hdr.ace_type,
+                        });
+                        continue;
+                    }
+                    // SAFETY: `hdr.ace_size >= size_of::<AccessAllowedAce>()`.
+                    let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                    let sid_ptr = std::ptr::addr_of!(ace.sid_start).cast::<c_void>();
+                    let is_owner_sid = unsafe { IsValidSid(sid_ptr) } != 0
+                        && unsafe { EqualSid(sid_ptr, expected_owner.as_ptr()) } != 0;
+                    aces.push(super::AceSummary::AccessAllowed {
+                        flags: hdr.ace_flags,
+                        mask: ace.mask,
+                        is_owner_sid,
+                    });
+                }
+                ACCESS_DENIED_ACE_TYPE => {
+                    if usize::from(hdr.ace_size) < size_of::<AccessAllowedAce>() {
+                        aces.push(super::AceSummary::Other {
+                            ace_type: hdr.ace_type,
+                        });
+                        continue;
+                    }
+                    // SAFETY: `ACCESS_DENIED_ACE` has the exact same layout as `ACCESS_ALLOWED_ACE`.
+                    let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                    let sid_ptr = std::ptr::addr_of!(ace.sid_start).cast::<c_void>();
+                    let is_owner_sid = unsafe { IsValidSid(sid_ptr) } != 0
+                        && unsafe { EqualSid(sid_ptr, expected_owner.as_ptr()) } != 0;
+                    aces.push(super::AceSummary::AccessDenied {
+                        flags: hdr.ace_flags,
+                        mask: ace.mask,
+                        is_owner_sid,
+                    });
+                }
+                other => aces.push(super::AceSummary::Other { ace_type: other }),
+            }
+        }
+
+        if super::evaluate_private_dacl(dacl_present, dacl_protected, &aces, require_protected) {
+            Ok(HandleSecurityStatus::Hardened)
+        } else {
+            Ok(HandleSecurityStatus::NeedsDaclHardening)
+        }
+    }
+
+    /// Atomically tightens an already-opened owner-owned cache directory handle to a protected
+    /// owner-only DACL via `ReOpenFile(..., WRITE_DAC)` + `SetSecurityInfo`, avoiding any path
+    /// TOCTOU window.
+    pub(crate) fn harden_dir_handle_dacl(
+        dir_handle: *mut c_void,
+        user_sid: &OwnedSid,
+    ) -> std::io::Result<()> {
+        let acl = OwnerOnlyAcl::new(
+            user_sid,
+            FILE_ALL_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )?;
+        // SAFETY: `ReOpenFile` reopens the exact kernel file object referred to by `dir_handle`.
+        let raw_dac = unsafe {
+            ReOpenFile(
+                dir_handle,
+                READ_CONTROL | WRITE_DAC,
+                SHARE_ALL,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if raw_dac.is_null() || raw_dac == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dac_handle = WinHandle(raw_dac);
+        // SAFETY: `dac_handle` has `WRITE_DAC` and `acl` is a valid initialized owner-only ACL.
+        let rc = unsafe {
+            SetSecurityInfo(
+                dac_handle.raw(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null(),
+                std::ptr::null(),
+                acl.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(())
+    }
+
+    fn nt_create_file_relative_inner(
+        root_dir: *mut c_void,
+        leaf_name: &str,
+        desired_access: u32,
+        file_attributes: u32,
+        create_disposition: u32,
+        security_descriptor: *mut c_void,
+    ) -> std::result::Result<WinHandle, i32> {
+        if !super::validate_windows_leaf_name(leaf_name) {
+            return Err(STATUS_OBJECT_NAME_INVALID);
+        }
+        let mut wide: Vec<u16> = leaf_name.encode_utf16().collect();
+        let byte_len = wide
+            .len()
+            .checked_mul(2)
+            .ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        let byte_len_u16 = u16::try_from(byte_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
+        let mut name = UnicodeString {
+            length: byte_len_u16,
+            maximum_length: byte_len_u16,
+            buffer: wide.as_mut_ptr(),
+        };
+        let oa = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: root_dir,
+            object_name: &mut name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor,
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `root_dir`, `oa`, `name`, `wide`, and `iosb` all live across the syscall.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                desired_access | SYNCHRONIZE,
+                &oa,
+                &mut iosb,
+                std::ptr::null(),
+                file_attributes,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                create_disposition,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(status);
+        }
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        Ok(WinHandle(handle))
+    }
+
+    /// Opens an existing non-directory, non-reparse file relative to `root_dir` for read + metadata
+    /// + security inspection without traversing symlinks or blocking concurrent POSIX replacement.
+    pub(crate) fn nt_open_file_relative_read(
+        root_dir: *mut c_void,
+        leaf_name: &str,
+    ) -> std::result::Result<WinHandle, i32> {
+        nt_create_file_relative_inner(
+            root_dir,
+            leaf_name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            0,
+            FILE_OPEN,
+            std::ptr::null_mut(),
+        )
+    }
+
+    /// Exclusively creates a new private temp file relative to `root_dir` (`FILE_CREATE`) with an
+    /// explicit `SE_DACL_PROTECTED` owner-only DACL and `WRITE`/`WRITE_ATTRIBUTES`/`DELETE` access
+    /// so it can be written, flushed, marked read-only, and atomically renamed or unlinked on the
+    /// same handle.
+    pub(crate) fn nt_create_private_file_relative(
+        root_dir: *mut c_void,
+        leaf_name: &str,
+        user_sid: &OwnedSid,
+    ) -> std::result::Result<WinHandle, i32> {
+        let acl = OwnerOnlyAcl::new(user_sid, FILE_ALL_ACCESS, 0)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let mut sd: SecurityDescriptor = unsafe { std::mem::zeroed() };
+        init_protected_owner_sd(&mut sd, &acl).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        nt_create_file_relative_inner(
+            root_dir,
+            leaf_name,
+            FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE,
+            super::FILE_ATTRIBUTE_NORMAL,
+            FILE_CREATE,
+            std::ptr::addr_of_mut!(sd).cast::<c_void>(),
+        )
+    }
+
+    /// Writes all bytes in `data` to a synchronous Win32 file handle.
+    pub(crate) fn write_all_handle(handle: *mut c_void, mut data: &[u8]) -> std::io::Result<()> {
+        const CHUNK: usize = 64 * 1024 * 1024;
+        while !data.is_empty() {
+            let n = data.len().min(CHUNK) as u32;
+            let mut written: u32 = 0;
+            // SAFETY: `handle` is synchronous and `data[..n]` is valid for reads.
+            if unsafe {
+                WriteFile(
+                    handle,
+                    data.as_ptr().cast::<c_void>(),
+                    n,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "WriteFile wrote 0 bytes",
+                ));
+            }
+            data = &data[written as usize..];
+        }
+        Ok(())
+    }
+
+    /// Flushes OS file buffers to disk via `FlushFileBuffers`.
+    pub(crate) fn flush_handle(handle: *mut c_void) -> std::io::Result<()> {
+        // SAFETY: `handle` is an open writable file handle.
+        if unsafe { FlushFileBuffers(handle) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Sets file attributes on an open handle via `SetFileInformationByHandle(FileBasicInfo)`,
+    /// leaving all timestamps untouched (`0`).
+    fn set_handle_file_attributes(handle: *mut c_void, attrs: u32) -> std::io::Result<()> {
+        let info = FileBasicInfo {
+            file_attributes: attrs,
+            ..FileBasicInfo::default()
+        };
+        // SAFETY: `handle` has `FILE_WRITE_ATTRIBUTES` and `info` is a valid `FileBasicInfo`.
+        if unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FILE_BASIC_INFO_CLASS,
+                std::ptr::addr_of!(info).cast::<c_void>(),
+                size_of::<FileBasicInfo>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Marks an open artifact handle read-only (`FILE_ATTRIBUTE_READONLY`).
+    pub(crate) fn set_handle_readonly(handle: *mut c_void) -> std::io::Result<()> {
+        set_handle_file_attributes(handle, super::FILE_ATTRIBUTE_READONLY)
+    }
+
+    fn build_rename_buffer(
+        flags_or_replace: u32,
+        root_dir: *mut c_void,
+        dst_leaf: &str,
+    ) -> Option<(Vec<u64>, u32)> {
+        if !super::validate_windows_leaf_name(dst_leaf) {
+            return None;
+        }
+        let wide: Vec<u16> = dst_leaf.encode_utf16().collect();
+        let name_bytes = wide.len().checked_mul(2)?;
+        let name_bytes_u32 = u32::try_from(name_bytes).ok()?;
+        let name_offset = offset_of!(FileRenameInfoHeader, file_name);
+        let total_len = name_offset
+            .checked_add(name_bytes)?
+            .max(size_of::<FileRenameInfoHeader>());
+        let total_len_u32 = u32::try_from(total_len).ok()?;
+        let mut storage = vec![0u64; total_len.div_ceil(size_of::<u64>())];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        // SAFETY: `storage` is 8-byte aligned and at least `total_len >= size_of::<FileRenameInfoHeader>()`
+        // bytes long; each write targets its exact `#[repr(C)]` offset.
+        unsafe {
+            let hdr = base.cast::<FileRenameInfoHeader>();
+            std::ptr::addr_of_mut!((*hdr).flags_or_replace).write(flags_or_replace);
+            std::ptr::addr_of_mut!((*hdr).root_directory).write(root_dir);
+            std::ptr::addr_of_mut!((*hdr).file_name_length).write(name_bytes_u32);
+            let dst_name = base.add(name_offset).cast::<u16>();
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst_name, wide.len());
+        }
+        Some((storage, total_len_u32))
+    }
+
+    /// Atomically publishes an open temp file handle into `dst_leaf` relative to `dir_handle` via
+    /// `NtSetInformationFile(FileRenameInformationEx)` with POSIX replacement + read-only target
+    /// override, falling back cleanly to POSIX replace without `IGNORE_READONLY_ATTRIBUTE` and
+    /// then legacy `FileRenameInformation(ReplaceIfExists = TRUE)` on non-NTFS / older volumes.
+    /// Never performs a delete-before-rename window.
+    pub(crate) fn rename_handle_relative_atomic(
+        file_handle: *mut c_void,
+        dir_handle: *mut c_void,
+        dst_leaf: &str,
+    ) -> bool {
+        let attempts: &[(u32, u32)] = &[
+            (
+                NT_FILE_RENAME_INFORMATION_EX,
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+                    | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                    | FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            ),
+            (
+                NT_FILE_RENAME_INFORMATION_EX,
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+            ),
+            (NT_FILE_RENAME_INFORMATION, 1),
+        ];
+
+        for &(info_class, flags) in attempts {
+            let Some((buf, len)) = build_rename_buffer(flags, dir_handle, dst_leaf) else {
+                return false;
+            };
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            // SAFETY: `file_handle` has `DELETE`, `dir_handle` is a verified directory handle,
+            // and `buf` is an 8-byte-aligned `FILE_RENAME_INFORMATION[_EX]` payload.
+            let status = unsafe {
+                NtSetInformationFile(
+                    file_handle,
+                    &mut iosb,
+                    buf.as_ptr().cast::<c_void>(),
+                    len,
+                    info_class,
+                )
+            };
+            if status >= 0 {
+                return true;
+            }
+            if !matches!(
+                status,
+                STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+            ) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Marks an open (possibly read-only) temp file handle for immediate POSIX deletion on close
+    /// via `SetFileInformationByHandle(FileDispositionInfoEx)` with
+    /// `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+    /// FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`, falling back to clearing read-only +
+    /// `FileDispositionInfo` on volumes that do not support `FileDispositionInfoEx`.
+    pub(crate) fn delete_handle_readonly_aware(handle: *mut c_void) {
+        let ex = FileDispositionInfoEx {
+            flags: FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: `handle` has `DELETE` access.
+        if unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FILE_DISPOSITION_INFO_EX_CLASS,
+                std::ptr::addr_of!(ex).cast::<c_void>(),
+                size_of::<FileDispositionInfoEx>() as u32,
+            )
+        } != 0
+        {
+            return;
+        }
+        let err = unsafe { GetLastError() };
+        if matches!(
+            err,
+            ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION
+        ) {
+            let _ = set_handle_file_attributes(handle, super::FILE_ATTRIBUTE_NORMAL);
+            let basic = FileDispositionInfo { delete_file: 1 };
+            // SAFETY: `handle` has `DELETE` access.
+            unsafe {
+                let _ = SetFileInformationByHandle(
+                    handle,
+                    FILE_DISPOSITION_INFO_CLASS,
+                    std::ptr::addr_of!(basic).cast::<c_void>(),
+                    size_of::<FileDispositionInfo>() as u32,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_user_shadow_stack_policy, parse_user_shadow_stack_strict_mode};
+    use super::{
+        AceSummary, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, INHERIT_ONLY_ACE, evaluate_private_dacl,
+        evaluate_windows_file_metadata, normalize_windows_cache_dir_units,
+        parse_user_shadow_stack_policy, parse_user_shadow_stack_strict_mode,
+        validate_windows_leaf_name,
+    };
 
     #[test]
     fn parse_user_shadow_stack_policy_checks_enable_bit_zero() {
@@ -545,5 +1917,186 @@ mod tests {
         assert!(!parse_user_shadow_stack_strict_mode(1 << 4));
         assert!(parse_user_shadow_stack_strict_mode((1 << 0) | (1 << 4)));
         assert!(parse_user_shadow_stack_strict_mode(u32::MAX));
+    }
+
+    #[test]
+    fn evaluate_private_dacl_enforces_strict_owner_only_policy() {
+        let owner_ace = AceSummary::AccessAllowed {
+            flags: 0x03, // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            mask: 0x001F_01FF,
+            is_owner_sid: true,
+        };
+        let foreign_ace = AceSummary::AccessAllowed {
+            flags: 0,
+            mask: 0x0012_00A9,
+            is_owner_sid: false,
+        };
+        let foreign_inherit_only = AceSummary::AccessAllowed {
+            flags: INHERIT_ONLY_ACE | 0x01,
+            mask: 0x001F_01FF,
+            is_owner_sid: false,
+        };
+        let owner_inherit_only = AceSummary::AccessAllowed {
+            flags: INHERIT_ONLY_ACE | 0x01,
+            mask: 0x001F_01FF,
+            is_owner_sid: true,
+        };
+
+        // Valid protected owner-only DACL passes both strict and file-level checks.
+        assert!(evaluate_private_dacl(true, true, &[owner_ace], true));
+        assert!(evaluate_private_dacl(true, false, &[owner_ace], false));
+
+        // Unprotected DACL fails when protection is required (cache directory).
+        assert!(!evaluate_private_dacl(true, false, &[owner_ace], true));
+
+        // NULL DACL (dacl_present == false) MUST always fail (world-writable to Everyone!).
+        assert!(!evaluate_private_dacl(false, true, &[owner_ace], true));
+        assert!(!evaluate_private_dacl(false, true, &[], false));
+
+        // Empty DACL fails.
+        assert!(!evaluate_private_dacl(true, true, &[], true));
+
+        // Any allow ACE for a non-owner SID (effective OR inherit-only) MUST fail.
+        assert!(!evaluate_private_dacl(
+            true,
+            true,
+            &[owner_ace, foreign_ace],
+            true
+        ));
+        assert!(!evaluate_private_dacl(
+            true,
+            true,
+            &[owner_ace, foreign_inherit_only],
+            true
+        ));
+
+        // Owner-only inherit-only ACE with no effective ACE fails.
+        assert!(!evaluate_private_dacl(
+            true,
+            true,
+            &[owner_inherit_only],
+            true
+        ));
+
+        // Explicit deny ACE or unknown/object/callback ACE fails closed.
+        assert!(!evaluate_private_dacl(
+            true,
+            true,
+            &[
+                owner_ace,
+                AceSummary::AccessDenied {
+                    flags: 0,
+                    mask: 1,
+                    is_owner_sid: false,
+                }
+            ],
+            true
+        ));
+        assert!(!evaluate_private_dacl(
+            true,
+            true,
+            &[owner_ace, AceSummary::Other { ace_type: 0x05 }],
+            true
+        ));
+    }
+
+    #[test]
+    fn evaluate_windows_file_metadata_rejects_reparse_dirs_hardlinks_and_bad_sizes() {
+        assert!(evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_READONLY,
+            1,
+            1024,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_DIRECTORY,
+            1,
+            1024,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            1,
+            1024,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_READONLY,
+            2,
+            1024,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_READONLY,
+            0,
+            1024,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_READONLY,
+            1,
+            119,
+            120,
+            65536
+        ));
+        assert!(!evaluate_windows_file_metadata(
+            FILE_ATTRIBUTE_READONLY,
+            1,
+            65537,
+            120,
+            65536
+        ));
+    }
+
+    #[test]
+    fn validate_windows_leaf_name_rejects_traversal_streams_and_control_chars() {
+        assert!(validate_windows_leaf_name("0123456789abcdef.wtaot"));
+        assert!(validate_windows_leaf_name(".tmp-1234-1.wtaot"));
+        assert!(!validate_windows_leaf_name(""));
+        assert!(!validate_windows_leaf_name("."));
+        assert!(!validate_windows_leaf_name(".."));
+        assert!(!validate_windows_leaf_name("a\\b"));
+        assert!(!validate_windows_leaf_name("a/b"));
+        assert!(!validate_windows_leaf_name("a:stream"));
+        assert!(!validate_windows_leaf_name("a\0b"));
+        assert!(!validate_windows_leaf_name("a\nb"));
+    }
+
+    #[test]
+    fn normalize_windows_cache_dir_strips_trailing_separators_and_dots_safely() {
+        let norm = |s: &str| {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let out = normalize_windows_cache_dir_units(&u).unwrap();
+            String::from_utf16(&out).unwrap()
+        };
+
+        assert_eq!(norm(r"C:\"), r"C:\");
+        assert_eq!(norm(r"C:\\\"), r"C:\");
+        assert_eq!(norm(r"C:\."), r"C:\");
+        assert_eq!(norm(r"C:\.\.\"), r"C:\");
+        assert_eq!(norm(r"C:\tmp\junction\"), r"C:\tmp\junction");
+        assert_eq!(norm(r"C:\tmp\junction///"), r"C:\tmp\junction");
+        assert_eq!(norm(r"C:\tmp\junction\."), r"C:\tmp\junction");
+        assert_eq!(norm(r"C:\tmp\junction\.\.\"), r"C:\tmp\junction");
+        assert_eq!(norm(r"\\?\C:\"), r"\\?\C:\");
+        assert_eq!(norm(r"\\?\C:\."), r"\\?\C:\");
+        assert_eq!(norm(r"\\?\C:\tmp\junction\."), r"\\?\C:\tmp\junction");
+        assert_eq!(norm(r"\\server\share\"), r"\\server\share\");
+        assert_eq!(norm(r"\\server\share\."), r"\\server\share\");
+        assert_eq!(norm(r"\\server\share\cache\.\"), r"\\server\share\cache");
+        assert_eq!(norm("."), ".");
+        assert_eq!(norm(r".\"), ".");
+        assert_eq!(norm(r".\."), ".");
+        assert_eq!(norm(r"rel\link\."), r"rel\link");
+        assert_eq!(norm(r"\"), r"\");
+        assert_eq!(norm(r"\."), r"\");
+
+        assert!(normalize_windows_cache_dir_units(&[]).is_err());
+        assert!(normalize_windows_cache_dir_units(&[b'C' as u16, 0, b'a' as u16]).is_err());
     }
 }

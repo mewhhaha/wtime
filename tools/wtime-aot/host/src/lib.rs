@@ -5,6 +5,7 @@
 //! Hardened applications need the `com.apple.security.cs.allow-jit` entitlement.
 
 pub mod abi;
+pub mod bundle;
 mod cache;
 pub mod config;
 pub(crate) mod cont;
@@ -24,6 +25,9 @@ pub mod snapshot;
 pub mod store;
 pub mod types;
 
+pub use bundle::{
+    PRECOMPILED_COMPONENT_MAGIC, PrecompiledBundle, PrecompiledKind, detect_precompiled_kind,
+};
 pub use config::{
     Cache, CacheConfig, CacheStore, Collector, Config, Enabled, Engine, EngineWeak, Inlining,
     InstanceAllocationStrategy, ModuleVersionStrategy, OptLevel, PoolingAllocationConfig,

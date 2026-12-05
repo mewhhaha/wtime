@@ -56,6 +56,7 @@ pub mod async_rt;
 pub mod canon;
 pub mod instance;
 pub mod linker;
+pub mod precompile;
 pub mod resource;
 pub mod typed;
 pub mod wasi_http;
@@ -145,7 +146,10 @@ pub use wasi_p3::{
     WASI_P3_SOCKETS_IP_NAME_LOOKUP, WASI_P3_SOCKETS_TYPES, WasiP3Types, add_wasi_p3_to_linker,
     add_wasi_p3_with_config_to_linker, attach_wasi_p3_instance, run_wasi_p3_command_async,
 };
-pub use wtime_aot_host::{Error, Result, Store, StoreContext, StoreContextMut, TypedFunc};
+pub use wtime_aot_host::{
+    Error, PRECOMPILED_COMPONENT_MAGIC, PrecompiledBundle, PrecompiledKind, Result, Store,
+    StoreContext, StoreContextMut, TypedFunc, detect_precompiled_kind,
+};
 pub use wtime_component::{
     ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, COMPONENT_HEADER,
     CallBorrowScope, Component, ComponentError, ComponentErrorKind, ComponentFuncType,

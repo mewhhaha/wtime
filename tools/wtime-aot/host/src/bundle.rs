@@ -1,0 +1,588 @@
+//! Sound precompiled WebAssembly Component bundle (`.cwasm`, `WTCMP01\0`) format and
+//! format-detection helpers.
+//!
+//! # Soundness Contract
+//!
+//! Deserializing native machine code from bytes or a file path is inherently `unsafe` because
+//! executing arbitrary native instructions violates Rust memory safety. This module places the
+//! native-code trust boundary explicitly on `unsafe` [`PrecompiledBundle::deserialize`] and
+//! [`PrecompiledBundle::deserialize_file`] (matching [`Module::deserialize`]). Once constructed,
+//! higher-level `#![forbid(unsafe_code)]` crates such as `wtime-component-host` can safely consume
+//! the verified [`PrecompiledBundle`] without performing any AOT compilation or invoking `unsafe`.
+//!
+//! # Binary Layout (`WTCMP01\0`)
+//!
+//! All multi-byte integers are little-endian:
+//! - `[0..8]`: `PRECOMPILED_COMPONENT_MAGIC` (`b"WTCMP01\0"`)
+//! - `[8..12]`: format version (`1u32`)
+//! - `[12..20]`: `engine.precompile_compatibility_hash()` (`u64`)
+//! - `[20..52]`: 32-byte full engine/target/ABI/WTPGO2 configuration fingerprint
+//! - `[52..84]`: SHA-256 digest over `[84..EOF]`
+//! - `[84..92]`: `component_bytes_len` (`u64`)
+//! - `[92..96]`: `module_count` (`u32`, `<= 4096`)
+//! - `[96..96 + component_bytes_len]`: raw WebAssembly Component binary bytes
+//! - Followed by `module_count` entries, each:
+//!   - `core_wasm_sha256: [u8; 32]` (SHA-256 of the embedded core WebAssembly module bytes)
+//!   - `artifact_len: u64`
+//!   - `artifact_bytes: [u8; artifact_len]` (produced by [`Module::serialize`])
+
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::cache::{ct_eq_32, engine_config_fingerprint};
+use crate::config::Engine;
+use crate::error::{Error, Result};
+use crate::module::Module;
+
+/// 8-byte binary magic header for precompiled WebAssembly Component bundles (`"WTCMP01\0"`).
+pub const PRECOMPILED_COMPONENT_MAGIC: [u8; 8] = *b"WTCMP01\0";
+
+/// Current `WTCMP01\0` bundle format version.
+const BUNDLE_FORMAT_VERSION: u32 = 1;
+/// Offset where the SHA-256-protected body begins:
+/// `magic(8) + version(4) + compat_hash(8) + config_fp(32) + body_sha256(32) = 84`.
+const BUNDLE_PREFIX_LEN: usize = 8 + 4 + 8 + 32 + 32;
+/// Total fixed header length including `component_bytes_len(8) + module_count(4) = 96`.
+const BUNDLE_HEADER_LEN: usize = BUNDLE_PREFIX_LEN + 8 + 4;
+/// Defensive upper bound on a serialized precompiled bundle (512 MiB).
+const MAX_PRECOMPILED_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
+/// Defensive upper bound on the number of precompiled core modules inside a single component.
+const MAX_BUNDLE_MODULES: usize = 4096;
+
+/// Legacy `Module::serialize()` leading header magic (`"WTMS0001"`).
+const SERIALIZED_MODULE_MAGIC_V1: [u8; 8] = *b"WTMS0001";
+/// Current `Module::serialize()` trailing magic (`"WTMS0002"`).
+const SERIALIZED_MODULE_MAGIC_V2: [u8; 8] = *b"WTMS0002";
+/// Maximum engine version string length inside a `Module::serialize()` envelope.
+const MAX_SERIALIZED_MODULE_VER_LEN: usize = 1024;
+
+/// Format classification of a precompiled `wtime` native artifact (`.cwasm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrecompiledKind {
+    /// Single precompiled core WebAssembly module produced by [`Module::serialize`].
+    CoreModule,
+    /// Precompiled WebAssembly Component bundle produced by [`PrecompiledBundle::serialize`].
+    Component,
+}
+
+/// Inspects `bytes` to classify whether it is a precompiled core WebAssembly module artifact
+/// ([`PrecompiledKind::CoreModule`]) or a precompiled WebAssembly Component bundle
+/// ([`PrecompiledKind::Component`]).
+///
+/// Returns `None` for uncompiled `.wasm` binaries, empty buffers, or unrecognized formats.
+pub fn detect_precompiled_kind(bytes: &[u8]) -> Option<PrecompiledKind> {
+    // Check `WTCMP01\0` first because a component bundle embeds `Module::serialize()` (`WTMS0002`)
+    // entries and therefore typically ends with the `WTMS0002` trailer magic.
+    if bytes.starts_with(&PRECOMPILED_COMPONENT_MAGIC) {
+        return Some(PrecompiledKind::Component);
+    }
+    if bytes.starts_with(&SERIALIZED_MODULE_MAGIC_V1) {
+        return Some(PrecompiledKind::CoreModule);
+    }
+    if bytes.len() >= 20 {
+        let tail = &bytes[bytes.len() - 20..];
+        if tail[12..20] == SERIALIZED_MODULE_MAGIC_V2 {
+            let ver_len = u32::from_le_bytes(tail[0..4].try_into().ok()?) as usize;
+            let so_len = usize::try_from(u64::from_le_bytes(tail[4..12].try_into().ok()?)).ok()?;
+            if ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
+                && so_len.checked_add(ver_len).and_then(|v| v.checked_add(20)) == Some(bytes.len())
+            {
+                return Some(PrecompiledKind::CoreModule);
+            }
+        }
+    }
+    None
+}
+
+/// Computes the SHA-256 digest of `bytes`.
+///
+/// Used to bind each precompiled core [`Module`] in a [`PrecompiledBundle`] to the exact raw core
+/// WebAssembly binary bytes embedded inside a component.
+pub fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// A precompiled core [`Module`] paired with the SHA-256 digest of its source WebAssembly binary.
+pub type PrecompiledModuleEntry = ([u8; 32], Module);
+
+/// Integrity-verified, already-deserialized precompiled WebAssembly Component bundle (`WTCMP01\0`).
+///
+/// Constructed exclusively via the `unsafe` trust boundary [`Self::deserialize`] or
+/// [`Self::deserialize_file`] (matching [`Module::deserialize`]), and consumed safely by
+/// `wtime-component-host`'s `NativeComponent::from_precompiled_bundle`.
+#[derive(Clone)]
+pub struct PrecompiledBundle {
+    engine: Engine,
+    component_bytes: Arc<[u8]>,
+    modules: Vec<PrecompiledModuleEntry>,
+}
+
+impl fmt::Debug for PrecompiledBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrecompiledBundle")
+            .field("component_bytes_len", &self.component_bytes.len())
+            .field("module_count", &self.modules.len())
+            .finish()
+    }
+}
+
+impl PrecompiledBundle {
+    /// Serializes a component binary and its natively compiled core [`Module`]s into a
+    /// self-contained `WTCMP01\0` precompiled bundle (`.cwasm`).
+    ///
+    /// Each entry in `modules` pairs the SHA-256 digest of the corresponding embedded core
+    /// WebAssembly module bytes with its compiled [`Module`] (in DFS section traversal order).
+    /// Every [`Module`] must belong to `engine`.
+    pub fn serialize(
+        engine: &Engine,
+        component_bytes: &[u8],
+        modules: &[([u8; 32], &Module)],
+    ) -> Result<Vec<u8>> {
+        if modules.len() > MAX_BUNDLE_MODULES {
+            return Err(Error::msg(format!(
+                "precompiled bundle module count {} exceeds limit {MAX_BUNDLE_MODULES}",
+                modules.len()
+            )));
+        }
+
+        let mut serialized_modules = Vec::with_capacity(modules.len());
+        let mut total_len = BUNDLE_HEADER_LEN
+            .checked_add(component_bytes.len())
+            .ok_or_else(|| Error::msg("precompiled bundle size overflow"))?;
+
+        for &(core_sha, module) in modules {
+            if !Engine::same(engine, module.engine()) {
+                return Err(Error::msg(
+                    "cannot serialize PrecompiledBundle: core Module belongs to a different Engine",
+                ));
+            }
+            let artifact = module.serialize()?;
+            total_len = total_len
+                .checked_add(32 + 8)
+                .and_then(|n| n.checked_add(artifact.len()))
+                .ok_or_else(|| Error::msg("precompiled bundle size overflow"))?;
+            if total_len > MAX_PRECOMPILED_BUNDLE_BYTES {
+                return Err(Error::msg(format!(
+                    "precompiled bundle size {total_len} exceeds limit {MAX_PRECOMPILED_BUNDLE_BYTES}"
+                )));
+            }
+            serialized_modules.push((core_sha, artifact));
+        }
+
+        if total_len > MAX_PRECOMPILED_BUNDLE_BYTES {
+            return Err(Error::msg(format!(
+                "precompiled bundle size {total_len} exceeds limit {MAX_PRECOMPILED_BUNDLE_BYTES}"
+            )));
+        }
+
+        let compat_hash = engine.precompile_compatibility_hash();
+        let config_fp = engine_config_fingerprint(engine);
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&PRECOMPILED_COMPONENT_MAGIC);
+        out.extend_from_slice(&BUNDLE_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&compat_hash.to_le_bytes());
+        out.extend_from_slice(&config_fp);
+        out.extend_from_slice(&[0u8; 32]); // body SHA-256 placeholder [52..84]
+        out.extend_from_slice(&(component_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(serialized_modules.len() as u32).to_le_bytes());
+        out.extend_from_slice(component_bytes);
+        for (core_sha, artifact) in &serialized_modules {
+            out.extend_from_slice(core_sha);
+            out.extend_from_slice(&(artifact.len() as u64).to_le_bytes());
+            out.extend_from_slice(artifact);
+        }
+        debug_assert_eq!(out.len(), total_len);
+
+        let body_sha: [u8; 32] = Sha256::digest(&out[BUNDLE_PREFIX_LEN..]).into();
+        out[52..84].copy_from_slice(&body_sha);
+        Ok(out)
+    }
+
+    /// Validates and deserializes a `WTCMP01\0` precompiled component bundle into `engine`.
+    ///
+    /// Verifies the magic header, format version, `Engine::precompile_compatibility_hash()`, full
+    /// 32-byte engine/target/ABI/WTPGO2 configuration fingerprint, SHA-256 body digest, strict
+    /// 512 MiB size cap, module count limit, and exact entry framing before deserializing each
+    /// embedded [`Module`] via [`Module::deserialize`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that `bytes` originates from a trusted source and was produced by
+    /// a compatible version of `wtime-aot-host` for this [`Engine`]'s target architecture and
+    /// configuration. Deserializing untrusted native machine code is undefined behavior.
+    ///
+    /// ```compile_fail,E0133
+    /// use wtime_aot_host::{Engine, PrecompiledBundle};
+    /// fn load(engine: &Engine, bytes: &[u8]) {
+    ///     let _ = PrecompiledBundle::deserialize(engine, bytes);
+    /// }
+    /// ```
+    pub unsafe fn deserialize(engine: &Engine, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let bytes = bytes.as_ref();
+        if bytes.len() > MAX_PRECOMPILED_BUNDLE_BYTES {
+            return Err(Error::msg(format!(
+                "precompiled bundle size {} exceeds limit {MAX_PRECOMPILED_BUNDLE_BYTES}",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < BUNDLE_HEADER_LEN {
+            return Err(Error::msg(
+                "truncated or invalid precompiled component bundle header",
+            ));
+        }
+        if bytes[0..8] != PRECOMPILED_COMPONENT_MAGIC {
+            return Err(Error::msg(
+                "invalid precompiled component bundle magic (expected WTCMP01)",
+            ));
+        }
+
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != BUNDLE_FORMAT_VERSION {
+            return Err(Error::msg(format!(
+                "unsupported precompiled component bundle version {version} (expected {BUNDLE_FORMAT_VERSION})"
+            )));
+        }
+
+        let compat_hash = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+        let expected_compat_hash = engine.precompile_compatibility_hash();
+        if compat_hash != expected_compat_hash {
+            return Err(Error::msg(
+                "precompiled component bundle compatibility hash mismatch with Engine",
+            ));
+        }
+
+        let expected_fp = engine_config_fingerprint(engine);
+        if !ct_eq_32(&bytes[20..52], &expected_fp) {
+            return Err(Error::msg(
+                "precompiled component bundle configuration fingerprint mismatch with Engine",
+            ));
+        }
+
+        let actual_body_sha: [u8; 32] = Sha256::digest(&bytes[BUNDLE_PREFIX_LEN..]).into();
+        if !ct_eq_32(&bytes[52..84], &actual_body_sha) {
+            return Err(Error::msg(
+                "precompiled component bundle SHA-256 integrity check failed",
+            ));
+        }
+
+        let component_bytes_len =
+            usize::try_from(u64::from_le_bytes(bytes[84..92].try_into().unwrap()))
+                .map_err(|_| Error::msg("precompiled component byte length overflows usize"))?;
+        let module_count = u32::from_le_bytes(bytes[92..96].try_into().unwrap()) as usize;
+        if module_count > MAX_BUNDLE_MODULES {
+            return Err(Error::msg(format!(
+                "precompiled component bundle module count {module_count} exceeds limit {MAX_BUNDLE_MODULES}"
+            )));
+        }
+
+        let comp_end = BUNDLE_HEADER_LEN
+            .checked_add(component_bytes_len)
+            .ok_or_else(|| Error::msg("precompiled component byte range overflow"))?;
+        if comp_end > bytes.len() {
+            return Err(Error::msg(
+                "precompiled component bundle truncated in component payload",
+            ));
+        }
+        let component_slice = &bytes[BUNDLE_HEADER_LEN..comp_end];
+
+        // Validate every module entry frame and exact EOF before deserializing any native code.
+        let mut raw_entries = Vec::with_capacity(module_count);
+        let mut pos = comp_end;
+        for _ in 0..module_count {
+            let entry_hdr_end = pos
+                .checked_add(32 + 8)
+                .ok_or_else(|| Error::msg("precompiled bundle module header offset overflow"))?;
+            if entry_hdr_end > bytes.len() {
+                return Err(Error::msg(
+                    "precompiled component bundle truncated in module entry header",
+                ));
+            }
+            let core_sha: [u8; 32] = bytes[pos..pos + 32].try_into().unwrap();
+            let artifact_len = usize::try_from(u64::from_le_bytes(
+                bytes[pos + 32..pos + 40].try_into().unwrap(),
+            ))
+            .map_err(|_| Error::msg("precompiled bundle module artifact length overflows usize"))?;
+            let art_end = entry_hdr_end
+                .checked_add(artifact_len)
+                .ok_or_else(|| Error::msg("precompiled bundle module artifact offset overflow"))?;
+            if art_end > bytes.len() {
+                return Err(Error::msg(
+                    "precompiled component bundle truncated in module artifact payload",
+                ));
+            }
+            raw_entries.push((core_sha, &bytes[entry_hdr_end..art_end]));
+            pos = art_end;
+        }
+        if pos != bytes.len() {
+            return Err(Error::msg(
+                "precompiled component bundle contains trailing bytes after last module entry",
+            ));
+        }
+
+        let mut modules = Vec::with_capacity(module_count);
+        for (core_sha, artifact_bytes) in raw_entries {
+            // SAFETY: caller upheld the native-code trust contract for `bytes`, and header,
+            // compatibility hash, full Engine config fingerprint, SHA-256 digest, and framing
+            // bounds have all been verified above.
+            let module = unsafe { Module::deserialize(engine, artifact_bytes)? };
+            modules.push((core_sha, module));
+        }
+
+        Ok(Self {
+            engine: engine.clone(),
+            component_bytes: Arc::from(component_slice),
+            modules,
+        })
+    }
+
+    /// Reads a precompiled component bundle file (bounded strictly to 512 MiB) and deserializes
+    /// it into `engine`.
+    ///
+    /// # Safety
+    ///
+    /// Same native-code trust contract as [`Self::deserialize`]: the file at `path` must be
+    /// trusted and immutable against concurrent tampering.
+    ///
+    /// ```compile_fail,E0133
+    /// use std::path::Path;
+    /// use wtime_aot_host::{Engine, PrecompiledBundle};
+    /// fn load(engine: &Engine, path: &Path) {
+    ///     let _ = PrecompiledBundle::deserialize_file(engine, path);
+    /// }
+    /// ```
+    pub unsafe fn deserialize_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|err| {
+            Error::msg(format!(
+                "failed to open precompiled component bundle '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let meta = file.metadata().map_err(|err| {
+            Error::msg(format!(
+                "failed to inspect precompiled component bundle '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(Error::msg(format!(
+                "precompiled component bundle path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let hint_len = meta.len();
+        if hint_len > MAX_PRECOMPILED_BUNDLE_BYTES as u64 {
+            return Err(Error::msg(format!(
+                "precompiled component bundle '{}' size {hint_len} exceeds limit {MAX_PRECOMPILED_BUNDLE_BYTES}",
+                path.display()
+            )));
+        }
+        let mut buf = Vec::with_capacity((hint_len as usize).min(MAX_PRECOMPILED_BUNDLE_BYTES));
+        file.take((MAX_PRECOMPILED_BUNDLE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|err| {
+                Error::msg(format!(
+                    "failed to read precompiled component bundle '{}': {err}",
+                    path.display()
+                ))
+            })?;
+        if buf.len() > MAX_PRECOMPILED_BUNDLE_BYTES {
+            return Err(Error::msg(format!(
+                "precompiled component bundle '{}' exceeds limit {MAX_PRECOMPILED_BUNDLE_BYTES}",
+                path.display()
+            )));
+        }
+        // SAFETY: delegated directly from caller's `deserialize_file` safety contract.
+        unsafe { Self::deserialize(engine, &buf) }
+    }
+
+    /// Returns the [`Engine`] into which this bundle's native modules were deserialized.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Returns the raw WebAssembly Component Model binary bytes stored inside this bundle.
+    pub fn component_bytes(&self) -> &[u8] {
+        &self.component_bytes
+    }
+
+    /// Returns the precompiled core [`Module`]s paired with each embedded core Wasm binary's
+    /// SHA-256 digest (in DFS section traversal order).
+    pub fn modules(&self) -> &[PrecompiledModuleEntry] {
+        &self.modules
+    }
+
+    /// Consumes this bundle and returns its owned `(Engine, component_bytes, modules)` without
+    /// copying the component bytes or module vector.
+    pub fn into_parts(self) -> (Engine, Arc<[u8]>, Vec<PrecompiledModuleEntry>) {
+        (self.engine, self.component_bytes, self.modules)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Instance, OptLevel, Store};
+
+    fn sample_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    (i32.add (local.get 0) (local.get 1))))"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn round_trip_serialize_deserialize_and_detect_kind() {
+        let engine = Engine::default();
+        let wasm = sample_wasm();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let core_serialized = module.serialize().unwrap();
+
+        assert_eq!(
+            detect_precompiled_kind(&core_serialized),
+            Some(PrecompiledKind::CoreModule)
+        );
+        assert_eq!(
+            detect_precompiled_kind(b"WTMS0001legacy-header"),
+            Some(PrecompiledKind::CoreModule)
+        );
+        assert_eq!(detect_precompiled_kind(&wasm), None);
+        assert_eq!(
+            detect_precompiled_kind(&[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]),
+            None
+        );
+        assert_eq!(detect_precompiled_kind(b""), None);
+
+        let fake_component_bytes = b"\x00asm\x0d\x00\x01\x00fake-component-payload";
+        let core_sha = sha256_digest(&wasm);
+        let bundle_bytes =
+            PrecompiledBundle::serialize(&engine, fake_component_bytes, &[(core_sha, &module)])
+                .unwrap();
+
+        // Component bundle ends with a `WTMS0002` core artifact trailer, yet must classify as
+        // `PrecompiledKind::Component`!
+        assert!(bundle_bytes.ends_with(&SERIALIZED_MODULE_MAGIC_V2));
+        assert_eq!(
+            detect_precompiled_kind(&bundle_bytes),
+            Some(PrecompiledKind::Component)
+        );
+
+        // Deserialize on a fresh compiler-disabled Engine with identical settings.
+        let mut run_cfg = Config::new();
+        run_cfg.enable_compiler(false);
+        let run_engine = Engine::new(&run_cfg).unwrap();
+        // SAFETY: `bundle_bytes` was just produced by `PrecompiledBundle::serialize` in this test.
+        let bundle = unsafe { PrecompiledBundle::deserialize(&run_engine, &bundle_bytes) }.unwrap();
+        assert!(Engine::same(bundle.engine(), &run_engine));
+        assert_eq!(bundle.component_bytes(), fake_component_bytes);
+        assert_eq!(bundle.modules().len(), 1);
+        assert_eq!(bundle.modules()[0].0, core_sha);
+
+        let mut store = Store::new(&run_engine, ());
+        let inst = Instance::new(&mut store, &bundle.modules()[0].1, &[]).unwrap();
+        let add = inst
+            .get_typed_func::<(i32, i32), i32>(&mut store, "add")
+            .unwrap();
+        assert_eq!(add.call(&mut store, (17, 25)).unwrap(), 42);
+    }
+
+    #[test]
+    fn deserialize_rejects_corrupt_truncated_trailing_and_mismatched_engine() {
+        let engine = Engine::default();
+        let wasm = sample_wasm();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let core_sha = sha256_digest(&wasm);
+        let comp_bytes = b"\x00asm\x0d\x00\x01\x00";
+        let bundle_bytes =
+            PrecompiledBundle::serialize(&engine, comp_bytes, &[(core_sha, &module)]).unwrap();
+
+        // 1. Corrupt SHA-256 / payload bit-flip.
+        let mut flipped = bundle_bytes.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        let err = unsafe { PrecompiledBundle::deserialize(&engine, &flipped) }.unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "expected SHA-256 integrity error, got: {err}"
+        );
+
+        // 2. Truncated input.
+        let err =
+            unsafe { PrecompiledBundle::deserialize(&engine, &bundle_bytes[..40]) }.unwrap_err();
+        assert!(err.to_string().contains("truncated"));
+
+        let err = unsafe {
+            PrecompiledBundle::deserialize(&engine, &bundle_bytes[..bundle_bytes.len() - 4])
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256"));
+
+        // 3. Crafted trailing bytes with recomputed valid SHA-256 still fail framing check!
+        let mut with_trailing = bundle_bytes.clone();
+        with_trailing.extend_from_slice(b"junk");
+        let recomputed: [u8; 32] = Sha256::digest(&with_trailing[BUNDLE_PREFIX_LEN..]).into();
+        with_trailing[52..84].copy_from_slice(&recomputed);
+        let err = unsafe { PrecompiledBundle::deserialize(&engine, &with_trailing) }.unwrap_err();
+        assert!(
+            err.to_string().contains("trailing"),
+            "expected trailing bytes rejection, got: {err}"
+        );
+
+        // 4. Engine config mismatch (fuel vs no-fuel, spectre vs no-spectre, opt_level diff).
+        let mut fuel_cfg = Config::new();
+        fuel_cfg.consume_fuel(true);
+        let fuel_engine = Engine::new(&fuel_cfg).unwrap();
+        let err =
+            unsafe { PrecompiledBundle::deserialize(&fuel_engine, &bundle_bytes) }.unwrap_err();
+        assert!(
+            err.to_string().contains("compatibility hash")
+                || err.to_string().contains("fingerprint"),
+            "expected engine mismatch error, got: {err}"
+        );
+
+        let mut opt_cfg = Config::new();
+        opt_cfg.opt_level(OptLevel::None);
+        let opt_engine = Engine::new(&opt_cfg).unwrap();
+        let err =
+            unsafe { PrecompiledBundle::deserialize(&opt_engine, &bundle_bytes) }.unwrap_err();
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "expected config fingerprint mismatch for OptLevel diff, got: {err}"
+        );
+
+        // 5. Serialize rejects Module from a different Engine.
+        let other_engine = Engine::default();
+        let err = PrecompiledBundle::serialize(&other_engine, comp_bytes, &[(core_sha, &module)])
+            .unwrap_err();
+        assert!(err.to_string().contains("different Engine"));
+    }
+
+    #[test]
+    fn deserialize_file_round_trip_and_missing_file_error() {
+        let engine = Engine::default();
+        let wasm = sample_wasm();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let bundle_bytes =
+            PrecompiledBundle::serialize(&engine, b"component", &[(sha256_digest(&wasm), &module)])
+                .unwrap();
+
+        let path =
+            std::env::temp_dir().join(format!("wtime-bundle-unit-{}.cwasm", std::process::id()));
+        std::fs::write(&path, &bundle_bytes).unwrap();
+        let loaded = unsafe { PrecompiledBundle::deserialize_file(&engine, &path) }.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.component_bytes(), b"component");
+        assert_eq!(loaded.modules().len(), 1);
+
+        let missing = std::env::temp_dir().join("wtime-bundle-does-not-exist-999999.cwasm");
+        assert!(unsafe { PrecompiledBundle::deserialize_file(&engine, &missing) }.is_err());
+    }
+}

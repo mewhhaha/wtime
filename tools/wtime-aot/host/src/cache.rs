@@ -11,20 +11,25 @@
 //!   before validation, enforces `0o700` owner-only permissions, rejects symlinks via
 //!   `symlink_metadata` + `O_NOFOLLOW | O_DIRECTORY`, and anchors all file operations to a verified
 //!   open directory descriptor (`openat` / `renameat` / `unlinkat`) to eliminate TOCTOU races.
+//! - Directory hardening on Windows: normalizes trailing `\` / `/` separators and terminal `.`
+//!   components, opens/creates cache directories with an explicit `SE_DACL_PROTECTED` owner-only
+//!   DACL (matching the current process `TokenUser` SID via `GetSecurityInfo` / `SetSecurityInfo`),
+//!   rejects reparse points/junctions/symlinks via `FILE_FLAG_OPEN_REPARSE_POINT`, anchors file
+//!   opens and temp creation to the verified directory handle via `NtCreateFile(RootDirectory,
+//!   FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE)`, verifies `NumberOfLinks == 1` + owner
+//!   SID + owner-only DACL on loads, and atomically publishes read-only artifacts via
+//!   `NtSetInformationFile(FileRenameInformationEx)` with POSIX replacement semantics.
 //! - Integrity verification: every `.wtaot` artifact carries a 120-byte header with magic
 //!   `"WTAOTC01"`, format version, `STORE_ABI_VERSION`, 32-byte engine config fingerprint,
 //!   32-byte cache key, and 32-byte SHA-256 digest over the serialized `WTMS0002` payload, with a
 //!   strict 512 MiB cap enforced on both bounded streaming reads and envelope publication.
 //! - Corrupt, tampered, symlinked, or mismatched cache entries are rejected without loading and
-//!   automatically recovered by clean recompilation + atomic read-only (`0o444`) replacement.
-//! - Non-Unix platforms (including Windows): on-disk cache loading and publication are currently
-//!   disabled/bypassed cleanly (lookup returns `Ok(None)` and store is a `Ok(())` no-op) until
-//!   private directory ACL verification, handle-relative reparse-point-free open, and atomic
-//!   replacement are implemented, ensuring `unsafe Module::deserialize` is never called on
-//!   unverified path-opened files and eliminating delete-before-rename windows.
+//!   automatically recovered by clean recompilation + atomic read-only replacement.
+//! - Other non-Unix/non-Windows targets: on-disk cache loading and publication are bypassed
+//!   cleanly (lookup returns `Ok(None)` and store is an `Ok(())` no-op).
 
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicU64;
 
 use sha2::{Digest, Sha256};
@@ -35,20 +40,20 @@ use crate::error::Result;
 use crate::module::{Module, compile_wasm_so, host_cache_salt};
 
 /// On-disk artifact cache envelope magic (`"WTAOTC01"`).
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const CACHE_MAGIC: [u8; 8] = *b"WTAOTC01";
 /// Current `.wtaot` envelope format version.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const CACHE_FORMAT_VERSION: u32 = 1;
 /// Fixed header byte size:
 /// `magic(8) + version(4) + abi(4) + engine_fp(32) + cache_key(32) + payload_sha256(32) + payload_len(8) = 120`.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 32 + 32 + 32 + 8;
 /// Defensive upper bound on a cached `.wtaot` artifact (512 MiB), enforced on both reads and writes.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const MAX_CACHED_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn target_triple() -> String {
@@ -230,7 +235,7 @@ pub(crate) fn compute_cache_key(
     h.finalize().into()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hex_digest(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -241,8 +246,7 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
     out
 }
 
-#[cfg(any(unix, test))]
-fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     if a.len() != 32 {
         return false;
     }
@@ -253,7 +257,7 @@ fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn encode_cache_envelope_with_cap(
     engine_fp: &[u8; 32],
     cache_key: &[u8; 32],
@@ -277,7 +281,7 @@ fn encode_cache_envelope_with_cap(
     Some(out)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn encode_cache_envelope(
     engine_fp: &[u8; 32],
     cache_key: &[u8; 32],
@@ -286,7 +290,7 @@ fn encode_cache_envelope(
     encode_cache_envelope_with_cap(engine_fp, cache_key, serialized, MAX_CACHED_ARTIFACT_BYTES)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn read_bounded_stream<R: std::io::Read>(
     reader: R,
     hint_len: usize,
@@ -305,7 +309,7 @@ fn read_bounded_stream<R: std::io::Read>(
     Some(raw)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn verify_cache_envelope<'a>(
     raw: &'a [u8],
     expected_fp: &[u8; 32],
@@ -594,14 +598,237 @@ mod os_impl {
     }
 }
 
-/// Non-Unix (including Windows) artifact cache stub.
-///
-/// On-disk cache loading and publication are intentionally disabled on non-Unix platforms until
-/// private directory ACL verification, handle-relative reparse-point-free open, and atomic
-/// replacement are implemented. Lookup cleanly returns `Ok(None)` and publication is a `Ok(())`
-/// no-op, ensuring `unsafe Module::deserialize` is never invoked on unverified path-opened files
-/// and avoiding non-atomic delete-before-rename windows.
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod os_impl {
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::FromRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        CACHE_HEADER_LEN, MAX_CACHED_ARTIFACT_BYTES, NEXT_TEMP_SEQ, encode_cache_envelope,
+        hex_digest, read_bounded_stream, verify_cache_envelope,
+    };
+    use crate::config::Engine;
+    use crate::error::{Error, Result};
+    use crate::module::Module;
+    use crate::os_windows::{
+        self, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, HandleSecurityStatus, OwnedSid,
+        WinHandle,
+    };
+
+    pub(super) struct CacheDirHandle {
+        pub(super) dir_handle: WinHandle,
+        pub(super) user_sid: OwnedSid,
+    }
+
+    pub(super) fn open_hardened_dir(dir: &Path) -> Result<CacheDirHandle> {
+        let raw_units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        let norm_units =
+            os_windows::normalize_windows_cache_dir_units(&raw_units).map_err(Error::msg)?;
+        let norm_path = PathBuf::from(OsString::from_wide(&norm_units));
+        let mut wide_nul = norm_units;
+        wide_nul.push(0);
+
+        let user_sid = os_windows::current_process_user_sid().map_err(|err| {
+            Error::msg(format!(
+                "failed to query current process user SID for artifact cache: {err}"
+            ))
+        })?;
+
+        let dir_handle = match os_windows::open_existing_dir_no_reparse(&wide_nul) {
+            Ok(h) => h,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(code)
+                        if code == ERROR_FILE_NOT_FOUND as i32
+                            || code == ERROR_PATH_NOT_FOUND as i32
+                ) =>
+            {
+                if let Some(parent) = norm_path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        Error::msg(format!(
+                            "failed to create parent directory for artifact cache '{}': {err}",
+                            norm_path.display()
+                        ))
+                    })?;
+                }
+                match os_windows::create_private_dir_wide(&wide_nul, &user_sid) {
+                    Ok(()) => {}
+                    Err(err) if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) => {}
+                    Err(err) => {
+                        return Err(Error::msg(format!(
+                            "failed to create hardened artifact cache directory '{}': {err}",
+                            norm_path.display()
+                        )));
+                    }
+                }
+                os_windows::open_existing_dir_no_reparse(&wide_nul).map_err(|err| {
+                    Error::msg(format!(
+                        "failed to open hardened artifact cache directory '{}': {err}",
+                        norm_path.display()
+                    ))
+                })?
+            }
+            Err(e) => {
+                return Err(Error::msg(format!(
+                    "failed to open hardened artifact cache directory '{}': {e}",
+                    norm_path.display()
+                )));
+            }
+        };
+
+        let info = os_windows::get_handle_file_info(dir_handle.raw()).map_err(|err| {
+            Error::msg(format!(
+                "GetFileInformationByHandle failed on artifact cache directory '{}': {err}",
+                norm_path.display()
+            ))
+        })?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(Error::msg(
+                "artifact cache directory must not be a symlink or reparse point",
+            ));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(Error::msg("artifact cache path is not a directory"));
+        }
+
+        match os_windows::inspect_handle_security(dir_handle.raw(), &user_sid, true).map_err(
+            |err| {
+                Error::msg(format!(
+                    "failed to inspect security descriptor on artifact cache directory '{}': {err}",
+                    norm_path.display()
+                ))
+            },
+        )? {
+            HandleSecurityStatus::Hardened => {}
+            HandleSecurityStatus::WrongOwner => {
+                return Err(Error::msg(
+                    "artifact cache directory is not owned by the current user",
+                ));
+            }
+            HandleSecurityStatus::NeedsDaclHardening => {
+                os_windows::harden_dir_handle_dacl(dir_handle.raw(), &user_sid).map_err(|err| {
+                    Error::msg(format!(
+                        "failed to enforce owner-only protected DACL on artifact cache directory '{}': {err}",
+                        norm_path.display()
+                    ))
+                })?;
+                let verified =
+                    os_windows::inspect_handle_security(dir_handle.raw(), &user_sid, true)
+                        .map_err(|err| {
+                            Error::msg(format!(
+                                "failed to re-verify DACL on artifact cache directory '{}': {err}",
+                                norm_path.display()
+                            ))
+                        })?;
+                if verified != HandleSecurityStatus::Hardened {
+                    return Err(Error::msg(
+                        "artifact cache directory does not enforce an owner-only protected DACL",
+                    ));
+                }
+            }
+        }
+
+        Ok(CacheDirHandle {
+            dir_handle,
+            user_sid,
+        })
+    }
+
+    pub(super) fn try_load(
+        handle: &CacheDirHandle,
+        engine: &Engine,
+        engine_fp: &[u8; 32],
+        cache_key: &[u8; 32],
+    ) -> Result<Option<Module>> {
+        let fname = format!("{}.wtaot", hex_digest(cache_key));
+        let Ok(file_handle) =
+            os_windows::nt_open_file_relative_read(handle.dir_handle.raw(), &fname)
+        else {
+            return Ok(None);
+        };
+        let Ok(info) = os_windows::get_handle_file_info(file_handle.raw()) else {
+            return Ok(None);
+        };
+        let len = (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
+        if !os_windows::evaluate_windows_file_metadata(
+            info.dw_file_attributes,
+            info.n_number_of_links,
+            len,
+            CACHE_HEADER_LEN as u64,
+            MAX_CACHED_ARTIFACT_BYTES as u64,
+        ) {
+            return Ok(None);
+        }
+        if os_windows::inspect_handle_security(file_handle.raw(), &handle.user_sid, false).ok()
+            != Some(HandleSecurityStatus::Hardened)
+        {
+            return Ok(None);
+        }
+
+        // SAFETY: `file_handle` is a freshly opened synchronous Win32 file handle whose ownership
+        // transfers cleanly to `File`.
+        let file = unsafe { File::from_raw_handle(file_handle.into_raw()) };
+        let Some(raw) = read_bounded_stream(file, len as usize, MAX_CACHED_ARTIFACT_BYTES) else {
+            return Ok(None);
+        };
+        let Some(payload) = verify_cache_envelope(&raw, engine_fp, cache_key) else {
+            return Ok(None);
+        };
+        // SAFETY: `payload` was opened handle-relatively via `NtCreateFile(RootDirectory,
+        // FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE)` inside a verified owner-only
+        // protected-DACL directory, validated for `NumberOfLinks == 1`, owner SID, owner-only
+        // DACL, bounded size, exact SHA-256 digest, `STORE_ABI_VERSION`, `engine_fp`, and
+        // `cache_key` before deserialization.
+        Ok(unsafe { Module::deserialize(engine, payload) }.ok())
+    }
+
+    pub(super) fn store_atomic(
+        handle: &CacheDirHandle,
+        engine_fp: &[u8; 32],
+        cache_key: &[u8; 32],
+        serialized: &[u8],
+    ) -> Result<()> {
+        let Some(envelope) = encode_cache_envelope(engine_fp, cache_key, serialized) else {
+            return Ok(());
+        };
+        let final_name = format!("{}.wtaot", hex_digest(cache_key));
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".tmp-{}-{seq}.wtaot", std::process::id());
+        let Ok(tmp_handle) = os_windows::nt_create_private_file_relative(
+            handle.dir_handle.raw(),
+            &tmp_name,
+            &handle.user_sid,
+        ) else {
+            return Ok(());
+        };
+
+        let published = os_windows::write_all_handle(tmp_handle.raw(), &envelope).is_ok()
+            && os_windows::flush_handle(tmp_handle.raw()).is_ok()
+            && os_windows::set_handle_readonly(tmp_handle.raw()).is_ok()
+            && os_windows::rename_handle_relative_atomic(
+                tmp_handle.raw(),
+                handle.dir_handle.raw(),
+                &final_name,
+            );
+        if !published {
+            os_windows::delete_handle_readonly_aware(tmp_handle.raw());
+        }
+        drop(tmp_handle);
+        Ok(())
+    }
+}
+
+/// Fallback artifact cache stub for exotic platforms that are neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
 mod os_impl {
     use std::path::Path;
 
@@ -637,9 +864,9 @@ mod os_impl {
 /// Looks up a verified precompiled `.wtaot` artifact in `cache_dir`; on miss or rejected corrupt
 /// entry, compiles `wasm_bytes` cleanly and atomically persists the verified read-only artifact.
 ///
-/// On non-Unix platforms (including Windows), on-disk cache loading and publication are bypassed
-/// cleanly until private directory ACL verification, handle-relative reparse-point-free open, and
-/// atomic replacement are implemented; every call compiles cleanly in memory.
+/// Hardened on both Unix (`0o700` dir, `O_NOFOLLOW`, `openat`/`renameat`) and Windows (protected
+/// owner-only DACL, `FILE_FLAG_OPEN_REPARSE_POINT`, handle-relative `NtCreateFile`, atomic
+/// `FileRenameInformationEx`). Other platforms bypass on-disk persistence cleanly.
 pub(crate) fn load_or_compile(
     engine: &Engine,
     cache_dir: &Path,
@@ -664,11 +891,11 @@ pub(crate) fn load_or_compile(
     )?;
     // SAFETY: the trusted compiler just produced this image for this Engine.
     let module = unsafe { Module::from_so_bytes(engine, so_bytes)? };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Ok(serialized) = module.serialize() {
         let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &serialized);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &[]);
     Ok(module)
 }
@@ -793,5 +1020,231 @@ mod tests {
         assert_eq!(norm("./"), PathBuf::from("."));
         assert_eq!(norm("./."), PathBuf::from("."));
         assert!(os_impl::normalize_cache_dir_path(Path::new("")).is_err());
+    }
+
+    #[cfg(windows)]
+    mod windows_tests {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+        use crate::os_windows::{self, HandleSecurityStatus};
+        use crate::{Instance, Store};
+
+        static WIN_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        struct WinTempDir(PathBuf);
+
+        impl WinTempDir {
+            fn new(tag: &str) -> Self {
+                let seq = WIN_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "wtime-win-cache-unit-{tag}-{}-{seq}",
+                    std::process::id()
+                ));
+                clear_readonly_recursive(&path);
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        fn clear_readonly_recursive(path: &Path) {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            if meta.file_type().is_symlink() {
+                return;
+            }
+            if meta.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(path) {
+                    for ent in rd.flatten() {
+                        clear_readonly_recursive(&ent.path());
+                    }
+                }
+            } else {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+
+        impl Drop for WinTempDir {
+            fn drop(&mut self) {
+                clear_readonly_recursive(&self.0);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn windows_cache_creates_and_tightens_protected_owner_only_dacl() {
+            let root = WinTempDir::new("dacl");
+            let wasm = wat::parse_str(
+                r#"(module (func (export "add") (param i32 i32) (result i32)
+                    (i32.add (local.get 0) (local.get 1))))"#,
+            )
+            .unwrap();
+
+            // 1. Fresh cache directory created directly with SE_DACL_PROTECTED owner-only DACL.
+            let fresh_dir = root.path().join("nested").join("fresh_cache");
+            let handle = os_impl::open_hardened_dir(&fresh_dir).unwrap();
+            assert_eq!(
+                os_windows::inspect_handle_security(
+                    handle.dir_handle.raw(),
+                    &handle.user_sid,
+                    true
+                )
+                .unwrap(),
+                HandleSecurityStatus::Hardened
+            );
+            drop(handle);
+
+            // 2. Pre-existing directory with default inherited ACLs gets tightened in-place.
+            let precreated_dir = root.path().join("precreated_cache");
+            std::fs::create_dir_all(&precreated_dir).unwrap();
+            let handle2 = os_impl::open_hardened_dir(&precreated_dir).unwrap();
+            assert_eq!(
+                os_windows::inspect_handle_security(
+                    handle2.dir_handle.raw(),
+                    &handle2.user_sid,
+                    true
+                )
+                .unwrap(),
+                HandleSecurityStatus::Hardened
+            );
+            drop(handle2);
+
+            // 3. Cold compile -> publish read-only .wtaot -> warm hit on fresh Engine.
+            let mut cfg = Config::new();
+            cfg.artifact_cache_dir(&fresh_dir);
+            let e1 = Engine::new(&cfg).unwrap();
+            let m1 = Module::new(&e1, &wasm).unwrap();
+
+            let entries: Vec<_> = std::fs::read_dir(&fresh_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert!(
+                std::fs::symlink_metadata(&entries[0])
+                    .unwrap()
+                    .permissions()
+                    .readonly(),
+                "published Windows .wtaot artifact must have FILE_ATTRIBUTE_READONLY"
+            );
+
+            let e2 = Engine::new(&cfg).unwrap();
+            let m2 = Module::new(&e2, &wasm).unwrap();
+            assert_eq!(m1.fingerprint(), m2.fingerprint());
+            let mut store = Store::new(&e2, ());
+            let inst = Instance::new(&mut store, &m2, &[]).unwrap();
+            let f = inst
+                .get_typed_func::<(i32, i32), i32>(&mut store, "add")
+                .unwrap();
+            assert_eq!(f.call(&mut store, (19, 23)).unwrap(), 42);
+        }
+
+        #[test]
+        fn windows_cache_rejects_junction_reparse_point_and_trailing_aliases() {
+            let root = WinTempDir::new("junction");
+            let target = root.path().join("real_target");
+            std::fs::create_dir_all(&target).unwrap();
+            let junction = root.path().join("junction_cache");
+
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .status()
+                .expect("spawn cmd /C mklink /J");
+            assert!(status.success(), "mklink /J must succeed on NTFS");
+
+            let j_str = junction.to_str().unwrap();
+            for alias in [
+                j_str.to_owned(),
+                format!(r"{j_str}\"),
+                format!(r"{j_str}\\\"),
+                format!(r"{j_str}\."),
+                format!(r"{j_str}\.\"),
+            ] {
+                let err = os_impl::open_hardened_dir(Path::new(&alias))
+                    .err()
+                    .expect("junction cache dir must be rejected");
+                assert!(
+                    err.to_string().contains("reparse") || err.to_string().contains("symlink"),
+                    "expected reparse-point rejection for '{alias}', got: {err}"
+                );
+            }
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "junction target directory must remain completely untouched"
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
+
+        #[test]
+        fn windows_cache_rejects_hardlink_entry_and_replaces_atomically() {
+            let root = WinTempDir::new("hardlink");
+            let cache_dir = root.path().join("cache");
+            let wasm = wat::parse_str(
+                r#"(module (func (export "mul") (param i32 i32) (result i32)
+                    (i32.mul (local.get 0) (local.get 1))))"#,
+            )
+            .unwrap();
+
+            let mut cfg = Config::new();
+            cfg.artifact_cache_dir(&cache_dir);
+            let engine = Engine::new(&cfg).unwrap();
+            let m0 = Module::new(&engine, &wasm).unwrap();
+
+            let artifact_path = std::fs::read_dir(&cache_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let valid_bytes = std::fs::read(&artifact_path).unwrap();
+
+            let decoy_path = root.path().join("decoy.bin");
+            std::fs::write(&decoy_path, &valid_bytes).unwrap();
+
+            // Replace the cache artifact with a hardlink to `decoy_path` (NumberOfLinks == 2).
+            let mut perms = std::fs::metadata(&artifact_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&artifact_path, perms).unwrap();
+            std::fs::remove_file(&artifact_path).unwrap();
+            std::fs::hard_link(&decoy_path, &artifact_path).unwrap();
+
+            // Corrupt the decoy bytes via the decoy path after linking, then verify cache
+            // rejects the hardlink (NumberOfLinks != 1) and atomically replaces `artifact_path`
+            // without modifying `decoy_path`.
+            let decoy_marker = b"DECOY_HARDLINK_MUST_STAY_INTACT";
+            std::fs::write(&decoy_path, decoy_marker).unwrap();
+
+            let m1 = Module::new(&engine, &wasm).unwrap();
+            assert_eq!(m0.fingerprint(), m1.fingerprint());
+            assert_eq!(
+                std::fs::read(&decoy_path).unwrap(),
+                decoy_marker,
+                "hardlink decoy target must never be overwritten"
+            );
+            assert_eq!(
+                std::fs::read(&artifact_path).unwrap(),
+                valid_bytes,
+                "hardlinked entry must be atomically replaced with valid .wtaot artifact"
+            );
+            assert!(
+                std::fs::symlink_metadata(&artifact_path)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+        }
     }
 }
