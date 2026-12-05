@@ -54,6 +54,7 @@
 pub mod async_canon;
 pub mod async_rt;
 pub mod canon;
+pub mod http2;
 pub mod instance;
 pub mod linker;
 pub mod precompile;
@@ -102,6 +103,12 @@ pub use canon::{
     MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alignment,
     byte_size, core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
     core_func_type_to_aot, ensure_memory32, flat_types,
+};
+pub use http2::{
+    H2BodyChunk, H2BodySender, H2BodyStream, H2ClientConn, H2ClientPool, H2Config, H2Error,
+    H2ErrorCode, H2ErrorScope, H2Header, H2PoolKey, H2RequestHead, H2ResponseFuture,
+    H2ResponseHead, H2ResponseSender, H2ServerConn, H2ShutdownHandle, H2Transport, HTTP2_PREFACE,
+    HpackDecoder, HpackEncoder, alpn_protocols_with_h2, is_h2c_preface, is_h2c_preface_prefix,
 };
 pub use instance::{
     NativeComponent, NativeComponentExport, NativeComponentFunc, NativeComponentInstance,

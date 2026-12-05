@@ -1,0 +1,4570 @@
+//! Reactor-driven async HTTP/2 transport ([`H2Transport`]), streaming body & trailer channels
+//! ([`H2BodyStream`], [`H2BodySender`]), multiplexed server ([`H2ServerConn`]), multiplexed
+//! outbound client ([`H2ClientConn`]), and connection pool ([`H2ClientPool`]).
+//!
+//! Built directly on `std::net::TcpStream`, `crate::async_rt` (`ReactorIoGuard`,
+//! `TimerRegistration`, `register_current_tcp_stream`), and optional `rustls` under
+//! `#[cfg(feature = "tls")]` with `#![forbid(unsafe_code)]`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use wtime_wasi_host::ReactorInterest;
+
+use crate::async_rt::{ReactorIoGuard, TimerRegistration, register_current_tcp_stream};
+
+use super::frame::{
+    AssembledFrame, DEFAULT_INITIAL_WINDOW_SIZE, DataFrame, DoSGuard, Frame, GoAwayFrame,
+    HeaderBlockAssembler, MAX_STREAM_ID, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, PingFrame,
+    RstStreamFrame, Setting, SettingsFrame, WindowUpdateFrame, apply_initial_window_delta,
+    apply_window_update, encode_frame, encode_header_block_frames, parse_frame,
+};
+use super::hpack::{
+    HpackDecoder, HpackEncoder, validate_outgoing_request_head, validate_outgoing_response_head,
+    validate_outgoing_trailers, validate_request_headers, validate_response_headers,
+    validate_trailers,
+};
+use super::{
+    H2Config, H2Error, H2ErrorCode, H2Header, H2RequestHead, H2ResponseHead, HTTP2_PREFACE,
+};
+
+/// Maximum bytes buffered in a connection's outbound wire buffer before pausing `DATA` frame
+/// scheduling so high-priority control frames stay low-latency.
+const OUTBOUND_DATA_HIGH_WATER: usize = 65_536;
+
+/// Maximum per-tick progress iterations inside a single `Future::poll` before yielding back to
+/// `AsyncComponentRuntime` to guarantee fairness across connections.
+const MAX_POLL_ITERATIONS: usize = 64;
+
+/// Maximum single chunk size queued into a stream's send channel at once so backpressure applies
+/// smoothly even when callers pass very large buffers.
+const MAX_SEND_CHUNK_SLICE: usize = 16_384;
+
+/// Maximum entries tracked in `recently_reset_locally` before pruning.
+const MAX_RECENTLY_RESET_TRACKED: usize = 512;
+
+fn update_waker(slot: &mut Option<Waker>, new_waker: &Waker) {
+    match slot {
+        Some(existing) if existing.will_wake(new_waker) => {}
+        _ => *slot = Some(new_waker.clone()),
+    }
+}
+
+fn interest_for(want_read: bool, want_write: bool) -> ReactorInterest {
+    match (want_read, want_write) {
+        (true, true) => ReactorInterest::READABLE | ReactorInterest::WRITABLE,
+        (false, true) => ReactorInterest::WRITABLE,
+        _ => ReactorInterest::READABLE,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Non-Blocking Async Transport (`H2Transport`: Plain `h2c` & Optional `rustls` TLS)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum TransportReadStep {
+    Bytes(usize),
+    Eof,
+    WouldBlock { want_read: bool, want_write: bool },
+}
+
+/// Non-blocking HTTP/2 transport supporting cleartext TCP (`h2c`) and optional `rustls` TLS 1.2/1.3
+/// (`h2` via ALPN) under `#[cfg(feature = "tls")]`.
+pub enum H2Transport {
+    /// Cleartext non-blocking TCP transport (`h2c`).
+    Plain(TcpStream),
+    /// TLS-encrypted non-blocking transport (`rustls::ServerConnection` or `ClientConnection`).
+    #[cfg(feature = "tls")]
+    Tls {
+        /// Underlying non-blocking TCP socket.
+        stream: TcpStream,
+        /// Boxed `rustls` server or client TLS session state.
+        conn: Box<rustls::Connection>,
+        /// Whether clean TLS EOF has been observed.
+        eof: bool,
+    },
+}
+
+impl std::fmt::Debug for H2Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(s) => f.debug_tuple("H2Transport::Plain").field(s).finish(),
+            #[cfg(feature = "tls")]
+            Self::Tls { stream, eof, .. } => f
+                .debug_struct("H2Transport::Tls")
+                .field("stream", stream)
+                .field("eof", eof)
+                .finish(),
+        }
+    }
+}
+
+impl H2Transport {
+    /// Wraps a `TcpStream` as a non-blocking cleartext (`h2c`) transport with `TCP_NODELAY`
+    /// enabled.
+    pub fn plain(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self::Plain(stream))
+    }
+
+    /// Wraps a `TcpStream` as a non-blocking server-side `rustls` TLS transport.
+    ///
+    /// Call [`Self::handshake`] before starting [`H2ServerConn`] (or pass a connection whose
+    /// handshake has already completed).
+    #[cfg(feature = "tls")]
+    pub fn tls_server(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        let conn = rustls::ServerConnection::new(config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self::Tls {
+            stream,
+            conn: Box::new(rustls::Connection::Server(conn)),
+            eof: false,
+        })
+    }
+
+    /// Wraps an already-established (or mid-handshake) `rustls::ServerConnection` and `TcpStream`
+    /// into an [`H2Transport`].
+    #[cfg(feature = "tls")]
+    pub fn from_tls_server_connection(
+        stream: TcpStream,
+        conn: rustls::ServerConnection,
+    ) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self::Tls {
+            stream,
+            conn: Box::new(rustls::Connection::Server(conn)),
+            eof: false,
+        })
+    }
+
+    /// Wraps a `TcpStream` as a non-blocking client-side `rustls` TLS transport.
+    #[cfg(feature = "tls")]
+    pub fn tls_client(
+        stream: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: rustls::pki_types::ServerName<'static>,
+    ) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        let conn = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self::Tls {
+            stream,
+            conn: Box::new(rustls::Connection::Client(conn)),
+            eof: false,
+        })
+    }
+
+    /// Returns `true` if this transport uses TLS encryption.
+    pub fn is_tls(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            #[cfg(feature = "tls")]
+            Self::Tls { .. } => true,
+        }
+    }
+
+    /// Returns a reference to the underlying `TcpStream`.
+    pub fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            #[cfg(feature = "tls")]
+            Self::Tls { stream, .. } => stream,
+        }
+    }
+
+    /// Returns the remote peer socket address.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp_stream().peer_addr()
+    }
+
+    /// Returns the ALPN protocol negotiated during the TLS handshake, if any.
+    #[cfg(feature = "tls")]
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls { conn, .. } => conn.alpn_protocol(),
+        }
+    }
+
+    /// Completes the non-blocking TLS handshake using `OsReactor` readiness notifications up to
+    /// `timeout`. No-op for plain `h2c` transports.
+    #[cfg(feature = "tls")]
+    pub async fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
+        H2TlsHandshakeFuture {
+            transport: self,
+            deadline: Instant::now() + timeout,
+            io_guard: None,
+            timer: TimerRegistration::new(),
+        }
+        .await
+    }
+
+    /// Sends a TLS `close_notify` alert and attempts a non-blocking flush up to `timeout`.
+    #[cfg(feature = "tls")]
+    pub async fn shutdown_tls(&mut self, timeout: Duration) {
+        H2TlsShutdownFuture {
+            transport: self,
+            notified: false,
+            deadline: Instant::now() + timeout.min(Duration::from_millis(250)),
+            io_guard: None,
+            timer: TimerRegistration::new(),
+        }
+        .await;
+    }
+
+    fn register_reactor(
+        &self,
+        interest: ReactorInterest,
+        cx: &Context<'_>,
+    ) -> Option<io::Result<ReactorIoGuard>> {
+        register_current_tcp_stream(self.tcp_stream(), interest, cx)
+    }
+
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            #[cfg(feature = "tls")]
+            Self::Tls { conn, .. } => conn.wants_write(),
+        }
+    }
+
+    fn try_read_nonblocking(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max_extra: usize,
+    ) -> io::Result<TransportReadStep> {
+        let mut tmp = [0u8; 8192];
+        let want = tmp.len().min(max_extra.max(1));
+        match self {
+            Self::Plain(stream) => loop {
+                match stream.read(&mut tmp[..want]) {
+                    Ok(0) => return Ok(TransportReadStep::Eof),
+                    Ok(n) => {
+                        dst.extend_from_slice(&tmp[..n]);
+                        return Ok(TransportReadStep::Bytes(n));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(TransportReadStep::WouldBlock {
+                            want_read: true,
+                            want_write: false,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+            #[cfg(feature = "tls")]
+            Self::Tls { stream, conn, eof } => loop {
+                if *eof {
+                    return Ok(TransportReadStep::Eof);
+                }
+                match conn.reader().read(&mut tmp[..want]) {
+                    Ok(0) => {
+                        *eof = true;
+                        return Ok(TransportReadStep::Eof);
+                    }
+                    Ok(n) => {
+                        dst.extend_from_slice(&tmp[..n]);
+                        return Ok(TransportReadStep::Bytes(n));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                while conn.wants_write() {
+                    match conn.write_tls(stream) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "TLS write returned 0 bytes",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !conn.wants_read() {
+                    if conn.wants_write() {
+                        return Ok(TransportReadStep::WouldBlock {
+                            want_read: false,
+                            want_write: true,
+                        });
+                    }
+                    *eof = true;
+                    return Ok(TransportReadStep::Eof);
+                }
+                match conn.read_tls(stream) {
+                    Ok(0) => match conn.reader().read(&mut tmp[..want]) {
+                        Ok(0) => {
+                            *eof = true;
+                            return Ok(TransportReadStep::Eof);
+                        }
+                        Ok(n) => {
+                            dst.extend_from_slice(&tmp[..n]);
+                            return Ok(TransportReadStep::Bytes(n));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            *eof = true;
+                            return Ok(TransportReadStep::Eof);
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    Ok(_) => match conn.process_new_packets() {
+                        Ok(_) => continue,
+                        Err(tls_err) => {
+                            let _ = conn.write_tls(stream);
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, tls_err));
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(TransportReadStep::WouldBlock {
+                            want_read: true,
+                            want_write: conn.wants_write(),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+        }
+    }
+
+    fn try_flush_nonblocking(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Plain(_) => Ok(true),
+            #[cfg(feature = "tls")]
+            Self::Tls { stream, conn, .. } => {
+                while conn.wants_write() {
+                    match conn.write_tls(stream) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "TLS flush returned 0 bytes",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn try_write_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Plain(stream) => loop {
+                match stream.write(data) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "HTTP/2 write returned 0 bytes",
+                        ));
+                    }
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+            },
+            #[cfg(feature = "tls")]
+            Self::Tls { .. } => {
+                if !self.try_flush_nonblocking()? {
+                    return Ok(0);
+                }
+                let chunk = &data[..data.len().min(16 * 1024)];
+                let written = match self {
+                    Self::Tls { conn, .. } => conn.writer().write(chunk)?,
+                    Self::Plain(_) => unreachable!(),
+                };
+                let _ = self.try_flush_nonblocking()?;
+                Ok(written)
+            }
+        }
+    }
+
+    fn shutdown_write_best_effort(&self) {
+        let _ = self.tcp_stream().shutdown(Shutdown::Write);
+    }
+}
+
+#[cfg(feature = "tls")]
+struct H2TlsHandshakeFuture<'a> {
+    transport: &'a mut H2Transport,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+#[cfg(feature = "tls")]
+impl Future for H2TlsHandshakeFuture<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        this.io_guard = None;
+        let H2Transport::Tls { stream, conn, .. } = &mut *this.transport else {
+            this.timer.cancel();
+            return Poll::Ready(Ok(()));
+        };
+        loop {
+            let mut blocked_write = false;
+            while conn.wants_write() {
+                match conn.write_tls(stream) {
+                    Ok(0) => {
+                        this.timer.cancel();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS handshake write returned 0 bytes",
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        blocked_write = true;
+                        break;
+                    }
+                    Err(e) => {
+                        this.timer.cancel();
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+
+            if !conn.is_handshaking() && !conn.wants_write() {
+                this.timer.cancel();
+                return Poll::Ready(Ok(()));
+            }
+
+            let mut blocked_read = false;
+            if conn.wants_read() && !blocked_write {
+                match conn.read_tls(stream) {
+                    Ok(0) => {
+                        this.timer.cancel();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF during HTTP/2 TLS handshake",
+                        )));
+                    }
+                    Ok(_) => match conn.process_new_packets() {
+                        Ok(_) => continue,
+                        Err(tls_err) => {
+                            let _ = conn.write_tls(stream);
+                            this.timer.cancel();
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                tls_err,
+                            )));
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        blocked_read = true;
+                    }
+                    Err(e) => {
+                        this.timer.cancel();
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+
+            if blocked_read || blocked_write {
+                let now = Instant::now();
+                if now >= this.deadline {
+                    this.timer.cancel();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP/2 TLS handshake timed out",
+                    )));
+                }
+                let interest = interest_for(conn.wants_read(), conn.wants_write());
+                let mut wake_at = this.deadline;
+                if let Some(Ok(guard)) = register_current_tcp_stream(stream, interest, cx) {
+                    this.io_guard = Some(guard);
+                } else {
+                    wake_at = wake_at.min(now + Duration::from_millis(5));
+                }
+                this.timer.arm(cx, wake_at);
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+struct H2TlsShutdownFuture<'a> {
+    transport: &'a mut H2Transport,
+    notified: bool,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+#[cfg(feature = "tls")]
+impl Future for H2TlsShutdownFuture<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        this.io_guard = None;
+        let H2Transport::Tls { stream, conn, .. } = &mut *this.transport else {
+            this.timer.cancel();
+            return Poll::Ready(());
+        };
+        if !this.notified {
+            conn.send_close_notify();
+            this.notified = true;
+        }
+        while conn.wants_write() {
+            match conn.write_tls(stream) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= this.deadline {
+                        break;
+                    }
+                    let mut wake_at = this.deadline;
+                    if let Some(Ok(guard)) =
+                        register_current_tcp_stream(stream, ReactorInterest::WRITABLE, cx)
+                    {
+                        this.io_guard = Some(guard);
+                    } else {
+                        wake_at = wake_at.min(now + Duration::from_millis(5));
+                    }
+                    this.timer.arm(cx, wake_at);
+                    return Poll::Pending;
+                }
+                Err(_) => break,
+            }
+        }
+        this.timer.cancel();
+        Poll::Ready(())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared Wire Buffer & Streaming Body/Trailer Channels
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ByteBuffer {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ByteBuffer {
+    fn from_initial(initial: Vec<u8>) -> Self {
+        Self {
+            buf: initial,
+            pos: 0,
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.buf.len());
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 8192 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos > 0 && (self.pos >= 4096 || self.pos * 2 >= self.buf.len()) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn push_buf_mut(&mut self) -> &mut Vec<u8> {
+        self.compact_if_needed();
+        &mut self.buf
+    }
+}
+
+/// A streaming body item yielded by [`H2BodyStream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum H2BodyChunk {
+    /// Application payload bytes from an HTTP/2 `DATA` frame.
+    Data(Vec<u8>),
+    /// Trailing header fields received in a final `HEADERS` frame with `END_STREAM`.
+    Trailers(Vec<H2Header>),
+}
+
+struct RecvStreamInner {
+    chunks: VecDeque<H2BodyChunk>,
+    buffered_bytes: usize,
+    unreported_consumed: usize,
+    conn_consumed: Arc<AtomicUsize>,
+    remote_eof: bool,
+    error: Option<H2Error>,
+    dropped: bool,
+    waker: Option<Waker>,
+}
+
+impl RecvStreamInner {
+    fn new(remote_eof: bool, conn_consumed: Arc<AtomicUsize>) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            buffered_bytes: 0,
+            unreported_consumed: 0,
+            conn_consumed,
+            remote_eof,
+            error: None,
+            dropped: false,
+            waker: None,
+        }
+    }
+
+    fn push_data(&mut self, data: Vec<u8>) -> Option<Waker> {
+        if self.dropped {
+            self.unreported_consumed = self.unreported_consumed.saturating_add(data.len());
+            self.conn_consumed.fetch_add(data.len(), Ordering::AcqRel);
+            return None;
+        }
+        if !data.is_empty() {
+            self.buffered_bytes = self.buffered_bytes.saturating_add(data.len());
+            self.chunks.push_back(H2BodyChunk::Data(data));
+        }
+        self.waker.take()
+    }
+
+    fn push_trailers(&mut self, trailers: Vec<H2Header>) -> Option<Waker> {
+        if !self.dropped && !trailers.is_empty() {
+            self.chunks.push_back(H2BodyChunk::Trailers(trailers));
+        }
+        self.remote_eof = true;
+        self.waker.take()
+    }
+
+    fn mark_eof(&mut self) -> Option<Waker> {
+        self.remote_eof = true;
+        self.waker.take()
+    }
+
+    fn set_error(&mut self, err: H2Error) -> Option<Waker> {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+        self.remote_eof = true;
+        self.waker.take()
+    }
+
+    fn take_unreported_consumed(&mut self) -> usize {
+        let n = self.unreported_consumed;
+        self.unreported_consumed = 0;
+        n
+    }
+
+    fn discard_all_buffered(&mut self) {
+        let mut discarded = 0usize;
+        while let Some(chunk) = self.chunks.pop_front() {
+            if let H2BodyChunk::Data(b) = chunk {
+                discarded = discarded.saturating_add(b.len());
+            }
+        }
+        self.buffered_bytes = 0;
+        if discarded > 0 {
+            self.conn_consumed.fetch_add(discarded, Ordering::AcqRel);
+        }
+    }
+}
+
+struct SendStreamInner {
+    chunks: VecDeque<Vec<u8>>,
+    buffered_bytes: usize,
+    high_water_bytes: usize,
+    trailers: Option<Vec<H2Header>>,
+    eof: bool,
+    abort_code: Option<H2ErrorCode>,
+    cancelled: Option<H2Error>,
+    producer_waker: Option<Waker>,
+}
+
+impl SendStreamInner {
+    fn new(high_water_bytes: usize, eof: bool) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            buffered_bytes: 0,
+            high_water_bytes: high_water_bytes.max(16_384),
+            trailers: None,
+            eof,
+            abort_code: None,
+            cancelled: None,
+            producer_waker: None,
+        }
+    }
+
+    fn cancel(&mut self, err: H2Error) -> Option<Waker> {
+        if self.cancelled.is_none() {
+            self.cancelled = Some(err);
+        }
+        self.chunks.clear();
+        self.buffered_bytes = 0;
+        self.producer_waker.take()
+    }
+}
+
+#[derive(Clone)]
+enum DriverHook {
+    Server(Arc<ServerWakeState>),
+    Client(Arc<Mutex<ClientCore>>),
+}
+
+impl DriverHook {
+    fn notify_activity(&self) {
+        match self {
+            Self::Server(state) => state.notify_conn(),
+            Self::Client(core) => {
+                let wakers = {
+                    let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.drive_nonblocking_once()
+                };
+                for w in wakers {
+                    w.wake();
+                }
+            }
+        }
+    }
+}
+
+/// Async streaming receiver for HTTP/2 request or response body chunks and optional trailers.
+///
+/// Pulling chunks automatically credits the HTTP/2 stream and connection receive flow-control
+/// windows, providing true end-to-end backpressure.
+pub struct H2BodyStream {
+    stream_id: u32,
+    inner: Arc<Mutex<RecvStreamInner>>,
+    driver: DriverHook,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+    io_timeout: Duration,
+}
+
+impl H2BodyStream {
+    /// Returns the HTTP/2 stream identifier associated with this body stream.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Polls for the next [`H2BodyChunk`] (`Data` or `Trailers`), returning `Ok(None)` on clean
+    /// `END_STREAM`.
+    pub fn poll_next_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<H2BodyChunk>, H2Error>> {
+        self.io_guard = None;
+
+        if let Some(res) = self.try_pop_ready(cx) {
+            self.timer.cancel();
+            return Poll::Ready(res);
+        }
+
+        if let DriverHook::Client(core) = &self.driver {
+            let core_cloned = Arc::clone(core);
+            let deadline = Instant::now() + self.io_timeout;
+            if let Err(err) = drive_client_and_register(
+                &core_cloned,
+                cx,
+                &mut self.io_guard,
+                &mut self.timer,
+                deadline,
+            ) {
+                self.timer.cancel();
+                return Poll::Ready(Err(err));
+            }
+            if let Some(res) = self.try_pop_ready(cx) {
+                self.io_guard = None;
+                self.timer.cancel();
+                return Poll::Ready(res);
+            }
+        }
+
+        Poll::Pending
+    }
+
+    fn try_pop_ready(&self, cx: &Context<'_>) -> Option<Result<Option<H2BodyChunk>, H2Error>> {
+        let mut consumed = false;
+        let out = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(chunk) = guard.chunks.pop_front() {
+                if let H2BodyChunk::Data(ref b) = chunk {
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_sub(b.len());
+                    guard.unreported_consumed = guard.unreported_consumed.saturating_add(b.len());
+                    guard.conn_consumed.fetch_add(b.len(), Ordering::AcqRel);
+                    consumed = true;
+                }
+                Some(Ok(Some(chunk)))
+            } else if let Some(err) = guard.error.clone() {
+                Some(Err(err))
+            } else if guard.remote_eof {
+                Some(Ok(None))
+            } else {
+                update_waker(&mut guard.waker, cx.waker());
+                None
+            }
+        };
+        if consumed {
+            self.driver.notify_activity();
+        }
+        out
+    }
+
+    /// Awaits the next [`H2BodyChunk`] (`Data` or `Trailers`), or `Ok(None)` when the stream ends.
+    pub async fn next_chunk(&mut self) -> Result<Option<H2BodyChunk>, H2Error> {
+        std::future::poll_fn(|cx| self.poll_next_chunk(cx)).await
+    }
+
+    /// Collects all remaining body `Data` bytes and optional final `Trailers` until `END_STREAM`.
+    pub async fn collect_all(&mut self) -> Result<(Vec<u8>, Option<Vec<H2Header>>), H2Error> {
+        let mut body = Vec::new();
+        let mut trailers: Option<Vec<H2Header>> = None;
+        while let Some(chunk) = self.next_chunk().await? {
+            match chunk {
+                H2BodyChunk::Data(data) => body.extend_from_slice(&data),
+                H2BodyChunk::Trailers(t) => match &mut trailers {
+                    Some(existing) => existing.extend(t),
+                    None => trailers = Some(t),
+                },
+            }
+        }
+        Ok((body, trailers))
+    }
+}
+
+impl Drop for H2BodyStream {
+    fn drop(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dropped = true;
+            guard.waker = None;
+            let mut discarded = 0usize;
+            while let Some(chunk) = guard.chunks.pop_front() {
+                if let H2BodyChunk::Data(b) = chunk {
+                    discarded = discarded.saturating_add(b.len());
+                }
+            }
+            guard.buffered_bytes = 0;
+            if discarded > 0 {
+                guard.unreported_consumed = guard.unreported_consumed.saturating_add(discarded);
+                guard.conn_consumed.fetch_add(discarded, Ordering::AcqRel);
+            }
+        }
+        self.driver.notify_activity();
+    }
+}
+
+/// Async backpressured sender for HTTP/2 request or response body chunks and optional trailers.
+pub struct H2BodySender {
+    stream_id: u32,
+    inner: Arc<Mutex<SendStreamInner>>,
+    driver: DriverHook,
+    discard_body: bool,
+    finished: bool,
+    io_timeout: Duration,
+}
+
+impl H2BodySender {
+    /// Returns the HTTP/2 stream identifier associated with this body sender.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Returns `true` if the stream was cancelled by the peer (`RST_STREAM`) or connection closed.
+    pub fn is_cancelled(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancelled.is_some()
+    }
+
+    /// Sends application body bytes on this stream, applying backpressure when the stream's send
+    /// buffer is full or peer flow-control windows are exhausted.
+    pub async fn send_data(&mut self, data: Vec<u8>) -> Result<(), H2Error> {
+        if self.finished {
+            return Err(H2Error::stream(
+                self.stream_id,
+                H2ErrorCode::StreamClosed,
+                "cannot send DATA after stream finished",
+            ));
+        }
+        if self.discard_body {
+            // Suppress response body on HEAD requests while still surfacing peer cancellation.
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            return Ok(());
+        }
+        if data.is_empty() {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        if data.len() <= MAX_SEND_CHUNK_SLICE {
+            return self.send_single_chunk(data).await;
+        }
+
+        // Split oversized writes into bounded slices so flow-control backpressure applies smoothly.
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + MAX_SEND_CHUNK_SLICE).min(data.len());
+            self.send_single_chunk(data[offset..end].to_vec()).await?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    async fn send_single_chunk(&mut self, chunk: Vec<u8>) -> Result<(), H2Error> {
+        let mut pending_chunk = Some(chunk);
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+        let deadline = Instant::now() + self.io_timeout;
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            let pushed = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(err) = guard.cancelled.clone() {
+                    timer.cancel();
+                    return Poll::Ready(Err(err));
+                }
+                if guard.eof {
+                    timer.cancel();
+                    return Poll::Ready(Err(H2Error::stream(
+                        self.stream_id,
+                        H2ErrorCode::StreamClosed,
+                        "cannot send DATA on closed stream",
+                    )));
+                }
+                if guard.buffered_bytes < guard.high_water_bytes {
+                    let bytes = pending_chunk.take().expect("chunk available");
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_add(bytes.len());
+                    guard.chunks.push_back(bytes);
+                    true
+                } else {
+                    update_waker(&mut guard.producer_waker, cx.waker());
+                    false
+                }
+            };
+
+            if pushed {
+                timer.cancel();
+                self.driver.notify_activity();
+                return Poll::Ready(Ok(()));
+            }
+
+            match &self.driver {
+                DriverHook::Server(state) => {
+                    state.notify_conn();
+                    Poll::Pending
+                }
+                DriverHook::Client(core) => {
+                    if let Err(err) =
+                        drive_client_and_register(core, cx, &mut io_guard, &mut timer, deadline)
+                    {
+                        timer.cancel();
+                        return Poll::Ready(Err(err));
+                    }
+                    // Re-check capacity after driving client I/O.
+                    let pushed_after = {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(err) = guard.cancelled.clone() {
+                            timer.cancel();
+                            return Poll::Ready(Err(err));
+                        }
+                        if guard.buffered_bytes < guard.high_water_bytes {
+                            let bytes = pending_chunk.take().expect("chunk available");
+                            guard.buffered_bytes = guard.buffered_bytes.saturating_add(bytes.len());
+                            guard.chunks.push_back(bytes);
+                            true
+                        } else {
+                            update_waker(&mut guard.producer_waker, cx.waker());
+                            false
+                        }
+                    };
+                    if pushed_after {
+                        io_guard = None;
+                        timer.cancel();
+                        self.driver.notify_activity();
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    /// Waits until all currently queued body bytes on this stream have been scheduled onto the
+    /// connection transport.
+    pub async fn flush(&mut self) -> Result<(), H2Error> {
+        if self.discard_body {
+            return Ok(());
+        }
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+        let deadline = Instant::now() + self.io_timeout;
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(err) = guard.cancelled.clone() {
+                    timer.cancel();
+                    return Poll::Ready(Err(err));
+                }
+                if guard.buffered_bytes == 0 {
+                    timer.cancel();
+                    return Poll::Ready(Ok(()));
+                }
+                update_waker(&mut guard.producer_waker, cx.waker());
+            }
+
+            match &self.driver {
+                DriverHook::Server(state) => {
+                    state.notify_conn();
+                    Poll::Pending
+                }
+                DriverHook::Client(core) => {
+                    if let Err(err) =
+                        drive_client_and_register(core, cx, &mut io_guard, &mut timer, deadline)
+                    {
+                        timer.cancel();
+                        return Poll::Ready(Err(err));
+                    }
+                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(err) = guard.cancelled.clone() {
+                        io_guard = None;
+                        timer.cancel();
+                        Poll::Ready(Err(err))
+                    } else if guard.buffered_bytes == 0 {
+                        io_guard = None;
+                        timer.cancel();
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    /// Sends trailing headers (`HEADERS` with `END_STREAM`) and closes the send half of this
+    /// stream.
+    pub async fn send_trailers(mut self, trailers: Vec<H2Header>) -> Result<(), H2Error> {
+        if self.finished {
+            return Err(H2Error::stream(
+                self.stream_id,
+                H2ErrorCode::StreamClosed,
+                "stream already finished",
+            ));
+        }
+        validate_outgoing_trailers(&trailers)?;
+        self.finished = true;
+        if self.discard_body {
+            return Ok(());
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            if !trailers.is_empty() {
+                guard.trailers = Some(trailers);
+            }
+            guard.eof = true;
+        }
+        self.driver.notify_activity();
+        Ok(())
+    }
+
+    /// Finishes the send half of this stream cleanly with `END_STREAM` and no trailers.
+    pub async fn finish(mut self) -> Result<(), H2Error> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if self.discard_body {
+            return Ok(());
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            guard.eof = true;
+        }
+        self.driver.notify_activity();
+        Ok(())
+    }
+
+    /// Aborts this stream immediately by sending `RST_STREAM(code)`.
+    pub fn abort(mut self, code: H2ErrorCode) {
+        self.finished = true;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.chunks.clear();
+            guard.buffered_bytes = 0;
+            guard.trailers = None;
+            guard.abort_code = Some(code);
+            guard.eof = true;
+        }
+        self.driver.notify_activity();
+    }
+}
+
+impl Drop for H2BodySender {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if !self.discard_body {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.eof = true;
+            }
+            self.driver.notify_activity();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Server-Side Response Handle & Wake State
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ServerResponseSlot {
+    informational: VecDeque<(u16, Vec<H2Header>)>,
+    head: Option<H2ResponseHead>,
+    body_tx: Option<Arc<Mutex<SendStreamInner>>>,
+    reset_code: Option<H2ErrorCode>,
+    sender_dropped: bool,
+}
+
+/// Handle given to a server stream handler to send response headers, optional informational
+/// `1xx` headers, streaming response bodies, trailers, or `RST_STREAM`.
+pub struct H2ResponseSender {
+    stream_id: u32,
+    is_head_request: bool,
+    slot: Arc<Mutex<ServerResponseSlot>>,
+    wake_state: Arc<ServerWakeState>,
+    high_water_bytes: usize,
+    io_timeout: Duration,
+    responded: bool,
+}
+
+impl H2ResponseSender {
+    /// Returns the HTTP/2 stream identifier for this request/response exchange.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Sends an informational `1xx` response (such as `100 Continue` or `103 Early Hints`) prior
+    /// to calling [`Self::send_response`]. Rejects `101 Switching Protocols`.
+    pub fn send_informational(
+        &mut self,
+        status: u16,
+        headers: Vec<H2Header>,
+    ) -> Result<(), H2Error> {
+        if !(100..=199).contains(&status) || status == 101 {
+            return Err(H2Error::protocol(format!(
+                "invalid HTTP/2 informational status {status}"
+            )));
+        }
+        let head = H2ResponseHead {
+            status,
+            headers: headers.clone(),
+            end_stream: false,
+        };
+        validate_outgoing_response_head(&head)?;
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.informational.push_back((status, headers));
+        }
+        self.wake_state.notify_conn();
+        Ok(())
+    }
+
+    /// Sends the final response headers (`200..=599`) and returns an [`H2BodySender`] for streaming
+    /// response `DATA` frames and optional trailers.
+    ///
+    /// For `HEAD` requests, `END_STREAM` is automatically set on the `HEADERS` frame and any
+    /// subsequent body writes are suppressed per RFC 9110 §9.3.2.
+    pub fn send_response(mut self, mut head: H2ResponseHead) -> Result<H2BodySender, H2Error> {
+        if head.status < 200 || head.status > 599 {
+            return Err(H2Error::protocol(format!(
+                "final HTTP/2 response status must be 200..=599, got {}",
+                head.status
+            )));
+        }
+        validate_outgoing_response_head(&head)?;
+        let discard_body = self.is_head_request;
+        if discard_body {
+            head.end_stream = true;
+        }
+        let body_inner = Arc::new(Mutex::new(SendStreamInner::new(
+            self.high_water_bytes,
+            head.end_stream,
+        )));
+        self.responded = true;
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.head = Some(head);
+            guard.body_tx = Some(Arc::clone(&body_inner));
+        }
+        self.wake_state.notify_conn();
+
+        Ok(H2BodySender {
+            stream_id: self.stream_id,
+            inner: body_inner,
+            driver: DriverHook::Server(Arc::clone(&self.wake_state)),
+            discard_body,
+            finished: false,
+            io_timeout: self.io_timeout,
+        })
+    }
+
+    /// Convenience helper sending a complete response (headers, optional body, optional trailers).
+    pub async fn send_full_response(
+        self,
+        mut head: H2ResponseHead,
+        body: Vec<u8>,
+        trailers: Option<Vec<H2Header>>,
+    ) -> Result<(), H2Error> {
+        let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
+        head.end_stream = body.is_empty() && !has_trailers;
+        let mut sender = self.send_response(head)?;
+        if !body.is_empty() {
+            sender.send_data(body).await?;
+        }
+        if let Some(t) = trailers
+            && !t.is_empty()
+        {
+            return sender.send_trailers(t).await;
+        }
+        sender.finish().await
+    }
+
+    /// Terminates this stream with `RST_STREAM(code)` without sending a response.
+    pub fn reset(mut self, code: H2ErrorCode) {
+        self.responded = true;
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reset_code = Some(code);
+        }
+        self.wake_state.notify_conn();
+    }
+}
+
+impl Drop for H2ResponseSender {
+    fn drop(&mut self) {
+        if !self.responded {
+            self.responded = true;
+            {
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                guard.sender_dropped = true;
+            }
+            self.wake_state.notify_conn();
+        }
+    }
+}
+
+struct ServerWakeState {
+    ready_handlers: Mutex<VecDeque<u32>>,
+    conn_waker: Mutex<Option<Waker>>,
+    shutdown_requested: AtomicBool,
+}
+
+impl ServerWakeState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready_handlers: Mutex::new(VecDeque::new()),
+            conn_waker: Mutex::new(None),
+            shutdown_requested: AtomicBool::new(false),
+        })
+    }
+
+    fn set_conn_waker(&self, waker: &Waker) {
+        let mut guard = self.conn_waker.lock().unwrap_or_else(|e| e.into_inner());
+        update_waker(&mut guard, waker);
+    }
+
+    fn notify_conn(&self) {
+        let waker = self
+            .conn_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn mark_handler_ready(&self, stream_id: u32) {
+        {
+            let mut q = self
+                .ready_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !q.contains(&stream_id) {
+                q.push_back(stream_id);
+            }
+        }
+        self.notify_conn();
+    }
+
+    fn drain_ready_handlers(&self, dst: &mut Vec<u32>) {
+        dst.clear();
+        let mut q = self
+            .ready_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dst.extend(q.drain(..));
+    }
+}
+
+struct StreamHandlerWaker {
+    stream_id: u32,
+    state: Arc<ServerWakeState>,
+}
+
+impl Wake for StreamHandlerWaker {
+    fn wake(self: Arc<Self>) {
+        self.state.mark_handler_ready(self.stream_id);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.state.mark_handler_ready(self.stream_id);
+    }
+}
+
+/// Clonable handle for initiating graceful RFC 9113 §6.8 `GOAWAY` shutdown on an active
+/// [`H2ServerConn`].
+#[derive(Clone)]
+pub struct H2ShutdownHandle {
+    state: Arc<ServerWakeState>,
+}
+
+impl std::fmt::Debug for H2ShutdownHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2ShutdownHandle")
+            .field("shutdown_requested", &self.is_shutdown_requested())
+            .finish()
+    }
+}
+
+impl H2ShutdownHandle {
+    /// Triggers graceful `GOAWAY` shutdown: the server sends `GOAWAY(last_stream_id, NO_ERROR)`,
+    /// refuses new streams with `REFUSED_STREAM`, finishes active in-flight streams up to
+    /// [`H2Config::goaway_drain_timeout`], and closes cleanly.
+    pub fn initiate_graceful_shutdown(&self) {
+        self.state.shutdown_requested.store(true, Ordering::Release);
+        self.state.notify_conn();
+    }
+
+    /// Returns `true` if graceful shutdown has been requested.
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.state.shutdown_requested.load(Ordering::Acquire)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Multiplexed HTTP/2 Server (`H2ServerConn`)
+// -----------------------------------------------------------------------------
+
+struct ServerStreamState {
+    recv_inner: Arc<Mutex<RecvStreamInner>>,
+    resp_slot: Arc<Mutex<ServerResponseSlot>>,
+    send_inner: Option<Arc<Mutex<SendStreamInner>>>,
+    send_window: i64,
+    recv_window: i64,
+    consumed_pending: usize,
+    remote_half_closed: bool,
+    local_half_closed: bool,
+    headers_sent: bool,
+    is_head_request: bool,
+    expected_content_length: Option<u64>,
+    received_body_bytes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerPrefaceStage {
+    NeedClientPreface,
+    NeedClientInitialSettings,
+    Running,
+}
+
+/// Reactor-driven multiplexed HTTP/2 server connection (`h2` over TLS or `h2c` over TCP).
+pub struct H2ServerConn {
+    transport: H2Transport,
+    config: H2Config,
+    wake_state: Arc<ServerWakeState>,
+    read_buf: ByteBuffer,
+    outbound_buf: ByteBuffer,
+    outbound_control_queued: usize,
+    preface_stage: ServerPrefaceStage,
+    hpack_decoder: HpackDecoder,
+    hpack_encoder: HpackEncoder,
+    assembler: HeaderBlockAssembler,
+    dos_guard: DoSGuard,
+    peer_max_frame_size: u32,
+    peer_initial_window_size: u32,
+    conn_send_window: i64,
+    conn_recv_window: i64,
+    conn_consumed_pending: usize,
+    conn_consumed_atomic: Arc<AtomicUsize>,
+    max_peer_stream_id: u32,
+    streams: HashMap<u32, ServerStreamState>,
+    rr_order: VecDeque<u32>,
+    recently_reset_locally: HashSet<u32>,
+    peer_eof: bool,
+    peer_goaway_received: bool,
+    goaway_sent_last_stream_id: Option<u32>,
+    goaway_sent_at: Option<Instant>,
+    last_activity: Instant,
+}
+
+impl H2ServerConn {
+    /// Creates a new [`H2ServerConn`] over `transport` with the given [`H2Config`].
+    pub fn new(transport: H2Transport, config: H2Config) -> Self {
+        Self::with_initial_bytes(transport, config, Vec::new())
+    }
+
+    /// Creates a new [`H2ServerConn`] seeded with bytes already read from `transport` (for example,
+    /// after sniffing [`HTTP2_PREFACE`] on a plaintext `h2c` connection).
+    pub fn with_initial_bytes(
+        transport: H2Transport,
+        config: H2Config,
+        initial_bytes: Vec<u8>,
+    ) -> Self {
+        let config = config.normalized();
+        let max_header_block_bytes = (config.max_header_list_size as usize)
+            .saturating_mul(2)
+            .max(32_768);
+        let mut conn = Self {
+            transport,
+            wake_state: ServerWakeState::new(),
+            read_buf: ByteBuffer::from_initial(initial_bytes),
+            outbound_buf: ByteBuffer::default(),
+            outbound_control_queued: 0,
+            preface_stage: ServerPrefaceStage::NeedClientPreface,
+            hpack_decoder: HpackDecoder::new(
+                config.header_table_size as usize,
+                config.max_header_list_size as usize,
+            ),
+            hpack_encoder: HpackEncoder::new(4_096),
+            assembler: HeaderBlockAssembler::new(
+                config.max_continuation_frames,
+                max_header_block_bytes,
+            ),
+            dos_guard: DoSGuard::from_config(&config),
+            peer_max_frame_size: MIN_MAX_FRAME_SIZE,
+            peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+            conn_send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            conn_recv_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            conn_consumed_pending: 0,
+            conn_consumed_atomic: Arc::new(AtomicUsize::new(0)),
+            max_peer_stream_id: 0,
+            streams: HashMap::new(),
+            rr_order: VecDeque::new(),
+            recently_reset_locally: HashSet::new(),
+            peer_eof: false,
+            peer_goaway_received: false,
+            goaway_sent_last_stream_id: None,
+            goaway_sent_at: None,
+            last_activity: Instant::now(),
+            config,
+        };
+        conn.queue_initial_server_preface();
+        conn
+    }
+
+    /// Returns a clonable [`H2ShutdownHandle`] that initiates graceful `GOAWAY` drain on this
+    /// connection.
+    pub fn shutdown_handle(&self) -> H2ShutdownHandle {
+        H2ShutdownHandle {
+            state: Arc::clone(&self.wake_state),
+        }
+    }
+
+    /// Immediately sends `GOAWAY(last_stream_id, NO_ERROR)` and flushes pending outbound data,
+    /// draining cleanly.
+    pub async fn send_goaway_and_drain(&mut self) -> Result<(), H2Error> {
+        self.initiate_goaway(H2ErrorCode::NoError, b"");
+        self.flush_outbound_async(self.config.goaway_drain_timeout.min(Duration::from_secs(2)))
+            .await?;
+        #[cfg(feature = "tls")]
+        if self.transport.is_tls() {
+            self.transport
+                .shutdown_tls(Duration::from_millis(250))
+                .await;
+        }
+        self.transport.shutdown_write_best_effort();
+        Ok(())
+    }
+
+    /// Serves incoming multiplexed HTTP/2 streams on this connection using `handler`.
+    ///
+    /// Each incoming request invokes `handler(req_head, req_body, resp_sender)` concurrently on
+    /// the calling [`crate::AsyncComponentRuntime`] task without head-of-line blocking across
+    /// streams.
+    pub async fn serve<'a, F, Fut>(mut self, mut handler: F) -> Result<(), H2Error>
+    where
+        F: FnMut(H2RequestHead, H2BodyStream, H2ResponseSender) -> Fut + 'a,
+        Fut: Future<Output = ()> + 'a,
+    {
+        let mut active_handlers: HashMap<u32, (Pin<Box<Fut>>, Waker)> = HashMap::new();
+        let mut ready_ids: Vec<u32> = Vec::new();
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+
+        let serve_res = std::future::poll_fn(|cx| {
+            io_guard = None;
+            self.wake_state.set_conn_waker(cx.waker());
+
+            for _ in 0..MAX_POLL_ITERATIONS {
+                let mut made_progress = false;
+
+                // 1. Check graceful shutdown trigger.
+                if self.wake_state.shutdown_requested.load(Ordering::Acquire)
+                    && self.goaway_sent_last_stream_id.is_none()
+                {
+                    self.initiate_goaway(H2ErrorCode::NoError, b"");
+                    made_progress = true;
+                }
+
+                // 2. Non-blocking read from transport.
+                let mut read_want_read = !self.peer_eof;
+                let mut read_want_write = false;
+                if !self.peer_eof && self.read_buf.len() < 131_072 {
+                    match self
+                        .transport
+                        .try_read_nonblocking(self.read_buf.push_buf_mut(), 32_768)
+                    {
+                        Ok(TransportReadStep::Bytes(n)) => {
+                            if n > 0 {
+                                self.last_activity = Instant::now();
+                                made_progress = true;
+                            }
+                        }
+                        Ok(TransportReadStep::Eof) => {
+                            self.peer_eof = true;
+                            read_want_read = false;
+                            made_progress = true;
+                        }
+                        Ok(TransportReadStep::WouldBlock {
+                            want_read,
+                            want_write,
+                        }) => {
+                            read_want_read = want_read;
+                            read_want_write = want_write;
+                        }
+                        Err(e) => {
+                            timer.cancel();
+                            return Poll::Ready(Err(H2Error::io(e)));
+                        }
+                    }
+                }
+
+                // 3. Process preface & frames in read buffer.
+                match self.process_inbound_bytes(&mut handler, &mut active_handlers) {
+                    Ok(processed) => {
+                        if processed {
+                            self.last_activity = Instant::now();
+                            made_progress = true;
+                        }
+                    }
+                    Err(err) => {
+                        timer.cancel();
+                        return Poll::Ready(Err(err));
+                    }
+                }
+
+                // 4. Poll ready stream handler futures cooperatively.
+                self.wake_state.drain_ready_handlers(&mut ready_ids);
+                for stream_id in ready_ids.drain(..) {
+                    if let Some((mut fut, waker)) = active_handlers.remove(&stream_id) {
+                        made_progress = true;
+                        let mut hcx = Context::from_waker(&waker);
+                        match fut.as_mut().poll(&mut hcx) {
+                            Poll::Ready(()) => {}
+                            Poll::Pending => {
+                                active_handlers.insert(stream_id, (fut, waker));
+                            }
+                        }
+                    }
+                }
+
+                // 5. Schedule outbound response HEADERS, fair round-robin DATA, trailers, and
+                //    receive WINDOW_UPDATEs.
+                match self.schedule_outbound_frames() {
+                    Ok(scheduled) => {
+                        if scheduled {
+                            made_progress = true;
+                        }
+                    }
+                    Err(err) => {
+                        timer.cancel();
+                        return Poll::Ready(Err(err));
+                    }
+                }
+
+                // 6. Flush outbound buffer to transport.
+                match self.flush_outbound_nonblocking() {
+                    Ok(flushed_any) => {
+                        if flushed_any {
+                            self.last_activity = Instant::now();
+                            made_progress = true;
+                        }
+                    }
+                    Err(e) => {
+                        timer.cancel();
+                        return Poll::Ready(Err(H2Error::io(e)));
+                    }
+                }
+
+                // 7. Check completion / drain termination conditions.
+                let pending_write = !self.outbound_buf.is_empty() || self.transport.wants_write();
+                if self.goaway_sent_last_stream_id.is_some() {
+                    let drained =
+                        self.streams.is_empty() && active_handlers.is_empty() && !pending_write;
+                    let timed_out = self
+                        .goaway_sent_at
+                        .is_some_and(|t| Instant::now() >= t + self.config.goaway_drain_timeout);
+                    if drained || timed_out {
+                        timer.cancel();
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+
+                if self.peer_eof {
+                    if self.streams.is_empty() && active_handlers.is_empty() && !pending_write {
+                        timer.cancel();
+                        return Poll::Ready(Ok(()));
+                    }
+                    // Peer closed TCP while streams were still expecting request data: signal EOF
+                    // / error to any non-half-closed streams so handlers don't hang forever.
+                    let mut cancelled_any = false;
+                    for (&sid, st) in &mut self.streams {
+                        if !st.remote_half_closed {
+                            st.remote_half_closed = true;
+                            let w = st
+                                .recv_inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .set_error(H2Error::stream(
+                                    sid,
+                                    H2ErrorCode::Cancel,
+                                    "peer closed connection before request END_STREAM",
+                                ));
+                            if let Some(w) = w {
+                                w.wake();
+                            }
+                            cancelled_any = true;
+                        }
+                    }
+                    if cancelled_any {
+                        continue;
+                    }
+                    if !pending_write && active_handlers.is_empty() && self.streams.is_empty() {
+                        timer.cancel();
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+
+                if self.peer_goaway_received
+                    && self.streams.is_empty()
+                    && active_handlers.is_empty()
+                    && !pending_write
+                {
+                    timer.cancel();
+                    return Poll::Ready(Ok(()));
+                }
+
+                // Check if any handler became ready during scheduling/flushing.
+                let has_ready_handlers = !self
+                    .wake_state
+                    .ready_handlers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if has_ready_handlers {
+                    continue;
+                }
+
+                if !made_progress {
+                    let now = Instant::now();
+                    let idle_deadline = self.last_activity + self.config.io_timeout;
+                    let mut wake_at = idle_deadline;
+                    if let Some(goaway_at) = self.goaway_sent_at {
+                        let drain_deadline = goaway_at + self.config.goaway_drain_timeout;
+                        if now >= drain_deadline {
+                            timer.cancel();
+                            return Poll::Ready(Ok(()));
+                        }
+                        wake_at = wake_at.min(drain_deadline);
+                    }
+                    if now >= idle_deadline {
+                        timer.cancel();
+                        return Poll::Ready(Err(H2Error::io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP/2 server connection timed out",
+                        ))));
+                    }
+
+                    let want_read = !self.peer_eof && read_want_read;
+                    let want_write = pending_write || read_want_write;
+                    if want_read || want_write {
+                        let interest = interest_for(want_read, want_write);
+                        if let Some(Ok(guard)) = self.transport.register_reactor(interest, cx) {
+                            io_guard = Some(guard);
+                        } else {
+                            wake_at = wake_at.min(now + Duration::from_millis(5));
+                        }
+                    }
+                    timer.arm(cx, wake_at);
+                    return Poll::Pending;
+                }
+            }
+
+            // Cooperative yield after MAX_POLL_ITERATIONS of continuous work.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+
+        // Cleanly cancel any remaining streams/handlers.
+        drop(active_handlers);
+        for (&sid, st) in &self.streams {
+            let err = H2Error::stream(sid, H2ErrorCode::Cancel, "server connection closing");
+            let _ = st
+                .recv_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_error(err.clone());
+            if let Some(send_inner) = &st.send_inner {
+                let _ = send_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(err);
+            }
+        }
+        self.streams.clear();
+
+        if let Err(ref err) = serve_res {
+            if err.is_connection_error() {
+                self.initiate_goaway(err.code, err.message.as_bytes());
+                let _ = self.flush_outbound_async(Duration::from_millis(250)).await;
+            }
+        } else {
+            let _ = self.flush_outbound_async(Duration::from_millis(250)).await;
+        }
+
+        #[cfg(feature = "tls")]
+        if self.transport.is_tls() {
+            self.transport
+                .shutdown_tls(Duration::from_millis(250))
+                .await;
+        }
+        self.transport.shutdown_write_best_effort();
+
+        serve_res
+    }
+
+    fn queue_initial_server_preface(&mut self) {
+        let settings = Frame::Settings(SettingsFrame {
+            ack: false,
+            entries: vec![
+                Setting::HeaderTableSize(self.config.header_table_size),
+                Setting::MaxConcurrentStreams(self.config.max_concurrent_streams),
+                Setting::InitialWindowSize(self.config.initial_window_size),
+                Setting::MaxFrameSize(self.config.max_frame_size),
+                Setting::MaxHeaderListSize(self.config.max_header_list_size),
+            ],
+        });
+        encode_frame(&settings, self.outbound_buf.push_buf_mut());
+
+        if self.config.connection_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
+            let inc = self.config.connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
+            encode_frame(
+                &Frame::WindowUpdate(WindowUpdateFrame {
+                    stream_id: 0,
+                    increment: inc,
+                }),
+                self.outbound_buf.push_buf_mut(),
+            );
+            self.conn_recv_window += i64::from(inc);
+        }
+    }
+
+    fn initiate_goaway(&mut self, code: H2ErrorCode, debug_data: &[u8]) {
+        let last_stream_id = self
+            .goaway_sent_last_stream_id
+            .unwrap_or(self.max_peer_stream_id);
+        self.goaway_sent_last_stream_id = Some(last_stream_id);
+        if self.goaway_sent_at.is_none() {
+            self.goaway_sent_at = Some(Instant::now());
+        }
+        let clipped = &debug_data[..debug_data.len().min(256)];
+        encode_frame(
+            &Frame::GoAway(GoAwayFrame {
+                last_stream_id,
+                error_code: code,
+                debug_data: clipped.to_vec(),
+            }),
+            self.outbound_buf.push_buf_mut(),
+        );
+    }
+
+    fn queue_control_frame(&mut self, frame: &Frame) -> Result<(), H2Error> {
+        self.outbound_control_queued += 1;
+        if self.outbound_control_queued > self.config.max_outbound_control_queue {
+            return Err(H2Error::connection(
+                H2ErrorCode::EnhanceYourCalm,
+                "outbound HTTP/2 control frame queue exceeded limit",
+            ));
+        }
+        encode_frame(frame, self.outbound_buf.push_buf_mut());
+        Ok(())
+    }
+
+    fn send_rst_stream(&mut self, stream_id: u32, code: H2ErrorCode) -> Result<(), H2Error> {
+        if self.recently_reset_locally.len() >= MAX_RECENTLY_RESET_TRACKED {
+            self.recently_reset_locally.clear();
+        }
+        self.recently_reset_locally.insert(stream_id);
+        self.queue_control_frame(&Frame::RstStream(RstStreamFrame {
+            stream_id,
+            error_code: code,
+        }))
+    }
+
+    fn process_inbound_bytes<'a, F, Fut>(
+        &mut self,
+        handler: &mut F,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) -> Result<bool, H2Error>
+    where
+        F: FnMut(H2RequestHead, H2BodyStream, H2ResponseSender) -> Fut + 'a,
+        Fut: Future<Output = ()> + 'a,
+    {
+        let mut processed_any = false;
+
+        if self.preface_stage == ServerPrefaceStage::NeedClientPreface {
+            let avail = self.read_buf.available();
+            let check = avail.len().min(HTTP2_PREFACE.len());
+            if avail[..check] != HTTP2_PREFACE[..check] {
+                return Err(H2Error::connection(
+                    H2ErrorCode::ProtocolError,
+                    "invalid HTTP/2 client connection preface",
+                ));
+            }
+            if avail.len() < HTTP2_PREFACE.len() {
+                if self.peer_eof {
+                    return Err(H2Error::connection(
+                        H2ErrorCode::ProtocolError,
+                        "truncated HTTP/2 client connection preface",
+                    ));
+                }
+                return Ok(false);
+            }
+            self.read_buf.consume(HTTP2_PREFACE.len());
+            self.preface_stage = ServerPrefaceStage::NeedClientInitialSettings;
+            processed_any = true;
+        }
+
+        loop {
+            let parsed = match parse_frame(self.read_buf.available(), self.config.max_frame_size) {
+                Ok(Some((frame, consumed))) => {
+                    self.read_buf.consume(consumed);
+                    frame
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if let Some(sid) = err.stream_id() {
+                        // Stream-level framing error (e.g. PRIORITY self-dependency or invalid
+                        // PRIORITY size or stream WINDOW_UPDATE(0)).
+                        // Note: if we are mid-CONTINUATION, any frame error breaks contiguity.
+                        if self.assembler.is_expecting_continuation() {
+                            return Err(H2Error::connection(
+                                H2ErrorCode::ProtocolError,
+                                "malformed frame received while awaiting CONTINUATION",
+                            ));
+                        }
+                        self.reset_and_remove_stream(sid, err.code, active_handlers)?;
+                        processed_any = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            processed_any = true;
+
+            if self.preface_stage == ServerPrefaceStage::NeedClientInitialSettings {
+                match &parsed {
+                    Frame::Settings(s) if !s.ack => {
+                        self.preface_stage = ServerPrefaceStage::Running;
+                    }
+                    _ => {
+                        return Err(H2Error::connection(
+                            H2ErrorCode::ProtocolError,
+                            "first client frame after preface must be a non-ACK SETTINGS frame",
+                        ));
+                    }
+                }
+            }
+
+            let assembled = self.assembler.feed(parsed)?;
+            match assembled {
+                AssembledFrame::NeedMoreContinuation => {}
+                AssembledFrame::CompleteHeaders {
+                    stream_id,
+                    header_block,
+                    end_stream,
+                } => {
+                    self.handle_complete_headers(
+                        stream_id,
+                        &header_block,
+                        end_stream,
+                        handler,
+                        active_handlers,
+                    )?;
+                }
+                AssembledFrame::Other(frame) => {
+                    self.handle_non_header_frame(frame, active_handlers)?;
+                }
+            }
+        }
+
+        Ok(processed_any)
+    }
+
+    fn handle_complete_headers<'a, F, Fut>(
+        &mut self,
+        stream_id: u32,
+        header_block: &[u8],
+        end_stream: bool,
+        handler: &mut F,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) -> Result<(), H2Error>
+    where
+        F: FnMut(H2RequestHead, H2BodyStream, H2ResponseSender) -> Fut + 'a,
+        Fut: Future<Output = ()> + 'a,
+    {
+        // Client-initiated streams MUST be odd (RFC 9113 §5.1.1).
+        if stream_id.is_multiple_of(2) {
+            return Err(H2Error::connection(
+                H2ErrorCode::ProtocolError,
+                format!("client initiated invalid even stream id {stream_id}"),
+            ));
+        }
+
+        // Always decode HPACK first to keep the dynamic table synchronized (RFC 9113 §4.3).
+        let raw_headers = self.hpack_decoder.decode_block(header_block)?;
+
+        if stream_id > self.max_peer_stream_id {
+            // Opening a new stream.
+            if let Some(goaway_last) = self.goaway_sent_last_stream_id
+                && stream_id > goaway_last
+            {
+                self.send_rst_stream(stream_id, H2ErrorCode::RefusedStream)?;
+                return Ok(());
+            }
+
+            self.max_peer_stream_id = stream_id;
+            self.dos_guard.record_progress();
+
+            if self.streams.len() >= self.config.max_concurrent_streams as usize {
+                self.send_rst_stream(stream_id, H2ErrorCode::RefusedStream)?;
+                return Ok(());
+            }
+
+            let (req_head, expected_cl) =
+                match validate_request_headers(stream_id, raw_headers, end_stream) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.send_rst_stream(stream_id, err.code)?;
+                        return Ok(());
+                    }
+                };
+
+            let is_head_request = req_head.method == "HEAD";
+            let recv_inner = Arc::new(Mutex::new(RecvStreamInner::new(
+                end_stream,
+                Arc::clone(&self.conn_consumed_atomic),
+            )));
+            let resp_slot = Arc::new(Mutex::new(ServerResponseSlot::default()));
+            let high_water = (self.peer_initial_window_size as usize).clamp(32_768, 262_144);
+
+            let body_stream = H2BodyStream {
+                stream_id,
+                inner: Arc::clone(&recv_inner),
+                driver: DriverHook::Server(Arc::clone(&self.wake_state)),
+                io_guard: None,
+                timer: TimerRegistration::new(),
+                io_timeout: self.config.io_timeout,
+            };
+            let resp_sender = H2ResponseSender {
+                stream_id,
+                is_head_request,
+                slot: Arc::clone(&resp_slot),
+                wake_state: Arc::clone(&self.wake_state),
+                high_water_bytes: high_water,
+                io_timeout: self.config.io_timeout,
+                responded: false,
+            };
+
+            self.streams.insert(
+                stream_id,
+                ServerStreamState {
+                    recv_inner,
+                    resp_slot,
+                    send_inner: None,
+                    send_window: i64::from(self.peer_initial_window_size),
+                    recv_window: i64::from(self.config.initial_window_size),
+                    consumed_pending: 0,
+                    remote_half_closed: end_stream,
+                    local_half_closed: false,
+                    headers_sent: false,
+                    is_head_request,
+                    expected_content_length: expected_cl,
+                    received_body_bytes: 0,
+                },
+            );
+            self.rr_order.push_back(stream_id);
+
+            let fut = Box::pin(handler(req_head, body_stream, resp_sender));
+            let waker = Waker::from(Arc::new(StreamHandlerWaker {
+                stream_id,
+                state: Arc::clone(&self.wake_state),
+            }));
+            active_handlers.insert(stream_id, (fut, waker));
+            self.wake_state.mark_handler_ready(stream_id);
+            Ok(())
+        } else {
+            // Existing stream: must be open for remote trailers with END_STREAM set.
+            let Some(st) = self.streams.get_mut(&stream_id) else {
+                if self.recently_reset_locally.contains(&stream_id) {
+                    return Ok(());
+                }
+                return Err(H2Error::connection(
+                    H2ErrorCode::StreamClosed,
+                    format!("HEADERS received on closed stream {stream_id}"),
+                ));
+            };
+            if st.remote_half_closed {
+                return Err(H2Error::connection(
+                    H2ErrorCode::StreamClosed,
+                    format!("HEADERS received on half-closed(remote) stream {stream_id}"),
+                ));
+            }
+            if !end_stream {
+                self.reset_and_remove_stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    active_handlers,
+                )?;
+                return Ok(());
+            }
+            let trailers = match validate_trailers(stream_id, raw_headers) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.reset_and_remove_stream(stream_id, err.code, active_handlers)?;
+                    return Ok(());
+                }
+            };
+            if let Some(expected) = st.expected_content_length
+                && st.received_body_bytes != expected
+            {
+                self.reset_and_remove_stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    active_handlers,
+                )?;
+                return Ok(());
+            }
+            st.remote_half_closed = true;
+            let waker = st
+                .recv_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_trailers(trailers);
+            if let Some(w) = waker {
+                w.wake();
+            }
+            Ok(())
+        }
+    }
+
+    fn handle_non_header_frame<Fut>(
+        &mut self,
+        frame: Frame,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) -> Result<(), H2Error> {
+        match frame {
+            Frame::Data(data) => self.handle_data_frame(data, active_handlers),
+            Frame::Settings(s) => {
+                self.dos_guard.record_control_frame()?;
+                if !s.ack {
+                    self.apply_peer_settings(&s.entries)?;
+                    self.queue_control_frame(&Frame::Settings(SettingsFrame {
+                        ack: true,
+                        entries: Vec::new(),
+                    }))?;
+                }
+                Ok(())
+            }
+            Frame::Ping(p) => {
+                self.dos_guard.record_control_frame()?;
+                if !p.ack {
+                    self.queue_control_frame(&Frame::Ping(PingFrame {
+                        ack: true,
+                        payload: p.payload,
+                    }))?;
+                }
+                Ok(())
+            }
+            Frame::WindowUpdate(wu) => {
+                self.dos_guard.record_control_frame()?;
+                if wu.stream_id == 0 {
+                    apply_window_update(&mut self.conn_send_window, wu.increment, 0)?;
+                } else {
+                    if wu.stream_id.is_multiple_of(2) || wu.stream_id > self.max_peer_stream_id {
+                        return Err(H2Error::connection(
+                            H2ErrorCode::ProtocolError,
+                            format!("WINDOW_UPDATE received on idle stream {}", wu.stream_id),
+                        ));
+                    }
+                    if let Some(st) = self.streams.get_mut(&wu.stream_id)
+                        && let Err(err) =
+                            apply_window_update(&mut st.send_window, wu.increment, wu.stream_id)
+                    {
+                        self.reset_and_remove_stream(wu.stream_id, err.code, active_handlers)?;
+                    }
+                }
+                Ok(())
+            }
+            Frame::RstStream(rst) => {
+                self.dos_guard.record_rst_stream(Instant::now())?;
+                if rst.stream_id.is_multiple_of(2) || rst.stream_id > self.max_peer_stream_id {
+                    return Err(H2Error::connection(
+                        H2ErrorCode::ProtocolError,
+                        format!("RST_STREAM received on idle stream {}", rst.stream_id),
+                    ));
+                }
+                self.cancel_stream_from_peer(rst.stream_id, rst.error_code, active_handlers);
+                Ok(())
+            }
+            Frame::GoAway(_) => {
+                self.peer_goaway_received = true;
+                Ok(())
+            }
+            Frame::Priority(_) => {
+                self.dos_guard.record_control_frame()?;
+                Ok(())
+            }
+            Frame::PushPromise(_) => Err(H2Error::connection(
+                H2ErrorCode::ProtocolError,
+                "clients must not send PUSH_PROMISE frames",
+            )),
+            Frame::Unknown { .. } => {
+                self.dos_guard.record_control_frame()?;
+                Ok(())
+            }
+            Frame::Headers(_) | Frame::Continuation(_) => unreachable!(),
+        }
+    }
+
+    fn handle_data_frame<Fut>(
+        &mut self,
+        frame: DataFrame,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) -> Result<(), H2Error> {
+        let fc_len = frame.flow_controlled_len as i64;
+        if fc_len > self.conn_recv_window {
+            return Err(H2Error::connection(
+                H2ErrorCode::FlowControlError,
+                "DATA frame exceeded connection receive window",
+            ));
+        }
+        self.conn_recv_window -= fc_len;
+
+        if frame.stream_id.is_multiple_of(2) || frame.stream_id > self.max_peer_stream_id {
+            return Err(H2Error::connection(
+                H2ErrorCode::ProtocolError,
+                format!("DATA received on idle stream {}", frame.stream_id),
+            ));
+        }
+
+        let Some(st) = self.streams.get_mut(&frame.stream_id) else {
+            // Stream already closed: credit connection window for discarded payload.
+            self.conn_consumed_pending = self
+                .conn_consumed_pending
+                .saturating_add(frame.flow_controlled_len);
+            if self.recently_reset_locally.contains(&frame.stream_id) {
+                return Ok(());
+            }
+            return Err(H2Error::connection(
+                H2ErrorCode::StreamClosed,
+                format!("DATA received on closed stream {}", frame.stream_id),
+            ));
+        };
+
+        if st.remote_half_closed {
+            self.conn_consumed_pending = self
+                .conn_consumed_pending
+                .saturating_add(frame.flow_controlled_len);
+            self.reset_and_remove_stream(
+                frame.stream_id,
+                H2ErrorCode::StreamClosed,
+                active_handlers,
+            )?;
+            return Ok(());
+        }
+
+        if fc_len > st.recv_window {
+            self.conn_consumed_pending = self
+                .conn_consumed_pending
+                .saturating_add(frame.flow_controlled_len);
+            self.reset_and_remove_stream(
+                frame.stream_id,
+                H2ErrorCode::FlowControlError,
+                active_handlers,
+            )?;
+            return Ok(());
+        }
+        st.recv_window -= fc_len;
+
+        // Padding bytes are never buffered for the application; credit them immediately.
+        let pad_overhead = frame.flow_controlled_len.saturating_sub(frame.data.len());
+        if pad_overhead > 0 {
+            self.conn_consumed_pending = self.conn_consumed_pending.saturating_add(pad_overhead);
+            st.consumed_pending = st.consumed_pending.saturating_add(pad_overhead);
+        }
+
+        if frame.data.is_empty() && !frame.end_stream {
+            self.dos_guard.record_empty_data()?;
+        } else {
+            self.dos_guard.record_progress();
+        }
+
+        st.received_body_bytes = st
+            .received_body_bytes
+            .saturating_add(frame.data.len() as u64);
+        if let Some(expected) = st.expected_content_length
+            && (st.received_body_bytes > expected
+                || (frame.end_stream && st.received_body_bytes != expected))
+        {
+            self.conn_consumed_pending =
+                self.conn_consumed_pending.saturating_add(frame.data.len());
+            self.reset_and_remove_stream(
+                frame.stream_id,
+                H2ErrorCode::ProtocolError,
+                active_handlers,
+            )?;
+            return Ok(());
+        }
+
+        let mut wake = None;
+        if !frame.data.is_empty() {
+            wake = st
+                .recv_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_data(frame.data);
+        }
+        if frame.end_stream {
+            st.remote_half_closed = true;
+            let w2 = st
+                .recv_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_eof();
+            if w2.is_some() {
+                wake = w2;
+            }
+        }
+        if let Some(w) = wake {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    fn apply_peer_settings(&mut self, entries: &[Setting]) -> Result<(), H2Error> {
+        for &setting in entries {
+            match setting {
+                Setting::HeaderTableSize(v) => {
+                    // Cap encoder table size at local configured maximum to bound memory.
+                    let effective = (v as usize).min(self.config.header_table_size as usize);
+                    self.hpack_encoder.set_max_table_size(effective);
+                }
+                Setting::EnablePush(_) => {}
+                Setting::MaxConcurrentStreams(_) => {}
+                Setting::InitialWindowSize(new_initial) => {
+                    let delta = i64::from(new_initial) - i64::from(self.peer_initial_window_size);
+                    for st in self.streams.values_mut() {
+                        apply_initial_window_delta(&mut st.send_window, delta)?;
+                    }
+                    self.peer_initial_window_size = new_initial;
+                }
+                Setting::MaxFrameSize(v) => {
+                    self.peer_max_frame_size = v;
+                }
+                Setting::MaxHeaderListSize(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_stream_from_peer<Fut>(
+        &mut self,
+        stream_id: u32,
+        code: H2ErrorCode,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) {
+        active_handlers.remove(&stream_id);
+        if let Some(st) = self.streams.remove(&stream_id) {
+            let err = H2Error::stream(stream_id, code, format!("stream reset by peer ({code})"));
+            let recv_waker = {
+                let mut g = st.recv_inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.discard_all_buffered();
+                g.set_error(err.clone())
+            };
+            if let Some(w) = recv_waker {
+                w.wake();
+            }
+            if let Some(send_inner) = st.send_inner {
+                let w = send_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(err);
+                if let Some(w) = w {
+                    w.wake();
+                }
+            }
+        }
+    }
+
+    fn reset_and_remove_stream<Fut>(
+        &mut self,
+        stream_id: u32,
+        code: H2ErrorCode,
+        active_handlers: &mut HashMap<u32, (Pin<Box<Fut>>, Waker)>,
+    ) -> Result<(), H2Error> {
+        self.cancel_stream_from_peer(stream_id, code, active_handlers);
+        self.send_rst_stream(stream_id, code)
+    }
+
+    fn schedule_outbound_frames(&mut self) -> Result<bool, H2Error> {
+        let mut scheduled_any = false;
+        let mut wakers_to_wake: Vec<Waker> = Vec::new();
+        let mut streams_to_reset: Vec<(u32, H2ErrorCode)> = Vec::new();
+        let mut streams_completed: Vec<u32> = Vec::new();
+
+        // Pass 1: Drain consumed receive bytes -> stream & connection WINDOW_UPDATEs, plus
+        // inspect ServerResponseSlots for informational headers, final response HEADERS, or
+        // explicit resets.
+        let stream_ids: Vec<u32> = self.streams.keys().copied().collect();
+        let stream_wu_threshold = (self.config.initial_window_size as usize / 2).max(1);
+
+        for sid in stream_ids {
+            let Some(st) = self.streams.get_mut(&sid) else {
+                continue;
+            };
+
+            let (consumed, recv_dropped) = {
+                let mut g = st.recv_inner.lock().unwrap_or_else(|e| e.into_inner());
+                (g.take_unreported_consumed(), g.dropped)
+            };
+            if consumed > 0 && !st.remote_half_closed {
+                st.consumed_pending = st.consumed_pending.saturating_add(consumed);
+            }
+            if !st.remote_half_closed && st.consumed_pending >= stream_wu_threshold {
+                let inc = st.consumed_pending.min(MAX_WINDOW_SIZE as usize) as u32;
+                st.consumed_pending -= inc as usize;
+                st.recv_window += i64::from(inc);
+                encode_frame(
+                    &Frame::WindowUpdate(WindowUpdateFrame {
+                        stream_id: sid,
+                        increment: inc,
+                    }),
+                    self.outbound_buf.push_buf_mut(),
+                );
+                scheduled_any = true;
+            }
+
+            // Check response slot for informational headers / final headers / resets.
+            let (infos, final_head, body_tx, reset_code, dropped_without_response) = {
+                let mut g = st.resp_slot.lock().unwrap_or_else(|e| e.into_inner());
+                let infos: Vec<(u16, Vec<H2Header>)> = g.informational.drain(..).collect();
+                let head = g.head.take();
+                let btx = g.body_tx.take();
+                let rst = g.reset_code.take();
+                let dropped =
+                    g.sender_dropped && !st.headers_sent && head.is_none() && rst.is_none();
+                (infos, head, btx, rst, dropped)
+            };
+
+            for (status, headers) in infos {
+                if !st.headers_sent {
+                    let info_head = H2ResponseHead {
+                        status,
+                        headers,
+                        end_stream: false,
+                    };
+                    let block = self.hpack_encoder.encode_response_head(&info_head)?;
+                    encode_header_block_frames(
+                        sid,
+                        &block,
+                        false,
+                        self.peer_max_frame_size,
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                    scheduled_any = true;
+                }
+            }
+
+            if let Some(code) = reset_code {
+                streams_to_reset.push((sid, code));
+                continue;
+            }
+            if dropped_without_response {
+                streams_to_reset.push((sid, H2ErrorCode::InternalError));
+                continue;
+            }
+
+            if let Some(mut head) = final_head {
+                if st.is_head_request {
+                    head.end_stream = true;
+                }
+                let block = self.hpack_encoder.encode_response_head(&head)?;
+                encode_header_block_frames(
+                    sid,
+                    &block,
+                    head.end_stream,
+                    self.peer_max_frame_size,
+                    self.outbound_buf.push_buf_mut(),
+                );
+                st.headers_sent = true;
+                st.send_inner = body_tx;
+                if head.end_stream {
+                    st.local_half_closed = true;
+                }
+                scheduled_any = true;
+            }
+
+            // If response finished and consumer dropped unread request body while peer still
+            // sending, reset cleanly with NO_ERROR per RFC 9113 §8.1.
+            if st.local_half_closed && !st.remote_half_closed && recv_dropped {
+                streams_to_reset.push((sid, H2ErrorCode::NoError));
+                continue;
+            }
+            if st.local_half_closed && st.remote_half_closed {
+                streams_completed.push(sid);
+            }
+        }
+
+        // Connection-level receive WINDOW_UPDATE (collects consumed/dropped bytes from all
+        // streams, including streams already removed after END_STREAM).
+        let conn_atomic_delta = self.conn_consumed_atomic.swap(0, Ordering::AcqRel);
+        if conn_atomic_delta > 0 {
+            self.conn_consumed_pending =
+                self.conn_consumed_pending.saturating_add(conn_atomic_delta);
+        }
+        let conn_wu_threshold = (self.config.connection_window_size as usize / 2).max(1);
+        if self.conn_consumed_pending >= conn_wu_threshold
+            || (self.conn_recv_window < i64::from(self.config.initial_window_size)
+                && self.conn_consumed_pending > 0)
+        {
+            let inc = self.conn_consumed_pending.min(MAX_WINDOW_SIZE as usize) as u32;
+            self.conn_consumed_pending -= inc as usize;
+            self.conn_recv_window += i64::from(inc);
+            encode_frame(
+                &Frame::WindowUpdate(WindowUpdateFrame {
+                    stream_id: 0,
+                    increment: inc,
+                }),
+                self.outbound_buf.push_buf_mut(),
+            );
+            scheduled_any = true;
+        }
+
+        // Pass 2: Fair round-robin DATA & trailer scheduling across active streams.
+        let mut rounds_remaining = self.rr_order.len();
+        while rounds_remaining > 0 && self.outbound_buf.len() < OUTBOUND_DATA_HIGH_WATER {
+            rounds_remaining -= 1;
+            let Some(sid) = self.rr_order.pop_front() else {
+                break;
+            };
+            let Some(st) = self.streams.get_mut(&sid) else {
+                continue;
+            };
+
+            if st.local_half_closed {
+                if st.remote_half_closed {
+                    streams_completed.push(sid);
+                } else {
+                    self.rr_order.push_back(sid);
+                }
+                continue;
+            }
+
+            let Some(send_inner) = st.send_inner.as_ref().cloned() else {
+                self.rr_order.push_back(sid);
+                continue;
+            };
+
+            let mut guard = send_inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = guard.abort_code.take() {
+                drop(guard);
+                streams_to_reset.push((sid, code));
+                continue;
+            }
+
+            if !guard.chunks.is_empty() {
+                let avail_win = st.send_window.min(self.conn_send_window);
+                if avail_win > 0 {
+                    let max_send = (self.peer_max_frame_size as usize).min(avail_win as usize);
+                    let mut front = guard.chunks.pop_front().expect("chunk exists");
+                    let to_send = if front.len() <= max_send {
+                        front
+                    } else {
+                        let tail = front.split_off(max_send);
+                        guard.chunks.push_front(tail);
+                        front
+                    };
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_sub(to_send.len());
+                    let is_final = guard.chunks.is_empty() && guard.eof && guard.trailers.is_none();
+                    if guard.buffered_bytes < guard.high_water_bytes
+                        && let Some(w) = guard.producer_waker.take()
+                    {
+                        wakers_to_wake.push(w);
+                    }
+                    drop(guard);
+
+                    st.send_window -= to_send.len() as i64;
+                    self.conn_send_window -= to_send.len() as i64;
+                    encode_frame(
+                        &Frame::Data(DataFrame {
+                            stream_id: sid,
+                            flow_controlled_len: to_send.len(),
+                            data: to_send,
+                            end_stream: is_final,
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                    scheduled_any = true;
+                    if is_final {
+                        st.local_half_closed = true;
+                        if st.remote_half_closed {
+                            streams_completed.push(sid);
+                            continue;
+                        }
+                    }
+                }
+            } else if guard.eof {
+                let trailers = guard.trailers.take();
+                if let Some(w) = guard.producer_waker.take() {
+                    wakers_to_wake.push(w);
+                }
+                drop(guard);
+
+                if let Some(t) = trailers
+                    && !t.is_empty()
+                {
+                    let block = self.hpack_encoder.encode_trailers(&t)?;
+                    encode_header_block_frames(
+                        sid,
+                        &block,
+                        true,
+                        self.peer_max_frame_size,
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                } else {
+                    encode_frame(
+                        &Frame::Data(DataFrame {
+                            stream_id: sid,
+                            data: Vec::new(),
+                            end_stream: true,
+                            flow_controlled_len: 0,
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                }
+                st.local_half_closed = true;
+                scheduled_any = true;
+                if st.remote_half_closed {
+                    streams_completed.push(sid);
+                    continue;
+                }
+            }
+
+            self.rr_order.push_back(sid);
+        }
+
+        for (sid, code) in streams_to_reset {
+            if let Some(st) = self.streams.remove(&sid) {
+                st.recv_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .discard_all_buffered();
+            }
+            self.send_rst_stream(sid, code)?;
+            scheduled_any = true;
+        }
+
+        for sid in streams_completed {
+            // Do not discard buffered request body bytes here; the handler may still be draining
+            // `H2BodyStream`, which credits `conn_consumed_atomic` on pop or drop.
+            self.streams.remove(&sid);
+        }
+
+        for w in wakers_to_wake {
+            w.wake();
+        }
+
+        Ok(scheduled_any)
+    }
+
+    fn flush_outbound_nonblocking(&mut self) -> io::Result<bool> {
+        let mut flushed_any = false;
+        while !self.outbound_buf.is_empty() {
+            let n = self
+                .transport
+                .try_write_nonblocking(self.outbound_buf.available())?;
+            if n == 0 {
+                break;
+            }
+            self.outbound_buf.consume(n);
+            flushed_any = true;
+        }
+        if self.outbound_buf.is_empty() {
+            self.outbound_control_queued = 0;
+            if self.transport.wants_write() {
+                let done = self.transport.try_flush_nonblocking()?;
+                if done {
+                    flushed_any = true;
+                }
+            }
+        }
+        Ok(flushed_any)
+    }
+
+    async fn flush_outbound_async(&mut self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            match self.flush_outbound_nonblocking() {
+                Ok(_) => {
+                    if self.outbound_buf.is_empty() && !self.transport.wants_write() {
+                        timer.cancel();
+                        return Poll::Ready(Ok(()));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timer.cancel();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP/2 outbound flush timed out",
+                        )));
+                    }
+                    let mut wake_at = deadline;
+                    if let Some(Ok(guard)) = self
+                        .transport
+                        .register_reactor(ReactorInterest::WRITABLE, cx)
+                    {
+                        io_guard = Some(guard);
+                    } else {
+                        wake_at = wake_at.min(now + Duration::from_millis(5));
+                    }
+                    timer.arm(cx, wake_at);
+                    Poll::Pending
+                }
+                Err(e) => {
+                    timer.cancel();
+                    Poll::Ready(Err(e))
+                }
+            }
+        })
+        .await
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Multiplexed Outbound HTTP/2 Client (`H2ClientConn`)
+// -----------------------------------------------------------------------------
+
+struct ClientStreamState {
+    is_head_request: bool,
+    response_status: Option<u16>,
+    response_head: Option<H2ResponseHead>,
+    response_waker: Option<Waker>,
+    response_error: Option<H2Error>,
+    recv_inner: Arc<Mutex<RecvStreamInner>>,
+    send_inner: Arc<Mutex<SendStreamInner>>,
+    send_window: i64,
+    recv_window: i64,
+    consumed_pending: usize,
+    local_half_closed: bool,
+    remote_half_closed: bool,
+    expected_content_length: Option<u64>,
+    received_body_bytes: u64,
+}
+
+struct PendingPing {
+    payload: [u8; 8],
+    acked: bool,
+    waker: Option<Waker>,
+}
+
+struct ClientCore {
+    transport: H2Transport,
+    config: H2Config,
+    read_buf: ByteBuffer,
+    outbound_buf: ByteBuffer,
+    hpack_decoder: HpackDecoder,
+    hpack_encoder: HpackEncoder,
+    assembler: HeaderBlockAssembler,
+    dos_guard: DoSGuard,
+    received_server_settings: bool,
+    peer_max_concurrent_streams: u32,
+    peer_max_frame_size: u32,
+    peer_initial_window_size: u32,
+    conn_send_window: i64,
+    conn_recv_window: i64,
+    conn_consumed_pending: usize,
+    conn_consumed_atomic: Arc<AtomicUsize>,
+    next_stream_id: u32,
+    streams: HashMap<u32, ClientStreamState>,
+    rr_order: VecDeque<u32>,
+    pending_pings: VecDeque<PendingPing>,
+    goaway_received: Option<(u32, H2ErrorCode)>,
+    fatal_error: Option<H2Error>,
+    closed: bool,
+    last_activity: Instant,
+    last_read_want_read: bool,
+    last_read_want_write: bool,
+    drive_wakers: Vec<Waker>,
+}
+
+impl ClientCore {
+    fn new(transport: H2Transport, config: H2Config) -> Self {
+        let config = config.normalized();
+        let max_header_block_bytes = (config.max_header_list_size as usize)
+            .saturating_mul(2)
+            .max(32_768);
+        let mut core = Self {
+            transport,
+            read_buf: ByteBuffer::default(),
+            outbound_buf: ByteBuffer::default(),
+            hpack_decoder: HpackDecoder::new(
+                config.header_table_size as usize,
+                config.max_header_list_size as usize,
+            ),
+            hpack_encoder: HpackEncoder::new(4_096),
+            assembler: HeaderBlockAssembler::new(
+                config.max_continuation_frames,
+                max_header_block_bytes,
+            ),
+            dos_guard: DoSGuard::from_config(&config),
+            received_server_settings: false,
+            peer_max_concurrent_streams: 100,
+            peer_max_frame_size: MIN_MAX_FRAME_SIZE,
+            peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+            conn_send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            conn_recv_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            conn_consumed_pending: 0,
+            conn_consumed_atomic: Arc::new(AtomicUsize::new(0)),
+            next_stream_id: 1,
+            streams: HashMap::new(),
+            rr_order: VecDeque::new(),
+            pending_pings: VecDeque::new(),
+            goaway_received: None,
+            fatal_error: None,
+            closed: false,
+            last_activity: Instant::now(),
+            last_read_want_read: true,
+            last_read_want_write: false,
+            drive_wakers: Vec::new(),
+            config,
+        };
+        core.queue_initial_client_preface();
+        core
+    }
+
+    fn queue_initial_client_preface(&mut self) {
+        self.outbound_buf
+            .push_buf_mut()
+            .extend_from_slice(HTTP2_PREFACE);
+        let settings = Frame::Settings(SettingsFrame {
+            ack: false,
+            entries: vec![
+                Setting::HeaderTableSize(self.config.header_table_size),
+                Setting::EnablePush(false),
+                Setting::MaxConcurrentStreams(self.config.max_concurrent_streams),
+                Setting::InitialWindowSize(self.config.initial_window_size),
+                Setting::MaxFrameSize(self.config.max_frame_size),
+                Setting::MaxHeaderListSize(self.config.max_header_list_size),
+            ],
+        });
+        encode_frame(&settings, self.outbound_buf.push_buf_mut());
+
+        if self.config.connection_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
+            let inc = self.config.connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
+            encode_frame(
+                &Frame::WindowUpdate(WindowUpdateFrame {
+                    stream_id: 0,
+                    increment: inc,
+                }),
+                self.outbound_buf.push_buf_mut(),
+            );
+            self.conn_recv_window += i64::from(inc);
+        }
+    }
+
+    fn can_open_stream(&self) -> bool {
+        !self.closed
+            && self.fatal_error.is_none()
+            && self.goaway_received.is_none()
+            && self.next_stream_id <= MAX_STREAM_ID
+            && self.streams.len() < self.peer_max_concurrent_streams as usize
+    }
+
+    fn needed_interest(&self) -> ReactorInterest {
+        let want_read = !self.closed && self.last_read_want_read;
+        let want_write = !self.outbound_buf.is_empty()
+            || self.transport.wants_write()
+            || self.last_read_want_write;
+        interest_for(want_read, want_write)
+    }
+
+    /// Runs non-blocking I/O, frame parsing, flow control, and outbound scheduling, returning all
+    /// wakers that MUST be woken AFTER releasing the `ClientCore` mutex.
+    fn drive_nonblocking_once(&mut self) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        if self.closed {
+            return wakers;
+        }
+
+        for _ in 0..MAX_POLL_ITERATIONS {
+            let mut made_progress = false;
+
+            // 1. Schedule outbound DATA, trailers, and receive WINDOW_UPDATEs.
+            match self.schedule_outbound_frames(&mut wakers) {
+                Ok(scheduled) => {
+                    if scheduled {
+                        made_progress = true;
+                    }
+                }
+                Err(err) => {
+                    self.fail_connection(err, &mut wakers);
+                    break;
+                }
+            }
+
+            // 2. Flush outbound wire bytes.
+            match self.flush_outbound_nonblocking() {
+                Ok(flushed) => {
+                    if flushed {
+                        self.last_activity = Instant::now();
+                        made_progress = true;
+                    }
+                }
+                Err(e) => {
+                    self.fail_connection(H2Error::io(e), &mut wakers);
+                    break;
+                }
+            }
+
+            // 3. Read available inbound bytes.
+            if self.read_buf.len() < 131_072 {
+                match self
+                    .transport
+                    .try_read_nonblocking(self.read_buf.push_buf_mut(), 32_768)
+                {
+                    Ok(TransportReadStep::Bytes(n)) => {
+                        self.last_read_want_read = true;
+                        self.last_read_want_write = false;
+                        if n > 0 {
+                            self.last_activity = Instant::now();
+                            made_progress = true;
+                        }
+                    }
+                    Ok(TransportReadStep::Eof) => {
+                        self.last_read_want_read = false;
+                        self.last_read_want_write = false;
+                        self.handle_peer_eof(&mut wakers);
+                        break;
+                    }
+                    Ok(TransportReadStep::WouldBlock {
+                        want_read,
+                        want_write,
+                    }) => {
+                        self.last_read_want_read = want_read;
+                        self.last_read_want_write = want_write;
+                    }
+                    Err(e) => {
+                        self.fail_connection(H2Error::io(e), &mut wakers);
+                        break;
+                    }
+                }
+            }
+
+            // 4. Parse & dispatch inbound frames.
+            match self.process_inbound_frames(&mut wakers) {
+                Ok(processed) => {
+                    if processed {
+                        self.last_activity = Instant::now();
+                        made_progress = true;
+                    }
+                }
+                Err(err) => {
+                    if err.is_connection_error() {
+                        let clipped = &err.message.as_bytes()[..err.message.len().min(256)];
+                        encode_frame(
+                            &Frame::GoAway(GoAwayFrame {
+                                last_stream_id: 0,
+                                error_code: err.code,
+                                debug_data: clipped.to_vec(),
+                            }),
+                            self.outbound_buf.push_buf_mut(),
+                        );
+                        let _ = self.flush_outbound_nonblocking();
+                    }
+                    self.fail_connection(err, &mut wakers);
+                    break;
+                }
+            }
+
+            if !made_progress {
+                break;
+            }
+        }
+
+        // Flush any ACK/WINDOW_UPDATE frames produced during frame processing.
+        if !self.closed {
+            let _ = self.flush_outbound_nonblocking();
+        }
+
+        if !wakers.is_empty() {
+            wakers.append(&mut self.drive_wakers);
+        }
+        wakers
+    }
+
+    fn flush_outbound_nonblocking(&mut self) -> io::Result<bool> {
+        let mut flushed_any = false;
+        while !self.outbound_buf.is_empty() {
+            let n = self
+                .transport
+                .try_write_nonblocking(self.outbound_buf.available())?;
+            if n == 0 {
+                break;
+            }
+            self.outbound_buf.consume(n);
+            flushed_any = true;
+        }
+        if self.outbound_buf.is_empty()
+            && self.transport.wants_write()
+            && self.transport.try_flush_nonblocking()?
+        {
+            flushed_any = true;
+        }
+        Ok(flushed_any)
+    }
+
+    fn handle_peer_eof(&mut self, wakers: &mut Vec<Waker>) {
+        self.closed = true;
+        let err = self.fatal_error.clone().unwrap_or_else(|| {
+            if let Some((_, code)) = self.goaway_received {
+                H2Error::connection(
+                    code,
+                    format!("connection closed after server GOAWAY ({code})"),
+                )
+            } else {
+                H2Error::io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP/2 server closed connection unexpectedly",
+                ))
+            }
+        });
+        for (&sid, st) in &mut self.streams {
+            if st.response_head.is_none() && st.response_error.is_none() {
+                st.response_error = Some(err.clone());
+            }
+            if let Some(w) = st.response_waker.take() {
+                wakers.push(w);
+            }
+            if !st.remote_half_closed {
+                st.remote_half_closed = true;
+                let w = st
+                    .recv_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_error(H2Error::stream(sid, err.code, err.message.clone()));
+                if let Some(w) = w {
+                    wakers.push(w);
+                }
+            }
+            let sw = st
+                .send_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(err.clone());
+            if let Some(w) = sw {
+                wakers.push(w);
+            }
+        }
+        for ping in &mut self.pending_pings {
+            if let Some(w) = ping.waker.take() {
+                wakers.push(w);
+            }
+        }
+        wakers.append(&mut self.drive_wakers);
+    }
+
+    fn fail_connection(&mut self, err: H2Error, wakers: &mut Vec<Waker>) {
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(err);
+        }
+        self.handle_peer_eof(wakers);
+    }
+
+    fn process_inbound_frames(&mut self, wakers: &mut Vec<Waker>) -> Result<bool, H2Error> {
+        let mut processed_any = false;
+        loop {
+            let parsed = match parse_frame(self.read_buf.available(), self.config.max_frame_size) {
+                Ok(Some((frame, consumed))) => {
+                    self.read_buf.consume(consumed);
+                    frame
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if let Some(sid) = err.stream_id() {
+                        if self.assembler.is_expecting_continuation() {
+                            return Err(H2Error::connection(
+                                H2ErrorCode::ProtocolError,
+                                "malformed frame received while awaiting CONTINUATION",
+                            ));
+                        }
+                        self.reset_client_stream(sid, err.code, err.message, wakers);
+                        processed_any = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            processed_any = true;
+
+            if !self.received_server_settings {
+                match &parsed {
+                    Frame::Settings(s) if !s.ack => {
+                        self.received_server_settings = true;
+                    }
+                    Frame::GoAway(_) => {
+                        // Server rejected connection immediately with GOAWAY.
+                        self.received_server_settings = true;
+                    }
+                    _ => {
+                        return Err(H2Error::connection(
+                            H2ErrorCode::ProtocolError,
+                            "first server frame must be a non-ACK SETTINGS frame",
+                        ));
+                    }
+                }
+            }
+
+            let assembled = self.assembler.feed(parsed)?;
+            match assembled {
+                AssembledFrame::NeedMoreContinuation => {}
+                AssembledFrame::CompleteHeaders {
+                    stream_id,
+                    header_block,
+                    end_stream,
+                } => {
+                    self.handle_response_headers(stream_id, &header_block, end_stream, wakers)?;
+                }
+                AssembledFrame::Other(frame) => {
+                    self.handle_client_non_header_frame(frame, wakers)?;
+                }
+            }
+        }
+        Ok(processed_any)
+    }
+
+    fn handle_response_headers(
+        &mut self,
+        stream_id: u32,
+        header_block: &[u8],
+        end_stream: bool,
+        wakers: &mut Vec<Waker>,
+    ) -> Result<(), H2Error> {
+        let raw_headers = self.hpack_decoder.decode_block(header_block)?;
+        self.dos_guard.record_progress();
+
+        let Some(st) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        if st.remote_half_closed {
+            self.reset_client_stream(
+                stream_id,
+                H2ErrorCode::StreamClosed,
+                "HEADERS received after response END_STREAM".into(),
+                wakers,
+            );
+            return Ok(());
+        }
+
+        if st.response_status.is_none() {
+            let (resp_head, expected_cl) =
+                match validate_response_headers(stream_id, raw_headers, end_stream) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.reset_client_stream(stream_id, err.code, err.message, wakers);
+                        return Ok(());
+                    }
+                };
+            if (100..=199).contains(&resp_head.status) {
+                // Informational 1xx response: must not have END_STREAM.
+                if end_stream {
+                    self.reset_client_stream(
+                        stream_id,
+                        H2ErrorCode::ProtocolError,
+                        "1xx informational response must not set END_STREAM".into(),
+                        wakers,
+                    );
+                }
+                return Ok(());
+            }
+
+            let skip_cl_check =
+                st.is_head_request || resp_head.status == 204 || resp_head.status == 304;
+            if !skip_cl_check
+                && end_stream
+                && let Some(cl) = expected_cl
+                && cl != 0
+            {
+                self.reset_client_stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    "response END_STREAM conflicts with non-zero content-length".into(),
+                    wakers,
+                );
+                return Ok(());
+            }
+
+            st.response_status = Some(resp_head.status);
+            st.expected_content_length = if skip_cl_check { None } else { expected_cl };
+            st.response_head = Some(resp_head);
+            if end_stream {
+                st.remote_half_closed = true;
+                if let Some(w) = st
+                    .recv_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_eof()
+                {
+                    wakers.push(w);
+                }
+            }
+            if let Some(w) = st.response_waker.take() {
+                wakers.push(w);
+            }
+        } else {
+            // Trailing HEADERS: MUST have END_STREAM and NO pseudo-headers.
+            if !end_stream {
+                self.reset_client_stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    "response trailers must set END_STREAM".into(),
+                    wakers,
+                );
+                return Ok(());
+            }
+            let trailers = match validate_trailers(stream_id, raw_headers) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.reset_client_stream(stream_id, err.code, err.message, wakers);
+                    return Ok(());
+                }
+            };
+            if let Some(expected) = st.expected_content_length
+                && st.received_body_bytes != expected
+            {
+                self.reset_client_stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    "response body length does not match content-length".into(),
+                    wakers,
+                );
+                return Ok(());
+            }
+            st.remote_half_closed = true;
+            if let Some(w) = st
+                .recv_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_trailers(trailers)
+            {
+                wakers.push(w);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_client_non_header_frame(
+        &mut self,
+        frame: Frame,
+        wakers: &mut Vec<Waker>,
+    ) -> Result<(), H2Error> {
+        match frame {
+            Frame::Data(data) => {
+                let fc_len = data.flow_controlled_len as i64;
+                if fc_len > self.conn_recv_window {
+                    return Err(H2Error::connection(
+                        H2ErrorCode::FlowControlError,
+                        "server DATA exceeded connection receive window",
+                    ));
+                }
+                self.conn_recv_window -= fc_len;
+
+                let Some(st) = self.streams.get_mut(&data.stream_id) else {
+                    self.conn_consumed_pending = self
+                        .conn_consumed_pending
+                        .saturating_add(data.flow_controlled_len);
+                    return Ok(());
+                };
+                if st.remote_half_closed || st.response_status.is_none() {
+                    self.conn_consumed_pending = self
+                        .conn_consumed_pending
+                        .saturating_add(data.flow_controlled_len);
+                    self.reset_client_stream(
+                        data.stream_id,
+                        H2ErrorCode::ProtocolError,
+                        "DATA received before response HEADERS or after END_STREAM".into(),
+                        wakers,
+                    );
+                    return Ok(());
+                }
+                if fc_len > st.recv_window {
+                    self.conn_consumed_pending = self
+                        .conn_consumed_pending
+                        .saturating_add(data.flow_controlled_len);
+                    self.reset_client_stream(
+                        data.stream_id,
+                        H2ErrorCode::FlowControlError,
+                        "server DATA exceeded stream receive window".into(),
+                        wakers,
+                    );
+                    return Ok(());
+                }
+                st.recv_window -= fc_len;
+
+                let pad_overhead = data.flow_controlled_len.saturating_sub(data.data.len());
+                if pad_overhead > 0 {
+                    self.conn_consumed_pending =
+                        self.conn_consumed_pending.saturating_add(pad_overhead);
+                    st.consumed_pending = st.consumed_pending.saturating_add(pad_overhead);
+                }
+
+                if data.data.is_empty() && !data.end_stream {
+                    self.dos_guard.record_empty_data()?;
+                } else {
+                    self.dos_guard.record_progress();
+                }
+
+                st.received_body_bytes = st
+                    .received_body_bytes
+                    .saturating_add(data.data.len() as u64);
+                if let Some(expected) = st.expected_content_length
+                    && (st.received_body_bytes > expected
+                        || (data.end_stream && st.received_body_bytes != expected))
+                {
+                    self.conn_consumed_pending =
+                        self.conn_consumed_pending.saturating_add(data.data.len());
+                    self.reset_client_stream(
+                        data.stream_id,
+                        H2ErrorCode::ProtocolError,
+                        "response body length mismatched content-length".into(),
+                        wakers,
+                    );
+                    return Ok(());
+                }
+
+                if !data.data.is_empty()
+                    && let Some(w) = st
+                        .recv_inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_data(data.data)
+                {
+                    wakers.push(w);
+                }
+                if data.end_stream {
+                    st.remote_half_closed = true;
+                    if let Some(w) = st
+                        .recv_inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_eof()
+                    {
+                        wakers.push(w);
+                    }
+                }
+                Ok(())
+            }
+            Frame::Settings(s) => {
+                self.dos_guard.record_control_frame()?;
+                if !s.ack {
+                    for &setting in &s.entries {
+                        match setting {
+                            Setting::HeaderTableSize(v) => {
+                                let effective =
+                                    (v as usize).min(self.config.header_table_size as usize);
+                                self.hpack_encoder.set_max_table_size(effective);
+                            }
+                            Setting::EnablePush(_) => {}
+                            Setting::MaxConcurrentStreams(v) => {
+                                self.peer_max_concurrent_streams = v;
+                            }
+                            Setting::InitialWindowSize(new_initial) => {
+                                let delta = i64::from(new_initial)
+                                    - i64::from(self.peer_initial_window_size);
+                                for st in self.streams.values_mut() {
+                                    apply_initial_window_delta(&mut st.send_window, delta)?;
+                                }
+                                self.peer_initial_window_size = new_initial;
+                            }
+                            Setting::MaxFrameSize(v) => {
+                                self.peer_max_frame_size = v;
+                            }
+                            Setting::MaxHeaderListSize(_) => {}
+                        }
+                    }
+                    encode_frame(
+                        &Frame::Settings(SettingsFrame {
+                            ack: true,
+                            entries: Vec::new(),
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                }
+                Ok(())
+            }
+            Frame::Ping(p) => {
+                self.dos_guard.record_control_frame()?;
+                if p.ack {
+                    for pending in &mut self.pending_pings {
+                        if !pending.acked && pending.payload == p.payload {
+                            pending.acked = true;
+                            if let Some(w) = pending.waker.take() {
+                                wakers.push(w);
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    encode_frame(
+                        &Frame::Ping(PingFrame {
+                            ack: true,
+                            payload: p.payload,
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                }
+                Ok(())
+            }
+            Frame::WindowUpdate(wu) => {
+                self.dos_guard.record_control_frame()?;
+                if wu.stream_id == 0 {
+                    apply_window_update(&mut self.conn_send_window, wu.increment, 0)?;
+                } else if let Some(st) = self.streams.get_mut(&wu.stream_id)
+                    && let Err(err) =
+                        apply_window_update(&mut st.send_window, wu.increment, wu.stream_id)
+                {
+                    self.reset_client_stream(wu.stream_id, err.code, err.message, wakers);
+                }
+                // Wake any blocked producers so they can pump DATA into the newly available window.
+                for st in self.streams.values() {
+                    if let Some(w) = st
+                        .send_inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .producer_waker
+                        .take()
+                    {
+                        wakers.push(w);
+                    }
+                }
+                Ok(())
+            }
+            Frame::RstStream(rst) => {
+                self.dos_guard.record_rst_stream(Instant::now())?;
+                if let Some(mut st) = self.streams.remove(&rst.stream_id) {
+                    let err = H2Error::stream(
+                        rst.stream_id,
+                        rst.error_code,
+                        format!("stream reset by server ({})", rst.error_code),
+                    );
+                    if st.response_head.is_none() {
+                        st.response_error = Some(err.clone());
+                    }
+                    if let Some(w) = st.response_waker.take() {
+                        wakers.push(w);
+                    }
+                    let rw = {
+                        let mut g = st.recv_inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.discard_all_buffered();
+                        g.set_error(err.clone())
+                    };
+                    if let Some(w) = rw {
+                        wakers.push(w);
+                    }
+                    if let Some(w) = st
+                        .send_inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(err)
+                    {
+                        wakers.push(w);
+                    }
+                }
+                Ok(())
+            }
+            Frame::GoAway(ga) => {
+                self.goaway_received = Some((ga.last_stream_id, ga.error_code));
+                let refused_ids: Vec<u32> = self
+                    .streams
+                    .keys()
+                    .copied()
+                    .filter(|&sid| sid > ga.last_stream_id)
+                    .collect();
+                for sid in refused_ids {
+                    if let Some(mut st) = self.streams.remove(&sid) {
+                        let err = H2Error::stream(
+                            sid,
+                            H2ErrorCode::RefusedStream,
+                            format!(
+                                "stream {sid} refused by peer GOAWAY (last_stream_id={}, code={})",
+                                ga.last_stream_id, ga.error_code
+                            ),
+                        );
+                        if st.response_head.is_none() {
+                            st.response_error = Some(err.clone());
+                        }
+                        if let Some(w) = st.response_waker.take() {
+                            wakers.push(w);
+                        }
+                        if let Some(w) = st
+                            .recv_inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_error(err.clone())
+                        {
+                            wakers.push(w);
+                        }
+                        if let Some(w) = st
+                            .send_inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .cancel(err)
+                        {
+                            wakers.push(w);
+                        }
+                    }
+                }
+                wakers.append(&mut self.drive_wakers);
+                Ok(())
+            }
+            Frame::PushPromise(_) => Err(H2Error::connection(
+                H2ErrorCode::ProtocolError,
+                "received PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0",
+            )),
+            Frame::Priority(_) | Frame::Unknown { .. } => {
+                self.dos_guard.record_control_frame()?;
+                Ok(())
+            }
+            Frame::Headers(_) | Frame::Continuation(_) => unreachable!(),
+        }
+    }
+
+    fn reset_client_stream(
+        &mut self,
+        stream_id: u32,
+        code: H2ErrorCode,
+        message: String,
+        wakers: &mut Vec<Waker>,
+    ) {
+        encode_frame(
+            &Frame::RstStream(RstStreamFrame {
+                stream_id,
+                error_code: code,
+            }),
+            self.outbound_buf.push_buf_mut(),
+        );
+        if let Some(mut st) = self.streams.remove(&stream_id) {
+            let err = H2Error::stream(stream_id, code, message);
+            if st.response_head.is_none() {
+                st.response_error = Some(err.clone());
+            }
+            if let Some(w) = st.response_waker.take() {
+                wakers.push(w);
+            }
+            let rw = {
+                let mut g = st.recv_inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.discard_all_buffered();
+                g.set_error(err.clone())
+            };
+            if let Some(w) = rw {
+                wakers.push(w);
+            }
+            if let Some(w) = st
+                .send_inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(err)
+            {
+                wakers.push(w);
+            }
+        }
+    }
+
+    fn schedule_outbound_frames(&mut self, wakers: &mut Vec<Waker>) -> Result<bool, H2Error> {
+        let mut scheduled_any = false;
+        let stream_wu_threshold = (self.config.initial_window_size as usize / 2).max(1);
+        let stream_ids: Vec<u32> = self.streams.keys().copied().collect();
+        let mut to_remove = Vec::new();
+        let mut to_abort = Vec::new();
+
+        for sid in stream_ids {
+            let Some(st) = self.streams.get_mut(&sid) else {
+                continue;
+            };
+            let (consumed, recv_dropped) = {
+                let mut g = st.recv_inner.lock().unwrap_or_else(|e| e.into_inner());
+                (g.take_unreported_consumed(), g.dropped)
+            };
+            if consumed > 0 && !st.remote_half_closed {
+                st.consumed_pending = st.consumed_pending.saturating_add(consumed);
+            }
+            if !st.remote_half_closed && st.consumed_pending >= stream_wu_threshold {
+                let inc = st.consumed_pending.min(MAX_WINDOW_SIZE as usize) as u32;
+                st.consumed_pending -= inc as usize;
+                st.recv_window += i64::from(inc);
+                encode_frame(
+                    &Frame::WindowUpdate(WindowUpdateFrame {
+                        stream_id: sid,
+                        increment: inc,
+                    }),
+                    self.outbound_buf.push_buf_mut(),
+                );
+                scheduled_any = true;
+            }
+            if st.local_half_closed && st.remote_half_closed && st.response_head.is_none() {
+                to_remove.push(sid);
+            } else if recv_dropped && !st.remote_half_closed && st.response_status.is_some() {
+                to_abort.push((sid, H2ErrorCode::Cancel));
+            }
+        }
+
+        let conn_atomic_delta = self.conn_consumed_atomic.swap(0, Ordering::AcqRel);
+        if conn_atomic_delta > 0 {
+            self.conn_consumed_pending =
+                self.conn_consumed_pending.saturating_add(conn_atomic_delta);
+        }
+        let conn_wu_threshold = (self.config.connection_window_size as usize / 2).max(1);
+        if self.conn_consumed_pending >= conn_wu_threshold
+            || (self.conn_recv_window < i64::from(self.config.initial_window_size)
+                && self.conn_consumed_pending > 0)
+        {
+            let inc = self.conn_consumed_pending.min(MAX_WINDOW_SIZE as usize) as u32;
+            self.conn_consumed_pending -= inc as usize;
+            self.conn_recv_window += i64::from(inc);
+            encode_frame(
+                &Frame::WindowUpdate(WindowUpdateFrame {
+                    stream_id: 0,
+                    increment: inc,
+                }),
+                self.outbound_buf.push_buf_mut(),
+            );
+            scheduled_any = true;
+        }
+
+        // Round-robin request DATA and trailers.
+        let mut rounds = self.rr_order.len();
+        while rounds > 0 && self.outbound_buf.len() < OUTBOUND_DATA_HIGH_WATER {
+            rounds -= 1;
+            let Some(sid) = self.rr_order.pop_front() else {
+                break;
+            };
+            let Some(st) = self.streams.get_mut(&sid) else {
+                continue;
+            };
+            if st.local_half_closed {
+                continue;
+            }
+
+            let send_inner = Arc::clone(&st.send_inner);
+            let mut guard = send_inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = guard.abort_code.take() {
+                drop(guard);
+                to_abort.push((sid, code));
+                continue;
+            }
+
+            if !guard.chunks.is_empty() {
+                let avail_win = st.send_window.min(self.conn_send_window);
+                if avail_win > 0 {
+                    let max_send = (self.peer_max_frame_size as usize).min(avail_win as usize);
+                    let mut front = guard.chunks.pop_front().expect("chunk exists");
+                    let to_send = if front.len() <= max_send {
+                        front
+                    } else {
+                        let tail = front.split_off(max_send);
+                        guard.chunks.push_front(tail);
+                        front
+                    };
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_sub(to_send.len());
+                    let is_final = guard.chunks.is_empty() && guard.eof && guard.trailers.is_none();
+                    if guard.buffered_bytes < guard.high_water_bytes
+                        && let Some(w) = guard.producer_waker.take()
+                    {
+                        wakers.push(w);
+                    }
+                    drop(guard);
+
+                    st.send_window -= to_send.len() as i64;
+                    self.conn_send_window -= to_send.len() as i64;
+                    encode_frame(
+                        &Frame::Data(DataFrame {
+                            stream_id: sid,
+                            flow_controlled_len: to_send.len(),
+                            data: to_send,
+                            end_stream: is_final,
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                    scheduled_any = true;
+                    if is_final {
+                        st.local_half_closed = true;
+                        continue;
+                    }
+                }
+            } else if guard.eof {
+                let trailers = guard.trailers.take();
+                if let Some(w) = guard.producer_waker.take() {
+                    wakers.push(w);
+                }
+                drop(guard);
+
+                if let Some(t) = trailers
+                    && !t.is_empty()
+                {
+                    let block = self.hpack_encoder.encode_trailers(&t)?;
+                    encode_header_block_frames(
+                        sid,
+                        &block,
+                        true,
+                        self.peer_max_frame_size,
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                } else {
+                    encode_frame(
+                        &Frame::Data(DataFrame {
+                            stream_id: sid,
+                            data: Vec::new(),
+                            end_stream: true,
+                            flow_controlled_len: 0,
+                        }),
+                        self.outbound_buf.push_buf_mut(),
+                    );
+                }
+                st.local_half_closed = true;
+                scheduled_any = true;
+                continue;
+            }
+
+            self.rr_order.push_back(sid);
+        }
+
+        for (sid, code) in to_abort {
+            self.reset_client_stream(sid, code, format!("stream aborted ({code})"), wakers);
+            scheduled_any = true;
+        }
+        for sid in to_remove {
+            self.streams.remove(&sid);
+        }
+
+        Ok(scheduled_any)
+    }
+}
+
+fn drive_client_and_register(
+    core: &Arc<Mutex<ClientCore>>,
+    cx: &Context<'_>,
+    io_guard: &mut Option<ReactorIoGuard>,
+    timer: &mut TimerRegistration,
+    deadline: Instant,
+) -> Result<(), H2Error> {
+    let (wakers, reg_res, is_closed, fatal_err) = {
+        let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+        let wakers = guard.drive_nonblocking_once();
+        let is_closed = guard.closed;
+        let fatal_err = guard.fatal_error.clone();
+        let reg_res = if !is_closed {
+            let interest = guard.needed_interest();
+            guard.transport.register_reactor(interest, cx)
+        } else {
+            None
+        };
+        (wakers, reg_res, is_closed, fatal_err)
+    };
+
+    for w in wakers {
+        w.wake();
+    }
+
+    if is_closed {
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(H2Error::io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP/2 client operation timed out",
+        )));
+    }
+
+    let mut wake_at = deadline;
+    if let Some(Ok(guard)) = reg_res {
+        *io_guard = Some(guard);
+    } else {
+        wake_at = wake_at.min(now + Duration::from_millis(5));
+    }
+    timer.arm(cx, wake_at);
+    Ok(())
+}
+
+/// Future resolving to the response headers and streaming [`H2BodyStream`] for an outbound HTTP/2
+/// request started via [`H2ClientConn::start_request`].
+pub struct H2ResponseFuture {
+    stream_id: u32,
+    core: Arc<Mutex<ClientCore>>,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+    deadline: Instant,
+    io_timeout: Duration,
+}
+
+impl H2ResponseFuture {
+    /// Returns the HTTP/2 stream identifier for this in-flight request.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    fn try_take_response(
+        &self,
+        cx: &Context<'_>,
+    ) -> Option<Result<(H2ResponseHead, H2BodyStream), H2Error>> {
+        let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.streams.get_mut(&self.stream_id) {
+            if let Some(head) = st.response_head.take() {
+                let recv_inner = Arc::clone(&st.recv_inner);
+                let remove_now = st.local_half_closed && st.remote_half_closed;
+                if remove_now {
+                    guard.streams.remove(&self.stream_id);
+                }
+                return Some(Ok((
+                    head,
+                    H2BodyStream {
+                        stream_id: self.stream_id,
+                        inner: recv_inner,
+                        driver: DriverHook::Client(Arc::clone(&self.core)),
+                        io_guard: None,
+                        timer: TimerRegistration::new(),
+                        io_timeout: self.io_timeout,
+                    },
+                )));
+            }
+            if let Some(err) = st.response_error.clone() {
+                guard.streams.remove(&self.stream_id);
+                return Some(Err(err));
+            }
+            update_waker(&mut st.response_waker, cx.waker());
+            return None;
+        }
+        if let Some(err) = guard.fatal_error.clone() {
+            return Some(Err(err));
+        }
+        Some(Err(H2Error::stream(
+            self.stream_id,
+            H2ErrorCode::Cancel,
+            "stream closed before receiving response headers",
+        )))
+    }
+}
+
+impl Future for H2ResponseFuture {
+    type Output = Result<(H2ResponseHead, H2BodyStream), H2Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        this.io_guard = None;
+
+        if let Some(res) = this.try_take_response(cx) {
+            this.timer.cancel();
+            return Poll::Ready(res);
+        }
+
+        let core_cloned = Arc::clone(&this.core);
+        if let Err(err) = drive_client_and_register(
+            &core_cloned,
+            cx,
+            &mut this.io_guard,
+            &mut this.timer,
+            this.deadline,
+        ) {
+            this.timer.cancel();
+            return Poll::Ready(Err(err));
+        }
+
+        if let Some(res) = this.try_take_response(cx) {
+            this.io_guard = None;
+            this.timer.cancel();
+            return Poll::Ready(res);
+        }
+
+        Poll::Pending
+    }
+}
+
+impl Drop for H2ResponseFuture {
+    fn drop(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+    }
+}
+
+/// Clonable multiplexed HTTP/2 client connection handle (`h2` or `h2c`).
+///
+/// Multiple concurrent tasks can invoke [`Self::start_request`] or [`Self::send_request`] on
+/// clones of the same [`H2ClientConn`] over a single TCP/TLS connection with cooperative
+/// reactor-driven multiplexing and zero background threads.
+#[derive(Clone)]
+pub struct H2ClientConn {
+    core: Arc<Mutex<ClientCore>>,
+}
+
+impl std::fmt::Debug for H2ClientConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("H2ClientConn")
+            .field("active_streams", &g.streams.len())
+            .field("next_stream_id", &g.next_stream_id)
+            .field("goaway_received", &g.goaway_received)
+            .field("closed", &g.closed)
+            .finish()
+    }
+}
+
+impl H2ClientConn {
+    /// Creates an [`H2ClientConn`] from an already-connected [`H2Transport`] (cleartext `h2c` or
+    /// post-handshake TLS `h2`).
+    pub fn from_transport(transport: H2Transport, config: H2Config) -> Self {
+        Self {
+            core: Arc::new(Mutex::new(ClientCore::new(transport, config))),
+        }
+    }
+
+    /// Connects a cleartext HTTP/2 (`h2c`) client to `addr`.
+    pub async fn connect_h2c(addr: SocketAddr, config: H2Config) -> Result<Self, H2Error> {
+        let tcp = TcpStream::connect_timeout(&addr, config.io_timeout)?;
+        let transport = H2Transport::plain(tcp)?;
+        Ok(Self::from_transport(transport, config))
+    }
+
+    /// Connects a TLS HTTP/2 (`h2`) client to `addr`, performs an async non-blocking TLS
+    /// handshake, and verifies ALPN negotiated `b"h2"`.
+    #[cfg(feature = "tls")]
+    pub async fn connect_tls(
+        addr: SocketAddr,
+        server_name: rustls::pki_types::ServerName<'static>,
+        tls_config: Arc<rustls::ClientConfig>,
+        config: H2Config,
+    ) -> Result<Self, H2Error> {
+        let tcp = TcpStream::connect_timeout(&addr, config.io_timeout)?;
+        let mut transport = H2Transport::tls_client(tcp, tls_config, server_name)?;
+        transport.handshake(config.io_timeout).await?;
+        if transport.negotiated_alpn() != Some(b"h2".as_slice()) {
+            return Err(H2Error::connection(
+                H2ErrorCode::ProtocolError,
+                format!(
+                    "TLS server did not negotiate ALPN `h2` (negotiated: {:?})",
+                    transport
+                        .negotiated_alpn()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                ),
+            ));
+        }
+        Ok(Self::from_transport(transport, config))
+    }
+
+    /// Returns `true` if this connection is healthy, not draining (`GOAWAY` not received), and
+    /// below the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` limit.
+    pub fn can_open_stream(&self) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .can_open_stream()
+    }
+
+    /// Returns `true` if the underlying transport has closed or errored.
+    pub fn is_closed(&self) -> bool {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    /// Returns `true` if a `GOAWAY` frame has been received from the peer.
+    pub fn is_draining(&self) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .goaway_received
+            .is_some()
+    }
+
+    /// Returns the `(last_stream_id, error_code)` from a received `GOAWAY`, if any.
+    pub fn goaway_info(&self) -> Option<(u32, H2ErrorCode)> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .goaway_received
+    }
+
+    /// Returns the number of currently active in-flight streams on this connection.
+    pub fn active_stream_count(&self) -> usize {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .len()
+    }
+
+    /// Returns the peer's currently effective `SETTINGS_MAX_CONCURRENT_STREAMS`.
+    pub fn peer_max_concurrent_streams(&self) -> u32 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peer_max_concurrent_streams
+    }
+
+    /// Starts a multiplexed outbound request, returning an [`H2BodySender`] for streaming the
+    /// request body and trailers plus an [`H2ResponseFuture`] resolving to the response headers
+    /// and [`H2BodyStream`].
+    pub fn start_request(
+        &self,
+        head: H2RequestHead,
+    ) -> Result<(H2BodySender, H2ResponseFuture), H2Error> {
+        validate_outgoing_request_head(&head)?;
+        let (stream_id, send_inner, io_timeout, wakers) = {
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(guard.fatal_error.clone().unwrap_or_else(|| {
+                    H2Error::connection(H2ErrorCode::Cancel, "HTTP/2 client connection is closed")
+                }));
+            }
+            if guard.goaway_received.is_some() {
+                return Err(H2Error::connection(
+                    H2ErrorCode::RefusedStream,
+                    "HTTP/2 client connection is draining after peer GOAWAY",
+                ));
+            }
+            if guard.next_stream_id > MAX_STREAM_ID {
+                return Err(H2Error::connection(
+                    H2ErrorCode::RefusedStream,
+                    "HTTP/2 client stream ID space exhausted",
+                ));
+            }
+            if guard.streams.len() >= guard.peer_max_concurrent_streams as usize {
+                return Err(H2Error::connection(
+                    H2ErrorCode::RefusedStream,
+                    "peer SETTINGS_MAX_CONCURRENT_STREAMS limit reached",
+                ));
+            }
+
+            let stream_id = guard.next_stream_id;
+            guard.next_stream_id = guard.next_stream_id.saturating_add(2);
+            let block = guard.hpack_encoder.encode_request_head(&head)?;
+            let peer_mfs = guard.peer_max_frame_size;
+            encode_header_block_frames(
+                stream_id,
+                &block,
+                head.end_stream,
+                peer_mfs,
+                guard.outbound_buf.push_buf_mut(),
+            );
+
+            let recv_inner = Arc::new(Mutex::new(RecvStreamInner::new(
+                false,
+                Arc::clone(&guard.conn_consumed_atomic),
+            )));
+            let high_water = (guard.peer_initial_window_size as usize).clamp(32_768, 262_144);
+            let send_inner = Arc::new(Mutex::new(SendStreamInner::new(
+                high_water,
+                head.end_stream,
+            )));
+            let peer_iws = guard.peer_initial_window_size;
+            let local_iws = guard.config.initial_window_size;
+            let io_timeout = guard.config.io_timeout;
+
+            guard.streams.insert(
+                stream_id,
+                ClientStreamState {
+                    is_head_request: head.method == "HEAD",
+                    response_status: None,
+                    response_head: None,
+                    response_waker: None,
+                    response_error: None,
+                    recv_inner,
+                    send_inner: Arc::clone(&send_inner),
+                    send_window: i64::from(peer_iws),
+                    recv_window: i64::from(local_iws),
+                    consumed_pending: 0,
+                    local_half_closed: head.end_stream,
+                    remote_half_closed: false,
+                    expected_content_length: None,
+                    received_body_bytes: 0,
+                },
+            );
+            if !head.end_stream {
+                guard.rr_order.push_back(stream_id);
+            }
+
+            let wakers = guard.drive_nonblocking_once();
+            (stream_id, send_inner, io_timeout, wakers)
+        };
+
+        for w in wakers {
+            w.wake();
+        }
+
+        let sender = H2BodySender {
+            stream_id,
+            inner: send_inner,
+            driver: DriverHook::Client(Arc::clone(&self.core)),
+            discard_body: false,
+            finished: head.end_stream,
+            io_timeout,
+        };
+        let resp_fut = H2ResponseFuture {
+            stream_id,
+            core: Arc::clone(&self.core),
+            io_guard: None,
+            timer: TimerRegistration::new(),
+            deadline: Instant::now() + io_timeout,
+            io_timeout,
+        };
+        Ok((sender, resp_fut))
+    }
+
+    /// Convenience helper sending a request with an optional in-memory `body` and awaiting the
+    /// response headers and [`H2BodyStream`].
+    pub async fn send_request(
+        &self,
+        mut head: H2RequestHead,
+        body: Vec<u8>,
+    ) -> Result<(H2ResponseHead, H2BodyStream), H2Error> {
+        head.end_stream = body.is_empty();
+        let (mut sender, resp_fut) = self.start_request(head)?;
+        if !body.is_empty() {
+            sender.send_data(body).await?;
+            sender.finish().await?;
+        }
+        resp_fut.await
+    }
+
+    /// Sends an HTTP/2 `PING` frame with `payload` and awaits the matching `PING(ACK)`.
+    pub async fn ping(&self, payload: [u8; 8]) -> Result<[u8; 8], H2Error> {
+        let io_timeout = {
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(guard.fatal_error.clone().unwrap_or_else(|| {
+                    H2Error::connection(H2ErrorCode::Cancel, "connection closed")
+                }));
+            }
+            encode_frame(
+                &Frame::Ping(PingFrame {
+                    ack: false,
+                    payload,
+                }),
+                guard.outbound_buf.push_buf_mut(),
+            );
+            guard.pending_pings.push_back(PendingPing {
+                payload,
+                acked: false,
+                waker: None,
+            });
+            guard.config.io_timeout
+        };
+
+        let deadline = Instant::now() + io_timeout;
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            {
+                let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = guard
+                    .pending_pings
+                    .iter()
+                    .position(|p| p.acked && p.payload == payload)
+                {
+                    guard.pending_pings.remove(pos);
+                    timer.cancel();
+                    return Poll::Ready(Ok(payload));
+                }
+                if guard.closed {
+                    timer.cancel();
+                    return Poll::Ready(Err(guard.fatal_error.clone().unwrap_or_else(|| {
+                        H2Error::connection(H2ErrorCode::Cancel, "connection closed during PING")
+                    })));
+                }
+                for p in &mut guard.pending_pings {
+                    if !p.acked && p.payload == payload {
+                        update_waker(&mut p.waker, cx.waker());
+                        break;
+                    }
+                }
+            }
+
+            if let Err(err) =
+                drive_client_and_register(&self.core, cx, &mut io_guard, &mut timer, deadline)
+            {
+                timer.cancel();
+                return Poll::Ready(Err(err));
+            }
+
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .pending_pings
+                .iter()
+                .position(|p| p.acked && p.payload == payload)
+            {
+                guard.pending_pings.remove(pos);
+                io_guard = None;
+                timer.cancel();
+                Poll::Ready(Ok(payload))
+            } else if guard.closed {
+                io_guard = None;
+                timer.cancel();
+                Poll::Ready(Err(guard.fatal_error.clone().unwrap_or_else(|| {
+                    H2Error::connection(H2ErrorCode::Cancel, "connection closed during PING")
+                })))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Cancels a single in-flight stream (`stream_id`) via `RST_STREAM(code)` without affecting
+    /// sibling streams multiplexed on this connection.
+    pub fn reset_stream(&self, stream_id: u32, code: H2ErrorCode) {
+        let wakers = {
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let mut wakers = Vec::new();
+            guard.reset_client_stream(
+                stream_id,
+                code,
+                format!("stream reset locally ({code})"),
+                &mut wakers,
+            );
+            wakers.extend(guard.drive_nonblocking_once());
+            wakers
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// Sends a client `GOAWAY(0, code)` frame and flushes outbound bytes.
+    pub async fn goaway(&self, code: H2ErrorCode) -> Result<(), H2Error> {
+        let deadline = {
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.closed {
+                encode_frame(
+                    &Frame::GoAway(GoAwayFrame {
+                        last_stream_id: 0,
+                        error_code: code,
+                        debug_data: Vec::new(),
+                    }),
+                    guard.outbound_buf.push_buf_mut(),
+                );
+            }
+            Instant::now() + guard.config.io_timeout.min(Duration::from_secs(2))
+        };
+
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            let done = {
+                let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.flush_outbound_nonblocking();
+                guard.closed || (guard.outbound_buf.is_empty() && !guard.transport.wants_write())
+            };
+            if done {
+                timer.cancel();
+                return Poll::Ready(Ok(()));
+            }
+            if let Err(err) =
+                drive_client_and_register(&self.core, cx, &mut io_guard, &mut timer, deadline)
+            {
+                timer.cancel();
+                return Poll::Ready(Err(err));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Actively drives connection I/O (including idle `PING` / `GOAWAY` handling) until the
+    /// connection closes.
+    pub async fn drive(&self) -> Result<(), H2Error> {
+        let mut io_guard: Option<ReactorIoGuard> = None;
+        let mut timer = TimerRegistration::new();
+
+        std::future::poll_fn(|cx| {
+            io_guard = None;
+            let deadline = {
+                let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closed {
+                    timer.cancel();
+                    return match guard.fatal_error.clone() {
+                        Some(err) => Poll::Ready(Err(err)),
+                        None => Poll::Ready(Ok(())),
+                    };
+                }
+                guard.drive_wakers.push(cx.waker().clone());
+                guard.last_activity + guard.config.io_timeout
+            };
+
+            if let Err(err) =
+                drive_client_and_register(&self.core, cx, &mut io_guard, &mut timer, deadline)
+            {
+                timer.cancel();
+                return Poll::Ready(Err(err));
+            }
+            let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                io_guard = None;
+                timer.cancel();
+                match guard.fatal_error.clone() {
+                    Some(err) => Poll::Ready(Err(err)),
+                    None => Poll::Ready(Ok(())),
+                }
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Multiplexed Outbound Client Connection Pool (`H2ClientPool`)
+// -----------------------------------------------------------------------------
+
+/// Pool key identifying an HTTP/2 origin `(scheme, host, port)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct H2PoolKey {
+    /// Lowercase URI scheme (`"http"` or `"https"`).
+    pub scheme: String,
+    /// Target host name or IP literal.
+    pub host: String,
+    /// Target TCP port.
+    pub port: u16,
+}
+
+impl H2PoolKey {
+    /// Creates a normalized [`H2PoolKey`].
+    pub fn new(scheme: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            scheme: scheme.into().to_ascii_lowercase(),
+            host: host.into().to_ascii_lowercase(),
+            port,
+        }
+    }
+}
+
+struct PoolInner {
+    conns: HashMap<H2PoolKey, Vec<H2ClientConn>>,
+    config: H2Config,
+    #[cfg(feature = "tls")]
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+/// Multiplexed HTTP/2 outbound client connection pool keyed by `(scheme, host, port)`.
+///
+/// Automatically reuses open healthy [`H2ClientConn`] instances up to each connection's peer
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` limit, opening fresh connections whenever existing ones are
+/// at capacity, closed, or draining after `GOAWAY`.
+#[derive(Clone)]
+pub struct H2ClientPool {
+    inner: Arc<Mutex<PoolInner>>,
+}
+
+impl std::fmt::Debug for H2ClientPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("H2ClientPool")
+            .field("origins", &g.conns.len())
+            .finish()
+    }
+}
+
+impl H2ClientPool {
+    /// Creates a new [`H2ClientPool`] using `config` (for cleartext `h2c`, plus default system
+    /// root CAs for `https` when `--features tls` is enabled).
+    pub fn new(config: H2Config) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                conns: HashMap::new(),
+                config: config.normalized(),
+                #[cfg(feature = "tls")]
+                tls_config: None,
+            })),
+        }
+    }
+
+    /// Creates a new [`H2ClientPool`] with an explicit `rustls::ClientConfig` for `https` (`h2`)
+    /// connections.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(config: H2Config, tls_config: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                conns: HashMap::new(),
+                config: config.normalized(),
+                tls_config: Some(tls_config),
+            })),
+        }
+    }
+
+    /// Registers a pre-established [`H2ClientConn`] under `(scheme, host, port)`.
+    pub fn register_connection(
+        &self,
+        scheme: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        conn: H2ClientConn,
+    ) {
+        let key = H2PoolKey::new(scheme, host, port);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conns.entry(key).or_default().push(conn);
+    }
+
+    /// Returns an open healthy [`H2ClientConn`] for `(scheme, host, port)` with spare concurrent
+    /// stream capacity, or establishes a new connection and inserts it into the pool.
+    pub async fn get_or_connect(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<H2ClientConn, H2Error> {
+        let key = H2PoolKey::new(scheme, host, port);
+        let config;
+        #[cfg(feature = "tls")]
+        let tls_cfg;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = guard.conns.get_mut(&key) {
+                list.retain(|c| !c.is_closed());
+                if let Some(existing) = list.iter().find(|c| c.can_open_stream()) {
+                    return Ok(existing.clone());
+                }
+            }
+            config = guard.config.clone();
+            #[cfg(feature = "tls")]
+            {
+                tls_cfg = guard.tls_config.clone();
+            }
+        }
+
+        let tcp = connect_tcp_host_port(host, port, config.io_timeout)?;
+        let conn = match key.scheme.as_str() {
+            "http" => {
+                let transport = H2Transport::plain(tcp)?;
+                H2ClientConn::from_transport(transport, config)
+            }
+            "https" => {
+                #[cfg(feature = "tls")]
+                {
+                    let tls_config = match tls_cfg {
+                        Some(cfg) => cfg,
+                        None => default_h2_tls_client_config()?,
+                    };
+                    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+                        .map_err(|_| {
+                            H2Error::protocol(format!("invalid TLS server name `{host}`"))
+                        })?;
+                    let mut transport = H2Transport::tls_client(tcp, tls_config, server_name)?;
+                    transport.handshake(config.io_timeout).await?;
+                    if transport.negotiated_alpn() != Some(b"h2".as_slice()) {
+                        return Err(H2Error::connection(
+                            H2ErrorCode::ProtocolError,
+                            format!(
+                                "TLS server did not negotiate ALPN `h2` (negotiated: {:?})",
+                                transport
+                                    .negotiated_alpn()
+                                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                            ),
+                        ));
+                    }
+                    H2ClientConn::from_transport(transport, config)
+                }
+                #[cfg(not(feature = "tls"))]
+                {
+                    return Err(H2Error::protocol(
+                        "HTTPS HTTP/2 client requires building wtime-component-host with --features tls",
+                    ));
+                }
+            }
+            other => {
+                return Err(H2Error::protocol(format!(
+                    "unsupported HTTP/2 scheme `{other}`"
+                )));
+            }
+        };
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conns.entry(key).or_default().push(conn.clone());
+        Ok(conn)
+    }
+
+    /// Acquires a pooled (or newly connected) [`H2ClientConn`] for `(scheme, host, port)` and
+    /// sends a request.
+    pub async fn send_request(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        head: H2RequestHead,
+        body: Vec<u8>,
+    ) -> Result<(H2ResponseHead, H2BodyStream), H2Error> {
+        let conn = self.get_or_connect(scheme, host, port).await?;
+        conn.send_request(head, body).await
+    }
+
+    /// Returns the number of live (non-closed) pooled connections currently tracked for
+    /// `(scheme, host, port)`.
+    pub fn active_connection_count(&self, scheme: &str, host: &str, port: u16) -> usize {
+        let key = H2PoolKey::new(scheme, host, port);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.conns.get_mut(&key) {
+            list.retain(|c| !c.is_closed());
+            list.len()
+        } else {
+            0
+        }
+    }
+
+    /// Removes all closed connections from the pool.
+    pub fn prune_closed(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conns.retain(|_, list| {
+            list.retain(|c| !c.is_closed());
+            !list.is_empty()
+        });
+    }
+}
+
+fn connect_tcp_host_port(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, H2Error> {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = (trimmed, port)
+        .to_socket_addrs()
+        .map_err(H2Error::io)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(H2Error::io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no socket addresses resolved for {host}:{port}"),
+        )));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(H2Error::io(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("failed to connect to {host}:{port}"),
+        )
+    })))
+}
+
+#[cfg(feature = "tls")]
+fn default_h2_tls_client_config() -> Result<Arc<rustls::ClientConfig>, H2Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| H2Error::protocol(format!("failed to build TLS client config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(cfg))
+}
