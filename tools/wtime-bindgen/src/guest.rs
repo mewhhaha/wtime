@@ -15,13 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use wtime_component::canon;
-use wtime_component::types::{ComponentFuncType, ComponentType, InstanceType, ValType};
+use wtime_component::types::{
+    ComponentFuncType, ComponentType, InstanceType, ResourceTypeId, ValType,
+};
 use wtime_component::wit::WitDocument;
 
-use crate::codegen::{
-    TypeOrigin, TypeRegistry, WorldEntry, alloc_unique_ident, alloc_unique_module_name,
-    is_serde_eligible, rust_type_for_val,
-};
+use crate::codegen::{TypeOrigin, TypeRegistry, WorldEntry, alloc_unique_ident};
 use crate::ident::{
     strip_raw_prefix, to_module_ident, to_screaming_snake_ident, to_snake_ident,
     to_upper_camel_ident, wit_func_to_rust_method,
@@ -170,6 +169,89 @@ fn needs_post_return(vt: &ValType) -> bool {
     }
 }
 
+/// Direction of a world-scoped inline interface declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IfaceDirection {
+    Import,
+    Export,
+}
+
+/// Canonical identity for an interface module in guest codegen.
+///
+/// Named package/top-level interfaces share one module across worlds by their canonical WIT link
+/// name, whereas inline world interfaces (`import api: interface { ... }`, `export logger:
+/// interface { ... }`) are keyed by `(world_name, direction, iface_name)` so distinct worlds or
+/// opposite directions never overwrite each other.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IfaceIdentity {
+    Named(String),
+    Inline {
+        world: String,
+        direction: IfaceDirection,
+        name: String,
+    },
+}
+
+struct GuestIfaceModule {
+    identity: IfaceIdentity,
+    link_name: String,
+    iface: InstanceType,
+    emit_imports: bool,
+    emit_exports: bool,
+}
+
+fn classify_iface_identity(
+    doc: &WitDocument,
+    world_name: &str,
+    direction: IfaceDirection,
+    ext_name: &str,
+    iface: &InstanceType,
+) -> IfaceIdentity {
+    if ext_name.contains(':') || ext_name.contains('/') {
+        return IfaceIdentity::Named(ext_name.to_owned());
+    }
+    if doc.package.is_none() && doc.interfaces.get(ext_name) == Some(iface) {
+        return IfaceIdentity::Named(ext_name.to_owned());
+    }
+    IfaceIdentity::Inline {
+        world: world_name.to_owned(),
+        direction,
+        name: ext_name.to_owned(),
+    }
+}
+
+fn alloc_unique_guest_mod_name(
+    world_name: &str,
+    direction: IfaceDirection,
+    wit_name: &str,
+    existing: &BTreeMap<String, GuestIfaceModule>,
+) -> String {
+    let candidate = to_module_ident(wit_name);
+    if !existing.contains_key(&candidate) {
+        return candidate;
+    }
+    let prefixed = to_snake_ident(&format!("{world_name}-{wit_name}"));
+    if !existing.contains_key(&prefixed) {
+        return prefixed;
+    }
+    let dir_suffix = match direction {
+        IfaceDirection::Import => "import",
+        IfaceDirection::Export => "export",
+    };
+    let dir_prefixed = to_snake_ident(&format!("{world_name}-{wit_name}-{dir_suffix}"));
+    if !existing.contains_key(&dir_prefixed) {
+        return dir_prefixed;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let next = format!("{}_{suffix}", strip_raw_prefix(&dir_prefixed));
+        if !existing.contains_key(&next) {
+            return next;
+        }
+        suffix += 1;
+    }
+}
+
 /// Export shim metadata collected so `export!` can emit `#[unsafe(export_name = "...")]` items.
 struct ExportShimMeta {
     /// Canonical Component Model core export name (e.g. `"run"` or `"ns:pkg/iface@0.1.0#op"`).
@@ -211,9 +293,9 @@ pub fn emit_guest_bindings(
             .collect()
     };
 
-    // Key: rust module name -> (canonical_wit_link_name, InstanceType, is_imported)
-    let mut iface_modules: BTreeMap<String, (String, InstanceType, bool)> = BTreeMap::new();
-    let mut exported_iface_links: BTreeSet<String> = BTreeSet::new();
+    // Key: unique Rust module name -> interface module metadata.
+    let mut iface_modules: BTreeMap<String, GuestIfaceModule> = BTreeMap::new();
+    let mut identity_to_mod: BTreeMap<IfaceIdentity, String> = BTreeMap::new();
 
     for (local_name, iface) in &doc.interfaces {
         let mod_name = to_module_ident(local_name);
@@ -221,29 +303,86 @@ pub fn emit_guest_bindings(
             Some(pkg) => pkg.interface_id(local_name),
             None => local_name.clone(),
         };
-        iface_modules.insert(mod_name, (link_name, iface.clone(), false));
+        let identity = IfaceIdentity::Named(link_name.clone());
+        identity_to_mod.insert(identity.clone(), mod_name.clone());
+        iface_modules.insert(
+            mod_name,
+            GuestIfaceModule {
+                identity,
+                link_name,
+                iface: iface.clone(),
+                emit_imports: false,
+                emit_exports: false,
+            },
+        );
     }
 
     for &(world_name, imports, exports) in &selected_worlds {
         for (imp_name, imp_ct) in imports {
             if let ComponentType::Instance(iface) = imp_ct {
-                if let Some((_, existing)) = iface_modules
-                    .iter_mut()
-                    .find(|(_, (link, _, _))| link == imp_name)
-                {
-                    existing.2 = true;
+                let identity = classify_iface_identity(
+                    doc,
+                    world_name,
+                    IfaceDirection::Import,
+                    imp_name,
+                    iface,
+                );
+                if let Some(mod_name) = identity_to_mod.get(&identity) {
+                    if let Some(entry) = iface_modules.get_mut(mod_name) {
+                        entry.emit_imports = true;
+                    }
                 } else {
-                    let mod_name = alloc_unique_module_name(world_name, imp_name, &iface_modules);
-                    iface_modules.insert(mod_name, (imp_name.clone(), iface.clone(), true));
+                    let mod_name = alloc_unique_guest_mod_name(
+                        world_name,
+                        IfaceDirection::Import,
+                        imp_name,
+                        &iface_modules,
+                    );
+                    identity_to_mod.insert(identity.clone(), mod_name.clone());
+                    iface_modules.insert(
+                        mod_name,
+                        GuestIfaceModule {
+                            identity,
+                            link_name: imp_name.clone(),
+                            iface: iface.clone(),
+                            emit_imports: true,
+                            emit_exports: false,
+                        },
+                    );
                 }
             }
         }
         for (exp_name, exp_ct) in exports {
             if let ComponentType::Instance(iface) = exp_ct {
-                exported_iface_links.insert(exp_name.clone());
-                if !iface_modules.values().any(|(link, _, _)| link == exp_name) {
-                    let mod_name = alloc_unique_module_name(world_name, exp_name, &iface_modules);
-                    iface_modules.insert(mod_name, (exp_name.clone(), iface.clone(), false));
+                let identity = classify_iface_identity(
+                    doc,
+                    world_name,
+                    IfaceDirection::Export,
+                    exp_name,
+                    iface,
+                );
+                if let Some(mod_name) = identity_to_mod.get(&identity) {
+                    if let Some(entry) = iface_modules.get_mut(mod_name) {
+                        entry.emit_exports = true;
+                    }
+                } else {
+                    let mod_name = alloc_unique_guest_mod_name(
+                        world_name,
+                        IfaceDirection::Export,
+                        exp_name,
+                        &iface_modules,
+                    );
+                    identity_to_mod.insert(identity.clone(), mod_name.clone());
+                    iface_modules.insert(
+                        mod_name,
+                        GuestIfaceModule {
+                            identity,
+                            link_name: exp_name.clone(),
+                            iface: iface.clone(),
+                            emit_imports: false,
+                            emit_exports: true,
+                        },
+                    );
                 }
             }
         }
@@ -252,7 +391,7 @@ pub fn emit_guest_bindings(
     let mut reg = TypeRegistry::default();
     let mut iface_owner_order: Vec<(&String, &InstanceType)> = iface_modules
         .iter()
-        .map(|(mod_name, (_, iface, _))| (mod_name, iface))
+        .map(|(mod_name, entry)| (mod_name, &entry.iface))
         .collect();
     iface_owner_order.sort_by(|(name_a, iface_a), (name_b, iface_b)| {
         iface_a
@@ -311,8 +450,8 @@ pub fn emit_guest_bindings(
         }
     }
 
-    for (_, iface, _) in iface_modules.values() {
-        reg.ensure_anon_compounds_in_iface(iface);
+    for entry in iface_modules.values() {
+        reg.ensure_anon_compounds_in_iface(&entry.iface);
     }
     for &(_, imports, exports) in &selected_worlds {
         for ct in imports.values().chain(exports.values()) {
@@ -347,7 +486,7 @@ pub fn emit_guest_bindings(
     // Emit anonymous compound types at root.
     let anon_snapshot = reg.anon_vals.clone();
     for (vt, rust_name) in &anon_snapshot {
-        emit_guest_named_val_type(&mut out, rust_name, rust_name, vt, None, &reg, opts, "");
+        emit_guest_named_val_type(&mut out, rust_name, rust_name, vt, None, &reg, opts, "")?;
     }
 
     // Emit root world-scoped types.
@@ -357,44 +496,51 @@ pub fn emit_guest_bindings(
             ComponentType::Resource(id) => {
                 if let Some(origin) = reg.resources.get(id) {
                     if origin.module.is_none() && origin.rust_name == rust_name {
-                        emit_guest_resource_wrapper(&mut out, &rust_name, wit_name, "");
+                        emit_guest_resource_wrapper(&mut out, &rust_name, wit_name, "$root", "");
                     } else if let Some(m) = &origin.module {
                         if origin.rust_name == rust_name {
                             writeln!(out, "pub use {m}::{};", origin.rust_name).unwrap();
+                            writeln!(out, "pub use {m}::{}Borrow;", origin.rust_name).unwrap();
                         } else {
                             writeln!(out, "pub type {rust_name} = {m}::{};", origin.rust_name)
                                 .unwrap();
+                            writeln!(
+                                out,
+                                "pub type {rust_name}Borrow<'a> = {m}::{}Borrow<'a>;",
+                                origin.rust_name
+                            )
+                            .unwrap();
                         }
                         writeln!(out).unwrap();
                     }
                 }
             }
             ComponentType::Val(vt) => {
-                emit_guest_type_decl(&mut out, wit_name, &rust_name, vt, None, &reg, opts, "");
+                emit_guest_type_decl(&mut out, wit_name, &rust_name, vt, None, &reg, opts, "")?;
             }
             _ => {}
         }
     }
 
     let has_worlds = !selected_worlds.is_empty();
-    let mut iface_export_shims: BTreeMap<String, Vec<ExportShimMeta>> = BTreeMap::new();
+    let mut iface_export_shims: BTreeMap<IfaceIdentity, Vec<ExportShimMeta>> = BTreeMap::new();
 
     // Emit interface modules (types + safe import wrappers + Guest trait/export shims).
-    for (mod_name, (link_name, iface, is_imported)) in &iface_modules {
-        let emit_imports = *is_imported || !has_worlds;
-        let emit_exports = exported_iface_links.contains(link_name) || !has_worlds;
+    for (mod_name, entry) in &iface_modules {
+        let emit_imports = entry.emit_imports || !has_worlds;
+        let emit_exports = entry.emit_exports || !has_worlds;
         let shims = emit_guest_interface_module(
             &mut out,
             mod_name,
-            link_name,
-            iface,
+            &entry.link_name,
+            &entry.iface,
             emit_imports,
             emit_exports,
             &reg,
             opts,
         )?;
         if !shims.is_empty() {
-            iface_export_shims.insert(link_name.clone(), shims);
+            iface_export_shims.insert(entry.identity.clone(), shims);
         }
     }
 
@@ -404,6 +550,7 @@ pub fn emit_guest_bindings(
         for (world_idx, &(world_name, imports, exports)) in selected_worlds.iter().enumerate() {
             emit_guest_world_bindings(
                 &mut out,
+                doc,
                 world_name,
                 imports,
                 exports,
@@ -522,6 +669,26 @@ pub mod _rt {
         }
     }
 
+    /// Validates a Canonical ABI list length and computes its total byte size `len * elem_size`.
+    ///
+    /// Ensures `len` fits in `u32`, `len * elem_size` does not overflow `usize`, and
+    /// `Layout::from_size_align(total, elem_align.max(1))` succeeds so subsequent allocation and
+    /// pointer arithmetic remain within `isize::MAX` and cannot wrap in release builds.
+    pub fn checked_list_byte_len(len: usize, elem_size: usize, elem_align: usize) -> (i32, usize) {
+        let abi_len = match u32::try_from(len) {
+            Ok(v) => v as i32,
+            Err(_) => ::core::panic!("Canonical ABI list length exceeds u32::MAX"),
+        };
+        let Some(total) = len.checked_mul(elem_size) else {
+            ::core::panic!("Canonical ABI list byte length overflow");
+        };
+        let align = elem_align.max(1);
+        if Layout::from_size_align(total, align).is_err() {
+            ::core::panic!("Canonical ABI list allocation exceeds valid layout");
+        }
+        (abi_len, total)
+    }
+
     /// Transfers an owned `String` into an exact-sized leaked UTF-8 byte buffer `(ptr, len)`
     /// suitable for freeing later via `dealloc_bytes(ptr, len, 1)` in `cabi_post_*`.
     pub fn leak_string(s: ::std::string::String) -> (i32, i32) {
@@ -531,14 +698,14 @@ pub mod _rt {
     /// Transfers an owned `Vec<u8>` into an exact-sized leaked byte buffer `(ptr, len)`
     /// suitable for freeing later via `dealloc_bytes(ptr, len, 1)` in `cabi_post_*`.
     pub fn leak_bytes(v: ::std::vec::Vec<u8>) -> (i32, i32) {
+        let (abi_len, _) = checked_list_byte_len(v.len(), 1, 1);
         if v.is_empty() {
             return (1, 0);
         }
         let mut boxed = v.into_boxed_slice();
         let ptr = boxed.as_mut_ptr();
-        let len = boxed.len();
         ::core::mem::forget(boxed);
-        (ptr as usize as i32, len as i32)
+        (ptr as usize as i32, abi_len)
     }
 
     /// Lifts a Canonical ABI UTF-8 string `(ptr, len)` allocated via `cabi_realloc` into an owned `String`.
@@ -557,12 +724,13 @@ pub mod _rt {
     /// # Safety
     /// When `len > 0`, `ptr` must point to an allocation of `len` bytes with alignment 1.
     pub unsafe fn lift_bytes(ptr: i32, len: i32) -> ::std::vec::Vec<u8> {
-        let len = len as usize;
+        let len = len as u32 as usize;
+        let _ = checked_list_byte_len(len, 1, 1);
         if len == 0 {
             return ::std::vec::Vec::new();
         }
         // SAFETY: Host allocated exactly `len` bytes at alignment 1 via `cabi_realloc`.
-        unsafe { ::std::vec::Vec::from_raw_parts(ptr as usize as *mut u8, len, len) }
+        unsafe { ::std::vec::Vec::from_raw_parts(ptr as u32 as usize as *mut u8, len, len) }
     }
 
     /// Converts a Canonical ABI `i32` scalar to a Unicode `char`.
@@ -755,10 +923,126 @@ fn emit_guest_async_handles(out: &mut String, reg: &TypeRegistry) {
     }
 }
 
-fn emit_guest_resource_wrapper(out: &mut String, rust_name: &str, wit_name: &str, indent: &str) {
+fn emit_guest_resource_wrapper(
+    out: &mut String,
+    rust_name: &str,
+    wit_name: &str,
+    drop_module: &str,
+    indent: &str,
+) {
+    let drop_link_name = format!("[resource-drop]{wit_name}");
     writeln!(
         out,
-        "{indent}/// Typed guest resource handle wrapper for WIT resource `{wit_name}`."
+        "{indent}/// Owned guest resource handle for WIT resource `{wit_name}` (`own<{wit_name}>`)."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}/// Dropping this handle invokes the canonical `{drop_link_name}` intrinsic."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}#[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
+    )
+    .unwrap();
+    writeln!(out, "{indent}pub struct {rust_name} {{").unwrap();
+    writeln!(out, "{indent}    handle: u32,").unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out, "{indent}impl {rust_name} {{").unwrap();
+    writeln!(
+        out,
+        "{indent}    /// Wraps a raw owned Component Model resource table handle ID."
+    )
+    .unwrap();
+    writeln!(out, "{indent}    ///").unwrap();
+    writeln!(out, "{indent}    /// # Safety").unwrap();
+    writeln!(
+        out,
+        "{indent}    /// `handle` must be a valid, uniquely owned handle for WIT resource `{wit_name}`."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    pub const unsafe fn from_handle(handle: u32) -> Self {{ Self {{ handle }} }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    /// Returns the raw resource table handle ID without transferring ownership."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    pub const fn handle(&self) -> u32 {{ self.handle }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    /// Borrows this owned handle for passing to `borrow<{wit_name}>` parameters."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    pub const fn borrow(&self) -> {rust_name}Borrow<'_> {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        {rust_name}Borrow {{ handle: self.handle, _marker: ::core::marker::PhantomData }}"
+    )
+    .unwrap();
+    writeln!(out, "{indent}    }}").unwrap();
+    writeln!(
+        out,
+        "{indent}    /// Consumes this owned handle and returns the raw handle ID without calling `Drop`."
+    )
+    .unwrap();
+    writeln!(out, "{indent}    pub fn into_handle(self) -> u32 {{").unwrap();
+    writeln!(
+        out,
+        "{indent}        let this = ::core::mem::ManuallyDrop::new(self);"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        this.handle").unwrap();
+    writeln!(out, "{indent}    }}").unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out, "{indent}impl ::core::ops::Drop for {rust_name} {{").unwrap();
+    writeln!(out, "{indent}    fn drop(&mut self) {{").unwrap();
+    writeln!(
+        out,
+        "{indent}        #[link(wasm_import_module = {drop_module:?})]"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        unsafe extern \"C\" {{").unwrap();
+    writeln!(out, "{indent}            #[link_name = {drop_link_name:?}]").unwrap();
+    writeln!(
+        out,
+        "{indent}            fn __wtime_resource_drop(handle: u32);"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        }}").unwrap();
+    writeln!(
+        out,
+        "{indent}        // SAFETY: `self` exclusively owns this resource handle until drop."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        unsafe {{ __wtime_resource_drop(self.handle) }};"
+    )
+    .unwrap();
+    writeln!(out, "{indent}    }}").unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        "{indent}/// Borrowed guest resource handle for WIT resource `{wit_name}` (`borrow<{wit_name}>`)."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}/// Does not own the resource and never invokes `{drop_link_name}` on drop."
     )
     .unwrap();
     writeln!(
@@ -766,14 +1050,38 @@ fn emit_guest_resource_wrapper(out: &mut String, rust_name: &str, wit_name: &str
         "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
     )
     .unwrap();
-    writeln!(out, "{indent}pub struct {rust_name}(pub u32);").unwrap();
-    writeln!(out, "{indent}impl {rust_name} {{").unwrap();
-    writeln!(out, "{indent}    /// Wraps a raw resource table handle ID.").unwrap();
+    writeln!(out, "{indent}pub struct {rust_name}Borrow<'a> {{").unwrap();
+    writeln!(out, "{indent}    handle: u32,").unwrap();
     writeln!(
         out,
-        "{indent}    pub const fn new(handle: u32) -> Self {{ Self(handle) }}"
+        "{indent}    _marker: ::core::marker::PhantomData<&'a {rust_name}>,"
     )
     .unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out, "{indent}impl<'a> {rust_name}Borrow<'a> {{").unwrap();
+    writeln!(
+        out,
+        "{indent}    /// Wraps a raw borrowed Component Model resource handle ID."
+    )
+    .unwrap();
+    writeln!(out, "{indent}    ///").unwrap();
+    writeln!(out, "{indent}    /// # Safety").unwrap();
+    writeln!(
+        out,
+        "{indent}    /// `handle` must remain valid for at least the lifetime `'a`."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    pub const unsafe fn from_handle(handle: u32) -> Self {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        Self {{ handle, _marker: ::core::marker::PhantomData }}"
+    )
+    .unwrap();
+    writeln!(out, "{indent}    }}").unwrap();
     writeln!(
         out,
         "{indent}    /// Returns the raw resource table handle ID."
@@ -781,7 +1089,18 @@ fn emit_guest_resource_wrapper(out: &mut String, rust_name: &str, wit_name: &str
     .unwrap();
     writeln!(
         out,
-        "{indent}    pub const fn raw(self) -> u32 {{ self.0 }}"
+        "{indent}    pub const fn handle(self) -> u32 {{ self.handle }}"
+    )
+    .unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(
+        out,
+        "{indent}impl<'a> ::core::convert::From<&'a {rust_name}> for {rust_name}Borrow<'a> {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}    fn from(owned: &'a {rust_name}) -> Self {{ owned.borrow() }}"
     )
     .unwrap();
     writeln!(out, "{indent}}}").unwrap();
@@ -798,7 +1117,12 @@ fn emit_guest_type_decl(
     reg: &TypeRegistry,
     opts: &BindgenOptions,
     indent: &str,
-) {
+) -> Result<(), BindgenError> {
+    if contains_borrow(vt) {
+        return Err(BindgenError::Unsupported(format!(
+            "guest bindings do not support `borrow<T>` inside named WIT type `{wit_name}`"
+        )));
+    }
     match vt {
         ValType::Record(_) | ValType::Variant(_) | ValType::Enum(_) | ValType::Flags(_) => {
             if let Some(origin) = reg.lookup_val(vt) {
@@ -812,7 +1136,7 @@ fn emit_guest_type_decl(
                         reg,
                         opts,
                         indent,
-                    );
+                    )?;
                 } else {
                     let target = reg.path_for_origin(origin, current_mod);
                     if origin.rust_name == rust_name && origin.module.as_deref() != current_mod {
@@ -832,16 +1156,17 @@ fn emit_guest_type_decl(
                     reg,
                     opts,
                     indent,
-                );
+                )?;
             }
         }
         other => {
-            let rhs = rust_type_for_val(other, current_mod, reg);
+            let rhs = guest_rust_type_for_val(other, current_mod, reg);
             writeln!(out, "{indent}/// Type alias for WIT `{wit_name}`.").unwrap();
             writeln!(out, "{indent}pub type {rust_name} = {rhs};").unwrap();
             writeln!(out).unwrap();
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,8 +1179,18 @@ fn emit_guest_named_val_type(
     reg: &TypeRegistry,
     opts: &BindgenOptions,
     indent: &str,
-) {
-    let serde_attr = if opts.derive_serde && is_serde_eligible(vt) {
+) -> Result<(), BindgenError> {
+    if contains_borrow(vt) {
+        return Err(BindgenError::Unsupported(format!(
+            "guest bindings do not support `borrow<T>` inside named WIT type `{wit_name}`"
+        )));
+    }
+    let clone_derive = if is_clone_valtype(vt) {
+        "::core::clone::Clone, "
+    } else {
+        ""
+    };
+    let serde_attr = if opts.derive_serde && is_guest_serde_eligible(vt) {
         ", serde::Serialize, serde::Deserialize"
     } else {
         ""
@@ -866,13 +1201,13 @@ fn emit_guest_named_val_type(
             writeln!(out, "{indent}/// Generated from WIT record `{wit_name}`.").unwrap();
             writeln!(
                 out,
-                "{indent}#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
+                "{indent}#[derive({clone_derive}::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
             )
             .unwrap();
             writeln!(out, "{indent}pub struct {rust_name} {{").unwrap();
             for (fname, fty) in fields {
                 let rname = to_snake_ident(fname);
-                let rty = rust_type_for_val(fty, current_mod, reg);
+                let rty = guest_rust_type_for_val(fty, current_mod, reg);
                 writeln!(out, "{indent}    /// Field `{fname}`.").unwrap();
                 writeln!(out, "{indent}    pub {rname}: {rty},").unwrap();
             }
@@ -900,7 +1235,7 @@ fn emit_guest_named_val_type(
             writeln!(out, "{indent}/// Generated from WIT variant `{wit_name}`.").unwrap();
             writeln!(
                 out,
-                "{indent}#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
+                "{indent}#[derive({clone_derive}::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
             )
             .unwrap();
             writeln!(out, "{indent}pub enum {rust_name} {{").unwrap();
@@ -909,7 +1244,7 @@ fn emit_guest_named_val_type(
                 writeln!(out, "{indent}    /// Variant case `{}`.", case.name).unwrap();
                 match &case.ty {
                     Some(pty) => {
-                        let rty = rust_type_for_val(pty, current_mod, reg);
+                        let rty = guest_rust_type_for_val(pty, current_mod, reg);
                         writeln!(out, "{indent}    {rname}({rty}),").unwrap();
                     }
                     None => writeln!(out, "{indent}    {rname},").unwrap(),
@@ -919,114 +1254,228 @@ fn emit_guest_named_val_type(
             writeln!(out).unwrap();
         }
         ValType::Flags(labels) => {
-            let use_u64 = labels.len() > 32 && labels.len() <= 64;
-            let repr = if use_u64 { "u64" } else { "u32" };
-            writeln!(out, "{indent}/// Generated from WIT flags `{wit_name}`.").unwrap();
-            writeln!(
-                out,
-                "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::default::Default, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash{serde_attr})]"
-            )
-            .unwrap();
-            writeln!(out, "{indent}pub struct {rust_name}(pub {repr});").unwrap();
-            writeln!(out, "{indent}impl {rust_name} {{").unwrap();
-            for (i, label) in labels
-                .iter()
-                .enumerate()
-                .take(if use_u64 { 64 } else { 32 })
-            {
-                let cname = to_screaming_snake_ident(label);
-                writeln!(out, "{indent}    /// Flag `{label}` (bit {i}).").unwrap();
+            if labels.len() > 64 {
+                let nwords = canon::flags_u32_count(labels.len());
+                writeln!(out, "{indent}/// Generated from WIT flags `{wit_name}`.").unwrap();
                 writeln!(
                     out,
-                    "{indent}    pub const {cname}: Self = Self(1{repr} << {i});"
+                    "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
                 )
                 .unwrap();
+                writeln!(out, "{indent}pub struct {rust_name}(pub [u32; {nwords}]);").unwrap();
+                writeln!(
+                    out,
+                    "{indent}impl ::core::default::Default for {rust_name} {{"
+                )
+                .unwrap();
+                writeln!(out, "{indent}    fn default() -> Self {{ Self::empty() }}").unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out, "{indent}impl {rust_name} {{").unwrap();
+                for (i, label) in labels.iter().enumerate() {
+                    let cname = to_screaming_snake_ident(label);
+                    let mut words = vec!["0u32".to_owned(); nwords];
+                    words[i / 32] = format!("1u32 << {}", i % 32);
+                    writeln!(out, "{indent}    /// Flag `{label}` (bit {i}).").unwrap();
+                    writeln!(
+                        out,
+                        "{indent}    pub const {cname}: Self = Self([{}]);",
+                        words.join(", ")
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{indent}    /// Returns an empty flags set.").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn empty() -> Self {{ Self([0u32; {nwords}]) }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}    /// Returns the raw bit words.").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn bits(self) -> [u32; {nwords}] {{ self.0 }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Returns `true` if all bits in `other` are set in `self`."
+                )
+                .unwrap();
+                let contains_expr: Vec<String> = (0..nwords)
+                    .map(|w| format!("(self.0[{w}] & other.0[{w}]) == other.0[{w}]"))
+                    .collect();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn contains(self, other: Self) -> bool {{ {} }}",
+                    contains_expr.join(" && ")
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Inserts all bits from `other` into `self`."
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub fn insert(&mut self, other: Self) {{ let mut i = 0; while i < {nwords} {{ self.0[i] |= other.0[i]; i += 1; }} }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Removes all bits in `other` from `self`."
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub fn remove(&mut self, other: Self) {{ let mut i = 0; while i < {nwords} {{ self.0[i] &= !other.0[i]; i += 1; }} }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out, "{indent}impl ::core::ops::BitOr for {rust_name} {{").unwrap();
+                writeln!(out, "{indent}    type Output = Self;").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitor(mut self, rhs: Self) -> Self {{ self.insert(rhs); self }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(
+                    out,
+                    "{indent}impl ::core::ops::BitOrAssign for {rust_name} {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitor_assign(&mut self, rhs: Self) {{ self.insert(rhs); }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out, "{indent}impl ::core::ops::BitAnd for {rust_name} {{").unwrap();
+                writeln!(out, "{indent}    type Output = Self;").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitand(mut self, rhs: Self) -> Self {{ let mut i = 0; while i < {nwords} {{ self.0[i] &= rhs.0[i]; i += 1; }} self }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(
+                    out,
+                    "{indent}impl ::core::ops::BitAndAssign for {rust_name} {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitand_assign(&mut self, rhs: Self) {{ let mut i = 0; while i < {nwords} {{ self.0[i] &= rhs.0[i]; i += 1; }} }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out).unwrap();
+            } else {
+                let use_u64 = labels.len() > 32;
+                let repr = if use_u64 { "u64" } else { "u32" };
+                writeln!(out, "{indent}/// Generated from WIT flags `{wit_name}`.").unwrap();
+                writeln!(
+                    out,
+                    "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::default::Default, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash{serde_attr})]"
+                )
+                .unwrap();
+                writeln!(out, "{indent}pub struct {rust_name}(pub {repr});").unwrap();
+                writeln!(out, "{indent}impl {rust_name} {{").unwrap();
+                for (i, label) in labels.iter().enumerate() {
+                    let cname = to_screaming_snake_ident(label);
+                    writeln!(out, "{indent}    /// Flag `{label}` (bit {i}).").unwrap();
+                    writeln!(
+                        out,
+                        "{indent}    pub const {cname}: Self = Self(1{repr} << {i});"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{indent}    /// Returns an empty flags set.").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn empty() -> Self {{ Self(0) }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}    /// Returns the raw bit representation.").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn bits(self) -> {repr} {{ self.0 }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Returns `true` if all bits in `other` are set in `self`."
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub const fn contains(self, other: Self) -> bool {{ (self.0 & other.0) == other.0 }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Inserts all bits from `other` into `self`."
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub fn insert(&mut self, other: Self) {{ self.0 |= other.0; }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    /// Removes all bits in `other` from `self`."
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    pub fn remove(&mut self, other: Self) {{ self.0 &= !other.0; }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out, "{indent}impl ::core::ops::BitOr for {rust_name} {{").unwrap();
+                writeln!(out, "{indent}    type Output = Self;").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitor(self, rhs: Self) -> Self {{ Self(self.0 | rhs.0) }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(
+                    out,
+                    "{indent}impl ::core::ops::BitOrAssign for {rust_name} {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitor_assign(&mut self, rhs: Self) {{ self.0 |= rhs.0; }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out, "{indent}impl ::core::ops::BitAnd for {rust_name} {{").unwrap();
+                writeln!(out, "{indent}    type Output = Self;").unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitand(self, rhs: Self) -> Self {{ Self(self.0 & rhs.0) }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(
+                    out,
+                    "{indent}impl ::core::ops::BitAndAssign for {rust_name} {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}    fn bitand_assign(&mut self, rhs: Self) {{ self.0 &= rhs.0; }}"
+                )
+                .unwrap();
+                writeln!(out, "{indent}}}").unwrap();
+                writeln!(out).unwrap();
             }
-            writeln!(out, "{indent}    /// Returns an empty flags set.").unwrap();
-            writeln!(
-                out,
-                "{indent}    pub const fn empty() -> Self {{ Self(0) }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}    /// Returns the raw bit representation.").unwrap();
-            writeln!(
-                out,
-                "{indent}    pub const fn bits(self) -> {repr} {{ self.0 }}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    /// Returns `true` if all bits in `other` are set in `self`."
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    pub const fn contains(self, other: Self) -> bool {{ (self.0 & other.0) == other.0 }}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    /// Inserts all bits from `other` into `self`."
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    pub fn insert(&mut self, other: Self) {{ self.0 |= other.0; }}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    /// Removes all bits in `other` from `self`."
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    pub fn remove(&mut self, other: Self) {{ self.0 &= !other.0; }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            writeln!(out, "{indent}impl ::core::ops::BitOr for {rust_name} {{").unwrap();
-            writeln!(out, "{indent}    type Output = Self;").unwrap();
-            writeln!(
-                out,
-                "{indent}    fn bitor(self, rhs: Self) -> Self {{ Self(self.0 | rhs.0) }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            writeln!(
-                out,
-                "{indent}impl ::core::ops::BitOrAssign for {rust_name} {{"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    fn bitor_assign(&mut self, rhs: Self) {{ self.0 |= rhs.0; }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            writeln!(out, "{indent}impl ::core::ops::BitAnd for {rust_name} {{").unwrap();
-            writeln!(out, "{indent}    type Output = Self;").unwrap();
-            writeln!(
-                out,
-                "{indent}    fn bitand(self, rhs: Self) -> Self {{ Self(self.0 & rhs.0) }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            writeln!(
-                out,
-                "{indent}impl ::core::ops::BitAndAssign for {rust_name} {{"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{indent}    fn bitand_assign(&mut self, rhs: Self) {{ self.0 &= rhs.0; }}"
-            )
-            .unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            writeln!(out).unwrap();
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1059,24 +1508,42 @@ fn emit_guest_interface_module(
     writeln!(out, "    pub const INTERFACE_NAME: &str = {link_name:?};").unwrap();
     writeln!(out).unwrap();
 
+    let drop_module = if !emit_imports && emit_exports {
+        format!("[export]{link_name}")
+    } else {
+        link_name.to_owned()
+    };
+
     for (wit_name, ct) in &iface.types {
         let rust_name = to_upper_camel_ident(wit_name);
         match ct {
             ComponentType::Resource(id) => {
                 if let Some(origin) = reg.resources.get(id) {
                     if origin.module.as_deref() == Some(mod_name) && origin.rust_name == rust_name {
-                        emit_guest_resource_wrapper(out, &rust_name, wit_name, "    ");
+                        emit_guest_resource_wrapper(
+                            out,
+                            &rust_name,
+                            wit_name,
+                            &drop_module,
+                            "    ",
+                        );
                     } else {
                         let target = reg.path_for_origin(origin, Some(mod_name));
                         if origin.rust_name == rust_name {
                             writeln!(out, "    pub use {target};").unwrap();
+                            writeln!(out, "    pub use {target}Borrow;").unwrap();
                         } else {
                             writeln!(out, "    pub type {rust_name} = {target};").unwrap();
+                            writeln!(
+                                out,
+                                "    pub type {rust_name}Borrow<'a> = {target}Borrow<'a>;"
+                            )
+                            .unwrap();
                         }
                         writeln!(out).unwrap();
                     }
                 } else {
-                    emit_guest_resource_wrapper(out, &rust_name, wit_name, "    ");
+                    emit_guest_resource_wrapper(out, &rust_name, wit_name, &drop_module, "    ");
                 }
             }
             ComponentType::Val(vt) => {
@@ -1089,7 +1556,7 @@ fn emit_guest_interface_module(
                     reg,
                     opts,
                     "    ",
-                );
+                )?;
             }
             _ => {}
         }
@@ -1115,6 +1582,9 @@ fn emit_guest_interface_module(
 
     let mut export_shims = Vec::new();
     if emit_exports && !iface.funcs.is_empty() {
+        for (wit_func_name, fty) in &iface.funcs {
+            validate_guest_func_sig(&format!("{link_name}#{wit_func_name}"), fty)?;
+        }
         let mut used_trait_names = BTreeSet::new();
         writeln!(
             out,
@@ -1144,6 +1614,7 @@ fn emit_guest_interface_module(
             let post_name = format!("_post_return_{shim_suffix}");
             let (core_params, core_result, has_post) = emit_guest_export_helpers(
                 out,
+                &export_name,
                 &helper_name,
                 &post_name,
                 "Guest",
@@ -1173,10 +1644,11 @@ fn emit_guest_interface_module(
 #[allow(clippy::too_many_arguments)]
 fn emit_guest_world_bindings(
     out: &mut String,
+    doc: &WitDocument,
     world_name: &str,
     imports: &BTreeMap<String, ComponentType>,
     exports: &BTreeMap<String, ComponentType>,
-    iface_export_shims: &BTreeMap<String, Vec<ExportShimMeta>>,
+    iface_export_shims: &BTreeMap<IfaceIdentity, Vec<ExportShimMeta>>,
     reg: &TypeRegistry,
     is_primary_world: bool,
     multiple_worlds: bool,
@@ -1209,6 +1681,9 @@ fn emit_guest_world_bindings(
 
     let mut all_shims: Vec<ExportShimMeta> = Vec::new();
     if !direct_exports.is_empty() {
+        for &(wit_func_name, fty) in &direct_exports {
+            validate_guest_func_sig(&format!("{world_name}#{wit_func_name}"), fty)?;
+        }
         let trait_name = if is_primary_world {
             "Guest".to_owned()
         } else {
@@ -1245,6 +1720,7 @@ fn emit_guest_world_bindings(
             let post_name = format!("_post_return_{helper_prefix}");
             let (core_params, core_result, has_post) = emit_guest_export_helpers(
                 out,
+                &format!("{world_name}#{wit_func_name}"),
                 &helper_name,
                 &post_name,
                 &trait_name,
@@ -1268,10 +1744,12 @@ fn emit_guest_world_bindings(
     // Collect exported interface shims belonging to this world.
     let mut shim_refs: Vec<&ExportShimMeta> = all_shims.iter().collect();
     for (exp_name, ct) in exports {
-        if matches!(ct, ComponentType::Instance(_))
-            && let Some(if_shims) = iface_export_shims.get(exp_name)
-        {
-            shim_refs.extend(if_shims.iter());
+        if let ComponentType::Instance(iface) = ct {
+            let identity =
+                classify_iface_identity(doc, world_name, IfaceDirection::Export, exp_name, iface);
+            if let Some(if_shims) = iface_export_shims.get(&identity) {
+                shim_refs.extend(if_shims.iter());
+            }
         }
     }
 
@@ -1417,6 +1895,23 @@ fn emit_export_macro(
     }
 }
 
+fn validate_guest_func_sig(
+    display_name: &str,
+    fty: &ComponentFuncType,
+) -> Result<(), BindgenError> {
+    if fty.is_async {
+        return Err(BindgenError::Unsupported(format!(
+            "guest bindings do not yet support Component Model async function `{display_name}` (`async func`)"
+        )));
+    }
+    if fty.result.as_ref().is_some_and(contains_borrow) {
+        return Err(BindgenError::Unsupported(format!(
+            "guest bindings do not support returning borrowed resource handles in `{display_name}`"
+        )));
+    }
+    Ok(())
+}
+
 fn format_rust_params(
     fty: &ComponentFuncType,
     current_mod: Option<&str>,
@@ -1426,7 +1921,7 @@ fn format_rust_params(
     let mut parts = Vec::with_capacity(fty.params.len());
     for (pname, pty) in &fty.params {
         let rname = alloc_unique_ident(&to_snake_ident(pname), &mut used);
-        let rty = rust_type_for_val(pty, current_mod, reg);
+        let rty = guest_rust_type_for_val(pty, current_mod, reg);
         parts.push(format!("{rname}: {rty}"));
     }
     parts.join(", ")
@@ -1439,7 +1934,7 @@ fn format_rust_ret(
 ) -> String {
     match &fty.result {
         None => String::new(),
-        Some(rty) => format!(" -> {}", rust_type_for_val(rty, current_mod, reg)),
+        Some(rty) => format!(" -> {}", guest_rust_type_for_val(rty, current_mod, reg)),
     }
 }
 
@@ -1463,13 +1958,14 @@ fn emit_guest_import_wrapper(
     reg: &TypeRegistry,
     indent: &str,
 ) -> Result<(), BindgenError> {
+    validate_guest_func_sig(&format!("{import_module}#{wit_func_name}"), fty)?;
     let rt = rt_path(current_mod);
     let mut used = BTreeSet::new();
     let mut param_names = Vec::with_capacity(fty.params.len());
     let mut param_sigs = Vec::with_capacity(fty.params.len());
     for (pname, pty) in &fty.params {
         let rname = alloc_unique_ident(&to_snake_ident(pname), &mut used);
-        let rty = rust_type_for_val(pty, current_mod, reg);
+        let rty = guest_rust_type_for_val(pty, current_mod, reg);
         param_sigs.push(format!("{rname}: {rty}"));
         param_names.push((rname, pty));
     }
@@ -1573,6 +2069,11 @@ fn emit_guest_import_wrapper(
         )
         .unwrap();
         for ((rname, pty), off) in param_names.iter().zip(offsets) {
+            let param_ownership = if contains_own(pty) {
+                StoreOwnership::ConsumeWithCleanup
+            } else {
+                StoreOwnership::BorrowWithCleanup
+            };
             emit_store_mem(
                 out,
                 &format!("unsafe {{ __wtime_pbuf.add({off}) }}"),
@@ -1581,7 +2082,7 @@ fn emit_guest_import_wrapper(
                 current_mod,
                 reg,
                 rt,
-                StoreOwnership::BorrowWithCleanup,
+                param_ownership,
                 &mut tmp_id,
                 &body_indent,
             )?;
@@ -1589,6 +2090,11 @@ fn emit_guest_import_wrapper(
         call_args.push("__wtime_pbuf as usize as i32".to_owned());
     } else {
         for (rname, pty) in &param_names {
+            let param_ownership = if contains_own(pty) {
+                StoreOwnership::ConsumeWithCleanup
+            } else {
+                StoreOwnership::BorrowWithCleanup
+            };
             let lowered = emit_lower_flat(
                 out,
                 rname,
@@ -1596,7 +2102,7 @@ fn emit_guest_import_wrapper(
                 current_mod,
                 reg,
                 rt,
-                StoreOwnership::BorrowWithCleanup,
+                param_ownership,
                 &mut tmp_id,
                 &body_indent,
             )?;
@@ -1696,6 +2202,7 @@ fn emit_guest_import_wrapper(
 #[allow(clippy::too_many_arguments)]
 fn emit_guest_export_helpers(
     out: &mut String,
+    display_name: &str,
     helper_name: &str,
     post_name: &str,
     trait_name: &str,
@@ -1705,6 +2212,7 @@ fn emit_guest_export_helpers(
     reg: &TypeRegistry,
     indent: &str,
 ) -> Result<(Vec<FlatTy>, Option<FlatTy>, bool), BindgenError> {
+    validate_guest_func_sig(display_name, fty)?;
     let rt = rt_path(current_mod);
     let all_param_flats: Vec<FlatTy> = fty
         .params
@@ -1759,7 +2267,7 @@ fn emit_guest_export_helpers(
             canon::elem_offsets(fty.params.iter().map(|(_, t)| t))?;
         writeln!(
             out,
-            "{body_indent}let __wtime_pptr = __wtime_arg0 as usize as *const u8;"
+            "{body_indent}let __wtime_pptr = __wtime_arg0 as u32 as usize as *const u8;"
         )
         .unwrap();
         for ((_, pty), off) in fty.params.iter().zip(offsets) {
@@ -1894,7 +2402,7 @@ fn emit_guest_export_helpers(
         if needs_post_return(res_ty) {
             writeln!(
                 out,
-                "{body_indent}let __wtime_ptr = __wtime_ret_ptr as usize as *const u8;"
+                "{body_indent}let __wtime_ptr = __wtime_ret_ptr as u32 as usize as *const u8;"
             )
             .unwrap();
             let mut post_tmp = 0usize;
@@ -1913,6 +2421,10 @@ fn emit_guest_export_helpers(
 enum StoreOwnership {
     /// Borrow `String`/`Vec<u8>` directly (zero copy) and record temporary list buffers in `__wtime_cleanup`.
     BorrowWithCleanup,
+    /// Move values by ownership (consuming `own<T>` via `into_handle()`), transferring any nested
+    /// `String`/`Vec<u8>`/list buffers into `__wtime_cleanup` so they stay valid across the call
+    /// and are freed immediately afterward.
+    ConsumeWithCleanup,
     /// Transfer ownership into leaked exact-sized heap buffers freed later by `cabi_post_*`.
     TransferLeak,
 }
@@ -1939,9 +2451,16 @@ fn emit_lower_flat(
         ValType::F32 | ValType::F64 => Ok(vec![val_expr.to_owned()]),
         ValType::Char => Ok(vec![format!("({val_expr}) as u32 as i32")]),
         ValType::Enum(_) => Ok(vec![format!("({val_expr}) as u32 as i32")]),
-        ValType::Own(id) | ValType::Borrow(id) => {
+        ValType::Own(id) => {
             if reg.resources.contains_key(id) {
-                Ok(vec![format!("({val_expr}).raw() as i32")])
+                Ok(vec![format!("({val_expr}).into_handle() as i32")])
+            } else {
+                Ok(vec![format!("({val_expr}) as i32")])
+            }
+        }
+        ValType::Borrow(id) => {
+            if reg.resources.contains_key(id) {
+                Ok(vec![format!("({val_expr}).handle() as i32")])
             } else {
                 Ok(vec![format!("({val_expr}) as i32")])
             }
@@ -1955,7 +2474,7 @@ fn emit_lower_flat(
                 Ok(vec![])
             } else if nwords == 1 {
                 Ok(vec![format!("({val_expr}).bits() as i32")])
-            } else {
+            } else if nwords == 2 {
                 let v = format!("__wtime_fl_{}", *tmp_id);
                 *tmp_id += 1;
                 writeln!(out, "{indent}let {v} = ({val_expr}).bits();").unwrap();
@@ -1963,20 +2482,39 @@ fn emit_lower_flat(
                     format!("{v} as u32 as i32"),
                     format!("({v} >> 32) as u32 as i32"),
                 ])
+            } else {
+                let v = format!("__wtime_fl_{}", *tmp_id);
+                *tmp_id += 1;
+                writeln!(out, "{indent}let {v} = ({val_expr}).bits();").unwrap();
+                Ok((0..nwords).map(|w| format!("{v}[{w}] as i32")).collect())
             }
         }
         ValType::String => {
             let p = format!("__wtime_sp_{}", *tmp_id);
             let l = format!("__wtime_sl_{}", *tmp_id);
+            let sv = format!("__wtime_sv_{}", *tmp_id);
             *tmp_id += 1;
             match ownership {
                 StoreOwnership::BorrowWithCleanup => {
+                    writeln!(out, "{indent}let {sv} = {val_expr};").unwrap();
                     writeln!(
                         out,
-                        "{indent}let {p} = ({val_expr}).as_ptr() as usize as i32;"
+                        "{indent}let ({l}, _) = {rt}::checked_list_byte_len({sv}.len(), 1, 1);"
                     )
                     .unwrap();
-                    writeln!(out, "{indent}let {l} = ({val_expr}).len() as i32;").unwrap();
+                    writeln!(out, "{indent}let {p} = {sv}.as_ptr() as usize as i32;").unwrap();
+                }
+                StoreOwnership::ConsumeWithCleanup => {
+                    writeln!(
+                        out,
+                        "{indent}let ({p}, {l}) = {rt}::leak_string({val_expr});"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "{indent}__wtime_cleanup.push(({p} as u32 as usize as *mut u8, {l} as u32 as usize, 1));"
+                    )
+                    .unwrap();
                 }
                 StoreOwnership::TransferLeak => {
                     writeln!(
@@ -2007,7 +2545,7 @@ fn emit_lower_flat(
             *tmp_id += 1;
             let bind_prefix = match ownership {
                 StoreOwnership::BorrowWithCleanup => "&",
-                StoreOwnership::TransferLeak => "",
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => "",
             };
             writeln!(out, "{indent}let {rvar} = {bind_prefix}({val_expr});").unwrap();
             let mut flats = Vec::new();
@@ -2018,7 +2556,9 @@ fn emit_lower_flat(
                         format!("{rvar}.{field_rust}")
                     }
                     StoreOwnership::BorrowWithCleanup => format!("(&{rvar}.{field_rust})"),
-                    StoreOwnership::TransferLeak => format!("{rvar}.{field_rust}"),
+                    StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                        format!("{rvar}.{field_rust}")
+                    }
                 };
                 flats.extend(emit_lower_flat(
                     out,
@@ -2039,7 +2579,7 @@ fn emit_lower_flat(
             *tmp_id += 1;
             let bind_prefix = match ownership {
                 StoreOwnership::BorrowWithCleanup => "&",
-                StoreOwnership::TransferLeak => "",
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => "",
             };
             writeln!(out, "{indent}let {tvar} = {bind_prefix}({val_expr});").unwrap();
             let mut flats = Vec::new();
@@ -2049,7 +2589,9 @@ fn emit_lower_flat(
                         format!("{tvar}.{i}")
                     }
                     StoreOwnership::BorrowWithCleanup => format!("(&{tvar}.{i})"),
-                    StoreOwnership::TransferLeak => format!("{tvar}.{i}"),
+                    StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                        format!("{tvar}.{i}")
+                    }
                 };
                 flats.extend(emit_lower_flat(
                     out,
@@ -2081,7 +2623,9 @@ fn emit_lower_flat(
             };
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}let {tuple_lhs} = match {match_expr} {{").unwrap();
             let none_zeros: Vec<&str> = payload_flats.iter().map(|ft| ft.zero_lit()).collect();
@@ -2138,7 +2682,9 @@ fn emit_lower_flat(
             };
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}let {tuple_lhs} = match {match_expr} {{").unwrap();
             for (disc, pat, payload_ty) in [
@@ -2203,10 +2749,12 @@ fn emit_lower_flat(
             } else {
                 format!("({})", out_vars.join(", "))
             };
-            let ty_path = rust_type_for_val(vt, current_mod, reg);
+            let ty_path = guest_rust_type_for_val(vt, current_mod, reg);
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}let {tuple_lhs} = match {match_expr} {{").unwrap();
             for (disc, case) in cases.iter().enumerate() {
@@ -2280,12 +2828,27 @@ fn emit_lower_list_pair(
     if *inner == ValType::U8 {
         match ownership {
             StoreOwnership::BorrowWithCleanup => {
+                let bv = format!("__wtime_bv_{}", *tmp_id);
+                *tmp_id += 1;
+                writeln!(out, "{indent}let {bv} = {val_expr};").unwrap();
                 writeln!(
                     out,
-                    "{indent}let {p} = ({val_expr}).as_ptr() as usize as i32;"
+                    "{indent}let ({l}, _) = {rt}::checked_list_byte_len({bv}.len(), 1, 1);"
                 )
                 .unwrap();
-                writeln!(out, "{indent}let {l} = ({val_expr}).len() as i32;").unwrap();
+                writeln!(out, "{indent}let {p} = {bv}.as_ptr() as usize as i32;").unwrap();
+            }
+            StoreOwnership::ConsumeWithCleanup => {
+                writeln!(
+                    out,
+                    "{indent}let ({p}, {l}) = {rt}::leak_bytes({val_expr});"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}__wtime_cleanup.push(({p} as u32 as usize as *mut u8, {l} as u32 as usize, 1));"
+                )
+                .unwrap();
             }
             StoreOwnership::TransferLeak => {
                 writeln!(
@@ -2301,41 +2864,48 @@ fn emit_lower_list_pair(
     let elem_size = canon::byte_size(inner)? as usize;
     let elem_align = (canon::alignment(inner) as usize).max(1);
     let vec_var = format!("__wtime_vec_{}", *tmp_id);
+    let total_var = format!("__wtime_total_{}", *tmp_id);
+    let buf_var = format!("__wtime_buf_{}", *tmp_id);
     *tmp_id += 1;
     writeln!(out, "{indent}let {vec_var} = {val_expr};").unwrap();
-    writeln!(out, "{indent}let {l} = {vec_var}.len() as i32;").unwrap();
+    writeln!(
+        out,
+        "{indent}let ({l}, {total_var}) = {rt}::checked_list_byte_len({vec_var}.len(), {elem_size}, {elem_align});"
+    )
+    .unwrap();
     writeln!(out, "{indent}let {p} = if {vec_var}.is_empty() {{").unwrap();
     writeln!(out, "{indent}    {elem_align}i32").unwrap();
     writeln!(out, "{indent}}} else {{").unwrap();
     let inner_indent = format!("{indent}    ");
     writeln!(
         out,
-        "{inner_indent}let __wtime_total = {vec_var}.len() * {elem_size};"
+        "{inner_indent}// SAFETY: `{total_var}` and `{elem_align}` were validated by `checked_list_byte_len`."
     )
     .unwrap();
     writeln!(
         out,
-        "{inner_indent}// SAFETY: Allocate contiguous Canonical ABI list buffer."
+        "{inner_indent}let {buf_var} = unsafe {{ {rt}::alloc_bytes({total_var}, {elem_align}) }};"
     )
     .unwrap();
-    writeln!(
-        out,
-        "{inner_indent}let __wtime_buf = unsafe {{ {rt}::alloc_bytes(__wtime_total, {elem_align}) }};"
-    )
-    .unwrap();
-    if ownership == StoreOwnership::BorrowWithCleanup {
+    if matches!(
+        ownership,
+        StoreOwnership::BorrowWithCleanup | StoreOwnership::ConsumeWithCleanup
+    ) {
         writeln!(
             out,
-            "{inner_indent}__wtime_cleanup.push((__wtime_buf, __wtime_total, {elem_align}));"
+            "{inner_indent}__wtime_cleanup.push(({buf_var}, {total_var}, {elem_align}));"
         )
         .unwrap();
     }
     let iter_expr = match ownership {
         StoreOwnership::BorrowWithCleanup => format!("{vec_var}.iter().enumerate()"),
-        StoreOwnership::TransferLeak => format!("{vec_var}.into_iter().enumerate()"),
+        StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+            format!("{vec_var}.into_iter().enumerate()")
+        }
     };
     let elem_var = format!("__wtime_el_{}", *tmp_id);
     let idx_var = format!("__wtime_idx_{}", *tmp_id);
+    let off_var = format!("__wtime_off_{}", *tmp_id);
     *tmp_id += 1;
     writeln!(
         out,
@@ -2343,13 +2913,18 @@ fn emit_lower_list_pair(
     )
     .unwrap();
     let loop_indent = format!("{inner_indent}    ");
+    writeln!(
+        out,
+        "{loop_indent}let {off_var} = match {idx_var}.checked_mul({elem_size}) {{ ::core::option::Option::Some(v) if v <= {total_var} => v, _ => ::core::panic!(\"Canonical ABI list offset overflow\") }};"
+    )
+    .unwrap();
     let elem_val = match ownership {
         StoreOwnership::BorrowWithCleanup if is_copy_valtype(inner) => format!("*{elem_var}"),
         _ => elem_var,
     };
     emit_store_mem(
         out,
-        &format!("unsafe {{ __wtime_buf.add({idx_var} * {elem_size}) }}"),
+        &format!("unsafe {{ {buf_var}.add({off_var}) }}"),
         &elem_val,
         inner,
         current_mod,
@@ -2360,7 +2935,7 @@ fn emit_lower_list_pair(
         &loop_indent,
     )?;
     writeln!(out, "{inner_indent}}}").unwrap();
-    writeln!(out, "{inner_indent}__wtime_buf as usize as i32").unwrap();
+    writeln!(out, "{inner_indent}{buf_var} as usize as i32").unwrap();
     writeln!(out, "{indent}}};").unwrap();
     Ok((p, l))
 }
@@ -2440,9 +3015,17 @@ fn emit_store_mem(
             )
             .unwrap();
         }
-        ValType::Own(id) | ValType::Borrow(id) => {
+        ValType::Own(id) => {
             let raw = if reg.resources.contains_key(id) {
-                format!("({val_expr}).raw()")
+                format!("({val_expr}).into_handle()")
+            } else {
+                val_expr.to_owned()
+            };
+            writeln!(out, "{indent}unsafe {{ {rt}::write_u32({base}, {raw}) }};").unwrap();
+        }
+        ValType::Borrow(id) => {
+            let raw = if reg.resources.contains_key(id) {
+                format!("({val_expr}).handle()")
             } else {
                 val_expr.to_owned()
             };
@@ -2490,22 +3073,63 @@ fn emit_store_mem(
             )
             .unwrap(),
             _ => {
+                let nwords = canon::flags_u32_count(labels.len());
                 let v = format!("__wtime_flm_{}", *tmp_id);
                 *tmp_id += 1;
                 writeln!(out, "{indent}let {v} = ({val_expr}).bits();").unwrap();
-                writeln!(
-                    out,
-                    "{indent}unsafe {{ {rt}::write_u32({base}, {v} as u32); {rt}::write_u32({base}.add(4), ({v} >> 32) as u32); }}"
-                )
-                .unwrap();
+                if nwords == 2 {
+                    writeln!(
+                        out,
+                        "{indent}unsafe {{ {rt}::write_u32({base}, {v} as u32); {rt}::write_u32({base}.add(4), ({v} >> 32) as u32); }}"
+                    )
+                    .unwrap();
+                } else {
+                    let mut writes = String::new();
+                    for w in 0..nwords {
+                        if w == 0 {
+                            write!(writes, "{rt}::write_u32({base}, {v}[0]); ").unwrap();
+                        } else {
+                            write!(writes, "{rt}::write_u32({base}.add({}), {v}[{w}]); ", w * 4)
+                                .unwrap();
+                        }
+                    }
+                    writeln!(out, "{indent}unsafe {{ {writes}}}").unwrap();
+                }
             }
         },
         ValType::String => {
             let (p, l) = match ownership {
-                StoreOwnership::BorrowWithCleanup => (
-                    format!("({val_expr}).as_ptr() as usize as u32"),
-                    format!("({val_expr}).len() as u32"),
-                ),
+                StoreOwnership::BorrowWithCleanup => {
+                    let sv = format!("__wtime_msv_{}", *tmp_id);
+                    let lv = format!("__wtime_msl_{}", *tmp_id);
+                    *tmp_id += 1;
+                    writeln!(out, "{indent}let {sv} = {val_expr};").unwrap();
+                    writeln!(
+                        out,
+                        "{indent}let ({lv}, _) = {rt}::checked_list_byte_len({sv}.len(), 1, 1);"
+                    )
+                    .unwrap();
+                    (
+                        format!("{sv}.as_ptr() as usize as u32"),
+                        format!("{lv} as u32"),
+                    )
+                }
+                StoreOwnership::ConsumeWithCleanup => {
+                    let pv = format!("__wtime_msp_{}", *tmp_id);
+                    let lv = format!("__wtime_msl_{}", *tmp_id);
+                    *tmp_id += 1;
+                    writeln!(
+                        out,
+                        "{indent}let ({pv}, {lv}) = {rt}::leak_string({val_expr});"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "{indent}__wtime_cleanup.push(({pv} as u32 as usize as *mut u8, {lv} as u32 as usize, 1));"
+                    )
+                    .unwrap();
+                    (format!("{pv} as u32"), format!("{lv} as u32"))
+                }
                 StoreOwnership::TransferLeak => {
                     let pv = format!("__wtime_msp_{}", *tmp_id);
                     let lv = format!("__wtime_msl_{}", *tmp_id);
@@ -2548,7 +3172,7 @@ fn emit_store_mem(
             *tmp_id += 1;
             let bind_prefix = match ownership {
                 StoreOwnership::BorrowWithCleanup => "&",
-                StoreOwnership::TransferLeak => "",
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => "",
             };
             writeln!(out, "{indent}let {rvar} = {bind_prefix}({val_expr});").unwrap();
             for ((fname, fty), off) in fields.iter().zip(offsets) {
@@ -2558,7 +3182,9 @@ fn emit_store_mem(
                         format!("{rvar}.{field_rust}")
                     }
                     StoreOwnership::BorrowWithCleanup => format!("(&{rvar}.{field_rust})"),
-                    StoreOwnership::TransferLeak => format!("{rvar}.{field_rust}"),
+                    StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                        format!("{rvar}.{field_rust}")
+                    }
                 };
                 emit_store_mem(
                     out,
@@ -2580,7 +3206,7 @@ fn emit_store_mem(
             *tmp_id += 1;
             let bind_prefix = match ownership {
                 StoreOwnership::BorrowWithCleanup => "&",
-                StoreOwnership::TransferLeak => "",
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => "",
             };
             writeln!(out, "{indent}let {tvar} = {bind_prefix}({val_expr});").unwrap();
             for ((i, ety), off) in elems.iter().enumerate().zip(offsets) {
@@ -2589,7 +3215,9 @@ fn emit_store_mem(
                         format!("{tvar}.{i}")
                     }
                     StoreOwnership::BorrowWithCleanup => format!("(&{tvar}.{i})"),
-                    StoreOwnership::TransferLeak => format!("{tvar}.{i}"),
+                    StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                        format!("{tvar}.{i}")
+                    }
                 };
                 emit_store_mem(
                     out,
@@ -2609,7 +3237,9 @@ fn emit_store_mem(
             let payload_off = canon::variant_payload_offset(2, [None, Some(inner.as_ref())])?;
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}match {match_expr} {{").unwrap();
             writeln!(
@@ -2647,7 +3277,9 @@ fn emit_store_mem(
             let payload_off = canon::variant_payload_offset(2, [ok.as_deref(), err.as_deref()])?;
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}match {match_expr} {{").unwrap();
             for (disc, pat, pty) in [
@@ -2693,10 +3325,12 @@ fn emit_store_mem(
             let disc_size = canon::discriminant_size(cases.len());
             let payload_off =
                 canon::variant_payload_offset(cases.len(), cases.iter().map(|c| c.ty.as_ref()))?;
-            let ty_path = rust_type_for_val(vt, current_mod, reg);
+            let ty_path = guest_rust_type_for_val(vt, current_mod, reg);
             let match_expr = match ownership {
                 StoreOwnership::BorrowWithCleanup => format!("&({val_expr})"),
-                StoreOwnership::TransferLeak => val_expr.to_owned(),
+                StoreOwnership::ConsumeWithCleanup | StoreOwnership::TransferLeak => {
+                    val_expr.to_owned()
+                }
             };
             writeln!(out, "{indent}match {match_expr} {{").unwrap();
             for (disc, case) in cases.iter().enumerate() {
@@ -2775,20 +3409,33 @@ fn emit_lift_flat(
         ValType::U64 => Ok(format!("({}) as u64", flat_exprs[0])),
         ValType::F32 | ValType::F64 => Ok(flat_exprs[0].clone()),
         ValType::Char => Ok(format!("{rt}::char_from_i32({})", flat_exprs[0])),
-        ValType::Own(id) | ValType::Borrow(id) => {
+        ValType::Own(id) => {
             if reg.resources.contains_key(id) {
-                let ty = rust_type_for_val(vt, current_mod, reg);
-                Ok(format!("{ty}::new(({}) as u32)", flat_exprs[0]))
+                let ty = guest_rust_type_for_val(vt, current_mod, reg);
+                Ok(format!(
+                    "unsafe {{ {ty}::from_handle(({}) as u32) }}",
+                    flat_exprs[0]
+                ))
+            } else {
+                Ok(format!("({}) as u32", flat_exprs[0]))
+            }
+        }
+        ValType::Borrow(id) => {
+            if let Some(ty) = guest_borrow_path_no_lifetime(*id, current_mod, reg) {
+                Ok(format!(
+                    "unsafe {{ {ty}::from_handle(({}) as u32) }}",
+                    flat_exprs[0]
+                ))
             } else {
                 Ok(format!("({}) as u32", flat_exprs[0]))
             }
         }
         ValType::Future(_) | ValType::Stream(_) | ValType::ErrorContext => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
-            Ok(format!("{ty}::new(({}) as u32)", flat_exprs[0]))
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
+            Ok(format!("<{ty}>::new(({}) as u32)", flat_exprs[0]))
         }
         ValType::Enum(cases) => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let mut body = format!("match ({}) as u32 {{ ", flat_exprs[0]);
             for (idx, cname) in cases.iter().enumerate() {
                 let rname = to_upper_camel_ident(cname);
@@ -2802,17 +3449,22 @@ fn emit_lift_flat(
             Ok(body)
         }
         ValType::Flags(labels) => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let nwords = canon::flags_u32_count(labels.len());
             if nwords == 0 {
                 Ok(format!("{ty}::empty()"))
             } else if nwords == 1 {
                 Ok(format!("{ty}(({}) as u32)", flat_exprs[0]))
-            } else {
+            } else if nwords == 2 {
                 Ok(format!(
                     "{ty}(u64::from(({}) as u32) | (u64::from(({}) as u32) << 32))",
                     flat_exprs[0], flat_exprs[1]
                 ))
+            } else {
+                let words: Vec<String> = (0..nwords)
+                    .map(|w| format!("({}) as u32", flat_exprs[w]))
+                    .collect();
+                Ok(format!("{ty}([{}])", words.join(", ")))
             }
         }
         ValType::String => Ok(format!(
@@ -2831,7 +3483,7 @@ fn emit_lift_flat(
             indent,
         ),
         ValType::Record(fields) => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let mut cursor = 0usize;
             let mut inits = Vec::with_capacity(fields.len());
             for (fname, fty) in fields {
@@ -2962,7 +3614,7 @@ fn emit_lift_flat(
         }
         ValType::Variant(cases) => {
             let joined = join_variant_payload_flats(cases.iter().map(|c| c.ty.as_ref()));
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let var = format!("__wtime_lvar_{}", *tmp_id);
             *tmp_id += 1;
             writeln!(
@@ -3030,13 +3682,20 @@ fn emit_lift_list_pair(
     let elem_align = (canon::alignment(inner) as usize).max(1);
     let out_var = format!("__wtime_list_{}", *tmp_id);
     let len_var = format!("__wtime_len_{}", *tmp_id);
+    let total_var = format!("__wtime_ltot_{}", *tmp_id);
     let ptr_var = format!("__wtime_ptr_{}", *tmp_id);
     let idx_var = format!("__wtime_i_{}", *tmp_id);
+    let off_var = format!("__wtime_loff_{}", *tmp_id);
     *tmp_id += 1;
-    writeln!(out, "{indent}let {len_var} = ({len_expr}) as usize;").unwrap();
+    writeln!(out, "{indent}let {len_var} = ({len_expr}) as u32 as usize;").unwrap();
     writeln!(
         out,
-        "{indent}let {ptr_var} = ({ptr_expr}) as usize as *const u8;"
+        "{indent}let (_, {total_var}) = {rt}::checked_list_byte_len({len_var}, {elem_size}, {elem_align});"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}let {ptr_var} = ({ptr_expr}) as u32 as usize as *const u8;"
     )
     .unwrap();
     writeln!(
@@ -3046,9 +3705,14 @@ fn emit_lift_list_pair(
     .unwrap();
     writeln!(out, "{indent}for {idx_var} in 0..{len_var} {{").unwrap();
     let loop_indent = format!("{indent}    ");
+    writeln!(
+        out,
+        "{loop_indent}let {off_var} = match {idx_var}.checked_mul({elem_size}) {{ ::core::option::Option::Some(v) if v <= {total_var} => v, _ => ::core::panic!(\"Canonical ABI list offset overflow\") }};"
+    )
+    .unwrap();
     let lifted = emit_lift_mem(
         out,
-        &format!("unsafe {{ {ptr_var}.add({idx_var} * {elem_size}) }}"),
+        &format!("unsafe {{ {ptr_var}.add({off_var}) }}"),
         inner,
         current_mod,
         reg,
@@ -3060,7 +3724,7 @@ fn emit_lift_list_pair(
     writeln!(out, "{indent}}}").unwrap();
     writeln!(
         out,
-        "{indent}unsafe {{ {rt}::dealloc_bytes({ptr_var} as *mut u8, {len_var} * {elem_size}, {elem_align}) }};"
+        "{indent}unsafe {{ {rt}::dealloc_bytes({ptr_var} as *mut u8, {total_var}, {elem_align}) }};"
     )
     .unwrap();
     Ok(out_var)
@@ -3101,20 +3765,31 @@ fn emit_lift_mem(
         ValType::Char => Ok(format!(
             "{rt}::char_from_i32(unsafe {{ {rt}::read_u32({base}) }} as i32)"
         )),
-        ValType::Own(id) | ValType::Borrow(id) => {
+        ValType::Own(id) => {
             if reg.resources.contains_key(id) {
-                let ty = rust_type_for_val(vt, current_mod, reg);
-                Ok(format!("{ty}::new(unsafe {{ {rt}::read_u32({base}) }})"))
+                let ty = guest_rust_type_for_val(vt, current_mod, reg);
+                Ok(format!(
+                    "unsafe {{ {ty}::from_handle({rt}::read_u32({base})) }}"
+                ))
+            } else {
+                Ok(format!("unsafe {{ {rt}::read_u32({base}) }}"))
+            }
+        }
+        ValType::Borrow(id) => {
+            if let Some(ty) = guest_borrow_path_no_lifetime(*id, current_mod, reg) {
+                Ok(format!(
+                    "unsafe {{ {ty}::from_handle({rt}::read_u32({base})) }}"
+                ))
             } else {
                 Ok(format!("unsafe {{ {rt}::read_u32({base}) }}"))
             }
         }
         ValType::Future(_) | ValType::Stream(_) | ValType::ErrorContext => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
-            Ok(format!("{ty}::new(unsafe {{ {rt}::read_u32({base}) }})"))
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
+            Ok(format!("<{ty}>::new(unsafe {{ {rt}::read_u32({base}) }})"))
         }
         ValType::Enum(cases) => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let disc_expr = match canon::discriminant_size(cases.len()) {
                 1 => format!("u32::from(unsafe {{ {rt}::read_u8({base}) }})"),
                 2 => format!("u32::from(unsafe {{ {rt}::read_u16({base}) }})"),
@@ -3133,7 +3808,7 @@ fn emit_lift_mem(
             Ok(body)
         }
         ValType::Flags(labels) => {
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             match canon::flags_byte_size(labels.len()) {
                 0 => Ok(format!("{ty}::empty()")),
                 1 => Ok(format!(
@@ -3143,9 +3818,25 @@ fn emit_lift_mem(
                     "{ty}(u32::from(unsafe {{ {rt}::read_u16({base}) }}))"
                 )),
                 4 => Ok(format!("{ty}(unsafe {{ {rt}::read_u32({base}) }})")),
-                _ => Ok(format!(
-                    "{ty}(u64::from(unsafe {{ {rt}::read_u32({base}) }}) | (u64::from(unsafe {{ {rt}::read_u32({base}.add(4)) }}) << 32))"
-                )),
+                _ => {
+                    let nwords = canon::flags_u32_count(labels.len());
+                    if nwords == 2 {
+                        Ok(format!(
+                            "{ty}(u64::from(unsafe {{ {rt}::read_u32({base}) }}) | (u64::from(unsafe {{ {rt}::read_u32({base}.add(4)) }}) << 32))"
+                        ))
+                    } else {
+                        let words: Vec<String> = (0..nwords)
+                            .map(|w| {
+                                if w == 0 {
+                                    format!("unsafe {{ {rt}::read_u32({base}) }}")
+                                } else {
+                                    format!("unsafe {{ {rt}::read_u32({base}.add({})) }}", w * 4)
+                                }
+                            })
+                            .collect();
+                        Ok(format!("{ty}([{}])", words.join(", ")))
+                    }
+                }
             }
         }
         ValType::String => Ok(format!(
@@ -3179,7 +3870,7 @@ fn emit_lift_mem(
         }
         ValType::Record(fields) => {
             let (offsets, _, _) = canon::elem_offsets(fields.iter().map(|(_, t)| t))?;
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let mut inits = Vec::with_capacity(fields.len());
             for ((fname, fty), off) in fields.iter().zip(offsets) {
                 let lifted = emit_lift_mem(
@@ -3300,7 +3991,7 @@ fn emit_lift_mem(
             let disc_size = canon::discriminant_size(cases.len());
             let payload_off =
                 canon::variant_payload_offset(cases.len(), cases.iter().map(|c| c.ty.as_ref()))?;
-            let ty = rust_type_for_val(vt, current_mod, reg);
+            let ty = guest_rust_type_for_val(vt, current_mod, reg);
             let disc_expr = match disc_size {
                 1 => format!("u32::from(unsafe {{ {rt}::read_u8({base}) }})"),
                 2 => format!("u32::from(unsafe {{ {rt}::read_u16({base}) }})"),
@@ -3370,6 +4061,7 @@ fn emit_post_return_mem(
             let elem_align = (canon::alignment(inner) as usize).max(1);
             let lp = format!("__wtime_plp_{}", *tmp_id);
             let ll = format!("__wtime_pll_{}", *tmp_id);
+            let ptot = format!("__wtime_ptot_{}", *tmp_id);
             *tmp_id += 1;
             writeln!(
                 out,
@@ -3381,14 +4073,25 @@ fn emit_post_return_mem(
                 "{indent}let {ll} = unsafe {{ {rt}::read_u32({base}.add(4)) }} as usize;"
             )
             .unwrap();
+            writeln!(
+                out,
+                "{indent}let (_, {ptot}) = {rt}::checked_list_byte_len({ll}, {elem_size}, {elem_align});"
+            )
+            .unwrap();
             if needs_post_return(inner) {
                 let idx = format!("__wtime_pi_{}", *tmp_id);
+                let poff = format!("__wtime_poff_{}", *tmp_id);
                 *tmp_id += 1;
                 writeln!(out, "{indent}for {idx} in 0..{ll} {{").unwrap();
                 let loop_indent = format!("{indent}    ");
+                writeln!(
+                    out,
+                    "{loop_indent}let {poff} = match {idx}.checked_mul({elem_size}) {{ ::core::option::Option::Some(v) if v <= {ptot} => v, _ => ::core::panic!(\"Canonical ABI list offset overflow\") }};"
+                )
+                .unwrap();
                 emit_post_return_mem(
                     out,
-                    &format!("unsafe {{ {lp}.add({idx} * {elem_size}) }}"),
+                    &format!("unsafe {{ {lp}.add({poff}) }}"),
                     inner,
                     rt,
                     tmp_id,
@@ -3398,7 +4101,7 @@ fn emit_post_return_mem(
             }
             writeln!(
                 out,
-                "{indent}unsafe {{ {rt}::dealloc_bytes({lp}, {ll} * {elem_size}, {elem_align}) }};"
+                "{indent}unsafe {{ {rt}::dealloc_bytes({lp}, {ptot}, {elem_align}) }};"
             )
             .unwrap();
         }
@@ -3534,10 +4237,170 @@ fn is_copy_valtype(vt: &ValType) -> bool {
             | ValType::Char
             | ValType::Enum(_)
             | ValType::Flags(_)
-            | ValType::Own(_)
             | ValType::Borrow(_)
             | ValType::Future(_)
             | ValType::Stream(_)
             | ValType::ErrorContext
     )
+}
+
+fn contains_own(vt: &ValType) -> bool {
+    match vt {
+        ValType::Own(_) => true,
+        ValType::List(inner) | ValType::Option(inner) => contains_own(inner),
+        ValType::Result { ok, err } => {
+            ok.as_deref().is_some_and(contains_own) || err.as_deref().is_some_and(contains_own)
+        }
+        ValType::Record(fields) => fields.iter().any(|(_, t)| contains_own(t)),
+        ValType::Tuple(elems) => elems.iter().any(contains_own),
+        ValType::Variant(cases) => cases
+            .iter()
+            .any(|c| c.ty.as_ref().is_some_and(contains_own)),
+        _ => false,
+    }
+}
+
+fn contains_borrow(vt: &ValType) -> bool {
+    match vt {
+        ValType::Borrow(_) => true,
+        ValType::List(inner) | ValType::Option(inner) => contains_borrow(inner),
+        ValType::Result { ok, err } => {
+            ok.as_deref().is_some_and(contains_borrow)
+                || err.as_deref().is_some_and(contains_borrow)
+        }
+        ValType::Record(fields) => fields.iter().any(|(_, t)| contains_borrow(t)),
+        ValType::Tuple(elems) => elems.iter().any(contains_borrow),
+        ValType::Variant(cases) => cases
+            .iter()
+            .any(|c| c.ty.as_ref().is_some_and(contains_borrow)),
+        ValType::Future(inner) | ValType::Stream(inner) => {
+            inner.as_deref().is_some_and(contains_borrow)
+        }
+        _ => false,
+    }
+}
+
+fn is_clone_valtype(vt: &ValType) -> bool {
+    !contains_own(vt)
+}
+
+fn is_guest_serde_eligible(vt: &ValType) -> bool {
+    match vt {
+        ValType::Future(_) | ValType::Stream(_) | ValType::Own(_) | ValType::Borrow(_) => false,
+        ValType::Flags(labels) => labels.len() <= 64,
+        ValType::List(inner) | ValType::Option(inner) => is_guest_serde_eligible(inner),
+        ValType::Result { ok, err } => {
+            ok.as_deref().is_none_or(is_guest_serde_eligible)
+                && err.as_deref().is_none_or(is_guest_serde_eligible)
+        }
+        ValType::Record(fields) => fields.iter().all(|(_, t)| is_guest_serde_eligible(t)),
+        ValType::Tuple(elems) => elems.iter().all(is_guest_serde_eligible),
+        ValType::Variant(cases) => cases
+            .iter()
+            .all(|c| c.ty.as_ref().is_none_or(is_guest_serde_eligible)),
+        _ => true,
+    }
+}
+
+fn guest_borrow_path_no_lifetime(
+    id: ResourceTypeId,
+    current_mod: Option<&str>,
+    reg: &TypeRegistry,
+) -> Option<String> {
+    reg.resources
+        .get(&id)
+        .map(|origin| format!("{}Borrow", reg.path_for_origin(origin, current_mod)))
+}
+
+fn guest_rust_type_for_val(vt: &ValType, current_mod: Option<&str>, reg: &TypeRegistry) -> String {
+    match vt {
+        ValType::Bool => "bool".to_owned(),
+        ValType::S8 => "i8".to_owned(),
+        ValType::U8 => "u8".to_owned(),
+        ValType::S16 => "i16".to_owned(),
+        ValType::U16 => "u16".to_owned(),
+        ValType::S32 => "i32".to_owned(),
+        ValType::U32 => "u32".to_owned(),
+        ValType::S64 => "i64".to_owned(),
+        ValType::U64 => "u64".to_owned(),
+        ValType::F32 => "f32".to_owned(),
+        ValType::F64 => "f64".to_owned(),
+        ValType::Char => "char".to_owned(),
+        ValType::String => "::std::string::String".to_owned(),
+        ValType::List(inner) => {
+            format!(
+                "::std::vec::Vec<{}>",
+                guest_rust_type_for_val(inner, current_mod, reg)
+            )
+        }
+        ValType::Option(inner) => {
+            format!(
+                "::core::option::Option<{}>",
+                guest_rust_type_for_val(inner, current_mod, reg)
+            )
+        }
+        ValType::Result { ok, err } => {
+            let ok_ty = ok.as_deref().map_or_else(
+                || "()".to_owned(),
+                |t| guest_rust_type_for_val(t, current_mod, reg),
+            );
+            let err_ty = err.as_deref().map_or_else(
+                || "()".to_owned(),
+                |t| guest_rust_type_for_val(t, current_mod, reg),
+            );
+            format!("::core::result::Result<{ok_ty}, {err_ty}>")
+        }
+        ValType::Tuple(elems) => {
+            if elems.len() == 1 {
+                format!(
+                    "({},)",
+                    guest_rust_type_for_val(&elems[0], current_mod, reg)
+                )
+            } else {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| guest_rust_type_for_val(e, current_mod, reg))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+        }
+        ValType::Record(_) | ValType::Variant(_) | ValType::Enum(_) | ValType::Flags(_) => {
+            if let Some(origin) = reg.lookup_val(vt) {
+                reg.path_for_origin(origin, current_mod)
+            } else if let Some(anon) = reg.lookup_anon(vt) {
+                reg.path_for_root_item(anon, current_mod)
+            } else {
+                "()".to_owned()
+            }
+        }
+        ValType::Own(id) => {
+            if let Some(origin) = reg.resources.get(id) {
+                reg.path_for_origin(origin, current_mod)
+            } else {
+                "u32".to_owned()
+            }
+        }
+        ValType::Borrow(id) => {
+            if let Some(path) = guest_borrow_path_no_lifetime(*id, current_mod, reg) {
+                format!("{path}<'_>")
+            } else {
+                "u32".to_owned()
+            }
+        }
+        ValType::Future(inner) => {
+            let path = reg.path_for_root_item("FutureHandle", current_mod);
+            match inner {
+                None => format!("{path}<()>"),
+                Some(t) => format!("{path}<{}>", guest_rust_type_for_val(t, current_mod, reg)),
+            }
+        }
+        ValType::Stream(inner) => {
+            let path = reg.path_for_root_item("StreamHandle", current_mod);
+            match inner {
+                None => format!("{path}<()>"),
+                Some(t) => format!("{path}<{}>", guest_rust_type_for_val(t, current_mod, reg)),
+            }
+        }
+        ValType::ErrorContext => reg.path_for_root_item("ErrorContextHandle", current_mod),
+    }
 }

@@ -1279,3 +1279,637 @@ fn multi_file_wit_dir_and_deps_bindgen_and_cli_guest_flag() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn compile_guest_wasm32(label: &str, source: &str, opt: bool) -> (bool, String, Vec<u8>) {
+    let dir = fresh_temp_dir(label);
+    let src_path = dir.join("guest_lib.rs");
+    let wasm_out = dir.join("guest_lib.wasm");
+    fs::write(&src_path, source).expect("write guest source");
+
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--edition=2024")
+        .arg("--crate-type=cdylib")
+        .arg("--target=wasm32-unknown-unknown")
+        .arg("-D")
+        .arg("warnings");
+    if opt {
+        cmd.arg("-O");
+    }
+    let output = cmd
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&wasm_out)
+        .output()
+        .expect("spawn rustc wasm32-unknown-unknown");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let bytes = if output.status.success() {
+        fs::read(&wasm_out).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let _ = fs::remove_dir_all(&dir);
+    (output.status.success(), stderr, bytes)
+}
+
+#[test]
+fn guest_list_lowering_uses_checked_arithmetic_and_rejects_overflow() {
+    let wit = r#"
+        package demo:lists@0.1.0;
+
+        interface sink {
+            nested-opt: func(xs: list<option<option<bool>>>) -> u32;
+            nested-lists: func(xs: list<list<u32>>) -> u32;
+        }
+
+        world list-guest {
+            import sink;
+            export roundtrip: func(xs: list<option<option<bool>>>) -> list<option<option<bool>>>;
+            export sum-nested: func(xs: list<list<u32>>) -> u32;
+        }
+    "#;
+    let code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            world: Some("list-guest".to_owned()),
+            guest: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate list guest bindings");
+
+    assert!(code.contains("pub fn checked_list_byte_len("));
+    assert!(code.contains("u32::try_from(len)"));
+    assert!(code.contains("len.checked_mul(elem_size)"));
+    assert!(code.contains("Layout::from_size_align(total, align)"));
+    assert!(code.contains("checked_list_byte_len("));
+    assert!(code.contains(".checked_mul("));
+    assert!(!code.contains(".len() * "));
+
+    let full_src = format!(
+        r#"
+{code}
+
+struct ListGuest;
+
+impl Guest for ListGuest {{
+    fn roundtrip(xs: Vec<Option<Option<bool>>>) -> Vec<Option<Option<bool>>> {{
+        let _ = sink::nested_opt(xs.clone());
+        xs
+    }}
+
+    fn sum_nested(xs: Vec<Vec<u32>>) -> u32 {{
+        let _ = sink::nested_lists(xs.clone());
+        xs.into_iter().flatten().sum()
+    }}
+}}
+
+export!(ListGuest);
+"#
+    );
+    let (ok, stderr, wasm) = compile_guest_wasm32("guest_checked_lists", &full_src, true);
+    assert!(
+        ok,
+        "checked list guest bindings failed to compile on wasm32 -O:\n{stderr}"
+    );
+    assert!(wasm.starts_with(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+
+    // Execute `_rt::checked_list_byte_len` directly in a host binary to verify normal calculations
+    // succeed and overflowing `len * elem_size` / `u32::MAX` / `Layout` limits panic cleanly.
+    let dir = fresh_temp_dir("guest_checked_lists_host");
+    let harness_src = dir.join("harness.rs");
+    let harness_bin = dir.join("harness_bin");
+    let harness = format!(
+        r#"
+mod generated {{
+{code}
+}}
+
+fn main() {{
+    assert_eq!(generated::_rt::checked_list_byte_len(0, 3, 1), (0, 0));
+    assert_eq!(generated::_rt::checked_list_byte_len(100, 3, 1), (100, 300));
+
+    // Multiplication overflow must panic rather than wrap.
+    assert!(std::panic::catch_unwind(|| {{
+        generated::_rt::checked_list_byte_len(usize::MAX / 2 + 1, 3, 1)
+    }}).is_err());
+
+    // Layout overflow (total > isize::MAX) must panic rather than pass unchecked.
+    assert!(std::panic::catch_unwind(|| {{
+        generated::_rt::checked_list_byte_len((isize::MAX as usize) / 2 + 1, 2, 1)
+    }}).is_err());
+
+    // Lengths above u32::MAX must panic on 64-bit targets.
+    if usize::BITS > 32 {{
+        assert!(std::panic::catch_unwind(|| {{
+            generated::_rt::checked_list_byte_len((u32::MAX as usize) + 1, 1, 1)
+        }}).is_err());
+    }}
+}}
+"#
+    );
+    fs::write(&harness_src, harness).expect("write harness");
+    let compile = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg("-O")
+        .arg(&harness_src)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile host harness");
+    assert!(
+        compile.status.success(),
+        "host harness failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run host harness");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "host harness failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn guest_resources_emit_non_copy_owned_drop_and_distinct_borrow_handles() {
+    let wit = r#"
+        package demo:res@0.1.0;
+
+        interface store {
+            resource token {
+                constructor(seed: u32);
+                read: func() -> u32;
+            }
+            record bundle {
+                tok: token,
+                label: string,
+                raw: list<u8>,
+            }
+            make: func(seed: u32) -> token;
+            peek: func(t: borrow<token>) -> u32;
+            consume: func(t: token) -> u32;
+            consume-bundle: func(b: bundle) -> u32;
+            consume-many: func(ts: list<token>) -> u32;
+            peek-many: func(ts: list<borrow<token>>) -> u32;
+        }
+
+        world res-guest {
+            use store.{token, bundle};
+            import store;
+            export inspect: func(t: borrow<token>) -> u32;
+            export take-and-drop: func(t: token) -> u32;
+            export pass-through: func(t: token) -> token;
+            export workflow: func(seed: u32) -> u32;
+        }
+    "#;
+    let code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            world: Some("res-guest".to_owned()),
+            guest: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate resource guest bindings");
+
+    assert!(code.contains("pub struct Token {"));
+    assert!(code.contains("pub struct TokenBorrow<'a> {"));
+    assert!(code.contains("impl ::core::ops::Drop for Token"));
+    assert!(code.contains("#[link_name = \"[resource-drop]token\"]"));
+    assert!(code.contains("pub fn into_handle(self) -> u32"));
+    assert!(code.contains("pub const fn borrow(&self) -> TokenBorrow<'_>"));
+    assert!(code.contains("pub use store::Token;"));
+    assert!(code.contains("pub use store::TokenBorrow;"));
+    // Owned resource handles must not be Copy or Clone.
+    assert!(!code.contains("pub struct Token(pub u32);"));
+
+    let valid_guest = format!(
+        r#"
+{code}
+
+struct ResGuest;
+
+impl Guest for ResGuest {{
+    fn inspect(t: TokenBorrow<'_>) -> u32 {{
+        store::peek(t) + store::token_read(t)
+    }}
+
+    fn take_and_drop(t: Token) -> u32 {{
+        let v = store::peek(t.borrow());
+        // `t` drops here and invokes `[resource-drop]token`.
+        drop(t);
+        v
+    }}
+
+    fn pass_through(t: Token) -> Token {{
+        // Ownership transfers to caller via `into_handle()` without dropping.
+        t
+    }}
+
+    fn workflow(seed: u32) -> u32 {{
+        let a = store::token_new(seed);
+        let b = store::make(seed + 1);
+        let c = store::make(seed + 2);
+        let s1 = store::peek_many(vec![a.borrow(), b.borrow()]);
+        let s2 = store::consume(a);
+        let s3 = store::consume_bundle(Bundle {{
+            tok: b,
+            label: String::from("owned-bundle"),
+            raw: vec![1, 2, 3],
+        }});
+        let s4 = store::consume_many(vec![c]);
+        s1 + s2 + s3 + s4
+    }}
+}}
+
+export!(ResGuest);
+"#
+    );
+    let (ok, stderr, wasm) = compile_guest_wasm32("guest_resources_valid", &valid_guest, false);
+    assert!(
+        ok,
+        "resource guest bindings failed to compile on wasm32:\n{stderr}\n--- CODE ---\n{code}"
+    );
+    assert!(
+        wasm.windows(b"[resource-drop]token".len())
+            .any(|w| w == b"[resource-drop]token"),
+        "compiled wasm32 binary must import `[resource-drop]token`"
+    );
+
+    // Negative check 1: copying / double-transferring an owned handle must fail to compile.
+    let double_move_guest = format!(
+        r#"
+{code}
+
+pub fn bad_double_transfer() -> u32 {{
+    let tok = store::make(1);
+    let first = store::consume(tok);
+    let second = store::consume(tok);
+    first + second
+}}
+"#
+    );
+    let (ok_double, stderr_double, _) =
+        compile_guest_wasm32("guest_resources_double_move", &double_move_guest, false);
+    assert!(
+        !ok_double,
+        "double-transferring owned resource handle must fail to compile"
+    );
+    assert!(
+        stderr_double.contains("use of moved value"),
+        "expected move-checker error, got:\n{stderr_double}"
+    );
+
+    // Negative check 2: passing a borrowed handle where owned handle is expected must fail.
+    let borrow_as_own_guest = format!(
+        r#"
+{code}
+
+pub fn bad_borrow_as_own() -> u32 {{
+    let tok = store::make(1);
+    store::consume(tok.borrow())
+}}
+"#
+    );
+    let (ok_mismatch, stderr_mismatch, _) =
+        compile_guest_wasm32("guest_resources_borrow_as_own", &borrow_as_own_guest, false);
+    assert!(
+        !ok_mismatch,
+        "passing borrow<token> where own<token> is required must fail to compile"
+    );
+    assert!(
+        stderr_mismatch.contains("mismatched types"),
+        "expected mismatched types error, got:\n{stderr_mismatch}"
+    );
+}
+
+#[test]
+fn guest_future_and_stream_lifting_compiles_for_flat_and_memory_paths() {
+    let wit = r#"
+        package demo:handles@0.1.0;
+
+        interface channels {
+            record bundle {
+                fut: future<u32>,
+                empty-fut: future,
+                stm: stream<string>,
+                empty-stm: stream,
+                err: error-context,
+            }
+            make-fut: func() -> future<u32>;
+            make-stm: func() -> stream<string>;
+            make-bundle: func() -> bundle;
+            consume-bundle: func(b: bundle) -> u32;
+        }
+
+        world handle-guest {
+            use channels.{bundle};
+            import channels;
+            export echo-fut: func(f: future<u32>) -> future<u32>;
+            export echo-stm: func(s: stream<string>) -> stream<string>;
+            export echo-bundle: func(b: bundle) -> bundle;
+        }
+    "#;
+    let code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            world: Some("handle-guest".to_owned()),
+            guest: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate future/stream guest bindings");
+
+    assert!(code.contains("<FutureHandle<u32>>::new("));
+    assert!(code.contains("<StreamHandle<::std::string::String>>::new("));
+    assert!(code.contains("<super::FutureHandle<u32>>::new("));
+    assert!(code.contains("<super::StreamHandle<::std::string::String>>::new("));
+
+    let full_src = format!(
+        r#"
+{code}
+
+struct HandleGuest;
+
+impl Guest for HandleGuest {{
+    fn echo_fut(f: FutureHandle<u32>) -> FutureHandle<u32> {{
+        let _ = channels::make_fut();
+        f
+    }}
+
+    fn echo_stm(s: StreamHandle<String>) -> StreamHandle<String> {{
+        let _ = channels::make_stm();
+        s
+    }}
+
+    fn echo_bundle(b: Bundle) -> Bundle {{
+        let _ = channels::consume_bundle(b.clone());
+        channels::make_bundle()
+    }}
+}}
+
+export!(HandleGuest);
+"#
+    );
+    let (ok, stderr, _) = compile_guest_wasm32("guest_future_stream", &full_src, false);
+    assert!(
+        ok,
+        "future/stream guest bindings failed to compile on wasm32:\n{stderr}\n--- CODE ---\n{code}"
+    );
+}
+
+#[test]
+fn guest_rejects_async_func_in_imports_and_exports() {
+    let cases = [
+        (
+            "world_async_import",
+            r#"
+                package demo:async@0.1.0;
+                world app {
+                    import fetch: async func(url: string) -> u64;
+                }
+            "#,
+        ),
+        (
+            "world_async_export",
+            r#"
+                package demo:async@0.1.0;
+                world app {
+                    export handle: async func(x: u32) -> u64;
+                }
+            "#,
+        ),
+        (
+            "iface_async_import",
+            r#"
+                package demo:async@0.1.0;
+                interface net {
+                    get: async func(path: string) -> string;
+                }
+                world app {
+                    import net;
+                }
+            "#,
+        ),
+        (
+            "iface_async_export",
+            r#"
+                package demo:async@0.1.0;
+                interface svc {
+                    serve: async func(x: u32) -> u32;
+                }
+                world app {
+                    export svc;
+                }
+            "#,
+        ),
+    ];
+
+    for (label, wit) in cases {
+        let guest_err = generate_bindings(
+            wit,
+            &BindgenOptions {
+                world: Some("app".to_owned()),
+                guest: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(guest_err, BindgenError::Unsupported(ref m) if m.contains("async")),
+            "case `{label}` expected Unsupported async error, got: {guest_err:?}"
+        );
+
+        // Host codegen still supports async func cleanly.
+        generate_bindings(
+            wit,
+            &BindgenOptions {
+                world: Some("app".to_owned()),
+                guest: false,
+                ..BindgenOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("case `{label}` must still succeed in host codegen: {e}"));
+    }
+}
+
+#[test]
+fn guest_flags_wider_than_64_bits_compile_cleanly_for_flat_and_memory() {
+    let labels: Vec<String> = (0..65).map(|i| format!("f{i}")).collect();
+    let wit = format!(
+        r#"
+            package demo:wideflags@0.1.0;
+
+            interface perms {{
+                flags wide {{ {} }}
+                record envelope {{
+                    caps: wide,
+                    note: string,
+                }}
+                check-flat: func(w: wide) -> wide;
+                check-mem: func(e: envelope) -> envelope;
+            }}
+
+            world flags-guest {{
+                use perms.{{wide, envelope}};
+                import perms;
+                export pass-flat: func(w: wide) -> wide;
+                export pass-mem: func(e: envelope) -> envelope;
+            }}
+        "#,
+        labels.join(", ")
+    );
+    let code = generate_bindings(
+        &wit,
+        &BindgenOptions {
+            world: Some("flags-guest".to_owned()),
+            guest: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate >64-bit flags guest bindings");
+
+    assert!(code.contains("pub struct Wide(pub [u32; 3]);"));
+    assert!(code.contains("pub const F64: Self = Self([0u32, 0u32, 1u32 << 0]);"));
+
+    let full_src = format!(
+        r#"
+{code}
+
+struct FlagsGuest;
+
+impl Guest for FlagsGuest {{
+    fn pass_flat(w: Wide) -> Wide {{
+        let mut combined = w | Wide::F0 | Wide::F32 | Wide::F64;
+        assert!(combined.contains(Wide::F64));
+        combined.remove(Wide::F32);
+        perms::check_flat(combined)
+    }}
+
+    fn pass_mem(e: Envelope) -> Envelope {{
+        perms::check_mem(e)
+    }}
+}}
+
+export!(FlagsGuest);
+"#
+    );
+    let (ok, stderr, _) = compile_guest_wasm32("guest_wide_flags", &full_src, false);
+    assert!(
+        ok,
+        ">64-bit flags guest bindings failed to compile on wasm32:\n{stderr}\n--- CODE ---\n{code}"
+    );
+}
+
+#[test]
+fn guest_multi_world_distinct_inline_interfaces_do_not_collide() {
+    let wit = r#"
+        package demo:multi@0.1.0;
+
+        world alpha {
+            import api: interface {
+                get-id: func() -> u32;
+            }
+            import hook: interface {
+                ping: func() -> u32;
+            }
+            export hook: interface {
+                pong: func() -> string;
+            }
+            export logger: interface {
+                log-str: func(msg: string);
+            }
+        }
+
+        world beta {
+            import api: interface {
+                get-name: func() -> string;
+            }
+            export logger: interface {
+                log-num: func(code: u32);
+            }
+        }
+    "#;
+    let code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            world: None,
+            guest: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate multi-world inline interface guest bindings");
+
+    // Both worlds' inline imports and exports must coexist without overwriting each other.
+    assert!(code.contains("pub fn get_id() -> u32"));
+    assert!(code.contains("pub fn get_name() -> ::std::string::String"));
+    assert!(code.contains("pub fn ping() -> u32"));
+    assert!(code.contains("fn pong() -> ::std::string::String;"));
+    assert!(code.contains("fn log_str(msg: ::std::string::String);"));
+    assert!(code.contains("fn log_num(code: u32);"));
+    assert!(code.contains("export_name = \"logger#log-str\""));
+    assert!(code.contains("export_name = \"logger#log-num\""));
+    assert!(code.contains("export_name = \"hook#pong\""));
+
+    // Verify `export_beta!` only exports `logger#log-num` (not alpha's `logger#log-str`).
+    let beta_macro_idx = code
+        .find("macro_rules! export_beta")
+        .expect("export_beta macro");
+    let beta_macro_section = &code[beta_macro_idx..];
+    assert!(beta_macro_section.contains("logger#log-num"));
+    assert!(!beta_macro_section.contains("logger#log-str"));
+
+    // Compile alpha world implementation against generated bindings on wasm32.
+    let alpha_src = format!(
+        r#"
+{code}
+
+struct AlphaImpl;
+
+impl alpha_hook::Guest for AlphaImpl {{
+    fn pong() -> String {{
+        let id = api::get_id() + hook::ping();
+        format!("pong:{{id}}")
+    }}
+}}
+
+impl logger::Guest for AlphaImpl {{
+    fn log_str(msg: String) {{
+        let _ = msg;
+    }}
+}}
+
+export_alpha!(AlphaImpl);
+"#
+    );
+    let (ok_a, stderr_a, _) = compile_guest_wasm32("guest_multi_inline_alpha", &alpha_src, false);
+    assert!(
+        ok_a,
+        "multi-world inline alpha guest failed to compile:\n{stderr_a}\n--- CODE ---\n{code}"
+    );
+
+    // Compile beta world implementation against the exact same generated bindings on wasm32.
+    let beta_src = format!(
+        r#"
+{code}
+
+struct BetaImpl;
+
+impl beta_logger::Guest for BetaImpl {{
+    fn log_num(code: u32) {{
+        let _ = beta_api::get_name();
+        let _ = code;
+    }}
+}}
+
+export_beta!(BetaImpl);
+"#
+    );
+    let (ok_b, stderr_b, _) = compile_guest_wasm32("guest_multi_inline_beta", &beta_src, false);
+    assert!(
+        ok_b,
+        "multi-world inline beta guest failed to compile:\n{stderr_b}\n--- CODE ---\n{code}"
+    );
+}

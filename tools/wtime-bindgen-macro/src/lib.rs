@@ -48,6 +48,23 @@
 //!     });
 //! }
 //! ```
+//!
+//! # Directory Rebuild Tracking (`path: "wit"`)
+//!
+//! When invoked with `path: "..."`, [`bindgen!`] emits
+//! `const _: &[u8] = ::core::include_bytes!(...);` for every `.wit` file discovered during macro
+//! expansion (including files under `wit/deps/`), so Cargo automatically rebuilds whenever any
+//! existing `.wit` file is modified or removed.
+//!
+//! On stable Rust, procedural macros cannot register directory membership watches directly, so
+//! adding brand-new sibling `.wit` files or new `wit/deps/` subdirectories does not change any
+//! previously tracked `include_bytes!` path. Crates using a directory `path` should also add a
+//! `build.rs` emitting a directory watch so Cargo invalidates the build when new WIT files appear:
+//!
+//! ```no_run
+//! // build.rs
+//! println!("cargo:rerun-if-changed=wit");
+//! ```
 
 extern crate proc_macro;
 
@@ -69,7 +86,19 @@ use wtime_bindgen::{BindgenOptions, generate_bindings, generate_bindings_from_pa
 /// Exactly one of `inline` or `path` must be provided in the structured form. Relative `path`
 /// values are resolved against `CARGO_MANIFEST_DIR`, and the macro emits
 /// `const _: &[u8] = ::core::include_bytes!(...);` for every `.wit` file discovered in `path`
-/// and `path/deps/` so Cargo automatically tracks changes across the entire WIT tree.
+/// and `path/deps/` so Cargo automatically rebuilds when existing `.wit` files change.
+///
+/// # Rebuild Tracking for New Files
+///
+/// On stable Rust, `include_bytes!` only tracks files discovered during the previous expansion.
+/// To ensure Cargo also re-runs `bindgen!` when brand-new sibling `.wit` files or new
+/// `wit/deps/` directories are added to a directory `path`, add a `build.rs` to the consuming
+/// crate with:
+///
+/// ```no_run
+/// // build.rs
+/// println!("cargo:rerun-if-changed=wit");
+/// ```
 #[proc_macro]
 pub fn bindgen(input: TokenStream) -> TokenStream {
     match expand_bindgen(input) {

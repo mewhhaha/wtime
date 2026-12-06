@@ -110,6 +110,9 @@ pub enum BindgenError {
     },
     /// Invalid code generation option (e.g., empty `module_prefix`).
     InvalidOption(String),
+    /// WIT construct is not supported by the selected code generator (e.g., `async func` in
+    /// guest bindings).
+    Unsupported(String),
 }
 
 impl From<ComponentError> for BindgenError {
@@ -140,6 +143,7 @@ impl fmt::Display for BindgenError {
                 }
             }
             Self::InvalidOption(msg) => write!(f, "invalid bindgen option: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported WIT feature: {msg}"),
         }
     }
 }
