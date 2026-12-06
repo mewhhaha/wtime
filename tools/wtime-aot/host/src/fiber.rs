@@ -541,6 +541,8 @@ impl FiberStack {
 
     /// Scrubs dirty usable stack pages before returning this stack to the warm pool.
     pub(crate) fn scrub_for_reuse(&mut self, keep_resident: usize) {
+        #[cfg(test)]
+        TEST_SCRUB_CALLS.with(|c| c.set(c.get() + 1));
         let page = host_page_size();
         let keep = (keep_resident.min(self.usable_bytes) + page - 1) & !(page - 1);
         let discard = self.usable_bytes.saturating_sub(keep);
@@ -641,6 +643,11 @@ impl FiberStack {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCRUB_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Drop for FiberStack {
     fn drop(&mut self) {
         if !self.base.is_null() && self.total_bytes > 0 {
@@ -658,17 +665,30 @@ impl Drop for FiberStack {
     }
 }
 
+/// Selects which warm stack bucket a [`PooledFiberStack`] returns to in [`EnginePool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FiberStackKind {
+    Async,
+    Cont,
+}
+
 /// RAII lease for a guarded `FiberStack`, returning it scrubbed to `EnginePool` on drop.
 pub(crate) struct PooledFiberStack {
     stack: Option<FiberStack>,
     pool: Option<Arc<EnginePool>>,
+    kind: FiberStackKind,
 }
 
 impl PooledFiberStack {
-    pub(crate) fn new(stack: FiberStack, pool: Option<Arc<EnginePool>>) -> Self {
+    pub(crate) fn new(
+        stack: FiberStack,
+        pool: Option<Arc<EnginePool>>,
+        kind: FiberStackKind,
+    ) -> Self {
         Self {
             stack: Some(stack),
             pool,
+            kind,
         }
     }
 
@@ -686,10 +706,15 @@ impl PooledFiberStack {
 impl Drop for PooledFiberStack {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
-            if let Some(mut stack) = self.stack.take() {
+            if let Some(mut stack) = self.stack.take()
+                && pool.try_reserve_warm_stack()
+            {
+                // Reserve a warm slot BEFORE scrubbing so overflow stacks evicted past
+                // `max_unused_warm_slots` skip `madvise`/`memset` and `munmap` directly.
                 stack.scrub_for_reuse(pool.async_stack_keep_resident);
-                pool.push_warm_stack(stack);
+                pool.push_reserved_warm_stack(self.kind, stack);
             }
+            // Otherwise `stack` drops here and calls `munmap`.
             pool.active_stacks.fetch_sub(1, Ordering::AcqRel);
         }
         // OnDemand: `self.stack` drops here and calls `munmap`.
@@ -1891,5 +1916,179 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state, WinThreadFiberLeaseState::EMPTY);
+    }
+
+    #[test]
+    fn cont_stack_size_defaults_and_pools_separately_from_async_stack() {
+        use crate::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+
+        // Default: async = 64 MiB, cont = 2 MiB (32x leaner virtual stack reservation).
+        let default_engine = Engine::new(&Config::new()).unwrap();
+        assert_eq!(default_engine.get_async_stack_size(), 64 << 20);
+        assert_eq!(default_engine.get_cont_stack_size(), 2 << 20);
+
+        // Explicit small async_stack_size caps unset cont_stack_size cleanly.
+        let mut small_async = Config::new();
+        small_async.async_stack_size(256 * 1024);
+        let small_engine = Engine::new(&small_async).unwrap();
+        assert_eq!(small_engine.get_async_stack_size(), 256 * 1024);
+        assert_eq!(small_engine.get_cont_stack_size(), 256 * 1024);
+
+        // Separate async (1 MiB) and cont (64 KiB) stacks never cross-contaminate warm pools.
+        let mut pool_cfg = PoolingAllocationConfig::new();
+        pool_cfg
+            .total_stacks(8)
+            .max_unused_warm_slots(4)
+            .async_stack_keep_resident(64 * 1024);
+        let mut cfg = Config::new();
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+            .async_stack_size(1 << 20)
+            .cont_stack_size(64 * 1024);
+        let engine = Engine::new(&cfg).unwrap();
+        assert_eq!(engine.get_async_stack_size(), 1 << 20);
+        assert_eq!(engine.get_cont_stack_size(), 64 * 1024);
+
+        let async_stack = engine.acquire_fiber_stack().unwrap();
+        let async_lo = async_stack.stack().usable_lo();
+        assert_eq!(async_stack.stack().usable_bytes, 1 << 20);
+        drop(async_stack);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            1
+        );
+
+        // Acquiring a cont stack MUST allocate a compact 64 KiB stack rather than reusing the
+        // 1 MiB async stack sitting in `free_stacks`.
+        let cont_stack = engine.acquire_cont_fiber_stack().unwrap();
+        let cont_lo = cont_stack.stack().usable_lo();
+        assert_eq!(cont_stack.stack().usable_bytes, 64 * 1024);
+        assert_ne!(cont_lo, async_lo);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            1
+        );
+        drop(cont_stack);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            2
+        );
+
+        // Re-acquiring each kind reuses its exact warm stack.
+        let cont_reused = engine.acquire_cont_fiber_stack().unwrap();
+        assert_eq!(cont_reused.stack().usable_lo(), cont_lo);
+        assert_eq!(cont_reused.stack().usable_bytes, 64 * 1024);
+        let async_reused = engine.acquire_fiber_stack().unwrap();
+        assert_eq!(async_reused.stack().usable_lo(), async_lo);
+        assert_eq!(async_reused.stack().usable_bytes, 1 << 20);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            0
+        );
+        drop(cont_reused);
+        drop(async_reused);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            2
+        );
+    }
+
+    #[test]
+    fn pooled_fiber_stack_drop_skips_scrub_for_overflow_evictions() {
+        use crate::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+
+        let mut pool_cfg = PoolingAllocationConfig::new();
+        pool_cfg
+            .total_stacks(32)
+            .max_unused_warm_slots(4)
+            .async_stack_keep_resident(64 * 1024);
+        let mut cfg = Config::new();
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+            .cont_stack_size(64 * 1024);
+        let engine = Engine::new(&cfg).unwrap();
+
+        TEST_SCRUB_CALLS.with(|c| c.set(0));
+        let mut leased = Vec::new();
+        for _ in 0..16 {
+            leased.push(engine.acquire_cont_fiber_stack().unwrap());
+        }
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 16);
+        drop(leased);
+
+        // Only the 4 stacks retained in the warm pool may be scrubbed; the 12 overflow stacks
+        // must skip `scrub_for_reuse` and `munmap` directly.
+        assert_eq!(TEST_SCRUB_CALLS.with(Cell::get), 4);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            4
+        );
+
+        // Drain all 4 warm stacks + 2 cold stacks, drop all 6 -> exactly 4 more scrubs.
+        TEST_SCRUB_CALLS.with(|c| c.set(0));
+        let mut second = Vec::new();
+        for _ in 0..6 {
+            second.push(engine.acquire_cont_fiber_stack().unwrap());
+        }
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            0
+        );
+        drop(second);
+        assert_eq!(TEST_SCRUB_CALLS.with(Cell::get), 4);
+        assert_eq!(
+            engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            4
+        );
+
+        // `max_unused_warm_slots(0)` must never scrub any dropped stack.
+        let mut zero_pool = PoolingAllocationConfig::new();
+        zero_pool
+            .total_stacks(8)
+            .max_unused_warm_slots(0)
+            .async_stack_keep_resident(64 * 1024);
+        let mut zero_cfg = Config::new();
+        zero_cfg
+            .allocation_strategy(InstanceAllocationStrategy::Pooling(zero_pool))
+            .cont_stack_size(64 * 1024);
+        let zero_engine = Engine::new(&zero_cfg).unwrap();
+        TEST_SCRUB_CALLS.with(|c| c.set(0));
+        let mut zero_leased = Vec::new();
+        for _ in 0..4 {
+            zero_leased.push(zero_engine.acquire_cont_fiber_stack().unwrap());
+        }
+        drop(zero_leased);
+        assert_eq!(TEST_SCRUB_CALLS.with(Cell::get), 0);
+        assert_eq!(
+            zero_engine
+                .pooling_allocator_metrics()
+                .unwrap()
+                .warm_stack_slots(),
+            0
+        );
     }
 }

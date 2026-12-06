@@ -7,7 +7,9 @@
 //! bounds, and cooperative cleanup of abandoned continuations on `Store::drop`.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize};
 
@@ -109,11 +111,162 @@ impl Drop for ContBoundaryGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ContHandler {
     global_tag_id: u32,
     is_switch: bool,
 }
+
+/// Inline stack capacity for ABI word transfers (`resume`, `suspend`, `switch`, `cont.bind`,
+/// return buffers). Covers up to 16 `u64` words (e.g., 16 scalars/refs or 8 `v128`s) with zero
+/// heap allocation, spilling transparently to `Vec` for larger signatures.
+const INLINE_WORDS: usize = 16;
+
+/// Inline stack capacity for `resume` handler tables (`(on $tag $l)` / `(on $tag switch)`).
+const INLINE_HANDLERS: usize = 8;
+
+/// Small inline-first buffer that avoids heap allocation on the common continuation fast path and
+/// spills transparently to `Vec<T>` when capacity exceeds `N`.
+pub(crate) enum InlineBuf<T: Copy + Default, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Inline {
+            buf: [T::default(); N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::new()
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn zeroed(len: usize) -> Self {
+        if len <= N {
+            Self::Inline {
+                buf: [T::default(); N],
+                len,
+            }
+        } else {
+            Self::Heap(vec![T::default(); len])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(slice: &[T]) -> Self {
+        if slice.len() <= N {
+            let mut buf = [T::default(); N];
+            buf[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                buf,
+                len: slice.len(),
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_two_slices(a: &[T], b: &[T]) -> Self {
+        let total = a.len().saturating_add(b.len());
+        if total <= N {
+            let mut buf = [T::default(); N];
+            buf[..a.len()].copy_from_slice(a);
+            buf[a.len()..total].copy_from_slice(b);
+            Self::Inline { buf, len: total }
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(a);
+            v.extend_from_slice(b);
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, val: T) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < N {
+                    buf[*len] = val;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N.saturating_mul(2).max(1));
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(val);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, slice: &[T]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                let new_len = len.saturating_add(slice.len());
+                if new_len <= N {
+                    buf[*len..new_len].copy_from_slice(slice);
+                    *len = new_len;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.extend_from_slice(slice);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(slice),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Deref for InlineBuf<T, N> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> DerefMut for InlineBuf<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+pub(crate) type WordBuf = InlineBuf<u64, INLINE_WORDS>;
+type HandlerBuf = InlineBuf<ContHandler, INLINE_HANDLERS>;
 
 struct ActivePrompt {
     parent: *const ActivePrompt,
@@ -173,13 +326,13 @@ fn any_prompt_handles_switch(mut cur: *const ActivePrompt, global_tag_id: u32) -
 // =========================================================================
 
 enum ResumeMsg {
-    Values(Vec<u64>),
+    Values(WordBuf),
     Throw(u64),
     Abort,
 }
 
 enum FiberExit {
-    Returned(Vec<u64>),
+    Returned(WordBuf),
     Exception(u64),
     Trap {
         code: u32,
@@ -187,13 +340,13 @@ enum FiberExit {
     },
     Suspend {
         global_tag_id: u32,
-        payload_words: Vec<u64>,
+        payload_words: WordBuf,
     },
     Switch {
         global_tag_id: u32,
         target_handle: u64,
         out_cont_cid: u32,
-        switch_args: Vec<u64>,
+        switch_args: WordBuf,
     },
 }
 
@@ -236,9 +389,11 @@ pub(crate) enum ContBody {
 
 pub(crate) struct ContSlot {
     pub(crate) cont_cid: u32,
-    pub(crate) bound_words: Vec<u64>,
+    pub(crate) bound_words: WordBuf,
     pub(crate) bound_traced_indices: Vec<usize>,
     pub(crate) bound_cont_indices: Vec<usize>,
+    pub(crate) bound_func_indices: Vec<usize>,
+    pub(crate) bound_exn_indices: Vec<usize>,
     pub(crate) body: ContBody,
 }
 
@@ -247,24 +402,41 @@ pub(crate) enum ContRoot {
     Slot(*mut u64),
     StackSegment { paused_ret_rsp: u64, stop_rsp: u64 },
 }
-struct ContSlotEntry {
-    generation: u32,
-    last_cont_cid: u32,
-    slot: Option<ContSlot>,
+
+pub(crate) struct ContSlotEntry {
+    pub(crate) generation: u32,
+    pub(crate) last_cont_cid: u32,
+    pub(crate) slot: Option<ContSlot>,
 }
 
 /// Per-`Store` generational arena holding all live one-shot Wasm continuations.
-#[derive(Default)]
 pub(crate) struct ContArena {
     slots: Vec<ContSlotEntry>,
     free_indices: Vec<usize>,
     live_count: usize,
     live_suspended_fibers: usize,
+    /// 1-entry fast-path inline cache mapping `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
+    last_suspend_cid: (u32, u32, u32),
+    /// Per-Store overflow cache mapping `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
+    suspend_cid_cache: HashMap<(u32, u32), u32>,
+}
+
+impl Default for ContArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ContArena {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            slots: Vec::new(),
+            free_indices: Vec::new(),
+            live_count: 0,
+            live_suspended_fibers: 0,
+            last_suspend_cid: (u32::MAX, u32::MAX, u32::MAX),
+            suspend_cid_cache: HashMap::new(),
+        }
     }
 
     #[inline]
@@ -275,6 +447,44 @@ impl ContArena {
     #[inline]
     pub(crate) fn has_live_continuations(&self) -> bool {
         self.live_count > 0
+    }
+
+    #[inline]
+    pub(crate) fn has_suspended_fibers(&self) -> bool {
+        self.live_suspended_fibers > 0
+    }
+
+    #[inline]
+    pub(crate) fn slots(&self) -> &[ContSlotEntry] {
+        &self.slots
+    }
+
+    #[inline]
+    pub(crate) fn free_indices(&self) -> &[usize] {
+        &self.free_indices
+    }
+
+    /// Replaces the arena contents with validated unstarted continuations restored from a
+    /// `StoreSnapshot`. Caller must verify `self.has_suspended_fibers() == false`.
+    pub(crate) fn replace_from_snapshot(
+        &mut self,
+        slots: Vec<ContSlotEntry>,
+        free_indices: Vec<usize>,
+    ) {
+        debug_assert!(!self.has_suspended_fibers());
+        let live_count = slots.iter().filter(|e| e.slot.is_some()).count();
+        debug_assert!(
+            slots
+                .iter()
+                .filter_map(|e| e.slot.as_ref())
+                .all(|s| matches!(s.body, ContBody::Start { .. }))
+        );
+        self.slots = slots;
+        self.free_indices = free_indices;
+        self.live_count = live_count;
+        self.live_suspended_fibers = 0;
+        self.last_suspend_cid = (u32::MAX, u32::MAX, u32::MAX);
+        self.suspend_cid_cache.clear();
     }
 
     /// Returns the canonical continuation type ID for `handle` when the slot's generation still
@@ -294,8 +504,20 @@ impl ContArena {
         )
     }
 
+    /// Returns `true` if `handle` names either a live continuation or a previously allocated
+    /// (now consumed, possibly recycled) slot whose generation is `<= entry.generation`.
     #[inline]
-    fn decode_handle(handle: u64) -> Option<(usize, u32)> {
+    pub(crate) fn is_valid_handle_including_recycled(&self, handle: u64) -> bool {
+        let Some((idx, gen_id)) = Self::decode_handle(handle) else {
+            return false;
+        };
+        self.slots
+            .get(idx)
+            .is_some_and(|entry| gen_id <= entry.generation)
+    }
+
+    #[inline]
+    pub(crate) fn decode_handle(handle: u64) -> Option<(usize, u32)> {
         if handle == 0 {
             return None;
         }
@@ -309,7 +531,7 @@ impl ContArena {
     }
 
     #[inline]
-    fn encode_handle(idx: usize, gen_id: u32) -> u64 {
+    pub(crate) fn encode_handle(idx: usize, gen_id: u32) -> u64 {
         ((gen_id as u64) << 32) | ((idx as u64) + 1)
     }
 
@@ -622,7 +844,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
 
     let exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let inner = unsafe { &mut *store_ptr };
-        let mut rets = vec![0u64; rets_words];
+        let mut rets = WordBuf::zeroed(rets_words);
 
         // Host function wrapped in `cont.new`.
         if fr.host_func_id != u32::MAX {
@@ -908,7 +1130,7 @@ fn acquire_cont_fiber(
             None
         };
         let page = crate::memory::host_page_size();
-        let req = store.engine.config().async_stack_size;
+        let req = store.engine.config().effective_cont_stack_size();
         let reserve_size =
             req.max((64 * 1024).max(page * 4)).saturating_add(page - 1) & !(page - 1);
         let commit_size = (64 * 1024).min(reserve_size);
@@ -981,7 +1203,7 @@ fn acquire_cont_fiber(
         all(target_os = "windows", target_arch = "x86_64")
     ))]
     {
-        let mut stack = store.engine.acquire_fiber_stack()?;
+        let mut stack = store.engine.acquire_cont_fiber_stack()?;
         let stack_lo = stack.stack().usable_lo();
         let stack_hi = stack.stack().usable_hi();
         let stack_floor = stack
@@ -1399,17 +1621,17 @@ pub(crate) fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber
 // =========================================================================
 
 #[inline]
-fn val_type_words(vt: WValType) -> usize {
+pub(crate) fn val_type_words(vt: WValType) -> usize {
     if vt == WValType::V128 { 2 } else { 1 }
 }
 
 #[inline]
-fn val_types_words(vts: &[WValType]) -> usize {
+pub(crate) fn val_types_words(vts: &[WValType]) -> usize {
     vts.iter().map(|&vt| val_type_words(vt)).sum()
 }
 
 #[inline]
-fn is_traced_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
+pub(crate) fn is_traced_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
     match vt {
         WValType::Ref(rt) => match rt.heap {
             WHeapType::Any
@@ -1435,7 +1657,7 @@ fn is_traced_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
 }
 
 #[inline]
-fn is_cont_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
+pub(crate) fn is_cont_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
     match vt {
         WValType::Ref(rt) => match rt.heap {
             WHeapType::Cont | WHeapType::NoCont => true,
@@ -1446,6 +1668,69 @@ fn is_cont_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
         },
         _ => false,
     }
+}
+
+#[inline]
+pub(crate) fn is_func_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
+    match vt {
+        WValType::Ref(rt) => match rt.heap {
+            WHeapType::Func | WHeapType::NoFunc => true,
+            WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => infos
+                .get(idx.0 as usize)
+                .is_some_and(|info| matches!(info.composite, CanonComposite::Func { .. })),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+pub(crate) fn is_exn_val_type(vt: WValType) -> bool {
+    matches!(
+        vt,
+        WValType::Ref(rt) if matches!(rt.heap, WHeapType::Exn | WHeapType::NoExn)
+    )
+}
+
+#[inline]
+fn resolve_suspended_cont_cid(
+    store: &mut StoreInner,
+    global_tag_id: u32,
+    resume_func_cid: u32,
+) -> u32 {
+    let Some(tag_fcid) = find_tag_info(store, global_tag_id).map(|ti| ti.ty.ty().canon_id) else {
+        return u32::MAX;
+    };
+    let (last_tag, last_func, last_cid) = store.conts.last_suspend_cid;
+    if last_tag == tag_fcid && last_func == resume_func_cid {
+        return last_cid;
+    }
+    if let Some(&cid) = store
+        .conts
+        .suspend_cid_cache
+        .get(&(tag_fcid, resume_func_cid))
+    {
+        store.conts.last_suspend_cid = (tag_fcid, resume_func_cid, cid);
+        return cid;
+    }
+    let cid = func_params_results(&store.types_snapshot, tag_fcid)
+        .zip(func_params_results(&store.types_snapshot, resume_func_cid))
+        .and_then(|((_, tag_results), (_, resume_results))| {
+            store
+                .engine
+                .inner
+                .intern_final_cont_cid(tag_results, resume_results)
+        })
+        .unwrap_or(u32::MAX);
+    if cid != u32::MAX {
+        store.sync_type_descs();
+        store
+            .conts
+            .suspend_cid_cache
+            .insert((tag_fcid, resume_func_cid), cid);
+        store.conts.last_suspend_cid = (tag_fcid, resume_func_cid, cid);
+    }
+    cid
 }
 
 #[inline]
@@ -1465,7 +1750,7 @@ fn resolve_local_type_to_global(
 }
 
 #[inline]
-fn cont_func_cid(types: &[CanonTypeInfo], cont_cid: u32) -> Option<u32> {
+pub(crate) fn cont_func_cid(types: &[CanonTypeInfo], cont_cid: u32) -> Option<u32> {
     match &types.get(cont_cid as usize)?.composite {
         CanonComposite::Cont { func_cid } => Some(*func_cid),
         _ => None,
@@ -1473,7 +1758,7 @@ fn cont_func_cid(types: &[CanonTypeInfo], cont_cid: u32) -> Option<u32> {
 }
 
 #[inline]
-fn func_params_results(
+pub(crate) fn func_params_results(
     types: &[CanonTypeInfo],
     func_cid: u32,
 ) -> Option<(&[WValType], &[WValType])> {
@@ -1647,9 +1932,11 @@ fn handle_cont_new(
     let rets_words = val_types_words(results);
     let handle = store.conts.insert(ContSlot {
         cont_cid,
-        bound_words: Vec::new(),
+        bound_words: WordBuf::new(),
         bound_traced_indices: Vec::new(),
         bound_cont_indices: Vec::new(),
+        bound_func_indices: Vec::new(),
+        bound_exn_indices: Vec::new(),
         body: ContBody::Start {
             func_ref: fr,
             rets_words,
@@ -1717,6 +2004,10 @@ fn handle_cont_bind(
             slot.bound_traced_indices.push(base_word + rel_word);
         } else if is_cont_val_type(&store.types_snapshot, vt) {
             slot.bound_cont_indices.push(base_word + rel_word);
+        } else if is_func_val_type(&store.types_snapshot, vt) {
+            slot.bound_func_indices.push(base_word + rel_word);
+        } else if is_exn_val_type(vt) {
+            slot.bound_exn_indices.push(base_word + rel_word);
         }
         rel_word += val_type_words(vt);
     }
@@ -1752,7 +2043,7 @@ fn handle_cont_resume(
     }
 
     // Parse handler table from `payload[3..3 + 2*n_handlers]`.
-    let mut handlers = Vec::with_capacity(n_handlers);
+    let mut handlers = HandlerBuf::with_capacity(n_handlers);
     for hi in 0..n_handlers {
         let base = 3 + 2 * hi;
         handlers.push(ContHandler {
@@ -1761,7 +2052,7 @@ fn handle_cont_resume(
         });
     }
 
-    let (resume_ret_words, resume_results, prev_exn_active, mut active_child, mut next_msg) = {
+    let (resume_ret_words, resume_func_cid, prev_exn_active, mut active_child, mut next_msg) = {
         let store = unsafe { &mut *store_ptr };
         if cont_handle == 0 {
             return trap_with_trap(store, Trap::NullReference, caller_ret_rsp);
@@ -1784,7 +2075,6 @@ fn handle_cont_resume(
         };
         let resume_arg_words = val_types_words(cont_params);
         let resume_ret_words = val_types_words(cont_results);
-        let resume_results = cont_results.to_vec();
 
         // Validate/prepare resume message BEFORE consuming `cont_handle` so null `exnref` traps cleanly.
         let initial_throw_exn: Option<u64> = match kind {
@@ -1883,15 +2173,15 @@ fn handle_cont_resume(
         let next_msg = if let Some(exn_ptr) = initial_throw_exn {
             ResumeMsg::Throw(exn_ptr)
         } else {
-            let mut combined = Vec::with_capacity(slot.bound_words.len() + resume_arg_words);
-            combined.extend_from_slice(&slot.bound_words);
-            combined.extend_from_slice(&payload[args_off..args_off + resume_arg_words]);
-            ResumeMsg::Values(combined)
+            ResumeMsg::Values(WordBuf::from_two_slices(
+                &slot.bound_words,
+                &payload[args_off..args_off + resume_arg_words],
+            ))
         };
 
         (
             resume_ret_words,
-            resume_results,
+            func_cid,
             store.state.exn_active_ptr,
             active_child,
             next_msg,
@@ -1958,22 +2248,15 @@ fn handle_cont_resume(
             } => {
                 if let Some(hi) = prompt.find_suspend_handler(global_tag_id) {
                     let store = unsafe { &mut *store_ptr };
-                    let suspended_cont_cid = find_tag_info(store, global_tag_id)
-                        .and_then(|ti| {
-                            func_params_results(&store.types_snapshot, ti.ty.ty().canon_id)
-                        })
-                        .and_then(|(_, tag_results)| {
-                            store
-                                .engine
-                                .inner
-                                .intern_final_cont_cid(tag_results, &resume_results)
-                        })
-                        .unwrap_or(u32::MAX);
+                    let suspended_cont_cid =
+                        resolve_suspended_cont_cid(store, global_tag_id, resume_func_cid);
                     let new_cont_handle = store.conts.insert(ContSlot {
                         cont_cid: suspended_cont_cid,
-                        bound_words: Vec::new(),
+                        bound_words: WordBuf::new(),
                         bound_traced_indices: Vec::new(),
                         bound_cont_indices: Vec::new(),
+                        bound_func_indices: Vec::new(),
+                        bound_exn_indices: Vec::new(),
                         body: ContBody::Suspended(active_child),
                     });
                     let n = payload_words.len();
@@ -2057,9 +2340,11 @@ fn handle_cont_resume(
                         let store = unsafe { &mut *store_ptr };
                         let k_self = store.conts.insert(ContSlot {
                             cont_cid: out_cont_cid,
-                            bound_words: Vec::new(),
+                            bound_words: WordBuf::new(),
                             bound_traced_indices: Vec::new(),
                             bound_cont_indices: Vec::new(),
+                            bound_func_indices: Vec::new(),
+                            bound_exn_indices: Vec::new(),
                             body: ContBody::Suspended(active_child),
                         });
                         switch_args.push(k_self);
@@ -2070,10 +2355,8 @@ fn handle_cont_resume(
                             (ContBody::Suspended(f), None) => f,
                             _ => unreachable!("target cont body changed between check and take"),
                         };
-                        let mut combined =
-                            Vec::with_capacity(target_slot.bound_words.len() + switch_args.len());
-                        combined.extend_from_slice(&target_slot.bound_words);
-                        combined.extend_from_slice(&switch_args);
+                        let combined =
+                            WordBuf::from_two_slices(&target_slot.bound_words, &switch_args);
                         (target_fiber, combined)
                     };
 
@@ -2149,7 +2432,10 @@ fn handle_cont_suspend(
             return u64::from(TRAP_UNREACHABLE);
         }
 
-        (result_words, payload[1..1 + param_words].to_vec())
+        (
+            result_words,
+            WordBuf::from_slice(&payload[1..1 + param_words]),
+        )
     };
 
     let msg = suspend_current_cont_fiber(
@@ -2237,7 +2523,7 @@ fn handle_cont_switch(
             return u64::from(TRAP_UNREACHABLE);
         }
 
-        let mut switch_args = Vec::with_capacity(arg_words + 1);
+        let mut switch_args = WordBuf::with_capacity(arg_words + 1);
         switch_args.extend_from_slice(&payload[2..2 + arg_words]);
         (out_cont_cid, out_words, switch_args)
     };
@@ -2275,9 +2561,11 @@ mod tests {
     fn dummy_slot(cid: u32) -> ContSlot {
         ContSlot {
             cont_cid: cid,
-            bound_words: Vec::new(),
+            bound_words: WordBuf::new(),
             bound_traced_indices: Vec::new(),
             bound_cont_indices: Vec::new(),
+            bound_func_indices: Vec::new(),
+            bound_exn_indices: Vec::new(),
             body: ContBody::Start {
                 func_ref: StoreFuncRef {
                     code_ptr: std::ptr::null(),
@@ -2288,6 +2576,35 @@ mod tests {
                 rets_words: 0,
             },
         }
+    }
+
+    #[test]
+    fn inline_buf_stays_inline_up_to_cap_and_spills_to_heap_cleanly() {
+        let mut buf: InlineBuf<u64, 4> = InlineBuf::new();
+        for i in 0..4u64 {
+            buf.push(i + 10);
+        }
+        assert!(matches!(buf, InlineBuf::Inline { len: 4, .. }));
+        assert_eq!(&*buf, &[10, 11, 12, 13]);
+
+        // Pushing a 5th element spills seamlessly to Heap without losing earlier items.
+        buf.push(14);
+        assert!(matches!(buf, InlineBuf::Heap(_)));
+        assert_eq!(&*buf, &[10, 11, 12, 13, 14]);
+
+        let inline_pair: InlineBuf<u64, 4> = InlineBuf::from_two_slices(&[1, 2], &[3, 4]);
+        assert!(matches!(inline_pair, InlineBuf::Inline { len: 4, .. }));
+        assert_eq!(&*inline_pair, &[1, 2, 3, 4]);
+
+        let heap_pair: InlineBuf<u64, 4> = InlineBuf::from_two_slices(&[1, 2, 3], &[4, 5]);
+        assert!(matches!(heap_pair, InlineBuf::Heap(_)));
+        assert_eq!(&*heap_pair, &[1, 2, 3, 4, 5]);
+
+        let mut ext: InlineBuf<u64, 4> = InlineBuf::from_slice(&[7, 8]);
+        assert!(matches!(ext, InlineBuf::Inline { len: 2, .. }));
+        ext.extend_from_slice(&[9, 10, 11]);
+        assert!(matches!(ext, InlineBuf::Heap(_)));
+        assert_eq!(&*ext, &[7, 8, 9, 10, 11]);
     }
 
     #[test]

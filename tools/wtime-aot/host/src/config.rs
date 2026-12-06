@@ -481,6 +481,10 @@ impl WasmFeatures {
     }
 }
 
+/// Default virtual stack size cap for WebAssembly `stack-switching` continuation fibers
+/// when [`Config::cont_stack_size`] is not explicitly configured.
+const DEFAULT_CONT_STACK_SIZE: usize = 2 << 20;
+
 /// Configuration builder for `Engine`.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -515,6 +519,7 @@ pub struct Config {
     pub(crate) incremental_gc_mark_slice_objects: usize,
     pub(crate) max_wasm_stack: usize,
     pub(crate) async_stack_size: usize,
+    pub(crate) cont_stack_size: Option<usize>,
     pub(crate) memory_reservation: u64,
     pub(crate) memory_guard_size: u64,
     pub(crate) allocation_strategy: InstanceAllocationStrategy,
@@ -573,6 +578,7 @@ impl Config {
             incremental_gc_mark_slice_objects: 256,
             max_wasm_stack: 32 << 20,
             async_stack_size: 64 << 20,
+            cont_stack_size: None,
             memory_reservation: 1 << 32,
             memory_guard_size: 32 << 20,
             allocation_strategy: InstanceAllocationStrategy::OnDemand,
@@ -814,6 +820,24 @@ impl Config {
         self
     }
 
+    /// Configures the virtual stack size in bytes for WebAssembly `stack-switching` continuation
+    /// fibers (`cont.new` / `resume` / `suspend` / `switch`), independent of
+    /// [`Self::async_stack_size`].
+    ///
+    /// When unset, defaults to `min(async_stack_size, 2 MiB)` so paused continuations and
+    /// generators do not reserve 64 MiB virtual stacks each. Minimum usable size is clamped to
+    /// `max(64 KiB, 4 * page_size)`.
+    pub fn cont_stack_size(&mut self, bytes: usize) -> &mut Self {
+        self.cont_stack_size = Some(bytes);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn effective_cont_stack_size(&self) -> usize {
+        self.cont_stack_size
+            .unwrap_or_else(|| self.async_stack_size.min(DEFAULT_CONT_STACK_SIZE))
+    }
+
     pub fn memory_reservation(&mut self, bytes: u64) -> &mut Self {
         self.memory_reservation = bytes;
         self
@@ -1003,8 +1027,10 @@ pub(crate) struct EnginePool {
     pub(crate) active_memories: AtomicUsize,
     pub(crate) active_tables: AtomicUsize,
     pub(crate) active_stacks: AtomicUsize,
+    pub(crate) warm_stacks_reserved: AtomicUsize,
     pub(crate) free_memories: Mutex<Vec<PooledMemoryReservation>>,
     pub(crate) free_stacks: Mutex<Vec<crate::fiber::FiberStack>>,
+    pub(crate) free_cont_stacks: Mutex<Vec<crate::fiber::FiberStack>>,
 }
 
 impl EnginePool {
@@ -1022,8 +1048,10 @@ impl EnginePool {
             active_memories: AtomicUsize::new(0),
             active_tables: AtomicUsize::new(0),
             active_stacks: AtomicUsize::new(0),
+            warm_stacks_reserved: AtomicUsize::new(0),
             free_memories: Mutex::new(Vec::new()),
             free_stacks: Mutex::new(Vec::new()),
+            free_cont_stacks: Mutex::new(Vec::new()),
         }
     }
 
@@ -1063,23 +1091,57 @@ impl EnginePool {
         // Otherwise `slot` drops here and calls `munmap`.
     }
 
-    pub(crate) fn pop_warm_stack(&self, usable_bytes: usize) -> Option<crate::fiber::FiberStack> {
-        let mut free = self.free_stacks.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn pop_warm_stack(
+        &self,
+        kind: crate::fiber::FiberStackKind,
+        usable_bytes: usize,
+    ) -> Option<crate::fiber::FiberStack> {
+        let bucket = match kind {
+            crate::fiber::FiberStackKind::Async => &self.free_stacks,
+            crate::fiber::FiberStackKind::Cont => &self.free_cont_stacks,
+        };
+        let mut free = bucket.lock().unwrap_or_else(|e| e.into_inner());
         let pos = free
             .iter()
-            .rposition(|slot| slot.usable_bytes >= usable_bytes)?;
-        Some(free.swap_remove(pos))
+            .rposition(|slot| slot.usable_bytes == usable_bytes)?;
+        let slot = free.swap_remove(pos);
+        drop(free);
+        self.warm_stacks_reserved.fetch_sub(1, Ordering::AcqRel);
+        Some(slot)
     }
 
-    pub(crate) fn push_warm_stack(&self, slot: crate::fiber::FiberStack) {
+    pub(crate) fn try_reserve_warm_stack(&self) -> bool {
         if self.max_unused_warm_slots == 0 {
-            return;
+            return false;
         }
-        let mut free = self.free_stacks.lock().unwrap_or_else(|e| e.into_inner());
-        if free.len() < self.max_unused_warm_slots {
-            free.push(slot);
+        let mut cur = self.warm_stacks_reserved.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_unused_warm_slots {
+                return false;
+            }
+            match self.warm_stacks_reserved.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        // Otherwise `slot` drops here and calls `munmap`.
+    }
+
+    pub(crate) fn push_reserved_warm_stack(
+        &self,
+        kind: crate::fiber::FiberStackKind,
+        slot: crate::fiber::FiberStack,
+    ) {
+        let bucket = match kind {
+            crate::fiber::FiberStackKind::Async => &self.free_stacks,
+            crate::fiber::FiberStackKind::Cont => &self.free_cont_stacks,
+        };
+        let mut free = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        free.push(slot);
     }
 }
 
@@ -1418,6 +1480,11 @@ impl Engine {
         self.inner.config.async_stack_size
     }
 
+    /// Returns the effective virtual stack size in bytes for `stack-switching` continuation fibers.
+    pub fn get_cont_stack_size(&self) -> usize {
+        self.inner.config.effective_cont_stack_size()
+    }
+
     pub(crate) fn validation_features(&self) -> wtime_types::FeatureSet {
         let c = self.config();
         wtime_types::FeatureSet {
@@ -1583,7 +1650,12 @@ impl Engine {
                 .free_stacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .len();
+                .len()
+                + pool
+                    .free_cont_stacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
             PoolingAllocatorMetrics {
                 active_stores: pool.active_stores.load(Ordering::Relaxed),
                 active_instances: pool.active_instances.load(Ordering::Relaxed),
@@ -1596,19 +1668,39 @@ impl Engine {
         })
     }
 
-    /// Acquires a guarded guest fiber stack, enforcing `total_stacks` and reusing warm scrubbed
-    /// stacks when this Engine uses `InstanceAllocationStrategy::Pooling`.
+    /// Acquires a guarded guest async fiber stack (`Config::async_stack_size`), enforcing
+    /// `total_stacks` and reusing warm scrubbed stacks when this Engine uses
+    /// `InstanceAllocationStrategy::Pooling`.
     pub(crate) fn acquire_fiber_stack(&self) -> Result<crate::fiber::PooledFiberStack> {
-        let req_bytes = self.inner.config.async_stack_size;
+        self.acquire_fiber_stack_inner(
+            crate::fiber::FiberStackKind::Async,
+            self.inner.config.async_stack_size,
+        )
+    }
+
+    /// Acquires a guarded `stack-switching` continuation fiber stack (`Config::cont_stack_size`),
+    /// enforcing `total_stacks` and pooling continuation stacks separately from async stacks.
+    pub(crate) fn acquire_cont_fiber_stack(&self) -> Result<crate::fiber::PooledFiberStack> {
+        self.acquire_fiber_stack_inner(
+            crate::fiber::FiberStackKind::Cont,
+            self.inner.config.effective_cont_stack_size(),
+        )
+    }
+
+    fn acquire_fiber_stack_inner(
+        &self,
+        kind: crate::fiber::FiberStackKind,
+        req_bytes: usize,
+    ) -> Result<crate::fiber::PooledFiberStack> {
         let Some(pool) = &self.inner.pool else {
             let stack = crate::fiber::FiberStack::allocate(req_bytes)?;
-            return Ok(crate::fiber::PooledFiberStack::new(stack, None));
+            return Ok(crate::fiber::PooledFiberStack::new(stack, None, kind));
         };
         EnginePool::try_acquire(&pool.active_stacks, pool.max_stacks, "stacks")?;
         let page = crate::memory::host_page_size();
         let min_usable = (64 * 1024).max(page * 4);
         let aligned_req = req_bytes.max(min_usable).saturating_add(page - 1) & !(page - 1);
-        let stack = if let Some(warm) = pool.pop_warm_stack(aligned_req) {
+        let stack = if let Some(warm) = pool.pop_warm_stack(kind, aligned_req) {
             warm
         } else {
             match crate::fiber::FiberStack::allocate(req_bytes) {
@@ -1622,6 +1714,7 @@ impl Engine {
         Ok(crate::fiber::PooledFiberStack::new(
             stack,
             Some(Arc::clone(pool)),
+            kind,
         ))
     }
 

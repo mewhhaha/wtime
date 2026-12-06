@@ -13,15 +13,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use sha2::{Digest, Sha256};
-use wtime_aot::x64::CTX_HEADER_BYTES;
 use wtime_aot::x64::module::{
     GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT,
     GcStorageKind,
 };
 use wtime_aot::x64::store_rt::STORE_ABI_VERSION;
+use wtime_aot::x64::{CTX_HEADER_BYTES, OFF_STORE_INSTANCE_ID};
 
 const SNAPSHOT_WIRE_MAGIC: &[u8; 8] = b"WTSN0001";
-const SNAPSHOT_WIRE_VERSION: u32 = 1;
+const SNAPSHOT_WIRE_VERSION_V1: u32 = 1;
+const SNAPSHOT_WIRE_VERSION_V2: u32 = 2;
 
 fn current_arch_tag() -> u8 {
     match std::env::consts::ARCH {
@@ -148,6 +149,7 @@ struct SnapshotTable {
     traced_words: Vec<u64>,
     traced_gc_indices: Vec<u32>,
     func_entries: Vec<(u32, FuncRefTarget)>,
+    cont_entries: Vec<(u32, u64)>,
 }
 
 struct SnapshotStandaloneGlobal {
@@ -173,8 +175,24 @@ struct SnapshotEphemeron {
     live: bool,
 }
 
+struct SnapshotContStart {
+    cont_cid: u32,
+    func_target: FuncRefTarget,
+    rets_words: u32,
+    bound_words: Vec<u64>,
+    bound_gc_indices: Vec<u32>,
+    bound_func_patches: Vec<(u32, FuncRefTarget)>,
+}
+
+struct SnapshotContSlot {
+    generation: u32,
+    last_cont_cid: u32,
+    start: Option<SnapshotContStart>,
+}
+
 /// Shareable, immutable post-bootstrap snapshot of a `Store`'s compacted GC heap,
-/// module globals, linear memories, tables, passive element buffers, and weak/ephemeron state.
+/// module globals, linear memories, tables, passive element buffers, weak/ephemeron state,
+/// and unstarted stack-switching continuations.
 pub struct StoreSnapshot {
     source_old_base: u64,
     /// Owning `EngineInner::id` for trusted in-memory snapshots (`None` when decoded from wire bytes).
@@ -200,6 +218,8 @@ pub struct StoreSnapshot {
     extern_free: Vec<u32>,
     extern_entries: Vec<(u32, Vec<u8>)>,
     extra_roots: Vec<SnapshotRootWord>,
+    cont_slots: Vec<SnapshotContSlot>,
+    cont_free: Vec<u32>,
 }
 
 /// An initialized instance chain and its snapshot roots, all bound to one new Store.
@@ -288,9 +308,16 @@ impl StoreSnapshot {
                 .map(|m| 12 + m.nonzero_pages.len() * (8 + 4096))
                 .sum::<usize>()
             + 4096;
+        let has_conts =
+            !self.cont_slots.is_empty() || self.tables.iter().any(|t| !t.cont_entries.is_empty());
+        let wire_version = if has_conts {
+            SNAPSHOT_WIRE_VERSION_V2
+        } else {
+            SNAPSHOT_WIRE_VERSION_V1
+        };
         let mut out = Vec::with_capacity(estimated_cap);
         out.extend_from_slice(SNAPSHOT_WIRE_MAGIC);
-        write_u32(&mut out, SNAPSHOT_WIRE_VERSION);
+        write_u32(&mut out, wire_version);
         write_u32(&mut out, STORE_ABI_VERSION);
         out.push(current_arch_tag());
 
@@ -336,6 +363,13 @@ impl StoreSnapshot {
             for &(idx, target) in &tbl.func_entries {
                 write_u32(&mut out, idx);
                 write_func_target(&mut out, target);
+            }
+            if wire_version >= SNAPSHOT_WIRE_VERSION_V2 {
+                write_u32(&mut out, tbl.cont_entries.len() as u32);
+                for &(idx, handle) in &tbl.cont_entries {
+                    write_u32(&mut out, idx);
+                    write_u64(&mut out, handle);
+                }
             }
         }
 
@@ -392,6 +426,31 @@ impl StoreSnapshot {
             write_root_word(&mut out, rw);
         }
 
+        if wire_version >= SNAPSHOT_WIRE_VERSION_V2 {
+            write_u32(&mut out, self.cont_slots.len() as u32);
+            for sc in &self.cont_slots {
+                write_u32(&mut out, sc.generation);
+                write_u32(&mut out, sc.last_cont_cid);
+                match &sc.start {
+                    None => out.push(0),
+                    Some(start) => {
+                        out.push(1);
+                        write_u32(&mut out, start.cont_cid);
+                        write_func_target(&mut out, start.func_target);
+                        write_u32(&mut out, start.rets_words);
+                        write_u64_slice(&mut out, &start.bound_words);
+                        write_u32_slice(&mut out, &start.bound_gc_indices);
+                        write_u32(&mut out, start.bound_func_patches.len() as u32);
+                        for &(wi, target) in &start.bound_func_patches {
+                            write_u32(&mut out, wi);
+                            write_func_target(&mut out, target);
+                        }
+                    }
+                }
+            }
+            write_u32_slice(&mut out, &self.cont_free);
+        }
+
         let digest = Sha256::digest(&out);
         out.extend_from_slice(&digest);
         out
@@ -416,7 +475,7 @@ impl StoreSnapshot {
             return Err(Error::msg("invalid StoreSnapshot magic"));
         }
         let version = r.read_u32()?;
-        if version != SNAPSHOT_WIRE_VERSION {
+        if version != SNAPSHOT_WIRE_VERSION_V1 && version != SNAPSHOT_WIRE_VERSION_V2 {
             return Err(Error::msg(format!(
                 "unsupported StoreSnapshot wire version {version}"
             )));
@@ -498,6 +557,18 @@ impl StoreSnapshot {
                 let target = r.read_func_target()?;
                 func_entries.push((idx, target));
             }
+            let cont_entries = if version >= SNAPSHOT_WIRE_VERSION_V2 {
+                let ce_len = r.read_count(12)?;
+                let mut entries = Vec::with_capacity(ce_len);
+                for _ in 0..ce_len {
+                    let idx = r.read_u32()?;
+                    let handle = r.read_u64()?;
+                    entries.push((idx, handle));
+                }
+                entries
+            } else {
+                Vec::new()
+            };
             tables.push(SnapshotTable {
                 cur_len,
                 is_traced,
@@ -505,6 +576,7 @@ impl StoreSnapshot {
                 traced_words,
                 traced_gc_indices,
                 func_entries,
+                cont_entries,
             });
         }
 
@@ -589,6 +661,54 @@ impl StoreSnapshot {
             extra_roots.push(r.read_root_word()?);
         }
 
+        let (cont_slots, cont_free) = if version >= SNAPSHOT_WIRE_VERSION_V2 {
+            let cs_len = r.read_count(9)?;
+            let mut slots = Vec::with_capacity(cs_len);
+            for _ in 0..cs_len {
+                let generation = r.read_u32()?;
+                let last_cont_cid = r.read_u32()?;
+                let start = match r.read_u8()? {
+                    0 => None,
+                    1 => {
+                        let cont_cid = r.read_u32()?;
+                        let func_target = r.read_func_target()?;
+                        let rets_words = r.read_u32()?;
+                        let bound_words = r.read_u64_vec()?;
+                        let bound_gc_indices = r.read_u32_vec()?;
+                        let bf_len = r.read_count(9)?;
+                        let mut bound_func_patches = Vec::with_capacity(bf_len);
+                        for _ in 0..bf_len {
+                            let wi = r.read_u32()?;
+                            let target = r.read_func_target()?;
+                            bound_func_patches.push((wi, target));
+                        }
+                        Some(SnapshotContStart {
+                            cont_cid,
+                            func_target,
+                            rets_words,
+                            bound_words,
+                            bound_gc_indices,
+                            bound_func_patches,
+                        })
+                    }
+                    other => {
+                        return Err(Error::msg(format!(
+                            "StoreSnapshot invalid continuation slot tag {other}"
+                        )));
+                    }
+                };
+                slots.push(SnapshotContSlot {
+                    generation,
+                    last_cont_cid,
+                    start,
+                });
+            }
+            let free = r.read_u32_vec()?;
+            (slots, free)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         if !r.is_empty() {
             return Err(Error::msg("StoreSnapshot has unexpected trailing bytes"));
         }
@@ -617,6 +737,8 @@ impl StoreSnapshot {
             extern_free,
             extern_entries,
             extra_roots,
+            cont_slots,
+            cont_free,
         };
         snap.validate_internal_invariants()?;
         Ok(snap)
@@ -699,10 +821,14 @@ impl StoreSnapshot {
             if table.is_traced {
                 if table.traced_words.len() != table.cur_len as usize
                     || !table.func_entries.is_empty()
+                    || !table.cont_entries.is_empty()
                 {
                     return Err(invalid());
                 }
-            } else if !table.traced_words.is_empty() || !table.traced_gc_indices.is_empty() {
+            } else if !table.traced_words.is_empty()
+                || !table.traced_gc_indices.is_empty()
+                || (!table.func_entries.is_empty() && !table.cont_entries.is_empty())
+            {
                 return Err(invalid());
             }
             check_offsets(
@@ -719,6 +845,11 @@ impl StoreSnapshot {
             check_offsets(
                 &table.func_entries,
                 |&(idx, _)| idx < table.cur_len,
+                |&(idx, _)| idx,
+            )?;
+            check_offsets(
+                &table.cont_entries,
+                |&(idx, handle)| idx < table.cur_len && handle != 0,
                 |&(idx, _)| idx,
             )?;
         }
@@ -760,6 +891,35 @@ impl StoreSnapshot {
         }
         check_free_slots(self.extern_arena_len as usize, &self.extern_free, |idx| {
             extern_live.contains(&(idx as u32))
+        })?;
+        for sc in &self.cont_slots {
+            if sc.generation == 0 {
+                return Err(invalid());
+            }
+            if let Some(ref start) = sc.start {
+                if start.cont_cid != sc.last_cont_cid {
+                    return Err(invalid());
+                }
+                check_offsets(
+                    &start.bound_gc_indices,
+                    |&wi| {
+                        start
+                            .bound_words
+                            .get(wi as usize)
+                            .copied()
+                            .is_some_and(heap_word)
+                    },
+                    |&wi| wi,
+                )?;
+                check_offsets(
+                    &start.bound_func_patches,
+                    |&(wi, _)| (wi as usize) < start.bound_words.len(),
+                    |&(wi, _)| wi,
+                )?;
+            }
+        }
+        check_free_slots(self.cont_slots.len(), &self.cont_free, |idx| {
+            self.cont_slots[idx].start.is_some() || self.cont_slots[idx].generation == u32::MAX
         })?;
         Ok(())
     }
@@ -1155,6 +1315,53 @@ impl FuncRefClassifier {
             "StoreSnapshot encountered unrecognized StoreFuncRef pointer {ptr:#x}"
         )))
     }
+
+    fn classify_by_value(&self, store: &StoreInner, fr: &StoreFuncRef) -> Result<FuncRefTarget> {
+        if fr.host_func_id != u32::MAX {
+            let hf_idx = fr.host_func_id as usize;
+            let Some(hf) = store.host_funcs.get(hf_idx) else {
+                return Err(Error::msg(format!(
+                    "StoreSnapshot encountered out-of-bounds host function id {}",
+                    fr.host_func_id
+                )));
+            };
+            if hf.func_ref.canon_type_id == fr.canon_type_id {
+                return Ok(FuncRefTarget::Host(fr.host_func_id));
+            }
+            return Err(Error::msg(
+                "StoreSnapshot continuation host function signature mismatch",
+            ));
+        }
+        if fr.ctx_ptr.is_null() {
+            return Err(Error::msg(
+                "StoreSnapshot encountered null ctx_ptr in continuation function reference",
+            ));
+        }
+        let inst_idx = unsafe {
+            *(fr.ctx_ptr
+                .offset(OFF_STORE_INSTANCE_ID as isize)
+                .cast::<u64>())
+        } as usize;
+        let Some(inst) = store.instances.get(inst_idx) else {
+            return Err(Error::msg(format!(
+                "StoreSnapshot continuation instance id {inst_idx} out of bounds"
+            )));
+        };
+        for (def_idx, dfr) in inst._def_func_refs.iter().enumerate() {
+            if dfr.code_ptr == fr.code_ptr
+                && dfr.ctx_ptr == fr.ctx_ptr
+                && dfr.canon_type_id == fr.canon_type_id
+            {
+                return Ok(FuncRefTarget::Defined {
+                    inst_idx: inst_idx as u32,
+                    def_idx: def_idx as u32,
+                });
+            }
+        }
+        Err(Error::msg(
+            "StoreSnapshot could not match continuation StoreFuncRef to any instance function",
+        ))
+    }
 }
 
 #[inline]
@@ -1343,13 +1550,19 @@ where
     R: RootedRef<EqRef>,
     F: FnMut(&dyn Any) -> Result<Vec<u8>>,
 {
-    if store.conts.has_live_continuations() {
+    if store.conts.has_suspended_fibers() {
         return Err(Error::msg(
-            "cannot capture StoreSnapshot while live stack-switching continuations or suspended fibers exist",
+            "cannot capture StoreSnapshot while live suspended stack-switching continuation fibers exist",
         ));
     }
     let _shared_write_guards =
         crate::memory::SharedMemoryWriteGuards::acquire(&store.shared_memories)?;
+
+    // Sweep any unreachable unstarted continuations before compacting Old Space so dead bound
+    // objects and dead continuation slots are not retained in the snapshot.
+    if store.conts.has_live_continuations() {
+        let _ = crate::gc::reclaim_unreachable_continuations(store);
+    }
 
     // 1. Run a compacting Major GC so ALL live GC objects are packed densely into contiguous
     //    active Old Space (no free-list holes), Nursery is empty, and all unreachable
@@ -1400,6 +1613,7 @@ where
     // 2. Scan the compacted Old Space heap once to precompute flat GC pointer and FuncRef patch lists.
     let mut gc_ref_offsets: Vec<u32> = Vec::new();
     let mut func_ref_patches: Vec<(u32, FuncRefTarget)> = Vec::new();
+    let mut any_contref_seen = store.conts.has_live_continuations();
     let mut cur = old_base;
     while cur < old_end {
         let hdr = unsafe { *(cur as *const u64) };
@@ -1443,8 +1657,22 @@ where
                         GcStorageKind::OtherRef => {
                             let w = unsafe { *(slot_addr as *const u64) };
                             if w != 0 {
-                                let target = classifier.classify(w)?;
-                                func_ref_patches.push(((slot_addr - old_base) as u32, target));
+                                let unpacked = f.wasm_storage.unpacked();
+                                if is_funcref_val_type(store, unpacked) {
+                                    let target = classifier.classify(w)?;
+                                    func_ref_patches.push(((slot_addr - old_base) as u32, target));
+                                } else if crate::cont::is_cont_val_type(&types_snap, unpacked) {
+                                    if !store.conts.is_valid_handle_including_recycled(w) {
+                                        return Err(Error::msg(format!(
+                                            "StoreSnapshot saw invalid ContRef struct field {w:#x}"
+                                        )));
+                                    }
+                                    any_contref_seen = true;
+                                } else {
+                                    return Err(Error::msg(
+                                        "StoreSnapshot does not support live ExnRef GC struct fields",
+                                    ));
+                                }
                             }
                         }
                         _ => {}
@@ -1455,7 +1683,10 @@ where
             GC_HDR_KIND_ARRAY => {
                 let cid = (hdr as u32) >> 3;
                 let len = unsafe { *((cur + 4) as *const u32) } as u64;
-                let CanonComposite::Array { elem, .. } = &types_snap[cid as usize].composite else {
+                let CanonComposite::Array {
+                    elem, wasm_storage, ..
+                } = &types_snap[cid as usize].composite
+                else {
                     return Err(Error::msg("corrupt GC array header during snapshot"));
                 };
                 match *elem {
@@ -1474,12 +1705,28 @@ where
                         }
                     }
                     GcStorageKind::OtherRef => {
+                        let unpacked = wasm_storage.unpacked();
+                        let is_func = is_funcref_val_type(store, unpacked);
+                        let is_cont = crate::cont::is_cont_val_type(&types_snap, unpacked);
                         for i in 0..len {
                             let slot_addr = cur + 8 + i * 8;
                             let w = unsafe { *(slot_addr as *const u64) };
                             if w != 0 {
-                                let target = classifier.classify(w)?;
-                                func_ref_patches.push(((slot_addr - old_base) as u32, target));
+                                if is_func {
+                                    let target = classifier.classify(w)?;
+                                    func_ref_patches.push(((slot_addr - old_base) as u32, target));
+                                } else if is_cont {
+                                    if !store.conts.is_valid_handle_including_recycled(w) {
+                                        return Err(Error::msg(format!(
+                                            "StoreSnapshot saw invalid ContRef array element {w:#x}"
+                                        )));
+                                    }
+                                    any_contref_seen = true;
+                                } else {
+                                    return Err(Error::msg(
+                                        "StoreSnapshot does not support live ExnRef GC array elements",
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1537,6 +1784,15 @@ where
             } else if is_funcref_val_type(store, vt) {
                 if word != 0 {
                     func_global_patches.push((off, classifier.classify(word)?));
+                }
+            } else if crate::cont::is_cont_val_type(&types_snap, vt) {
+                if word != 0 {
+                    if !store.conts.is_valid_handle_including_recycled(word) {
+                        return Err(Error::msg(format!(
+                            "StoreSnapshot saw invalid ContRef global {word:#x}"
+                        )));
+                    }
+                    any_contref_seen = true;
                 }
             } else if is_exnref_val_type(vt) && word != 0 {
                 return Err(Error::msg(
@@ -1629,16 +1885,27 @@ where
                 traced_words: words.to_vec(),
                 traced_gc_indices: gc_indices,
                 func_entries: Vec::new(),
+                cont_entries: Vec::new(),
             });
         } else {
             let wvt = wtime_types::ValType::Ref(tbl.ty.element().to_wasm());
             let is_func = is_funcref_val_type(store, wvt);
+            let is_cont = crate::cont::is_cont_val_type(&types_snap, wvt);
             let is_exn = is_exnref_val_type(wvt);
             let mut func_entries = Vec::new();
+            let mut cont_entries = Vec::new();
             for (idx, &w) in words.iter().enumerate() {
                 if w != 0 {
                     if is_func {
                         func_entries.push((idx as u32, classifier.classify(w)?));
+                    } else if is_cont {
+                        if !store.conts.is_valid_handle_including_recycled(w) {
+                            return Err(Error::msg(format!(
+                                "StoreSnapshot saw invalid ContRef table element {w:#x}"
+                            )));
+                        }
+                        any_contref_seen = true;
+                        cont_entries.push((idx as u32, w));
                     } else if is_exn {
                         return Err(Error::msg(
                             "StoreSnapshot does not support live ExnRef table elements",
@@ -1653,6 +1920,7 @@ where
                 traced_words: Vec::new(),
                 traced_gc_indices: Vec::new(),
                 func_entries,
+                cont_entries,
             });
         }
     }
@@ -1677,6 +1945,14 @@ where
             let wvt = g._ty.content().to_wasm();
             if is_funcref_val_type(store, wvt) && words[0] != 0 {
                 func_target = Some(classifier.classify(words[0])?);
+            } else if crate::cont::is_cont_val_type(&types_snap, wvt) && words[0] != 0 {
+                if !store.conts.is_valid_handle_including_recycled(words[0]) {
+                    return Err(Error::msg(format!(
+                        "StoreSnapshot saw invalid ContRef standalone global {:#x}",
+                        words[0]
+                    )));
+                }
+                any_contref_seen = true;
             } else if is_exnref_val_type(wvt) && words[0] != 0 {
                 return Err(Error::msg(
                     "StoreSnapshot does not support live ExnRef standalone globals",
@@ -1784,6 +2060,108 @@ where
         }
     }
 
+    // 8. Capture unstarted stack-switching continuations (and slot metadata for consumed handles).
+    let (cont_slots, cont_free) = if any_contref_seen {
+        let mut slots = Vec::with_capacity(store.conts.slots().len());
+        for entry in store.conts.slots() {
+            let start = match entry.slot.as_ref() {
+                None => None,
+                Some(slot) => {
+                    let crate::cont::ContBody::Start {
+                        func_ref,
+                        rets_words,
+                    } = &slot.body
+                    else {
+                        return Err(Error::msg(
+                            "cannot capture StoreSnapshot while live suspended stack-switching continuation fibers exist",
+                        ));
+                    };
+                    let func_target = classifier.classify_by_value(store, func_ref)?;
+                    let mut bound_words = slot.bound_words.as_slice().to_vec();
+                    let mut bound_gc_indices = Vec::new();
+                    for &wi in &slot.bound_traced_indices {
+                        let Some(&w) = bound_words.get(wi) else {
+                            return Err(Error::msg(
+                                "StoreSnapshot bound_traced_indices out of bounds",
+                            ));
+                        };
+                        if !is_immediate_traced_word(w) {
+                            if w < old_base || w >= old_end {
+                                return Err(Error::msg(format!(
+                                    "StoreSnapshot saw out-of-heap bound continuation ref {w:#x}"
+                                )));
+                            }
+                            bound_gc_indices.push(wi as u32);
+                        }
+                    }
+                    bound_gc_indices.sort_unstable();
+                    let mut bound_func_patches = Vec::new();
+                    for &wi in &slot.bound_func_indices {
+                        let Some(&w) = bound_words.get(wi) else {
+                            return Err(Error::msg(
+                                "StoreSnapshot bound_func_indices out of bounds",
+                            ));
+                        };
+                        if w != 0 {
+                            let target = classifier.classify(w)?;
+                            bound_words[wi] = 0;
+                            bound_func_patches.push((wi as u32, target));
+                        }
+                    }
+                    bound_func_patches.sort_unstable_by_key(|&(wi, _)| wi);
+                    for &wi in &slot.bound_cont_indices {
+                        let Some(&w) = bound_words.get(wi) else {
+                            return Err(Error::msg(
+                                "StoreSnapshot bound_cont_indices out of bounds",
+                            ));
+                        };
+                        if w != 0 && !store.conts.is_valid_handle_including_recycled(w) {
+                            return Err(Error::msg(format!(
+                                "StoreSnapshot saw invalid bound ContRef {w:#x}"
+                            )));
+                        }
+                    }
+                    for &wi in &slot.bound_exn_indices {
+                        let Some(&w) = bound_words.get(wi) else {
+                            return Err(Error::msg(
+                                "StoreSnapshot bound_exn_indices out of bounds",
+                            ));
+                        };
+                        if w != 0 {
+                            return Err(Error::msg(
+                                "StoreSnapshot does not support live bound ExnRef values in continuations",
+                            ));
+                        }
+                    }
+                    Some(SnapshotContStart {
+                        cont_cid: slot.cont_cid,
+                        func_target,
+                        rets_words: u32::try_from(*rets_words).map_err(|_| {
+                            Error::msg("StoreSnapshot continuation rets_words overflow")
+                        })?,
+                        bound_words,
+                        bound_gc_indices,
+                        bound_func_patches,
+                    })
+                }
+            };
+            slots.push(SnapshotContSlot {
+                generation: entry.generation,
+                last_cont_cid: entry.last_cont_cid,
+                start,
+            });
+        }
+        let free: Vec<u32> = store
+            .conts
+            .free_indices()
+            .iter()
+            .map(|&idx| idx as u32)
+            .collect();
+        (slots, free)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let snap = StoreSnapshot {
         source_old_base: old_base,
         source_engine_id: Some(store.engine.inner.id),
@@ -1808,6 +2186,8 @@ where
         extern_free,
         extern_entries,
         extra_roots: captured_roots,
+        cont_slots,
+        cont_free,
     };
     snap.validate_internal_invariants()?;
     Ok(snap)
@@ -1827,12 +2207,17 @@ struct SnapshotValidator<'a> {
     snap: &'a StoreSnapshot,
     store: &'a StoreInner,
     types: &'a [CanonTypeInfo],
+    remap: Option<&'a [u32]>,
     objects: Vec<HeapObject>,
     extern_live: HashSet<u32>,
 }
 
 impl<'a> SnapshotValidator<'a> {
-    fn new(store: &'a StoreInner, snap: &'a StoreSnapshot, remap: Option<&[u32]>) -> Result<Self> {
+    fn new(
+        store: &'a StoreInner,
+        snap: &'a StoreSnapshot,
+        remap: Option<&'a [u32]>,
+    ) -> Result<Self> {
         let types = &store.types_snapshot;
         let mut objects = Vec::new();
         let mut cards = Vec::new();
@@ -1892,9 +2277,20 @@ impl<'a> SnapshotValidator<'a> {
             snap,
             store,
             types,
+            remap,
             objects,
             extern_live: snap.extern_entries.iter().map(|&(idx, _)| idx).collect(),
         })
+    }
+
+    fn remap_cid(&self, src_cid: u32) -> Option<u32> {
+        match self.remap {
+            Some(map) => map
+                .get(src_cid as usize)
+                .copied()
+                .filter(|&v| v != u32::MAX),
+            None => Some(src_cid),
+        }
     }
 
     fn object_at(&self, off: u64) -> Result<&HeapObject> {
@@ -1913,6 +2309,7 @@ impl<'a> SnapshotValidator<'a> {
     ) -> Result<WR> {
         let family = heap_family(self.types, expected.heap);
         let is_extern = matches!(family, Some(WH::Extern | WH::NoExtern));
+        let is_cont = matches!(family, Some(WH::Cont | WH::NoCont));
         let heap = if let Some(target) = func {
             if gc_reloc {
                 return Err(Error::msg(
@@ -1931,7 +2328,53 @@ impl<'a> SnapshotValidator<'a> {
                 Some(WH::Extern | WH::NoExtern) => WH::NoExtern,
                 Some(WH::Func | WH::NoFunc) => WH::NoFunc,
                 Some(WH::Exn | WH::NoExn) => WH::NoExn,
+                Some(WH::Cont | WH::NoCont) => WH::NoCont,
                 _ => WH::None,
+            }
+        } else if is_cont {
+            if expected.heap == WH::NoCont {
+                return Err(Error::msg(
+                    "StoreSnapshot non-null ContRef in NoCont reference slot",
+                ));
+            }
+            let (idx, gen_id) = crate::cont::ContArena::decode_handle(word)
+                .ok_or_else(|| Error::msg("StoreSnapshot invalid ContRef handle encoding"))?;
+            let entry = self
+                .snap
+                .cont_slots
+                .get(idx)
+                .filter(|e| gen_id <= e.generation)
+                .ok_or_else(|| Error::msg("StoreSnapshot ContRef points outside arena"))?;
+            if entry.generation == gen_id {
+                if let Some(ref start) = entry.start {
+                    let dst_cid = self.remap_cid(start.cont_cid).ok_or_else(|| {
+                        Error::msg("StoreSnapshot invalid ContRef canonical type")
+                    })?;
+                    if !matches!(
+                        self.types.get(dst_cid as usize).map(|info| &info.composite),
+                        Some(CanonComposite::Cont { .. })
+                    ) {
+                        return Err(Error::msg(
+                            "StoreSnapshot ContRef canonical type is not a continuation type",
+                        ));
+                    }
+                    WH::ExactDefined(TypeIdx(dst_cid))
+                } else if let Some(dst_cid) = self.remap_cid(entry.last_cont_cid).filter(|&cid| {
+                    matches!(
+                        self.types.get(cid as usize).map(|info| &info.composite),
+                        Some(CanonComposite::Cont { .. })
+                    )
+                }) {
+                    WH::ExactDefined(TypeIdx(dst_cid))
+                } else {
+                    // Permanently consumed handle whose original type was dynamically interned:
+                    // `entry.slot` is `None` and future allocations strictly bump `generation`.
+                    expected.heap
+                }
+            } else {
+                // Permanently consumed handle from an earlier generation (`gen_id < entry.generation`):
+                // can never match any live or future slot and always traps `ContinuationAlreadyConsumed`.
+                expected.heap
             }
         } else if I31::from_abi_word(word).is_some() {
             WH::I31
@@ -2128,7 +2571,10 @@ impl<'a> SnapshotValidator<'a> {
                 for &(_, target) in &saved.func_entries {
                     self.check_ref(0, false, Some(target), ty)?;
                 }
-                if saved.func_entries.len() != saved.cur_len as usize {
+                for &(_, handle) in &saved.cont_entries {
+                    self.check_ref(handle, false, None, ty)?;
+                }
+                if saved.func_entries.len() + saved.cont_entries.len() != saved.cur_len as usize {
                     self.check_ref(0, false, None, ty)?;
                 }
             }
@@ -2149,6 +2595,90 @@ impl<'a> SnapshotValidator<'a> {
             } else if saved.is_gc_ptr || saved.func_target.is_some() {
                 return Err(Error::msg(
                     "StoreSnapshot scalar global has a reference relocation",
+                ));
+            }
+        }
+        self.check_conts()?;
+        Ok(())
+    }
+
+    fn check_conts(&self) -> Result<()> {
+        let val_type_matches = |sub: WV, sup: WV| match (sub, sup) {
+            (WV::Ref(a), WV::Ref(b)) => ref_type_matches(self.types, a, b),
+            (a, b) => a == b,
+        };
+        for sc in &self.snap.cont_slots {
+            let Some(ref start) = sc.start else {
+                continue;
+            };
+            let dst_fr = resolve_func_ref(self.store, start.func_target)?;
+            let dst_cont_cid = self.remap_cid(start.cont_cid).ok_or_else(|| {
+                Error::msg("StoreSnapshot continuation canonical type remap failed")
+            })?;
+            let dst_cont_fcid = crate::cont::cont_func_cid(self.types, dst_cont_cid)
+                .ok_or_else(|| Error::msg("StoreSnapshot continuation type is not a ContType"))?;
+            let (orig_params, orig_results) =
+                crate::cont::func_params_results(self.types, dst_fr.canon_type_id).ok_or_else(
+                    || Error::msg("StoreSnapshot continuation target is not a FuncType"),
+                )?;
+            let (rem_params, rem_results) =
+                crate::cont::func_params_results(self.types, dst_cont_fcid).ok_or_else(|| {
+                    Error::msg("StoreSnapshot continuation inner function type invalid")
+                })?;
+            if start.rets_words as usize != crate::cont::val_types_words(orig_results)
+                || rem_params.len() > orig_params.len()
+                || orig_results.len() != rem_results.len()
+            {
+                return Err(Error::msg(
+                    "StoreSnapshot continuation signature mismatch against target function",
+                ));
+            }
+            let bound_len = orig_params.len() - rem_params.len();
+            let bound_params = &orig_params[..bound_len];
+            if start.bound_words.len() != crate::cont::val_types_words(bound_params) {
+                return Err(Error::msg(
+                    "StoreSnapshot continuation bound_words length mismatch",
+                ));
+            }
+            for (&rem_p, &orig_p) in rem_params.iter().zip(&orig_params[bound_len..]) {
+                if !val_type_matches(rem_p, orig_p) {
+                    return Err(Error::msg(
+                        "StoreSnapshot continuation remaining parameter subtyping mismatch",
+                    ));
+                }
+            }
+            for (&orig_r, &rem_r) in orig_results.iter().zip(rem_results.iter()) {
+                if !val_type_matches(orig_r, rem_r) {
+                    return Err(Error::msg(
+                        "StoreSnapshot continuation result subtyping mismatch",
+                    ));
+                }
+            }
+            let mut gc_set: HashSet<usize> = start
+                .bound_gc_indices
+                .iter()
+                .map(|&wi| wi as usize)
+                .collect();
+            let mut func_map: HashMap<usize, FuncRefTarget> = start
+                .bound_func_patches
+                .iter()
+                .map(|&(wi, target)| (wi as usize, target))
+                .collect();
+            let mut wi = 0usize;
+            for &vt in bound_params {
+                if let WV::Ref(rt) = vt {
+                    self.check_ref(
+                        start.bound_words[wi],
+                        gc_set.remove(&wi),
+                        func_map.remove(&wi),
+                        rt,
+                    )?;
+                }
+                wi += crate::cont::val_type_words(vt);
+            }
+            if !gc_set.is_empty() || !func_map.is_empty() {
+                return Err(Error::msg(
+                    "StoreSnapshot continuation bound relocation does not name a reference slot",
                 ));
             }
         }
@@ -2239,9 +2769,9 @@ where
             "cannot restore StoreSnapshot during Wasm execution",
         ));
     }
-    if store.conts.has_live_continuations() {
+    if store.conts.has_suspended_fibers() {
         return Err(Error::msg(
-            "cannot restore StoreSnapshot while live stack-switching continuations or suspended fibers exist",
+            "cannot restore StoreSnapshot while live suspended stack-switching continuation fibers exist",
         ));
     }
     let pristine = init == crate::instance::InstanceInitialization::Restore;
@@ -2436,6 +2966,40 @@ where
     for g in &snap.standalone_globals {
         if let Some(target) = g.func_target {
             resolve_func_ref(store, target)?;
+        }
+    }
+    for sc in &snap.cont_slots {
+        if let Some(ref start) = sc.start {
+            let dst_fr = resolve_func_ref(store, start.func_target)?;
+            for &(_, target) in &start.bound_func_patches {
+                resolve_func_ref(store, target)?;
+            }
+            let dst_cont_cid = match cid_remap.as_deref() {
+                Some(table) => table
+                    .get(start.cont_cid as usize)
+                    .copied()
+                    .filter(|&v| v != u32::MAX)
+                    .ok_or_else(|| {
+                        Error::msg("StoreSnapshot continuation canonical type remap failed")
+                    })?,
+                None => start.cont_cid,
+            };
+            let dst_cont_fcid = crate::cont::cont_func_cid(&store.types_snapshot, dst_cont_cid)
+                .ok_or_else(|| Error::msg("StoreSnapshot continuation type is not a ContType"))?;
+            let (orig_params, _) =
+                crate::cont::func_params_results(&store.types_snapshot, dst_fr.canon_type_id)
+                    .ok_or_else(|| {
+                        Error::msg("StoreSnapshot continuation target is not a FuncType")
+                    })?;
+            let (rem_params, _) =
+                crate::cont::func_params_results(&store.types_snapshot, dst_cont_fcid).ok_or_else(
+                    || Error::msg("StoreSnapshot continuation inner function type invalid"),
+                )?;
+            if rem_params.len() > orig_params.len() {
+                return Err(Error::msg(
+                    "StoreSnapshot continuation parameter count exceeds target function",
+                ));
+            }
         }
     }
 
@@ -2695,6 +3259,9 @@ where
                     .unwrap() as *const StoreFuncRef as u64;
                 tbl.storage[idx as usize] = resolved;
             }
+            for &(idx, handle) in &saved.cont_entries {
+                tbl.storage[idx as usize] = handle;
+            }
         }
         tbl.desc.cur_len = saved.cur_len;
         tbl.may_have_young = false;
@@ -2829,6 +3396,82 @@ where
     store.gc.snapshot_ephemeron_generations = restore_ctx.ephemerons;
     let old_extern_arena = std::mem::replace(&mut store.gc.extern_arena, extern_arena);
     store.gc.extern_free.clone_from(&snap.extern_free);
+    let mut restored_cont_slots = Vec::with_capacity(snap.cont_slots.len());
+    for sc in &snap.cont_slots {
+        let mapped_last_cid = match cid_remap.as_deref() {
+            Some(table) => table
+                .get(sc.last_cont_cid as usize)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .unwrap_or(u32::MAX),
+            None => sc.last_cont_cid,
+        };
+        let slot = sc.start.as_ref().map(|start| {
+            let mapped_cont_cid = match cid_remap.as_deref() {
+                Some(table) => table[start.cont_cid as usize],
+                None => start.cont_cid,
+            };
+            let dst_fr = *resolve_func_ref(store, start.func_target).unwrap();
+            let mut bound_words = crate::cont::WordBuf::from_slice(&start.bound_words);
+            if delta != 0 {
+                for &wi in &start.bound_gc_indices {
+                    let slot_word = &mut bound_words[wi as usize];
+                    *slot_word = slot_word.wrapping_add(delta);
+                }
+            }
+            for &(wi, target) in &start.bound_func_patches {
+                let resolved =
+                    resolve_func_ref(store, target).unwrap() as *const StoreFuncRef as u64;
+                bound_words[wi as usize] = resolved;
+            }
+            let dst_cont_fcid =
+                crate::cont::cont_func_cid(&store.types_snapshot, mapped_cont_cid).unwrap();
+            let (orig_params, _) =
+                crate::cont::func_params_results(&store.types_snapshot, dst_fr.canon_type_id)
+                    .unwrap();
+            let (rem_params, _) =
+                crate::cont::func_params_results(&store.types_snapshot, dst_cont_fcid).unwrap();
+            let bound_len = orig_params.len() - rem_params.len();
+            let mut bound_traced_indices = Vec::new();
+            let mut bound_cont_indices = Vec::new();
+            let mut bound_func_indices = Vec::new();
+            let mut bound_exn_indices = Vec::new();
+            let mut rel_word = 0usize;
+            for &vt in &orig_params[..bound_len] {
+                if crate::cont::is_traced_val_type(&store.types_snapshot, vt) {
+                    bound_traced_indices.push(rel_word);
+                } else if crate::cont::is_cont_val_type(&store.types_snapshot, vt) {
+                    bound_cont_indices.push(rel_word);
+                } else if crate::cont::is_func_val_type(&store.types_snapshot, vt) {
+                    bound_func_indices.push(rel_word);
+                } else if crate::cont::is_exn_val_type(vt) {
+                    bound_exn_indices.push(rel_word);
+                }
+                rel_word += crate::cont::val_type_words(vt);
+            }
+            crate::cont::ContSlot {
+                cont_cid: mapped_cont_cid,
+                bound_words,
+                bound_traced_indices,
+                bound_cont_indices,
+                bound_func_indices,
+                bound_exn_indices,
+                body: crate::cont::ContBody::Start {
+                    func_ref: dst_fr,
+                    rets_words: start.rets_words as usize,
+                },
+            }
+        });
+        restored_cont_slots.push(crate::cont::ContSlotEntry {
+            generation: sc.generation,
+            last_cont_cid: mapped_last_cid,
+            slot,
+        });
+    }
+    let restored_cont_free: Vec<usize> = snap.cont_free.iter().map(|&idx| idx as usize).collect();
+    store
+        .conts
+        .replace_from_snapshot(restored_cont_slots, restored_cont_free);
     store.gc.exn_objects.clear();
     store.gc.exn_by_ptr.clear();
     store.state.exn_active_ptr = 0;

@@ -2366,3 +2366,894 @@ fn cross_module_gc_caller_into_cont_only_module_preserves_gc_roots_and_externref
         }
     }
 }
+
+// =========================================================================
+// 19. StoreSnapshot serialization of unstarted continuations & contref refs
+// =========================================================================
+
+#[test]
+fn snapshot_preserves_unstarted_continuations_with_bound_refs_and_cross_engine_wire() {
+    use wtime_aot_host::{ExternRef, StoreSnapshot};
+
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (import "env" "read_ext" (func $read_ext (param externref) (result i32)))
+
+          (type $box (struct (field (mut i32))))
+          (type $f_helper (func (param i32) (result i32)))
+          (type $f_inner (func (param i32) (result i32)))
+          (type $c_inner (cont $f_inner))
+          (type $f_full (func (param i32 i64 v128 (ref $box) (ref $f_helper) externref (ref $c_inner) i32) (result i32)))
+          (type $c_full (cont $f_full))
+          (type $f_bound (func (param i32) (result i32)))
+          (type $c_bound (cont $f_bound))
+          (type $holder (struct (field (mut (ref null $c_bound)))))
+          (type $cont_arr (array (mut (ref null $c_bound))))
+          (type $f_gen (func (result i32)))
+          (type $c_gen (cont $f_gen))
+          (type $f_gen_res (func (param i32) (result i32)))
+          (type $c_gen_res (cont $f_gen_res))
+
+          (tag $yield (param i32) (result i32))
+
+          (global $g_gen (mut (ref null $c_gen)) (ref.null $c_gen))
+          (global $g_bound (mut (ref null $c_bound)) (ref.null $c_bound))
+          (global $g_consumed (mut (ref null $c_gen)) (ref.null $c_gen))
+          (global $g_suspended (mut (ref null $c_gen_res)) (ref.null $c_gen_res))
+          (global $g_holder (mut (ref null $holder)) (ref.null $holder))
+          (global $g_arr (mut (ref null $cont_arr)) (ref.null $cont_arr))
+          (global $g_box (mut (ref null $box)) (ref.null $box))
+          (table $t_cont 2 (ref null $c_bound))
+
+          (elem declare func $helper $inner_fn $full_fn $gen_fn)
+
+          (func $helper (type $f_helper) (param $x i32) (result i32)
+            (i32.mul (local.get $x) (i32.const 3))
+          )
+
+          (func $inner_fn (type $f_inner) (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 7))
+          )
+
+          (func $full_fn (type $f_full)
+            (param $a i32)
+            (param $b i64)
+            (param $v v128)
+            (param $bx (ref $box))
+            (param $fn (ref $f_helper))
+            (param $ext externref)
+            (param $inner (ref $c_inner))
+            (param $tail i32)
+            (result i32)
+            (local $acc i32)
+            (local.set $acc (local.get $a))
+            (local.set $acc (i32.add (local.get $acc) (i32.wrap_i64 (local.get $b))))
+            (local.set $acc (i32.add (local.get $acc) (i32x4.extract_lane 0 (local.get $v))))
+            (local.set $acc (i32.add (local.get $acc) (i32x4.extract_lane 3 (local.get $v))))
+            (local.set $acc (i32.add (local.get $acc) (struct.get $box 0 (local.get $bx))))
+            (local.set $acc (i32.add (local.get $acc) (call_ref $f_helper (i32.const 5) (local.get $fn))))
+            (local.set $acc (i32.add (local.get $acc) (call $read_ext (local.get $ext))))
+            (local.set $acc (i32.add (local.get $acc) (resume $c_inner (local.get $tail) (local.get $inner))))
+            (local.get $acc)
+          )
+
+          (func $gen_fn (type $f_gen) (result i32)
+            (local $r i32)
+            (local.set $r (suspend $yield (i32.const 11)))
+            (i32.add (local.get $r) (i32.const 100))
+          )
+
+          (func $make_bound (param $tag i32) (param $ext externref) (result (ref $c_bound))
+            (local $bx (ref $box))
+            (local $inner (ref $c_inner))
+            (local.set $bx (struct.new $box (local.get $tag)))
+            (local.set $inner (cont.new $c_inner (ref.func $inner_fn)))
+            (cont.bind $c_full $c_bound
+              (i32.const 10)
+              (i64.const 20)
+              (v128.const i32x4 3 0 0 4)
+              (local.get $bx)
+              (ref.func $helper)
+              (local.get $ext)
+              (local.get $inner)
+              (cont.new $c_full (ref.func $full_fn)))
+          )
+
+          (func (export "setup") (param $ext externref)
+            (local $k_tmp (ref $c_gen))
+            (local $k_res (ref $c_gen_res))
+            ;; 1. Unstarted cont.new in global
+            (global.set $g_gen (cont.new $c_gen (ref.func $gen_fn)))
+            ;; 2. Bound continuations in global, table, GC struct, GC array
+            (global.set $g_bound (call $make_bound (i32.const 100) (local.get $ext)))
+            (table.set $t_cont (i32.const 1) (call $make_bound (i32.const 200) (local.get $ext)))
+            (global.set $g_holder (struct.new $holder (call $make_bound (i32.const 300) (local.get $ext))))
+            (global.set $g_arr (array.new $cont_arr (call $make_bound (i32.const 400) (local.get $ext)) (i32.const 1)))
+            ;; 3. Create & consume a continuation cleanly, leaving the consumed handle in $g_consumed
+            (local.set $k_tmp (cont.new $c_gen (ref.func $gen_fn)))
+            (global.set $g_consumed (local.get $k_tmp))
+            (block $done
+              (block $on_y (result i32 (ref $c_gen_res))
+                (drop (resume $c_gen (on $yield $on_y) (local.get $k_tmp)))
+                (br $done)
+              )
+              (local.set $k_res)
+              (drop)
+              (drop (resume $c_gen_res (i32.const 0) (local.get $k_res)))
+            )
+            ;; 4. Create an unreachable unstarted continuation (swept during capture)
+            (drop (cont.new $c_gen (ref.func $gen_fn)))
+            ;; 5. Mutable GC box for per-Store isolation verification
+            (global.set $g_box (struct.new $box (i32.const 1)))
+          )
+
+          (func (export "bump_box") (param i32) (result i32)
+            (local $bx (ref null $box))
+            (local.set $bx (global.get $g_box))
+            (struct.set $box 0 (local.get $bx)
+              (i32.add (struct.get $box 0 (local.get $bx)) (local.get 0)))
+            (struct.get $box 0 (local.get $bx))
+          )
+
+          (func (export "run_all") (param $tail i32) (result i32)
+            (local $sum i32)
+            (local $k_gen (ref null $c_gen))
+            (local $k_res (ref null $c_gen_res))
+            (local $k_bound (ref null $c_bound))
+            (local $yielded i32)
+            ;; Resume $g_gen (suspends 11, resumed with 22 -> returns 122)
+            (local.set $k_gen (global.get $g_gen))
+            (global.set $g_gen (ref.null $c_gen))
+            (block $after_gen
+              (block $on_y (result i32 (ref $c_gen_res))
+                (local.set $sum (resume $c_gen (on $yield $on_y) (local.get $k_gen)))
+                (br $after_gen)
+              )
+              (local.set $k_res)
+              (local.set $yielded)
+              (local.set $sum (resume $c_gen_res (i32.mul (local.get $yielded) (i32.const 2)) (local.get $k_res)))
+            )
+
+            ;; Resume global bound cont
+            (local.set $k_bound (global.get $g_bound))
+            (global.set $g_bound (ref.null $c_bound))
+            (local.set $sum (i32.add (local.get $sum) (resume $c_bound (local.get $tail) (local.get $k_bound))))
+
+            ;; Resume table bound cont
+            (local.set $k_bound (table.get $t_cont (i32.const 1)))
+            (table.set $t_cont (i32.const 1) (ref.null $c_bound))
+            (local.set $sum (i32.add (local.get $sum) (resume $c_bound (local.get $tail) (local.get $k_bound))))
+
+            ;; Resume GC struct bound cont
+            (local.set $k_bound (struct.get $holder 0 (global.get $g_holder)))
+            (struct.set $holder 0 (global.get $g_holder) (ref.null $c_bound))
+            (local.set $sum (i32.add (local.get $sum) (resume $c_bound (local.get $tail) (local.get $k_bound))))
+
+            ;; Resume GC array bound cont
+            (local.set $k_bound (array.get $cont_arr (global.get $g_arr) (i32.const 0)))
+            (array.set $cont_arr (global.get $g_arr) (i32.const 0) (ref.null $c_bound))
+            (local.set $sum (i32.add (local.get $sum) (resume $c_bound (local.get $tail) (local.get $k_bound))))
+
+            (local.get $sum)
+          )
+
+          (func (export "resume_consumed") (result i32)
+            (resume $c_gen (global.get $g_consumed))
+          )
+
+          (func (export "park_suspended") (result i32)
+            (block $on_y (result i32 (ref $c_gen_res))
+              (return (resume $c_gen (on $yield $on_y) (cont.new $c_gen (ref.func $gen_fn))))
+            )
+            (global.set $g_suspended)
+            (drop)
+            (i32.const 1)
+          )
+        )
+        "#,
+    )
+    .expect("parse clean wat");
+
+    let build_linker = |engine: &Engine| {
+        let mut linker = Linker::new(engine);
+        linker
+            .func_wrap(
+                "env",
+                "read_ext",
+                |caller: wtime_aot_host::Caller<'_, ()>, ext: Option<Rooted<ExternRef>>| -> i32 {
+                    let r = ext.expect("non-null externref");
+                    *r.data(&caller)
+                        .expect("valid externref")
+                        .expect("host payload")
+                        .downcast_ref::<i32>()
+                        .expect("i32 payload")
+                },
+            )
+            .unwrap();
+        linker
+    };
+
+    let encode_ext = |any: &dyn std::any::Any| -> wtime_aot_host::Result<Vec<u8>> {
+        let v = any
+            .downcast_ref::<i32>()
+            .ok_or_else(|| wtime_aot_host::Error::msg("expected i32"))?;
+        Ok(v.to_le_bytes().to_vec())
+    };
+    let decode_ext = |_ctx: &wtime_aot_host::SnapshotRestoreContext,
+                      bytes: &[u8]|
+     -> wtime_aot_host::Result<Box<dyn std::any::Any + Send + Sync>> {
+        let arr: [u8; 4] = bytes
+            .try_into()
+            .map_err(|_| wtime_aot_host::Error::msg("bad i32 bytes"))?;
+        Ok(Box::new(i32::from_le_bytes(arr)))
+    };
+
+    // Expected sum for `run_all(tail)`:
+    // gen_fn: 11 * 2 + 100 = 122
+    // Each make_bound(tag, ext=50): 10 + 20 + 3 + 4 + tag + (5*3=15) + 50 + (tail+7) = 109 + tag + tail
+    // Tags: 100 + 200 + 300 + 400 = 1000
+    // Total: 122 + 4 * 109 + 1000 + 4 * tail = 1558 + 4 * tail
+    let expected = |tail: i32| 1558 + 4 * tail;
+
+    let engine1 = default_engine(OptLevel::Speed);
+    let mod1 = Module::new(&engine1, &wasm).expect("compile engine1");
+    let linker1 = build_linker(&engine1);
+
+    let mut src = Store::new(&engine1, ());
+    let src_inst = linker1.instantiate(&mut src, &mod1).expect("inst src");
+    {
+        let mut scope = RootScope::new(&mut src);
+        let ext = ExternRef::new(&mut scope, 50i32).unwrap();
+        let setup = src_inst.get_func(&mut scope, "setup").unwrap();
+        setup
+            .call(&mut scope, &[Val::ExternRef(Some(ext))], &mut [])
+            .unwrap();
+    }
+
+    // Capture snapshot with unstarted continuations (must succeed!).
+    let snap = src
+        .capture_snapshot_with_externs::<Rooted<EqRef>, _>(&[], encode_ext)
+        .expect("capture_snapshot must succeed with unstarted ContBody::Start continuations");
+
+    // 1. Restore into TWO independent Stores on the same Engine & verify isolation + re-restore!
+    let mut dst_a = Store::new(&engine1, ());
+    let inst_a = linker1.instantiate(&mut dst_a, &mod1).unwrap();
+    dst_a
+        .restore_snapshot_with_externs(&snap, decode_ext)
+        .expect("restore dst_a");
+
+    let mut dst_b = Store::new(&engine1, ());
+    let inst_b = linker1.instantiate(&mut dst_b, &mod1).unwrap();
+    dst_b
+        .restore_snapshot_with_externs(&snap, decode_ext)
+        .expect("restore dst_b");
+
+    assert_eq!(
+        inst_a
+            .get_typed_func::<i32, i32>(&mut dst_a, "bump_box")
+            .unwrap()
+            .call(&mut dst_a, 9)
+            .unwrap(),
+        10
+    );
+    assert_eq!(
+        inst_b
+            .get_typed_func::<i32, i32>(&mut dst_b, "bump_box")
+            .unwrap()
+            .call(&mut dst_b, 1)
+            .unwrap(),
+        2
+    );
+
+    // Trigger GC before resuming in `dst_a` to confirm restored bound GC/extern/cont indices trace!
+    dst_a.gc(None).unwrap();
+    assert_eq!(
+        inst_a
+            .get_typed_func::<i32, i32>(&mut dst_a, "run_all")
+            .unwrap()
+            .call(&mut dst_a, 10)
+            .unwrap(),
+        expected(10)
+    );
+    assert_eq!(
+        inst_b
+            .get_typed_func::<i32, i32>(&mut dst_b, "run_all")
+            .unwrap()
+            .call(&mut dst_b, 20)
+            .unwrap(),
+        expected(20)
+    );
+
+    // Consumed continuation handle preserved across snapshot still traps ContinuationAlreadyConsumed.
+    let consumed_err = inst_a
+        .get_typed_func::<(), i32>(&mut dst_a, "resume_consumed")
+        .unwrap()
+        .call(&mut dst_a, ())
+        .unwrap_err();
+    assert_eq!(
+        consumed_err.downcast_ref::<Trap>(),
+        Some(&Trap::ContinuationAlreadyConsumed)
+    );
+
+    // Re-restoring over a Store that STILL holds unstarted continuations (zero suspended fibers)
+    // succeeds cleanly!
+    dst_a
+        .restore_snapshot_with_externs(&snap, decode_ext)
+        .expect("restore over unstarted conts (1)");
+    dst_a
+        .restore_snapshot_with_externs(&snap, decode_ext)
+        .expect("restore over unstarted conts (2)");
+    assert_eq!(
+        inst_a
+            .get_typed_func::<i32, i32>(&mut dst_a, "run_all")
+            .unwrap()
+            .call(&mut dst_a, 30)
+            .unwrap(),
+        expected(30)
+    );
+
+    // 2. Wire round-trip (`to_bytes` -> `from_bytes`) into a BRAND-NEW Engine with shifted canonical
+    //    type IDs (`cid_remap` active + full `SnapshotValidator::check_conts`!).
+    let wire = snap.to_bytes();
+    let wire_snap = StoreSnapshot::from_bytes(&wire).expect("decode v2 snapshot wire bytes");
+
+    let engine2 = default_engine(OptLevel::Speed);
+    // Register extra unrelated types on `engine2` FIRST so every canonical type ID differs from `engine1`!
+    let _shift_ty1 = wtime_aot_host::FuncType::new(&engine2, [wtime_aot_host::ValType::I64], []);
+    let _shift_ty2 = wtime_aot_host::FuncType::new(
+        &engine2,
+        [wtime_aot_host::ValType::F64],
+        [wtime_aot_host::ValType::I32],
+    );
+    let mod2 = Module::new(&engine2, &wasm).expect("compile engine2");
+    let linker2 = build_linker(&engine2);
+    let mut dst_wire = Store::new(&engine2, ());
+    let inst_wire = linker2.instantiate(&mut dst_wire, &mod2).unwrap();
+    dst_wire
+        .restore_snapshot_with_externs(&wire_snap, decode_ext)
+        .expect("cross-Engine wire restore with cid_remap and unstarted continuations");
+
+    dst_wire.gc(None).unwrap();
+    assert_eq!(
+        inst_wire
+            .get_typed_func::<i32, i32>(&mut dst_wire, "run_all")
+            .unwrap()
+            .call(&mut dst_wire, 5)
+            .unwrap(),
+        expected(5)
+    );
+    let wire_consumed_err = inst_wire
+        .get_typed_func::<(), i32>(&mut dst_wire, "resume_consumed")
+        .unwrap()
+        .call(&mut dst_wire, ())
+        .unwrap_err();
+    assert_eq!(
+        wire_consumed_err.downcast_ref::<Trap>(),
+        Some(&Trap::ContinuationAlreadyConsumed)
+    );
+
+    // 3. Suspended mid-execution fiber MUST STILL be rejected by both capture_snapshot and restore_snapshot.
+    assert_eq!(
+        inst_wire
+            .get_typed_func::<(), i32>(&mut dst_wire, "park_suspended")
+            .unwrap()
+            .call(&mut dst_wire, ())
+            .unwrap(),
+        1
+    );
+    assert!(
+        dst_wire
+            .capture_snapshot_with_externs::<Rooted<EqRef>, _>(&[], encode_ext)
+            .is_err(),
+        "capture_snapshot must still reject live suspended fibers"
+    );
+    assert!(
+        dst_wire
+            .restore_snapshot_with_externs(&wire_snap, decode_ext)
+            .is_err(),
+        "restore_snapshot must still reject destination Store with live suspended fibers"
+    );
+}
+
+// =========================================================================
+// 20. Inline buffer heap-spill (>16 words, >8 handlers) & compact cont stack
+// =========================================================================
+
+#[test]
+fn cont_inline_buf_overflow_large_signature_and_many_handlers() {
+    // 20 i64 parameters (> 16 inline words!), 18 i64 results (> 16 inline words!),
+    // and 10 suspend handlers (> 8 inline handlers!).
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_big (func
+            (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
+                   i64 i64 i64 i64 i64 i64 i64 i64 i64 i64)
+            (result i64 i64 i64 i64 i64 i64 i64 i64 i64
+                    i64 i64 i64 i64 i64 i64 i64 i64 i64)))
+          (type $c_big (cont $f_big))
+          (type $f_tail (func (param i64 i64)
+            (result i64 i64 i64 i64 i64 i64 i64 i64 i64
+                    i64 i64 i64 i64 i64 i64 i64 i64 i64)))
+          (type $c_tail (cont $f_tail))
+          (type $f_res (func
+            (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
+                   i64 i64 i64 i64 i64 i64 i64 i64)
+            (result i64 i64 i64 i64 i64 i64 i64 i64 i64
+                    i64 i64 i64 i64 i64 i64 i64 i64 i64)))
+          (type $c_res (cont $f_res))
+
+          (tag $t0 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t1 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t2 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t3 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t4 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t5 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t6 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t7 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t8 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+          (tag $t9 (param i64) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64))
+
+          (elem declare func $worker)
+
+          (func $worker (type $f_big)
+            (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64) (param $p4 i64)
+            (param $p5 i64) (param $p6 i64) (param $p7 i64) (param $p8 i64) (param $p9 i64)
+            (param $p10 i64) (param $p11 i64) (param $p12 i64) (param $p13 i64) (param $p14 i64)
+            (param $p15 i64) (param $p16 i64) (param $p17 i64) (param $p18 i64) (param $p19 i64)
+            (result i64 i64 i64 i64 i64 i64 i64 i64 i64
+                    i64 i64 i64 i64 i64 i64 i64 i64 i64)
+            (local $sum i64)
+            (local.set $sum
+              (i64.add (local.get $p0)
+              (i64.add (local.get $p1)
+              (i64.add (local.get $p2)
+              (i64.add (local.get $p3)
+              (i64.add (local.get $p4)
+              (i64.add (local.get $p5)
+              (i64.add (local.get $p6)
+              (i64.add (local.get $p7)
+              (i64.add (local.get $p8)
+              (i64.add (local.get $p9)
+              (i64.add (local.get $p10)
+              (i64.add (local.get $p11)
+              (i64.add (local.get $p12)
+              (i64.add (local.get $p13)
+              (i64.add (local.get $p14)
+              (i64.add (local.get $p15)
+              (i64.add (local.get $p16)
+              (i64.add (local.get $p17)
+              (i64.add (local.get $p18) (local.get $p19)))))))))))))))))))))
+            ;; Suspend on the 10th handler tag ($t9), receiving 18 i64 values (> 16 inline words)
+            ;; and returning them directly as the 18 i64 results (> 16 inline words)!
+            (suspend $t9 (local.get $sum))
+          )
+
+          (func (export "run_big") (result i64)
+            (local $k (ref $c_tail))
+            (local $k_res (ref $c_res))
+            (local $y i64)
+            (local $r0 i64) (local $r1 i64) (local $r2 i64) (local $r3 i64) (local $r4 i64) (local $r5 i64)
+            (local $r6 i64) (local $r7 i64) (local $r8 i64) (local $r9 i64) (local $r10 i64) (local $r11 i64)
+            (local $r12 i64) (local $r13 i64) (local $r14 i64) (local $r15 i64) (local $r16 i64) (local $r17 i64)
+            ;; Bind 18 i64 args (> 16 inline words!) with cont.bind
+            (local.set $k
+              (cont.bind $c_big $c_tail
+                (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+                (i64.const 6) (i64.const 7) (i64.const 8) (i64.const 9) (i64.const 10)
+                (i64.const 11) (i64.const 12) (i64.const 13) (i64.const 14) (i64.const 15)
+                (i64.const 16) (i64.const 17) (i64.const 18)
+                (cont.new $c_big (ref.func $worker))))
+            (block $h9 (result i64 (ref $c_res))
+              (block $h8 (result i64 (ref $c_res))
+                (block $h7 (result i64 (ref $c_res))
+                  (block $h6 (result i64 (ref $c_res))
+                    (block $h5 (result i64 (ref $c_res))
+                      (block $h4 (result i64 (ref $c_res))
+                        (block $h3 (result i64 (ref $c_res))
+                          (block $h2 (result i64 (ref $c_res))
+                            (block $h1 (result i64 (ref $c_res))
+                              (block $h0 (result i64 (ref $c_res))
+                                (resume $c_tail
+                                  (on $t0 $h0) (on $t1 $h1) (on $t2 $h2) (on $t3 $h3) (on $t4 $h4)
+                                  (on $t5 $h5) (on $t6 $h6) (on $t7 $h7) (on $t8 $h8) (on $t9 $h9)
+                                  (i64.const 19) (i64.const 20)
+                                  (local.get $k))
+                                (unreachable)
+                              )
+                              (unreachable)
+                            )
+                            (unreachable)
+                          )
+                          (unreachable)
+                        )
+                        (unreachable)
+                      )
+                      (unreachable)
+                    )
+                    (unreachable)
+                  )
+                  (unreachable)
+                )
+                (unreachable)
+              )
+              (unreachable)
+            )
+            ;; Caught $t9: stack = [sum(1..=20)=210, k_res]
+            (local.set $k_res)
+            (local.set $y)
+            ;; Resume with 18 distinct i64 values (> 16 inline words)
+            (resume $c_res
+              (local.get $y) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+              (i64.const 6) (i64.const 7) (i64.const 8) (i64.const 9) (i64.const 10) (i64.const 11)
+              (i64.const 12) (i64.const 13) (i64.const 14) (i64.const 15) (i64.const 16) (i64.const 17)
+              (local.get $k_res))
+            (local.set $r17) (local.set $r16) (local.set $r15) (local.set $r14) (local.set $r13) (local.set $r12)
+            (local.set $r11) (local.set $r10) (local.set $r9) (local.set $r8) (local.set $r7) (local.set $r6)
+            (local.set $r5) (local.set $r4) (local.set $r3) (local.set $r2) (local.set $r1) (local.set $r0)
+            (i64.add (local.get $r0)
+            (i64.add (local.get $r1)
+            (i64.add (local.get $r2)
+            (i64.add (local.get $r3)
+            (i64.add (local.get $r4)
+            (i64.add (local.get $r5)
+            (i64.add (local.get $r6)
+            (i64.add (local.get $r7)
+            (i64.add (local.get $r8)
+            (i64.add (local.get $r9)
+            (i64.add (local.get $r10)
+            (i64.add (local.get $r11)
+            (i64.add (local.get $r12)
+            (i64.add (local.get $r13)
+            (i64.add (local.get $r14)
+            (i64.add (local.get $r15)
+            (i64.add (local.get $r16) (local.get $r17))))))))))))))))))
+          )
+        )
+        "#,
+    )
+    .expect("parse big wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile big");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let run_big = inst
+        .get_typed_func::<(), i64>(&mut store, "run_big")
+        .unwrap();
+    // sum(1..=20) = 210, plus sum(1..=17) = 153 => 363
+    assert_eq!(run_big.call(&mut store, ()).unwrap(), 210 + 153);
+}
+
+#[test]
+fn cont_stack_size_high_frequency_yield_loop_reuses_compact_pooled_stack() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_gen (func (param i32) (result i32)))
+          (type $c_gen (cont $f_gen))
+          (tag $yield (param i32) (result i32))
+          (elem declare func $gen)
+
+          (func $gen (type $f_gen) (param $n i32) (result i32)
+            (local $i i32)
+            (local $acc i32)
+            (loop $lp
+              (if (i32.lt_s (local.get $i) (local.get $n))
+                (then
+                  (local.set $acc (i32.add (local.get $acc) (suspend $yield (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp)
+                )
+              )
+            )
+            (local.get $acc)
+          )
+
+          (func (export "drive") (param $n i32) (result i32)
+            (local $k (ref null $c_gen))
+            (local $v i32)
+            (local $send i32)
+            (local.set $k (cont.new $c_gen (ref.func $gen)))
+            (local.set $send (local.get $n))
+            (loop $lp
+              (block $on_y (result i32 (ref $c_gen))
+                (return (resume $c_gen (on $yield $on_y) (local.get $send) (local.get $k)))
+              )
+              (local.set $k)
+              (local.set $v)
+              (local.set $send (i32.add (local.get $v) (i32.const 1)))
+              (br $lp)
+            )
+            (unreachable)
+          )
+        )
+        "#,
+    )
+    .expect("parse yield loop wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg
+        .total_stacks(4)
+        .max_unused_warm_slots(4)
+        .async_stack_keep_resident(64 * 1024);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .async_stack_size(16 << 20)
+        .cont_stack_size(64 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+    assert_eq!(engine.get_async_stack_size(), 16 << 20);
+    assert_eq!(engine.get_cont_stack_size(), 64 * 1024);
+
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let drive = inst
+        .get_typed_func::<i32, i32>(&mut store, "drive")
+        .unwrap();
+
+    // 1,000 yield/resume round-trips exercising the zero-alloc inline fast path & cached suspend cid!
+    let n = 1000;
+    let expected = n * (n + 1) / 2;
+    assert_eq!(drive.call(&mut store, n).unwrap(), expected);
+    assert_eq!(drive.call(&mut store, n).unwrap(), expected);
+    let metrics = engine.pooling_allocator_metrics().unwrap();
+    assert_eq!(metrics.stacks(), 0);
+    assert_eq!(metrics.warm_stack_slots(), 1);
+}
+
+#[test]
+fn snapshot_wire_rejects_forged_future_generation_or_mismatched_contref() {
+    use sha2::{Digest, Sha256};
+    use wtime_aot_host::StoreSnapshot;
+
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $fa (func (result i32)))
+          (type $ca (cont $fa))
+          (type $fb (func (param i64) (result i64)))
+          (type $cb (cont $fb))
+          (global $ga (mut (ref null $ca)) (ref.null $ca))
+          (global $gb (mut (ref null $cb)) (ref.null $cb))
+          (elem declare func $fn_a $fn_b)
+          (func $fn_a (type $fa) (result i32) (i32.const 1))
+          (func $fn_b (type $fb) (param i64) (result i64) (local.get 0))
+          (func (export "init")
+            (global.set $ga (cont.new $ca (ref.func $fn_a)))
+            (global.set $gb (cont.new $cb (ref.func $fn_b)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut src = Store::new(&engine, ());
+    let src_inst = Linker::new(&engine).instantiate(&mut src, &module).unwrap();
+    src_inst
+        .get_typed_func::<(), ()>(&mut src, "init")
+        .unwrap()
+        .call(&mut src, ())
+        .unwrap();
+
+    let valid_wire = src
+        .capture_snapshot::<Rooted<EqRef>>(&[])
+        .unwrap()
+        .to_bytes();
+    let handle_a = ((1u64 << 32) | 1u64).to_le_bytes();
+    let handle_b = ((1u64 << 32) | 2u64).to_le_bytes();
+    let future_a = ((2u64 << 32) | 1u64).to_le_bytes();
+
+    // Locate `$ga`'s `handle_a` inside the serialized payload (unique 8-byte pattern).
+    let pos = valid_wire
+        .windows(8)
+        .position(|w| w == handle_a)
+        .expect("locate handle_a in wire snapshot");
+
+    let resign = |buf: &mut [u8]| {
+        let payload_len = buf.len() - 32;
+        let digest = Sha256::digest(&buf[..payload_len]);
+        buf[payload_len..].copy_from_slice(&digest);
+    };
+
+    let mut dst = Store::new(&engine, ());
+    let _dst_inst = Linker::new(&engine).instantiate(&mut dst, &module).unwrap();
+
+    // 1. Tamper `$ga` (expects `$ca`) to hold live handle for `$cb` -> must fail type check!
+    let mut mismatched = valid_wire.clone();
+    mismatched[pos..pos + 8].copy_from_slice(&handle_b);
+    resign(&mut mismatched);
+    let snap_mismatched = StoreSnapshot::from_bytes(&mismatched).unwrap();
+    let err = dst
+        .restore_snapshot(&snap_mismatched)
+        .expect_err("mismatched live ContRef type must be rejected");
+    assert!(
+        err.to_string().contains("mismatch"),
+        "expected type mismatch error, got: {err}"
+    );
+
+    // 2. Tamper `$ga` to hold a future generation (`gen = 2 > entry.generation = 1`) -> must fail!
+    let mut future = valid_wire;
+    future[pos..pos + 8].copy_from_slice(&future_a);
+    resign(&mut future);
+    let snap_future = StoreSnapshot::from_bytes(&future).unwrap();
+    let err = dst
+        .restore_snapshot(&snap_future)
+        .expect_err("forged future-generation ContRef handle must be rejected");
+    assert!(
+        err.to_string().contains("outside arena"),
+        "expected outside-arena error, got: {err}"
+    );
+}
+
+#[test]
+#[ignore = "opt-in release microbenchmark; run with --release -- --ignored --nocapture"]
+fn bench_cont_switch_and_pooled_fanout() {
+    use std::time::Instant;
+
+    let yield_wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_gen (func (param i32) (result i32)))
+          (type $c_gen (cont $f_gen))
+          (tag $yield (param i32) (result i32))
+          (elem declare func $gen)
+
+          (func $gen (type $f_gen) (param $n i32) (result i32)
+            (local $i i32)
+            (local $acc i32)
+            (loop $lp
+              (if (i32.lt_s (local.get $i) (local.get $n))
+                (then
+                  (local.set $acc (i32.add (local.get $acc) (suspend $yield (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp)
+                )
+              )
+            )
+            (local.get $acc)
+          )
+
+          (func (export "drive") (param $n i32) (result i32)
+            (local $k (ref null $c_gen))
+            (local $v i32)
+            (local $send i32)
+            (local.set $k (cont.new $c_gen (ref.func $gen)))
+            (local.set $send (local.get $n))
+            (loop $lp
+              (block $on_y (result i32 (ref $c_gen))
+                (return (resume $c_gen (on $yield $on_y) (local.get $send) (local.get $k)))
+              )
+              (local.set $k)
+              (local.set $v)
+              (local.set $send (i32.add (local.get $v) (i32.const 1)))
+              (br $lp)
+            )
+            (unreachable)
+          )
+        )
+        "#,
+    )
+    .expect("parse yield wat");
+
+    let fanout_wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (tag $pause)
+          (table $parked 5000 (ref null $c0))
+          (elem declare func $worker)
+
+          (func $worker (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 1)
+          )
+
+          (func (export "fanout") (param $n i32) (result i32)
+            (local $i i32)
+            (local $sum i32)
+            (local $k (ref null $c0))
+            ;; Park N simultaneous suspended continuations
+            (loop $park_lp
+              (if (i32.lt_s (local.get $i) (local.get $n))
+                (then
+                  (block $on_p (result (ref $c0))
+                    (drop (resume $c0 (on $pause $on_p) (cont.new $c0 (ref.func $worker))))
+                    (unreachable)
+                  )
+                  (local.set $k)
+                  (table.set $parked (local.get $i) (local.get $k))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $park_lp)
+                )
+              )
+            )
+            ;; Resume all N to completion (releasing N stacks; N-100 overflow warm pool!)
+            (local.set $i (i32.const 0))
+            (loop $res_lp
+              (if (i32.lt_s (local.get $i) (local.get $n))
+                (then
+                  (local.set $k (table.get $parked (local.get $i)))
+                  (table.set $parked (local.get $i) (ref.null $c0))
+                  (local.set $sum (i32.add (local.get $sum) (resume $c0 (local.get $k))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $res_lp)
+                )
+              )
+            )
+            (local.get $sum)
+          )
+        )
+        "#,
+    )
+    .expect("parse fanout wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg
+        .total_stacks(5000)
+        .max_unused_warm_slots(100)
+        .async_stack_keep_resident(64 * 1024);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .cont_stack_size(64 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+
+    // 1. Measure steady-state resume/suspend round-trip latency (200,000 yields).
+    {
+        let module = Module::new(&engine, &yield_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let drive = inst
+            .get_typed_func::<i32, i32>(&mut store, "drive")
+            .unwrap();
+        assert_eq!(drive.call(&mut store, 1_000).unwrap(), 500_500);
+
+        let n = 200_000i32;
+        let t0 = Instant::now();
+        let got = drive.call(&mut store, n).unwrap();
+        let dt = t0.elapsed();
+        let expected = (i64::from(n) * (i64::from(n) + 1) / 2) as i32;
+        assert_eq!(got, expected);
+        let ns_per_rt = dt.as_nanos() as f64 / f64::from(n);
+        eprintln!(
+            "[bench] resume+suspend round-trip ({n} yields): {:.2} ms ({:.1} ns/round-trip)",
+            dt.as_secs_f64() * 1e3,
+            ns_per_rt
+        );
+    }
+
+    // 2. Measure N = 5,000 simultaneous pooled fan-out with keep_resident = 64 KiB,
+    //    max_unused_warm_slots = 100 (4,900 overflow stacks must skip scrub_for_reuse!).
+    {
+        let module = Module::new(&engine, &fanout_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let fanout = inst
+            .get_typed_func::<i32, i32>(&mut store, "fanout")
+            .unwrap();
+        // Warm up the 100 warm slots first.
+        assert_eq!(fanout.call(&mut store, 100).unwrap(), 100);
+        let t0 = Instant::now();
+        assert_eq!(fanout.call(&mut store, 5_000).unwrap(), 5_000);
+        let dt = t0.elapsed();
+        eprintln!(
+            "[bench] N=5000 pooled cont fan-out (64 KiB cont_stack, keep_resident=64 KiB, warm=100): {:.2} ms",
+            dt.as_secs_f64() * 1e3
+        );
+        let metrics = engine.pooling_allocator_metrics().unwrap();
+        assert_eq!(metrics.stacks(), 0);
+        assert_eq!(metrics.warm_stack_slots(), 100);
+    }
+}

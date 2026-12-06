@@ -745,10 +745,13 @@ impl EngineInner {
                 results: results.to_vec(),
             }))
             .ok()?;
-        reg.register_single_final(CompositeType::Cont(wtime_types::ContType {
-            function: TypeIdx(func_cid),
-        }))
-        .ok()
+        let cont_cid = reg
+            .register_single_final(CompositeType::Cont(wtime_types::ContType {
+                function: TypeIdx(func_cid),
+            }))
+            .ok()?;
+        self.publish_types_snapshot(&reg);
+        Some(cont_cid)
     }
 }
 
