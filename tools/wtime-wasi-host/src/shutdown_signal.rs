@@ -700,6 +700,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     use super::*;
