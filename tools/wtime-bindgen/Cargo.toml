@@ -16,3 +16,12 @@ path = "src/main.rs"
 
 [dependencies]
 wtime-component = { path = "../wtime-component" }
+
+[package.metadata.binstall]
+pkg-url = "https://github.com/mewhhaha/wtime/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "https://github.com/mewhhaha/wtime/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"

@@ -21,3 +21,12 @@ wtime-runtime = { path = "../../crates/wtime-runtime" }
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[package.metadata.binstall]
+pkg-url = "https://github.com/mewhhaha/wtime/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "https://github.com/mewhhaha/wtime/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
