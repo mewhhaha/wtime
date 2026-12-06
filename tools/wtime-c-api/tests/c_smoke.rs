@@ -502,22 +502,50 @@ fn build_wasi_p2_hello_component(msg: &str) -> Vec<u8> {
 // C Compiler & Library Location Helpers
 // -----------------------------------------------------------------------------
 
+fn is_msvc_cl(cc: &str) -> bool {
+    Path::new(cc)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cl"))
+}
+
 fn find_c_compiler() -> Option<String> {
     if let Ok(cc) = std::env::var("CC")
         && !cc.trim().is_empty()
     {
         return Some(cc);
     }
-    for candidate in ["cc", "clang", "gcc"] {
-        if Command::new(candidate)
-            .arg("--version")
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        if let Ok(out) = Command::new("clang").arg("-dumpmachine").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("msvc")
+        {
+            return Some("clang".to_owned());
+        }
+        if Command::new("cl")
             .output()
             .is_ok_and(|o| o.status.success())
         {
-            return Some(candidate.to_owned());
+            return Some("cl".to_owned());
         }
+        None
     }
-    None
+    #[cfg(not(all(windows, target_env = "msvc")))]
+    {
+        for candidate in ["cc", "clang", "gcc"] {
+            if Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+        None
+    }
 }
 
 fn require_c_api_tests() -> bool {
@@ -803,23 +831,43 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
     fs::write(&c_src, C_SMOKE_PROGRAM).expect("write smoke.c");
 
     let mut compile = Command::new(&cc);
-    compile
-        .arg("-std=c99")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        .arg("-I")
-        .arg(&include_dir)
-        .arg(&c_src)
-        .arg("-L")
-        .arg(lib_dir)
-        .arg("-lwtime_c_api");
-    #[cfg(unix)]
-    {
-        compile.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
-        compile.arg("-lm");
+    compile.current_dir(tmp.path());
+    if is_msvc_cl(&cc) {
+        compile
+            .arg("/nologo")
+            .arg("/TC")
+            .arg("/W3")
+            .arg("/D_CRT_SECURE_NO_WARNINGS")
+            .arg("/I")
+            .arg(&include_dir)
+            .arg(&c_src)
+            .arg(format!("/Fe:{}", c_bin.display()))
+            .arg("/link")
+            .arg(&lib_path);
+    } else {
+        compile
+            .arg("-std=c99")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror");
+        #[cfg(windows)]
+        compile.arg("-D_CRT_SECURE_NO_WARNINGS");
+        compile.arg("-I").arg(&include_dir).arg(&c_src);
+        #[cfg(windows)]
+        {
+            compile.arg(&lib_path);
+        }
+        #[cfg(unix)]
+        {
+            compile
+                .arg("-L")
+                .arg(lib_dir)
+                .arg("-lwtime_c_api")
+                .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+                .arg("-lm");
+        }
+        compile.arg("-o").arg(&c_bin);
     }
-    compile.arg("-o").arg(&c_bin);
 
     let out = compile.output().expect("invoke C compiler");
     assert!(
@@ -829,12 +877,30 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    #[cfg(windows)]
+    {
+        let dll_src = lib_dir.join("wtime_c_api.dll");
+        if dll_src.is_file() {
+            fs::copy(&dll_src, tmp.path().join("wtime_c_api.dll"))
+                .expect("copy wtime_c_api.dll next to smoke.exe");
+        }
+    }
+
     let mut run = Command::new(&c_bin);
     run.arg(&core_wasm).arg(&p1_wasm).arg(&p2_wasm);
     #[cfg(target_os = "linux")]
     run.env("LD_LIBRARY_PATH", lib_dir);
     #[cfg(target_os = "macos")]
     run.env("DYLD_LIBRARY_PATH", lib_dir);
+    #[cfg(windows)]
+    {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![lib_dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&existing));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            run.env("PATH", joined);
+        }
+    }
 
     let run_out = run.output().expect("execute C99 smoke binary");
     let stdout = String::from_utf8_lossy(&run_out.stdout);

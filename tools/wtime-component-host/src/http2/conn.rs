@@ -149,6 +149,37 @@ impl H2Transport {
         })
     }
 
+    /// Wraps an already-established (or mid-handshake) `rustls::ClientConnection` and `TcpStream`
+    /// into an [`H2Transport`].
+    #[cfg(feature = "tls")]
+    pub fn from_tls_client_connection(
+        stream: TcpStream,
+        conn: rustls::ClientConnection,
+    ) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self::Tls {
+            stream,
+            conn: Box::new(rustls::Connection::Client(conn)),
+            eof: false,
+        })
+    }
+
+    /// Unwraps a client-side TLS [`H2Transport`] back into its underlying `(TcpStream,
+    /// rustls::ClientConnection)` (for example, when ALPN falls back to HTTP/1.1 after handshake).
+    #[cfg(feature = "tls")]
+    pub(crate) fn into_tls_client_connection(
+        self,
+    ) -> Option<(TcpStream, rustls::ClientConnection)> {
+        match self {
+            Self::Tls { stream, conn, .. } => match *conn {
+                rustls::Connection::Client(client) => Some((stream, client)),
+                rustls::Connection::Server(_) => None,
+            },
+            Self::Plain(_) => None,
+        }
+    }
+
     /// Wraps a `TcpStream` as a non-blocking client-side `rustls` TLS transport.
     #[cfg(feature = "tls")]
     pub fn tls_client(
@@ -1151,6 +1182,112 @@ impl H2BodySender {
             guard.eof = true;
         }
         self.driver.notify_activity();
+    }
+
+    /// Non-blocking server-side chunk push helper for cooperative poll loops.
+    ///
+    /// Returns `Ok(None)` when `data` was accepted into the stream's send queue, `Ok(Some(data))`
+    /// when backpressured (with `cx.waker()` registered), or `Err` on stream closure/cancellation.
+    pub(crate) fn try_push_data_or_register(
+        &mut self,
+        cx: &Context<'_>,
+        data: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, H2Error> {
+        if self.finished {
+            return Err(H2Error::stream(
+                self.stream_id,
+                H2ErrorCode::StreamClosed,
+                "cannot send DATA after stream finished",
+            ));
+        }
+        if self.discard_body || data.is_empty() {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+        let accepted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            if guard.eof {
+                return Err(H2Error::stream(
+                    self.stream_id,
+                    H2ErrorCode::StreamClosed,
+                    "cannot send DATA on closed stream",
+                ));
+            }
+            if guard.buffered_bytes < guard.high_water_bytes {
+                guard.buffered_bytes = guard.buffered_bytes.saturating_add(data.len());
+                guard.chunks.push_back(data);
+                None
+            } else {
+                update_waker(&mut guard.producer_waker, cx.waker());
+                Some(data)
+            }
+        };
+        self.driver.notify_activity();
+        Ok(accepted)
+    }
+
+    /// Polls whether all queued bytes on this server stream have been scheduled onto the
+    /// connection transport.
+    pub(crate) fn poll_flushed(&mut self, cx: &Context<'_>) -> Poll<Result<(), H2Error>> {
+        if self.discard_body {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Poll::Ready(Err(err));
+            }
+            return Poll::Ready(Ok(()));
+        }
+        let pending = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Poll::Ready(Err(err));
+            }
+            if guard.buffered_bytes == 0 {
+                false
+            } else {
+                update_waker(&mut guard.producer_waker, cx.waker());
+                true
+            }
+        };
+        if pending {
+            self.driver.notify_activity();
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Synchronously finishes the send half of this stream with optional trailing headers.
+    pub(crate) fn finish_sync(mut self, trailers: Option<Vec<H2Header>>) -> Result<(), H2Error> {
+        if self.finished {
+            return Ok(());
+        }
+        if let Some(ref tr) = trailers {
+            validate_outgoing_trailers(tr)?;
+        }
+        self.finished = true;
+        if self.discard_body {
+            return Ok(());
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = guard.cancelled.clone() {
+                return Err(err);
+            }
+            if let Some(tr) = trailers
+                && !tr.is_empty()
+            {
+                guard.trailers = Some(tr);
+            }
+            guard.eof = true;
+        }
+        self.driver.notify_activity();
+        Ok(())
     }
 }
 
@@ -3966,6 +4103,18 @@ impl H2ClientConn {
             .can_open_stream()
     }
 
+    /// Drives one non-blocking I/O & frame-processing pass so idle pooled connections promptly
+    /// detect peer `GOAWAY`, `SETTINGS` updates, or TCP closure.
+    pub(crate) fn refresh_nonblocking(&self) {
+        let wakers = {
+            let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drive_nonblocking_once()
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
     /// Returns `true` if the underlying transport has closed or errored.
     pub fn is_closed(&self) -> bool {
         self.core.lock().unwrap_or_else(|e| e.into_inner()).closed
@@ -4410,6 +4559,28 @@ impl H2ClientPool {
         let key = H2PoolKey::new(scheme, host, port);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conns.entry(key).or_default().push(conn);
+    }
+
+    /// Returns an existing open healthy [`H2ClientConn`] for `(scheme, host, port)` with spare
+    /// concurrent stream capacity, or `None` if no reusable HTTP/2 connection is currently pooled.
+    pub fn get_existing(&self, scheme: &str, host: &str, port: u16) -> Option<H2ClientConn> {
+        let key = H2PoolKey::new(scheme, host, port);
+        let candidates: Vec<H2ClientConn> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.conns.get(&key).cloned().unwrap_or_default()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        for conn in &candidates {
+            conn.refresh_nonblocking();
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.conns.get_mut(&key) {
+            list.retain(|c| !c.is_closed());
+            return list.iter().find(|c| c.can_open_stream()).cloned();
+        }
+        None
     }
 
     /// Returns an open healthy [`H2ClientConn`] for `(scheme, host, port)` with spare concurrent

@@ -1,24 +1,27 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 //! Unified native AOT WebAssembly runner (`wtime-run`) auto-detecting Core WASI Preview 1
 //! (`_start`, plus `wasi:threads`), Component Model WASI Preview 2 (`wasi:cli/run@0.2.x` &
 //! `wasi:http/incoming-handler@0.2.x`), and Component Model WASI Preview 3 (`wasi:cli/run@0.3.x` &
-//! `wasi:http/handler@0.3.x`) binaries.
+//! `wasi:http/handler@0.3.x`) binaries, plus ahead-of-time `.cwasm` compilation (`wtime-run
+//! compile`) and opt-in precompiled loading (`--allow-precompiled`).
 
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
     Config, Engine, ExternType, InstanceAllocationStrategy, Linker as CoreLinker, Module,
-    PoolingAllocationConfig, SharedMemory, Store,
+    PoolingAllocationConfig, PrecompiledBundle, PrecompiledKind, SharedMemory, Store,
+    detect_precompiled_kind,
 };
 use wtime_component::linker::semver_interfaces_compatible;
 use wtime_component::{DecodedSection, Sort};
@@ -58,6 +61,7 @@ struct CliOptions {
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
+    allow_precompiled: bool,
     module: PathBuf,
     guest_args: Vec<String>,
 }
@@ -77,23 +81,37 @@ struct ServeOptions {
     epoch_ms: Option<u64>,
     shutdown_timeout_ms: u64,
     access_log: bool,
+    enable_http2: bool,
+    allow_precompiled: bool,
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
     component: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CompileOptions {
+    spectre: bool,
+    fuel: bool,
+    epoch: bool,
+    cache_dir: Option<PathBuf>,
+    input: PathBuf,
+    output: PathBuf,
+}
+
 enum ParseAction {
     Run(CliOptions),
     Serve(ServeOptions),
+    Compile(CompileOptions),
     Help,
     Version,
 }
 
 const USAGE: &str = "\
 Usage:
-  wtime-run [OPTIONS] <module.wasm> [-- args...]
-  wtime-run serve [SERVE OPTIONS] <component.wasm>
+  wtime-run [OPTIONS] <module.wasm|artifact.cwasm> [-- args...]
+  wtime-run serve [SERVE OPTIONS] <component.wasm|component.cwasm>
+  wtime-run compile [COMPILE OPTIONS] <input.wasm> -o <output.cwasm>
 
 Run a WebAssembly binary natively via wtime-aot-host with an OS handle-relative
 confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS,
@@ -102,6 +120,7 @@ handle-anchored Win32 on Windows).
 Automatically detects the binary format and WASI version:
   - Core Wasm (\\0asm\\x01\\x00\\x00\\x00)      -> WASI Preview 1 (_start) + auto wasi:threads
   - Component Wasm (\\0asm\\x0d\\x00\\x01\\x00) -> WASI Preview 2 (0.2.x) or Preview 3 (0.3.x)
+  - Precompiled (.cwasm)                -> Requires explicit `--allow-precompiled`
 
 Options:
   --dir HOST[::GUEST]     Preopen HOST directory read/write at GUEST (default: HOST)
@@ -115,6 +134,7 @@ Options:
   --allow-loopback        Allow WASI Preview 2/3 sockets and HTTP strictly to loopback
   --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
   --cache-dir DIR         Hardened on-disk AOT artifact cache directory for fast cold starts
+  --allow-precompiled     Trust and load precompiled native `.cwasm` artifacts
   -h, --help              Print this help message
   -V, --version           Print version information
 
@@ -127,12 +147,21 @@ Serve Options (`wtime-run serve`):
   --epoch-ms N                Per-request epoch preemption timeout in milliseconds
   --shutdown-timeout-ms N     Graceful connection drain timeout in milliseconds (default: 30000)
   --access-log                Emit structured single-line HTTP access logs to stderr
+  --no-http2                  Disable HTTP/2 (ALPN `h2` and plaintext `h2c`); serve HTTP/1.1 only
+  --allow-precompiled         Trust and load precompiled native `.cwasm` component bundles
   --tls-cert PATH             PEM certificate chain for inbound HTTPS termination (`tls`)
   --tls-key PATH              PEM private key for inbound HTTPS termination (`tls`)
   --allow-net                 Allow outbound sockets/HTTP from the HTTP handler component
   --allow-loopback            Allow loopback-only outbound sockets/HTTP from the handler
   --tls-ca-cert PATH          Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
   --cache-dir DIR             Hardened on-disk AOT artifact cache directory for fast cold starts
+
+Compile Options (`wtime-run compile`):
+  -o, --output PATH           Output path for the serialized `.cwasm` native artifact (required)
+  --fuel                      Compile with fuel metering enabled (`Config::consume_fuel(true)`)
+  --epoch, --epoch-ms [N]     Compile with epoch interruption enabled (`Config::epoch_interruption`)
+  --spectre                   Compile with Spectre v1 bounds-clamping and speculation barriers
+  --cache-dir DIR             Hardened on-disk AOT artifact cache directory
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -319,6 +348,8 @@ where
     let mut epoch_ms: Option<u64> = None;
     let mut shutdown_timeout_ms: u64 = DEFAULT_SHUTDOWN_TIMEOUT_MS;
     let mut access_log = false;
+    let mut enable_http2 = true;
+    let mut allow_precompiled = false;
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
     let mut cache_dir: Option<PathBuf> = None;
@@ -464,6 +495,14 @@ where
             access_log = true;
             continue;
         }
+        if arg == OsStr::new("--no-http2") {
+            enable_http2 = false;
+            continue;
+        }
+        if arg == OsStr::new("--allow-precompiled") {
+            allow_precompiled = true;
+            continue;
+        }
         if arg == OsStr::new("--dir") {
             let val = iter
                 .next()
@@ -510,6 +549,10 @@ where
             cache_dir = Some(PathBuf::from(val));
             continue;
         }
+        if arg == OsStr::new("--allow-precompiled") {
+            allow_precompiled = true;
+            continue;
+        }
         if is_option_arg(&arg) {
             return Err(format!("unknown serve option `{}`", arg.to_string_lossy()));
         }
@@ -544,10 +587,132 @@ where
         epoch_ms,
         shutdown_timeout_ms,
         access_log,
+        enable_http2,
+        allow_precompiled,
         net_policy,
         tls_ca_certs,
         cache_dir,
         component,
+    }))
+}
+
+fn parse_compile_args<I>(mut iter: I) -> Result<ParseAction, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut spectre = false;
+    let mut fuel = false;
+    let mut epoch = false;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == OsStr::new("-h") || arg == OsStr::new("--help") {
+            return Ok(ParseAction::Help);
+        }
+        if arg == OsStr::new("-V") || arg == OsStr::new("--version") {
+            return Ok(ParseAction::Version);
+        }
+        if arg == OsStr::new("--spectre") {
+            spectre = true;
+            continue;
+        }
+        if arg == OsStr::new("--fuel") {
+            fuel = true;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--fuel=") {
+            if val.is_empty() {
+                return Err("empty value for --fuel".to_owned());
+            }
+            let val_str = os_to_utf8("--fuel", val.to_os_string())?;
+            let _ = parse_u64_flag("--fuel", &val_str)?;
+            fuel = true;
+            continue;
+        }
+        if arg == OsStr::new("--epoch") {
+            epoch = true;
+            continue;
+        }
+        if arg == OsStr::new("--epoch-ms") {
+            let val_str = parse_separated_value_flag("--epoch-ms", &mut iter)?;
+            let _ = parse_u64_flag("--epoch-ms", &val_str)?;
+            epoch = true;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--epoch-ms=") {
+            if val.is_empty() {
+                return Err("empty value for --epoch-ms".to_owned());
+            }
+            let val_str = os_to_utf8("--epoch-ms", val.to_os_string())?;
+            let _ = parse_u64_flag("--epoch-ms", &val_str)?;
+            epoch = true;
+            continue;
+        }
+        if arg == OsStr::new("--cache-dir") {
+            cache_dir = Some(parse_separated_path_flag("--cache-dir", &mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--cache-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --cache-dir".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg == OsStr::new("-o") || arg == OsStr::new("--output") {
+            let flag = if arg == OsStr::new("-o") {
+                "-o"
+            } else {
+                "--output"
+            };
+            output = Some(parse_separated_path_flag(flag, &mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "-o=") {
+            if val.is_empty() {
+                return Err("empty value for -o".to_owned());
+            }
+            output = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--output=") {
+            if val.is_empty() {
+                return Err("empty value for --output".to_owned());
+            }
+            output = Some(PathBuf::from(val));
+            continue;
+        }
+        if is_option_arg(&arg) {
+            return Err(format!(
+                "unknown compile option `{}`",
+                arg.to_string_lossy()
+            ));
+        }
+        if input.is_some() {
+            return Err(format!(
+                "unexpected extra argument `{}` for compile",
+                arg.to_string_lossy()
+            ));
+        }
+        input = Some(PathBuf::from(arg));
+    }
+
+    let Some(input) = input else {
+        return Err("missing <input.wasm> argument for compile".to_owned());
+    };
+    let Some(output) = output else {
+        return Err("missing required `-o <output.cwasm>` option for compile".to_owned());
+    };
+
+    Ok(ParseAction::Compile(CompileOptions {
+        spectre,
+        fuel,
+        epoch,
+        cache_dir,
+        input,
+        output,
     }))
 }
 
@@ -561,6 +726,10 @@ where
         let _ = iter.next();
         return parse_serve_args(iter);
     }
+    if iter.peek().is_some_and(|a| a == OsStr::new("compile")) {
+        let _ = iter.next();
+        return parse_compile_args(iter);
+    }
 
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
@@ -571,6 +740,7 @@ where
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
     let mut cache_dir: Option<PathBuf> = None;
+    let mut allow_precompiled = false;
     let mut module: Option<PathBuf> = None;
     let mut guest_args = Vec::new();
 
@@ -710,6 +880,10 @@ where
             cache_dir = Some(PathBuf::from(val));
             continue;
         }
+        if arg == OsStr::new("--allow-precompiled") {
+            allow_precompiled = true;
+            continue;
+        }
         if is_option_arg(&arg) {
             return Err(format!("unknown option `{}`", arg.to_string_lossy()));
         }
@@ -730,6 +904,7 @@ where
         net_policy,
         tls_ca_certs,
         cache_dir,
+        allow_precompiled,
         module,
         guest_args,
     }))
@@ -936,18 +1111,284 @@ fn run_core_module_with_threads(
     }
 }
 
-fn run_cli(opts: CliOptions) -> Result<i32, String> {
-    let wasm_bytes = fs::read(&opts.module)
-        .map_err(|e| format!("failed to read `{}`: {e}", opts.module.display()))?;
+enum LoadedPrecompiled {
+    CoreModule(Module),
+    Component(NativeComponent),
+}
+
+fn precompiled_kind_label(kind: PrecompiledKind) -> &'static str {
+    match kind {
+        PrecompiledKind::CoreModule => "Core WebAssembly module",
+        PrecompiledKind::Component => "WebAssembly Component",
+    }
+}
+
+/// Deserializes a precompiled `.cwasm` core module or component bundle after the operator has
+/// explicitly opted in via `--allow-precompiled`.
+#[allow(unsafe_code)]
+fn load_trusted_precompiled(
+    engine: &Engine,
+    kind: PrecompiledKind,
+    bytes: &[u8],
+    path: &Path,
+) -> Result<LoadedPrecompiled, String> {
+    match kind {
+        PrecompiledKind::CoreModule => {
+            // SAFETY: Precompiled `.cwasm` deserialization maps native machine code emitted by
+            // `Module::serialize` into executable memory. Callers reach this function only after
+            // explicit operator opt-in via `--allow-precompiled`, affirming that `path` was
+            // produced by a trusted `wtime-run compile` invocation for this host target and
+            // engine configuration.
+            let module = unsafe { Module::deserialize(engine, bytes) }.map_err(|e| {
+                format!(
+                    "failed to deserialize precompiled module `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            Ok(LoadedPrecompiled::CoreModule(module))
+        }
+        PrecompiledKind::Component => {
+            // SAFETY: Precompiled component bundle deserialization maps native machine code
+            // emitted by `NativeComponent::serialize` into executable memory and verifies the
+            // bundle envelope, SHA-256 checksums, and engine config fingerprint. Callers reach
+            // this function only after explicit operator opt-in via `--allow-precompiled`,
+            // affirming that `path` was produced by a trusted `wtime-run compile` invocation.
+            let bundle = unsafe { PrecompiledBundle::deserialize(engine, bytes) }.map_err(|e| {
+                format!(
+                    "failed to deserialize precompiled component `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            let component =
+                NativeComponent::from_precompiled_bundle(engine, bundle).map_err(|e| {
+                    format!(
+                        "failed to load precompiled component `{}`: {e}",
+                        path.display()
+                    )
+                })?;
+            Ok(LoadedPrecompiled::Component(component))
+        }
+    }
+}
+
+static COMPILE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = COMPILE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!(".wtime-compile-{}-{seq}.tmp", std::process::id());
+    let tmp_path = parent.join(file_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write `{}`: {err}", path.display()));
+    }
+
+    let rename_res = match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if path.exists() => {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path)
+        }
+        Err(err) => Err(err),
+    };
+
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit `{}`: {err}", path.display()));
+    }
+    Ok(())
+}
+
+fn compile_cli(opts: CompileOptions) -> Result<(), String> {
+    let wasm_bytes = fs::read(&opts.input)
+        .map_err(|e| format!("failed to read `{}`: {e}", opts.input.display()))?;
+
+    if let Some(precompiled) = detect_precompiled_kind(&wasm_bytes) {
+        return Err(format!(
+            "`{}` is already a precompiled {} artifact; `wtime-run compile` expects a Core WebAssembly module or Component Model binary",
+            opts.input.display(),
+            precompiled_kind_label(precompiled),
+        ));
+    }
 
     let kind = detect_binary_kind(&wasm_bytes).ok_or_else(|| {
         format!(
             "`{}` is not a recognized Core WebAssembly module or Component Model binary",
-            opts.module.display()
+            opts.input.display()
         )
     })?;
 
     let mut config = Config::new();
+    if opts.spectre {
+        config.spectre_mitigations(true);
+    }
+    if opts.fuel {
+        config.consume_fuel(true);
+    }
+    if opts.epoch {
+        config.epoch_interruption(true);
+    }
+    if let Some(ref dir) = opts.cache_dir {
+        config.artifact_cache_dir(dir);
+    }
+
+    let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
+    let serialized = match kind {
+        BinaryKind::CoreModule => {
+            let module = Module::new(&engine, &wasm_bytes)
+                .map_err(|e| format!("failed to compile `{}`: {e}", opts.input.display()))?;
+            module
+                .serialize()
+                .map_err(|e| format!("failed to serialize `{}`: {e}", opts.input.display()))?
+        }
+        BinaryKind::Component => {
+            let component = NativeComponent::from_binary(&engine, &wasm_bytes)
+                .map_err(|e| format!("failed to compile `{}`: {e}", opts.input.display()))?;
+            component
+                .serialize()
+                .map_err(|e| format!("failed to serialize `{}`: {e}", opts.input.display()))?
+        }
+    };
+
+    write_file_atomically(&opts.output, &serialized)
+}
+
+fn execute_core_module(
+    engine: &Engine,
+    module: &Module,
+    ctx: WasiHostCtx,
+    opts: &CliOptions,
+) -> Result<i32, String> {
+    let has_thread_spawn = module
+        .imports()
+        .any(|i| i.module() == WASI_THREADS_MODULE && i.name() == WASI_THREAD_SPAWN);
+    let has_thread_start = module.exports().any(|e| e.name() == WASI_THREAD_START);
+    let has_shared_memory = module
+        .imports()
+        .any(|i| matches!(i.ty(), ExternType::Memory(m) if m.is_shared()));
+    let enable_threads = has_thread_spawn || (opts.max_threads.is_some() && has_thread_start);
+
+    if enable_threads || has_shared_memory {
+        return run_core_module_with_threads(engine, module, ctx, opts, enable_threads);
+    }
+
+    let mut store = Store::new(engine, ctx);
+    if let Some(fuel) = opts.fuel {
+        store
+            .set_fuel(fuel)
+            .map_err(|e| format!("failed to set fuel: {e}"))?;
+    }
+    let _epoch_guard = if let Some(ms) = opts.epoch_ms {
+        store.set_epoch_deadline(1);
+        Some(EpochTimerGuard::start(engine.clone(), ms))
+    } else {
+        None
+    };
+    let mut linker = CoreLinker::new(engine);
+    add_wasi_p1_to_linker(&mut linker, |ctx: &mut WasiHostCtx| ctx)
+        .map_err(|e| format!("failed to register WASI Preview 1 imports: {e}"))?;
+    let instance = linker
+        .instantiate(&mut store, module)
+        .map_err(|e| format!("failed to instantiate core module: {e:?}"))?;
+    run_wasi_start(&mut store, &instance, |ctx| ctx)
+        .map_err(|e| format!("WASI Preview 1 execution failed: {e:?}"))
+}
+
+fn execute_component_cli(
+    engine: &Engine,
+    component: &NativeComponent,
+    ctx: WasiHostCtx,
+    opts: &CliOptions,
+) -> Result<i32, String> {
+    let mut store = Store::new(engine, ctx);
+    if let Some(fuel) = opts.fuel {
+        store
+            .set_fuel(fuel)
+            .map_err(|e| format!("failed to set fuel: {e}"))?;
+    }
+    let _epoch_guard = if let Some(ms) = opts.epoch_ms {
+        store.set_epoch_deadline(1);
+        Some(EpochTimerGuard::start(engine.clone(), ms))
+    } else {
+        None
+    };
+    let mut linker = NativeComponentLinker::new(engine);
+    let mut wasi_cfg = WasiP2Config::new()
+        .with_net_policy(opts.net_policy.clone())
+        .with_host_terminal_detection(true);
+    for path in &opts.tls_ca_certs {
+        let pem = fs::read(path)
+            .map_err(|e| format!("failed to read --tls-ca-cert `{}`: {e}", path.display()))?;
+        wasi_cfg.allow_tls_root_ca_pem(pem);
+    }
+    let is_p3 = component_exports_interface(component, WASI_P3_CLI_RUN)
+        || (!component_exports_interface(component, WASI_CLI_RUN)
+            && component_imports_p3_wasi(component));
+    if is_p3 {
+        add_wasi_p3_with_config_to_linker(&mut linker, wasi_cfg, |ctx: &mut WasiHostCtx| ctx)
+            .map_err(|e| format!("failed to register WASI Preview 3 imports: {e}"))?;
+        let instance = linker
+            .instantiate(&mut store, component)
+            .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
+        let rt = AsyncComponentRuntime::new();
+        rt.block_on(run_wasi_p3_command_async(&mut store, &instance, |ctx| ctx))
+            .map_err(|e| format!("WASI Preview 3 execution failed: {e:?}"))
+    } else {
+        add_wasi_p2_with_config_to_linker(&mut linker, wasi_cfg, |ctx: &mut WasiHostCtx| ctx)
+            .map_err(|e| format!("failed to register WASI Preview 2 imports: {e}"))?;
+        let instance = linker
+            .instantiate(&mut store, component)
+            .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
+        run_wasi_p2_command(&mut store, &instance, |ctx| ctx)
+            .map_err(|e| format!("WASI Preview 2 execution failed: {e:?}"))
+    }
+}
+
+fn run_cli(opts: CliOptions) -> Result<i32, String> {
+    let wasm_bytes = fs::read(&opts.module)
+        .map_err(|e| format!("failed to read `{}`: {e}", opts.module.display()))?;
+
+    let precompiled_kind = detect_precompiled_kind(&wasm_bytes);
+    if let Some(kind) = precompiled_kind
+        && !opts.allow_precompiled
+    {
+        return Err(format!(
+            "`{}` is a precompiled native {} artifact; executing precompiled `.cwasm` artifacts requires `--allow-precompiled` (only pass this flag for artifacts compiled by a trusted `wtime-run compile` invocation)",
+            opts.module.display(),
+            precompiled_kind_label(kind),
+        ));
+    }
+
+    let binary_kind = if precompiled_kind.is_none() {
+        Some(detect_binary_kind(&wasm_bytes).ok_or_else(|| {
+            format!(
+                "`{}` is not a recognized Core WebAssembly module, Component Model binary, or precompiled `.cwasm` artifact",
+                opts.module.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let mut config = Config::new();
+    if precompiled_kind.is_some() {
+        config.enable_compiler(false);
+    }
     if opts.spectre {
         config.spectre_mitigations(true);
     }
@@ -964,99 +1405,27 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
     let ctx = build_wasi_ctx(&opts)?;
 
-    match kind {
+    if let Some(kind) = precompiled_kind {
+        return match load_trusted_precompiled(&engine, kind, &wasm_bytes, &opts.module)? {
+            LoadedPrecompiled::CoreModule(module) => {
+                execute_core_module(&engine, &module, ctx, &opts)
+            }
+            LoadedPrecompiled::Component(component) => {
+                execute_component_cli(&engine, &component, ctx, &opts)
+            }
+        };
+    }
+
+    match binary_kind.expect("binary_kind present when not precompiled") {
         BinaryKind::CoreModule => {
             let module = Module::new(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
-            let has_thread_spawn = module
-                .imports()
-                .any(|i| i.module() == WASI_THREADS_MODULE && i.name() == WASI_THREAD_SPAWN);
-            let has_thread_start = module.exports().any(|e| e.name() == WASI_THREAD_START);
-            let has_shared_memory = module
-                .imports()
-                .any(|i| matches!(i.ty(), ExternType::Memory(m) if m.is_shared()));
-            let enable_threads =
-                has_thread_spawn || (opts.max_threads.is_some() && has_thread_start);
-
-            if enable_threads || has_shared_memory {
-                return run_core_module_with_threads(&engine, &module, ctx, &opts, enable_threads);
-            }
-
-            let mut store = Store::new(&engine, ctx);
-            if let Some(fuel) = opts.fuel {
-                store
-                    .set_fuel(fuel)
-                    .map_err(|e| format!("failed to set fuel: {e}"))?;
-            }
-            let _epoch_guard = if let Some(ms) = opts.epoch_ms {
-                store.set_epoch_deadline(1);
-                Some(EpochTimerGuard::start(engine.clone(), ms))
-            } else {
-                None
-            };
-            let mut linker = CoreLinker::new(&engine);
-            add_wasi_p1_to_linker(&mut linker, |ctx: &mut WasiHostCtx| ctx)
-                .map_err(|e| format!("failed to register WASI Preview 1 imports: {e}"))?;
-            let instance = linker
-                .instantiate(&mut store, &module)
-                .map_err(|e| format!("failed to instantiate core module: {e:?}"))?;
-            run_wasi_start(&mut store, &instance, |ctx| ctx)
-                .map_err(|e| format!("WASI Preview 1 execution failed: {e:?}"))
+            execute_core_module(&engine, &module, ctx, &opts)
         }
         BinaryKind::Component => {
             let component = NativeComponent::from_binary(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
-            let mut store = Store::new(&engine, ctx);
-            if let Some(fuel) = opts.fuel {
-                store
-                    .set_fuel(fuel)
-                    .map_err(|e| format!("failed to set fuel: {e}"))?;
-            }
-            let _epoch_guard = if let Some(ms) = opts.epoch_ms {
-                store.set_epoch_deadline(1);
-                Some(EpochTimerGuard::start(engine.clone(), ms))
-            } else {
-                None
-            };
-            let mut linker = NativeComponentLinker::new(&engine);
-            let mut wasi_cfg = WasiP2Config::new()
-                .with_net_policy(opts.net_policy)
-                .with_host_terminal_detection(true);
-            for path in &opts.tls_ca_certs {
-                let pem = fs::read(path).map_err(|e| {
-                    format!("failed to read --tls-ca-cert `{}`: {e}", path.display())
-                })?;
-                wasi_cfg.allow_tls_root_ca_pem(pem);
-            }
-            let is_p3 = component_exports_interface(&component, WASI_P3_CLI_RUN)
-                || (!component_exports_interface(&component, WASI_CLI_RUN)
-                    && component_imports_p3_wasi(&component));
-            if is_p3 {
-                add_wasi_p3_with_config_to_linker(
-                    &mut linker,
-                    wasi_cfg,
-                    |ctx: &mut WasiHostCtx| ctx,
-                )
-                .map_err(|e| format!("failed to register WASI Preview 3 imports: {e}"))?;
-                let instance = linker
-                    .instantiate(&mut store, &component)
-                    .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
-                let rt = AsyncComponentRuntime::new();
-                rt.block_on(run_wasi_p3_command_async(&mut store, &instance, |ctx| ctx))
-                    .map_err(|e| format!("WASI Preview 3 execution failed: {e:?}"))
-            } else {
-                add_wasi_p2_with_config_to_linker(
-                    &mut linker,
-                    wasi_cfg,
-                    |ctx: &mut WasiHostCtx| ctx,
-                )
-                .map_err(|e| format!("failed to register WASI Preview 2 imports: {e}"))?;
-                let instance = linker
-                    .instantiate(&mut store, &component)
-                    .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
-                run_wasi_p2_command(&mut store, &instance, |ctx| ctx)
-                    .map_err(|e| format!("WASI Preview 2 execution failed: {e:?}"))
-            }
+            execute_component_cli(&engine, &component, ctx, &opts)
         }
     }
 }
@@ -1150,13 +1519,31 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
 
     let wasm_bytes = fs::read(&opts.component)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
-    if detect_binary_kind(&wasm_bytes) != Some(BinaryKind::Component) {
+    let precompiled_kind = detect_precompiled_kind(&wasm_bytes);
+    if let Some(kind) = precompiled_kind {
+        if kind != PrecompiledKind::Component {
+            return Err(format!(
+                "`{}` is a precompiled Core WebAssembly module; `wtime-run serve` requires a WebAssembly Component Model binary or precompiled component",
+                opts.component.display()
+            ));
+        }
+        if !opts.allow_precompiled {
+            return Err(format!(
+                "`{}` is a precompiled native {} artifact; serving precompiled `.cwasm` artifacts requires `--allow-precompiled` (only pass this flag for artifacts compiled by a trusted `wtime-run compile` invocation)",
+                opts.component.display(),
+                precompiled_kind_label(kind),
+            ));
+        }
+    } else if detect_binary_kind(&wasm_bytes) != Some(BinaryKind::Component) {
         return Err(format!(
             "`{}` is not a WebAssembly Component Model binary",
             opts.component.display()
         ));
     }
     let mut config = Config::new();
+    if precompiled_kind.is_some() {
+        config.enable_compiler(false);
+    }
     if opts.spectre {
         config.spectre_mitigations(true);
     }
@@ -1182,8 +1569,17 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         config.artifact_cache_dir(dir);
     }
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
-    let component = NativeComponent::from_binary(&engine, &wasm_bytes)
-        .map_err(|e| format!("failed to compile `{}`: {e}", opts.component.display()))?;
+    let component = if let Some(kind) = precompiled_kind {
+        match load_trusted_precompiled(&engine, kind, &wasm_bytes, &opts.component)? {
+            LoadedPrecompiled::Component(component) => component,
+            LoadedPrecompiled::CoreModule(_) => {
+                unreachable!("CoreModule rejected before deserialization")
+            }
+        }
+    } else {
+        NativeComponent::from_binary(&engine, &wasm_bytes)
+            .map_err(|e| format!("failed to compile `{}`: {e}", opts.component.display()))?
+    };
 
     let is_p3_http = component_exports_interface(&component, WASI_P3_HTTP_HANDLER);
     let is_p2_http = component_exports_interface(&component, WASI_HTTP_INCOMING_HANDLER);
@@ -1207,8 +1603,13 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         } else {
             "wasi:http@0.2"
         };
+        let proto_label = if opts.enable_http2 {
+            "HTTP/1.1 + HTTP/2"
+        } else {
+            "HTTP/1.1"
+        };
         eprintln!(
-            "wtime-run: serving `{}` ({world_label}) on {scheme}://{local}",
+            "wtime-run: serving `{}` ({world_label}) [{proto_label}] on {scheme}://{local}",
             opts.component.display()
         );
     }
@@ -1260,6 +1661,7 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         wasi_config: wasi_cfg,
         workers: opts.workers,
         tls_server,
+        enable_http2: opts.enable_http2,
         shutdown: Some(shutdown_flag),
         max_fuel: opts.fuel,
         epoch_timeout: opts.epoch_ms.map(Duration::from_millis),
@@ -1301,6 +1703,13 @@ fn main() -> ExitCode {
             }
         },
         Ok(ParseAction::Serve(opts)) => match serve_cli(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("wtime-run: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(ParseAction::Compile(opts)) => match compile_cli(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("wtime-run: {msg}");
@@ -1740,6 +2149,8 @@ mod tests {
             epoch_ms: None,
             shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
             access_log: false,
+            enable_http2: true,
+            allow_precompiled: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1769,6 +2180,8 @@ mod tests {
             epoch_ms: None,
             shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
             access_log: false,
+            enable_http2: true,
+            allow_precompiled: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1795,6 +2208,8 @@ mod tests {
             epoch_ms: None,
             shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
             access_log: false,
+            enable_http2: true,
+            allow_precompiled: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1830,6 +2245,8 @@ mod tests {
             epoch_ms: None,
             shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
             access_log: false,
+            enable_http2: true,
+            allow_precompiled: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1840,5 +2257,79 @@ mod tests {
             bad_pem_err.contains("TLS") || bad_pem_err.contains("PEM"),
             "expected upfront TLS validation error before component read, got: {bad_pem_err}"
         );
+    }
+
+    #[test]
+    fn parses_compile_allow_precompiled_and_no_http2_flags() {
+        let comp = parse_args(s(&[
+            "compile",
+            "--fuel",
+            "--epoch",
+            "--spectre",
+            "--cache-dir",
+            "/tmp/cache",
+            "in.wasm",
+            "-o",
+            "out.cwasm",
+        ]))
+        .unwrap();
+        let ParseAction::Compile(comp_opts) = comp else {
+            panic!("expected Compile");
+        };
+        assert!(comp_opts.fuel);
+        assert!(comp_opts.epoch);
+        assert!(comp_opts.spectre);
+        assert_eq!(comp_opts.cache_dir, Some(PathBuf::from("/tmp/cache")));
+        assert_eq!(comp_opts.input, PathBuf::from("in.wasm"));
+        assert_eq!(comp_opts.output, PathBuf::from("out.cwasm"));
+
+        let comp2 = parse_args(s(&[
+            "compile",
+            "--epoch-ms=250",
+            "--output=out2.cwasm",
+            "app.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Compile(comp2_opts) = comp2 else {
+            panic!("expected Compile");
+        };
+        assert!(!comp2_opts.fuel);
+        assert!(comp2_opts.epoch);
+        assert_eq!(comp2_opts.output, PathBuf::from("out2.cwasm"));
+        assert_eq!(comp2_opts.input, PathBuf::from("app.wasm"));
+
+        assert!(matches!(
+            parse_args(s(&["compile", "--help"])).unwrap(),
+            ParseAction::Help
+        ));
+        assert!(parse_args(s(&["compile", "in.wasm"])).is_err());
+        assert!(parse_args(s(&["compile", "-o", "out.cwasm"])).is_err());
+        assert!(parse_args(s(&["compile", "--unknown", "in.wasm", "-o", "out.cwasm"])).is_err());
+
+        let run_pre = parse_args(s(&["--allow-precompiled", "app.cwasm"])).unwrap();
+        let ParseAction::Run(run_pre_opts) = run_pre else {
+            panic!("expected Run");
+        };
+        assert!(run_pre_opts.allow_precompiled);
+
+        let serve_flags = parse_args(s(&[
+            "serve",
+            "--no-http2",
+            "--allow-precompiled",
+            "handler.cwasm",
+        ]))
+        .unwrap();
+        let ParseAction::Serve(serve_opts) = serve_flags else {
+            panic!("expected Serve");
+        };
+        assert!(!serve_opts.enable_http2);
+        assert!(serve_opts.allow_precompiled);
+
+        let serve_default = parse_args(s(&["serve", "handler.wasm"])).unwrap();
+        let ParseAction::Serve(serve_def_opts) = serve_default else {
+            panic!("expected Serve");
+        };
+        assert!(serve_def_opts.enable_http2);
+        assert!(!serve_def_opts.allow_precompiled);
     }
 }

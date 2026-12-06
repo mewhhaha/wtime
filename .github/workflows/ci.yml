@@ -55,7 +55,7 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2, wasm32-unknown-unknown
       - run: cargo fmt --manifest-path tools/wtime-aot/Cargo.toml -- --check
       - run: cargo fmt --manifest-path tools/wtime-aot/rt/Cargo.toml -- --check
       - run: cargo fmt --manifest-path tools/wtime-aot/host/Cargo.toml -- --check
@@ -102,6 +102,16 @@ jobs:
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
+      - name: Check wtime-c-api rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-c-api/Cargo.toml
+      - name: Run wtime-c-api unit and C99 smoke tests
+        env:
+          WTIME_REQUIRE_C_API_TESTS: "1"
+        run: cargo test --locked --manifest-path tools/wtime-c-api/Cargo.toml
   wtime-aot-host-macos:
     runs-on: macos-15
     steps:
@@ -110,6 +120,7 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo fmt --manifest-path tools/wtime-aot/host/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-aot/host/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path tools/wtime-aot/host/Cargo.toml
@@ -146,6 +157,7 @@ jobs:
           ./target/release/wtime-cli --help >/dev/null
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
+          ./tools/wtime-component-host/target/release/wtime-run compile --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --version >/dev/null
           ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
           ./tools/wtime-bindgen/target/release/wtime-bindgen --version >/dev/null
@@ -179,6 +191,16 @@ jobs:
           cargo clippy --locked --all-targets --features tls --manifest-path tools/wtime-component-host/Cargo.toml -- -D warnings
           cargo doc --locked --no-deps --features tls --manifest-path tools/wtime-component-host/Cargo.toml
           cargo test --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml
+      - name: Check and test wtime-c-api on macOS ARM64
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+          WTIME_REQUIRE_C_API_TESTS: "1"
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
+          cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
+          cargo doc --locked --no-deps --manifest-path tools/wtime-c-api/Cargo.toml
+          cargo test --locked --manifest-path tools/wtime-c-api/Cargo.toml
   wtime-aot-windows:
     runs-on: windows-latest
     steps:
@@ -218,6 +240,13 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --features tls --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo test --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
+      - name: Check wtime-c-api rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-c-api/Cargo.toml
+      - run: cargo test --locked --manifest-path tools/wtime-c-api/Cargo.toml
   core-windows:
     runs-on: windows-latest
     steps:
@@ -226,6 +255,7 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-wasi/Cargo.toml -- -D warnings
@@ -240,6 +270,16 @@ jobs:
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
+      - name: Check wtime-c-api rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-c-api/Cargo.toml
+      - name: Run wtime-c-api unit and C99 smoke tests
+        env:
+          WTIME_REQUIRE_C_API_TESTS: "1"
+        run: cargo test --locked --manifest-path tools/wtime-c-api/Cargo.toml
   wtime-wasi:
     runs-on: ubuntu-24.04
     steps:
@@ -264,6 +304,7 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo fmt --manifest-path tools/wtime-component/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-component/Cargo.toml -- -D warnings
       - name: Check wtime-component rustdoc builds cleanly with -D warnings
@@ -288,6 +329,16 @@ jobs:
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
+      - name: Check wtime-c-api rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-c-api/Cargo.toml
+      - name: Run wtime-c-api unit and C99 smoke tests
+        env:
+          WTIME_REQUIRE_C_API_TESTS: "1"
+        run: cargo test --locked --manifest-path tools/wtime-c-api/Cargo.toml
   wtime-goose:
     runs-on: ubuntu-24.04
     steps:

@@ -42,6 +42,14 @@ use crate::async_rt::{
     AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, TimerRegistration,
     register_current_tcp_listener, register_current_tcp_stream,
 };
+use crate::http2::{
+    H2BodyChunk, H2BodySender, H2BodyStream, H2Config, H2Error, H2ErrorCode, H2Header,
+    H2RequestHead, H2ResponseHead, H2ResponseSender, H2ServerConn, H2ShutdownHandle, H2Transport,
+    is_forbidden_connection_header, is_h2c_preface, is_h2c_preface_prefix, is_valid_h2_header_name,
+    is_valid_h2_header_value,
+};
+#[cfg(feature = "tls")]
+use crate::http2::{H2ClientConn, H2ClientPool, H2ErrorScope, alpn_protocols_with_h2};
 use crate::instance::{NativeComponent, NativeComponentInstance, NativeComponentInstancePre};
 use crate::linker::{NativeComponentLinker, NativeHostCallContext, NativeHostFunc};
 use crate::resource::{NativeResourceDestructor, component_err};
@@ -193,11 +201,11 @@ pub struct HttpRequestMetrics {
     pub status: u16,
     /// End-to-end request processing duration excluding idle Keep-Alive wait time.
     pub duration: Duration,
-    /// Total HTTP/1.x request wire bytes consumed for this request (headers, body, and trailers).
+    /// Total request bytes consumed for this request (headers, body, and trailers).
     pub bytes_in: u64,
-    /// Total HTTP/1.x response wire bytes written for this request (headers, body, and trailers).
+    /// Total response bytes written for this request (headers, body, and trailers).
     pub bytes_out: u64,
-    /// Wire protocol label (e.g., `"HTTP/1.1"` or `"HTTP/1.0"`).
+    /// Wire protocol label (e.g., `"HTTP/2"`, `"HTTP/1.1"`, or `"HTTP/1.0"`).
     pub protocol: &'static str,
     /// Zero-based index of the HTTP worker thread that processed this request.
     pub worker_id: usize,
@@ -235,8 +243,11 @@ pub struct HttpServerConfig {
     /// via `std::thread::available_parallelism()`, `N > 1` = `N` parallel worker threads).
     pub workers: usize,
     /// Optional inbound TLS configuration for HTTPS termination (`Some(...)` requires building
-    /// `wtime-component-host` with `--features tls`; default: `None` for plain HTTP/1.1).
+    /// `wtime-component-host` with `--features tls`; default: `None` for plain HTTP/1.1 + `h2c`).
     pub tls_server: Option<TlsServerConfig>,
+    /// Enables HTTP/2 (`h2` via TLS ALPN and cleartext prior-knowledge `h2c`) alongside HTTP/1.1
+    /// on inbound server connections (default: `true`).
+    pub enable_http2: bool,
     /// Optional per-request Wasm fuel budget supplied to each request [`Store`] via
     /// [`Store::set_fuel`]. When `Some(_)`, the [`Engine`] must have `consume_fuel(true)` enabled
     /// or server startup returns an error immediately before accepting connections.
@@ -272,6 +283,7 @@ impl std::fmt::Debug for HttpServerConfig {
             )
             .field("workers", &self.workers)
             .field("tls_server", &self.tls_server)
+            .field("enable_http2", &self.enable_http2)
             .field("max_fuel", &self.max_fuel)
             .field("epoch_timeout", &self.epoch_timeout)
             .field("shutdown_timeout", &self.shutdown_timeout)
@@ -296,6 +308,7 @@ impl Default for HttpServerConfig {
             max_requests_per_connection: 100,
             workers: 1,
             tls_server: None,
+            enable_http2: true,
             max_fuel: None,
             epoch_timeout: None,
             shutdown_timeout: Duration::from_secs(30),
@@ -3251,7 +3264,7 @@ impl SharedTlsClientConfig {
 }
 
 #[cfg(feature = "tls")]
-fn build_tls_client_config(
+pub(crate) fn build_tls_client_config(
     use_webpki_roots: bool,
     extra_ca_pems: &[Vec<u8>],
 ) -> std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode> {
@@ -3280,12 +3293,12 @@ fn build_tls_client_config(
         .map_err(|_| HttpErrorCode::TlsProtocolError)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = alpn_protocols_with_h2();
     Ok(Arc::new(cfg))
 }
 
 #[cfg(feature = "tls")]
-fn map_tls_handshake_io_error(err: io::Error) -> HttpErrorCode {
+pub(crate) fn map_tls_handshake_io_error(err: io::Error) -> HttpErrorCode {
     if let Some(tls_err) = err
         .get_ref()
         .and_then(|e| e.downcast_ref::<rustls::Error>())
@@ -3466,6 +3479,305 @@ fn connect_outbound_transport(
     }
 }
 
+#[cfg(feature = "tls")]
+struct TimeoutFuture<F> {
+    inner: Pin<Box<F>>,
+    deadline: Instant,
+    timer: TimerRegistration,
+}
+
+#[cfg(feature = "tls")]
+impl<F: Future> Future for TimeoutFuture<F> {
+    type Output = std::result::Result<F::Output, ()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(v) = self.inner.as_mut().poll(cx) {
+            self.timer.cancel();
+            return Poll::Ready(Ok(v));
+        }
+        if Instant::now() >= self.deadline {
+            self.timer.cancel();
+            return Poll::Ready(Err(()));
+        }
+        let deadline = self.deadline;
+        self.timer.arm(cx, deadline);
+        Poll::Pending
+    }
+}
+
+pub(crate) fn trim_http_ows(mut val: &[u8]) -> &[u8] {
+    while let Some(&first) = val.first() {
+        if first == b' ' || first == b'\t' {
+            val = &val[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = val.last() {
+        if last == b' ' || last == b'\t' {
+            val = &val[..val.len() - 1];
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+pub(crate) fn sanitize_wasi_headers_for_h2(
+    headers: &[(String, Vec<u8>)],
+    is_request: bool,
+    strip_content_length: bool,
+) -> std::result::Result<Vec<H2Header>, &'static str> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        let trimmed = trim_http_ows(v);
+        if is_forbidden_connection_header(&lower, trimmed) {
+            continue;
+        }
+        if is_request && lower == "host" {
+            continue;
+        }
+        if strip_content_length && lower == "content-length" {
+            continue;
+        }
+        if !is_valid_h2_header_name(lower.as_bytes()) || !is_valid_h2_header_value(trimmed) {
+            return Err("invalid HTTP/2 header name or value");
+        }
+        out.push(H2Header::new(lower, trimmed.to_vec()));
+    }
+    Ok(out)
+}
+
+pub(crate) fn sanitize_wasi_trailers_for_h2(
+    trailers: &[(String, Vec<u8>)],
+) -> std::result::Result<Vec<H2Header>, &'static str> {
+    validate_trailer_fields(trailers).map_err(|_| "invalid or prohibited HTTP/2 trailer header")?;
+    let mut out = Vec::with_capacity(trailers.len());
+    for (k, v) in trailers {
+        let lower = k.to_ascii_lowercase();
+        let trimmed = trim_http_ows(v);
+        if lower.starts_with(':')
+            || is_forbidden_connection_header(&lower, trimmed)
+            || !is_valid_h2_header_name(lower.as_bytes())
+            || !is_valid_h2_header_value(trimmed)
+        {
+            return Err("invalid HTTP/2 trailer header name or value");
+        }
+        out.push(H2Header::new(lower, trimmed.to_vec()));
+    }
+    Ok(out)
+}
+
+pub(crate) fn h2_headers_byte_size(headers: &[H2Header]) -> u64 {
+    headers
+        .iter()
+        .map(|h| (h.name.len() + h.value.len() + 4) as u64)
+        .sum()
+}
+
+pub(crate) fn h2_error_to_http_error(err: &H2Error) -> HttpErrorCode {
+    #[cfg(feature = "tls")]
+    if let H2ErrorScope::Io(kind) = err.scope {
+        return match kind {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                HttpErrorCode::ConnectionReadTimeout
+            }
+            io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => HttpErrorCode::ConnectionTerminated,
+            io::ErrorKind::UnexpectedEof => HttpErrorCode::HttpResponseIncomplete,
+            _ => HttpErrorCode::InternalError(Some(err.message.clone())),
+        };
+    }
+    #[cfg(not(feature = "tls"))]
+    if let crate::http2::H2ErrorScope::Io(kind) = err.scope {
+        return match kind {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                HttpErrorCode::ConnectionReadTimeout
+            }
+            io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => HttpErrorCode::ConnectionTerminated,
+            io::ErrorKind::UnexpectedEof => HttpErrorCode::HttpResponseIncomplete,
+            _ => HttpErrorCode::InternalError(Some(err.message.clone())),
+        };
+    }
+    match err.code {
+        H2ErrorCode::RefusedStream | H2ErrorCode::Cancel | H2ErrorCode::StreamClosed => {
+            HttpErrorCode::ConnectionTerminated
+        }
+        H2ErrorCode::ProtocolError
+        | H2ErrorCode::FlowControlError
+        | H2ErrorCode::FrameSizeError
+        | H2ErrorCode::CompressionError
+        | H2ErrorCode::Http11Required => HttpErrorCode::HttpProtocolError,
+        H2ErrorCode::SettingsTimeout => HttpErrorCode::ConnectionReadTimeout,
+        H2ErrorCode::InadequateSecurity => HttpErrorCode::TlsProtocolError,
+        _ => HttpErrorCode::InternalError(Some(err.message.clone())),
+    }
+}
+
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_h2_outbound_on_conn(
+    h2_conn: &H2ClientConn,
+    method: &str,
+    scheme: &str,
+    authority: &str,
+    path_with_query: &str,
+    headers: &[(String, Vec<u8>)],
+    body: &[u8],
+    req_trailers: Option<&[(String, Vec<u8>)]>,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
+    max_headers: usize,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> HttpResponseOutcome {
+    let mut h2_headers = sanitize_wasi_headers_for_h2(headers, true, true)
+        .map_err(|_| HttpErrorCode::HttpProtocolError)?;
+    let h2_req_trailers = match req_trailers.filter(|t| !t.is_empty()) {
+        Some(tr) => {
+            Some(sanitize_wasi_trailers_for_h2(tr).map_err(|_| HttpErrorCode::HttpProtocolError)?)
+        }
+        None => None,
+    };
+    if !body.is_empty() && h2_req_trailers.is_none() {
+        h2_headers.push(H2Header::new(
+            "content-length",
+            body.len().to_string().into_bytes(),
+        ));
+    }
+    let end_stream = body.is_empty() && h2_req_trailers.is_none();
+    let req_head = H2RequestHead {
+        method: method.to_owned(),
+        scheme: scheme.to_ascii_lowercase(),
+        authority: authority.to_owned(),
+        path: path_with_query.to_owned(),
+        headers: h2_headers,
+        end_stream,
+    };
+
+    let (mut body_tx, resp_fut) = h2_conn
+        .start_request(req_head)
+        .map_err(|e| h2_error_to_http_error(&e))?;
+    let stream_id = body_tx.stream_id();
+
+    if !end_stream {
+        if !body.is_empty() {
+            body_tx
+                .send_data(body.to_vec())
+                .await
+                .map_err(|e| h2_error_to_http_error(&e))?;
+        }
+        if let Some(tr) = h2_req_trailers {
+            body_tx
+                .send_trailers(tr)
+                .await
+                .map_err(|e| h2_error_to_http_error(&e))?;
+        } else {
+            body_tx
+                .finish()
+                .await
+                .map_err(|e| h2_error_to_http_error(&e))?;
+        }
+    }
+
+    let (resp_head, mut resp_stream) = match (TimeoutFuture {
+        inner: Box::pin(resp_fut),
+        deadline: Instant::now() + first_byte_timeout,
+        timer: TimerRegistration::new(),
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return Err(h2_error_to_http_error(&e)),
+        Err(()) => {
+            h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+            return Err(HttpErrorCode::ConnectionReadTimeout);
+        }
+    };
+
+    if resp_head.headers.len() > max_headers
+        || h2_headers_byte_size(&resp_head.headers) as usize > max_header_bytes
+    {
+        h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+        return Err(HttpErrorCode::HttpResponseHeaderSectionSize(Some(
+            max_header_bytes as u32,
+        )));
+    }
+    let resp_headers: HeaderList = resp_head
+        .headers
+        .into_iter()
+        .map(|h| (h.name, h.value))
+        .collect();
+
+    let mut resp_body = Vec::new();
+    let mut resp_trailers: Option<HeaderList> = None;
+    let mut trailer_bytes = 0usize;
+    let mut trailer_count = 0usize;
+
+    loop {
+        let next = match (TimeoutFuture {
+            inner: Box::pin(resp_stream.next_chunk()),
+            deadline: Instant::now() + between_bytes_timeout,
+            timer: TimerRegistration::new(),
+        })
+        .await
+        {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(e)) => return Err(h2_error_to_http_error(&e)),
+            Err(()) => {
+                h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                return Err(HttpErrorCode::ConnectionReadTimeout);
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        match chunk {
+            H2BodyChunk::Data(bytes) => {
+                if resp_body.len().saturating_add(bytes.len()) > max_body_bytes {
+                    h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                    return Err(HttpErrorCode::HttpResponseBodySize(Some(
+                        max_body_bytes as u64,
+                    )));
+                }
+                resp_body.extend_from_slice(&bytes);
+            }
+            H2BodyChunk::Trailers(tr) => {
+                for h in tr {
+                    trailer_count += 1;
+                    trailer_bytes = trailer_bytes
+                        .saturating_add(h.name.len())
+                        .saturating_add(h.value.len());
+                    if trailer_count > max_headers || trailer_bytes > max_header_bytes {
+                        h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                        return Err(HttpErrorCode::HttpResponseTrailerSectionSize(Some(
+                            max_header_bytes as u32,
+                        )));
+                    }
+                    resp_trailers
+                        .get_or_insert_with(Vec::new)
+                        .push((h.name, h.value));
+                }
+            }
+        }
+    }
+
+    Ok((
+        HttpResponse {
+            status: resp_head.status,
+            headers: resp_headers,
+            body: resp_body,
+        },
+        resp_trailers,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_http_request(
     method: String,
@@ -3478,6 +3790,7 @@ fn spawn_outbound_http_request(
     body_taken: bool,
     policy: WasiNetPolicy,
     pool: Arc<HttpConnectionPool>,
+    #[cfg(feature = "tls")] h2_pool: H2ClientPool,
     tls_cfg: SharedTlsClientConfig,
     connect_timeout: Duration,
     first_byte_timeout: Duration,
@@ -3502,6 +3815,8 @@ fn spawn_outbound_http_request(
             body_taken,
             &policy,
             &pool,
+            #[cfg(feature = "tls")]
+            &h2_pool,
             &tls_cfg,
             connect_timeout,
             first_byte_timeout,
@@ -3531,6 +3846,7 @@ fn execute_outbound_http_sync(
     body_taken: bool,
     policy: &WasiNetPolicy,
     pool: &HttpConnectionPool,
+    #[cfg(feature = "tls")] h2_pool: &H2ClientPool,
     tls_cfg: &SharedTlsClientConfig,
     connect_timeout: Duration,
     first_byte_timeout: Duration,
@@ -3610,6 +3926,44 @@ fn execute_outbound_http_sync(
     let origin_key = PoolOriginKey::new(if is_https { "https" } else { "http" }, &host, port);
     let mut tried_fresh = false;
 
+    // For HTTPS origins, reuse an already-negotiated multiplexed HTTP/2 connection if available.
+    #[cfg(feature = "tls")]
+    if is_https
+        && !is_connect
+        && let Some(h2_conn) = h2_pool.get_existing("https", &host, port)
+    {
+        let rt = AsyncComponentRuntime::new();
+        match rt.block_on(execute_h2_outbound_on_conn(
+            &h2_conn,
+            method,
+            "https",
+            authority,
+            path_with_query,
+            headers,
+            &body,
+            req_trailers.as_deref(),
+            first_byte_timeout,
+            between_bytes_timeout,
+            max_headers,
+            max_header_bytes,
+            max_body_bytes,
+        )) {
+            Ok(outcome) => return Ok(outcome),
+            Err(err)
+                if is_idempotent_http_method(method)
+                    && (h2_conn.is_closed() || h2_conn.is_draining())
+                    && matches!(
+                        err,
+                        HttpErrorCode::ConnectionTerminated | HttpErrorCode::HttpResponseIncomplete
+                    ) =>
+            {
+                // Fall through to establish a fresh connection below.
+                tried_fresh = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     loop {
         let (mut transport, reused) = if !tried_fresh
             && !is_connect
@@ -3626,7 +3980,50 @@ fn execute_outbound_http_sync(
                 connect_timeout,
                 tls_cfg,
             )?;
-            (fresh, false)
+            #[cfg(feature = "tls")]
+            if is_https
+                && !is_connect
+                && let HttpClientTransport::Tls(tls_box) = fresh
+            {
+                if tls_box.conn.alpn_protocol() == Some(b"h2".as_slice()) {
+                    let rustls::StreamOwned { conn, mut sock } = *tls_box;
+                    sock.clear_policies();
+                    let h2_transport = H2Transport::from_tls_client_connection(sock.sock, conn)
+                        .map_err(io_err_to_http_error)?;
+                    let h2_cfg = H2Config {
+                        io_timeout: first_byte_timeout
+                            .max(between_bytes_timeout)
+                            .max(write_timeout),
+                        max_header_list_size: max_header_bytes.clamp(256, u32::MAX as usize) as u32,
+                        ..H2Config::default()
+                    };
+                    let h2_conn = H2ClientConn::from_transport(h2_transport, h2_cfg);
+                    h2_pool.register_connection("https", &host, port, h2_conn.clone());
+                    let rt = AsyncComponentRuntime::new();
+                    return rt.block_on(execute_h2_outbound_on_conn(
+                        &h2_conn,
+                        method,
+                        "https",
+                        authority,
+                        path_with_query,
+                        headers,
+                        &body,
+                        req_trailers.as_deref(),
+                        first_byte_timeout,
+                        between_bytes_timeout,
+                        max_headers,
+                        max_header_bytes,
+                        max_body_bytes,
+                    ));
+                }
+                (HttpClientTransport::Tls(tls_box), false)
+            } else {
+                (fresh, false)
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                (fresh, false)
+            }
         };
 
         let write_deadline = Instant::now() + write_timeout;
@@ -3812,6 +4209,8 @@ pub(crate) fn register_wasi_http<T: 'static>(
     let io_timeout = config.io_timeout;
     let policy = config.net_policy.clone();
     let pool = HttpConnectionPool::new();
+    #[cfg(feature = "tls")]
+    let h2_pool = H2ClientPool::new(H2Config::default());
     let tls_cfg = SharedTlsClientConfig::from_wasi_config(config);
     let inflight = Arc::new(AtomicUsize::new(0));
     let max_inflight = config.max_inflight_http_requests;
@@ -5455,6 +5854,8 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     body_taken,
                     policy.clone(),
                     Arc::clone(&pool),
+                    #[cfg(feature = "tls")]
+                    h2_pool.clone(),
                     tls_cfg.clone(),
                     eff_connect,
                     eff_first_byte,
@@ -7109,7 +7510,10 @@ pub(crate) struct SharedTlsServerConfig {
 pub(crate) struct SharedTlsServerConfig;
 
 #[cfg(feature = "tls")]
-pub(crate) fn build_tls_server_config(cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
+pub(crate) fn build_tls_server_config(
+    cfg: &TlsServerConfig,
+    enable_http2: bool,
+) -> Result<SharedTlsServerConfig> {
     let mut cert_cursor = io::Cursor::new(cfg.cert_chain_pem.as_slice());
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut cert_cursor) {
@@ -7155,14 +7559,21 @@ pub(crate) fn build_tls_server_config(cfg: &TlsServerConfig) -> Result<SharedTls
                 "invalid TLS server certificate or private key: {e}"
             )))
         })?;
-    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    server_cfg.alpn_protocols = if enable_http2 {
+        alpn_protocols_with_h2()
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(SharedTlsServerConfig {
         inner: Arc::new(server_cfg),
     })
 }
 
 #[cfg(not(feature = "tls"))]
-pub(crate) fn build_tls_server_config(_cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
+pub(crate) fn build_tls_server_config(
+    _cfg: &TlsServerConfig,
+    _enable_http2: bool,
+) -> Result<SharedTlsServerConfig> {
     Err(component_err(ComponentError::canon(
         "HTTPS server TLS termination requires building wtime-component-host with --features tls",
     )))
@@ -7982,6 +8393,35 @@ impl Drop for ServerEpochTicker {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_request_metrics_with_protocol(
+    config: &HttpServerConfig,
+    method: String,
+    path: String,
+    status: u16,
+    started_at: Instant,
+    bytes_in: u64,
+    bytes_out: u64,
+    protocol: &'static str,
+    worker_id: usize,
+    error: Option<String>,
+) {
+    if let Some(cb) = &config.on_request {
+        let metrics = HttpRequestMetrics {
+            method,
+            path,
+            status,
+            duration: started_at.elapsed(),
+            bytes_in,
+            bytes_out,
+            protocol,
+            worker_id,
+            error,
+        };
+        cb(&metrics);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_request_metrics(
     config: &HttpServerConfig,
     method: String,
@@ -7994,20 +8434,18 @@ pub(crate) fn emit_request_metrics(
     worker_id: usize,
     error: Option<String>,
 ) {
-    if let Some(cb) = &config.on_request {
-        let metrics = HttpRequestMetrics {
-            method,
-            path,
-            status,
-            duration: started_at.elapsed(),
-            bytes_in,
-            bytes_out,
-            protocol: if is_http_1_0 { "HTTP/1.0" } else { "HTTP/1.1" },
-            worker_id,
-            error,
-        };
-        cb(&metrics);
-    }
+    emit_request_metrics_with_protocol(
+        config,
+        method,
+        path,
+        status,
+        started_at,
+        bytes_in,
+        bytes_out,
+        if is_http_1_0 { "HTTP/1.0" } else { "HTTP/1.1" },
+        worker_id,
+        error,
+    );
 }
 
 enum TransportReadStep {
@@ -8618,6 +9056,12 @@ pub(crate) enum ReadRequestHeadOutcome {
     ExpectationFailed(String, Instant),
 }
 
+pub(crate) enum PlaintextSniffResult {
+    Http1,
+    H2c,
+    ClosedCleanly,
+}
+
 pub(crate) struct AsyncServerConn {
     transport: ServerTransport,
     buf: Vec<u8>,
@@ -8652,6 +9096,70 @@ impl AsyncServerConn {
             bytes_consumed: 0,
             bytes_written: 0,
         })
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
+        match &self.transport {
+            ServerTransport::Plain(_) => None,
+            ServerTransport::Tls { conn, .. } => conn.alpn_protocol(),
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn into_h2_tls_transport(self) -> io::Result<(H2Transport, Vec<u8>)> {
+        let initial = self.buf[self.pos..].to_vec();
+        match self.transport {
+            ServerTransport::Tls { stream, conn, .. } => Ok((
+                H2Transport::from_tls_server_connection(stream, *conn)?,
+                initial,
+            )),
+            ServerTransport::Plain(stream) => Ok((H2Transport::plain(stream)?, initial)),
+        }
+    }
+
+    pub(crate) fn into_h2_plain_transport(self) -> io::Result<(H2Transport, Vec<u8>)> {
+        let initial = self.buf[self.pos..].to_vec();
+        match self.transport {
+            ServerTransport::Plain(stream) => Ok((H2Transport::plain(stream)?, initial)),
+            #[cfg(feature = "tls")]
+            ServerTransport::Tls { stream, conn, .. } => Ok((
+                H2Transport::from_tls_server_connection(stream, *conn)?,
+                initial,
+            )),
+        }
+    }
+
+    /// Sniffs initial plaintext TCP bytes to detect prior-knowledge HTTP/2 (`h2c`) without losing
+    /// any buffered bytes if the peer speaks HTTP/1.x.
+    pub(crate) async fn sniff_h2c_preface(
+        &mut self,
+        timeout: Duration,
+        ctrl: &Rc<ServerControl>,
+    ) -> PlaintextSniffResult {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let avail = self.available();
+            if !avail.is_empty() {
+                if !is_h2c_preface_prefix(avail) {
+                    return PlaintextSniffResult::Http1;
+                }
+                if is_h2c_preface(avail) {
+                    return PlaintextSniffResult::H2c;
+                }
+            }
+            match self.fill_more(4096, deadline, Some(ctrl)).await {
+                Ok(0) => {
+                    return if self.available().is_empty() {
+                        PlaintextSniffResult::ClosedCleanly
+                    } else {
+                        PlaintextSniffResult::Http1
+                    };
+                }
+                Ok(_) => continue,
+                Err(_) => return PlaintextSniffResult::ClosedCleanly,
+            }
+        }
     }
 
     fn is_tls(&self) -> bool {
@@ -10449,7 +10957,7 @@ where
         + Sync,
 {
     let tls_cfg = match &config.tls_server {
-        Some(tls) => Some(build_tls_server_config(tls)?),
+        Some(tls) => Some(build_tls_server_config(tls, config.enable_http2)?),
         None => None,
     };
 
@@ -10980,6 +11488,1145 @@ where
     })
 }
 
+pub(crate) fn h2_server_config_from(config: &HttpServerConfig) -> H2Config {
+    H2Config {
+        io_timeout: config.read_timeout.max(config.write_timeout),
+        goaway_drain_timeout: config.shutdown_timeout.min(Duration::from_secs(30)),
+        max_header_list_size: config
+            .wasi_config
+            .max_http_header_bytes
+            .clamp(256, u32::MAX as usize) as u32,
+        ..H2Config::default()
+    }
+}
+
+pub(crate) struct H2ParsedRequestInfo {
+    pub(crate) method: String,
+    pub(crate) scheme: String,
+    pub(crate) authority: String,
+    pub(crate) path_with_query: String,
+    pub(crate) headers: HeaderList,
+    pub(crate) end_stream: bool,
+    pub(crate) header_bytes_in: u64,
+}
+
+pub(crate) fn h2_request_head_to_wasi(
+    req_head: H2RequestHead,
+    is_tls: bool,
+    max_headers: usize,
+    max_header_bytes: usize,
+) -> std::result::Result<H2ParsedRequestInfo, &'static str> {
+    if req_head.headers.len() > max_headers {
+        return Err("HTTP/2 request header count exceeded max_http_headers");
+    }
+    let header_bytes = h2_headers_byte_size(&req_head.headers);
+    if header_bytes as usize > max_header_bytes {
+        return Err("HTTP/2 request header block exceeded max_http_header_bytes");
+    }
+    let pseudo_bytes = (req_head.method.len()
+        + req_head.scheme.len()
+        + req_head.authority.len()
+        + req_head.path.len()
+        + 32) as u64;
+    let scheme = if req_head.scheme.is_empty() {
+        if is_tls {
+            "https".to_owned()
+        } else {
+            "http".to_owned()
+        }
+    } else {
+        req_head.scheme
+    };
+    let mut authority = req_head.authority;
+    if authority.is_empty() {
+        authority = req_head
+            .headers
+            .iter()
+            .find(|h| h.name == "host")
+            .and_then(|h| std::str::from_utf8(&h.value).ok())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "localhost".to_owned());
+    }
+    let path_with_query = if req_head.path.is_empty() {
+        "/".to_owned()
+    } else {
+        req_head.path
+    };
+    let headers: HeaderList = req_head
+        .headers
+        .into_iter()
+        .map(|h| (h.name, h.value))
+        .collect();
+    Ok(H2ParsedRequestInfo {
+        method: req_head.method,
+        scheme,
+        authority,
+        path_with_query,
+        headers,
+        end_stream: req_head.end_stream,
+        header_bytes_in: pseudo_bytes.saturating_add(header_bytes),
+    })
+}
+
+pub(crate) async fn send_h2_error_response(
+    resp_sender: H2ResponseSender,
+    req_method: &str,
+    status: u16,
+    msg: &str,
+) -> u64 {
+    let body = if req_method == "HEAD" {
+        Vec::new()
+    } else {
+        msg.as_bytes().to_vec()
+    };
+    let headers = vec![
+        H2Header::new("content-type", b"text/plain".to_vec()),
+        H2Header::new("content-length", msg.len().to_string().into_bytes()),
+    ];
+    let bytes_out = h2_headers_byte_size(&headers)
+        .saturating_add(body.len() as u64)
+        .saturating_add(16);
+    let head = H2ResponseHead {
+        status,
+        headers,
+        end_stream: body.is_empty(),
+    };
+    let _ = resp_sender.send_full_response(head, body, None).await;
+    bytes_out
+}
+
+pub(crate) fn send_h2_error_response_sync(
+    resp_sender: H2ResponseSender,
+    req_method: &str,
+    status: u16,
+    msg: &str,
+) -> (Option<(H2BodySender, Vec<u8>)>, u64) {
+    let body = if req_method == "HEAD" {
+        Vec::new()
+    } else {
+        msg.as_bytes().to_vec()
+    };
+    let headers = vec![
+        H2Header::new("content-type", b"text/plain".to_vec()),
+        H2Header::new("content-length", msg.len().to_string().into_bytes()),
+    ];
+    let bytes_out = h2_headers_byte_size(&headers)
+        .saturating_add(body.len() as u64)
+        .saturating_add(16);
+    let head = H2ResponseHead {
+        status,
+        headers,
+        end_stream: body.is_empty(),
+    };
+    match resp_sender.send_response(head) {
+        Ok(sender) if body.is_empty() => {
+            let _ = sender.finish_sync(None);
+            (None, bytes_out)
+        }
+        Ok(sender) => (Some((sender, body)), bytes_out),
+        Err(_) => (None, 0),
+    }
+}
+
+/// Bridges [`ServerControl`] (`shutdown` flag and `max_requests` cap) to [`H2ShutdownHandle`] so
+/// active and idle HTTP/2 server connections initiate graceful `GOAWAY` draining promptly.
+pub(crate) struct DriveH2WithShutdownFuture<'a, F> {
+    serve_fut: Pin<Box<F>>,
+    h2_shutdown: H2ShutdownHandle,
+    ctrl: &'a Rc<ServerControl>,
+    idle_waker_id: Option<u64>,
+    timer: TimerRegistration,
+    shutdown_forwarded: bool,
+}
+
+impl<'a, F> DriveH2WithShutdownFuture<'a, F> {
+    pub(crate) fn new(
+        serve_fut: F,
+        h2_shutdown: H2ShutdownHandle,
+        ctrl: &'a Rc<ServerControl>,
+    ) -> Self {
+        Self {
+            serve_fut: Box::pin(serve_fut),
+            h2_shutdown,
+            ctrl,
+            idle_waker_id: None,
+            timer: TimerRegistration::new(),
+            shutdown_forwarded: false,
+        }
+    }
+
+    fn clear_registrations(&mut self) {
+        self.timer.cancel();
+        if let Some(id) = self.idle_waker_id.take() {
+            self.ctrl.remove_idle_waker(id);
+        }
+    }
+}
+
+impl<F> Drop for DriveH2WithShutdownFuture<'_, F> {
+    fn drop(&mut self) {
+        self.clear_registrations();
+    }
+}
+
+impl<F: Future> Future for DriveH2WithShutdownFuture<'_, F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        loop {
+            if !self.shutdown_forwarded && self.ctrl.should_stop_accepting() {
+                self.shutdown_forwarded = true;
+                self.h2_shutdown.initiate_graceful_shutdown();
+                self.clear_registrations();
+            }
+            if let Poll::Ready(res) = self.serve_fut.as_mut().poll(cx) {
+                self.clear_registrations();
+                return Poll::Ready(res);
+            }
+            if self.shutdown_forwarded {
+                return Poll::Pending;
+            }
+            let id = self.ctrl.upsert_idle_waker(self.idle_waker_id, cx.waker());
+            self.idle_waker_id = Some(id);
+            if self.ctrl.should_stop_accepting() {
+                continue;
+            }
+            if self.ctrl.has_external_shutdown() {
+                self.timer
+                    .arm(cx, Instant::now() + Duration::from_millis(25));
+            } else {
+                self.timer.cancel();
+            }
+            return Poll::Pending;
+        }
+    }
+}
+
+pub(crate) enum H2IncomingPumpStep {
+    Progress,
+    Backpressured,
+    Pending,
+    Done,
+    Failed(HttpErrorCode),
+}
+
+/// Pumps an incoming HTTP/2 stream's [`H2BodyStream`] chunks & trailers into a bounded
+/// [`StreamingIncomingBodyState`] while preserving end-to-end HTTP/2 receive flow-control
+/// backpressure and enforcing `max_http_body_bytes` / `max_http_headers` / `max_http_header_bytes`.
+pub(crate) struct H2IncomingPump {
+    body_stream: Option<H2BodyStream>,
+    received_body_bytes: usize,
+    max_body_bytes: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+    pending_trailers: Option<HeaderList>,
+    trailer_count: usize,
+    trailer_bytes: usize,
+    pub(crate) bytes_in: u64,
+}
+
+impl H2IncomingPump {
+    pub(crate) fn new(
+        body_stream: Option<H2BodyStream>,
+        max_body_bytes: usize,
+        max_headers: usize,
+        max_header_bytes: usize,
+    ) -> Self {
+        Self {
+            body_stream,
+            received_body_bytes: 0,
+            max_body_bytes,
+            max_headers,
+            max_header_bytes,
+            pending_trailers: None,
+            trailer_count: 0,
+            trailer_bytes: 0,
+            bytes_in: 0,
+        }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.body_stream.is_none()
+    }
+
+    pub(crate) fn poll_into_state(
+        &mut self,
+        sink: &StreamingIncomingBodyState,
+        cx: &mut Context<'_>,
+    ) -> H2IncomingPumpStep {
+        if self.body_stream.is_none() {
+            return H2IncomingPumpStep::Done;
+        }
+        let mut made_progress = false;
+        while sink.available_space() > 0 {
+            let Some(stream) = self.body_stream.as_mut() else {
+                return H2IncomingPumpStep::Done;
+            };
+            match stream.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(H2BodyChunk::Data(bytes)))) => {
+                    self.received_body_bytes = self.received_body_bytes.saturating_add(bytes.len());
+                    if self.received_body_bytes > self.max_body_bytes {
+                        let err =
+                            HttpErrorCode::HttpRequestBodySize(Some(self.max_body_bytes as u64));
+                        sink.fail(err.clone());
+                        self.body_stream = None;
+                        return H2IncomingPumpStep::Failed(err);
+                    }
+                    self.bytes_in = self.bytes_in.saturating_add(bytes.len() as u64);
+                    sink.push_bytes(&bytes);
+                    made_progress = true;
+                }
+                Poll::Ready(Ok(Some(H2BodyChunk::Trailers(tr)))) => {
+                    for h in tr {
+                        self.trailer_count += 1;
+                        self.trailer_bytes = self
+                            .trailer_bytes
+                            .saturating_add(h.name.len())
+                            .saturating_add(h.value.len());
+                        if self.trailer_count > self.max_headers
+                            || self.trailer_bytes > self.max_header_bytes
+                        {
+                            let err = HttpErrorCode::HttpResponseTrailerSectionSize(Some(
+                                self.max_header_bytes as u32,
+                            ));
+                            sink.fail(err.clone());
+                            self.body_stream = None;
+                            return H2IncomingPumpStep::Failed(err);
+                        }
+                        self.bytes_in = self
+                            .bytes_in
+                            .saturating_add((h.name.len() + h.value.len() + 4) as u64);
+                        self.pending_trailers
+                            .get_or_insert_with(Vec::new)
+                            .push((h.name, h.value));
+                    }
+                    made_progress = true;
+                }
+                Poll::Ready(Ok(None)) => {
+                    sink.finish_eof(self.pending_trailers.take());
+                    self.body_stream = None;
+                    return H2IncomingPumpStep::Done;
+                }
+                Poll::Ready(Err(h2_err)) => {
+                    let err = h2_error_to_http_error(&h2_err);
+                    sink.fail(err.clone());
+                    self.body_stream = None;
+                    return H2IncomingPumpStep::Failed(err);
+                }
+                Poll::Pending => {
+                    return if made_progress {
+                        H2IncomingPumpStep::Progress
+                    } else {
+                        H2IncomingPumpStep::Pending
+                    };
+                }
+            }
+        }
+        if made_progress {
+            H2IncomingPumpStep::Progress
+        } else {
+            H2IncomingPumpStep::Backpressured
+        }
+    }
+}
+
+enum H2OutgoingPumpState {
+    WaitingForResponse {
+        resp_sender: Option<H2ResponseSender>,
+    },
+    BufferedBody {
+        body_sender: Option<H2BodySender>,
+        remaining: Vec<u8>,
+        offset: usize,
+        trailers: Option<Vec<H2Header>>,
+    },
+    Streaming {
+        body_sender: Option<H2BodySender>,
+        stream_out: Arc<StreamingOutputState>,
+        no_body: bool,
+        pending_chunk: Option<Vec<u8>>,
+        body_bytes_queued: usize,
+        body_bytes_flushed: usize,
+    },
+    Finished {
+        write_failed: bool,
+    },
+}
+
+struct H2ExchangeOutcome {
+    status: u16,
+    bytes_in: u64,
+    bytes_out: u64,
+    error: Option<String>,
+}
+
+struct DriveH2ExchangeFuture<'a> {
+    guest_fut: Option<Pin<Box<dyn Future<Output = Result<()>> + 'a>>>,
+    guest_result: Option<Result<()>>,
+    incoming_pump: H2IncomingPump,
+    incoming_state: Option<Arc<StreamingIncomingBodyState>>,
+    incoming_error: Option<HttpErrorCode>,
+    response_slot: HttpResponseSlotCell,
+    outparam_notify: Arc<OutparamNotify>,
+    out_state: H2OutgoingPumpState,
+    req_method: String,
+    response_status: u16,
+    response_error: Option<String>,
+    header_bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl DriveH2ExchangeFuture<'_> {
+    fn incoming_error_response(&self) -> Option<(u16, &'static str)> {
+        match self.incoming_error.as_ref()? {
+            HttpErrorCode::HttpRequestBodySize(_) => Some((413, "Payload Too Large")),
+            HttpErrorCode::HttpProtocolError
+            | HttpErrorCode::HttpResponseIncomplete
+            | HttpErrorCode::HttpResponseTrailerSectionSize(_) => Some((400, "Bad Request")),
+            _ => None,
+        }
+    }
+
+    fn start_error_response(&mut self, resp_sender: H2ResponseSender, status: u16, msg: String) {
+        self.response_status = status;
+        self.response_error = Some(msg.clone());
+        let (pending, est_bytes) =
+            send_h2_error_response_sync(resp_sender, &self.req_method, status, &msg);
+        self.bytes_out = self.bytes_out.saturating_add(est_bytes);
+        if let Some((sender, body)) = pending {
+            self.out_state = H2OutgoingPumpState::BufferedBody {
+                body_sender: Some(sender),
+                remaining: body,
+                offset: 0,
+                trailers: None,
+            };
+        } else {
+            self.out_state = H2OutgoingPumpState::Finished {
+                write_failed: false,
+            };
+        }
+    }
+
+    fn try_begin_outgoing_response(&mut self, guest_done: bool) -> bool {
+        let captured = self
+            .response_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if captured.is_none() && !guest_done {
+            return false;
+        }
+        let H2OutgoingPumpState::WaitingForResponse { resp_sender } = &mut self.out_state else {
+            return false;
+        };
+        let Some(resp_sender) = resp_sender.take() else {
+            return false;
+        };
+
+        if let Some((status, msg)) = self.incoming_error_response() {
+            if let Some(Ok(resp)) = captured {
+                resp.stream_out.fail_closed(msg);
+            }
+            self.start_error_response(resp_sender, status, msg.to_owned());
+            return true;
+        }
+
+        let Some(captured) = captured else {
+            let msg = match &self.guest_result {
+                Some(Err(e)) => format!("component error: {e}"),
+                _ => "component error: component incoming-handler::handle returned without setting response-outparam".to_owned(),
+            };
+            self.start_error_response(resp_sender, 500, msg);
+            return true;
+        };
+
+        let resp = match captured {
+            Ok(r) => r,
+            Err(err_msg) => {
+                self.start_error_response(resp_sender, 500, format!("component error: {err_msg}"));
+                return true;
+            }
+        };
+
+        if !(200..=599).contains(&resp.status) {
+            resp.stream_out.fail_closed("invalid HTTP response status");
+            self.start_error_response(
+                resp_sender,
+                500,
+                format!(
+                    "invalid informational/final HTTP response status: {}",
+                    resp.status
+                ),
+            );
+            return true;
+        }
+
+        if resp.stream_out.is_aborted() || (guest_done && !resp.stream_out.is_finished()) {
+            resp.stream_out.mark_aborted_if_unfinished();
+            let msg = match &self.guest_result {
+                Some(Err(e)) => format!("component error: {e}"),
+                _ => "component error: outgoing-body dropped or handler returned without calling outgoing-body.finish".to_owned(),
+            };
+            self.start_error_response(resp_sender, 500, msg);
+            return true;
+        }
+
+        let is_204 = resp.status == 204;
+        let is_304 = resp.status == 304;
+        let is_head = self.req_method == "HEAD";
+        let no_body = is_head || is_204 || is_304;
+
+        let mut h2_headers = match sanitize_wasi_headers_for_h2(&resp.headers, false, is_204) {
+            Ok(h) => h,
+            Err(msg) => {
+                resp.stream_out.fail_closed(msg);
+                self.start_error_response(resp_sender, 500, msg.to_owned());
+                return true;
+            }
+        };
+
+        // Fast buffered path: guest already finished the response body.
+        if resp.stream_out.is_finished() {
+            let (mut body, mut trailers) = resp.stream_out.take_all_buffered();
+            if body.is_empty() && trailers.is_none() {
+                let g = resp.body_buf.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.data.is_empty() || g.trailers.is_some() {
+                    body = g.data.clone();
+                    trailers = g.trailers.clone();
+                }
+            }
+            if is_head
+                && !is_204
+                && !is_304
+                && !DriveExchangeFuture::has_explicit_valid_content_length(&resp.headers)
+            {
+                h2_headers.push(H2Header::new(
+                    "content-length",
+                    body.len().to_string().into_bytes(),
+                ));
+            }
+            let h2_trailers = if no_body {
+                None
+            } else if let Some(tr) = trailers.filter(|t| !t.is_empty()) {
+                match sanitize_wasi_trailers_for_h2(&tr) {
+                    Ok(valid) => Some(valid),
+                    Err(msg) => {
+                        self.start_error_response(resp_sender, 500, msg.to_owned());
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
+            let body_to_send = if no_body { Vec::new() } else { body };
+            let end_stream = no_body || (body_to_send.is_empty() && h2_trailers.is_none());
+            let head_bytes = h2_headers_byte_size(&h2_headers).saturating_add(16);
+            match resp_sender.send_response(H2ResponseHead {
+                status: resp.status,
+                headers: h2_headers,
+                end_stream,
+            }) {
+                Ok(sender) => {
+                    self.response_status = resp.status;
+                    self.bytes_out = self.bytes_out.saturating_add(head_bytes);
+                    if end_stream {
+                        let _ = sender.finish_sync(None);
+                        self.out_state = H2OutgoingPumpState::Finished {
+                            write_failed: false,
+                        };
+                    } else {
+                        self.out_state = H2OutgoingPumpState::BufferedBody {
+                            body_sender: Some(sender),
+                            remaining: body_to_send,
+                            offset: 0,
+                            trailers: h2_trailers,
+                        };
+                    }
+                }
+                Err(e) => {
+                    self.response_status = resp.status;
+                    self.response_error = Some(e.to_string());
+                    self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                }
+            }
+            return true;
+        }
+
+        // Live streaming path: commit HTTP/2 HEADERS immediately upon `response-outparam.set`!
+        let head_bytes = h2_headers_byte_size(&h2_headers).saturating_add(16);
+        match resp_sender.send_response(H2ResponseHead {
+            status: resp.status,
+            headers: h2_headers,
+            end_stream: no_body,
+        }) {
+            Ok(sender) => {
+                self.response_status = resp.status;
+                self.bytes_out = self.bytes_out.saturating_add(head_bytes);
+                self.out_state = H2OutgoingPumpState::Streaming {
+                    body_sender: Some(sender),
+                    stream_out: resp.stream_out,
+                    no_body,
+                    pending_chunk: None,
+                    body_bytes_queued: 0,
+                    body_bytes_flushed: 0,
+                };
+            }
+            Err(e) => {
+                resp.stream_out.fail_closed(e.to_string());
+                self.response_status = resp.status;
+                self.response_error = Some(e.to_string());
+                self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+            }
+        }
+        true
+    }
+
+    fn step_outgoing_response(&mut self, guest_done: bool, cx: &Context<'_>) -> bool {
+        let mut progressed = false;
+        match &mut self.out_state {
+            H2OutgoingPumpState::WaitingForResponse { .. }
+            | H2OutgoingPumpState::Finished { .. } => {}
+            H2OutgoingPumpState::BufferedBody {
+                body_sender,
+                remaining,
+                offset,
+                trailers,
+            } => {
+                while *offset < remaining.len() {
+                    let Some(sender) = body_sender.as_mut() else {
+                        break;
+                    };
+                    let end = (*offset + 16_384).min(remaining.len());
+                    let slice = remaining[*offset..end].to_vec();
+                    match sender.try_push_data_or_register(cx, slice) {
+                        Ok(None) => {
+                            let sent = end - *offset;
+                            *offset = end;
+                            self.bytes_out = self.bytes_out.saturating_add(sent as u64);
+                            progressed = true;
+                        }
+                        Ok(Some(_)) => break,
+                        Err(e) => {
+                            self.response_error.get_or_insert_with(|| e.to_string());
+                            self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                            return true;
+                        }
+                    }
+                }
+                if *offset >= remaining.len() {
+                    let tr = trailers.take();
+                    if let Some(ref tr_list) = tr {
+                        self.bytes_out =
+                            self.bytes_out.saturating_add(h2_headers_byte_size(tr_list));
+                    }
+                    let write_failed = if let Some(sender) = body_sender.take() {
+                        if let Err(e) = sender.finish_sync(tr) {
+                            self.response_error.get_or_insert_with(|| e.to_string());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    self.out_state = H2OutgoingPumpState::Finished { write_failed };
+                    return true;
+                }
+            }
+            H2OutgoingPumpState::Streaming {
+                body_sender,
+                stream_out,
+                no_body,
+                pending_chunk,
+                body_bytes_queued,
+                body_bytes_flushed,
+            } => {
+                if let Some(chunk) = pending_chunk.take()
+                    && let Some(sender) = body_sender.as_mut()
+                {
+                    let len = chunk.len();
+                    match sender.try_push_data_or_register(cx, chunk) {
+                        Ok(None) => {
+                            *body_bytes_queued = body_bytes_queued.saturating_add(len);
+                            self.bytes_out = self.bytes_out.saturating_add(len as u64);
+                            progressed = true;
+                        }
+                        Ok(Some(ch)) => {
+                            *pending_chunk = Some(ch);
+                        }
+                        Err(e) => {
+                            stream_out.fail_closed(e.to_string());
+                            self.response_error.get_or_insert_with(|| e.to_string());
+                            self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                            return true;
+                        }
+                    }
+                }
+
+                while pending_chunk.is_none() {
+                    let chunk = stream_out.drain_pending_chunk(16_384);
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let len = chunk.len();
+                    if *no_body {
+                        *body_bytes_queued = body_bytes_queued.saturating_add(len);
+                        *body_bytes_flushed = *body_bytes_queued;
+                        stream_out.mark_flushed_up_to(*body_bytes_flushed);
+                        progressed = true;
+                        continue;
+                    }
+                    if let Some(sender) = body_sender.as_mut() {
+                        match sender.try_push_data_or_register(cx, chunk) {
+                            Ok(None) => {
+                                *body_bytes_queued = body_bytes_queued.saturating_add(len);
+                                self.bytes_out = self.bytes_out.saturating_add(len as u64);
+                                progressed = true;
+                            }
+                            Ok(Some(ch)) => {
+                                *pending_chunk = Some(ch);
+                                break;
+                            }
+                            Err(e) => {
+                                stream_out.fail_closed(e.to_string());
+                                self.response_error.get_or_insert_with(|| e.to_string());
+                                self.out_state =
+                                    H2OutgoingPumpState::Finished { write_failed: true };
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if pending_chunk.is_none()
+                    && !*no_body
+                    && *body_bytes_flushed < *body_bytes_queued
+                    && let Some(sender) = body_sender.as_mut()
+                {
+                    match sender.poll_flushed(cx) {
+                        Poll::Ready(Ok(())) => {
+                            *body_bytes_flushed = *body_bytes_queued;
+                            stream_out.mark_flushed_up_to(*body_bytes_flushed);
+                            progressed = true;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            stream_out.fail_closed(e.to_string());
+                            self.response_error.get_or_insert_with(|| e.to_string());
+                            self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                            return true;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+
+                if !stream_out.is_finished() && (stream_out.is_aborted() || guest_done) {
+                    stream_out.mark_aborted_if_unfinished();
+                    if let Some(sender) = body_sender.take() {
+                        sender.abort(H2ErrorCode::InternalError);
+                    }
+                    self.response_error.get_or_insert_with(|| {
+                        "outgoing-body aborted before calling finish".to_owned()
+                    });
+                    self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                    return true;
+                }
+
+                if pending_chunk.is_none()
+                    && stream_out.pending_is_empty()
+                    && stream_out.is_finished()
+                {
+                    if *no_body {
+                        if let Some(sender) = body_sender.take() {
+                            let _ = sender.finish_sync(None);
+                        }
+                        self.out_state = H2OutgoingPumpState::Finished {
+                            write_failed: false,
+                        };
+                        return true;
+                    }
+                    let trailers = match stream_out.take_trailers().filter(|t| !t.is_empty()) {
+                        Some(tr) => match sanitize_wasi_trailers_for_h2(&tr) {
+                            Ok(valid) => {
+                                self.bytes_out =
+                                    self.bytes_out.saturating_add(h2_headers_byte_size(&valid));
+                                Some(valid)
+                            }
+                            Err(msg) => {
+                                if let Some(sender) = body_sender.take() {
+                                    sender.abort(H2ErrorCode::InternalError);
+                                }
+                                self.response_error.get_or_insert_with(|| msg.to_owned());
+                                self.out_state =
+                                    H2OutgoingPumpState::Finished { write_failed: true };
+                                return true;
+                            }
+                        },
+                        None => None,
+                    };
+                    let write_failed = if let Some(sender) = body_sender.take() {
+                        if let Err(e) = sender.finish_sync(trailers) {
+                            self.response_error.get_or_insert_with(|| e.to_string());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    self.out_state = H2OutgoingPumpState::Finished { write_failed };
+                    return true;
+                }
+            }
+        }
+        progressed
+    }
+}
+
+impl Future for DriveH2ExchangeFuture<'_> {
+    type Output = H2ExchangeOutcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+
+        if let Some(inc) = &this.incoming_state {
+            inc.set_pump_waker(cx.waker());
+        }
+        this.outparam_notify.set_waker(cx.waker());
+
+        loop {
+            let mut made_progress = false;
+
+            if !this.incoming_pump.is_done()
+                && let Some(inc) = &this.incoming_state
+            {
+                match this.incoming_pump.poll_into_state(inc, cx) {
+                    H2IncomingPumpStep::Progress | H2IncomingPumpStep::Done => {
+                        made_progress = true;
+                    }
+                    H2IncomingPumpStep::Failed(err) => {
+                        this.incoming_error = Some(err);
+                        made_progress = true;
+                    }
+                    H2IncomingPumpStep::Backpressured | H2IncomingPumpStep::Pending => {}
+                }
+            }
+
+            if let Some(mut gf) = this.guest_fut.take() {
+                match gf.as_mut().poll(cx) {
+                    Poll::Ready(res) => {
+                        this.guest_result = Some(res);
+                        made_progress = true;
+                    }
+                    Poll::Pending => {
+                        this.guest_fut = Some(gf);
+                    }
+                }
+            }
+
+            let guest_done = this.guest_fut.is_none();
+            if matches!(
+                this.out_state,
+                H2OutgoingPumpState::WaitingForResponse { .. }
+            ) && this.try_begin_outgoing_response(guest_done)
+            {
+                made_progress = true;
+            }
+
+            if this.step_outgoing_response(guest_done, cx) {
+                made_progress = true;
+            }
+
+            let out_done = matches!(this.out_state, H2OutgoingPumpState::Finished { .. });
+            if guest_done && out_done {
+                let write_failed = matches!(
+                    this.out_state,
+                    H2OutgoingPumpState::Finished { write_failed: true }
+                );
+                let mut error = this.response_error.take();
+                if error.is_none()
+                    && let Some(Err(ref e)) = this.guest_result
+                {
+                    error = Some(e.to_string());
+                }
+                if error.is_none() && write_failed {
+                    error = Some("HTTP/2 response transmission failed".to_owned());
+                }
+                return Poll::Ready(H2ExchangeOutcome {
+                    status: this.response_status,
+                    bytes_in: this
+                        .header_bytes_in
+                        .saturating_add(this.incoming_pump.bytes_in),
+                    bytes_out: this.bytes_out,
+                    error,
+                });
+            }
+
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_h2_connection_async<F>(
+    engine: &Engine,
+    instance_pre: &NativeComponentInstancePre<WasiHostCtx>,
+    transport: H2Transport,
+    initial_bytes: Vec<u8>,
+    config: &HttpServerConfig,
+    make_ctx: &F,
+    ctrl: Rc<ServerControl>,
+    epoch_ticker: Option<&ServerEpochTicker>,
+) where
+    F: Fn() -> Result<WasiHostCtx>,
+{
+    let is_tls = transport.is_tls();
+    let h2_cfg = h2_server_config_from(config);
+    let h2_conn = H2ServerConn::with_initial_bytes(transport, h2_cfg, initial_bytes);
+    let h2_shutdown = h2_conn.shutdown_handle();
+    let worker_id = ctrl.worker_idx;
+
+    let serve_fut = h2_conn.serve(|req_head, req_body, resp_sender| {
+        let started_at = Instant::now();
+        let (claimed, reached_cap) = ctrl.try_claim_request();
+        if reached_cap {
+            h2_shutdown.initiate_graceful_shutdown();
+        }
+        async move {
+            if !claimed {
+                resp_sender.reset(H2ErrorCode::RefusedStream);
+                return;
+            }
+
+            let parsed = match h2_request_head_to_wasi(
+                req_head,
+                is_tls,
+                config.wasi_config.max_http_headers,
+                config.wasi_config.max_http_header_bytes,
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let bytes_out = send_h2_error_response(resp_sender, "GET", 400, msg).await;
+                    emit_request_metrics_with_protocol(
+                        config,
+                        "UNKNOWN".to_owned(),
+                        String::new(),
+                        400,
+                        started_at,
+                        0,
+                        bytes_out,
+                        "HTTP/2",
+                        worker_id,
+                        Some(msg.to_owned()),
+                    );
+                    return;
+                }
+            };
+
+            let req_method = parsed.method.clone();
+            let req_path = parsed.path_with_query.clone();
+            let header_bytes_in = parsed.header_bytes_in;
+
+            let (body_source, incoming_state, incoming_pump) = if parsed.end_stream {
+                drop(req_body);
+                (
+                    IncomingBodySource::Buffered {
+                        data: Vec::new(),
+                        trailers: None,
+                    },
+                    None,
+                    H2IncomingPump::new(
+                        None,
+                        config.wasi_config.max_http_body_bytes,
+                        config.wasi_config.max_http_headers,
+                        config.wasi_config.max_http_header_bytes,
+                    ),
+                )
+            } else {
+                let state = StreamingIncomingBodyState::new();
+                (
+                    IncomingBodySource::Streaming(Arc::clone(&state)),
+                    Some(state),
+                    H2IncomingPump::new(
+                        Some(req_body),
+                        config.wasi_config.max_http_body_bytes,
+                        config.wasi_config.max_http_headers,
+                        config.wasi_config.max_http_header_bytes,
+                    ),
+                )
+            };
+
+            let ctx = match make_ctx() {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("component error: {e}");
+                    let bytes_out =
+                        send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
+                    emit_request_metrics_with_protocol(
+                        config,
+                        req_method,
+                        req_path,
+                        500,
+                        started_at,
+                        header_bytes_in,
+                        bytes_out,
+                        "HTTP/2",
+                        worker_id,
+                        Some(msg),
+                    );
+                    return;
+                }
+            };
+            let mut store = match Store::try_new(engine, ctx) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("store allocation error: {e}");
+                    let bytes_out =
+                        send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
+                    emit_request_metrics_with_protocol(
+                        config,
+                        req_method,
+                        req_path,
+                        500,
+                        started_at,
+                        header_bytes_in,
+                        bytes_out,
+                        "HTTP/2",
+                        worker_id,
+                        Some(msg),
+                    );
+                    return;
+                }
+            };
+            if let Some(fuel) = config.max_fuel
+                && let Err(e) = store.set_fuel(fuel)
+            {
+                let msg = format!("fuel configuration error: {e}");
+                let bytes_out = send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
+                emit_request_metrics_with_protocol(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    started_at,
+                    header_bytes_in,
+                    bytes_out,
+                    "HTTP/2",
+                    worker_id,
+                    Some(msg),
+                );
+                return;
+            }
+            let _epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+
+            let inst = match instance_pre.instantiate(&mut store) {
+                Ok(i) => i,
+                Err(e) => {
+                    let msg = format!("component error: {e}");
+                    let bytes_out =
+                        send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
+                    emit_request_metrics_with_protocol(
+                        config,
+                        req_method,
+                        req_path,
+                        500,
+                        started_at,
+                        header_bytes_in,
+                        bytes_out,
+                        "HTTP/2",
+                        worker_id,
+                        Some(msg),
+                    );
+                    return;
+                }
+            };
+
+            let outparam_notify = OutparamNotify::new();
+            let (req_h, out_h, slot) = match prepare_incoming_handler_call_with_body_source(
+                &inst,
+                parsed.method,
+                parsed.scheme,
+                parsed.authority,
+                parsed.path_with_query,
+                parsed.headers,
+                body_source,
+                config.wasi_config.max_http_headers,
+                config.wasi_config.max_http_header_bytes,
+                Some(Arc::clone(&outparam_notify)),
+            ) {
+                Ok(triple) => triple,
+                Err(e) => {
+                    let msg = format!("component error: {e}");
+                    let bytes_out =
+                        send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
+                    emit_request_metrics_with_protocol(
+                        config,
+                        req_method,
+                        req_path,
+                        500,
+                        started_at,
+                        header_bytes_in,
+                        bytes_out,
+                        "HTTP/2",
+                        worker_id,
+                        Some(msg),
+                    );
+                    return;
+                }
+            };
+
+            let outcome = {
+                let guest_fut = Box::pin(async {
+                    inst.call_interface_async(
+                        &mut store,
+                        WASI_HTTP_INCOMING_HANDLER,
+                        "handle",
+                        &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
+                    )
+                    .await
+                    .map(|_| ())
+                });
+                DriveH2ExchangeFuture {
+                    guest_fut: Some(guest_fut),
+                    guest_result: None,
+                    incoming_pump,
+                    incoming_state,
+                    incoming_error: None,
+                    response_slot: slot,
+                    outparam_notify,
+                    out_state: H2OutgoingPumpState::WaitingForResponse {
+                        resp_sender: Some(resp_sender),
+                    },
+                    req_method: req_method.clone(),
+                    response_status: 500,
+                    response_error: None,
+                    header_bytes_in,
+                    bytes_out: 0,
+                }
+                .await
+            };
+
+            drop(_epoch_guard);
+
+            emit_request_metrics_with_protocol(
+                config,
+                req_method,
+                req_path,
+                outcome.status,
+                started_at,
+                outcome.bytes_in,
+                outcome.bytes_out,
+                "HTTP/2",
+                worker_id,
+                outcome.error,
+            );
+        }
+    });
+
+    let _ = DriveH2WithShutdownFuture::new(serve_fut, h2_shutdown.clone(), &ctrl).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_http_connection_async<F>(
     engine: &Engine,
@@ -11005,14 +12652,79 @@ async fn drive_http_connection_async<F>(
         {
             return;
         }
+        if config.enable_http2 && tls_conn.negotiated_alpn() == Some(b"h2".as_slice()) {
+            let Ok((h2_transport, initial_bytes)) = tls_conn.into_h2_tls_transport() else {
+                return;
+            };
+            drive_h2_connection_async(
+                engine,
+                instance_pre,
+                h2_transport,
+                initial_bytes,
+                config,
+                make_ctx,
+                ctrl,
+                epoch_ticker,
+            )
+            .await;
+            return;
+        }
         tls_conn
     } else {
-        AsyncServerConn::new_plain(stream)
+        let mut plain = AsyncServerConn::new_plain(stream);
+        if config.enable_http2 {
+            match plain.sniff_h2c_preface(config.read_timeout, &ctrl).await {
+                PlaintextSniffResult::H2c => {
+                    let Ok((h2_transport, initial_bytes)) = plain.into_h2_plain_transport() else {
+                        return;
+                    };
+                    drive_h2_connection_async(
+                        engine,
+                        instance_pre,
+                        h2_transport,
+                        initial_bytes,
+                        config,
+                        make_ctx,
+                        ctrl,
+                        epoch_ticker,
+                    )
+                    .await;
+                    return;
+                }
+                PlaintextSniffResult::ClosedCleanly => return,
+                PlaintextSniffResult::Http1 => {}
+            }
+        }
+        plain
     };
     #[cfg(not(feature = "tls"))]
     let mut conn = {
         let _ = tls_cfg;
-        AsyncServerConn::new_plain(stream)
+        let mut plain = AsyncServerConn::new_plain(stream);
+        if config.enable_http2 {
+            match plain.sniff_h2c_preface(config.read_timeout, &ctrl).await {
+                PlaintextSniffResult::H2c => {
+                    let Ok((h2_transport, initial_bytes)) = plain.into_h2_plain_transport() else {
+                        return;
+                    };
+                    drive_h2_connection_async(
+                        engine,
+                        instance_pre,
+                        h2_transport,
+                        initial_bytes,
+                        config,
+                        make_ctx,
+                        ctrl,
+                        epoch_ticker,
+                    )
+                    .await;
+                    return;
+                }
+                PlaintextSniffResult::ClosedCleanly => return,
+                PlaintextSniffResult::Http1 => {}
+            }
+        }
+        plain
     };
 
     let max_per_conn = config.max_requests_per_connection.max(1);

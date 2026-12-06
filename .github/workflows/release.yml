@@ -57,6 +57,7 @@ jobs:
           ./target/release/wtime-cli --help >/dev/null
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
+          ./tools/wtime-component-host/target/release/wtime-run compile --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --version >/dev/null
           ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
           ./tools/wtime-bindgen/target/release/wtime-bindgen --version >/dev/null
@@ -134,6 +135,8 @@ jobs:
           .\tools\wtime-aot\target\release\wtime-aot.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-component-host\target\release\wtime-run.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-component-host\target\release\wtime-run.exe compile --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
