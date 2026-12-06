@@ -1,0 +1,20 @@
+# Exclude build artifacts, VCS metadata, local test/cache files, and scratch assets
+# from the Docker build context so image builds remain fast and reproducible.
+.git
+.github
+**/target
+**/target/
+store/
+examples/top-three-product*
+favicon.svg
+*.cwasm
+*.wasm
+*.so
+*.dylib
+*.dll
+*.a
+__pycache__/
+*.pyc
+.DS_Store
+dist/
+stage/

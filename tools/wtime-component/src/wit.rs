@@ -172,15 +172,42 @@ pub fn parse_wit_with_context(
     external_interfaces: &BTreeMap<String, InstanceType>,
 ) -> ComponentResult<WitDocument> {
     let tokens = Lexer::new(source).tokenize()?;
-    let empty_worlds = BTreeMap::new();
-    let empty_world_types = BTreeMap::new();
-    let mut parser = Parser::new(
-        tokens,
-        external_interfaces,
-        &empty_worlds,
-        &empty_world_types,
-    );
-    parser.parse_document()
+    let scanned = scan_wit_file(tokens, Path::new("<input>"), true)?;
+    check_duplicate_items(&scanned.items)?;
+
+    let mut ctx = DirResolveCtx::default();
+    for (k, v) in external_interfaces {
+        ctx.known_interfaces.insert(k.clone(), v.clone());
+        ctx.declared.qualified_interfaces.insert(k.clone());
+    }
+    ctx.register_declared_items(&scanned.items);
+
+    let (iface_items, world_items): (Vec<_>, Vec<_>) = scanned
+        .items
+        .into_iter()
+        .partition(|item| item.kind == PendingKind::Interface);
+
+    let resolved_ifaces = resolve_interface_items(iface_items, &mut ctx, true)?;
+    let resolved_worlds = resolve_world_items(world_items, &mut ctx, true)?;
+
+    let mut doc = WitDocument {
+        package: scanned.file_package.clone(),
+        ..WitDocument::default()
+    };
+    for (_, pkg, name, iface) in resolved_ifaces {
+        if pkg == doc.package || doc.package.is_none() {
+            doc.interfaces.insert(name, iface);
+        }
+    }
+    for (_, pkg, name, world, wtypes) in resolved_worlds {
+        if pkg == doc.package || doc.package.is_none() {
+            doc.worlds.insert(name.clone(), world);
+            if !wtypes.is_empty() {
+                doc.world_types.insert(name, wtypes);
+            }
+        }
+    }
+    Ok(doc)
 }
 
 /// Resolves a multi-file WIT directory (`wit/` and optional `wit/deps/` tree) into a merged
@@ -545,18 +572,94 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-'
 }
 
+/// Selects the canonical target ID from a complete set of declared WIT interface or world IDs:
+/// 1. Exact match (`declared.get(path)`).
+/// 2. SemVer-compatible version match (highest full SemVer 2.0.0 precedence + deterministic
+///    tie-breaker).
+/// 3. Version-omitted qualified path (`ns:pkg/item`) matching the highest SemVer-versioned entry
+///    (`ns:pkg/item@ver`) using full SemVer 2.0.0 precedence (including prerelease ordering) and a
+///    deterministic tie-breaker for build metadata.
+fn select_declared_wit_id<'a>(declared: &'a BTreeSet<String>, path: &str) -> Option<&'a str> {
+    if let Some(exact) = declared.get(path) {
+        return Some(exact.as_str());
+    }
+    if let Some((req_prefix, req_ver)) = split_versioned_interface(path) {
+        let search_prefix = &path[..req_prefix.len() + 1];
+        let mut best: Option<(SemVer<'a>, &'a str)> = None;
+        for k in declared.range::<str, _>((
+            std::ops::Bound::Included(search_prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !k.starts_with(search_prefix) {
+                break;
+            }
+            let Some((cand_prefix, cand_ver)) = split_versioned_interface(k) else {
+                continue;
+            };
+            if cand_prefix != req_prefix || !req_ver.is_compatible_with(&cand_ver) {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_v, best_k)) => {
+                    cand_ver
+                        .cmp_precedence_deterministic(best_v)
+                        .then_with(|| k.as_str().cmp(*best_k))
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if is_better {
+                best = Some((cand_ver, k.as_str()));
+            }
+        }
+        return best.map(|(_, k)| k);
+    }
+    if !path.contains('@') && path.contains(':') && path.contains('/') {
+        let search_prefix = format!("{path}@");
+        let mut best: Option<(SemVer<'a>, &'a str)> = None;
+        for k in declared.range::<str, _>((
+            std::ops::Bound::Included(search_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !k.starts_with(&search_prefix) {
+                break;
+            }
+            let Some((cand_prefix, cand_ver)) = split_versioned_interface(k) else {
+                continue;
+            };
+            if cand_prefix != path {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_v, best_k)) => {
+                    cand_ver
+                        .cmp_precedence_deterministic(best_v)
+                        .then_with(|| k.as_str().cmp(*best_k))
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if is_better {
+                best = Some((cand_ver, k.as_str()));
+            }
+        }
+        return best.map(|(_, k)| k);
+    }
+    None
+}
+
 /// Looks up a WIT interface or world path in `map`:
 /// 1. Exact match (`map.get_key_value(path)`).
 /// 2. SemVer-compatible version match (`lookup_semver_compatible`).
 /// 3. Version-omitted qualified path (`ns:pkg/item`) matching the highest SemVer-versioned
-///    entry (`ns:pkg/item@ver`).
+///    entry (`ns:pkg/item@ver`) using full SemVer 2.0.0 precedence.
 fn lookup_wit_item<'a, V>(map: &'a BTreeMap<String, V>, path: &str) -> Option<(&'a str, &'a V)> {
     if let Some((k, v)) = lookup_semver_compatible(map, path) {
         return Some((k, v));
     }
     if !path.contains('@') && path.contains(':') && path.contains('/') {
         let search_prefix = format!("{path}@");
-        let mut best: Option<(Option<SemVer<'a>>, &'a str, &'a V)> = None;
+        let mut best: Option<(SemVer<'a>, &'a str, &'a V)> = None;
         for (k, v) in map.range::<str, _>((
             std::ops::Bound::Included(search_prefix.as_str()),
             std::ops::Bound::Unbounded,
@@ -564,15 +667,20 @@ fn lookup_wit_item<'a, V>(map: &'a BTreeMap<String, V>, path: &str) -> Option<(&
             if !k.starts_with(&search_prefix) {
                 break;
             }
-            let cand_ver = split_versioned_interface(k).map(|(_, ver)| ver);
-            let is_better = match (&best, &cand_ver) {
-                (None, _) => true,
-                (Some((Some(best_v), _, _)), Some(cand_v)) => {
-                    cand_v.cmp_core_version(best_v) == std::cmp::Ordering::Greater
+            let Some((cand_prefix, cand_ver)) = split_versioned_interface(k) else {
+                continue;
+            };
+            if cand_prefix != path {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_v, best_k, _)) => {
+                    cand_ver
+                        .cmp_precedence_deterministic(best_v)
+                        .then_with(|| k.as_str().cmp(*best_k))
+                        == std::cmp::Ordering::Greater
                 }
-                (Some((None, _, _)), Some(_)) => true,
-                (Some((Some(_), _, _)), None) => false,
-                (Some((None, best_k, _)), None) => k.as_str() > *best_k,
             };
             if is_better {
                 best = Some((cand_ver, k.as_str(), v));
@@ -589,12 +697,36 @@ fn lookup_wit_item<'a, V>(map: &'a BTreeMap<String, V>, path: &str) -> Option<(&
 
 type WorldTypesMap = BTreeMap<String, BTreeMap<String, ComponentType>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnresolvedRefKind {
+    Interface,
+    WorldInclude,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnresolvedRef {
+    kind: UnresolvedRefKind,
+    /// Alias-expanded target path.
+    target: String,
+    /// Raw path written in WIT source.
+    raw: String,
+}
+
+#[derive(Default)]
+struct DeclaredIndex {
+    qualified_interfaces: BTreeSet<String>,
+    per_pkg_interfaces: BTreeMap<String, BTreeSet<String>>,
+    qualified_worlds: BTreeSet<String>,
+    per_pkg_worlds: BTreeMap<String, BTreeSet<String>>,
+}
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     external_interfaces: &'a BTreeMap<String, InstanceType>,
     external_worlds: &'a BTreeMap<String, ComponentType>,
     external_world_types: &'a WorldTypesMap,
+    declared: Option<&'a DeclaredIndex>,
     local_interfaces: BTreeMap<String, InstanceType>,
     qualified_interfaces: BTreeMap<String, InstanceType>,
     local_worlds: BTreeMap<String, ComponentType>,
@@ -604,10 +736,10 @@ struct Parser<'a> {
     /// Top-level `use ns:pkg/iface@ver as alias;` mappings (`alias -> target path`).
     top_use_aliases: BTreeMap<String, String>,
     current_package: Option<WitPackageName>,
-    /// When `true`, unresolved interface/world references record `deferred_ref` so multi-file
+    /// When `true`, unresolved interface/world references append to `deferred_refs` so fixed-point
     /// resolution can retry once dependencies are parsed.
     strict_refs: bool,
-    deferred_ref: Option<String>,
+    deferred_refs: Vec<UnresolvedRef>,
 }
 
 impl<'a> Parser<'a> {
@@ -623,6 +755,7 @@ impl<'a> Parser<'a> {
             external_interfaces,
             external_worlds,
             external_world_types,
+            declared: None,
             local_interfaces: BTreeMap::new(),
             qualified_interfaces: BTreeMap::new(),
             local_worlds: BTreeMap::new(),
@@ -632,7 +765,7 @@ impl<'a> Parser<'a> {
             top_use_aliases: BTreeMap::new(),
             current_package: None,
             strict_refs: false,
-            deferred_ref: None,
+            deferred_refs: Vec::new(),
         }
     }
 
@@ -732,6 +865,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_semver(&mut self) -> ComponentResult<String> {
+        let start_offset = self.peek().offset;
         let mut ver = String::new();
         let mut last_end: Option<usize> = None;
         loop {
@@ -778,8 +912,12 @@ impl<'a> Parser<'a> {
             }
         }
         if ver.is_empty() {
+            return Err(ComponentError::wit("expected semver version after '@'").at(start_offset));
+        }
+        if SemVer::parse(&ver).is_none() {
             return Err(
-                ComponentError::wit("expected semver version after '@'").at(self.peek().offset)
+                ComponentError::wit(format!("invalid semver version '{ver}' after '@'"))
+                    .at(start_offset),
             );
         }
         Ok(ver)
@@ -829,94 +967,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_document(&mut self) -> ComponentResult<WitDocument> {
-        let mut doc = WitDocument::default();
-
-        self.skip_gates()?;
-        if self.eat_keyword("package") {
-            let pkg = self.parse_package_name()?;
-            self.current_package = Some(pkg.clone());
-            doc.package = Some(pkg);
-            if self.eat(TokenKind::LBrace) {
-                self.parse_package_items(&mut doc)?;
-                self.expect(TokenKind::RBrace)?;
-                return Ok(doc);
-            } else {
-                self.expect(TokenKind::Semicolon)?;
-            }
-        }
-
-        self.parse_package_items(&mut doc)?;
-        if self.peek().kind != TokenKind::Eof {
-            let tok = self.peek();
-            return Err(ComponentError::wit(format!(
-                "unexpected token {:?} at top level",
-                tok.kind
-            ))
-            .at(tok.offset));
-        }
-        Ok(doc)
-    }
-
-    fn parse_package_items(&mut self, doc: &mut WitDocument) -> ComponentResult<()> {
-        loop {
-            self.skip_gates()?;
-            if self.peek().kind == TokenKind::Eof || self.peek().kind == TokenKind::RBrace {
-                break;
-            }
-            if self.eat_keyword("interface") {
-                let name = self.expect_ident()?;
-                let iface = self.parse_interface_body()?;
-                self.local_interfaces.insert(name.clone(), iface.clone());
-                if let Some(pkg) = &self.current_package {
-                    self.qualified_interfaces
-                        .insert(pkg.interface_id(&name), iface.clone());
-                }
-                doc.interfaces.insert(name, iface);
-            } else if self.eat_keyword("world") {
-                let name = self.expect_ident()?;
-                let (world, types) = self.parse_world_body()?;
-                self.local_worlds.insert(name.clone(), world.clone());
-                if let Some(pkg) = &self.current_package {
-                    let qname = pkg.interface_id(&name);
-                    self.qualified_worlds.insert(qname.clone(), world.clone());
-                    if !types.is_empty() {
-                        self.qualified_world_types.insert(qname, types.clone());
-                    }
-                }
-                doc.worlds.insert(name.clone(), world);
-                if !types.is_empty() {
-                    self.local_world_types.insert(name.clone(), types.clone());
-                    doc.world_types.insert(name, types);
-                }
-            } else if self.eat_keyword("use") {
-                // Top-level use alias (`use pkg:name/iface@ver [as alias];`)
-                let path = self.parse_use_path()?;
-                let alias = if self.eat_keyword("as") {
-                    self.expect_ident()?
-                } else {
-                    local_name_from_wit_path(&path).to_owned()
-                };
-                self.expect(TokenKind::Semicolon)?;
-                self.top_use_aliases.insert(alias, path);
-            } else if self.eat_keyword("package") {
-                let pkg = self.parse_package_name()?;
-                self.current_package = Some(pkg);
-                self.expect(TokenKind::LBrace)?;
-                self.parse_package_items(doc)?;
-                self.expect(TokenKind::RBrace)?;
-            } else {
-                let tok = self.peek();
-                return Err(ComponentError::wit(format!(
-                    "expected 'interface', 'world', or 'package', found {:?}",
-                    tok.kind
-                ))
-                .at(tok.offset));
-            }
-        }
-        Ok(())
-    }
-
     fn resolve_alias_path<'b>(&'b self, path: &'b str) -> &'b str {
         if !path.contains(':')
             && !path.contains('/')
@@ -929,6 +979,43 @@ impl<'a> Parser<'a> {
 
     fn lookup_interface_with_key(&self, raw_path: &str) -> Option<(String, &InstanceType)> {
         let path = self.resolve_alias_path(raw_path);
+        if let Some(declared) = self.declared {
+            let pkey = package_key(&self.current_package);
+            if !path.contains(':') && !path.contains('/') {
+                if declared
+                    .per_pkg_interfaces
+                    .get(&pkey)
+                    .is_some_and(|set| set.contains(path))
+                {
+                    return self.local_interfaces.get_key_value(path).map(|(k, v)| {
+                        let canonical = match &self.current_package {
+                            Some(pkg) => pkg.interface_id(k),
+                            None => k.clone(),
+                        };
+                        (canonical, v)
+                    });
+                }
+                if let Some(target_id) =
+                    select_declared_wit_id(&declared.qualified_interfaces, path)
+                {
+                    if let Some((k, v)) = self.qualified_interfaces.get_key_value(target_id) {
+                        return Some((k.clone(), v));
+                    }
+                    if let Some((k, v)) = self.external_interfaces.get_key_value(target_id) {
+                        return Some((k.clone(), v));
+                    }
+                }
+                return None;
+            }
+            let target_id = select_declared_wit_id(&declared.qualified_interfaces, path)?;
+            if let Some((k, v)) = self.qualified_interfaces.get_key_value(target_id) {
+                return Some((k.clone(), v));
+            }
+            if let Some((k, v)) = self.external_interfaces.get_key_value(target_id) {
+                return Some((k.clone(), v));
+            }
+            return None;
+        }
         if let Some((k, v)) = self.local_interfaces.get_key_value(path) {
             let canonical = match &self.current_package {
                 Some(pkg) => pkg.interface_id(k),
@@ -950,6 +1037,38 @@ impl<'a> Parser<'a> {
         raw_path: &str,
     ) -> Option<(&ComponentType, Option<&BTreeMap<String, ComponentType>>)> {
         let path = self.resolve_alias_path(raw_path);
+        if let Some(declared) = self.declared {
+            let pkey = package_key(&self.current_package);
+            if !path.contains(':') && !path.contains('/') {
+                if declared
+                    .per_pkg_worlds
+                    .get(&pkey)
+                    .is_some_and(|set| set.contains(path))
+                {
+                    return self
+                        .local_worlds
+                        .get(path)
+                        .map(|w| (w, self.local_world_types.get(path)));
+                }
+                if let Some(target_id) = select_declared_wit_id(&declared.qualified_worlds, path) {
+                    if let Some(w) = self.qualified_worlds.get(target_id) {
+                        return Some((w, self.qualified_world_types.get(target_id)));
+                    }
+                    if let Some(w) = self.external_worlds.get(target_id) {
+                        return Some((w, self.external_world_types.get(target_id)));
+                    }
+                }
+                return None;
+            }
+            let target_id = select_declared_wit_id(&declared.qualified_worlds, path)?;
+            if let Some(w) = self.qualified_worlds.get(target_id) {
+                return Some((w, self.qualified_world_types.get(target_id)));
+            }
+            if let Some(w) = self.external_worlds.get(target_id) {
+                return Some((w, self.external_world_types.get(target_id)));
+            }
+            return None;
+        }
         if let Some(w) = self.local_worlds.get(path) {
             return Some((w, self.local_world_types.get(path)));
         }
@@ -973,7 +1092,12 @@ impl<'a> Parser<'a> {
             .lookup_interface_with_key(&path)
             .map(|(_, iface)| iface.clone());
         if source_iface.is_none() && self.strict_refs {
-            self.deferred_ref = Some(path.clone());
+            let expanded = self.resolve_alias_path(&path).to_owned();
+            self.deferred_refs.push(UnresolvedRef {
+                kind: UnresolvedRefKind::Interface,
+                target: expanded,
+                raw: path.clone(),
+            });
         }
         loop {
             if self.peek().kind == TokenKind::RBrace {
@@ -1173,8 +1297,15 @@ impl<'a> Parser<'a> {
                         let old_name = self.expect_ident()?;
                         self.expect_keyword("as")?;
                         let new_name = self.expect_ident()?;
-                        renames.insert(old_name, new_name);
-                        let _ = self.eat(TokenKind::Comma);
+                        if renames.insert(old_name.clone(), new_name).is_some() {
+                            return Err(ComponentError::wit(format!(
+                                "duplicate rename entry '{old_name}' in 'include {path} with {{ ... }}'"
+                            )));
+                        }
+                        if !self.eat(TokenKind::Comma) {
+                            self.expect(TokenKind::RBrace)?;
+                            break;
+                        }
                     }
                     let _ = self.eat(TokenKind::Semicolon);
                 } else {
@@ -1191,22 +1322,106 @@ impl<'a> Parser<'a> {
                     let inc_imports = inc_imports.clone();
                     let inc_exports = inc_exports.clone();
                     let inc_types = inc_types.cloned();
-                    for (k, v) in inc_imports {
-                        let renamed = renames.get(&k).cloned().unwrap_or(k);
-                        imports.entry(renamed).or_insert(v);
-                    }
-                    for (k, v) in inc_exports {
-                        let renamed = renames.get(&k).cloned().unwrap_or(k);
-                        exports.entry(renamed).or_insert(v);
-                    }
-                    if let Some(wt) = inc_types {
-                        for (k, v) in wt {
-                            let renamed = renames.get(&k).cloned().unwrap_or(k);
-                            type_env.entry(renamed).or_insert(v);
+
+                    // Validate every `with { src as dst }` source exists in the included world.
+                    for src_name in renames.keys() {
+                        let exists = inc_imports.contains_key(src_name)
+                            || inc_exports.contains_key(src_name)
+                            || inc_types
+                                .as_ref()
+                                .is_some_and(|wt| wt.contains_key(src_name));
+                        if !exists {
+                            return Err(ComponentError::wit(format!(
+                                "world '{path}' does not declare '{src_name}' referenced in 'include ... with'"
+                            )));
                         }
                     }
+
+                    // Validate and merge included imports (detecting destination collisions).
+                    let mut seen_imp_dst = BTreeSet::new();
+                    let mut staged_imports = Vec::with_capacity(inc_imports.len());
+                    for (k, v) in inc_imports {
+                        let was_renamed = renames.contains_key(&k);
+                        let renamed = renames.get(&k).cloned().unwrap_or(k);
+                        if !seen_imp_dst.insert(renamed.clone()) {
+                            return Err(ComponentError::wit(format!(
+                                "conflicting import destination '{renamed}' in 'include {path} with'"
+                            )));
+                        }
+                        if let Some(existing) = imports.get(&renamed) {
+                            let allow_interface_union = !was_renamed
+                                && matches!(existing, ComponentType::Instance(_))
+                                && existing == &v;
+                            if !allow_interface_union {
+                                return Err(ComponentError::wit(format!(
+                                    "conflicting import '{renamed}' when including world '{path}'"
+                                )));
+                            }
+                        }
+                        staged_imports.push((renamed, v));
+                    }
+
+                    // Validate and merge included exports (detecting destination collisions).
+                    let mut seen_exp_dst = BTreeSet::new();
+                    let mut staged_exports = Vec::with_capacity(inc_exports.len());
+                    for (k, v) in inc_exports {
+                        let renamed = renames.get(&k).cloned().unwrap_or(k);
+                        if !seen_exp_dst.insert(renamed.clone()) {
+                            return Err(ComponentError::wit(format!(
+                                "conflicting export destination '{renamed}' in 'include {path} with'"
+                            )));
+                        }
+                        if exports.contains_key(&renamed) {
+                            return Err(ComponentError::wit(format!(
+                                "conflicting export '{renamed}' when including world '{path}'"
+                            )));
+                        }
+                        staged_exports.push((renamed, v));
+                    }
+
+                    // Validate and merge included world types.
+                    let mut staged_types = Vec::new();
+                    if let Some(wt) = inc_types {
+                        let mut seen_type_dst = BTreeSet::new();
+                        for (k, v) in wt {
+                            let was_renamed = renames.contains_key(&k);
+                            let renamed = renames.get(&k).cloned().unwrap_or(k);
+                            if !seen_type_dst.insert(renamed.clone()) {
+                                return Err(ComponentError::wit(format!(
+                                    "conflicting type destination '{renamed}' in 'include {path} with'"
+                                )));
+                            }
+                            if let Some(existing) = type_env.get(&renamed)
+                                && (was_renamed || existing != &v)
+                            {
+                                return Err(ComponentError::wit(format!(
+                                    "conflicting type '{renamed}' when including world '{path}'"
+                                )));
+                            }
+                            staged_types.push((renamed, v));
+                        }
+                    }
+
+                    for (k, v) in staged_imports {
+                        imports.entry(k).or_insert(v);
+                    }
+                    for (k, v) in staged_exports {
+                        exports.insert(k, v);
+                    }
+                    for (k, v) in staged_types {
+                        type_env.entry(k).or_insert(v);
+                    }
                 } else if self.strict_refs {
-                    self.deferred_ref = Some(path);
+                    let expanded = self.resolve_alias_path(&path).to_owned();
+                    self.deferred_refs.push(UnresolvedRef {
+                        kind: UnresolvedRefKind::WorldInclude,
+                        target: expanded,
+                        raw: path,
+                    });
+                } else {
+                    return Err(ComponentError::wit(format!(
+                        "unresolved WIT world include '{path}'"
+                    )));
                 }
             } else {
                 let tok = self.peek();
@@ -1254,21 +1469,29 @@ impl<'a> Parser<'a> {
             .lookup_interface_with_key(&path)
             .map(|(k, iface)| (k, iface.clone()));
         if resolved.is_none() && self.strict_refs {
-            self.deferred_ref = Some(path.clone());
+            let expanded = self.resolve_alias_path(&path).to_owned();
+            self.deferred_refs.push(UnresolvedRef {
+                kind: UnresolvedRefKind::Interface,
+                target: expanded,
+                raw: path.clone(),
+            });
         }
+        let effective = self.resolve_alias_path(&path).to_owned();
         let (canonical_name, iface) = match resolved {
             Some((resolved_key, iface)) => {
                 // Preserve explicitly versioned qualified paths; otherwise adopt the canonical
                 // resolved key (which fills in package prefix / SemVer version / alias target).
-                let canonical = if path.contains(':') && path.contains('/') && path.contains('@') {
-                    path
+                let canonical = if effective.contains(':')
+                    && effective.contains('/')
+                    && effective.contains('@')
+                {
+                    effective
                 } else {
                     resolved_key
                 };
                 (canonical, iface)
             }
             None => {
-                let effective = self.resolve_alias_path(&path).to_owned();
                 let canonical = if !effective.contains(':') && !effective.contains('/') {
                     match &self.current_package {
                         Some(pkg) => pkg.interface_id(&effective),
@@ -1606,6 +1829,7 @@ struct PendingTopItem {
     body_tokens: Vec<Token>,
     source_path: PathBuf,
     top_use_aliases: BTreeMap<String, String>,
+    is_root: bool,
 }
 
 struct ScannedFile {
@@ -1614,8 +1838,13 @@ struct ScannedFile {
 }
 
 /// Scans a single tokenized WIT file into its optional file-level `package ns:name@ver;` header
-/// and individual top-level `interface` / `world` body token slices.
-fn scan_wit_file(tokens: Vec<Token>, source_path: &Path) -> ComponentResult<ScannedFile> {
+/// and individual top-level `interface` / `world` body token slices with complete block-scoped
+/// top-level `use` aliases attached.
+fn scan_wit_file(
+    tokens: Vec<Token>,
+    source_path: &Path,
+    is_root: bool,
+) -> ComponentResult<ScannedFile> {
     let empty_ifaces = BTreeMap::new();
     let empty_worlds = BTreeMap::new();
     let empty_world_types = BTreeMap::new();
@@ -1624,33 +1853,37 @@ fn scan_wit_file(tokens: Vec<Token>, source_path: &Path) -> ComponentResult<Scan
 
     let mut file_package: Option<WitPackageName> = None;
     let mut items = Vec::new();
-    let mut aliases = BTreeMap::new();
 
     if scanner.eat_keyword("package") {
         let pkg = scanner.parse_package_name()?;
         if scanner.eat(TokenKind::LBrace) {
             file_package = Some(pkg.clone());
-            scan_package_block_items(
-                &mut scanner,
-                Some(pkg),
-                source_path,
-                &mut aliases,
-                &mut items,
-            )?;
+            scan_package_block_items(&mut scanner, Some(pkg), source_path, is_root, &mut items)?;
             scanner.expect(TokenKind::RBrace)?;
+            // Support additional top-level `package ... { ... }` blocks in the same file.
+            loop {
+                scanner.skip_gates()?;
+                if !scanner.eat_keyword("package") {
+                    break;
+                }
+                let next_pkg = scanner.parse_package_name()?;
+                scanner.expect(TokenKind::LBrace)?;
+                scan_package_block_items(
+                    &mut scanner,
+                    Some(next_pkg),
+                    source_path,
+                    is_root,
+                    &mut items,
+                )?;
+                scanner.expect(TokenKind::RBrace)?;
+            }
         } else {
             scanner.expect(TokenKind::Semicolon)?;
             file_package = Some(pkg.clone());
-            scan_package_block_items(
-                &mut scanner,
-                Some(pkg),
-                source_path,
-                &mut aliases,
-                &mut items,
-            )?;
+            scan_package_block_items(&mut scanner, Some(pkg), source_path, is_root, &mut items)?;
         }
     } else {
-        scan_package_block_items(&mut scanner, None, source_path, &mut aliases, &mut items)?;
+        scan_package_block_items(&mut scanner, None, source_path, is_root, &mut items)?;
     }
 
     if scanner.peek().kind != TokenKind::Eof {
@@ -1673,9 +1906,11 @@ fn scan_package_block_items(
     scanner: &mut Parser<'_>,
     current_pkg: Option<WitPackageName>,
     source_path: &Path,
-    aliases: &mut BTreeMap<String, String>,
+    is_root: bool,
     out: &mut Vec<PendingTopItem>,
 ) -> ComponentResult<()> {
+    let mut block_aliases = BTreeMap::new();
+    let mut block_items = Vec::new();
     loop {
         scanner.skip_gates()?;
         if scanner.peek().kind == TokenKind::Eof || scanner.peek().kind == TokenKind::RBrace {
@@ -1684,24 +1919,26 @@ fn scan_package_block_items(
         if scanner.eat_keyword("interface") {
             let name = scanner.expect_ident()?;
             let body_tokens = capture_braced_tokens(scanner, source_path)?;
-            out.push(PendingTopItem {
+            block_items.push(PendingTopItem {
                 kind: PendingKind::Interface,
                 package: current_pkg.clone(),
                 name,
                 body_tokens,
                 source_path: source_path.to_path_buf(),
-                top_use_aliases: aliases.clone(),
+                top_use_aliases: BTreeMap::new(),
+                is_root,
             });
         } else if scanner.eat_keyword("world") {
             let name = scanner.expect_ident()?;
             let body_tokens = capture_braced_tokens(scanner, source_path)?;
-            out.push(PendingTopItem {
+            block_items.push(PendingTopItem {
                 kind: PendingKind::World,
                 package: current_pkg.clone(),
                 name,
                 body_tokens,
                 source_path: source_path.to_path_buf(),
-                top_use_aliases: aliases.clone(),
+                top_use_aliases: BTreeMap::new(),
+                is_root,
             });
         } else if scanner.eat_keyword("use") {
             let path = scanner.parse_use_path()?;
@@ -1711,18 +1948,11 @@ fn scan_package_block_items(
                 local_name_from_wit_path(&path).to_owned()
             };
             scanner.expect(TokenKind::Semicolon)?;
-            aliases.insert(alias, path);
+            block_aliases.insert(alias, path);
         } else if scanner.eat_keyword("package") {
             let nested_pkg = scanner.parse_package_name()?;
             scanner.expect(TokenKind::LBrace)?;
-            let mut nested_aliases = BTreeMap::new();
-            scan_package_block_items(
-                scanner,
-                Some(nested_pkg),
-                source_path,
-                &mut nested_aliases,
-                out,
-            )?;
+            scan_package_block_items(scanner, Some(nested_pkg), source_path, is_root, out)?;
             scanner.expect(TokenKind::RBrace)?;
         } else {
             let tok = scanner.peek();
@@ -1734,6 +1964,12 @@ fn scan_package_block_items(
             .at(tok.offset));
         }
     }
+    // Attach the complete package-block alias map so aliases declared after an interface or
+    // world remain visible everywhere in the same file/package block.
+    for item in &mut block_items {
+        item.top_use_aliases = block_aliases.clone();
+    }
+    out.extend(block_items);
     Ok(())
 }
 
@@ -1862,6 +2098,7 @@ fn collect_dep_wit_groups(
 fn scan_directory_package_group(
     dir_label: &Path,
     files: &[PathBuf],
+    is_root: bool,
 ) -> ComponentResult<(Option<WitPackageName>, Vec<PendingTopItem>)> {
     let mut consistent_pkg: Option<(WitPackageName, PathBuf)> = None;
     let mut scanned_files: Vec<(PathBuf, ScannedFile)> = Vec::with_capacity(files.len());
@@ -1876,7 +2113,7 @@ fn scan_directory_package_group(
         let tokens = Lexer::new(&source).tokenize().map_err(|err| {
             ComponentError::wit(format!("in '{}': {}", file.display(), err.message))
         })?;
-        let scanned = scan_wit_file(tokens, file)?;
+        let scanned = scan_wit_file(tokens, file, is_root)?;
         if let Some(pkg) = &scanned.file_package {
             if let Some((prev_pkg, prev_file)) = &consistent_pkg {
                 if prev_pkg != pkg {
@@ -1919,6 +2156,7 @@ fn package_key(pkg: &Option<WitPackageName>) -> String {
 
 #[derive(Default)]
 struct DirResolveCtx {
+    declared: DeclaredIndex,
     known_interfaces: BTreeMap<String, InstanceType>,
     per_pkg_interfaces: BTreeMap<String, BTreeMap<String, InstanceType>>,
     known_worlds: BTreeMap<String, ComponentType>,
@@ -1928,143 +2166,269 @@ struct DirResolveCtx {
     known_packages: BTreeSet<String>,
 }
 
+impl DirResolveCtx {
+    fn register_declared_items(&mut self, items: &[PendingTopItem]) {
+        for item in items {
+            let pkey = package_key(&item.package);
+            if let Some(pkg) = &item.package {
+                self.known_packages.insert(pkg.display_name());
+            }
+            match item.kind {
+                PendingKind::Interface => {
+                    self.declared
+                        .per_pkg_interfaces
+                        .entry(pkey)
+                        .or_default()
+                        .insert(item.name.clone());
+                    if let Some(pkg) = &item.package {
+                        self.declared
+                            .qualified_interfaces
+                            .insert(pkg.interface_id(&item.name));
+                    }
+                }
+                PendingKind::World => {
+                    self.declared
+                        .per_pkg_worlds
+                        .entry(pkey)
+                        .or_default()
+                        .insert(item.name.clone());
+                    if let Some(pkg) = &item.package {
+                        self.declared
+                            .qualified_worlds
+                            .insert(pkg.interface_id(&item.name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_local_wit_ref(target: &str) -> bool {
+    !target.contains(':') && !target.contains('/')
+}
+
+fn is_known_package_ref(target: &str, known_packages: &BTreeSet<String>) -> bool {
+    let target_pkg = target.split('/').next().unwrap_or("");
+    if target_pkg.is_empty() {
+        return false;
+    }
+    let prefix = format!("{target_pkg}@");
+    known_packages
+        .iter()
+        .any(|p| p == target_pkg || p.starts_with(&prefix))
+}
+
+fn is_stubbable_ref(uref: &UnresolvedRef, ctx: &DirResolveCtx, allow_external_stub: bool) -> bool {
+    allow_external_stub
+        && uref.kind == UnresolvedRefKind::Interface
+        && !is_local_wit_ref(&uref.target)
+        && !is_known_package_ref(&uref.target, &ctx.known_packages)
+}
+
+fn format_unresolved_ref_error(
+    item: &PendingTopItem,
+    scope_kind: &str,
+    uref: &UnresolvedRef,
+) -> ComponentError {
+    let what = match uref.kind {
+        UnresolvedRefKind::Interface => "WIT interface reference",
+        UnresolvedRefKind::WorldInclude => "WIT world include",
+    };
+    if uref.raw == uref.target {
+        ComponentError::wit(format!(
+            "in '{}' ({scope_kind} '{}'): unresolved {what} '{}'",
+            item.source_path.display(),
+            item.name,
+            uref.target
+        ))
+    } else {
+        ComponentError::wit(format!(
+            "in '{}' ({scope_kind} '{}'): unresolved {what} '{}' (aliased to '{}')",
+            item.source_path.display(),
+            item.name,
+            uref.raw,
+            uref.target
+        ))
+    }
+}
+
+type ResolvedInterfaceEntry = (bool, Option<WitPackageName>, String, InstanceType);
+
 fn resolve_interface_items(
     items: Vec<PendingTopItem>,
     ctx: &mut DirResolveCtx,
     allow_external_stub: bool,
-) -> ComponentResult<Vec<(Option<WitPackageName>, String, InstanceType)>> {
+) -> ComponentResult<Vec<ResolvedInterfaceEntry>> {
     let empty_worlds = BTreeMap::new();
     let empty_world_types = BTreeMap::new();
     let mut pending = items;
     let mut resolved = Vec::new();
 
-    // Fixed-point passes with strict_refs = true so intra-package and cross-package `use`
-    // statements always resolve against real loaded interfaces regardless of file order.
+    // Outer loop alternates strict fixed-point passes with stubbing ONLY items whose EVERY
+    // unresolved reference is an out-of-tree external interface (never local/known-pkg cycles).
     loop {
-        let mut next_pending = Vec::new();
-        let mut made_progress = false;
+        // Strict fixed-point passes using the pre-indexed declaration set so file order never
+        // causes an early fallback version to override an exact or higher declared version.
+        loop {
+            let mut next_pending = Vec::new();
+            let mut made_progress = false;
+
+            for item in pending {
+                let pkey = package_key(&item.package);
+                let mut parser = Parser::new(
+                    item.body_tokens.clone(),
+                    &ctx.known_interfaces,
+                    &empty_worlds,
+                    &empty_world_types,
+                );
+                parser.declared = Some(&ctx.declared);
+                parser.current_package = item.package.clone();
+                parser.top_use_aliases = item.top_use_aliases.clone();
+                if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
+                    parser.local_interfaces = locals.clone();
+                }
+                parser.strict_refs = true;
+
+                match parser.parse_interface_body() {
+                    Ok(iface) => {
+                        if !parser.deferred_refs.is_empty() {
+                            next_pending.push(item);
+                        } else {
+                            if let Some(pkg) = &item.package {
+                                ctx.known_interfaces
+                                    .insert(pkg.interface_id(&item.name), iface.clone());
+                            }
+                            ctx.per_pkg_interfaces
+                                .entry(pkey)
+                                .or_default()
+                                .insert(item.name.clone(), iface.clone());
+                            resolved.push((item.is_root, item.package, item.name, iface));
+                            made_progress = true;
+                        }
+                    }
+                    Err(err) => {
+                        if !parser.deferred_refs.is_empty() {
+                            next_pending.push(item);
+                        } else {
+                            let mut wrapped = ComponentError::wit(format!(
+                                "in '{}' (interface '{}'): {}",
+                                item.source_path.display(),
+                                item.name,
+                                err.message
+                            ));
+                            wrapped.offset = err.offset;
+                            return Err(wrapped);
+                        }
+                    }
+                }
+            }
+
+            pending = next_pending;
+            if pending.is_empty() || !made_progress {
+                break;
+            }
+        }
+
+        if pending.is_empty() {
+            break;
+        }
+
+        // Probe every remaining pending item to see if ALL of its unresolved references are
+        // stubbable out-of-tree external interfaces.
+        let mut still_pending = Vec::new();
+        let mut stub_progress = false;
+        let mut first_error: Option<ComponentError> = None;
 
         for item in pending {
             let pkey = package_key(&item.package);
-            let mut parser = Parser::new(
+            let mut probe = Parser::new(
                 item.body_tokens.clone(),
                 &ctx.known_interfaces,
                 &empty_worlds,
                 &empty_world_types,
             );
+            probe.declared = Some(&ctx.declared);
+            probe.current_package = item.package.clone();
+            probe.top_use_aliases = item.top_use_aliases.clone();
+            if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
+                probe.local_interfaces = locals.clone();
+            }
+            probe.strict_refs = true;
+            let probe_res = probe.parse_interface_body();
+
+            if probe.deferred_refs.is_empty() {
+                if let Err(err) = probe_res {
+                    let mut wrapped = ComponentError::wit(format!(
+                        "in '{}' (interface '{}'): {}",
+                        item.source_path.display(),
+                        item.name,
+                        err.message
+                    ));
+                    wrapped.offset = err.offset;
+                    return Err(wrapped);
+                }
+            } else if let Some(bad_ref) = probe
+                .deferred_refs
+                .iter()
+                .find(|uref| !is_stubbable_ref(uref, ctx, allow_external_stub))
+            {
+                if first_error.is_none() {
+                    first_error = Some(format_unresolved_ref_error(&item, "interface", bad_ref));
+                }
+                still_pending.push(item);
+                continue;
+            }
+
+            let mut parser = Parser::new(
+                item.body_tokens,
+                &ctx.known_interfaces,
+                &empty_worlds,
+                &empty_world_types,
+            );
+            parser.declared = Some(&ctx.declared);
             parser.current_package = item.package.clone();
-            parser.top_use_aliases = item.top_use_aliases.clone();
+            parser.top_use_aliases = item.top_use_aliases;
             if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
                 parser.local_interfaces = locals.clone();
             }
-            parser.strict_refs = true;
-
-            match parser.parse_interface_body() {
-                Ok(iface) => {
-                    if parser.deferred_ref.is_some() {
-                        next_pending.push(item);
-                    } else {
-                        if let Some(pkg) = &item.package {
-                            ctx.known_interfaces
-                                .insert(pkg.interface_id(&item.name), iface.clone());
-                        }
-                        ctx.per_pkg_interfaces
-                            .entry(pkey)
-                            .or_default()
-                            .insert(item.name.clone(), iface.clone());
-                        resolved.push((item.package, item.name, iface));
-                        made_progress = true;
-                    }
-                }
-                Err(err) => {
-                    if parser.deferred_ref.is_some() {
-                        next_pending.push(item);
-                    } else {
-                        return Err(ComponentError::wit(format!(
-                            "in '{}' (interface '{}'): {}",
-                            item.source_path.display(),
-                            item.name,
-                            err.message
-                        )));
-                    }
-                }
+            let iface = parser.parse_interface_body().map_err(|err| {
+                let mut wrapped = ComponentError::wit(format!(
+                    "in '{}' (interface '{}'): {}",
+                    item.source_path.display(),
+                    item.name,
+                    err.message
+                ));
+                wrapped.offset = err.offset;
+                wrapped
+            })?;
+            if let Some(pkg) = &item.package {
+                ctx.known_interfaces
+                    .insert(pkg.interface_id(&item.name), iface.clone());
             }
+            ctx.per_pkg_interfaces
+                .entry(pkey)
+                .or_default()
+                .insert(item.name.clone(), iface.clone());
+            resolved.push((item.is_root, item.package, item.name, iface));
+            stub_progress = true;
         }
 
-        pending = next_pending;
-        if pending.is_empty() || !made_progress {
+        pending = still_pending;
+        if pending.is_empty() {
             break;
         }
-    }
-
-    // Final pass for any remaining pending items: fail loudly if they reference a local
-    // interface or a package that IS present in the tree (cycle/missing interface), or allow
-    // opaque external stubs when `allow_external_stub` is enabled for out-of-tree packages.
-    for item in pending {
-        let pkey = package_key(&item.package);
-        let mut probe = Parser::new(
-            item.body_tokens.clone(),
-            &ctx.known_interfaces,
-            &empty_worlds,
-            &empty_world_types,
-        );
-        probe.current_package = item.package.clone();
-        probe.top_use_aliases = item.top_use_aliases.clone();
-        if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
-            probe.local_interfaces = locals.clone();
+        if !stub_progress {
+            return Err(first_error.unwrap_or_else(|| {
+                ComponentError::wit("unable to resolve cyclic or missing WIT interface references")
+            }));
         }
-        probe.strict_refs = true;
-        let _ = probe.parse_interface_body();
-        if let Some(missing_ref) = probe.deferred_ref {
-            let is_local = !missing_ref.contains(':') && !missing_ref.contains('/');
-            let target_pkg = missing_ref.split('/').next().unwrap_or("");
-            let is_known_pkg = ctx
-                .known_packages
-                .iter()
-                .any(|p| p == target_pkg || p.starts_with(&format!("{target_pkg}@")));
-            if is_local || is_known_pkg || !allow_external_stub {
-                return Err(ComponentError::wit(format!(
-                    "in '{}' (interface '{}'): unresolved WIT interface reference '{missing_ref}'",
-                    item.source_path.display(),
-                    item.name
-                )));
-            }
-        }
-
-        let mut parser = Parser::new(
-            item.body_tokens,
-            &ctx.known_interfaces,
-            &empty_worlds,
-            &empty_world_types,
-        );
-        parser.current_package = item.package.clone();
-        parser.top_use_aliases = item.top_use_aliases;
-        if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
-            parser.local_interfaces = locals.clone();
-        }
-        let iface = parser.parse_interface_body().map_err(|err| {
-            ComponentError::wit(format!(
-                "in '{}' (interface '{}'): {}",
-                item.source_path.display(),
-                item.name,
-                err.message
-            ))
-        })?;
-        if let Some(pkg) = &item.package {
-            ctx.known_interfaces
-                .insert(pkg.interface_id(&item.name), iface.clone());
-        }
-        ctx.per_pkg_interfaces
-            .entry(pkey)
-            .or_default()
-            .insert(item.name.clone(), iface.clone());
-        resolved.push((item.package, item.name, iface));
     }
 
     Ok(resolved)
 }
 
 type ResolvedWorldEntry = (
+    bool,
     Option<WitPackageName>,
     String,
     ComponentType,
@@ -2080,19 +2444,144 @@ fn resolve_world_items(
     let mut resolved = Vec::new();
 
     loop {
-        let mut next_pending = Vec::new();
-        let mut made_progress = false;
+        loop {
+            let mut next_pending = Vec::new();
+            let mut made_progress = false;
+
+            for item in pending {
+                let pkey = package_key(&item.package);
+                let mut parser = Parser::new(
+                    item.body_tokens.clone(),
+                    &ctx.known_interfaces,
+                    &ctx.known_worlds,
+                    &ctx.known_world_types,
+                );
+                parser.declared = Some(&ctx.declared);
+                parser.current_package = item.package.clone();
+                parser.top_use_aliases = item.top_use_aliases.clone();
+                if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
+                    parser.local_interfaces = locals.clone();
+                }
+                if let Some(lw) = ctx.per_pkg_worlds.get(&pkey) {
+                    parser.local_worlds = lw.clone();
+                }
+                if let Some(lwt) = ctx.per_pkg_world_types.get(&pkey) {
+                    parser.local_world_types = lwt.clone();
+                }
+                parser.strict_refs = true;
+
+                match parser.parse_world_body() {
+                    Ok((world, wtypes)) => {
+                        if !parser.deferred_refs.is_empty() {
+                            next_pending.push(item);
+                        } else {
+                            if let Some(pkg) = &item.package {
+                                let qname = pkg.interface_id(&item.name);
+                                ctx.known_worlds.insert(qname.clone(), world.clone());
+                                if !wtypes.is_empty() {
+                                    ctx.known_world_types.insert(qname, wtypes.clone());
+                                }
+                            }
+                            ctx.per_pkg_worlds
+                                .entry(pkey.clone())
+                                .or_default()
+                                .insert(item.name.clone(), world.clone());
+                            if !wtypes.is_empty() {
+                                ctx.per_pkg_world_types
+                                    .entry(pkey)
+                                    .or_default()
+                                    .insert(item.name.clone(), wtypes.clone());
+                            }
+                            resolved.push((item.is_root, item.package, item.name, world, wtypes));
+                            made_progress = true;
+                        }
+                    }
+                    Err(err) => {
+                        if !parser.deferred_refs.is_empty() {
+                            next_pending.push(item);
+                        } else {
+                            let mut wrapped = ComponentError::wit(format!(
+                                "in '{}' (world '{}'): {}",
+                                item.source_path.display(),
+                                item.name,
+                                err.message
+                            ));
+                            wrapped.offset = err.offset;
+                            return Err(wrapped);
+                        }
+                    }
+                }
+            }
+
+            pending = next_pending;
+            if pending.is_empty() || !made_progress {
+                break;
+            }
+        }
+
+        if pending.is_empty() {
+            break;
+        }
+
+        let mut still_pending = Vec::new();
+        let mut stub_progress = false;
+        let mut first_error: Option<ComponentError> = None;
 
         for item in pending {
             let pkey = package_key(&item.package);
-            let mut parser = Parser::new(
+            let mut probe = Parser::new(
                 item.body_tokens.clone(),
                 &ctx.known_interfaces,
                 &ctx.known_worlds,
                 &ctx.known_world_types,
             );
+            probe.declared = Some(&ctx.declared);
+            probe.current_package = item.package.clone();
+            probe.top_use_aliases = item.top_use_aliases.clone();
+            if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
+                probe.local_interfaces = locals.clone();
+            }
+            if let Some(lw) = ctx.per_pkg_worlds.get(&pkey) {
+                probe.local_worlds = lw.clone();
+            }
+            if let Some(lwt) = ctx.per_pkg_world_types.get(&pkey) {
+                probe.local_world_types = lwt.clone();
+            }
+            probe.strict_refs = true;
+            let probe_res = probe.parse_world_body();
+
+            if probe.deferred_refs.is_empty() {
+                if let Err(err) = probe_res {
+                    let mut wrapped = ComponentError::wit(format!(
+                        "in '{}' (world '{}'): {}",
+                        item.source_path.display(),
+                        item.name,
+                        err.message
+                    ));
+                    wrapped.offset = err.offset;
+                    return Err(wrapped);
+                }
+            } else if let Some(bad_ref) = probe
+                .deferred_refs
+                .iter()
+                .find(|uref| !is_stubbable_ref(uref, ctx, allow_external_stub))
+            {
+                if first_error.is_none() {
+                    first_error = Some(format_unresolved_ref_error(&item, "world", bad_ref));
+                }
+                still_pending.push(item);
+                continue;
+            }
+
+            let mut parser = Parser::new(
+                item.body_tokens,
+                &ctx.known_interfaces,
+                &ctx.known_worlds,
+                &ctx.known_world_types,
+            );
+            parser.declared = Some(&ctx.declared);
             parser.current_package = item.package.clone();
-            parser.top_use_aliases = item.top_use_aliases.clone();
+            parser.top_use_aliases = item.top_use_aliases;
             if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
                 parser.local_interfaces = locals.clone();
             }
@@ -2102,164 +2591,81 @@ fn resolve_world_items(
             if let Some(lwt) = ctx.per_pkg_world_types.get(&pkey) {
                 parser.local_world_types = lwt.clone();
             }
-            parser.strict_refs = true;
-
-            match parser.parse_world_body() {
-                Ok((world, wtypes)) => {
-                    if parser.deferred_ref.is_some() {
-                        next_pending.push(item);
-                    } else {
-                        if let Some(pkg) = &item.package {
-                            let qname = pkg.interface_id(&item.name);
-                            ctx.known_worlds.insert(qname.clone(), world.clone());
-                            if !wtypes.is_empty() {
-                                ctx.known_world_types.insert(qname, wtypes.clone());
-                            }
-                        }
-                        ctx.per_pkg_worlds
-                            .entry(pkey.clone())
-                            .or_default()
-                            .insert(item.name.clone(), world.clone());
-                        if !wtypes.is_empty() {
-                            ctx.per_pkg_world_types
-                                .entry(pkey)
-                                .or_default()
-                                .insert(item.name.clone(), wtypes.clone());
-                        }
-                        resolved.push((item.package, item.name, world, wtypes));
-                        made_progress = true;
-                    }
-                }
-                Err(err) => {
-                    if parser.deferred_ref.is_some() {
-                        next_pending.push(item);
-                    } else {
-                        return Err(ComponentError::wit(format!(
-                            "in '{}' (world '{}'): {}",
-                            item.source_path.display(),
-                            item.name,
-                            err.message
-                        )));
-                    }
+            let (world, wtypes) = parser.parse_world_body().map_err(|err| {
+                let mut wrapped = ComponentError::wit(format!(
+                    "in '{}' (world '{}'): {}",
+                    item.source_path.display(),
+                    item.name,
+                    err.message
+                ));
+                wrapped.offset = err.offset;
+                wrapped
+            })?;
+            if let Some(pkg) = &item.package {
+                let qname = pkg.interface_id(&item.name);
+                ctx.known_worlds.insert(qname.clone(), world.clone());
+                if !wtypes.is_empty() {
+                    ctx.known_world_types.insert(qname, wtypes.clone());
                 }
             }
+            ctx.per_pkg_worlds
+                .entry(pkey.clone())
+                .or_default()
+                .insert(item.name.clone(), world.clone());
+            if !wtypes.is_empty() {
+                ctx.per_pkg_world_types
+                    .entry(pkey)
+                    .or_default()
+                    .insert(item.name.clone(), wtypes.clone());
+            }
+            resolved.push((item.is_root, item.package, item.name, world, wtypes));
+            stub_progress = true;
         }
 
-        pending = next_pending;
-        if pending.is_empty() || !made_progress {
+        pending = still_pending;
+        if pending.is_empty() {
             break;
         }
-    }
-
-    for item in pending {
-        let pkey = package_key(&item.package);
-        let mut probe = Parser::new(
-            item.body_tokens.clone(),
-            &ctx.known_interfaces,
-            &ctx.known_worlds,
-            &ctx.known_world_types,
-        );
-        probe.current_package = item.package.clone();
-        probe.top_use_aliases = item.top_use_aliases.clone();
-        if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
-            probe.local_interfaces = locals.clone();
+        if !stub_progress {
+            return Err(first_error.unwrap_or_else(|| {
+                ComponentError::wit("unable to resolve cyclic or missing WIT world references")
+            }));
         }
-        if let Some(lw) = ctx.per_pkg_worlds.get(&pkey) {
-            probe.local_worlds = lw.clone();
-        }
-        if let Some(lwt) = ctx.per_pkg_world_types.get(&pkey) {
-            probe.local_world_types = lwt.clone();
-        }
-        probe.strict_refs = true;
-        let _ = probe.parse_world_body();
-        if let Some(missing_ref) = probe.deferred_ref {
-            let is_local = !missing_ref.contains(':') && !missing_ref.contains('/');
-            let target_pkg = missing_ref.split('/').next().unwrap_or("");
-            let is_known_pkg = ctx
-                .known_packages
-                .iter()
-                .any(|p| p == target_pkg || p.starts_with(&format!("{target_pkg}@")));
-            if is_local || is_known_pkg || !allow_external_stub {
-                return Err(ComponentError::wit(format!(
-                    "in '{}' (world '{}'): unresolved WIT reference '{missing_ref}'",
-                    item.source_path.display(),
-                    item.name
-                )));
-            }
-        }
-
-        let mut parser = Parser::new(
-            item.body_tokens,
-            &ctx.known_interfaces,
-            &ctx.known_worlds,
-            &ctx.known_world_types,
-        );
-        parser.current_package = item.package.clone();
-        parser.top_use_aliases = item.top_use_aliases;
-        if let Some(locals) = ctx.per_pkg_interfaces.get(&pkey) {
-            parser.local_interfaces = locals.clone();
-        }
-        if let Some(lw) = ctx.per_pkg_worlds.get(&pkey) {
-            parser.local_worlds = lw.clone();
-        }
-        if let Some(lwt) = ctx.per_pkg_world_types.get(&pkey) {
-            parser.local_world_types = lwt.clone();
-        }
-        let (world, wtypes) = parser.parse_world_body().map_err(|err| {
-            ComponentError::wit(format!(
-                "in '{}' (world '{}'): {}",
-                item.source_path.display(),
-                item.name,
-                err.message
-            ))
-        })?;
-        if let Some(pkg) = &item.package {
-            let qname = pkg.interface_id(&item.name);
-            ctx.known_worlds.insert(qname.clone(), world.clone());
-            if !wtypes.is_empty() {
-                ctx.known_world_types.insert(qname, wtypes.clone());
-            }
-        }
-        ctx.per_pkg_worlds
-            .entry(pkey.clone())
-            .or_default()
-            .insert(item.name.clone(), world.clone());
-        if !wtypes.is_empty() {
-            ctx.per_pkg_world_types
-                .entry(pkey)
-                .or_default()
-                .insert(item.name.clone(), wtypes.clone());
-        }
-        resolved.push((item.package, item.name, world, wtypes));
     }
 
     Ok(resolved)
 }
 
-fn check_duplicate_items(items: &[PendingTopItem], scope_label: &str) -> ComponentResult<()> {
-    let mut seen_ifaces: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut seen_worlds: BTreeSet<(String, String)> = BTreeSet::new();
+fn check_duplicate_items(items: &[PendingTopItem]) -> ComponentResult<()> {
+    let mut seen: BTreeMap<(String, String), (PendingKind, PathBuf)> = BTreeMap::new();
     for item in items {
         let pkey = package_key(&item.package);
-        match item.kind {
-            PendingKind::Interface => {
-                if !seen_ifaces.insert((pkey.clone(), item.name.clone())) {
-                    return Err(ComponentError::wit(format!(
-                        "duplicate interface '{}' in {scope_label} (package '{pkey}', file '{}')",
-                        item.name,
-                        item.source_path.display()
-                    )));
-                }
+        if let Some((prev_kind, prev_path)) = seen.insert(
+            (pkey.clone(), item.name.clone()),
+            (item.kind, item.source_path.clone()),
+        ) {
+            let cur_label = match item.kind {
+                PendingKind::Interface => "interface",
+                PendingKind::World => "world",
+            };
+            if prev_kind == item.kind {
+                return Err(ComponentError::wit(format!(
+                    "duplicate {cur_label} '{}' in package '{pkey}' (files '{}' and '{}')",
+                    item.name,
+                    prev_path.display(),
+                    item.source_path.display()
+                )));
             }
-            PendingKind::World => {
-                if !seen_worlds.insert((pkey.clone(), item.name.clone())) {
-                    return Err(ComponentError::wit(format!(
-                        "duplicate world '{}' in {scope_label} (package '{pkey}', file '{}')",
-                        item.name,
-                        item.source_path.display()
-                    )));
-                }
-            }
+            let prev_label = match prev_kind {
+                PendingKind::Interface => "interface",
+                PendingKind::World => "world",
+            };
+            return Err(ComponentError::wit(format!(
+                "duplicate item '{}' in package '{pkey}': {cur_label} in '{}' collides with {prev_label} in '{}'",
+                item.name,
+                item.source_path.display(),
+                prev_path.display()
+            )));
         }
     }
     Ok(())
@@ -2288,8 +2694,7 @@ fn resolve_wit_dir_impl(dir: &Path) -> ComponentResult<WitPackageSet> {
     }
 
     let mut source_files = root_files.clone();
-    let (root_pkg, root_items) = scan_directory_package_group(dir, &root_files)?;
-    check_duplicate_items(&root_items, "root WIT package")?;
+    let (root_pkg, root_items) = scan_directory_package_group(dir, &root_files, true)?;
 
     // Collect and scan all dependency packages under `wit/deps/`.
     let mut dep_items = Vec::new();
@@ -2307,72 +2712,45 @@ fn resolve_wit_dir_impl(dir: &Path) -> ComponentResult<WitPackageSet> {
         for flat_file in &flat_dep_files {
             source_files.push(flat_file.clone());
             let (_, items) =
-                scan_directory_package_group(flat_file, std::slice::from_ref(flat_file))?;
+                scan_directory_package_group(flat_file, std::slice::from_ref(flat_file), false)?;
             dep_items.extend(items);
         }
         for (group_dir, files) in &dep_dir_groups {
             source_files.extend(files.iter().cloned());
-            let (_, items) = scan_directory_package_group(group_dir, files)?;
+            let (_, items) = scan_directory_package_group(group_dir, files, false)?;
             dep_items.extend(items);
         }
-        check_duplicate_items(&dep_items, "WIT deps")?;
     }
     source_files.sort();
     source_files.dedup();
 
+    // Check one unified `(package_id, item_name)` namespace across interfaces, worlds, root, and
+    // `deps/` before resolving any bodies.
+    let mut all_items = Vec::with_capacity(dep_items.len() + root_items.len());
+    all_items.extend(dep_items);
+    all_items.extend(root_items);
+    check_duplicate_items(&all_items)?;
+
     let mut ctx = DirResolveCtx::default();
-    for item in dep_items.iter().chain(&root_items) {
-        if let Some(pkg) = &item.package {
-            ctx.known_packages.insert(pkg.display_name());
-        }
-    }
+    ctx.register_declared_items(&all_items);
 
-    // Split dependency items into interfaces and worlds.
-    let (dep_iface_items, dep_world_items): (Vec<_>, Vec<_>) = dep_items
+    let (all_iface_items, all_world_items): (Vec<_>, Vec<_>) = all_items
         .into_iter()
         .partition(|item| item.kind == PendingKind::Interface);
 
-    let resolved_dep_ifaces = resolve_interface_items(dep_iface_items, &mut ctx, true)?;
-    let resolved_dep_worlds = resolve_world_items(dep_world_items, &mut ctx, true)?;
-
-    let mut dependencies: BTreeMap<String, WitDocument> = BTreeMap::new();
-    for (pkg, name, iface) in resolved_dep_ifaces {
-        let key = package_key(&pkg);
-        let doc = dependencies.entry(key).or_insert_with(|| WitDocument {
-            package: pkg.clone(),
-            ..WitDocument::default()
-        });
-        doc.interfaces.insert(name, iface);
-    }
-    for (pkg, name, world, wtypes) in resolved_dep_worlds {
-        let key = package_key(&pkg);
-        let doc = dependencies.entry(key).or_insert_with(|| WitDocument {
-            package: pkg.clone(),
-            ..WitDocument::default()
-        });
-        doc.worlds.insert(name.clone(), world);
-        if !wtypes.is_empty() {
-            doc.world_types.insert(name, wtypes);
-        }
-    }
-
-    // Resolve root package interfaces first, then root package worlds.
-    let (root_iface_items, root_world_items): (Vec<_>, Vec<_>) = root_items
-        .into_iter()
-        .partition(|item| item.kind == PendingKind::Interface);
-
-    let resolved_root_ifaces = resolve_interface_items(root_iface_items, &mut ctx, true)?;
-    let resolved_root_worlds = resolve_world_items(root_world_items, &mut ctx, true)?;
+    let resolved_ifaces = resolve_interface_items(all_iface_items, &mut ctx, true)?;
+    let resolved_worlds = resolve_world_items(all_world_items, &mut ctx, true)?;
 
     let mut root = WitDocument {
         package: root_pkg.clone(),
         ..WitDocument::default()
     };
-    for (pkg, name, iface) in resolved_root_ifaces {
-        if pkg == root_pkg || root_pkg.is_none() {
+    let mut dependencies: BTreeMap<String, WitDocument> = BTreeMap::new();
+
+    for (is_root, pkg, name, iface) in resolved_ifaces {
+        if is_root && (pkg == root_pkg || root_pkg.is_none()) {
             root.interfaces.insert(name, iface);
         } else {
-            // Inline nested `package other:pkg { ... }` block inside a root file.
             let key = package_key(&pkg);
             let doc = dependencies.entry(key).or_insert_with(|| WitDocument {
                 package: pkg.clone(),
@@ -2381,8 +2759,8 @@ fn resolve_wit_dir_impl(dir: &Path) -> ComponentResult<WitPackageSet> {
             doc.interfaces.insert(name, iface);
         }
     }
-    for (pkg, name, world, wtypes) in resolved_root_worlds {
-        if pkg == root_pkg || root_pkg.is_none() {
+    for (is_root, pkg, name, world, wtypes) in resolved_worlds {
+        if is_root && (pkg == root_pkg || root_pkg.is_none()) {
             root.worlds.insert(name.clone(), world);
             if !wtypes.is_empty() {
                 root.world_types.insert(name, wtypes);
@@ -2637,5 +3015,336 @@ mod tests {
         let from_dir = parse_wit_path(&tmp.0).expect("parse directory");
         assert_eq!(from_dir.source_files.len(), 1);
         assert!(from_dir.root.interface("math").is_some());
+    }
+
+    #[test]
+    fn exact_version_match_beats_earlier_compatible_dependency_regardless_of_file_order() {
+        let tmp = TempWitDir::new("version_order");
+        // `a-v100.wit` resolves first, `m-consumer.wit` is scanned before `z-v110.wit`!
+        tmp.write(
+            "deps/a-v100.wit",
+            r#"
+            package dep:pkg@1.0.0;
+            interface api {
+                record item { old-field: u32 }
+            }
+            world base {
+                export from-v100: func() -> u32;
+            }
+            "#,
+        );
+        tmp.write(
+            "deps/m-consumer.wit",
+            r#"
+            package mid:use@1.0.0;
+            interface consumer {
+                use dep:pkg/api@1.1.0.{item};
+                take: func(x: item) -> item;
+            }
+            world wrapped {
+                include dep:pkg/base@1.1.0;
+            }
+            "#,
+        );
+        tmp.write(
+            "deps/z-v110.wit",
+            r#"
+            package dep:pkg@1.1.0;
+            interface api {
+                use dep:pkg/helper@1.1.0.{tag};
+                record item { new-field: tag }
+            }
+            interface helper {
+                type tag = u64;
+            }
+            world base {
+                export from-v110: func() -> u64;
+            }
+            "#,
+        );
+        tmp.write(
+            "root.wit",
+            r#"
+            package app:main@0.1.0;
+            world app {
+                include mid:use/wrapped@1.0.0;
+                import mid:use/consumer@1.0.0;
+            }
+            "#,
+        );
+
+        let resolved = parse_wit_dir(&tmp.0).expect("resolve version-ordered deps");
+        let consumer = resolved
+            .dependency("mid:use@1.0.0")
+            .unwrap()
+            .interface("consumer")
+            .unwrap();
+        let take = &consumer.funcs["take"];
+        assert_eq!(
+            take.params[0].1,
+            ValType::Record(vec![("new-field".to_owned(), ValType::U64)]),
+            "consumer must bind to exact @1.1.0, not earlier @1.0.0"
+        );
+        let ComponentType::Component { exports, .. } = resolved.root.world("app").unwrap() else {
+            panic!("expected component world");
+        };
+        assert!(exports.contains_key("from-v110"));
+        assert!(!exports.contains_key("from-v100"));
+    }
+
+    #[test]
+    fn forward_declarations_and_later_top_level_aliases_match_between_file_and_dir() {
+        let src = r#"
+            package demo:order@0.1.0;
+
+            world entry {
+                include base-world;
+                import aliased-api;
+            }
+
+            interface consumer {
+                use late-types.{point};
+                origin: func() -> point;
+            }
+
+            interface late-types {
+                record point { x: u32, y: u32 }
+            }
+
+            world base-world {
+                export run: func() -> u32;
+            }
+
+            use consumer as aliased-api;
+        "#;
+
+        let tmp = TempWitDir::new("file_vs_dir_parity");
+        let single = tmp.write("all.wit", src);
+
+        let from_str = parse_wit(src).expect("single string parses forward refs & later aliases");
+        let from_file = parse_wit_path(&single).expect("single file parses identically");
+        let from_dir = parse_wit_dir(&tmp.0).expect("directory parses identically");
+
+        assert_eq!(from_str, from_file.root);
+        assert_eq!(from_str, from_dir.root);
+
+        let ComponentType::Component { imports, exports } = from_str.world("entry").unwrap() else {
+            panic!("expected world");
+        };
+        assert!(exports.contains_key("run"));
+        assert!(imports.contains_key("demo:order/consumer@0.1.0"));
+        let ComponentType::Instance(imp) = &imports["demo:order/consumer@0.1.0"] else {
+            panic!("expected instance");
+        };
+        assert!(imp.funcs.contains_key("origin"));
+    }
+
+    #[test]
+    fn rejects_unified_package_namespace_collisions_across_kinds_and_deps() {
+        // 1. Interface and world with the same name in the same package.
+        let same_pkg = r#"
+            package acme:collide@0.1.0;
+            interface shared {}
+            world shared {}
+        "#;
+        let err = parse_wit(same_pkg).expect_err("interface and world must not share name");
+        assert!(
+            err.to_string().contains("duplicate item 'shared'"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Root and deps defining the same qualified interface.
+        let tmp = TempWitDir::new("root_vs_dep_dup");
+        tmp.write(
+            "deps/shared.wit",
+            "package acme:shared@1.0.0;\ninterface api { a: func(); }\n",
+        );
+        tmp.write(
+            "root.wit",
+            "package acme:shared@1.0.0;\ninterface api { b: func(); }\n",
+        );
+        let err2 = parse_wit_dir(&tmp.0).expect_err("root and deps collision must fail");
+        assert!(
+            err2.to_string().contains("duplicate interface 'api'"),
+            "unexpected error: {err2}"
+        );
+    }
+
+    #[test]
+    fn rejects_unresolved_world_includes_and_cycles_even_with_later_external_refs() {
+        // 1. Missing external world include must NEVER be silently dropped.
+        let err_missing = parse_wit(
+            r#"
+            package demo:inc@0.1.0;
+            world app {
+                include missing:pkg/base@1.0.0;
+            }
+            "#,
+        )
+        .expect_err("unresolved external include must fail");
+        assert!(
+            err_missing
+                .to_string()
+                .contains("unresolved WIT world include"),
+            "unexpected error: {err_missing}"
+        );
+
+        // 2. Self-include cycle followed by an absent external interface ref must still fail.
+        let err_cycle = parse_wit(
+            r#"
+            package demo:cycle@0.1.0;
+            world self-loop {
+                include self-loop;
+                import absent:ext/iface@1.0.0;
+            }
+            "#,
+        )
+        .expect_err("self-include cycle must not be masked by later external ref");
+        assert!(
+            err_cycle.to_string().contains("self-loop"),
+            "unexpected error: {err_cycle}"
+        );
+
+        // 3. Local interface cycle followed by an absent external interface ref must still fail.
+        let err_iface_cycle = parse_wit(
+            r#"
+            package demo:icycle@0.1.0;
+            interface a {
+                use b.{t};
+                use absent:ext/foo@1.0.0.{ext};
+                f: func(x: t, y: ext);
+            }
+            interface b {
+                use a.{u};
+                record t { v: u32 }
+            }
+            "#,
+        )
+        .expect_err("local interface cycle must not be masked by later external ref");
+        assert!(
+            err_iface_cycle.to_string().contains("unresolved"),
+            "unexpected error: {err_iface_cycle}"
+        );
+    }
+
+    #[test]
+    fn validates_include_with_renames_and_rejects_missing_or_colliding_entries() {
+        // Missing source name in `with`.
+        let err_missing_src = parse_wit(
+            r#"
+            package demo:ren@0.1.0;
+            world base { export a: func(); }
+            world derived { include base with { missing as renamed } }
+            "#,
+        )
+        .expect_err("missing rename source must fail");
+        assert!(
+            err_missing_src
+                .to_string()
+                .contains("does not declare 'missing'"),
+            "unexpected error: {err_missing_src}"
+        );
+
+        // Duplicate source rename entry.
+        let err_dup_src = parse_wit(
+            r#"
+            package demo:ren@0.1.0;
+            world base { export a: func(); }
+            world derived { include base with { a as x, a as y } }
+            "#,
+        )
+        .expect_err("duplicate rename entry must fail");
+        assert!(
+            err_dup_src
+                .to_string()
+                .contains("duplicate rename entry 'a'"),
+            "unexpected error: {err_dup_src}"
+        );
+
+        // Destination collision within included world (`a as b` when `b` also exists).
+        let err_collision = parse_wit(
+            r#"
+            package demo:ren@0.1.0;
+            world base {
+                export a: func() -> u32;
+                export b: func() -> string;
+            }
+            world derived { include base with { a as b } }
+            "#,
+        )
+        .expect_err("rename destination collision must fail");
+        assert!(
+            err_collision
+                .to_string()
+                .contains("conflicting export destination 'b'"),
+            "unexpected error: {err_collision}"
+        );
+
+        // Destination collision against enclosing world export.
+        let err_outer = parse_wit(
+            r#"
+            package demo:ren@0.1.0;
+            world base { export a: func() -> u32; }
+            world derived {
+                export target: func() -> string;
+                include base with { a as target }
+            }
+            "#,
+        )
+        .expect_err("rename collision with outer export must fail");
+        assert!(
+            err_outer
+                .to_string()
+                .contains("conflicting export 'target'"),
+            "unexpected error: {err_outer}"
+        );
+    }
+
+    #[test]
+    fn version_omitted_lookup_uses_full_semver_precedence_and_rejects_malformed_versions() {
+        // Malformed SemVer version after '@' rejected cleanly.
+        let bad = parse_wit("package demo:bad@1.0;\ninterface a {}\n")
+            .expect_err("malformed semver must fail");
+        assert!(
+            bad.to_string().contains("invalid semver version"),
+            "unexpected error: {bad}"
+        );
+
+        // Full SemVer prerelease precedence: alpha.2 < alpha.10 < beta < rc.1.
+        let tmp = TempWitDir::new("semver_prerelease");
+        tmp.write(
+            "deps/v1.wit",
+            "package dep:pre@1.2.3-alpha.2;\ninterface api { record tag { a2: u32 } }\n",
+        );
+        tmp.write(
+            "deps/v2.wit",
+            "package dep:pre@1.2.3-alpha.10;\ninterface api { record tag { a10: u32 } }\n",
+        );
+        tmp.write(
+            "deps/v3.wit",
+            "package dep:pre@1.2.3-beta;\ninterface api { record tag { b: u32 } }\n",
+        );
+        tmp.write(
+            "deps/v4.wit",
+            "package dep:pre@1.2.3-rc.1;\ninterface api { record tag { rc1: u32 } }\n",
+        );
+        tmp.write(
+            "root.wit",
+            r#"
+            package app:pre@0.1.0;
+            interface use-latest {
+                use dep:pre/api.{tag};
+                get: func() -> tag;
+            }
+            "#,
+        );
+
+        let resolved = parse_wit_dir(&tmp.0).expect("resolve prerelease semver dir");
+        let iface = resolved.root.interface("use-latest").unwrap();
+        assert_eq!(
+            iface.funcs["get"].result,
+            Some(ValType::Record(vec![("rc1".to_owned(), ValType::U32)])),
+            "version-omitted lookup must select highest SemVer prerelease (1.2.3-rc.1)"
+        );
     }
 }

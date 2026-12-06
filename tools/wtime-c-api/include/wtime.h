@@ -159,7 +159,14 @@ wtime_instance_t *wtime_instance_new(
     wtime_error_t **err_out
 );
 
-/** Deletes an instance handle. Safe to pass NULL. */
+/**
+ * Deletes an instance handle. Safe to pass NULL.
+ *
+ * Note: This frees only the C handle wrapper. The underlying instance slots,
+ * tables, linear memories, and store quota entries remain owned by the parent
+ * `wtime_store_t` and are reclaimed when `wtime_store_delete` frees that store.
+ * Embedders performing repeated instantiations should rotate stores.
+ */
 void wtime_instance_delete(wtime_instance_t *instance);
 
 /** Convenience typed call invoking an exported `(i32, i32) -> i32` function. */
@@ -240,21 +247,41 @@ wtime_error_t *wtime_wasi_config_set_env(
     size_t count
 );
 
-/** Configures guest stdin, stdout, and stderr to inherit the host process's stdio streams. */
+/**
+ * Configures guest stdin, stdout, and stderr to inherit the host process's stdio streams.
+ * Individual streams can subsequently be overridden independently via `wtime_wasi_config_set_stdin`,
+ * `wtime_wasi_config_capture_stdout`, or `wtime_wasi_config_capture_stderr`.
+ */
 void wtime_wasi_config_inherit_stdio(wtime_wasi_config_t *cfg);
 
-/** Enables or disables in-memory capture of guest stdout (`false` discards output unless inherited). */
+/**
+ * Enables or disables in-memory capture of guest stdout (`false` discards output unless stdout
+ * is configured to inherit). Updates only stdout without changing stdin or stderr.
+ */
 void wtime_wasi_config_capture_stdout(wtime_wasi_config_t *cfg, bool capture);
 
-/** Enables or disables in-memory capture of guest stderr (`false` discards output unless inherited). */
+/**
+ * Enables or disables in-memory capture of guest stderr (`false` discards output unless stderr
+ * is configured to inherit). Updates only stderr without changing stdin or stdout.
+ */
 void wtime_wasi_config_capture_stderr(wtime_wasi_config_t *cfg, bool capture);
 
-/** Sets guest stdin bytes from an in-memory buffer (`data[0..len]`). */
+/**
+ * Sets guest stdin bytes from an in-memory buffer (`data[0..len]`).
+ * Updates only stdin without changing stdout or stderr.
+ */
 wtime_error_t *wtime_wasi_config_set_stdin(
     wtime_wasi_config_t *cfg,
     const uint8_t *data,
     size_t len
 );
+
+/**
+ * Sets the initial fuel budget applied to the command's execution store before instantiation
+ * in `wtime_run_wasi_p1` and `wtime_run_wasi_p2_command` (requires
+ * `wtime_config_consume_fuel(cfg, true)` on the engine). Safe to pass NULL (no-op).
+ */
+void wtime_wasi_config_set_fuel(wtime_wasi_config_t *cfg, uint64_t fuel);
 
 /** Grants sandboxed access to `host_path` mapped at `guest_path` (read-only or read-write). */
 wtime_error_t *wtime_wasi_config_preopen_dir(

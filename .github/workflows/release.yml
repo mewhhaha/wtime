@@ -54,13 +54,33 @@ jobs:
           fi
       - name: Smoke test built binaries
         run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
           ./target/release/wtime-cli --help >/dev/null
+          CLI_VER="$(./target/release/wtime-cli --version)"
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run compile --help >/dev/null
-          ./tools/wtime-component-host/target/release/wtime-run --version >/dev/null
+          RUN_VER="$(./tools/wtime-component-host/target/release/wtime-run --version)"
           ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
-          ./tools/wtime-bindgen/target/release/wtime-bindgen --version >/dev/null
+          BINDGEN_VER="$(./tools/wtime-bindgen/target/release/wtime-bindgen --version)"
+          case "${TAG}" in
+            v*)
+              EXPECTED="${TAG#v}"
+              echo "${CLI_VER}" | grep -Fq "${EXPECTED}" || {
+                echo "error: wtime-cli --version ('${CLI_VER}') does not match tag '${TAG}'" >&2
+                exit 1
+              }
+              echo "${RUN_VER}" | grep -Fq "${EXPECTED}" || {
+                echo "error: wtime-run --version ('${RUN_VER}') does not match tag '${TAG}'" >&2
+                exit 1
+              }
+              echo "${BINDGEN_VER}" | grep -Fq "${EXPECTED}" || {
+                echo "error: wtime-bindgen --version ('${BINDGEN_VER}') does not match tag '${TAG}'" >&2
+                exit 1
+              }
+              ;;
+          esac
       - name: Package tarballs and checksums
         run: |
           set -euo pipefail
@@ -130,7 +150,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
           .\target\release\wtime-cli.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cliVer = (.\target\release\wtime-cli.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-aot\target\release\wtime-aot.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -138,12 +161,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-component-host\target\release\wtime-run.exe compile --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-Null
+          $runVer = (.\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --version | Out-Null
+          $bindgenVer = (.\tools\wtime-bindgen\target\release\wtime-bindgen.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tag.StartsWith("v")) {
+            $expected = $tag.Substring(1)
+            if (-not $cliVer.Contains($expected)) {
+              throw "wtime-cli.exe --version ('$cliVer') does not match tag '$tag'"
+            }
+            if (-not $runVer.Contains($expected)) {
+              throw "wtime-run.exe --version ('$runVer') does not match tag '$tag'"
+            }
+            if (-not $bindgenVer.Contains($expected)) {
+              throw "wtime-bindgen.exe --version ('$bindgenVer') does not match tag '$tag'"
+            }
+          }
       - name: Package zip archives and checksums
         shell: pwsh
         run: |

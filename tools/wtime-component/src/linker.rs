@@ -427,6 +427,31 @@ fn cmp_semver_num(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+fn cmp_semver_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut iter_a = a.split('.');
+    let mut iter_b = b.split('.');
+    loop {
+        match (iter_a.next(), iter_b.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ia), Some(ib)) => {
+                let a_num = ia.bytes().all(|c| c.is_ascii_digit());
+                let b_num = ib.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => cmp_semver_num(ia, ib),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => ia.cmp(ib),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 fn valid_prerelease(pre: &str) -> bool {
     if pre.is_empty() {
         return false;
@@ -502,6 +527,25 @@ impl<'a> SemVer<'a> {
         cmp_semver_num(self.major, other.major)
             .then_with(|| cmp_semver_num(self.minor, other.minor))
             .then_with(|| cmp_semver_num(self.patch, other.patch))
+    }
+
+    /// Compares full SemVer 2.0.0 precedence (`MAJOR.MINOR.PATCH` followed by prerelease
+    /// identifiers per SemVer 2.0.0 Section 11; build metadata is ignored).
+    pub fn cmp_precedence(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_core_version(other)
+            .then_with(|| match (self.pre, other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => cmp_semver_prerelease(a, b),
+            })
+    }
+
+    /// Compares full SemVer 2.0.0 precedence with a deterministic lexical tie-breaker on
+    /// build metadata when precedence is otherwise equal.
+    pub fn cmp_precedence_deterministic(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_precedence(other)
+            .then_with(|| self.build.cmp(&other.build))
     }
 
     /// Returns `true` if `self` and `other` belong to the same Component Model SemVer
@@ -591,8 +635,11 @@ pub fn lookup_semver_compatible_by<'a, V>(
         }
         let is_higher = match &best {
             None => true,
-            Some((best_ver, _, _)) => {
-                cand_ver.cmp_core_version(best_ver) == std::cmp::Ordering::Greater
+            Some((best_ver, best_k, _)) => {
+                cand_ver
+                    .cmp_precedence_deterministic(best_ver)
+                    .then_with(|| k.as_str().cmp(*best_k))
+                    == std::cmp::Ordering::Greater
             }
         };
         if is_higher {
@@ -681,6 +728,49 @@ mod semver_tests {
             "wasi:io/poll@0.2.0",
             "wasi:io/streams@0.2.0"
         ));
+    }
+
+    #[test]
+    fn semver_full_prerelease_precedence_and_build_tiebreaker() {
+        let ordered = [
+            "1.0.0-1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.2",
+            "1.0.0-alpha.10",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            let lo = SemVer::parse(pair[0]).expect("valid semver");
+            let hi = SemVer::parse(pair[1]).expect("valid semver");
+            assert_eq!(
+                lo.cmp_precedence(&hi),
+                std::cmp::Ordering::Less,
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(
+                hi.cmp_precedence(&lo),
+                std::cmp::Ordering::Greater,
+                "expected {} > {}",
+                pair[1],
+                pair[0]
+            );
+        }
+
+        let b1 = SemVer::parse("1.2.3+build.1").unwrap();
+        let b2 = SemVer::parse("1.2.3+build.2").unwrap();
+        assert_eq!(b1.cmp_precedence(&b2), std::cmp::Ordering::Equal);
+        assert_eq!(
+            b1.cmp_precedence_deterministic(&b2),
+            std::cmp::Ordering::Less
+        );
     }
 
     #[test]

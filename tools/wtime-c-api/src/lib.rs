@@ -60,14 +60,28 @@ pub struct wtime_error_t {
     message: CString,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StdinMode {
+    Null,
+    Inherit,
+    Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputMode {
+    Capture,
+    Null,
+    Inherit,
+}
+
 /// Reusable WASI sandbox configuration handle.
 pub struct wtime_wasi_config_t {
     args: Vec<String>,
     envs: Vec<(String, String)>,
-    stdin_bytes: Option<Vec<u8>>,
-    inherit_stdio: bool,
-    capture_stdout: bool,
-    capture_stderr: bool,
+    stdin: StdinMode,
+    stdout: OutputMode,
+    stderr: OutputMode,
+    fuel: Option<u64>,
     preopens: Vec<(PathBuf, String, bool)>,
 }
 
@@ -76,10 +90,10 @@ impl Default for wtime_wasi_config_t {
         Self {
             args: Vec::new(),
             envs: Vec::new(),
-            stdin_bytes: None,
-            inherit_stdio: false,
-            capture_stdout: true,
-            capture_stderr: true,
+            stdin: StdinMode::Null,
+            stdout: OutputMode::Capture,
+            stderr: OutputMode::Capture,
+            fuel: None,
             preopens: Vec::new(),
         }
     }
@@ -92,19 +106,33 @@ impl wtime_wasi_config_t {
         for (k, v) in &self.envs {
             builder.env(k, v);
         }
-        if self.inherit_stdio {
-            builder.inherit_stdio();
-        } else {
-            if let Some(bytes) = &self.stdin_bytes {
-                builder.stdin_bytes(bytes.clone());
-            } else {
+        match &self.stdin {
+            StdinMode::Null => {
                 builder.null_stdin();
             }
-            if !self.capture_stdout {
+            StdinMode::Inherit => {
+                builder.inherit_stdin();
+            }
+            StdinMode::Bytes(bytes) => {
+                builder.stdin_bytes(bytes.clone());
+            }
+        }
+        match self.stdout {
+            OutputMode::Capture => {}
+            OutputMode::Null => {
                 builder.null_stdout();
             }
-            if !self.capture_stderr {
+            OutputMode::Inherit => {
+                builder.inherit_stdout();
+            }
+        }
+        match self.stderr {
+            OutputMode::Capture => {}
+            OutputMode::Null => {
                 builder.null_stderr();
+            }
+            OutputMode::Inherit => {
+                builder.inherit_stderr();
             }
         }
         for (host_path, guest_path, read_only) in &self.preopens {
@@ -189,7 +217,7 @@ fn make_error(msg: impl Into<String>) -> *mut wtime_error_t {
 fn write_error_out(err_out: *mut *mut wtime_error_t, err: *mut wtime_error_t) {
     if !err_out.is_null() {
         // SAFETY: Caller passed a valid writable `wtime_error_t**` out-parameter.
-        unsafe { *err_out = err };
+        unsafe { ptr::write(err_out, err) };
     } else if !err.is_null() {
         // Caller ignored the error; free it immediately to prevent leaks.
         // SAFETY: `err` was allocated by `make_error` via `Box::into_raw`.
@@ -200,7 +228,7 @@ fn write_error_out(err_out: *mut *mut wtime_error_t, err: *mut wtime_error_t) {
 fn clear_error_out(err_out: *mut *mut wtime_error_t) {
     if !err_out.is_null() {
         // SAFETY: Caller passed a valid writable `wtime_error_t**` out-parameter.
-        unsafe { *err_out = ptr::null_mut() };
+        unsafe { ptr::write(err_out, ptr::null_mut()) };
     }
 }
 
@@ -268,14 +296,28 @@ unsafe fn read_utf8_cstr<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, 
         .map_err(|_| format!("invalid UTF-8 string passed for '{name}'"))
 }
 
+fn validate_slice_len<T>(len: usize, name: &str) -> Result<(), String> {
+    let elem_size = std::mem::size_of::<T>();
+    let max_len = (isize::MAX as usize)
+        .checked_div(elem_size)
+        .unwrap_or(isize::MAX as usize);
+    if len > max_len {
+        return Err(format!(
+            "length {len} passed for '{name}' exceeds maximum supported count ({max_len})"
+        ));
+    }
+    Ok(())
+}
+
 unsafe fn read_byte_slice<'a>(ptr: *const u8, len: usize, name: &str) -> Result<&'a [u8], String> {
+    validate_slice_len::<u8>(len, name)?;
     if len == 0 {
         return Ok(&[]);
     }
     if ptr.is_null() {
         return Err(format!("null buffer passed for '{name}' with len={len}"));
     }
-    // SAFETY: Caller guarantees `ptr` points to `len` readable bytes.
+    // SAFETY: Caller guarantees `ptr` points to `len` readable bytes and `len <= isize::MAX`.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
@@ -609,8 +651,8 @@ pub unsafe extern "C" fn wtime_store_get_fuel(
         }
         // SAFETY: `store` was checked non-null above.
         let remaining = unsafe { (*store).inner.get_fuel() }.map_err(|err| err.to_string())?;
-        // SAFETY: `fuel_out` was checked non-null above.
-        unsafe { *fuel_out = remaining };
+        // SAFETY: `fuel_out` was checked non-null above and may be uninitialized.
+        unsafe { ptr::write(fuel_out, remaining) };
         Ok(())
     })
 }
@@ -706,6 +748,11 @@ pub unsafe extern "C" fn wtime_instance_new(
 
 /// Frees a [`wtime_instance_t`] handle. Safe to pass `NULL`.
 ///
+/// This releases only the C handle wrapper; underlying instance slots, tables, linear memories,
+/// and store quota entries remain owned by the parent [`wtime_store_t`] and are reclaimed when
+/// [`wtime_store_delete`] frees that store. Embedders performing repeated instantiations should
+/// rotate stores.
+///
 /// # Safety
 /// If non-null, `instance` must be a live handle returned by [`wtime_instance_new`].
 #[unsafe(no_mangle)]
@@ -752,8 +799,8 @@ pub unsafe extern "C" fn wtime_instance_call_i32_i32_to_i32(
             .get_typed_func::<(i32, i32), i32>(&mut *st, name)
             .map_err(|err| err.to_string())?;
         let out = func.call(&mut *st, (a, b)).map_err(|err| err.to_string())?;
-        // SAFETY: `result_out` was checked non-null above.
-        unsafe { *result_out = out };
+        // SAFETY: `result_out` was checked non-null above and may be uninitialized.
+        unsafe { ptr::write(result_out, out) };
         Ok(())
     })
 }
@@ -782,6 +829,10 @@ pub unsafe extern "C" fn wtime_instance_call(
         if instance.is_null() {
             return Err("null wtime_instance_t handle".to_owned());
         }
+        validate_slice_len::<wtime_val_t>(num_params, "params")?;
+        validate_slice_len::<Val>(num_params, "params")?;
+        validate_slice_len::<wtime_val_t>(num_results, "results")?;
+        validate_slice_len::<Val>(num_results, "results")?;
         if num_params > 0 && params.is_null() {
             return Err(format!(
                 "null params pointer passed with num_params={num_params}"
@@ -795,17 +846,6 @@ pub unsafe extern "C" fn wtime_instance_call(
         // SAFETY: Validated inside `read_utf8_cstr`.
         let name = unsafe { read_utf8_cstr(export_name, "export_name")? };
 
-        let param_slice = if num_params == 0 {
-            &[]
-        } else {
-            // SAFETY: Validated non-null above and caller guarantees `num_params` readable items.
-            unsafe { std::slice::from_raw_parts(params, num_params) }
-        };
-        let mut wasm_params = Vec::with_capacity(num_params);
-        for &p in param_slice {
-            wasm_params.push(c_val_to_wasm(p)?);
-        }
-
         // SAFETY: Checked non-null above.
         let st = unsafe { &mut (*store).inner };
         // SAFETY: Checked non-null above.
@@ -813,16 +853,47 @@ pub unsafe extern "C" fn wtime_instance_call(
         let func = inst
             .get_func(&mut *st, name)
             .ok_or_else(|| format!("export function '{name}' not found"))?;
+        let fty = func.ty(&*st);
+        let expected_params = fty.params().len();
+        if num_params != expected_params {
+            return Err(format!(
+                "export function '{name}' expects {expected_params} parameter(s), got {num_params}"
+            ));
+        }
+        let expected_results = fty.results().len();
+        if num_results != expected_results {
+            return Err(format!(
+                "export function '{name}' returns {expected_results} result(s), got {num_results}"
+            ));
+        }
+
+        let param_slice = if num_params == 0 {
+            &[]
+        } else {
+            // SAFETY: Validated non-null, `num_params <= isize::MAX / size_of::<wtime_val_t>()`,
+            // and caller guarantees `num_params` initialized readable items.
+            unsafe { std::slice::from_raw_parts(params, num_params) }
+        };
+        let mut wasm_params = Vec::with_capacity(num_params);
+        for &p in param_slice {
+            wasm_params.push(c_val_to_wasm(p)?);
+        }
 
         let mut wasm_results = vec![Val::I32(0); num_results];
         func.call(&mut *st, &wasm_params, &mut wasm_results)
             .map_err(|err| err.to_string())?;
 
         if num_results > 0 {
-            // SAFETY: Validated non-null above and caller guarantees `num_results` writable items.
-            let out_slice = unsafe { std::slice::from_raw_parts_mut(results, num_results) };
-            for (dst, src) in out_slice.iter_mut().zip(&wasm_results) {
-                *dst = wasm_val_to_c(src)?;
+            let mut c_results = Vec::with_capacity(num_results);
+            for src in &wasm_results {
+                c_results.push(wasm_val_to_c(src)?);
+            }
+            for (i, c_val) in c_results.into_iter().enumerate() {
+                // SAFETY: Validated non-null, `num_results <= isize::MAX / size_of::<wtime_val_t>()`,
+                // and caller guarantees `results` points to `num_results` writable (possibly
+                // uninitialized) `wtime_val_t` elements. Using `ptr::write` avoids forming a
+                // `&mut [wtime_val_t]` slice over uninitialized caller storage.
+                unsafe { ptr::write(results.add(i), c_val) };
             }
         }
         Ok(())
@@ -851,6 +922,7 @@ pub unsafe extern "C" fn wtime_instance_memory_read(
         if instance.is_null() {
             return Err("null wtime_instance_t handle".to_owned());
         }
+        validate_slice_len::<u8>(len, "out_buf")?;
         if len > 0 && out_buf.is_null() {
             return Err(format!("null out_buf pointer passed with len={len}"));
         }
@@ -867,12 +939,21 @@ pub unsafe extern "C" fn wtime_instance_memory_read(
         let mem = inst
             .get_memory(&mut *st, mem_name)
             .ok_or_else(|| format!("exported memory '{mem_name}' not found"))?;
+        let data = mem.data(&*st);
+        let end = offset
+            .checked_add(len)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| "out of bounds memory access".to_owned())?;
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: Checked non-null above and caller guarantees `len` writable bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, len) };
-        mem.read(&*st, offset, dst).map_err(|err| err.to_string())
+        // SAFETY: `out_buf` was checked non-null, `len <= isize::MAX`, `data[offset..end]` is
+        // validated in-bounds guest linear memory, and caller guarantees `out_buf` points to
+        // `len` writable (possibly uninitialized) non-overlapping bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(data[offset..end].as_ptr(), out_buf, len);
+        }
+        Ok(())
     })
 }
 
@@ -964,10 +1045,15 @@ pub unsafe extern "C" fn wtime_wasi_config_set_args(
         if cfg.is_null() {
             return Err("null wtime_wasi_config_t handle".to_owned());
         }
+        validate_slice_len::<*const c_char>(argc, "argv")?;
+        validate_slice_len::<String>(argc, "argv")?;
         if argc > 0 && argv.is_null() {
             return Err(format!("null argv pointer passed with argc={argc}"));
         }
-        let mut parsed = Vec::with_capacity(argc);
+        let mut parsed = Vec::new();
+        parsed
+            .try_reserve_exact(argc)
+            .map_err(|_| format!("unable to allocate storage for argc={argc} arguments"))?;
         for i in 0..argc {
             // SAFETY: Validated `argv` non-null and `i < argc`.
             let arg_ptr = unsafe { *argv.add(i) };
@@ -997,10 +1083,15 @@ pub unsafe extern "C" fn wtime_wasi_config_set_env(
         if cfg.is_null() {
             return Err("null wtime_wasi_config_t handle".to_owned());
         }
+        validate_slice_len::<*const c_char>(count, "keys/vals")?;
+        validate_slice_len::<(String, String)>(count, "keys/vals")?;
         if count > 0 && (keys.is_null() || vals.is_null()) {
             return Err(format!("null keys/vals pointer passed with count={count}"));
         }
-        let mut parsed = Vec::with_capacity(count);
+        let mut parsed = Vec::new();
+        parsed
+            .try_reserve_exact(count)
+            .map_err(|_| format!("unable to allocate storage for count={count} env entries"))?;
         for i in 0..count {
             // SAFETY: Validated `keys`/`vals` non-null and `i < count`.
             let k_ptr = unsafe { *keys.add(i) };
@@ -1020,6 +1111,10 @@ pub unsafe extern "C" fn wtime_wasi_config_set_env(
 
 /// Configures guest stdin, stdout, and stderr to inherit the host process stdio streams.
 ///
+/// Individual streams can subsequently be overridden independently via
+/// [`wtime_wasi_config_set_stdin`], [`wtime_wasi_config_capture_stdout`], or
+/// [`wtime_wasi_config_capture_stderr`].
+///
 /// # Safety
 /// If non-null, `cfg` must be a valid mutable handle.
 #[unsafe(no_mangle)]
@@ -1029,11 +1124,17 @@ pub unsafe extern "C" fn wtime_wasi_config_inherit_stdio(cfg: *mut wtime_wasi_co
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Checked non-null above.
-        unsafe { (*cfg).inherit_stdio = true };
+        let c = unsafe { &mut *cfg };
+        c.stdin = StdinMode::Inherit;
+        c.stdout = OutputMode::Inherit;
+        c.stderr = OutputMode::Inherit;
     }));
 }
 
-/// Enables or disables in-memory capture of guest stdout on `cfg`.
+/// Enables or disables in-memory capture of guest stdout on `cfg` without modifying stdin or
+/// stderr.
+///
+/// Passing `false` discards stdout unless stdout is configured to inherit.
 ///
 /// # Safety
 /// If non-null, `cfg` must be a valid mutable handle.
@@ -1048,14 +1149,18 @@ pub unsafe extern "C" fn wtime_wasi_config_capture_stdout(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Checked non-null above.
         let c = unsafe { &mut *cfg };
-        c.capture_stdout = capture;
         if capture {
-            c.inherit_stdio = false;
+            c.stdout = OutputMode::Capture;
+        } else if c.stdout != OutputMode::Inherit {
+            c.stdout = OutputMode::Null;
         }
     }));
 }
 
-/// Enables or disables in-memory capture of guest stderr on `cfg`.
+/// Enables or disables in-memory capture of guest stderr on `cfg` without modifying stdin or
+/// stdout.
+///
+/// Passing `false` discards stderr unless stderr is configured to inherit.
 ///
 /// # Safety
 /// If non-null, `cfg` must be a valid mutable handle.
@@ -1070,14 +1175,15 @@ pub unsafe extern "C" fn wtime_wasi_config_capture_stderr(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Checked non-null above.
         let c = unsafe { &mut *cfg };
-        c.capture_stderr = capture;
         if capture {
-            c.inherit_stdio = false;
+            c.stderr = OutputMode::Capture;
+        } else if c.stderr != OutputMode::Inherit {
+            c.stderr = OutputMode::Null;
         }
     }));
 }
 
-/// Configures in-memory guest `stdin` bytes on `cfg`.
+/// Configures in-memory guest `stdin` bytes on `cfg` without modifying stdout or stderr.
 ///
 /// # Safety
 /// `cfg` must be a valid handle; when `len > 0`, `data` must point to `len` readable bytes.
@@ -1095,10 +1201,27 @@ pub unsafe extern "C" fn wtime_wasi_config_set_stdin(
         let slice = unsafe { read_byte_slice(data, len, "data")? };
         // SAFETY: Checked non-null above.
         let c = unsafe { &mut *cfg };
-        c.stdin_bytes = Some(slice.to_vec());
-        c.inherit_stdio = false;
+        c.stdin = StdinMode::Bytes(slice.to_vec());
         Ok(())
     })
+}
+
+/// Sets the initial fuel budget applied to the execution store in [`wtime_run_wasi_p1`] and
+/// [`wtime_run_wasi_p2_command`] (requires [`wtime_config_consume_fuel`] enabled on the engine).
+///
+/// No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a valid mutable handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_wasi_config_set_fuel(cfg: *mut wtime_wasi_config_t, fuel: u64) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).fuel = Some(fuel) };
+    }));
 }
 
 /// Grants sandboxed preopened directory access mapping `host_path` at `guest_path`.
@@ -1147,19 +1270,23 @@ pub unsafe extern "C" fn wtime_run_wasi_p1(
     result_out: *mut wtime_wasi_result_t,
 ) -> *mut wtime_error_t {
     if !result_out.is_null() {
-        // SAFETY: Zero-initialize caller's result struct so cleanup is always safe on error.
+        // SAFETY: Zero-initialize caller's result struct (which may be uninitialized) so cleanup
+        // is always safe on error.
         unsafe {
-            *result_out = wtime_wasi_result_t {
-                exit_code: 0,
-                stdout_bytes: wtime_bytes_t {
-                    data: ptr::null_mut(),
-                    len: 0,
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code: 0,
+                    stdout_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
+                    stderr_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
                 },
-                stderr_bytes: wtime_bytes_t {
-                    data: ptr::null_mut(),
-                    len: 0,
-                },
-            };
+            );
         }
     }
     ffi_err_boundary(|| {
@@ -1176,16 +1303,20 @@ pub unsafe extern "C" fn wtime_run_wasi_p1(
         let eng = unsafe { &(*engine).inner };
         // SAFETY: Checked non-null above.
         let modu = unsafe { &(*module).inner };
-        let ctx = if wasi_cfg.is_null() {
-            wtime_wasi_config_t::default().build_ctx()?
+        let (ctx, fuel) = if wasi_cfg.is_null() {
+            (wtime_wasi_config_t::default().build_ctx()?, None)
         } else {
             // SAFETY: Checked non-null above.
-            unsafe { (*wasi_cfg).build_ctx()? }
+            let cfg_ref = unsafe { &*wasi_cfg };
+            (cfg_ref.build_ctx()?, cfg_ref.fuel)
         };
 
         let mut linker = Linker::<WasiHostCtx>::new(eng);
         add_wasi_p1_to_linker(&mut linker, |c| c).map_err(|err| err.to_string())?;
         let mut store = Store::new(eng, ctx);
+        if let Some(budget) = fuel {
+            store.set_fuel(budget).map_err(|err| err.to_string())?;
+        }
         let instance = linker
             .instantiate(&mut store, modu)
             .map_err(|err| err.to_string())?;
@@ -1196,11 +1327,14 @@ pub unsafe extern "C" fn wtime_run_wasi_p1(
         let stderr_bytes = vec_to_wtime_bytes(store.data().stderr_bytes());
         // SAFETY: Checked non-null above.
         unsafe {
-            *result_out = wtime_wasi_result_t {
-                exit_code,
-                stdout_bytes,
-                stderr_bytes,
-            };
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code,
+                    stdout_bytes,
+                    stderr_bytes,
+                },
+            );
         }
         Ok(())
     })
@@ -1262,19 +1396,23 @@ pub unsafe extern "C" fn wtime_run_wasi_p2_command(
     result_out: *mut wtime_wasi_result_t,
 ) -> *mut wtime_error_t {
     if !result_out.is_null() {
-        // SAFETY: Zero-initialize caller's result struct so cleanup is always safe on error.
+        // SAFETY: Zero-initialize caller's result struct (which may be uninitialized) so cleanup
+        // is always safe on error.
         unsafe {
-            *result_out = wtime_wasi_result_t {
-                exit_code: 0,
-                stdout_bytes: wtime_bytes_t {
-                    data: ptr::null_mut(),
-                    len: 0,
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code: 0,
+                    stdout_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
+                    stderr_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
                 },
-                stderr_bytes: wtime_bytes_t {
-                    data: ptr::null_mut(),
-                    len: 0,
-                },
-            };
+            );
         }
     }
     ffi_err_boundary(|| {
@@ -1291,17 +1429,21 @@ pub unsafe extern "C" fn wtime_run_wasi_p2_command(
         let eng = unsafe { &(*engine).inner };
         // SAFETY: Checked non-null above.
         let comp = unsafe { &(*component).inner };
-        let ctx = if wasi_cfg.is_null() {
-            wtime_wasi_config_t::default().build_ctx()?
+        let (ctx, fuel) = if wasi_cfg.is_null() {
+            (wtime_wasi_config_t::default().build_ctx()?, None)
         } else {
             // SAFETY: Checked non-null above.
-            unsafe { (*wasi_cfg).build_ctx()? }
+            let cfg_ref = unsafe { &*wasi_cfg };
+            (cfg_ref.build_ctx()?, cfg_ref.fuel)
         };
 
         let mut linker = NativeComponentLinker::<WasiHostCtx>::new(eng);
         add_wasi_p2_with_config_to_linker(&mut linker, WasiP2Config::default(), |c| c)
             .map_err(|err| err.to_string())?;
         let mut store = Store::new(eng, ctx);
+        if let Some(budget) = fuel {
+            store.set_fuel(budget).map_err(|err| err.to_string())?;
+        }
         let instance = linker
             .instantiate(&mut store, comp)
             .map_err(|err| err.to_string())?;
@@ -1312,11 +1454,14 @@ pub unsafe extern "C" fn wtime_run_wasi_p2_command(
         let stderr_bytes = vec_to_wtime_bytes(store.data().stderr_bytes());
         // SAFETY: Checked non-null above.
         unsafe {
-            *result_out = wtime_wasi_result_t {
-                exit_code,
-                stdout_bytes,
-                stderr_bytes,
-            };
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code,
+                    stdout_bytes,
+                    stderr_bytes,
+                },
+            );
         }
         Ok(())
     })
@@ -1377,6 +1522,245 @@ mod tests {
             assert!(b.data.is_null());
             assert_eq!(b.len, 0);
             wtime_bytes_delete(&mut b);
+        }
+    }
+
+    #[test]
+    fn rejects_impossible_c_lengths_without_ub_or_abort() {
+        // SAFETY: Passes non-null dummy pointers with impossible C lengths; FFI must reject
+        // lengths exceeding `isize::MAX / size_of::<T>()` before touching the pointers.
+        unsafe {
+            let mut err: *mut wtime_error_t = ptr::null_mut();
+            let engine = wtime_engine_new(ptr::null(), &mut err);
+            assert!(err.is_null() && !engine.is_null());
+
+            let dummy_byte: u8 = 0;
+            let too_big_bytes = (isize::MAX as usize) + 1;
+            let mod_ptr = wtime_module_new(engine, &dummy_byte, too_big_bytes, &mut err);
+            assert!(mod_ptr.is_null() && !err.is_null());
+            assert!(
+                CStr::from_ptr(wtime_error_message(err))
+                    .to_str()
+                    .unwrap()
+                    .contains("exceeds maximum")
+            );
+            wtime_error_delete(err);
+
+            err = ptr::null_mut();
+            let comp_ptr = wtime_component_new(engine, &dummy_byte, usize::MAX, &mut err);
+            assert!(comp_ptr.is_null() && !err.is_null());
+            assert!(
+                CStr::from_ptr(wtime_error_message(err))
+                    .to_str()
+                    .unwrap()
+                    .contains("exceeds maximum")
+            );
+            wtime_error_delete(err);
+
+            let wasi_cfg = wtime_wasi_config_new();
+            assert!(!wasi_cfg.is_null());
+            let err_stdin = wtime_wasi_config_set_stdin(wasi_cfg, &dummy_byte, too_big_bytes);
+            assert!(!err_stdin.is_null());
+            wtime_error_delete(err_stdin);
+
+            let dummy_cstr_ptr: *const c_char = EMPTY_CSTR.as_ptr().cast();
+            let too_big_ptrs = (isize::MAX as usize) / std::mem::size_of::<*const c_char>() + 1;
+            let err_args = wtime_wasi_config_set_args(wasi_cfg, &dummy_cstr_ptr, too_big_ptrs);
+            assert!(!err_args.is_null());
+            wtime_error_delete(err_args);
+
+            let err_env =
+                wtime_wasi_config_set_env(wasi_cfg, &dummy_cstr_ptr, &dummy_cstr_ptr, too_big_ptrs);
+            assert!(!err_env.is_null());
+            wtime_error_delete(err_env);
+            wtime_wasi_config_delete(wasi_cfg);
+
+            // Minimal valid module with exported `add(i32, i32) -> i32` and 1-page `memory`.
+            let minimal_wasm: &[u8] = &[
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+                0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01,
+                0x7f, // type (i32, i32) -> i32
+                0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+                0x05, 0x03, 0x01, 0x00, 0x01, // memory 1 page
+                0x07, 0x10, 0x02, // 2 exports
+                0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add" func 0
+                0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, // export "memory" mem 0
+                0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // a + b
+            ];
+            let modu =
+                wtime_module_new(engine, minimal_wasm.as_ptr(), minimal_wasm.len(), &mut err);
+            assert!(err.is_null() && !modu.is_null());
+            let store = wtime_store_new(engine, &mut err);
+            assert!(err.is_null() && !store.is_null());
+            let inst = wtime_instance_new(store, modu, &mut err);
+            assert!(err.is_null() && !inst.is_null());
+
+            let add_name = CString::new("add").unwrap();
+            let dummy_val = wtime_val_t {
+                kind: WTIME_I32,
+                of: wtime_val_union_t { i32: 1 },
+            };
+            let too_big_vals = (isize::MAX as usize) / std::mem::size_of::<wtime_val_t>() + 1;
+            let err_p = wtime_instance_call(
+                store,
+                inst,
+                add_name.as_ptr(),
+                &dummy_val,
+                too_big_vals,
+                ptr::null_mut(),
+                0,
+            );
+            assert!(!err_p.is_null());
+            wtime_error_delete(err_p);
+
+            let mut uninit_res = std::mem::MaybeUninit::<wtime_val_t>::uninit();
+            let err_r = wtime_instance_call(
+                store,
+                inst,
+                add_name.as_ptr(),
+                &dummy_val,
+                0,
+                uninit_res.as_mut_ptr(),
+                too_big_vals,
+            );
+            assert!(!err_r.is_null());
+            wtime_error_delete(err_r);
+
+            // Valid call into explicitly uninitialized MaybeUninit result slot (must not UB).
+            let params = [
+                wtime_val_t {
+                    kind: WTIME_I32,
+                    of: wtime_val_union_t { i32: 11 },
+                },
+                wtime_val_t {
+                    kind: WTIME_I32,
+                    of: wtime_val_union_t { i32: 31 },
+                },
+            ];
+            let err_ok = wtime_instance_call(
+                store,
+                inst,
+                add_name.as_ptr(),
+                params.as_ptr(),
+                params.len(),
+                uninit_res.as_mut_ptr(),
+                1,
+            );
+            assert!(err_ok.is_null());
+            let out_val = uninit_res.assume_init();
+            assert_eq!(out_val.kind, WTIME_I32);
+            assert_eq!(out_val.of.i32, 42);
+
+            // Impossible memory read/write lengths rejected cleanly.
+            let mut uninit_buf = [std::mem::MaybeUninit::<u8>::uninit(); 4];
+            let err_mr = wtime_instance_memory_read(
+                store,
+                inst,
+                ptr::null(),
+                0,
+                uninit_buf.as_mut_ptr().cast::<u8>(),
+                too_big_bytes,
+            );
+            assert!(!err_mr.is_null());
+            wtime_error_delete(err_mr);
+
+            let err_mw = wtime_instance_memory_write(
+                store,
+                inst,
+                ptr::null(),
+                0,
+                &dummy_byte,
+                too_big_bytes,
+            );
+            assert!(!err_mw.is_null());
+            wtime_error_delete(err_mw);
+
+            // Valid write + read into explicitly uninitialized MaybeUninit byte buffer.
+            let bytes = *b"abcd";
+            let err_w = wtime_instance_memory_write(
+                store,
+                inst,
+                ptr::null(),
+                16,
+                bytes.as_ptr(),
+                bytes.len(),
+            );
+            assert!(err_w.is_null());
+            let err_read = wtime_instance_memory_read(
+                store,
+                inst,
+                ptr::null(),
+                16,
+                uninit_buf.as_mut_ptr().cast::<u8>(),
+                uninit_buf.len(),
+            );
+            assert!(err_read.is_null());
+            let read_bytes = [
+                uninit_buf[0].assume_init(),
+                uninit_buf[1].assume_init(),
+                uninit_buf[2].assume_init(),
+                uninit_buf[3].assume_init(),
+            ];
+            assert_eq!(read_bytes, bytes);
+
+            wtime_instance_delete(inst);
+            wtime_store_delete(store);
+            wtime_module_delete(modu);
+            wtime_engine_delete(engine);
+        }
+    }
+
+    #[test]
+    fn wasi_stdio_streams_and_fuel_configure_independently() {
+        // SAFETY: Exercises valid config pointers returned by `wtime_wasi_config_new`.
+        unsafe {
+            let cfg = wtime_wasi_config_new();
+            assert!(!cfg.is_null());
+            assert_eq!((*cfg).stdin, StdinMode::Null);
+            assert_eq!((*cfg).stdout, OutputMode::Capture);
+            assert_eq!((*cfg).stderr, OutputMode::Capture);
+            assert_eq!((*cfg).fuel, None);
+
+            // Inheriting stdio sets all three streams to Inherit.
+            wtime_wasi_config_inherit_stdio(cfg);
+            assert_eq!((*cfg).stdin, StdinMode::Inherit);
+            assert_eq!((*cfg).stdout, OutputMode::Inherit);
+            assert_eq!((*cfg).stderr, OutputMode::Inherit);
+
+            // Overriding stdin must NOT disconnect inherited stdout or stderr.
+            let input = b"hello";
+            let err = wtime_wasi_config_set_stdin(cfg, input.as_ptr(), input.len());
+            assert!(err.is_null());
+            assert_eq!((*cfg).stdin, StdinMode::Bytes(input.to_vec()));
+            assert_eq!((*cfg).stdout, OutputMode::Inherit);
+            assert_eq!((*cfg).stderr, OutputMode::Inherit);
+
+            // Capturing stdout must NOT disconnect inherited stderr or buffered stdin.
+            wtime_wasi_config_capture_stdout(cfg, true);
+            assert_eq!((*cfg).stdin, StdinMode::Bytes(input.to_vec()));
+            assert_eq!((*cfg).stdout, OutputMode::Capture);
+            assert_eq!((*cfg).stderr, OutputMode::Inherit);
+
+            // Disabling stdout capture discards stdout while leaving stderr inherited.
+            wtime_wasi_config_capture_stdout(cfg, false);
+            assert_eq!((*cfg).stdout, OutputMode::Null);
+            assert_eq!((*cfg).stderr, OutputMode::Inherit);
+
+            // Disabling stderr capture while inherited preserves Inherit per C API contract.
+            wtime_wasi_config_capture_stderr(cfg, false);
+            assert_eq!((*cfg).stderr, OutputMode::Inherit);
+
+            // Enabling stderr capture switches only stderr.
+            wtime_wasi_config_capture_stderr(cfg, true);
+            assert_eq!((*cfg).stdout, OutputMode::Null);
+            assert_eq!((*cfg).stderr, OutputMode::Capture);
+
+            // Setting fuel stores the budget (and NULL is a safe no-op).
+            wtime_wasi_config_set_fuel(ptr::null_mut(), 999);
+            wtime_wasi_config_set_fuel(cfg, 50_000);
+            assert_eq!((*cfg).fuel, Some(50_000));
+
+            wtime_wasi_config_delete(cfg);
         }
     }
 }

@@ -39,7 +39,13 @@ class HomebrewFormulaTests(unittest.TestCase):
 
         self.assertIn("class Wtime < Formula", formula)
         self.assertIn('version "0.7.0"', formula)
-        self.assertIn('license "MIT OR Apache-2.0"', formula)
+        self.assertIn('license any_of: ["MIT", "Apache-2.0"]', formula)
+        self.assertNotIn('license "MIT OR Apache-2.0"', formula)
+        self.assertIn(
+            'assert_match "wtime-cli", shell_output("#{bin}/wtime-cli --help")',
+            formula,
+        )
+        self.assertNotIn('assert_match "Usage"', formula)
         self.assertIn("on_macos do", formula)
         self.assertIn("on_linux do", formula)
         self.assertIn('bin.install "wtime-cli"', formula)

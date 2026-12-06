@@ -566,15 +566,30 @@ fn locate_or_build_cdylib(temp_dir: &Path) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(deps_dir) = exe.parent()
     {
-        if let Some(profile_dir) = deps_dir.parent() {
-            let direct = profile_dir.join(lib_name);
-            if direct.is_file() {
-                return direct;
-            }
-        }
         let in_deps = deps_dir.join(lib_name);
-        if in_deps.is_file() {
-            return in_deps;
+        let in_profile = deps_dir.parent().map(|p| p.join(lib_name));
+        let candidate = match (in_deps.is_file(), in_profile.filter(|p| p.is_file())) {
+            (true, Some(direct)) => {
+                let deps_mtime = fs::metadata(&in_deps).and_then(|m| m.modified()).ok();
+                let direct_mtime = fs::metadata(&direct).and_then(|m| m.modified()).ok();
+                if direct_mtime > deps_mtime {
+                    Some(direct)
+                } else {
+                    Some(in_deps)
+                }
+            }
+            (true, None) => Some(in_deps),
+            (false, Some(direct)) => Some(direct),
+            (false, None) => None,
+        };
+        if let Some(found) = candidate {
+            let src_mtime = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+                .and_then(|m| m.modified())
+                .ok();
+            let lib_mtime = fs::metadata(&found).and_then(|m| m.modified()).ok();
+            if src_mtime.is_none() || lib_mtime >= src_mtime {
+                return found;
+            }
         }
     }
 
@@ -695,9 +710,9 @@ int main(int argc, char **argv) {
     assert(results[0].kind == WTIME_F64);
     assert(fabs(results[0].of.f64 - 43.75) < 1e-9);
 
-    /* Memory write + read roundtrip */
+    /* Memory write + read roundtrip into uninitialized C stack buffer */
     const uint8_t payload[6] = { 'w', 't', 'i', 'm', 'e', '!' };
-    uint8_t readback[6] = { 0 };
+    uint8_t readback[6];
     err = wtime_instance_memory_write(store, inst, "memory", 128, payload, sizeof(payload));
     assert(err == NULL);
     err = wtime_instance_memory_read(store, inst, NULL, 128, readback, sizeof(readback));
@@ -788,6 +803,59 @@ int main(int argc, char **argv) {
     wtime_component_delete(comp);
     wtime_wasi_config_delete(wasi_cfg);
     wtime_engine_delete(wasi_engine);
+
+    /* 4. Fuel-metered WASI Preview 1 and Preview 2 execution via wtime_wasi_config_set_fuel */
+    wtime_config_t *metered_cfg = wtime_config_new();
+    assert(metered_cfg != NULL);
+    wtime_config_consume_fuel(metered_cfg, true);
+    wtime_engine_t *metered_engine = wtime_engine_new(metered_cfg, &err);
+    assert(err == NULL && metered_engine != NULL);
+
+    p1_bytes = read_file_all(p1_path, &p1_len);
+    wtime_module_t *metered_p1 = wtime_module_new(metered_engine, p1_bytes, p1_len, &err);
+    assert(err == NULL && metered_p1 != NULL);
+    free(p1_bytes);
+
+    p2_bytes = read_file_all(p2_path, &p2_len);
+    wtime_component_t *metered_p2 = wtime_component_new(metered_engine, p2_bytes, p2_len, &err);
+    assert(err == NULL && metered_p2 != NULL);
+    free(p2_bytes);
+
+    wtime_wasi_config_t *fuel_wasi = wtime_wasi_config_new();
+    assert(fuel_wasi != NULL);
+    wtime_wasi_config_set_fuel(fuel_wasi, 100000);
+
+    wtime_wasi_result_t mp1_res;
+    err = wtime_run_wasi_p1(metered_engine, metered_p1, fuel_wasi, &mp1_res);
+    assert(err == NULL);
+    assert(mp1_res.exit_code == 7);
+    assert(mp1_res.stdout_bytes.len == strlen("hello-from-wasi-p1\n"));
+    wtime_wasi_result_delete(&mp1_res);
+
+    wtime_wasi_result_t mp2_res;
+    err = wtime_run_wasi_p2_command(metered_engine, metered_p2, fuel_wasi, &mp2_res);
+    assert(err == NULL);
+    assert(mp2_res.exit_code == 0);
+    assert(mp2_res.stdout_bytes.len == strlen("hello-from-wasi-p2\n"));
+    wtime_wasi_result_delete(&mp2_res);
+
+    /* Exhausting fuel budget traps cleanly for both WASI P1 and P2 commands */
+    wtime_wasi_config_set_fuel(fuel_wasi, 1);
+    err = wtime_run_wasi_p1(metered_engine, metered_p1, fuel_wasi, &mp1_res);
+    assert(err != NULL && strlen(wtime_error_message(err)) > 0);
+    wtime_error_delete(err);
+    wtime_wasi_result_delete(&mp1_res);
+
+    err = wtime_run_wasi_p2_command(metered_engine, metered_p2, fuel_wasi, &mp2_res);
+    assert(err != NULL && strlen(wtime_error_message(err)) > 0);
+    wtime_error_delete(err);
+    wtime_wasi_result_delete(&mp2_res);
+
+    wtime_wasi_config_delete(fuel_wasi);
+    wtime_component_delete(metered_p2);
+    wtime_module_delete(metered_p1);
+    wtime_engine_delete(metered_engine);
+    wtime_config_delete(metered_cfg);
 
     printf("C_API_SMOKE_OK:%s\n", ver);
     return 0;
