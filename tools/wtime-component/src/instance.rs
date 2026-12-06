@@ -67,6 +67,11 @@ impl Component {
         &self.decoded
     }
 
+    /// Returns a shared handle to the underlying [`DecodedComponent`] AST without cloning.
+    pub fn decoded_arc(&self) -> Arc<DecodedComponent> {
+        Arc::clone(&self.decoded)
+    }
+
     /// Returns the [`ComponentLimits`] validated for this component.
     pub fn limits(&self) -> ComponentLimits {
         self.limits

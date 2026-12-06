@@ -1565,7 +1565,11 @@ impl Engine {
             &[],
             &crate::NativeOutlinePlan::default(),
         )?;
-        Ok(crate::module::serialize_so_bytes(self, &so_bytes))
+        Ok(crate::module::serialize_so_bytes(
+            self,
+            &so_bytes,
+            Some(crate::bundle::sha256_digest(wasm)),
+        ))
     }
 
     pub fn pooling_allocator_metrics(&self) -> Option<PoolingAllocatorMetrics> {

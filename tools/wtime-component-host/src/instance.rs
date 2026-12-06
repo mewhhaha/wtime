@@ -52,32 +52,78 @@ fn fresh_component_instance_id() -> u64 {
     NEXT_COMPONENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Pre-compiled representation of a component tree (decoded AST + natively compiled core modules).
+/// Zero-copy shared reference to a [`DecodedComponent`] node inside a single shared root
+/// [`Arc<DecodedComponent>`] tree, addressed by section indices of enclosing
+/// [`DecodedSection::Component`] sections from the root.
+///
+/// Cloning is O(1) and never copies embedded core Wasm byte vectors, custom sections, or nested
+/// component subtrees, preventing quadratic/exponential memory amplification on deeply nested
+/// components.
 #[derive(Clone)]
-pub(crate) struct CompiledComponent {
-    pub(crate) decoded: DecodedComponent,
-    pub(crate) core_modules: Vec<Module>,
-    pub(crate) nested_components: Vec<CompiledComponent>,
+pub(crate) struct DecodedNodeRef {
+    root: Arc<DecodedComponent>,
+    path: Arc<[usize]>,
 }
 
-fn compile_decoded_tree(engine: &Engine, decoded: &DecodedComponent) -> Result<CompiledComponent> {
+impl DecodedNodeRef {
+    pub(crate) fn root(decoded: Arc<DecodedComponent>) -> Self {
+        Self {
+            root: decoded,
+            path: Arc::from([]),
+        }
+    }
+
+    fn child(&self, section_index: usize) -> Self {
+        let mut path = Vec::with_capacity(self.path.len() + 1);
+        path.extend_from_slice(&self.path);
+        path.push(section_index);
+        Self {
+            root: Arc::clone(&self.root),
+            path: Arc::from(path),
+        }
+    }
+
+    pub(crate) fn get(&self) -> &DecodedComponent {
+        let mut cur: &DecodedComponent = &self.root;
+        for &sec_idx in self.path.iter() {
+            match &cur.sections[sec_idx] {
+                DecodedSection::Component(nested) => cur = nested,
+                _ => {
+                    unreachable!("DecodedNodeRef path always points to DecodedSection::Component")
+                }
+            }
+        }
+        cur
+    }
+}
+
+/// Pre-compiled representation of a component tree (shared decoded AST reference + natively
+/// compiled core modules).
+#[derive(Clone)]
+pub(crate) struct CompiledComponent {
+    pub(crate) decoded: DecodedNodeRef,
+    pub(crate) core_modules: Arc<[Module]>,
+    pub(crate) nested_components: Arc<[CompiledComponent]>,
+}
+
+fn compile_decoded_tree(engine: &Engine, decoded: DecodedNodeRef) -> Result<CompiledComponent> {
     let mut core_modules = Vec::new();
     let mut nested_components = Vec::new();
-    for section in &decoded.sections {
+    for (sec_idx, section) in decoded.get().sections.iter().enumerate() {
         match section {
             DecodedSection::CoreModule(bytes) => {
                 core_modules.push(Module::new(engine, bytes)?);
             }
-            DecodedSection::Component(nested) => {
-                nested_components.push(compile_decoded_tree(engine, nested)?);
+            DecodedSection::Component(_) => {
+                nested_components.push(compile_decoded_tree(engine, decoded.child(sec_idx))?);
             }
             _ => {}
         }
     }
     Ok(CompiledComponent {
-        decoded: decoded.clone(),
-        core_modules,
-        nested_components,
+        decoded,
+        core_modules: Arc::from(core_modules),
+        nested_components: Arc::from(nested_components),
     })
 }
 
@@ -87,7 +133,7 @@ pub(crate) fn collect_compiled_modules_dfs<'a>(
 ) -> Result<()> {
     let mut mod_idx = 0usize;
     let mut nested_idx = 0usize;
-    for section in &compiled.decoded.sections {
+    for section in &compiled.decoded.get().sections {
         match section {
             DecodedSection::CoreModule(bytes) => {
                 let module = compiled.core_modules.get(mod_idx).ok_or_else(|| {
@@ -120,12 +166,12 @@ pub(crate) fn collect_compiled_modules_dfs<'a>(
 }
 
 pub(crate) fn reconstruct_compiled_tree_dfs(
-    decoded: &DecodedComponent,
+    decoded: DecodedNodeRef,
     modules: &mut std::vec::IntoIter<([u8; 32], Module)>,
 ) -> Result<CompiledComponent> {
     let mut core_modules = Vec::new();
     let mut nested_components = Vec::new();
-    for section in &decoded.sections {
+    for (sec_idx, section) in decoded.get().sections.iter().enumerate() {
         match section {
             DecodedSection::CoreModule(bytes) => {
                 let (recorded_sha, module) = modules.next().ok_or_else(|| {
@@ -134,23 +180,27 @@ pub(crate) fn reconstruct_compiled_tree_dfs(
                     )
                 })?;
                 let expected_sha = wtime_aot_host::bundle::sha256_digest(bytes);
-                if recorded_sha != expected_sha {
+                if recorded_sha != expected_sha || module.source_wasm_sha256() != Some(expected_sha)
+                {
                     return Err(Error::msg(
                         "precompiled component bundle core module SHA-256 mismatch against embedded Wasm binary",
                     ));
                 }
                 core_modules.push(module);
             }
-            DecodedSection::Component(nested) => {
-                nested_components.push(reconstruct_compiled_tree_dfs(nested, modules)?);
+            DecodedSection::Component(_) => {
+                nested_components.push(reconstruct_compiled_tree_dfs(
+                    decoded.child(sec_idx),
+                    modules,
+                )?);
             }
             _ => {}
         }
     }
     Ok(CompiledComponent {
-        decoded: decoded.clone(),
-        core_modules,
-        nested_components,
+        decoded,
+        core_modules: Arc::from(core_modules),
+        nested_components: Arc::from(nested_components),
     })
 }
 
@@ -197,7 +247,10 @@ impl NativeComponent {
         limits: ComponentLimits,
     ) -> Result<Self> {
         let component = Component::from_binary_with_limits(bytes, limits).map_err(component_err)?;
-        let compiled = Arc::new(compile_decoded_tree(engine, component.decoded())?);
+        let compiled = Arc::new(compile_decoded_tree(
+            engine,
+            DecodedNodeRef::root(component.decoded_arc()),
+        )?);
         Ok(Self {
             engine: engine.clone(),
             raw_bytes: Arc::from(bytes),
@@ -1773,7 +1826,7 @@ fn pre_validate_component_imports<T>(
     let mut next_core_mod = 0usize;
     let mut next_nested_comp = 0usize;
 
-    for section in &compiled.decoded.sections {
+    for section in &compiled.decoded.get().sections {
         match section {
             DecodedSection::Custom(_) | DecodedSection::CoreInstances(_) => {}
             DecodedSection::Canonicals(canons) => {
@@ -2065,7 +2118,7 @@ fn eval_component<T: 'static>(
     let mut next_core_mod = 0usize;
     let mut next_nested_comp = 0usize;
 
-    for section in &compiled.decoded.sections {
+    for section in &compiled.decoded.get().sections {
         match section {
             DecodedSection::Custom(_) => {}
             DecodedSection::CoreModule(_) => {
@@ -2341,7 +2394,8 @@ fn eval_component<T: 'static>(
                             scope.types.push(rt);
                         }
                         NativeComponentExport::Component(c) => {
-                            let comp = compile_decoded_tree(engine, &c)?;
+                            let comp =
+                                compile_decoded_tree(engine, DecodedNodeRef::root(Arc::new(c)))?;
                             scope.components.push(comp);
                         }
                         NativeComponentExport::CoreModule(m) => scope.core_modules.push(m),
@@ -2475,6 +2529,7 @@ fn export_from_sort<T>(
                     )))
                 })?
                 .decoded
+                .get()
                 .clone(),
         )),
         Sort::Core(CoreSort::Module) => Ok(NativeComponentExport::CoreModule(
@@ -2877,7 +2932,8 @@ fn eval_alias<T>(
                     scope.types.push(rt);
                 }
                 (Sort::Component, NativeComponentExport::Component(c)) => {
-                    let comp = compile_decoded_tree(engine, c)?;
+                    let comp =
+                        compile_decoded_tree(engine, DecodedNodeRef::root(Arc::new(c.clone())))?;
                     scope.components.push(comp);
                 }
                 (Sort::Core(CoreSort::Module), NativeComponentExport::CoreModule(m)) => {
@@ -3624,5 +3680,93 @@ fn normalize_scalar_val(kind: ScalarNormKind, val: Val) -> Result<Val> {
         ScalarNormKind::U16 => Ok(Val::I32(i32::from(expect_i32(val)? as u16))),
         ScalarNormKind::F32 => Ok(Val::F32(canonicalize_f32(expect_f32(val)?).to_bits())),
         ScalarNormKind::F64 => Ok(Val::F64(canonicalize_f64(expect_f64(val)?).to_bits())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wtime_component::COMPONENT_HEADER;
+
+    fn push_leb_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn wrap_nested_component(inner: &[u8]) -> Vec<u8> {
+        let mut out = COMPONENT_HEADER.to_vec();
+        out.push(4); // section 4: nested component
+        push_leb_u32(&mut out, inner.len() as u32);
+        out.extend_from_slice(inner);
+        out
+    }
+
+    #[test]
+    fn deeply_nested_component_shares_single_decoded_ast_without_cloning() {
+        // Build a 16-level nested component with a 256 KiB custom payload at the deepest leaf.
+        let mut bytes = COMPONENT_HEADER.to_vec();
+        let mut custom = Vec::with_capacity(2 + 256 * 1024);
+        custom.push(1);
+        custom.push(b'p');
+        custom.resize(2 + 256 * 1024, 0xAB);
+        bytes.push(0); // custom section
+        push_leb_u32(&mut bytes, custom.len() as u32);
+        bytes.extend_from_slice(&custom);
+
+        const DEPTH: usize = 16;
+        for _ in 0..DEPTH {
+            bytes = wrap_nested_component(&bytes);
+        }
+
+        let engine = Engine::default();
+        let native = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let expected_root_arc = native.component().decoded_arc();
+
+        // Walk both the single shared `DecodedComponent` tree and `CompiledComponent` tree in
+        // lockstep and prove every single level points to the exact same heap node (zero clones).
+        let mut cur_decoded = native.decoded();
+        let mut cur_compiled = native.compiled();
+        assert!(Arc::ptr_eq(&cur_compiled.decoded.root, &expected_root_arc));
+        assert!(std::ptr::eq(cur_compiled.decoded.get(), cur_decoded));
+
+        for _ in 0..DEPTH {
+            let DecodedSection::Component(next_decoded) = &cur_decoded.sections[0] else {
+                panic!("expected nested component section");
+            };
+            let next_compiled = &cur_compiled.nested_components[0];
+            assert!(Arc::ptr_eq(&next_compiled.decoded.root, &expected_root_arc));
+            assert!(
+                std::ptr::eq(next_compiled.decoded.get(), next_decoded.as_ref()),
+                "nested CompiledComponent node must share the exact DecodedComponent allocation"
+            );
+            cur_decoded = next_decoded;
+            cur_compiled = next_compiled;
+        }
+
+        // Also verify `reconstruct_compiled_tree_dfs` shares the exact same AST with zero clones.
+        let mut empty_mods = Vec::new().into_iter();
+        let reconstructed = reconstruct_compiled_tree_dfs(
+            DecodedNodeRef::root(Arc::clone(&expected_root_arc)),
+            &mut empty_mods,
+        )
+        .unwrap();
+        let mut cur_decoded = native.decoded();
+        let mut cur_recon = &reconstructed;
+        for _ in 0..DEPTH {
+            let DecodedSection::Component(next_decoded) = &cur_decoded.sections[0] else {
+                panic!("expected nested component section");
+            };
+            cur_recon = &cur_recon.nested_components[0];
+            assert!(Arc::ptr_eq(&cur_recon.decoded.root, &expected_root_arc));
+            assert!(std::ptr::eq(cur_recon.decoded.get(), next_decoded.as_ref()));
+            cur_decoded = next_decoded;
+        }
     }
 }

@@ -12,13 +12,17 @@
 //!   `symlink_metadata` + `O_NOFOLLOW | O_DIRECTORY`, and anchors all file operations to a verified
 //!   open directory descriptor (`openat` / `renameat` / `unlinkat`) to eliminate TOCTOU races.
 //! - Directory hardening on Windows: normalizes trailing `\` / `/` separators and terminal `.`
-//!   components, opens/creates cache directories with an explicit `SE_DACL_PROTECTED` owner-only
-//!   DACL (matching the current process `TokenUser` SID via `GetSecurityInfo` / `SetSecurityInfo`),
-//!   rejects reparse points/junctions/symlinks via `FILE_FLAG_OPEN_REPARSE_POINT`, anchors file
-//!   opens and temp creation to the verified directory handle via `NtCreateFile(RootDirectory,
-//!   FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE)`, verifies `NumberOfLinks == 1` + owner
-//!   SID + owner-only DACL on loads, and atomically publishes read-only artifacts via
-//!   `NtSetInformationFile(FileRenameInformationEx)` with POSIX replacement semantics.
+//!   components (preserving volume GUID roots `\\?\Volume{GUID}\`), walks every ancestor and leaf
+//!   component handle-relatively via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` to
+//!   reject reparse points/junctions/symlinks anywhere along the path, creates fresh cache
+//!   directories with explicit `TokenUser` owner + `SE_DACL_PROTECTED` owner-only DACL, isolates
+//!   pre-existing unprotected directories into a fresh private hardened subdirectory without calling
+//!   `SetSecurityInfo` on the shared directory, anchors file opens and temp creation to the verified
+//!   directory handle via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT |
+//!   FILE_NON_DIRECTORY_FILE)`, verifies `NumberOfLinks == 1` + `TokenUser` owner +
+//!   `SE_DACL_PROTECTED` explicit owner-only DACL on loads, and atomically publishes artifacts via
+//!   `NtSetInformationFile(FileRenameInformationEx)` with safe verified-target fallback on volumes
+//!   lacking `FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE`.
 //! - Integrity verification: every `.wtaot` artifact carries a 120-byte header with magic
 //!   `"WTAOTC01"`, format version, `STORE_ABI_VERSION`, 32-byte engine config fingerprint,
 //!   32-byte cache key, and 32-byte SHA-256 digest over the serialized `WTMS0002` payload, with a
@@ -56,20 +60,26 @@ const MAX_CACHED_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(any(unix, windows))]
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+mod bundle_build_id {
+    include!(concat!(env!("OUT_DIR"), "/bundle_build_id.rs"));
+}
+
 fn target_triple() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
-/// Computes a deterministic 32-byte SHA-256 fingerprint of every Engine setting that affects
-/// code generation, validation, ABI, runtime security mitigations, or artifact compatibility.
-pub(crate) fn engine_config_fingerprint(engine: &Engine) -> [u8; 32] {
+/// Hashes every Engine, target, ABI, ISA, compiler-build, PGO (`WTPGO2`), and cross-module-inline
+/// setting that affects generated native machine code or runtime ABI compatibility.
+///
+/// Deliberately excludes [`host_cache_salt`] (which hashes the embedding executable) so portable
+/// `.cwasm` bundles built by one executable (e.g. `wtime-run compile`) remain compatible with any
+/// consumer executable linked against the same `wtime-aot-host` build.
+fn hash_engine_codegen_config(h: &mut Sha256, engine: &Engine) {
     let c = engine.config();
-    let mut h = Sha256::new();
-    h.update(b"WTIME-AOT-ARTIFACT-CACHE-FP-V2\0");
     h.update(STORE_ABI_VERSION.to_le_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update([0u8]);
-    h.update(host_cache_salt());
+    h.update(bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256);
     let triple = target_triple();
     h.update((triple.len() as u32).to_le_bytes());
     h.update(triple.as_bytes());
@@ -202,7 +212,30 @@ pub(crate) fn engine_config_fingerprint(engine: &Engine) -> [u8; 32] {
         h.update((cm.wasm_body_module_bytes.len() as u64).to_le_bytes());
         h.update(Sha256::digest(&cm.wasm_body_module_bytes));
     }
+}
 
+/// Computes a deterministic cross-binary 32-byte SHA-256 fingerprint for portable `.cwasm`
+/// component bundles (`WTCMP01\0`).
+///
+/// Covers `STORE_ABI_VERSION`, `wtime-aot` + `wtime-aot-host` compile-time build identity, target
+/// triple, host CPU ISA, and every Engine/WTPGO2/security/feature setting, WITHOUT incorporating
+/// [`host_cache_salt`] so producer and consumer executables linked against the same
+/// `wtime-aot-host` build interoperate seamlessly.
+pub(crate) fn bundle_config_fingerprint(engine: &Engine) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"WTIME-AOT-BUNDLE-FP-V1\0");
+    hash_engine_codegen_config(&mut h, engine);
+    h.finalize().into()
+}
+
+/// Computes a deterministic 32-byte SHA-256 fingerprint for the local on-disk `.wtaot` artifact
+/// cache (`WTAOTC01`), incorporating the executable-specific [`host_cache_salt`] in addition to
+/// every Engine code-generation and runtime compatibility setting.
+pub(crate) fn engine_config_fingerprint(engine: &Engine) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"WTIME-AOT-ARTIFACT-CACHE-FP-V2\0");
+    h.update(host_cache_salt());
+    hash_engine_codegen_config(&mut h, engine);
     h.finalize().into()
 }
 
@@ -489,6 +522,7 @@ mod os_impl {
         engine: &Engine,
         engine_fp: &[u8; 32],
         cache_key: &[u8; 32],
+        expected_source_sha: &[u8; 32],
     ) -> Result<Option<Module>> {
         let fname = format!("{}.wtaot", hex_digest(cache_key));
         let Ok(c_name) = CString::new(fname) else {
@@ -533,7 +567,13 @@ mod os_impl {
         // inside a `0o700` owner-only directory, bounded strictly by `MAX_CACHED_ARTIFACT_BYTES`,
         // and its exact SHA-256 digest, `STORE_ABI_VERSION`, `engine_fp`, and `cache_key` all
         // verified before deserialization.
-        Ok(unsafe { Module::deserialize(engine, payload) }.ok())
+        let Ok(module) = (unsafe { Module::deserialize(engine, payload) }) else {
+            return Ok(None);
+        };
+        if module.source_wasm_sha256().as_ref() != Some(expected_source_sha) {
+            return Ok(None);
+        }
+        Ok(Some(module))
     }
 
     pub(super) fn store_atomic(
@@ -607,6 +647,8 @@ mod os_impl {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
+    use sha2::{Digest, Sha256};
+
     use super::{
         CACHE_HEADER_LEN, MAX_CACHED_ARTIFACT_BYTES, NEXT_TEMP_SEQ, encode_cache_envelope,
         hex_digest, read_bounded_stream, verify_cache_envelope,
@@ -615,9 +657,9 @@ mod os_impl {
     use crate::error::{Error, Result};
     use crate::module::Module;
     use crate::os_windows::{
-        self, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, HandleSecurityStatus, OwnedSid,
-        WinHandle,
+        self, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, HandleSecurityStatus,
+        OwnedSid, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND, WinHandle,
     };
 
     pub(super) struct CacheDirHandle {
@@ -625,13 +667,64 @@ mod os_impl {
         pub(super) user_sid: OwnedSid,
     }
 
+    pub(super) fn private_subdir_name_for_sid(sid_bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(b"WTIME-WIN-PRIVATE-CACHE-V1\0");
+        h.update(sid_bytes);
+        let digest: [u8; 32] = h.finalize().into();
+        format!("wtime-private-{}", &hex_digest(&digest)[..16])
+    }
+
+    fn verify_dir_handle_not_reparse(handle: &WinHandle, is_leaf: bool) -> Result<()> {
+        let info = os_windows::get_handle_file_info(handle.raw()).map_err(|err| {
+            Error::msg(format!(
+                "GetFileInformationByHandle failed on artifact cache directory: {err}"
+            ))
+        })?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(Error::msg(if is_leaf {
+                "artifact cache directory must not be a symlink or reparse point"
+            } else {
+                "artifact cache directory path traverses a symlink or reparse point"
+            }));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(Error::msg(if is_leaf {
+                "artifact cache path is not a directory"
+            } else {
+                "artifact cache ancestor path is not a directory"
+            }));
+        }
+        Ok(())
+    }
+
     pub(super) fn open_hardened_dir(dir: &Path) -> Result<CacheDirHandle> {
         let raw_units: Vec<u16> = dir.as_os_str().encode_wide().collect();
         let norm_units =
             os_windows::normalize_windows_cache_dir_units(&raw_units).map_err(Error::msg)?;
-        let norm_path = PathBuf::from(OsString::from_wide(&norm_units));
-        let mut wide_nul = norm_units;
-        wide_nul.push(0);
+        if os_windows::windows_path_has_parent_traversal(&norm_units) {
+            return Err(Error::msg(
+                "artifact cache directory path must not contain '..' components",
+            ));
+        }
+
+        let abs_units = if os_windows::windows_root_prefix_len(&norm_units).is_some()
+            || (norm_units.len() >= 2
+                && (norm_units[0] == b'\\' as u16 || norm_units[0] == b'/' as u16)
+                && (norm_units[1] == b'\\' as u16 || norm_units[1] == b'/' as u16))
+        {
+            norm_units
+        } else {
+            let expanded = os_windows::resolve_full_path_units(&norm_units).map_err(|err| {
+                Error::msg(format!(
+                    "failed to resolve artifact cache directory path: {err}"
+                ))
+            })?;
+            os_windows::normalize_windows_cache_dir_units(&expanded).map_err(Error::msg)?
+        };
+        let norm_path = PathBuf::from(OsString::from_wide(&abs_units));
+        let (root_units, components) =
+            os_windows::split_windows_absolute_path_units(&abs_units).map_err(Error::msg)?;
 
         let user_sid = os_windows::current_process_user_sid().map_err(|err| {
             Error::msg(format!(
@@ -639,103 +732,133 @@ mod os_impl {
             ))
         })?;
 
-        let dir_handle = match os_windows::open_existing_dir_no_reparse(&wide_nul) {
-            Ok(h) => h,
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(code)
-                        if code == ERROR_FILE_NOT_FOUND as i32
-                            || code == ERROR_PATH_NOT_FOUND as i32
-                ) =>
-            {
-                if let Some(parent) = norm_path.parent()
-                    && !parent.as_os_str().is_empty()
-                    && !parent.exists()
-                {
-                    std::fs::create_dir_all(parent).map_err(|err| {
-                        Error::msg(format!(
-                            "failed to create parent directory for artifact cache '{}': {err}",
-                            norm_path.display()
-                        ))
-                    })?;
-                }
-                match os_windows::create_private_dir_wide(&wide_nul, &user_sid) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) => {}
-                    Err(err) => {
-                        return Err(Error::msg(format!(
-                            "failed to create hardened artifact cache directory '{}': {err}",
-                            norm_path.display()
-                        )));
-                    }
-                }
-                os_windows::open_existing_dir_no_reparse(&wide_nul).map_err(|err| {
-                    Error::msg(format!(
-                        "failed to open hardened artifact cache directory '{}': {err}",
-                        norm_path.display()
-                    ))
-                })?
-            }
-            Err(e) => {
-                return Err(Error::msg(format!(
-                    "failed to open hardened artifact cache directory '{}': {e}",
-                    norm_path.display()
-                )));
-            }
-        };
-
-        let info = os_windows::get_handle_file_info(dir_handle.raw()).map_err(|err| {
+        // Open the volume/share root first without following reparse points, then step through
+        // every ancestor and leaf component handle-relatively via `NtCreateFile(RootDirectory,
+        // FILE_OPEN_REPARSE_POINT)`. This guarantees no ancestor junction or symlink can redirect
+        // directory creation or cache access into another tree.
+        let mut cur = os_windows::open_root_dir_no_reparse(&root_units).map_err(|err| {
             Error::msg(format!(
-                "GetFileInformationByHandle failed on artifact cache directory '{}': {err}",
+                "failed to open root directory for artifact cache '{}': {err}",
                 norm_path.display()
             ))
         })?;
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(Error::msg(
-                "artifact cache directory must not be a symlink or reparse point",
-            ));
-        }
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-            return Err(Error::msg("artifact cache path is not a directory"));
+        verify_dir_handle_not_reparse(&cur, components.is_empty())?;
+
+        for (idx, comp) in components.iter().enumerate() {
+            let is_leaf = idx + 1 == components.len();
+            let next = match os_windows::nt_open_dir_component_no_reparse(cur.raw(), comp) {
+                Ok(h) => h,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+                    let private_owner = is_leaf.then_some(&user_sid);
+                    match os_windows::nt_create_dir_component_relative(
+                        cur.raw(),
+                        comp,
+                        private_owner,
+                    ) {
+                        Ok(h) => h,
+                        Err(STATUS_OBJECT_NAME_COLLISION) => {
+                            os_windows::nt_open_dir_component_no_reparse(cur.raw(), comp).map_err(
+                                |st| {
+                                    let err = os_windows::ntstatus_to_io_error(st);
+                                    Error::msg(format!(
+                                        "failed to open artifact cache directory '{}': {err}",
+                                        norm_path.display()
+                                    ))
+                                },
+                            )?
+                        }
+                        Err(st) => {
+                            let err = os_windows::ntstatus_to_io_error(st);
+                            return Err(Error::msg(format!(
+                                "failed to create artifact cache directory '{}': {err}",
+                                norm_path.display()
+                            )));
+                        }
+                    }
+                }
+                Err(STATUS_NOT_A_DIRECTORY) => {
+                    return Err(Error::msg(if is_leaf {
+                        "artifact cache path is not a directory"
+                    } else {
+                        "artifact cache ancestor path is not a directory"
+                    }));
+                }
+                Err(st) => {
+                    let err = os_windows::ntstatus_to_io_error(st);
+                    return Err(Error::msg(format!(
+                        "failed to open artifact cache directory '{}': {err}",
+                        norm_path.display()
+                    )));
+                }
+            };
+            verify_dir_handle_not_reparse(&next, is_leaf)?;
+            cur = next;
         }
 
-        match os_windows::inspect_handle_security(dir_handle.raw(), &user_sid, true).map_err(
-            |err| {
+        let dir_handle = match os_windows::inspect_handle_security(cur.raw(), &user_sid, true)
+            .map_err(|err| {
                 Error::msg(format!(
                     "failed to inspect security descriptor on artifact cache directory '{}': {err}",
                     norm_path.display()
                 ))
-            },
-        )? {
-            HandleSecurityStatus::Hardened => {}
+            })? {
+            HandleSecurityStatus::Hardened => cur,
             HandleSecurityStatus::WrongOwner => {
                 return Err(Error::msg(
                     "artifact cache directory is not owned by the current user",
                 ));
             }
             HandleSecurityStatus::NeedsDaclHardening => {
-                os_windows::harden_dir_handle_dacl(dir_handle.raw(), &user_sid).map_err(|err| {
-                    Error::msg(format!(
-                        "failed to enforce owner-only protected DACL on artifact cache directory '{}': {err}",
-                        norm_path.display()
-                    ))
-                })?;
+                // Never call `SetSecurityInfo` on a pre-existing unprotected directory: Windows
+                // propagates inheritable ACE changes to existing children, which would make
+                // previously writable untrusted artifacts look owner-only, and would not revoke
+                // already-open handles to the shared directory. Instead, isolate into a fresh
+                // private subdirectory born with explicit `TokenUser` owner + `SE_DACL_PROTECTED`
+                // owner-only DACL, ignoring any pre-existing entries in the shared parent.
+                let sub_name = private_subdir_name_for_sid(user_sid.as_bytes());
+                let sub_units: Vec<u16> = sub_name.encode_utf16().collect();
+                let sub = match os_windows::nt_create_dir_component_relative(
+                    cur.raw(),
+                    &sub_units,
+                    Some(&user_sid),
+                ) {
+                    Ok(h) => h,
+                    Err(STATUS_OBJECT_NAME_COLLISION) => {
+                        os_windows::nt_open_dir_component_no_reparse(cur.raw(), &sub_units)
+                            .map_err(|st| {
+                                let err = os_windows::ntstatus_to_io_error(st);
+                                Error::msg(format!(
+                                    "failed to open private artifact cache subdirectory inside '{}': {err}",
+                                    norm_path.display()
+                                ))
+                            })?
+                    }
+                    Err(st) => {
+                        let err = os_windows::ntstatus_to_io_error(st);
+                        return Err(Error::msg(format!(
+                            "failed to create private artifact cache subdirectory inside '{}': {err}",
+                            norm_path.display()
+                        )));
+                    }
+                };
+                verify_dir_handle_not_reparse(&sub, true)?;
                 let verified =
-                    os_windows::inspect_handle_security(dir_handle.raw(), &user_sid, true)
-                        .map_err(|err| {
+                    os_windows::inspect_handle_security(sub.raw(), &user_sid, true).map_err(
+                        |err| {
                             Error::msg(format!(
-                                "failed to re-verify DACL on artifact cache directory '{}': {err}",
+                                "failed to verify security descriptor on private artifact cache subdirectory inside '{}': {err}",
                                 norm_path.display()
                             ))
-                        })?;
+                        },
+                    )?;
                 if verified != HandleSecurityStatus::Hardened {
                     return Err(Error::msg(
-                        "artifact cache directory does not enforce an owner-only protected DACL",
+                        "private artifact cache subdirectory does not enforce an owner-only protected DACL",
                     ));
                 }
+                sub
             }
-        }
+        };
 
         Ok(CacheDirHandle {
             dir_handle,
@@ -748,6 +871,7 @@ mod os_impl {
         engine: &Engine,
         engine_fp: &[u8; 32],
         cache_key: &[u8; 32],
+        expected_source_sha: &[u8; 32],
     ) -> Result<Option<Module>> {
         let fname = format!("{}.wtaot", hex_digest(cache_key));
         let Ok(file_handle) =
@@ -768,7 +892,9 @@ mod os_impl {
         ) {
             return Ok(None);
         }
-        if os_windows::inspect_handle_security(file_handle.raw(), &handle.user_sid, false).ok()
+        // Require `SE_DACL_PROTECTED` + explicit (non-inherited) owner-only DACL matching what
+        // `store_atomic` sets at file creation time.
+        if os_windows::inspect_handle_security(file_handle.raw(), &handle.user_sid, true).ok()
             != Some(HandleSecurityStatus::Hardened)
         {
             return Ok(None);
@@ -785,10 +911,16 @@ mod os_impl {
         };
         // SAFETY: `payload` was opened handle-relatively via `NtCreateFile(RootDirectory,
         // FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE)` inside a verified owner-only
-        // protected-DACL directory, validated for `NumberOfLinks == 1`, owner SID, owner-only
-        // DACL, bounded size, exact SHA-256 digest, `STORE_ABI_VERSION`, `engine_fp`, and
-        // `cache_key` before deserialization.
-        Ok(unsafe { Module::deserialize(engine, payload) }.ok())
+        // protected-DACL directory, validated for `NumberOfLinks == 1`, `TokenUser` owner SID,
+        // explicit `SE_DACL_PROTECTED` owner-only DACL, bounded size, exact SHA-256 digest,
+        // `STORE_ABI_VERSION`, `engine_fp`, and `cache_key` before deserialization.
+        let Ok(module) = (unsafe { Module::deserialize(engine, payload) }) else {
+            return Ok(None);
+        };
+        if module.source_wasm_sha256().as_ref() != Some(expected_source_sha) {
+            return Ok(None);
+        }
+        Ok(Some(module))
     }
 
     pub(super) fn store_atomic(
@@ -803,24 +935,33 @@ mod os_impl {
         let final_name = format!("{}.wtaot", hex_digest(cache_key));
         let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".tmp-{}-{seq}.wtaot", std::process::id());
-        let Ok(tmp_handle) = os_windows::nt_create_private_file_relative(
+        let tmp_handle = os_windows::nt_create_private_file_relative(
             handle.dir_handle.raw(),
             &tmp_name,
             &handle.user_sid,
-        ) else {
-            return Ok(());
-        };
+        )
+        .map_err(|st| {
+            let err = os_windows::ntstatus_to_io_error(st);
+            Error::msg(format!("failed to create temp artifact cache file: {err}"))
+        })?;
 
-        let published = os_windows::write_all_handle(tmp_handle.raw(), &envelope).is_ok()
-            && os_windows::flush_handle(tmp_handle.raw()).is_ok()
-            && os_windows::set_handle_readonly(tmp_handle.raw()).is_ok()
-            && os_windows::rename_handle_relative_atomic(
-                tmp_handle.raw(),
-                handle.dir_handle.raw(),
-                &final_name,
-            );
-        if !published {
+        let res = os_windows::write_all_handle(tmp_handle.raw(), &envelope)
+            .and_then(|()| os_windows::flush_handle(tmp_handle.raw()))
+            .and_then(|()| os_windows::set_handle_readonly(tmp_handle.raw()))
+            .and_then(|()| {
+                os_windows::rename_handle_relative_atomic(
+                    tmp_handle.raw(),
+                    handle.dir_handle.raw(),
+                    &final_name,
+                    &handle.user_sid,
+                )
+            });
+        if let Err(err) = res {
             os_windows::delete_handle_readonly_aware(tmp_handle.raw());
+            drop(tmp_handle);
+            return Err(Error::msg(format!(
+                "failed to publish Windows artifact cache entry: {err}"
+            )));
         }
         drop(tmp_handle);
         Ok(())
@@ -847,6 +988,7 @@ mod os_impl {
         _engine: &Engine,
         _engine_fp: &[u8; 32],
         _cache_key: &[u8; 32],
+        _expected_source_sha: &[u8; 32],
     ) -> Result<Option<Module>> {
         Ok(None)
     }
@@ -865,8 +1007,10 @@ mod os_impl {
 /// entry, compiles `wasm_bytes` cleanly and atomically persists the verified read-only artifact.
 ///
 /// Hardened on both Unix (`0o700` dir, `O_NOFOLLOW`, `openat`/`renameat`) and Windows (protected
-/// owner-only DACL, `FILE_FLAG_OPEN_REPARSE_POINT`, handle-relative `NtCreateFile`, atomic
-/// `FileRenameInformationEx`). Other platforms bypass on-disk persistence cleanly.
+/// owner-only DACL, handle-relative ancestor & leaf `FILE_OPEN_REPARSE_POINT` walk, explicit
+/// `TokenUser` owner, isolated private subdir for unprotected pre-existing dirs, atomic
+/// `FileRenameInformationEx` with verified legacy recovery). Other platforms bypass on-disk
+/// persistence cleanly.
 pub(crate) fn load_or_compile(
     engine: &Engine,
     cache_dir: &Path,
@@ -877,8 +1021,10 @@ pub(crate) fn load_or_compile(
     let dir_handle = os_impl::open_hardened_dir(cache_dir)?;
     let engine_fp = engine_config_fingerprint(engine);
     let cache_key = compute_cache_key(&engine_fp, wasm_bytes, policy, defined_order);
+    let wasm_sha = crate::bundle::sha256_digest(wasm_bytes);
 
-    if let Some(module) = os_impl::try_load(&dir_handle, engine, &engine_fp, &cache_key)? {
+    if let Some(module) = os_impl::try_load(&dir_handle, engine, &engine_fp, &cache_key, &wasm_sha)?
+    {
         return Ok(module);
     }
 
@@ -890,7 +1036,8 @@ pub(crate) fn load_or_compile(
         &crate::NativeOutlinePlan::default(),
     )?;
     // SAFETY: the trusted compiler just produced this image for this Engine.
-    let module = unsafe { Module::from_so_bytes(engine, so_bytes)? };
+    let module =
+        unsafe { Module::from_so_bytes_with_source_sha(engine, so_bytes, Some(wasm_sha))? };
     #[cfg(any(unix, windows))]
     if let Ok(serialized) = module.serialize() {
         let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &serialized);
@@ -1000,6 +1147,38 @@ mod tests {
         assert_ne!(fp_edges, fp_secondary);
     }
 
+    #[test]
+    fn bundle_fingerprint_is_separate_from_host_salted_disk_cache_fingerprint() {
+        let e1 = Engine::default();
+        let b1 = bundle_config_fingerprint(&e1);
+        let d1 = engine_config_fingerprint(&e1);
+        assert_ne!(
+            b1, d1,
+            "portable bundle fingerprint must be domain-separated from host-salted disk-cache fingerprint"
+        );
+
+        // Compiler enabled/disabled does not affect compatibility of precompiled bundles.
+        let mut run_cfg = Config::new();
+        run_cfg.enable_compiler(false);
+        let e_run = Engine::new(&run_cfg).unwrap();
+        assert_eq!(bundle_config_fingerprint(&e_run), b1);
+
+        // Codegen-affecting config changes must still change `bundle_config_fingerprint`.
+        let mut opt_cfg = Config::new();
+        opt_cfg.opt_level(crate::OptLevel::None);
+        assert_ne!(
+            bundle_config_fingerprint(&Engine::new(&opt_cfg).unwrap()),
+            b1
+        );
+
+        let mut fuel_cfg = Config::new();
+        fuel_cfg.consume_fuel(true);
+        assert_ne!(
+            bundle_config_fingerprint(&Engine::new(&fuel_cfg).unwrap()),
+            b1
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn normalize_unix_cache_dir_strips_trailing_slashes_and_dots_safely() {
@@ -1082,15 +1261,20 @@ mod tests {
         }
 
         #[test]
-        fn windows_cache_creates_and_tightens_protected_owner_only_dacl() {
+        fn windows_cache_creates_private_dir_migrates_unprotected_dir_and_rejects_unprotected_entries()
+         {
+            use std::os::windows::ffi::OsStrExt;
+
             let root = WinTempDir::new("dacl");
             let wasm = wat::parse_str(
                 r#"(module (func (export "add") (param i32 i32) (result i32)
                     (i32.add (local.get 0) (local.get 1))))"#,
             )
             .unwrap();
+            let wasm_sha = crate::bundle::sha256_digest(&wasm);
 
-            // 1. Fresh cache directory created directly with SE_DACL_PROTECTED owner-only DACL.
+            // 1. Fresh cache directory created directly with explicit TokenUser owner and
+            //    SE_DACL_PROTECTED owner-only DACL (works even on elevated CI tokens!).
             let fresh_dir = root.path().join("nested").join("fresh_cache");
             let handle = os_impl::open_hardened_dir(&fresh_dir).unwrap();
             assert_eq!(
@@ -1104,9 +1288,15 @@ mod tests {
             );
             drop(handle);
 
-            // 2. Pre-existing directory with default inherited ACLs gets tightened in-place.
+            // 2. Pre-existing TokenUser-owned directory with unprotected inherited ACLs is NOT
+            //    rewritten via SetSecurityInfo; instead it isolates into a fresh private hardened
+            //    subdirectory and ignores pre-existing entries in the shared parent.
+            let user_sid = os_windows::current_process_user_sid().unwrap();
             let precreated_dir = root.path().join("precreated_cache");
-            std::fs::create_dir_all(&precreated_dir).unwrap();
+            let mut pre_wide: Vec<u16> = precreated_dir.as_os_str().encode_wide().collect();
+            pre_wide.push(0);
+            os_windows::create_unprotected_user_owned_dir_wide(&pre_wide, &user_sid).unwrap();
+
             let handle2 = os_impl::open_hardened_dir(&precreated_dir).unwrap();
             assert_eq!(
                 os_windows::inspect_handle_security(
@@ -1117,13 +1307,20 @@ mod tests {
                 .unwrap(),
                 HandleSecurityStatus::Hardened
             );
+            let expected_sub =
+                precreated_dir.join(os_impl::private_subdir_name_for_sid(user_sid.as_bytes()));
+            assert!(
+                expected_sub.is_dir(),
+                "unprotected pre-existing cache dir must isolate into a fresh private subdir"
+            );
             drop(handle2);
 
-            // 3. Cold compile -> publish read-only .wtaot -> warm hit on fresh Engine.
+            // 3. Cold compile -> publish read-only protected .wtaot -> warm hit on fresh Engine.
             let mut cfg = Config::new();
             cfg.artifact_cache_dir(&fresh_dir);
             let e1 = Engine::new(&cfg).unwrap();
             let m1 = Module::new(&e1, &wasm).unwrap();
+            assert_eq!(m1.source_wasm_sha256(), Some(wasm_sha));
 
             let entries: Vec<_> = std::fs::read_dir(&fresh_dir)
                 .unwrap()
@@ -1137,7 +1334,45 @@ mod tests {
                     .readonly(),
                 "published Windows .wtaot artifact must have FILE_ATTRIBUTE_READONLY"
             );
+            let valid_envelope = std::fs::read(&entries[0]).unwrap();
+            let artifact_name = entries[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
 
+            // 4. An unprotected (missing SE_DACL_PROTECTED) artifact with identical owner and
+            //    valid SHA-256 envelope MUST be rejected by `try_load`!
+            let mut perms = std::fs::metadata(&entries[0]).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&entries[0], perms).unwrap();
+            std::fs::remove_file(&entries[0]).unwrap();
+
+            let h_fresh = os_impl::open_hardened_dir(&fresh_dir).unwrap();
+            let unprot_file = os_windows::nt_create_unprotected_user_file_relative(
+                h_fresh.dir_handle.raw(),
+                &artifact_name,
+                &h_fresh.user_sid,
+            )
+            .unwrap();
+            os_windows::write_all_handle(unprot_file.raw(), &valid_envelope).unwrap();
+            os_windows::flush_handle(unprot_file.raw()).unwrap();
+            drop(unprot_file);
+
+            let engine_fp = engine_config_fingerprint(&e1);
+            let cache_key =
+                compute_cache_key(&engine_fp, &wasm, crate::StoreContextRestore::Inline, &[]);
+            assert!(
+                os_impl::try_load(&h_fresh, &e1, &engine_fp, &cache_key, &wasm_sha)
+                    .unwrap()
+                    .is_none(),
+                "unprotected Windows artifact without SE_DACL_PROTECTED must be rejected"
+            );
+            drop(h_fresh);
+
+            // Recompiling via `Module::new` atomically replaces the rejected unprotected entry
+            // with a fresh SE_DACL_PROTECTED artifact, and a subsequent Engine gets a warm hit.
             let e2 = Engine::new(&cfg).unwrap();
             let m2 = Module::new(&e2, &wasm).unwrap();
             assert_eq!(m1.fingerprint(), m2.fingerprint());
@@ -1150,7 +1385,7 @@ mod tests {
         }
 
         #[test]
-        fn windows_cache_rejects_junction_reparse_point_and_trailing_aliases() {
+        fn windows_cache_rejects_leaf_and_ancestor_junctions_and_trailing_aliases() {
             let root = WinTempDir::new("junction");
             let target = root.path().join("real_target");
             std::fs::create_dir_all(&target).unwrap();
@@ -1171,10 +1406,11 @@ mod tests {
                 format!(r"{j_str}\\\"),
                 format!(r"{j_str}\."),
                 format!(r"{j_str}\.\"),
+                format!(r"{j_str}\nested\cache"),
             ] {
                 let err = os_impl::open_hardened_dir(Path::new(&alias))
                     .err()
-                    .expect("junction cache dir must be rejected");
+                    .expect("leaf or ancestor junction cache dir must be rejected");
                 assert!(
                     err.to_string().contains("reparse") || err.to_string().contains("symlink"),
                     "expected reparse-point rejection for '{alias}', got: {err}"

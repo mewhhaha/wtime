@@ -469,18 +469,53 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "wtime_precompile_cwasm_{tag}_{}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let base = std::env::temp_dir();
+        for attempt in 0..64u64 {
+            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(seq);
+            hasher.write_u64(attempt);
+            hasher.write_u32(std::process::id());
+            let nonce = hasher.finish();
+            let path = base.join(format!(
+                "wtime_precompile_cwasm_{tag}_{}_{nonce:016x}",
+                std::process::id()
+            ));
+            #[cfg(unix)]
+            let res = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let res = fs::create_dir(&path);
+
+            match res {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir '{}': {e}", path.display()),
+            }
+        }
+        panic!("failed to create unique private temp dir after 64 attempts");
     }
 
     fn path(&self) -> &Path {
         &self.0
+    }
+
+    fn write_new(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        use std::io::Write;
+        let path = self.0.join(name);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create_new file in private temp dir");
+        f.write_all(bytes).expect("write file bytes");
+        f.sync_all().expect("sync file");
+        path
     }
 }
 
@@ -524,8 +559,7 @@ fn multi_module_component_serialize_deserialize_file_and_execute_without_compile
     // 3. Deserialize from memory and from disk, then safely construct NativeComponent with ZERO
     //    AOT compilation.
     let tmp = TempDir::new("multi-mod");
-    let cwasm_path = tmp.path().join("multi.cwasm");
-    fs::write(&cwasm_path, &cwasm).unwrap();
+    let cwasm_path = tmp.write_new("multi.cwasm", &cwasm);
 
     // SAFETY: `cwasm` was just produced by `NativeComponent::serialize` in this process.
     let bundle_mem = unsafe { PrecompiledBundle::deserialize(&run_engine, &cwasm) }.unwrap();
@@ -800,7 +834,6 @@ fn real_wasip2_component_precompiled_cwasm_round_trip_and_execution() {
     let tmp = TempDir::new("real-wasip2");
     let src = tmp.path().join("hello_cwasm.rs");
     let wasm_path = tmp.path().join("hello_cwasm.wasm");
-    let cwasm_path = tmp.path().join("hello_cwasm.cwasm");
 
     fs::write(
         &src,
@@ -836,7 +869,7 @@ fn main() {
         detect_precompiled_kind(&cwasm_bytes),
         Some(PrecompiledKind::Component)
     );
-    fs::write(&cwasm_path, &cwasm_bytes).unwrap();
+    let cwasm_path = tmp.write_new("hello_cwasm.cwasm", &cwasm_bytes);
 
     // Load `.cwasm` into a fresh Engine with the AOT compiler completely disabled!
     let mut run_cfg = Config::new();
@@ -860,4 +893,157 @@ fn main() {
 
     let stdout = store.data().stdout_string();
     assert_eq!(stdout.trim(), "hello-from-cwasm:track3:5050");
+}
+
+// =============================================================================
+// Cross-Binary Interop, Source-Wasm Identity, & Adversarial Raw-Wasm Detection
+// =============================================================================
+
+#[test]
+fn cross_binary_wtime_run_compile_loads_in_separate_consumer_executable() {
+    let (comp_bytes, _, _) = build_multi_module_component();
+    let tmp = TempDir::new("cross-bin");
+    let wasm_path = tmp.write_new("multi.wasm", &comp_bytes);
+    let cwasm_path = tmp.path().join("multi.cwasm");
+
+    // Producer executable: standalone `wtime-run compile` CLI binary (distinct executable &
+    // distinct GNU build ID from this test binary!).
+    let wtime_run = env!("CARGO_BIN_EXE_wtime-run");
+    let out = Command::new(wtime_run)
+        .arg("compile")
+        .arg(&wasm_path)
+        .arg("-o")
+        .arg(&cwasm_path)
+        .output()
+        .expect("spawn wtime-run compile");
+    assert!(
+        out.status.success(),
+        "wtime-run compile failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Consumer executable: THIS test binary with compiler disabled!
+    let mut run_cfg = Config::new();
+    run_cfg.enable_compiler(false);
+    let run_engine = Engine::new(&run_cfg).unwrap();
+
+    // SAFETY: `cwasm_path` was just produced by our trusted `wtime-run compile` binary inside a
+    // private temporary directory.
+    let bundle = unsafe { PrecompiledBundle::deserialize_file(&run_engine, &cwasm_path) }.expect(
+        "bundle produced by wtime-run compile must load cleanly in separate consumer binary",
+    );
+    let precompiled = NativeComponent::from_precompiled_bundle(&run_engine, bundle).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&run_engine);
+    let mut store = Store::new(&run_engine, ());
+    let inst = linker.instantiate(&mut store, &precompiled).unwrap();
+    let res = inst
+        .call(
+            &mut store,
+            "fma",
+            &[
+                ComponentVal::S32(5),
+                ComponentVal::S32(8),
+                ComponentVal::S32(2),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res, Some(ComponentVal::S32(42)));
+}
+
+#[test]
+fn mispaired_type_compatible_core_module_rejected_end_to_end() {
+    // Component embeds `mod_a::mul(a, b) = a * b`. Build an identically-typed decoy module
+    // `mod_decoy::mul(a, b) = a + b` and ensure pairing `sha256(mod_a)` with `mod_decoy` fails!
+    let (comp_bytes, mod_a_wasm, mod_b_wasm) = build_multi_module_component();
+    let mut decoy = CoreMod::new();
+    let ty = decoy.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+    let f = decoy.func(ty, vec![0x20, 0, 0x20, 1, 0x6a, 0x0b]); // i32.add instead of i32.mul
+    decoy.export_func("mul", f);
+    let decoy_wasm = decoy.finish();
+
+    let engine = Engine::default();
+    let mod_decoy = Module::new(&engine, &decoy_wasm).unwrap();
+    let mod_b = Module::new(&engine, &mod_b_wasm).unwrap();
+    let sha_a = wtime_aot_host::bundle::sha256_digest(&mod_a_wasm);
+    let sha_b = wtime_aot_host::bundle::sha256_digest(&mod_b_wasm);
+
+    let err = PrecompiledBundle::serialize(
+        &engine,
+        &comp_bytes,
+        &[(sha_a, &mod_decoy), (sha_b, &mod_b)],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("source Wasm SHA-256"),
+        "mispaired type-compatible module must be rejected by PrecompiledBundle::serialize, got: {err}"
+    );
+}
+
+#[test]
+fn wtime_run_compile_accepts_raw_component_with_custom_section_mimicking_wtms0002() {
+    let (mut comp_bytes, _, _) = build_multi_module_component();
+    // Append a valid custom section (section id 0) whose trailing 20 bytes satisfy the exact
+    // `WTMS0002` trailer length math!
+    // Let `base_len = comp_bytes.len()`. Append section id (1 byte) + payload len (1 byte, <128)
+    // + name (2 bytes: len=1, "t") + 20-byte WTMS0002 trailer => total_len = base_len + 24.
+    // Choose `ver_len = 4`, `so_len = base_len` => so_len + ver_len + 20 == base_len + 24!
+    let so_len = comp_bytes.len() as u64;
+    let ver_len = 4u32;
+    let mut custom = Vec::with_capacity(22);
+    custom.push(1);
+    custom.push(b't');
+    custom.extend_from_slice(&ver_len.to_le_bytes());
+    custom.extend_from_slice(&so_len.to_le_bytes());
+    custom.extend_from_slice(b"WTMS0002");
+    push_section(&mut comp_bytes, 0, &custom);
+    assert_eq!(
+        comp_bytes.len(),
+        (so_len as usize) + (ver_len as usize) + 20
+    );
+    assert!(comp_bytes.ends_with(b"WTMS0002"));
+
+    assert_eq!(detect_precompiled_kind(&comp_bytes), None);
+    assert_eq!(detect_binary_kind(&comp_bytes), Some(BinaryKind::Component));
+
+    let tmp = TempDir::new("custom-wtms");
+    let wasm_path = tmp.write_new("mimic.wasm", &comp_bytes);
+    let cwasm_path = tmp.path().join("mimic.cwasm");
+
+    let wtime_run = env!("CARGO_BIN_EXE_wtime-run");
+    let out = Command::new(wtime_run)
+        .arg("compile")
+        .arg(&wasm_path)
+        .arg("-o")
+        .arg(&cwasm_path)
+        .output()
+        .expect("spawn wtime-run compile on raw component mimicking WTMS0002");
+    assert!(
+        out.status.success(),
+        "wtime-run compile must not misclassify raw component ending in WTMS0002 custom section:\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut run_cfg = Config::new();
+    run_cfg.enable_compiler(false);
+    let run_engine = Engine::new(&run_cfg).unwrap();
+    let bundle = unsafe { PrecompiledBundle::deserialize_file(&run_engine, &cwasm_path) }.unwrap();
+    let pre = NativeComponent::from_precompiled_bundle(&run_engine, bundle).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&run_engine);
+    let mut store = Store::new(&run_engine, ());
+    let inst = linker.instantiate(&mut store, &pre).unwrap();
+    assert_eq!(
+        inst.call(
+            &mut store,
+            "fma",
+            &[
+                ComponentVal::S32(3),
+                ComponentVal::S32(9),
+                ComponentVal::S32(15),
+            ],
+        )
+        .unwrap(),
+        Some(ComponentVal::S32(42))
+    );
 }

@@ -53,6 +53,15 @@ const SERIALIZED_MAGIC_V1: [u8; 8] = *b"WTMS0001";
 /// Page-aligned precompiled artifact envelope magic (`"WTMS0002"`, raw ELF64 `.so` at offset `0`
 /// followed by a compact trailer so embedded/file-backed images map zero-copy via `mmap`).
 const SERIALIZED_MAGIC_V2: [u8; 8] = *b"WTMS0002";
+/// Optional tagged suffix appended after `engine_version_bytes(engine)` inside the `WTMS0002` /
+/// `WTMS0001` version slice to bind a serialized `Module` to the exact SHA-256 digest of its
+/// source core WebAssembly binary.
+const SERIALIZED_SOURCE_SHA_TAG: [u8; 8] = *b"\0WTSRC32";
+/// Byte length of the optional source-Wasm SHA-256 extension (`tag(8) + sha256(32)`).
+const SERIALIZED_SOURCE_SHA_EXT_LEN: usize = 8 + 32;
+/// Maximum allowed byte length of the `ver` field in a `WTMS0001` / `WTMS0002` envelope
+/// (1024-byte engine version prefix + optional 40-byte source-Wasm SHA-256 suffix).
+pub(crate) const MAX_SERIALIZED_MODULE_VER_LEN: usize = 1024 + SERIALIZED_SOURCE_SHA_EXT_LEN;
 
 pub(crate) enum SoMapping {
     Mmap {
@@ -155,6 +164,8 @@ pub(crate) struct ModuleInner {
     /// Retained raw ELF64 `.so` image for in-memory compiled modules (`None` for file-backed
     /// deserialized modules, which read from `LoadedSo::backing` on demand in `Module::serialize`).
     so_bytes: Option<OwnedElf>,
+    /// Optional SHA-256 digest of the source core WebAssembly binary this module was compiled from.
+    source_wasm_sha256: Option<[u8; 32]>,
     pub(crate) meta: StoreModuleMeta,
     pub(crate) tail_arg_slots: usize,
     /// Maps module-local `type_idx` -> global `Engine` canonical type ID.
@@ -330,8 +341,9 @@ impl Module {
             );
         }
         let so_bytes = compile_wasm_so(engine, wasm_bytes, policy, defined_order, outline)?;
+        let source_sha = crate::bundle::sha256_digest(wasm_bytes);
         // SAFETY: the trusted compiler just produced this image for this Engine.
-        unsafe { Self::from_so_bytes(engine, so_bytes) }
+        unsafe { Self::from_so_bytes_with_source_sha(engine, so_bytes, Some(source_sha)) }
     }
 
     /// Compile and return exact linked file ranges for profiling. An absent
@@ -369,8 +381,12 @@ impl Module {
                 startup,
             )
             .map_err(|e| Error::msg(format!("wtime-aot x64 layout failed: {e}")))?;
+            let source_sha = crate::bundle::sha256_digest(wasm);
             // SAFETY: the trusted compiler just produced this image for this Engine.
-            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
+            Ok((
+                unsafe { Self::from_so_bytes_with_source_sha(engine, bytes, Some(source_sha))? },
+                ranges,
+            ))
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         {
@@ -384,8 +400,12 @@ impl Module {
                     startup,
                 )
                 .map_err(|e| Error::msg(format!("wtime-aot aarch64 layout failed: {e}")))?;
+            let source_sha = crate::bundle::sha256_digest(wasm);
             // SAFETY: the trusted compiler just produced this image for this Engine.
-            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
+            Ok((
+                unsafe { Self::from_so_bytes_with_source_sha(engine, bytes, Some(source_sha))? },
+                ranges,
+            ))
         }
         #[cfg(not(any(
             all(
@@ -415,11 +435,24 @@ impl Module {
     /// }
     /// ```
     pub unsafe fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
-        let so = load_so_from_slice(engine, &so_bytes, None, None)?;
-        Self::from_loaded_so(engine, so, Some(so_bytes.into()))
+        unsafe { Self::from_so_bytes_with_source_sha(engine, so_bytes, None) }
     }
 
-    fn from_loaded_so(engine: &Engine, so: LoadedSo, so_bytes: Option<OwnedElf>) -> Result<Self> {
+    pub(crate) unsafe fn from_so_bytes_with_source_sha(
+        engine: &Engine,
+        so_bytes: Vec<u8>,
+        source_wasm_sha256: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        let so = load_so_from_slice(engine, &so_bytes, None, None)?;
+        Self::from_loaded_so(engine, so, Some(so_bytes.into()), source_wasm_sha256)
+    }
+
+    fn from_loaded_so(
+        engine: &Engine,
+        so: LoadedSo,
+        so_bytes: Option<OwnedElf>,
+        source_wasm_sha256: Option<[u8; 32]>,
+    ) -> Result<Self> {
         // SAFETY: `metadata_ptr..metadata_ptr + metadata_len` lives inside the loaded ELF `.rodata`.
         let meta_slice =
             unsafe { std::slice::from_raw_parts(so.desc.metadata_ptr, so.desc.metadata_len) };
@@ -581,6 +614,7 @@ impl Module {
             engine: engine.clone(),
             so,
             so_bytes,
+            source_wasm_sha256,
             meta,
             local_type_to_global_canon,
             local_canon_to_global,
@@ -605,18 +639,34 @@ impl Module {
         Ok(Self { inner })
     }
 
+    /// Returns the SHA-256 digest of the source core WebAssembly binary this module was compiled
+    /// from, if recorded.
+    ///
+    /// Populated for modules compiled via [`Module::new`] (including artifact cache hits) and
+    /// preserved across [`Module::serialize`] / [`Module::deserialize`]. Returns `None` for
+    /// modules loaded from raw `.so` bytes via [`Module::from_so_bytes`] or legacy serialized
+    /// artifacts without a source digest record.
+    pub fn source_wasm_sha256(&self) -> Option<[u8; 32]> {
+        self.inner.source_wasm_sha256
+    }
+
     /// Serializes this compiled module into a self-contained precompiled binary artifact.
     pub fn serialize(&self) -> Result<Vec<u8>> {
         if let Some(ref bytes) = self.inner.so_bytes {
             return Ok(serialize_so_bytes(
                 &self.inner.engine,
                 &bytes.bytes[bytes.range.clone()],
+                self.inner.source_wasm_sha256,
             ));
         }
         if let Some((file, offset, len)) = self.inner.so.backing() {
             let mut buf = vec![0u8; *len];
             file_read_exact_at(file, &mut buf, *offset)?;
-            return Ok(serialize_so_bytes(&self.inner.engine, &buf));
+            return Ok(serialize_so_bytes(
+                &self.inner.engine,
+                &buf,
+                self.inner.source_wasm_sha256,
+            ));
         }
         Err(Error::msg(
             "cannot serialize module: backing image unavailable",
@@ -640,10 +690,10 @@ impl Module {
                 Self::deserialize_open_file_range(engine, exe_file, file_offset, bytes.len())
             };
         }
-        let (so_rel_off, so_len) = parse_serialized_envelope_slice(engine, bytes)?;
+        let (so_rel_off, so_len, source_sha) = parse_serialized_envelope_slice(engine, bytes)?;
         let so_slice = &bytes[so_rel_off..so_rel_off + so_len];
         let so = load_so_from_slice(engine, so_slice, None, Some(bytes.len()))?;
-        Self::from_loaded_so(engine, so, Some(so_slice.to_vec().into()))
+        Self::from_loaded_so(engine, so, Some(so_slice.to_vec().into()), source_sha)
     }
 
     /// Deserializes a subrange of an immutable owned artifact. The module retains
@@ -659,7 +709,7 @@ impl Module {
         let artifact = bytes
             .get(range.clone())
             .ok_or_else(|| Error::msg("invalid module range"))?;
-        let (offset, len) = parse_serialized_envelope_slice(engine, artifact)?;
+        let (offset, len, source_sha) = parse_serialized_envelope_slice(engine, artifact)?;
         let so = load_so_from_slice(
             engine,
             &artifact[offset..offset + len],
@@ -674,6 +724,7 @@ impl Module {
                 bytes,
                 range: start..start + len,
             }),
+            source_sha,
         )
     }
 
@@ -731,7 +782,8 @@ impl Module {
                 "deserialize_open_file_range range exceeds file size",
             ));
         }
-        let (so_rel_off, so_len) = parse_serialized_envelope_file(engine, &file, offset, len)?;
+        let (so_rel_off, so_len, source_sha) =
+            parse_serialized_envelope_file(engine, &file, offset, len)?;
         let so_file_offset = offset
             .checked_add(so_rel_off as u64)
             .ok_or_else(|| Error::msg("serialized module payload offset overflow"))?;
@@ -741,7 +793,7 @@ impl Module {
         if so_file_offset.is_multiple_of(page_size as u64) {
             let so =
                 load_so_mmap_file(engine, Arc::clone(&file), so_file_offset, so_len, Some(len))?;
-            return Self::from_loaded_so(engine, so, None);
+            return Self::from_loaded_so(engine, so, None, source_sha);
         }
         // Fallback (e.g. legacy `WTMS0001` whose payload starts after a variable-length header):
         // map via temporary buffer without retaining `so_bytes` because `file` backs `serialize()`.
@@ -753,7 +805,7 @@ impl Module {
             Some((file, so_file_offset, so_len)),
             Some(len),
         )?;
-        Self::from_loaded_so(engine, so, None)
+        Self::from_loaded_so(engine, so, None, source_sha)
     }
 
     pub fn engine(&self) -> &Engine {
@@ -1577,8 +1629,16 @@ pub(crate) fn compile_wasm_so(
     }
 }
 
-pub(crate) fn serialize_so_bytes(engine: &Engine, so_bytes: &[u8]) -> Vec<u8> {
-    let ver = engine_version_bytes(engine);
+pub(crate) fn serialize_so_bytes(
+    engine: &Engine,
+    so_bytes: &[u8],
+    source_wasm_sha256: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut ver = engine_version_bytes(engine);
+    if let Some(src_sha) = source_wasm_sha256 {
+        ver.extend_from_slice(&SERIALIZED_SOURCE_SHA_TAG);
+        ver.extend_from_slice(&src_sha);
+    }
     let mut out = Vec::with_capacity(so_bytes.len() + ver.len() + 20);
     out.extend_from_slice(so_bytes);
     out.extend_from_slice(&ver);
@@ -1588,8 +1648,25 @@ pub(crate) fn serialize_so_bytes(engine: &Engine, so_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usize, usize)> {
-    const MAX_VER_LEN: usize = 1024;
+fn parse_version_and_source_sha(ver_slice: &[u8], expected_ver: &[u8]) -> Result<Option<[u8; 32]>> {
+    if !ver_slice.starts_with(expected_ver) {
+        return Err(Error::msg("serialized module version mismatch with Engine"));
+    }
+    let rest = &ver_slice[expected_ver.len()..];
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    if rest.len() == SERIALIZED_SOURCE_SHA_EXT_LEN && rest[..8] == SERIALIZED_SOURCE_SHA_TAG {
+        let sha: [u8; 32] = rest[8..40].try_into().unwrap();
+        return Ok(Some(sha));
+    }
+    Err(Error::msg("serialized module version mismatch with Engine"))
+}
+
+fn parse_serialized_envelope_slice(
+    engine: &Engine,
+    bytes: &[u8],
+) -> Result<(usize, usize, Option<[u8; 32]>)> {
     if bytes.len() < 20 {
         return Err(Error::msg("invalid serialized wtime-aot-host module magic"));
     }
@@ -1598,7 +1675,7 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
     if tail[12..20] == SERIALIZED_MAGIC_V2 {
         let ver_len = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
         let so_len = u64::from_le_bytes(tail[4..12].try_into().unwrap()) as usize;
-        if ver_len > MAX_VER_LEN {
+        if ver_len > MAX_SERIALIZED_MODULE_VER_LEN {
             return Err(Error::msg("corrupt serialized module version length"));
         }
         let total = so_len
@@ -1608,14 +1685,13 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
         if total != bytes.len() {
             return Err(Error::msg("serialized module payload length mismatch"));
         }
-        if &bytes[so_len..so_len + ver_len] != expected_ver.as_slice() {
-            return Err(Error::msg("serialized module version mismatch with Engine"));
-        }
-        return Ok((0, so_len));
+        let source_sha =
+            parse_version_and_source_sha(&bytes[so_len..so_len + ver_len], &expected_ver)?;
+        return Ok((0, so_len, source_sha));
     }
     if bytes[..8] == SERIALIZED_MAGIC_V1 {
         let ver_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        if ver_len > MAX_VER_LEN {
+        if ver_len > MAX_SERIALIZED_MODULE_VER_LEN {
             return Err(Error::msg("corrupt serialized module version length"));
         }
         let hdr_end = 12usize
@@ -1625,15 +1701,13 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
         if bytes.len() < hdr_end {
             return Err(Error::msg("truncated serialized module header"));
         }
-        if &bytes[12..12 + ver_len] != expected_ver.as_slice() {
-            return Err(Error::msg("serialized module version mismatch with Engine"));
-        }
+        let source_sha = parse_version_and_source_sha(&bytes[12..12 + ver_len], &expected_ver)?;
         let so_len =
             u64::from_le_bytes(bytes[12 + ver_len..12 + ver_len + 8].try_into().unwrap()) as usize;
         if bytes.len() != hdr_end.saturating_add(so_len) {
             return Err(Error::msg("serialized module payload length mismatch"));
         }
-        return Ok((hdr_end, so_len));
+        return Ok((hdr_end, so_len, source_sha));
     }
     Err(Error::msg("invalid serialized wtime-aot-host module magic"))
 }
@@ -1643,8 +1717,7 @@ fn parse_serialized_envelope_file(
     file: &File,
     offset: u64,
     len: usize,
-) -> Result<(usize, usize)> {
-    const MAX_VER_LEN: usize = 1024;
+) -> Result<(usize, usize, Option<[u8; 32]>)> {
     if len < 20 {
         return Err(Error::msg("invalid serialized wtime-aot-host module magic"));
     }
@@ -1654,7 +1727,7 @@ fn parse_serialized_envelope_file(
     if tail[12..20] == SERIALIZED_MAGIC_V2 {
         let ver_len = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
         let so_len = u64::from_le_bytes(tail[4..12].try_into().unwrap()) as usize;
-        if ver_len > MAX_VER_LEN {
+        if ver_len > MAX_SERIALIZED_MODULE_VER_LEN {
             return Err(Error::msg("corrupt serialized module version length"));
         }
         let total = so_len
@@ -1666,16 +1739,14 @@ fn parse_serialized_envelope_file(
         }
         let mut ver = vec![0u8; ver_len];
         file_read_exact_at(file, &mut ver, offset + so_len as u64)?;
-        if ver.as_slice() != expected_ver.as_slice() {
-            return Err(Error::msg("serialized module version mismatch with Engine"));
-        }
-        return Ok((0, so_len));
+        let source_sha = parse_version_and_source_sha(&ver, &expected_ver)?;
+        return Ok((0, so_len, source_sha));
     }
     let mut head = [0u8; 12];
     file_read_exact_at(file, &mut head, offset)?;
     if head[..8] == SERIALIZED_MAGIC_V1 {
         let ver_len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-        if ver_len > MAX_VER_LEN {
+        if ver_len > MAX_SERIALIZED_MODULE_VER_LEN {
             return Err(Error::msg("corrupt serialized module version length"));
         }
         let hdr_end = 12usize
@@ -1687,15 +1758,13 @@ fn parse_serialized_envelope_file(
         }
         let mut ver_and_len = vec![0u8; ver_len + 8];
         file_read_exact_at(file, &mut ver_and_len, offset + 12)?;
-        if &ver_and_len[..ver_len] != expected_ver.as_slice() {
-            return Err(Error::msg("serialized module version mismatch with Engine"));
-        }
+        let source_sha = parse_version_and_source_sha(&ver_and_len[..ver_len], &expected_ver)?;
         let so_len =
             u64::from_le_bytes(ver_and_len[ver_len..ver_len + 8].try_into().unwrap()) as usize;
         if len != hdr_end.saturating_add(so_len) {
             return Err(Error::msg("serialized module payload length mismatch"));
         }
-        return Ok((hdr_end, so_len));
+        return Ok((hdr_end, so_len, source_sha));
     }
     Err(Error::msg("invalid serialized wtime-aot-host module magic"))
 }

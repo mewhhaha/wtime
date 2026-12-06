@@ -15,7 +15,7 @@ use wtime_aot_host::{Engine, Error, PrecompiledBundle, Result};
 use wtime_component::{Component, ComponentLimits};
 
 use crate::instance::{
-    NativeComponent, collect_compiled_modules_dfs, reconstruct_compiled_tree_dfs,
+    DecodedNodeRef, NativeComponent, collect_compiled_modules_dfs, reconstruct_compiled_tree_dfs,
 };
 use crate::resource::component_err;
 
@@ -73,7 +73,10 @@ impl NativeComponent {
         let component =
             Component::from_binary_with_limits(&component_bytes, limits).map_err(component_err)?;
         let mut mod_iter = modules.into_iter();
-        let compiled = reconstruct_compiled_tree_dfs(component.decoded(), &mut mod_iter)?;
+        let compiled = reconstruct_compiled_tree_dfs(
+            DecodedNodeRef::root(component.decoded_arc()),
+            &mut mod_iter,
+        )?;
         if mod_iter.next().is_some() {
             return Err(Error::msg(
                 "precompiled component bundle contains extra unused core modules",

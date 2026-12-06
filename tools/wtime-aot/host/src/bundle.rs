@@ -27,6 +27,7 @@
 //!   - `artifact_bytes: [u8; artifact_len]` (produced by [`Module::serialize`])
 
 use std::fmt;
+#[cfg(not(unix))]
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -34,10 +35,10 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::cache::{ct_eq_32, engine_config_fingerprint};
+use crate::cache::{bundle_config_fingerprint, ct_eq_32};
 use crate::config::Engine;
 use crate::error::{Error, Result};
-use crate::module::Module;
+use crate::module::{MAX_SERIALIZED_MODULE_VER_LEN, Module};
 
 /// 8-byte binary magic header for precompiled WebAssembly Component bundles (`"WTCMP01\0"`).
 pub const PRECOMPILED_COMPONENT_MAGIC: [u8; 8] = *b"WTCMP01\0";
@@ -54,12 +55,19 @@ const MAX_PRECOMPILED_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
 /// Defensive upper bound on the number of precompiled core modules inside a single component.
 const MAX_BUNDLE_MODULES: usize = 4096;
 
+/// Standard 8-byte Core WebAssembly module binary header (`\0asm`, version `1`).
+const CORE_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+/// Standard 8-byte WebAssembly Component Model binary header (`\0asm`, version `0x0d`, layer `1`).
+const COMPONENT_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+/// Required ELF64 little-endian header prefix at offset 0 of a `WTMS0002` native image:
+/// `b"\x7fELF"` + `ELFCLASS64 (2)` + `ELFDATA2LSB (1)` + `EV_CURRENT (1)`.
+const NATIVE_ELF64_PREFIX: [u8; 7] = [0x7f, b'E', b'L', b'F', 2, 1, 1];
+/// Minimum byte size of a valid ELF64 header.
+const MIN_ELF64_HEADER_LEN: usize = 64;
 /// Legacy `Module::serialize()` leading header magic (`"WTMS0001"`).
 const SERIALIZED_MODULE_MAGIC_V1: [u8; 8] = *b"WTMS0001";
 /// Current `Module::serialize()` trailing magic (`"WTMS0002"`).
 const SERIALIZED_MODULE_MAGIC_V2: [u8; 8] = *b"WTMS0002";
-/// Maximum engine version string length inside a `Module::serialize()` envelope.
-const MAX_SERIALIZED_MODULE_VER_LEN: usize = 1024;
 
 /// Format classification of a precompiled `wtime` native artifact (`.cwasm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,22 +82,30 @@ pub enum PrecompiledKind {
 /// ([`PrecompiledKind::CoreModule`]) or a precompiled WebAssembly Component bundle
 /// ([`PrecompiledKind::Component`]).
 ///
-/// Returns `None` for uncompiled `.wasm` binaries, empty buffers, or unrecognized formats.
+/// Standard raw Core WebAssembly modules (`\0asm\x01\0\0\0`) and WebAssembly Components
+/// (`\0asm\x0d\0\x01\0`) always return `None`, even if they contain a trailing custom section that
+/// mimics a `WTMS0002` trailer. Returns `None` for empty buffers or unrecognized formats.
 pub fn detect_precompiled_kind(bytes: &[u8]) -> Option<PrecompiledKind> {
-    // Check `WTCMP01\0` first because a component bundle embeds `Module::serialize()` (`WTMS0002`)
-    // entries and therefore typically ends with the `WTMS0002` trailer magic.
+    // Raw Wasm modules and Components always take precedence so a valid custom section cannot
+    // cause raw Wasm to be misclassified as a precompiled native artifact.
+    if bytes.starts_with(&CORE_WASM_HEADER) || bytes.starts_with(&COMPONENT_WASM_HEADER) {
+        return None;
+    }
+    // Check `WTCMP01\0` before `WTMS0002` because a component bundle embeds `Module::serialize()`
+    // (`WTMS0002`) entries and therefore typically ends with the `WTMS0002` trailer magic.
     if bytes.starts_with(&PRECOMPILED_COMPONENT_MAGIC) {
         return Some(PrecompiledKind::Component);
     }
     if bytes.starts_with(&SERIALIZED_MODULE_MAGIC_V1) {
         return Some(PrecompiledKind::CoreModule);
     }
-    if bytes.len() >= 20 {
+    if bytes.len() >= MIN_ELF64_HEADER_LEN + 20 && bytes.starts_with(&NATIVE_ELF64_PREFIX) {
         let tail = &bytes[bytes.len() - 20..];
         if tail[12..20] == SERIALIZED_MODULE_MAGIC_V2 {
             let ver_len = u32::from_le_bytes(tail[0..4].try_into().ok()?) as usize;
             let so_len = usize::try_from(u64::from_le_bytes(tail[4..12].try_into().ok()?)).ok()?;
-            if ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
+            if so_len >= MIN_ELF64_HEADER_LEN
+                && ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
                 && so_len.checked_add(ver_len).and_then(|v| v.checked_add(20)) == Some(bytes.len())
             {
                 return Some(PrecompiledKind::CoreModule);
@@ -161,6 +177,16 @@ impl PrecompiledBundle {
                     "cannot serialize PrecompiledBundle: core Module belongs to a different Engine",
                 ));
             }
+            let Some(module_src_sha) = module.source_wasm_sha256() else {
+                return Err(Error::msg(
+                    "cannot serialize PrecompiledBundle: core Module lacks source Wasm SHA-256 identity",
+                ));
+            };
+            if !ct_eq_32(&module_src_sha, &core_sha) {
+                return Err(Error::msg(
+                    "cannot serialize PrecompiledBundle: core Module source Wasm SHA-256 does not match entry digest",
+                ));
+            }
             let artifact = module.serialize()?;
             total_len = total_len
                 .checked_add(32 + 8)
@@ -181,7 +207,7 @@ impl PrecompiledBundle {
         }
 
         let compat_hash = engine.precompile_compatibility_hash();
-        let config_fp = engine_config_fingerprint(engine);
+        let config_fp = bundle_config_fingerprint(engine);
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&PRECOMPILED_COMPONENT_MAGIC);
@@ -257,7 +283,7 @@ impl PrecompiledBundle {
             ));
         }
 
-        let expected_fp = engine_config_fingerprint(engine);
+        let expected_fp = bundle_config_fingerprint(engine);
         if !ct_eq_32(&bytes[20..52], &expected_fp) {
             return Err(Error::msg(
                 "precompiled component bundle configuration fingerprint mismatch with Engine",
@@ -331,6 +357,16 @@ impl PrecompiledBundle {
             // compatibility hash, full Engine config fingerprint, SHA-256 digest, and framing
             // bounds have all been verified above.
             let module = unsafe { Module::deserialize(engine, artifact_bytes)? };
+            let Some(module_src_sha) = module.source_wasm_sha256() else {
+                return Err(Error::msg(
+                    "precompiled component bundle core Module artifact lacks source Wasm SHA-256 identity",
+                ));
+            };
+            if !ct_eq_32(&module_src_sha, &core_sha) {
+                return Err(Error::msg(
+                    "precompiled component bundle core Module artifact source Wasm SHA-256 mismatch with entry digest",
+                ));
+            }
             modules.push((core_sha, module));
         }
 
@@ -358,6 +394,23 @@ impl PrecompiledBundle {
     /// ```
     pub unsafe fn deserialize_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Open with `O_NONBLOCK` so opening a FIFO with no writer returns immediately
+            // instead of blocking indefinitely before `meta.is_file()` rejects it.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|err| {
+                    Error::msg(format!(
+                        "failed to open precompiled component bundle '{}': {err}",
+                        path.display()
+                    ))
+                })?
+        };
+        #[cfg(not(unix))]
         let file = File::open(path).map_err(|err| {
             Error::msg(format!(
                 "failed to open precompiled component bundle '{}': {err}",
@@ -565,8 +618,63 @@ mod tests {
         assert!(err.to_string().contains("different Engine"));
     }
 
+    struct PrivateTestDir(std::path::PathBuf);
+
+    impl PrivateTestDir {
+        fn new(tag: &str) -> Self {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+
+            let base = std::env::temp_dir();
+            for attempt in 0..64u64 {
+                let mut hasher = RandomState::new().build_hasher();
+                hasher.write_u64(attempt);
+                hasher.write_u32(std::process::id());
+                let nonce = hasher.finish();
+                let dir = base.join(format!(
+                    "wtime-bundle-{tag}-{}-{nonce:016x}",
+                    std::process::id()
+                ));
+                #[cfg(unix)]
+                let res = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                };
+                #[cfg(windows)]
+                let res = {
+                    use std::os::windows::ffi::OsStrExt;
+                    let sid = crate::os_windows::current_process_user_sid().unwrap();
+                    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+                    wide.push(0);
+                    crate::os_windows::create_private_dir_wide(&wide, &sid)
+                };
+                #[cfg(not(any(unix, windows)))]
+                let res = std::fs::create_dir(&dir);
+
+                match res {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("failed to create private test dir '{}': {e}", dir.display()),
+                }
+            }
+            panic!("failed to allocate unique private test directory after 64 attempts");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for PrivateTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn deserialize_file_round_trip_and_missing_file_error() {
+        use std::io::Write;
+
         let engine = Engine::default();
         let wasm = sample_wasm();
         let module = Module::new(&engine, &wasm).unwrap();
@@ -574,15 +682,158 @@ mod tests {
             PrecompiledBundle::serialize(&engine, b"component", &[(sha256_digest(&wasm), &module)])
                 .unwrap();
 
-        let path =
-            std::env::temp_dir().join(format!("wtime-bundle-unit-{}.cwasm", std::process::id()));
-        std::fs::write(&path, &bundle_bytes).unwrap();
+        let dir = PrivateTestDir::new("unit");
+        let path = dir.path().join("sample.cwasm");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&bundle_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        // SAFETY: `path` was exclusively created inside an owner-only private temp dir and holds
+        // the exact bytes just produced by `PrecompiledBundle::serialize`.
         let loaded = unsafe { PrecompiledBundle::deserialize_file(&engine, &path) }.unwrap();
-        let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.component_bytes(), b"component");
         assert_eq!(loaded.modules().len(), 1);
 
-        let missing = std::env::temp_dir().join("wtime-bundle-does-not-exist-999999.cwasm");
+        let missing = dir.path().join("does-not-exist.cwasm");
         assert!(unsafe { PrecompiledBundle::deserialize_file(&engine, &missing) }.is_err());
+    }
+
+    #[test]
+    fn detect_precompiled_kind_rejects_raw_wasm_and_non_elf_with_crafted_wtms0002_trailer() {
+        // Craft a raw Core Wasm module ending with a custom section whose final 20 bytes match
+        // `WTMS0002` with exact consistent `(ver_len, so_len)` lengths!
+        let mut core_wasm = CORE_WASM_HEADER.to_vec();
+        // Custom section (id=0): name="x" (2 bytes) + 80 bytes padding + 20-byte WTMS0002 trailer.
+        // Total file length = 8 (header) + 1 (id) + 1 (len=102) + 2 (name) + 80 + 20 = 112.
+        // Choose so_len = 80, ver_len = 12 => 80 + 12 + 20 = 112!
+        let mut custom = Vec::new();
+        custom.push(1); // name len = 1
+        custom.push(b'x');
+        custom.extend_from_slice(&[0u8; 80]);
+        custom.extend_from_slice(&12u32.to_le_bytes()); // ver_len
+        custom.extend_from_slice(&80u64.to_le_bytes()); // so_len
+        custom.extend_from_slice(&SERIALIZED_MODULE_MAGIC_V2);
+        core_wasm.push(0); // custom section id
+        core_wasm.push(custom.len() as u8);
+        core_wasm.extend_from_slice(&custom);
+        assert_eq!(core_wasm.len(), 80 + 12 + 20);
+        assert_eq!(
+            detect_precompiled_kind(&core_wasm),
+            None,
+            "raw core Wasm with trailing custom section mimicking WTMS0002 must not be classified as precompiled"
+        );
+
+        // Same adversarial custom section inside a raw Component binary.
+        let mut comp_wasm = COMPONENT_WASM_HEADER.to_vec();
+        comp_wasm.push(0);
+        comp_wasm.push(custom.len() as u8);
+        comp_wasm.extend_from_slice(&custom);
+        assert_eq!(comp_wasm.len(), 80 + 12 + 20);
+        assert_eq!(
+            detect_precompiled_kind(&comp_wasm),
+            None,
+            "raw component Wasm with trailing custom section mimicking WTMS0002 must not be classified as precompiled"
+        );
+
+        // Non-Wasm, non-ELF buffer ending in a length-consistent WTMS0002 trailer must also be None.
+        let mut non_elf = vec![0x42u8; 92];
+        non_elf.extend_from_slice(&12u32.to_le_bytes());
+        non_elf.extend_from_slice(&80u64.to_le_bytes());
+        non_elf.extend_from_slice(&SERIALIZED_MODULE_MAGIC_V2);
+        assert_eq!(
+            detect_precompiled_kind(&non_elf),
+            None,
+            "non-ELF buffer lacking \\x7fELF header prefix must not classify as WTMS0002 CoreModule"
+        );
+    }
+
+    #[test]
+    fn serialize_and_deserialize_enforce_core_module_source_wasm_sha256_binding() {
+        let engine = Engine::default();
+        let wasm_add = sample_wasm();
+        let wasm_sub = wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    (i32.sub (local.get 0) (local.get 1))))"#,
+        )
+        .unwrap();
+        let mod_add = Module::new(&engine, &wasm_add).unwrap();
+        let mod_sub = Module::new(&engine, &wasm_sub).unwrap();
+        let sha_add = sha256_digest(&wasm_add);
+        let sha_sub = sha256_digest(&wasm_sub);
+        assert_ne!(sha_add, sha_sub);
+        assert_eq!(mod_add.source_wasm_sha256(), Some(sha_add));
+        assert_eq!(mod_sub.source_wasm_sha256(), Some(sha_sub));
+
+        let comp_bytes = b"\x00asm\x0d\x00\x01\x00";
+
+        // 1. `PrecompiledBundle::serialize` rejects pairing `sha_add` with `mod_sub`.
+        let err =
+            PrecompiledBundle::serialize(&engine, comp_bytes, &[(sha_add, &mod_sub)]).unwrap_err();
+        assert!(
+            err.to_string().contains("source Wasm SHA-256"),
+            "expected source Wasm SHA-256 mismatch error, got: {err}"
+        );
+
+        // 2. Forged raw `WTCMP01\0` bytes that pair `sha_add` with `mod_sub`'s serialized
+        //    artifact (even with valid recomputed outer SHA-256) are rejected by `deserialize`!
+        let mut forged =
+            PrecompiledBundle::serialize(&engine, comp_bytes, &[(sha_sub, &mod_sub)]).unwrap();
+        let entry_sha_offset = BUNDLE_HEADER_LEN + comp_bytes.len();
+        assert_eq!(&forged[entry_sha_offset..entry_sha_offset + 32], &sha_sub);
+        forged[entry_sha_offset..entry_sha_offset + 32].copy_from_slice(&sha_add);
+        let recomputed: [u8; 32] = Sha256::digest(&forged[BUNDLE_PREFIX_LEN..]).into();
+        forged[52..84].copy_from_slice(&recomputed);
+
+        let err = unsafe { PrecompiledBundle::deserialize(&engine, &forged) }.unwrap_err();
+        assert!(
+            err.to_string().contains("source Wasm SHA-256"),
+            "expected deserialize to reject mismatched module source Wasm SHA-256, got: {err}"
+        );
+
+        // 3. Raw `Module::from_so_bytes` without source Wasm identity is also rejected by `serialize`.
+        let ser_add = mod_add.serialize().unwrap();
+        let so_len = u64::from_le_bytes(
+            ser_add[ser_add.len() - 16..ser_add.len() - 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let raw_mod =
+            unsafe { Module::from_so_bytes(&engine, ser_add[..so_len].to_vec()) }.unwrap();
+        assert_eq!(raw_mod.source_wasm_sha256(), None);
+        let err =
+            PrecompiledBundle::serialize(&engine, comp_bytes, &[(sha_add, &raw_mod)]).unwrap_err();
+        assert!(
+            err.to_string().contains("lacks source Wasm SHA-256"),
+            "expected missing source Wasm SHA-256 error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deserialize_file_rejects_unix_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = PrivateTestDir::new("fifo");
+        let fifo_path = dir.path().join("no_writer.fifo");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path inside our private temp dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let engine = Engine::default();
+        // With `O_NONBLOCK`, opening a FIFO with no writer returns immediately and fails the
+        // regular-file check rather than hanging forever.
+        let err = unsafe { PrecompiledBundle::deserialize_file(&engine, &fifo_path) }.unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected regular-file rejection for FIFO, got: {err}"
+        );
     }
 }
