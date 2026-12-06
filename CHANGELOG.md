@@ -2,6 +2,116 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.7.0] - 2026-12-06
+
+Production WASI HTTP/1.1 & HTTP/2 (`h2` / `h2c`) serving with per-worker pooled
+`NativeComponentInstancePre` + `PoolingAllocationConfig`, official WASI Preview 3
+(`wasi:http/handler@0.3.0`) server support, zero-dependency RFC 9113 HTTP/2 &
+RFC 7541 HPACK stack, hardened Windows `WTAOTC01` artifact cache & `WTCMP01`
+precompiled `.cwasm` bundles (`wtime-run compile` / `--allow-precompiled`),
+multi-file `wit/` + `wit/deps/` & guest Rust bindgen, standalone C99 embedding
+SDK (`tools/wtime-c-api`), and distribution tooling (`cargo-binstall`,
+`Dockerfile`, Homebrew formula generator). Core crates (`wtime-types`,
+`wtime-decode`, `wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies.
+
+### Pooled Multi-Worker HTTP Server, WASI Preview 3 HTTP Server, & Operational CLI (`tools/wtime-component-host`, `tools/wtime-wasi-host`)
+- **Pooled `NativeComponentInstancePre` HTTP/1.1, HTTPS, & HTTP/2 server (`wasi_http.rs`, `wasi_p3.rs`)**:
+  - Upgraded WASI Preview 2 (`serve_wasi_http` / `serve_wasi_http_fallible`) to
+    pre-link once per worker via `NativeComponentInstancePre` and reuse pooled
+    slots via `PoolingAllocationConfig`, doubling 1-worker throughput vs. `v0.6.0`
+    (**4,618.0 req/s** HTTP/1.1, **2.04×**; **4,532.6 req/s** HTTPS TLS 1.3,
+    **2.06×**; scaling to **8,619.1 req/s** H1 / **8,437.2 req/s** TLS 1.3 on 4
+    pinned cores).
+  - Added per-request `max_fuel`, independent per-request monotonic
+    `InterruptHandle` deadlines + `EpochTimeoutFuture` (preventing multi-server
+    `Engine` epoch interference and cancelling async-suspended guests), off-reactor
+    `ServerShutdownWatchdog` + `ActiveStoreGuard` preempting non-yielding Wasm
+    guests at `shutdown_timeout`, and RAII `RequestMetricsGuard` telemetry across
+    HTTP/1.0, HTTP/1.1, and HTTP/2 (including peer-reset/cancelled streams).
+- **Official WASI Preview 3 (`wasi:http/handler@0.3.0` / `0.3.*`) HTTP server (`wasi_p3.rs`, `async_abi.rs`, `instance.rs`)**:
+  - Added `run_wasi_p3_http_handler_async`, `run_wasi_p3_http_handler_with_config_async`,
+    `serve_wasi_p3_http`, and `serve_wasi_p3_http_fallible` with true post-`task.return`
+    live streaming (`AsyncStateTable::peek_root_task_returned_in`), host-owned
+    pass-through relay support (`stream_writable_is_host` / `future_writable_is_host`),
+    discard-mode incoming body draining for trailers, automatic `WasiP3Types`
+    resolution, and strict async-lift / nominal resource signature validation.
+  - Achieves **2,775.9 → 5,532.2 req/s** (HTTP/1.1), **2,835.8 → 5,607.8 req/s**
+    (`h2c`), and **2,892.6 → 5,740.6 req/s** (TLS 1.3 `h2`) across `1 → 4` workers.
+- **Process `ShutdownSignal` & `wtime-run` auto-dispatch (`shutdown_signal.rs`, `main.rs`)**:
+  - Added cross-platform `ShutdownSignal` (`SIGINT`/`SIGTERM` via process-lifetime
+    Unix `pipe2(O_CLOEXEC | O_NONBLOCK)` self-pipe preserving `errno` and third-party
+    handlers; Windows `SetConsoleCtrlHandler` with worker dispatch and graceful
+    `CTRL_CLOSE`/`CTRL_SHUTDOWN` drain hold).
+  - Upgraded `wtime-run` to auto-dispatch WASI Preview 3 CLI (`wasi:cli/run@0.3.0`),
+    Core Wasm `wasi:threads` (with process-wide termination on trap/`proc_exit` and
+    shared epoch deadline), and `wtime-run serve` (`wasi:http/incoming-handler@0.2.x`
+    and `wasi:http/handler@0.3.x`) with `--pooling`, `--access-log`, `--no-http2`,
+    `--max-fuel`, `--epoch-ms`, and `--shutdown-timeout-ms`.
+
+### Zero-Dependency RFC 9113 HTTP/2 & RFC 7541 HPACK (`tools/wtime-component-host/src/http2/`)
+- **100% `#![forbid(unsafe_code)]`, zero-dependency HTTP/2 server, client, & pool**:
+  - Implemented RFC 7541 Appendix B Huffman codec, HPACK static/dynamic tables with
+    deferred `SETTINGS_HEADER_TABLE_SIZE` ACK boundaries, RFC 9113 binary framing,
+    `HEADERS`+`CONTINUATION` contiguity, stream-scoped error recovery keeping HPACK
+    sync, and anti-DoS guards (`CVE-2023-44487` rapid-reset, empty `DATA`, control
+    floods, and bounded receive buffers).
+  - Implemented non-blocking reactor-driven `H2ServerConn` (`h2c` prior-knowledge
+    sniffing & TLS 1.3 ALPN `h2` with HTTP/1.1 coexistence), `H2ClientConn`
+    (full-duplex upload/response pumping, RFC 9113 §8.1 early `RST_STREAM(NO_ERROR)`
+    preservation, `1xx` informational handling), `H2ClientPool` (atomic
+    `H2StreamPermit` capacity reservation, idle socket caps/expiry, local `GOAWAY`
+    drain), RFC 9113 §8.2.3 `Cookie` joining, `Expect: 100-continue` with pre-100
+    `413`/`417` validation, `Content-Length` enforcement, true wire-flushed
+    `H2SendCompletion`, and HTTP/1.1-only ALPN on HTTPS `CONNECT`.
+  - Pooled WASI P2 HTTP/2 reaches **4,814.5 → 8,942.9 req/s** (`h2c`) and
+    **4,825.9 → 8,607.9 req/s** (TLS 1.3 `h2`, `96.3%` of `h2c`) on 4 pinned cores.
+
+### Hardened Windows `WTAOTC01` Cache & Precompiled `.cwasm` Bundles (`tools/wtime-aot/host`, `tools/wtime-component-host`)
+- **Hardened Windows on-disk `WTAOTC01` AOT cache (`os_windows.rs`, `cache.rs`)**:
+  - Enabled native Windows `WTAOTC01` artifact caching backed by strict Win32
+    handle-relative directory validation, reparse-point/symlink rejection, DACL
+    owner/restricted-SID checks, atomic publish (`FILE_RENAME_INFO` /
+    `MOVEFILE_REPLACE_EXISTING` fallback), and bounded SHA-256 verification.
+- **Precompiled `.cwasm` bundles (`WTCMP01` + `WTMS0002`, `precompiled.rs`, `wtime-run compile`)**:
+  - Added signed/checksummed single-file `.cwasm` serialization for Core Wasm
+    modules (`WTMS0002`) and full Component Model graphs (`WTCMP01`) with explicit
+    opt-in loading (`--allow-precompiled`, `Config::enable_compiler(false)`),
+    strict raw-Wasm vs. precompiled detection, and atomic temp-file writes.
+  - Real `2.70 MiB` `wasm32-wasip2` Rust stdlib component serializes to `2.89 MiB`
+    `.cwasm` and loads in **3.68 ms** (`3.37×` faster than `12.39 ms` cold compile)
+    with `enable_compiler(false)` and zero AOT compiler invocation.
+
+### Multi-File WIT + Guest Bindgen, C99 Embedding SDK, & Distribution (`tools/wtime-component`, `tools/wtime-bindgen*`, `tools/wtime-c-api`)
+- **Multi-file `wit/` + `wit/deps/` packages & guest Rust codegen (`wit.rs`, `wtime-bindgen`, `wtime-bindgen-macro`)**:
+  - Added directory-based WIT package loading (`parse_wit_path`, `wit/` +
+    `wit/deps/`, forward declarations, unified namespace collision checks, exact
+    SemVer + prerelease resolution) and `--guest` / `guest: true` Rust guest
+    bindings (`wtime-bindgen --guest`, `bindgen!({ guest: true, ... })`) emitting
+    typed guest import wrappers, canonical ABI lifting/lowering, export traits,
+    and `export!` macros.
+- **Standalone C99 embedding crate (`tools/wtime-c-api`, `include/wtime.h`)**:
+  - Added `libwtime_c_api` (`cdylib` + `staticlib`) with a clean C99 header
+    (`wtime.h`), panic-safe `catch_unwind` FFI boundary, `wtime_engine_t` /
+    `wtime_module_t` / `wtime_store_t` / `wtime_instance_t`, `wtime_bytes_t`,
+    fuel/epoch/memory/host-callback APIs, `wtime_instance_call` & fast
+    `wtime_instance_call_i32_i32_to_i32` (**187.6–190.0 ns/call**, **5.26–5.33M
+    calls/s** from `cc -std=c99 -O3`).
+- **Packaging & distribution (`Cargo.toml`, `Dockerfile`, `tools/checks/homebrew_formula.py`, `.github/workflows/release.yml`)**:
+  - Added `[package.metadata.binstall]` across `wtime-cli`, `wtime-aot`,
+    `wtime-run`, and `wtime-bindgen`; multi-stage hardened distroless
+    `Dockerfile` + `.dockerignore`; SHA-256-verified Homebrew formula generator
+    (`homebrew_formula.py`); and release workflow `--version` tag-parity checks.
+
+### Security, Quality, & Verification
+- Remediated all verified findings from 8 dual GPT-6.2 Daybreak `xhigh` code
+  reviews (`gpt-6.2-sol` and `gpt-6.2-astra` across all 4 roadmap domains) with
+  dedicated regression tests.
+- Zero violations on `dependency_budget.py`, 584/584 discharged opcodes on
+  `opcode_coverage.py --require-complete`, 100% pass on `release_audit.py` and
+  `release_audit.py --portable`, `RUSTDOCFLAGS="-D warnings" cargo doc`, and
+  `cargo package --locked --workspace --exclude wtime-conformance`.
+
 ## [0.6.0] - 2026-12-04
 
 Real `rustc 1.99.0 --target wasm32-wasip2` end-to-end execution with Component
