@@ -59,6 +59,18 @@ mod disk_calc_bindings {
 }
 
 // -----------------------------------------------------------------------------
+// 2b. Direct proc-macro expansion: multi-file `wit/` + `wit/deps/` directory
+// -----------------------------------------------------------------------------
+
+mod multi_wit_dir_bindings {
+    wtime_bindgen_macro::bindgen!({
+        path: "tests/fixtures/multi_wit",
+        world: "app",
+        module_prefix: "wtime_component_host",
+    });
+}
+
+// -----------------------------------------------------------------------------
 // 3. Direct proc-macro expansion: inline string shorthand `bindgen!("...")`
 // -----------------------------------------------------------------------------
 
@@ -829,5 +841,90 @@ fn relative_wit_path_without_cargo_manifest_dir_resolves_consistently_with_inclu
         output.status.success(),
         "relative WIT path without CARGO_MANIFEST_DIR failed to compile:\n{stderr}"
     );
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn multi_file_wit_directory_and_guest_macro_expand_cleanly() {
+    use wtime_component_host::ComponentVal;
+
+    // Host-side bindings expanded directly from `tests/fixtures/multi_wit/` + `deps/`.
+    let tag = multi_wit_dir_bindings::api::Tag {
+        id: 42,
+        name: "alpha".to_owned(),
+    };
+    let val = ComponentVal::from(tag.clone());
+    assert_eq!(
+        multi_wit_dir_bindings::api::Tag::try_from(val).expect("tag roundtrip"),
+        tag
+    );
+    assert_eq!(
+        multi_wit_dir_bindings::api::INTERFACE_NAME,
+        "demo:multi/api@0.1.0"
+    );
+
+    // Guest-side macro expansion (`guest: true`) over the same multi-file directory compiled with
+    // `rustc --target=wasm32-unknown-unknown --crate-type=cdylib -D warnings` (zero extra deps!).
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let current_exe = std::env::current_exe().expect("current_exe");
+    let deps_dir = current_exe.parent().expect("deps dir");
+    let macro_lib = find_proc_macro_artifact(deps_dir);
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "wtime-bindgen-macro-guest-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).expect("create work_dir");
+
+    let src_file = work_dir.join("guest.rs");
+    let wasm_out = work_dir.join("guest.wasm");
+    fs::write(
+        &src_file,
+        r#"
+            wtime_bindgen_macro::bindgen!({
+                path: "tests/fixtures/multi_wit",
+                world: "app",
+                guest: true,
+            });
+
+            struct MyApp;
+
+            impl Guest for MyApp {
+                fn format_tag(t: Tag) -> String {
+                    api::describe(t)
+                }
+            }
+
+            export!(MyApp);
+        "#,
+    )
+    .expect("write guest.rs");
+
+    let output = Command::new("rustc")
+        .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
+        .arg("--edition=2024")
+        .arg("--crate-type=cdylib")
+        .arg("--target=wasm32-unknown-unknown")
+        .arg("-D")
+        .arg("warnings")
+        .arg("-o")
+        .arg(&wasm_out)
+        .arg("-L")
+        .arg(format!("dependency={}", deps_dir.display()))
+        .arg("--extern")
+        .arg(format!("wtime_bindgen_macro={}", macro_lib.display()))
+        .arg(&src_file)
+        .output()
+        .expect("spawn rustc for guest macro");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "guest: true macro over multi-file wit/ failed to compile on wasm32:\n{stderr}"
+    );
+    let bytes = fs::read(&wasm_out).expect("read guest.wasm");
+    assert!(bytes.starts_with(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
     let _ = fs::remove_dir_all(&work_dir);
 }

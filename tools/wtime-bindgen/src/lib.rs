@@ -40,11 +40,13 @@
 //! ```
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use wtime_component::types::ComponentError;
-use wtime_component::wit::{WitDocument, parse_wit};
+use wtime_component::wit::{WitDocument, parse_wit, parse_wit_path};
 
 pub mod codegen;
+pub mod guest;
 pub mod ident;
 
 /// Configuration options controlling Rust binding code generation.
@@ -65,6 +67,10 @@ pub struct BindgenOptions {
     /// Rust path prefix for the component host runtime crate (defaults to
     /// `"wtime_component_host"`).
     pub module_prefix: String,
+    /// When `true`, emits zero-dependency guest-side Rust bindings (`wasm32` Canonical ABI import
+    /// wrappers, `Guest` traits, and `export!` / `export_<world>!` macros) instead of host
+    /// `wtime-component-host` bindings.
+    pub guest: bool,
 }
 
 impl Default for BindgenOptions {
@@ -75,8 +81,19 @@ impl Default for BindgenOptions {
             async_imports: false,
             derive_serde: false,
             module_prefix: "wtime_component_host".to_owned(),
+            guest: false,
         }
     }
+}
+
+/// Generated Rust bindings together with all `.wit` source file paths loaded during resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedBindings {
+    /// Generated Rust source code.
+    pub code: String,
+    /// Deterministic sorted list of every `.wit` file loaded (including root package files and
+    /// `wit/deps/` files), suitable for Cargo rebuild tracking via `include_bytes!`.
+    pub source_files: Vec<PathBuf>,
 }
 
 /// Error returned when parsing WIT input or generating Rust bindings fails.
@@ -141,4 +158,19 @@ pub fn generate_bindings_from_doc(
     opts: &BindgenOptions,
 ) -> Result<String, BindgenError> {
     codegen::emit_bindings(doc, opts)
+}
+
+/// Loads either a single `.wit` file or a multi-file `wit/` directory (including `wit/deps/`),
+/// resolves all package references, and generates idiomatic Rust host or guest bindings along with
+/// the sorted list of resolved `.wit` source files.
+pub fn generate_bindings_from_path(
+    path: &Path,
+    opts: &BindgenOptions,
+) -> Result<GeneratedBindings, BindgenError> {
+    let pkg_set = parse_wit_path(path)?;
+    let code = generate_bindings_from_doc(&pkg_set.root, opts)?;
+    Ok(GeneratedBindings {
+        code,
+        source_files: pkg_set.source_files,
+    })
 }

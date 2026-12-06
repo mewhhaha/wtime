@@ -17,16 +17,16 @@ use crate::{BindgenError, BindgenOptions};
 
 /// Origin metadata for a named Rust type emitted in the generated crate/module.
 #[derive(Clone, Debug)]
-struct TypeOrigin {
+pub(crate) struct TypeOrigin {
     /// Module name if emitted inside `pub mod <module>`, or `None` if emitted at the root.
-    module: Option<String>,
+    pub(crate) module: Option<String>,
     /// Rust `UpperCamelCase` type name.
-    rust_name: String,
+    pub(crate) rust_name: String,
     /// Deterministic document-local resource ID (`1..`) for resources, or `0` for value types.
-    deterministic_resource_id: u32,
+    pub(crate) deterministic_resource_id: u32,
 }
 
-type WorldEntry<'a> = (
+pub(crate) type WorldEntry<'a> = (
     &'a str,
     &'a BTreeMap<String, ComponentType>,
     &'a BTreeMap<String, ComponentType>,
@@ -35,35 +35,35 @@ type WorldEntry<'a> = (
 /// Global registry resolving structural [`ValType`]s and nominal [`ResourceTypeId`]s back to
 /// their canonical generated Rust type paths.
 #[derive(Default)]
-struct TypeRegistry {
-    resources: BTreeMap<ResourceTypeId, TypeOrigin>,
+pub(crate) struct TypeRegistry {
+    pub(crate) resources: BTreeMap<ResourceTypeId, TypeOrigin>,
     /// Canonical primary definition for each nominal structural type (`Record`/`Variant`/`Enum`/`Flags`).
-    named_vals: Vec<(ValType, TypeOrigin)>,
+    pub(crate) named_vals: Vec<(ValType, TypeOrigin)>,
     /// Synthesized root definitions for any anonymous inline compound types not named in WIT.
-    anon_vals: Vec<(ValType, String)>,
+    pub(crate) anon_vals: Vec<(ValType, String)>,
     /// Tracks whether async handle wrappers (`FutureHandle`, `StreamHandle`, `ErrorContextHandle`)
     /// are needed anywhere in the document.
-    needs_future_handle: bool,
-    needs_stream_handle: bool,
-    needs_error_context_handle: bool,
+    pub(crate) needs_future_handle: bool,
+    pub(crate) needs_stream_handle: bool,
+    pub(crate) needs_error_context_handle: bool,
 }
 
 impl TypeRegistry {
-    fn lookup_val(&self, vt: &ValType) -> Option<&TypeOrigin> {
+    pub(crate) fn lookup_val(&self, vt: &ValType) -> Option<&TypeOrigin> {
         self.named_vals
             .iter()
             .find(|(candidate, _)| candidate == vt)
             .map(|(_, origin)| origin)
     }
 
-    fn lookup_anon(&self, vt: &ValType) -> Option<&str> {
+    pub(crate) fn lookup_anon(&self, vt: &ValType) -> Option<&str> {
         self.anon_vals
             .iter()
             .find(|(candidate, _)| candidate == vt)
             .map(|(_, name)| name.as_str())
     }
 
-    fn register_resource(&mut self, id: ResourceTypeId, mut origin: TypeOrigin) {
+    pub(crate) fn register_resource(&mut self, id: ResourceTypeId, mut origin: TypeOrigin) {
         if !self.resources.contains_key(&id) {
             let det_id = (self.resources.len() as u32) + 1;
             origin.deterministic_resource_id = det_id;
@@ -71,13 +71,13 @@ impl TypeRegistry {
         }
     }
 
-    fn deterministic_resource_id(&self, id: ResourceTypeId) -> u32 {
+    pub(crate) fn deterministic_resource_id(&self, id: ResourceTypeId) -> u32 {
         self.resources
             .get(&id)
             .map_or(id.0, |origin| origin.deterministic_resource_id)
     }
 
-    fn register_val(&mut self, vt: ValType, origin: TypeOrigin) {
+    pub(crate) fn register_val(&mut self, vt: ValType, origin: TypeOrigin) {
         if !matches!(
             vt,
             ValType::Record(_) | ValType::Variant(_) | ValType::Enum(_) | ValType::Flags(_)
@@ -89,7 +89,7 @@ impl TypeRegistry {
         }
     }
 
-    fn scan_async_handles_in_val(&mut self, vt: &ValType) {
+    pub(crate) fn scan_async_handles_in_val(&mut self, vt: &ValType) {
         match vt {
             ValType::Future(inner) => {
                 self.needs_future_handle = true;
@@ -136,7 +136,7 @@ impl TypeRegistry {
         }
     }
 
-    fn scan_async_handles_in_func(&mut self, f: &ComponentFuncType) {
+    pub(crate) fn scan_async_handles_in_func(&mut self, f: &ComponentFuncType) {
         for (_, t) in &f.params {
             self.scan_async_handles_in_val(t);
         }
@@ -145,7 +145,7 @@ impl TypeRegistry {
         }
     }
 
-    fn scan_async_handles_in_iface(&mut self, iface: &InstanceType) {
+    pub(crate) fn scan_async_handles_in_iface(&mut self, iface: &InstanceType) {
         for ty in iface.types.values() {
             if let ComponentType::Val(vt) = ty {
                 self.scan_async_handles_in_val(vt);
@@ -159,7 +159,7 @@ impl TypeRegistry {
         }
     }
 
-    fn ensure_anon_compounds_in_val(&mut self, vt: &ValType) {
+    pub(crate) fn ensure_anon_compounds_in_val(&mut self, vt: &ValType) {
         match vt {
             ValType::Record(fields) => {
                 for (_, t) in fields {
@@ -220,7 +220,7 @@ impl TypeRegistry {
         }
     }
 
-    fn ensure_anon_compounds_in_func(&mut self, f: &ComponentFuncType) {
+    pub(crate) fn ensure_anon_compounds_in_func(&mut self, f: &ComponentFuncType) {
         for (_, t) in &f.params {
             self.ensure_anon_compounds_in_val(t);
         }
@@ -229,7 +229,7 @@ impl TypeRegistry {
         }
     }
 
-    fn ensure_anon_compounds_in_iface(&mut self, iface: &InstanceType) {
+    pub(crate) fn ensure_anon_compounds_in_iface(&mut self, iface: &InstanceType) {
         for ty in iface.types.values() {
             if let ComponentType::Val(vt) = ty {
                 self.ensure_anon_compounds_in_val(vt);
@@ -240,7 +240,7 @@ impl TypeRegistry {
         }
     }
 
-    fn path_for_origin(&self, origin: &TypeOrigin, current_mod: Option<&str>) -> String {
+    pub(crate) fn path_for_origin(&self, origin: &TypeOrigin, current_mod: Option<&str>) -> String {
         match (&origin.module, current_mod) {
             (None, None) => origin.rust_name.clone(),
             (None, Some(_)) => format!("super::{}", origin.rust_name),
@@ -250,7 +250,7 @@ impl TypeRegistry {
         }
     }
 
-    fn path_for_root_item(&self, name: &str, current_mod: Option<&str>) -> String {
+    pub(crate) fn path_for_root_item(&self, name: &str, current_mod: Option<&str>) -> String {
         match current_mod {
             None => name.to_owned(),
             Some(_) => format!("super::{name}"),
@@ -258,7 +258,7 @@ impl TypeRegistry {
     }
 }
 
-fn alloc_unique_ident(base: &str, used: &mut BTreeSet<String>) -> String {
+pub(crate) fn alloc_unique_ident(base: &str, used: &mut BTreeSet<String>) -> String {
     let mut candidate = base.to_owned();
     let mut suffix = 2usize;
     while !used.insert(candidate.clone()) {
@@ -268,7 +268,7 @@ fn alloc_unique_ident(base: &str, used: &mut BTreeSet<String>) -> String {
     candidate
 }
 
-fn alloc_unique_module_name(
+pub(crate) fn alloc_unique_module_name(
     world_name: &str,
     wit_name: &str,
     existing: &BTreeMap<String, (String, InstanceType, bool)>,
@@ -291,8 +291,11 @@ fn alloc_unique_module_name(
     }
 }
 
-/// Generates complete Rust host bindings source code from a parsed [`WitDocument`].
+/// Generates complete Rust host or guest bindings source code from a parsed [`WitDocument`].
 pub fn emit_bindings(doc: &WitDocument, opts: &BindgenOptions) -> Result<String, BindgenError> {
+    if opts.guest {
+        return crate::guest::emit_guest_bindings(doc, opts);
+    }
     if opts.module_prefix.trim().is_empty() {
         return Err(BindgenError::InvalidOption(
             "module_prefix must not be empty".to_owned(),
@@ -3056,7 +3059,7 @@ fn typed_func_signature(
     Some((p_ty, r_ty))
 }
 
-fn is_serde_eligible(vt: &ValType) -> bool {
+pub(crate) fn is_serde_eligible(vt: &ValType) -> bool {
     match vt {
         ValType::Future(_) | ValType::Stream(_) => false,
         ValType::List(inner) | ValType::Option(inner) => is_serde_eligible(inner),
@@ -3073,7 +3076,11 @@ fn is_serde_eligible(vt: &ValType) -> bool {
     }
 }
 
-fn rust_type_for_val(vt: &ValType, current_mod: Option<&str>, reg: &TypeRegistry) -> String {
+pub(crate) fn rust_type_for_val(
+    vt: &ValType,
+    current_mod: Option<&str>,
+    reg: &TypeRegistry,
+) -> String {
     match vt {
         ValType::Bool => "bool".to_owned(),
         ValType::S8 => "i8".to_owned(),

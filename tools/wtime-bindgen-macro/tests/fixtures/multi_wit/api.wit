@@ -1,0 +1,6 @@
+package demo:multi@0.1.0;
+
+interface api {
+    use demo:common/types@0.1.0.{tag};
+    describe: func(t: tag) -> string;
+}

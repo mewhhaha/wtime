@@ -1937,6 +1937,7 @@ fn remediation_real_crate_wtime_bindgen_compile_and_execute_against_wtime_compon
         async_imports: true,
         derive_serde: false,
         module_prefix: "wtime_component_host".to_owned(),
+        guest: false,
     };
     let generated =
         wtime_bindgen::generate_bindings(wit, &opts).expect("generate real-world bindings");

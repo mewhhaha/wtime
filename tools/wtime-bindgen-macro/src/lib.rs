@@ -52,25 +52,24 @@
 extern crate proc_macro;
 
 use std::env;
-use std::fs;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
-use wtime_bindgen::{BindgenOptions, generate_bindings};
+use wtime_bindgen::{BindgenOptions, generate_bindings, generate_bindings_from_path};
 
-/// Generates strongly-typed Rust bindings for `wtime-component-host` from inline WIT source or a
-/// `.wit` file on disk.
+/// Generates strongly-typed Rust host or guest bindings from inline WIT source, a single `.wit`
+/// file, or a multi-file `wit/` directory (including `wit/deps/`).
 ///
 /// # Forms
 ///
 /// - `bindgen!("... inline WIT ...")`
-/// - `bindgen!({ inline: "...", path: "path/to/world.wit", world: "my-world", async_exports: true, async_imports: true, derive_serde: false, module_prefix: "wtime_component_host" })`
+/// - `bindgen!({ inline: "...", path: "wit", world: "my-world", guest: false, async_exports: true, async_imports: true, derive_serde: false, module_prefix: "wtime_component_host" })`
 ///
 /// Exactly one of `inline` or `path` must be provided in the structured form. Relative `path`
 /// values are resolved against `CARGO_MANIFEST_DIR`, and the macro emits
-/// `const _: &[u8] = include_bytes!(...);` so Cargo automatically tracks changes to the `.wit`
-/// file.
+/// `const _: &[u8] = ::core::include_bytes!(...);` for every `.wit` file discovered in `path`
+/// and `path/deps/` so Cargo automatically tracks changes across the entire WIT tree.
 #[proc_macro]
 pub fn bindgen(input: TokenStream) -> TokenStream {
     match expand_bindgen(input) {
@@ -124,8 +123,16 @@ fn compile_error_at(span: Span, message: &str) -> TokenStream {
 
 fn expand_bindgen(input: TokenStream) -> MacroResult<TokenStream> {
     let cfg = parse_invocation(input)?;
-    let (wit_source, dependency_path) = match (cfg.inline, cfg.path) {
-        (Some((_, src)), None) => (src, None),
+    let (generated, dependency_paths) = match (cfg.inline, cfg.path) {
+        (Some((_, src)), None) => {
+            let code = generate_bindings(&src, &cfg.opts).map_err(|err| {
+                (
+                    Span::call_site(),
+                    format!("bindgen!: failed to generate WIT bindings: {err}"),
+                )
+            })?;
+            (code, Vec::new())
+        }
         (None, Some((path_span, raw_path))) => {
             if raw_path.trim().is_empty() {
                 return Err((path_span, "bindgen!: `path` must not be empty".to_owned()));
@@ -136,25 +143,35 @@ fn expand_bindgen(input: TokenStream) -> MacroResult<TokenStream> {
                     format!("bindgen!: failed to resolve WIT path '{raw_path}': {err}"),
                 )
             })?;
-            let resolved_str = resolved.to_str().ok_or_else(|| {
-                (
+            if !resolved.exists() {
+                return Err((
                     path_span,
                     format!(
-                        "bindgen!: resolved WIT path '{}' is not valid UTF-8",
+                        "bindgen!: failed to read WIT file '{}': path does not exist",
                         resolved.display()
                     ),
-                )
-            })?;
-            let src = fs::read_to_string(&resolved).map_err(|err| {
+                ));
+            }
+            let out = generate_bindings_from_path(&resolved, &cfg.opts).map_err(|err| {
                 (
                     path_span,
-                    format!(
-                        "bindgen!: failed to read WIT file '{}': {err}",
-                        resolved.display()
-                    ),
+                    format!("bindgen!: failed to generate WIT bindings: {err}"),
                 )
             })?;
-            (src, Some((path_span, resolved_str.to_owned())))
+            let mut dep_paths = Vec::with_capacity(out.source_files.len());
+            for file in out.source_files {
+                let s = file.to_str().ok_or_else(|| {
+                    (
+                        path_span,
+                        format!(
+                            "bindgen!: resolved WIT path '{}' is not valid UTF-8",
+                            file.display()
+                        ),
+                    )
+                })?;
+                dep_paths.push((path_span, s.to_owned()));
+            }
+            (out.code, dep_paths)
         }
         (Some((span, _)), Some(_)) => {
             return Err((
@@ -170,15 +187,8 @@ fn expand_bindgen(input: TokenStream) -> MacroResult<TokenStream> {
         }
     };
 
-    let generated = generate_bindings(&wit_source, &cfg.opts).map_err(|err| {
-        (
-            Span::call_site(),
-            format!("bindgen!: failed to generate WIT bindings: {err}"),
-        )
-    })?;
-
     let mut out = TokenStream::new();
-    if let Some((span, dep_path)) = dependency_path {
+    for (span, dep_path) in dependency_paths {
         let include_src = format!(
             "const _: &[u8] = ::core::include_bytes!({});",
             Literal::string(&dep_path)
@@ -300,6 +310,7 @@ fn parse_options_fields(stream: TokenStream) -> MacroResult<ParsedConfig> {
         opts: BindgenOptions::default(),
     };
     let mut seen_world = false;
+    let mut seen_guest = false;
     let mut seen_async_exports = false;
     let mut seen_async_imports = false;
     let mut seen_derive_serde = false;
@@ -340,6 +351,13 @@ fn parse_options_fields(stream: TokenStream) -> MacroResult<ParsedConfig> {
                 seen_world = true;
                 let (_, val) = parse_string_value(&mut iter, key_span, "world")?;
                 cfg.opts.world = Some(val);
+            }
+            "guest" => {
+                if seen_guest {
+                    return Err((key_span, "bindgen!: duplicate option `guest`".to_owned()));
+                }
+                seen_guest = true;
+                cfg.opts.guest = parse_bool_value(&mut iter, key_span, "guest")?;
             }
             "async_exports" => {
                 if seen_async_exports {
@@ -386,7 +404,7 @@ fn parse_options_fields(stream: TokenStream) -> MacroResult<ParsedConfig> {
                 return Err((
                     key_span,
                     format!(
-                        "bindgen!: unknown option `{other}`; expected one of `inline`, `path`, `world`, `async_exports`, `async_imports`, `derive_serde`, `module_prefix`"
+                        "bindgen!: unknown option `{other}`; expected one of `inline`, `path`, `world`, `guest`, `async_exports`, `async_imports`, `derive_serde`, `module_prefix`"
                     ),
                 ));
             }

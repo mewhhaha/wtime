@@ -8,14 +8,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use wtime_bindgen::{BindgenOptions, generate_bindings};
+use wtime_bindgen::{BindgenOptions, generate_bindings_from_path};
 
 const USAGE: &str = "\
-Usage: wtime-bindgen <input.wit> [OPTIONS]
+Usage: wtime-bindgen <input.wit | wit-dir> [OPTIONS]
 
 Options:
   -o, --output <output.rs>       Write generated Rust code to <output.rs> (default: stdout)
   --world <name>                 Target a specific WIT world
+  --guest                        Generate guest-side wasm32 Rust bindings instead of host bindings
   --async-exports                Emit async wrapper methods for all exported functions
   --async-imports                Emit AsyncHost traits and add_to_linker_async for all imports
   --derive-serde                 Derive serde::Serialize and serde::Deserialize on eligible types
@@ -59,6 +60,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, S
                     .ok_or_else(|| "missing world name after '--world'".to_owned())?;
                 opts.world = Some(world);
             }
+            "--guest" => opts.guest = true,
             "--async-exports" => opts.async_exports = true,
             "--async-imports" => opts.async_imports = true,
             "--derive-serde" => opts.derive_serde = true,
@@ -102,15 +104,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(ParseOutcome::Run(cli)) => {
-            let wit_source = match fs::read_to_string(&cli.input) {
-                Ok(src) => src,
-                Err(err) => {
-                    eprintln!("error: failed to read '{}': {err}", cli.input.display());
-                    return ExitCode::from(1);
-                }
-            };
-            let generated = match generate_bindings(&wit_source, &cli.opts) {
-                Ok(code) => code,
+            let generated = match generate_bindings_from_path(&cli.input, &cli.opts) {
+                Ok(out) => out.code,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::from(1);

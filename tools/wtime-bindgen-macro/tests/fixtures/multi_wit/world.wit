@@ -1,0 +1,7 @@
+package demo:multi@0.1.0;
+
+world app {
+    use demo:common/types@0.1.0.{tag};
+    import api;
+    export format-tag: func(t: tag) -> string;
+}

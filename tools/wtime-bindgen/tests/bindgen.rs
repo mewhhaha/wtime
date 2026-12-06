@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wtime_bindgen::{BindgenError, BindgenOptions, generate_bindings, generate_bindings_from_doc};
+use wtime_bindgen::{
+    BindgenError, BindgenOptions, generate_bindings, generate_bindings_from_doc,
+    generate_bindings_from_path,
+};
 use wtime_component::wit::parse_wit;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -603,6 +606,7 @@ fn complex_multi_interface_wasi_03_wit_generates_and_compiles_cleanly() {
         async_imports: true,
         derive_serde: false,
         module_prefix: "wtime_component_host".to_owned(),
+        guest: false,
     };
 
     let code = generate_bindings(wit, &opts).expect("generate bindings");
@@ -946,6 +950,7 @@ fn remediation_bindgen_collisions_shadowing_enum_error_and_canonical_ids_compile
         async_imports: true,
         derive_serde: false,
         module_prefix: "wtime_component_host".to_owned(),
+        guest: false,
     };
     let code = generate_bindings(wit, &opts).expect("generate bindings for edge-world");
 
@@ -1004,4 +1009,273 @@ fn remediation_bindgen_collisions_shadowing_enum_error_and_canonical_ids_compile
             let _ = world.ops();
         "#,
     );
+}
+
+#[test]
+fn guest_bindings_compile_cleanly_on_wasm32_and_align_with_host_types() {
+    let wit = r#"
+        package demo:guest@0.1.0;
+
+        interface types {
+            record point { x: u32, y: u32 }
+            record payload {
+                title: string,
+                points: list<point>,
+                raw: list<u8>,
+                tag: option<u64>,
+            }
+            enum mode { fast, accurate, strict }
+            flags caps { read, write, admin }
+            variant action {
+                noop,
+                move-to(point),
+                send(string),
+                scale(f64),
+            }
+        }
+
+        interface host-api {
+            use types.{point, payload, mode, caps, action};
+
+            add: func(a: u32, b: u32) -> u32;
+            echo: func(msg: string) -> string;
+            transform: func(p: payload, m: mode, c: caps) -> result<action, string>;
+            many-params: func(
+                a0: u32, a1: u32, a2: u32, a3: u32,
+                a4: u32, a5: u32, a6: u32, a7: u32,
+                a8: u32, a9: u32, a10: u32, a11: u32,
+                a12: u32, a13: u32, a14: u32, a15: u32,
+                a16: u32
+            ) -> point;
+        }
+
+        interface worker {
+            use types.{point, payload, action};
+            process: func(p: payload) -> result<action, string>;
+            distance-sq: func(a: point, b: point) -> u64;
+        }
+
+        world my-guest {
+            use types.{point, payload, mode, caps, action};
+            import host-api;
+            import log: func(msg: string);
+            export worker;
+            export greet: func(name: string) -> string;
+            export sum-points: func(items: list<point>) -> point;
+            export spilled-export: func(
+                a0: u32, a1: u32, a2: u32, a3: u32,
+                a4: u32, a5: u32, a6: u32, a7: u32,
+                a8: u32, a9: u32, a10: u32, a11: u32,
+                a12: u32, a13: u32, a14: u32, a15: u32,
+                a16: u32
+            ) -> u32;
+        }
+    "#;
+
+    let guest_opts = BindgenOptions {
+        world: Some("my-guest".to_owned()),
+        guest: true,
+        ..BindgenOptions::default()
+    };
+    let guest_code = generate_bindings(wit, &guest_opts).expect("generate guest bindings");
+    let guest_code2 = generate_bindings(wit, &guest_opts).expect("deterministic guest bindings");
+    assert_eq!(guest_code, guest_code2);
+
+    // Host and guest generate identical Rust type definitions and field names.
+    let host_code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            world: Some("my-guest".to_owned()),
+            guest: false,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generate host bindings");
+    for shared_item in [
+        "pub struct Point",
+        "pub struct Payload",
+        "pub enum Mode",
+        "pub struct Caps(pub u32)",
+        "pub const READ: Self = Self(1u32 << 0);",
+        "pub enum Action",
+        "pub const INTERFACE_NAME: &str = \"demo:guest/host-api@0.1.0\";",
+        "pub const INTERFACE_NAME: &str = \"demo:guest/worker@0.1.0\";",
+    ] {
+        assert!(
+            host_code.contains(shared_item),
+            "host missing {shared_item}"
+        );
+        assert!(
+            guest_code.contains(shared_item),
+            "guest missing {shared_item}"
+        );
+    }
+
+    // Guest bindings expose safe imports, Guest traits, export! macro, cabi_realloc, cabi_post_*.
+    assert!(guest_code.contains("wasm_import_module = \"demo:guest/host-api@0.1.0\""));
+    assert!(guest_code.contains("wasm_import_module = \"$root\""));
+    assert!(guest_code.contains("pub trait Guest"));
+    assert!(guest_code.contains("macro_rules! export"));
+    assert!(guest_code.contains("macro_rules! export_my_guest"));
+    assert!(guest_code.contains("export_name = \"cabi_realloc\""));
+    assert!(guest_code.contains("export_name = \"cabi_post_greet\""));
+    assert!(guest_code.contains("export_name = \"demo:guest/worker@0.1.0#process\""));
+    assert!(guest_code.contains("export_name = \"cabi_post_demo:guest/worker@0.1.0#process\""));
+
+    // Compile the generated guest bindings + an implementation struct with
+    // `rustc --edition=2024 --crate-type=cdylib --target=wasm32-unknown-unknown -D warnings`!
+    let dir = fresh_temp_dir("guest_wasm32");
+    let src_path = dir.join("guest_lib.rs");
+    let wasm_out = dir.join("guest_lib.wasm");
+    let full_guest = format!(
+        r#"
+{guest_code}
+
+struct MyImpl;
+
+impl Guest for MyImpl {{
+    fn greet(name: String) -> String {{
+        log(format!("greeting {{name}}"));
+        let echoed = host_api::echo(name);
+        let _ = host_api::add(1, 2);
+        let _ = host_api::many_params(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+        format!("hello {{echoed}}")
+    }}
+
+    fn sum_points(items: Vec<types::Point>) -> types::Point {{
+        let mut x = 0u32;
+        let mut y = 0u32;
+        for p in items {{
+            x = x.wrapping_add(p.x);
+            y = y.wrapping_add(p.y);
+        }}
+        types::Point {{ x, y }}
+    }}
+
+    fn spilled_export(
+        a0: u32, a1: u32, a2: u32, a3: u32,
+        a4: u32, a5: u32, a6: u32, a7: u32,
+        a8: u32, a9: u32, a10: u32, a11: u32,
+        a12: u32, a13: u32, a14: u32, a15: u32,
+        a16: u32,
+    ) -> u32 {{
+        a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16
+    }}
+}}
+
+impl worker::Guest for MyImpl {{
+    fn process(p: types::Payload) -> Result<types::Action, String> {{
+        host_api::transform(p, types::Mode::Accurate, types::Caps::READ | types::Caps::WRITE)
+    }}
+
+    fn distance_sq(a: types::Point, b: types::Point) -> u64 {{
+        let dx = i64::from(a.x) - i64::from(b.x);
+        let dy = i64::from(a.y) - i64::from(b.y);
+        (dx * dx + dy * dy) as u64
+    }}
+}}
+
+export!(MyImpl);
+"#
+    );
+    fs::write(&src_path, &full_guest).expect("write guest_lib.rs");
+
+    let output = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg("--crate-type=cdylib")
+        .arg("--target=wasm32-unknown-unknown")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&wasm_out)
+        .output()
+        .expect("spawn rustc wasm32-unknown-unknown");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_dir_all(&dir);
+        panic!(
+            "rustc --target wasm32-unknown-unknown failed on generated guest bindings:\n{stderr}\n--- GENERATED ---\n{guest_code}"
+        );
+    }
+    let wasm_bytes = fs::read(&wasm_out).expect("read compiled wasm");
+    assert!(
+        wasm_bytes.starts_with(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+        "expected valid core Wasm binary output"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_file_wit_dir_and_deps_bindgen_and_cli_guest_flag() {
+    let dir = fresh_temp_dir("multi_dir");
+    let wit_dir = dir.join("wit");
+    let deps_dir = wit_dir.join("deps").join("acme-common-0.2.0");
+    fs::create_dir_all(&deps_dir).expect("create deps dir");
+
+    let dep_file = deps_dir.join("types.wit");
+    let root_types = wit_dir.join("types.wit");
+    let root_world = wit_dir.join("world.wit");
+
+    fs::write(
+        &dep_file,
+        r#"
+            package acme:common@0.2.0;
+            interface shared {
+                record id { value: u64 }
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        &root_types,
+        r#"
+            package acme:app@0.1.0;
+            interface api {
+                use acme:common/shared@0.2.0.{id};
+                lookup: func(key: id) -> option<string>;
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        &root_world,
+        r#"
+            package acme:app@0.1.0;
+            world app {
+                import api;
+                export ping: func() -> string;
+            }
+        "#,
+    )
+    .unwrap();
+
+    let host_out = generate_bindings_from_path(&wit_dir, &BindgenOptions::default())
+        .expect("generate host bindings from directory");
+    assert_eq!(host_out.source_files.len(), 3);
+    assert!(host_out.source_files.contains(&dep_file));
+    assert!(host_out.source_files.contains(&root_types));
+    assert!(host_out.source_files.contains(&root_world));
+    assert!(host_out.code.contains("pub struct Id"));
+    assert!(host_out.code.contains("pub struct App<T>"));
+
+    let bin = env!("CARGO_BIN_EXE_wtime-bindgen");
+    let cli_guest = Command::new(bin)
+        .arg(&wit_dir)
+        .arg("--guest")
+        .arg("--world")
+        .arg("app")
+        .output()
+        .expect("run wtime-bindgen --guest on directory");
+    assert!(
+        cli_guest.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&cli_guest.stderr)
+    );
+    let cli_code = String::from_utf8(cli_guest.stdout).unwrap();
+    assert!(cli_code.contains("pub struct Id"));
+    assert!(cli_code.contains("pub trait Guest"));
+    assert!(cli_code.contains("macro_rules! export"));
+
+    let _ = fs::remove_dir_all(&dir);
 }
