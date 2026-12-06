@@ -349,6 +349,51 @@ Real Rust stdlib CLI binary (`std::collections::HashMap`, `std::env`, `std::io`,
 
 ---
 
+## 3h. `v0.7.0` Benchmarks
+
+Measured in `--release` on `x86_64-unknown-linux-gnu` pinned to **4 cores (`taskset -c 0-3`, 25% of host CPUs)** with `rustc 1.99.0`.
+
+### Precompiled `.cwasm` (`WTCMP01`, Compiler Disabled) vs. Cold Compile & `WTAOTC01` Cache
+
+Real **`2.70 MiB`** `rustc 1.99.0 --target wasm32-wasip2 -O` Rust stdlib CLI component serialized to **`2.89 MiB`** `.cwasm` (`WTCMP01`) and loaded on a fresh `Engine` each round (median of 3 cold / 11 warm / 11 `.cwasm` / 51 execution rounds):
+
+| Stage | Median time | Speedup vs. cold compile | Notes |
+| --- | ---: | ---: | --- |
+| Cold AOT compile (`NativeComponent::from_binary`, 4-core cap) | 12.39 ms | 1.00× | Full decode, validate, AOT compile |
+| Warm `WTAOTC01` disk cache hit (`Config::artifact_cache_dir`) | **3.18 ms** | **3.89×** | Fresh `Engine`, disk read + SHA-256 + `dlopen` |
+| **Precompiled `.cwasm` (`WTCMP01`) load (`enable_compiler(false)`)** | **3.68 ms** | **3.37×** | Zero AOT compiler invocation (`PrecompiledBundle::deserialize_file`) |
+| `NativeComponentInstancePre::instantiate` + `run_wasi_p2_command` (unpooled) | 288.8 µs | — | `argc=2 acc=f33064268a2cebc8` |
+| **`NativeComponentInstancePre::instantiate` + `run_wasi_p2_command` (pooled)** | **278.1 µs** | **1.04×** vs. unpooled | `PoolingAllocationConfig`, identical deterministic stdout |
+
+### `wtime-component-host`: Pooled `InstancePre` HTTP/1.1, HTTPS TLS 1.3, & Multiplexed HTTP/2 (`h2c` / TLS 1.3 `h2`)
+
+WASI Preview 2 (`wasi:http/incoming-handler@0.2.0`) served with per-worker pre-linked `NativeComponentInstancePre` + `PoolingAllocationConfig` (`16` Keep-Alive clients × `100` reqs = `1,600` reqs/round for HTTP/1.1; `16` multiplexed connections × `8` concurrent streams × `12` waves = `1,536` reqs/round for HTTP/2; median of 3 rounds, server + clients sharing 4 pinned cores):
+
+| Server Workers | HTTP/1.1 Keep-Alive (pooled) | HTTPS TLS 1.3 HTTP/1.1 (pooled) | Multiplexed `h2c` (pooled) | Multiplexed TLS 1.3 `h2` (pooled) |
+| --- | ---: | ---: | ---: | ---: |
+| `1` worker | **4,618.0 req/s** *(2.04× vs. v0.6.0)* | **4,532.6 req/s** *(2.06× vs. v0.6.0)* | **4,814.5 req/s** | **4,825.9 req/s** |
+| **`4` workers** | **8,619.1 req/s** | **8,437.2 req/s** (`97.9%` of H1) | **8,942.9 req/s** | **8,607.9 req/s** (`96.3%` of `h2c`) |
+
+### `wtime-component-host`: WASI Preview 3 (`wasi:http/handler@0.3.0`) Pooled HTTP/1.1 & HTTP/2 Server
+
+Official WASI `0.3.0` async `wasi:http/handler@0.3.0` (`serve_wasi_p3_http` with `NativeComponentInstancePre` + `PoolingAllocationConfig`, same 4-core workload):
+
+| Server Workers | WASI `0.3.0` HTTP/1.1 (pooled) | WASI `0.3.0` `h2c` (pooled) | WASI `0.3.0` TLS 1.3 `h2` (pooled) |
+| --- | ---: | ---: | ---: |
+| `1` worker | 2,775.9 req/s | 2,835.8 req/s | 2,892.6 req/s |
+| **`4` workers** | **5,532.2 req/s** (`1.99×`) | **5,607.8 req/s** (`1.98×`) | **5,740.6 req/s** (`1.98×`) |
+
+### `wtime-c-api`: C99 Embedding Direct-Call Latency
+
+`cc -std=c99 -O3` harness linked against `--release` `libwtime_c_api.so` calling an AOT-compiled `add(i32, i32) -> i32` export `1,000,000` times × `7` rounds (including export lookup, `catch_unwind` FFI boundary, and native AOT dispatch):
+
+| C99 Call Entrypoint | Median latency | Effective throughput |
+| --- | ---: | ---: |
+| `wtime_instance_call_i32_i32_to_i32` | **190.0 ns/call** | **5.26M calls/s** |
+| Generic `wtime_instance_call` (`wtime_val_t`) | **187.6 ns/call** | **5.33M calls/s** |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
