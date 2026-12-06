@@ -1,0 +1,19 @@
+[package]
+name = "wtime-c-api"
+version = "0.6.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Standalone C99 embedding API (cdylib/staticlib) for wtime-aot-host, wtime-wasi-host, and wtime-component-host"
+
+# Standalone excluded tool crate, isolated from the zero-dependency core workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+wtime-aot-host = { path = "../wtime-aot/host" }
+wtime-wasi-host = { path = "../wtime-wasi-host" }
+wtime-component-host = { path = "../wtime-component-host" }

@@ -1,0 +1,306 @@
+/*
+ * wtime C99 Embedding API
+ *
+ * Exposes native AOT core WebAssembly execution (wtime-aot-host),
+ * WASI Preview 1 command execution (wtime-wasi-host), and
+ * Component Model WASI Preview 2 command execution (wtime-component-host).
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+
+#ifndef WTIME_H
+#define WTIME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------
+ * Opaque handle types
+ * ------------------------------------------------------------------------- */
+
+typedef struct wtime_config wtime_config_t;
+typedef struct wtime_engine wtime_engine_t;
+typedef struct wtime_store wtime_store_t;
+typedef struct wtime_module wtime_module_t;
+typedef struct wtime_instance wtime_instance_t;
+typedef struct wtime_component wtime_component_t;
+typedef struct wtime_error wtime_error_t;
+typedef struct wtime_wasi_config wtime_wasi_config_t;
+
+/* -------------------------------------------------------------------------
+ * Value & buffer types
+ * ------------------------------------------------------------------------- */
+
+typedef enum wtime_val_kind {
+    WTIME_I32 = 0,
+    WTIME_I64 = 1,
+    WTIME_F32 = 2,
+    WTIME_F64 = 3
+} wtime_val_kind_t;
+
+typedef union wtime_val_union {
+    int32_t i32;
+    int64_t i64;
+    float f32;
+    double f64;
+} wtime_val_union_t;
+
+typedef struct wtime_val {
+    uint8_t kind;
+    wtime_val_union_t of;
+} wtime_val_t;
+
+typedef struct wtime_bytes {
+    uint8_t *data;
+    size_t len;
+} wtime_bytes_t;
+
+typedef struct wtime_wasi_result {
+    int32_t exit_code;
+    wtime_bytes_t stdout_bytes;
+    wtime_bytes_t stderr_bytes;
+} wtime_wasi_result_t;
+
+/* -------------------------------------------------------------------------
+ * Lifecycle & error reporting
+ * ------------------------------------------------------------------------- */
+
+/** Returns the NUL-terminated crate version string (static lifetime). */
+const char *wtime_version(void);
+
+/**
+ * Returns a NUL-terminated UTF-8 error message owned by `err`.
+ * Valid until `wtime_error_delete(err)` is called. Returns `""` if `err == NULL`.
+ */
+const char *wtime_error_message(const wtime_error_t *err);
+
+/** Frees an error object returned by any `wtime_*` function. Safe to pass NULL. */
+void wtime_error_delete(wtime_error_t *err);
+
+/** Frees a byte buffer populated by wtime and zeroes its fields. Safe to pass NULL. */
+void wtime_bytes_delete(wtime_bytes_t *bytes);
+
+/** Frees both stdout and stderr buffers inside a WASI execution result. Safe to pass NULL. */
+void wtime_wasi_result_delete(wtime_wasi_result_t *result);
+
+/* -------------------------------------------------------------------------
+ * Config, Engine, and Store
+ * ------------------------------------------------------------------------- */
+
+/** Creates a new engine configuration with default settings. */
+wtime_config_t *wtime_config_new(void);
+
+/** Deletes an engine configuration. Safe to pass NULL. */
+void wtime_config_delete(wtime_config_t *config);
+
+/** Enables or disables fuel metering on compiled modules. */
+void wtime_config_consume_fuel(wtime_config_t *config, bool enable);
+
+/** Enables or disables epoch-based preemption interruption. */
+void wtime_config_epoch_interruption(wtime_config_t *config, bool enable);
+
+/** Configures an on-disk precompiled native artifact cache directory (UTF-8 path). */
+wtime_error_t *wtime_config_artifact_cache_dir(wtime_config_t *config, const char *dir_utf8);
+
+/**
+ * Creates a new compilation engine from `config` (or default config if `config == NULL`).
+ * On failure returns NULL and writes a newly allocated error to `*err_out` (if non-NULL).
+ */
+wtime_engine_t *wtime_engine_new(const wtime_config_t *config, wtime_error_t **err_out);
+
+/** Deletes an engine handle. Safe to pass NULL. */
+void wtime_engine_delete(wtime_engine_t *engine);
+
+/** Increments the engine's monotonic epoch counter (thread-safe). */
+void wtime_engine_increment_epoch(const wtime_engine_t *engine);
+
+/**
+ * Creates a new core WebAssembly store associated with `engine`.
+ * On failure returns NULL and sets `*err_out` (if non-NULL).
+ */
+wtime_store_t *wtime_store_new(const wtime_engine_t *engine, wtime_error_t **err_out);
+
+/** Deletes a store handle. Safe to pass NULL. */
+void wtime_store_delete(wtime_store_t *store);
+
+/** Sets the remaining fuel balance for `store` (requires `wtime_config_consume_fuel(cfg, true)`). */
+wtime_error_t *wtime_store_set_fuel(wtime_store_t *store, uint64_t fuel);
+
+/** Writes the remaining fuel balance of `store` into `*fuel_out`. */
+wtime_error_t *wtime_store_get_fuel(const wtime_store_t *store, uint64_t *fuel_out);
+
+/** Sets the store epoch deadline relative to the engine's current epoch. */
+wtime_error_t *wtime_store_set_epoch_deadline(wtime_store_t *store, uint64_t ticks_beyond_current);
+
+/* -------------------------------------------------------------------------
+ * Core WebAssembly module & instance execution
+ * ------------------------------------------------------------------------- */
+
+/** Compiles a core WebAssembly binary (`wasm_bytes[0..wasm_len]`) into a native module. */
+wtime_module_t *wtime_module_new(
+    const wtime_engine_t *engine,
+    const uint8_t *wasm_bytes,
+    size_t wasm_len,
+    wtime_error_t **err_out
+);
+
+/** Deletes a compiled core module. Safe to pass NULL. */
+void wtime_module_delete(wtime_module_t *module);
+
+/** Instantiates a core WebAssembly module (with no imports) inside `store`. */
+wtime_instance_t *wtime_instance_new(
+    wtime_store_t *store,
+    const wtime_module_t *module,
+    wtime_error_t **err_out
+);
+
+/** Deletes an instance handle. Safe to pass NULL. */
+void wtime_instance_delete(wtime_instance_t *instance);
+
+/** Convenience typed call invoking an exported `(i32, i32) -> i32` function. */
+wtime_error_t *wtime_instance_call_i32_i32_to_i32(
+    wtime_store_t *store,
+    const wtime_instance_t *instance,
+    const char *export_name,
+    int32_t a,
+    int32_t b,
+    int32_t *result_out
+);
+
+/**
+ * Generic call invoking an exported core WebAssembly function with `i32`/`i64`/`f32`/`f64`
+ * parameters (`params[0..num_params]`) and results (`results[0..num_results]`).
+ */
+wtime_error_t *wtime_instance_call(
+    wtime_store_t *store,
+    const wtime_instance_t *instance,
+    const char *export_name,
+    const wtime_val_t *params,
+    size_t num_params,
+    wtime_val_t *results,
+    size_t num_results
+);
+
+/**
+ * Reads `len` bytes from linear memory `memory_name` (or `"memory"` if NULL) at `offset`
+ * into `out_buf`.
+ */
+wtime_error_t *wtime_instance_memory_read(
+    wtime_store_t *store,
+    const wtime_instance_t *instance,
+    const char *memory_name,
+    size_t offset,
+    uint8_t *out_buf,
+    size_t len
+);
+
+/**
+ * Writes `len` bytes from `in_buf` into linear memory `memory_name` (or `"memory"` if NULL)
+ * at `offset`.
+ */
+wtime_error_t *wtime_instance_memory_write(
+    wtime_store_t *store,
+    const wtime_instance_t *instance,
+    const char *memory_name,
+    size_t offset,
+    const uint8_t *in_buf,
+    size_t len
+);
+
+/* -------------------------------------------------------------------------
+ * WASI Preview 1 & Component Model WASI Preview 2 execution
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Creates a reusable WASI sandbox configuration with zero ambient capabilities by default
+ * (no args, no env, no preopened directories, empty stdin, in-memory stdout/stderr capture).
+ */
+wtime_wasi_config_t *wtime_wasi_config_new(void);
+
+/** Deletes a WASI configuration handle. Safe to pass NULL. */
+void wtime_wasi_config_delete(wtime_wasi_config_t *cfg);
+
+/** Replaces guest CLI arguments with `argv[0..argc]` (UTF-8 strings). */
+wtime_error_t *wtime_wasi_config_set_args(
+    wtime_wasi_config_t *cfg,
+    const char *const *argv,
+    size_t argc
+);
+
+/** Replaces guest environment variables with `(keys[i], vals[i])` for `0 <= i < count`. */
+wtime_error_t *wtime_wasi_config_set_env(
+    wtime_wasi_config_t *cfg,
+    const char *const *keys,
+    const char *const *vals,
+    size_t count
+);
+
+/** Configures guest stdin, stdout, and stderr to inherit the host process's stdio streams. */
+void wtime_wasi_config_inherit_stdio(wtime_wasi_config_t *cfg);
+
+/** Enables or disables in-memory capture of guest stdout (`false` discards output unless inherited). */
+void wtime_wasi_config_capture_stdout(wtime_wasi_config_t *cfg, bool capture);
+
+/** Enables or disables in-memory capture of guest stderr (`false` discards output unless inherited). */
+void wtime_wasi_config_capture_stderr(wtime_wasi_config_t *cfg, bool capture);
+
+/** Sets guest stdin bytes from an in-memory buffer (`data[0..len]`). */
+wtime_error_t *wtime_wasi_config_set_stdin(
+    wtime_wasi_config_t *cfg,
+    const uint8_t *data,
+    size_t len
+);
+
+/** Grants sandboxed access to `host_path` mapped at `guest_path` (read-only or read-write). */
+wtime_error_t *wtime_wasi_config_preopen_dir(
+    wtime_wasi_config_t *cfg,
+    const char *host_path,
+    const char *guest_path,
+    bool read_only
+);
+
+/**
+ * Instantiates and runs a Core WASI Preview 1 command module (`_start`).
+ * On success returns NULL and populates `result_out` (caller must free with
+ * `wtime_wasi_result_delete` or `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_run_wasi_p1(
+    const wtime_engine_t *engine,
+    const wtime_module_t *module,
+    const wtime_wasi_config_t *wasi_cfg,
+    wtime_wasi_result_t *result_out
+);
+
+/** Compiles a WebAssembly Component Model binary (`component_bytes[0..component_len]`). */
+wtime_component_t *wtime_component_new(
+    const wtime_engine_t *engine,
+    const uint8_t *component_bytes,
+    size_t component_len,
+    wtime_error_t **err_out
+);
+
+/** Deletes a compiled Component handle. Safe to pass NULL. */
+void wtime_component_delete(wtime_component_t *component);
+
+/**
+ * Instantiates and runs a Component Model WASI Preview 2 command (`wasi:cli/run@0.2.x`).
+ * On success returns NULL and populates `result_out` (caller must free with
+ * `wtime_wasi_result_delete` or `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_run_wasi_p2_command(
+    const wtime_engine_t *engine,
+    const wtime_component_t *component,
+    const wtime_wasi_config_t *wasi_cfg,
+    wtime_wasi_result_t *result_out
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WTIME_H */
