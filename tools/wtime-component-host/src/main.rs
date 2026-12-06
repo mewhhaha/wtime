@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 //! Unified native AOT WebAssembly runner (`wtime-run`) auto-detecting Core WASI Preview 1
-//! (`_start`) and Component Model WASI Preview 2 (`wasi:cli/run@0.2.0::run`) binaries.
+//! (`_start`, plus `wasi:threads`), Component Model WASI Preview 2 (`wasi:cli/run@0.2.x` &
+//! `wasi:http/incoming-handler@0.2.x`), and Component Model WASI Preview 3 (`wasi:cli/run@0.3.x` &
+//! `wasi:http/handler@0.3.x`) binaries.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -9,18 +11,34 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wtime_aot_host::{Config, Engine, Linker as CoreLinker, Module, Store};
-use wtime_component_host::{
-    BinaryKind, ComponentError, DirPerms, FilePerms, HttpServerConfig, NativeComponent,
-    NativeComponentLinker, TlsServerConfig, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy,
-    WasiP2Config, add_wasi_p2_with_config_to_linker, component_err, detect_binary_kind,
-    run_wasi_p2_command, serve_wasi_http_fallible,
+use wtime_aot_host::{
+    Config, Engine, ExternType, InstanceAllocationStrategy, Linker as CoreLinker, Module,
+    PoolingAllocationConfig, SharedMemory, Store,
 };
-use wtime_wasi_host::{add_to_linker as add_wasi_p1_to_linker, run_wasi_start};
+use wtime_component::linker::semver_interfaces_compatible;
+use wtime_component::{DecodedSection, Sort};
+use wtime_component_host::{
+    AsyncComponentRuntime, BinaryKind, ComponentError, DirPerms, FilePerms, HttpRequestMetrics,
+    HttpRequestMetricsCallback, HttpServerConfig, NativeComponent, NativeComponentLinker,
+    ShutdownSignal, TlsServerConfig, WASI_CLI_RUN, WASI_HTTP_INCOMING_HANDLER, WASI_P3_CLI_RUN,
+    WASI_P3_HTTP_HANDLER, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
+    add_wasi_p2_with_config_to_linker, add_wasi_p3_with_config_to_linker, component_err,
+    detect_binary_kind, run_wasi_p2_command, run_wasi_p3_command_async, serve_wasi_http_fallible,
+    serve_wasi_p3_http_fallible,
+};
+use wtime_wasi_host::{
+    WASI_THREAD_SPAWN, WASI_THREAD_START, WASI_THREADS_MODULE, WasiThreadTermination,
+    WasiThreadsConfig, WasiThreadsCtx, add_to_linker as add_wasi_p1_to_linker,
+    add_wasi_threads_to_linker_with_store_init, run_wasi_start,
+};
+
+const DEFAULT_CLI_MAX_THREADS: usize = 64;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Debug, PartialEq, Eq)]
 struct DirMount {
@@ -36,6 +54,7 @@ struct CliOptions {
     spectre: bool,
     fuel: Option<u64>,
     epoch_ms: Option<u64>,
+    max_threads: Option<usize>,
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -52,6 +71,12 @@ struct ServeOptions {
     mounts: Vec<DirMount>,
     envs: Vec<(String, String)>,
     spectre: bool,
+    pooling: bool,
+    pooling_max_instances: Option<u32>,
+    fuel: Option<u64>,
+    epoch_ms: Option<u64>,
+    shutdown_timeout_ms: u64,
+    access_log: bool,
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -74,9 +99,9 @@ Run a WebAssembly binary natively via wtime-aot-host with an OS handle-relative
 confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS,
 handle-anchored Win32 on Windows).
 
-Automatically detects the binary format from its 8-byte header:
-  - Core Wasm (\\0asm\\x01\\x00\\x00\\x00)      -> WASI Preview 1 (_start)
-  - Component Wasm (\\0asm\\x0d\\x00\\x01\\x00) -> WASI Preview 2 (wasi:cli/run@0.2.0)
+Automatically detects the binary format and WASI version:
+  - Core Wasm (\\0asm\\x01\\x00\\x00\\x00)      -> WASI Preview 1 (_start) + auto wasi:threads
+  - Component Wasm (\\0asm\\x0d\\x00\\x01\\x00) -> WASI Preview 2 (0.2.x) or Preview 3 (0.3.x)
 
 Options:
   --dir HOST[::GUEST]     Preopen HOST directory read/write at GUEST (default: HOST)
@@ -85,22 +110,29 @@ Options:
   --spectre               Enable Spectre v1 bounds-clamping and speculation barriers
   --fuel N                Enable Store fuel and supply N fuel units
   --epoch-ms N            Interrupt guest execution after N milliseconds via epoch deadline
-  --allow-net             Allow outbound WASI Preview 2 sockets and HTTP to all hosts
-  --allow-loopback        Allow WASI Preview 2 sockets and HTTP strictly to loopback
+  --max-threads N         Max concurrent wasi:threads child threads (default: 64)
+  --allow-net             Allow outbound WASI Preview 2/3 sockets and HTTP to all hosts
+  --allow-loopback        Allow WASI Preview 2/3 sockets and HTTP strictly to loopback
   --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
   --cache-dir DIR         Hardened on-disk AOT artifact cache directory for fast cold starts
   -h, --help              Print this help message
   -V, --version           Print version information
 
 Serve Options (`wtime-run serve`):
-  --addr HOST:PORT        Bind HTTP/HTTPS listener address (default: 127.0.0.1:8080)
-  --workers N             Number of worker threads (default: 1; 0 = auto-detect CPUs)
-  --tls-cert PATH         PEM certificate chain for inbound HTTPS termination (`tls`)
-  --tls-key PATH          PEM private key for inbound HTTPS termination (`tls`)
-  --allow-net             Allow outbound sockets/HTTP from the HTTP handler component
-  --allow-loopback        Allow loopback-only outbound sockets/HTTP from the handler
-  --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
-  --cache-dir DIR         Hardened on-disk AOT artifact cache directory for fast cold starts
+  --addr HOST:PORT            Bind HTTP/HTTPS listener address (default: 127.0.0.1:8080)
+  --workers N                 Number of worker threads (default: 1; 0 = auto-detect CPUs)
+  --pooling                   Enable warm virtual-memory pooling allocator on Engine
+  --pooling-max-instances N   Enable pooling and cap pooled instances/memories/stacks to N
+  --fuel N                    Per-request Wasm fuel budget
+  --epoch-ms N                Per-request epoch preemption timeout in milliseconds
+  --shutdown-timeout-ms N     Graceful connection drain timeout in milliseconds (default: 30000)
+  --access-log                Emit structured single-line HTTP access logs to stderr
+  --tls-cert PATH             PEM certificate chain for inbound HTTPS termination (`tls`)
+  --tls-key PATH              PEM private key for inbound HTTPS termination (`tls`)
+  --allow-net                 Allow outbound sockets/HTTP from the HTTP handler component
+  --allow-loopback            Allow loopback-only outbound sockets/HTTP from the handler
+  --tls-ca-cert PATH          Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
+  --cache-dir DIR             Hardened on-disk AOT artifact cache directory for fast cold starts
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -219,9 +251,36 @@ fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
 }
 
+fn parse_u32_nonzero_flag(flag: &str, raw: &str) -> Result<u32, String> {
+    let val = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid integer `{raw}` for {flag}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(val)
+}
+
 fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, String> {
     raw.parse::<usize>()
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
+}
+
+fn parse_separated_value_flag<I>(flag: &str, iter: &mut I) -> Result<String, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let val = iter
+        .next()
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if val.is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    if is_option_arg(&val) {
+        let shown = val.to_string_lossy();
+        return Err(format!("missing value for {flag} (got option `{shown}`)"));
+    }
+    os_to_utf8(flag, val)
 }
 
 fn parse_separated_path_flag<I>(flag: &str, iter: &mut I) -> Result<PathBuf, String>
@@ -254,6 +313,12 @@ where
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
     let mut spectre = false;
+    let mut pooling = false;
+    let mut pooling_max_instances: Option<u32> = None;
+    let mut fuel: Option<u64> = None;
+    let mut epoch_ms: Option<u64> = None;
+    let mut shutdown_timeout_ms: u64 = DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    let mut access_log = false;
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
     let mut cache_dir: Option<PathBuf> = None;
@@ -335,6 +400,70 @@ where
             spectre = true;
             continue;
         }
+        if arg == OsStr::new("--pooling") {
+            pooling = true;
+            continue;
+        }
+        if arg == OsStr::new("--pooling-max-instances") {
+            let val_str = parse_separated_value_flag("--pooling-max-instances", &mut iter)?;
+            pooling_max_instances =
+                Some(parse_u32_nonzero_flag("--pooling-max-instances", &val_str)?);
+            pooling = true;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--pooling-max-instances=") {
+            if val.is_empty() {
+                return Err("empty value for --pooling-max-instances".to_owned());
+            }
+            let val_str = os_to_utf8("--pooling-max-instances", val.to_os_string())?;
+            pooling_max_instances =
+                Some(parse_u32_nonzero_flag("--pooling-max-instances", &val_str)?);
+            pooling = true;
+            continue;
+        }
+        if arg == OsStr::new("--fuel") {
+            let val_str = parse_separated_value_flag("--fuel", &mut iter)?;
+            fuel = Some(parse_u64_flag("--fuel", &val_str)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--fuel=") {
+            if val.is_empty() {
+                return Err("empty value for --fuel".to_owned());
+            }
+            let val_str = os_to_utf8("--fuel", val.to_os_string())?;
+            fuel = Some(parse_u64_flag("--fuel", &val_str)?);
+            continue;
+        }
+        if arg == OsStr::new("--epoch-ms") {
+            let val_str = parse_separated_value_flag("--epoch-ms", &mut iter)?;
+            epoch_ms = Some(parse_u64_flag("--epoch-ms", &val_str)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--epoch-ms=") {
+            if val.is_empty() {
+                return Err("empty value for --epoch-ms".to_owned());
+            }
+            let val_str = os_to_utf8("--epoch-ms", val.to_os_string())?;
+            epoch_ms = Some(parse_u64_flag("--epoch-ms", &val_str)?);
+            continue;
+        }
+        if arg == OsStr::new("--shutdown-timeout-ms") {
+            let val_str = parse_separated_value_flag("--shutdown-timeout-ms", &mut iter)?;
+            shutdown_timeout_ms = parse_u64_flag("--shutdown-timeout-ms", &val_str)?;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--shutdown-timeout-ms=") {
+            if val.is_empty() {
+                return Err("empty value for --shutdown-timeout-ms".to_owned());
+            }
+            let val_str = os_to_utf8("--shutdown-timeout-ms", val.to_os_string())?;
+            shutdown_timeout_ms = parse_u64_flag("--shutdown-timeout-ms", &val_str)?;
+            continue;
+        }
+        if arg == OsStr::new("--access-log") {
+            access_log = true;
+            continue;
+        }
         if arg == OsStr::new("--dir") {
             let val = iter
                 .next()
@@ -409,6 +538,12 @@ where
         mounts,
         envs,
         spectre,
+        pooling,
+        pooling_max_instances,
+        fuel,
+        epoch_ms,
+        shutdown_timeout_ms,
+        access_log,
         net_policy,
         tls_ca_certs,
         cache_dir,
@@ -432,6 +567,7 @@ where
     let mut spectre = false;
     let mut fuel = None;
     let mut epoch_ms = None;
+    let mut max_threads: Option<usize> = None;
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
     let mut cache_dir: Option<PathBuf> = None;
@@ -550,6 +686,19 @@ where
             epoch_ms = Some(parse_u64_flag("--epoch-ms", &val_str)?);
             continue;
         }
+        if arg == OsStr::new("--max-threads") {
+            let val_str = parse_separated_value_flag("--max-threads", &mut iter)?;
+            max_threads = Some(parse_usize_flag("--max-threads", &val_str)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--max-threads=") {
+            if val.is_empty() {
+                return Err("empty value for --max-threads".to_owned());
+            }
+            let val_str = os_to_utf8("--max-threads", val.to_os_string())?;
+            max_threads = Some(parse_usize_flag("--max-threads", &val_str)?);
+            continue;
+        }
         if arg == OsStr::new("--cache-dir") {
             cache_dir = Some(parse_separated_path_flag("--cache-dir", &mut iter)?);
             continue;
@@ -577,6 +726,7 @@ where
         spectre,
         fuel,
         epoch_ms,
+        max_threads,
         net_policy,
         tls_ca_certs,
         cache_dir,
@@ -664,6 +814,128 @@ fn build_wasi_ctx(opts: &CliOptions) -> Result<WasiHostCtx, String> {
     Ok(builder.build())
 }
 
+struct CoreWasiData {
+    wasi: WasiHostCtx,
+    threads: WasiThreadsCtx,
+}
+
+fn component_exports_interface(component: &NativeComponent, target: &str) -> bool {
+    component.decoded().sections.iter().any(|sec| {
+        if let DecodedSection::Exports(exports) = sec {
+            exports.iter().any(|exp| {
+                exp.sort == Sort::Instance && semver_interfaces_compatible(&exp.name.name, target)
+            })
+        } else {
+            false
+        }
+    })
+}
+
+fn component_imports_p3_wasi(component: &NativeComponent) -> bool {
+    component.decoded().sections.iter().any(|sec| {
+        if let DecodedSection::Imports(imports) = sec {
+            imports
+                .iter()
+                .any(|imp| imp.name.name.starts_with("wasi:") && imp.name.name.contains("@0.3."))
+        } else {
+            false
+        }
+    })
+}
+
+fn run_core_module_with_threads(
+    engine: &Engine,
+    module: &Module,
+    wasi_ctx: WasiHostCtx,
+    opts: &CliOptions,
+    enable_threads: bool,
+) -> Result<i32, String> {
+    let mut linker: CoreLinker<CoreWasiData> = CoreLinker::new(engine);
+    for imp in module.imports() {
+        if let ExternType::Memory(mem_ty) = imp.ty()
+            && mem_ty.is_shared()
+        {
+            let shared = SharedMemory::new(engine, mem_ty)
+                .map_err(|e| format!("failed to allocate shared memory: {e}"))?;
+            linker
+                .define_shared_memory(imp.module(), imp.name(), shared)
+                .map_err(|e| format!("failed to define shared memory import: {e}"))?;
+        }
+    }
+    add_wasi_p1_to_linker(&mut linker, |data: &mut CoreWasiData| &mut data.wasi)
+        .map_err(|e| format!("failed to register WASI Preview 1 imports: {e}"))?;
+
+    let threads_cfg = WasiThreadsConfig::new()
+        .with_max_threads(opts.max_threads.unwrap_or(DEFAULT_CLI_MAX_THREADS))
+        .with_child_fuel(opts.fuel);
+    let threads_ctx = WasiThreadsCtx::new(threads_cfg);
+    threads_ctx.set_wasi_ctx(&wasi_ctx);
+
+    if enable_threads {
+        let has_epoch = opts.epoch_ms.is_some();
+        add_wasi_threads_to_linker_with_store_init(
+            &mut linker,
+            module,
+            threads_cfg,
+            |data: &mut CoreWasiData| &mut data.threads,
+            |child_threads| CoreWasiData {
+                wasi: child_threads
+                    .clone_wasi_ctx()
+                    .unwrap_or_else(|| WasiHostCtxBuilder::new().build()),
+                threads: child_threads.child_handle(),
+            },
+            move |child_store| {
+                if has_epoch {
+                    child_store.set_epoch_deadline(1);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("failed to register wasi:threads imports: {e}"))?;
+    }
+
+    let mut store = Store::new(
+        engine,
+        CoreWasiData {
+            wasi: wasi_ctx,
+            threads: threads_ctx,
+        },
+    );
+    if let Some(fuel) = opts.fuel {
+        store
+            .set_fuel(fuel)
+            .map_err(|e| format!("failed to set fuel: {e}"))?;
+    }
+    let _epoch_guard = if let Some(ms) = opts.epoch_ms {
+        store.set_epoch_deadline(1);
+        Some(EpochTimerGuard::start(engine.clone(), ms))
+    } else {
+        None
+    };
+
+    store.data().threads.attach_store(&store);
+    let instance = linker
+        .instantiate(&mut store, module)
+        .map_err(|e| format!("failed to instantiate core module: {e:?}"))?;
+    let main_res = run_wasi_start(&mut store, &instance, |data| &mut data.wasi);
+    let child_errors = store.data().threads.join_all_threads();
+    let termination = store.data().threads.termination();
+
+    match termination {
+        Some(WasiThreadTermination::Exit { code, .. }) => Ok(code),
+        Some(WasiThreadTermination::Trap(err)) => {
+            Err(format!("WASI thread {} trapped: {}", err.tid, err.message))
+        }
+        None => {
+            let code = main_res.map_err(|e| format!("WASI Preview 1 execution failed: {e:?}"))?;
+            if let Some(err) = child_errors.first() {
+                return Err(format!("WASI thread {} failed: {}", err.tid, err.message));
+            }
+            Ok(code)
+        }
+    }
+}
+
 fn run_cli(opts: CliOptions) -> Result<i32, String> {
     let wasm_bytes = fs::read(&opts.module)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.module.display()))?;
@@ -691,25 +963,37 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
 
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
     let ctx = build_wasi_ctx(&opts)?;
-    let mut store = Store::new(&engine, ctx);
-
-    if let Some(fuel) = opts.fuel {
-        store
-            .set_fuel(fuel)
-            .map_err(|e| format!("failed to set fuel: {e}"))?;
-    }
-
-    let _epoch_guard = if let Some(ms) = opts.epoch_ms {
-        store.set_epoch_deadline(1);
-        Some(EpochTimerGuard::start(engine.clone(), ms))
-    } else {
-        None
-    };
 
     match kind {
         BinaryKind::CoreModule => {
             let module = Module::new(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
+            let has_thread_spawn = module
+                .imports()
+                .any(|i| i.module() == WASI_THREADS_MODULE && i.name() == WASI_THREAD_SPAWN);
+            let has_thread_start = module.exports().any(|e| e.name() == WASI_THREAD_START);
+            let has_shared_memory = module
+                .imports()
+                .any(|i| matches!(i.ty(), ExternType::Memory(m) if m.is_shared()));
+            let enable_threads =
+                has_thread_spawn || (opts.max_threads.is_some() && has_thread_start);
+
+            if enable_threads || has_shared_memory {
+                return run_core_module_with_threads(&engine, &module, ctx, &opts, enable_threads);
+            }
+
+            let mut store = Store::new(&engine, ctx);
+            if let Some(fuel) = opts.fuel {
+                store
+                    .set_fuel(fuel)
+                    .map_err(|e| format!("failed to set fuel: {e}"))?;
+            }
+            let _epoch_guard = if let Some(ms) = opts.epoch_ms {
+                store.set_epoch_deadline(1);
+                Some(EpochTimerGuard::start(engine.clone(), ms))
+            } else {
+                None
+            };
             let mut linker = CoreLinker::new(&engine);
             add_wasi_p1_to_linker(&mut linker, |ctx: &mut WasiHostCtx| ctx)
                 .map_err(|e| format!("failed to register WASI Preview 1 imports: {e}"))?;
@@ -722,6 +1006,18 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
         BinaryKind::Component => {
             let component = NativeComponent::from_binary(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
+            let mut store = Store::new(&engine, ctx);
+            if let Some(fuel) = opts.fuel {
+                store
+                    .set_fuel(fuel)
+                    .map_err(|e| format!("failed to set fuel: {e}"))?;
+            }
+            let _epoch_guard = if let Some(ms) = opts.epoch_ms {
+                store.set_epoch_deadline(1);
+                Some(EpochTimerGuard::start(engine.clone(), ms))
+            } else {
+                None
+            };
             let mut linker = NativeComponentLinker::new(&engine);
             let mut wasi_cfg = WasiP2Config::new()
                 .with_net_policy(opts.net_policy)
@@ -732,13 +1028,35 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
                 })?;
                 wasi_cfg.allow_tls_root_ca_pem(pem);
             }
-            add_wasi_p2_with_config_to_linker(&mut linker, wasi_cfg, |ctx: &mut WasiHostCtx| ctx)
+            let is_p3 = component_exports_interface(&component, WASI_P3_CLI_RUN)
+                || (!component_exports_interface(&component, WASI_CLI_RUN)
+                    && component_imports_p3_wasi(&component));
+            if is_p3 {
+                add_wasi_p3_with_config_to_linker(
+                    &mut linker,
+                    wasi_cfg,
+                    |ctx: &mut WasiHostCtx| ctx,
+                )
+                .map_err(|e| format!("failed to register WASI Preview 3 imports: {e}"))?;
+                let instance = linker
+                    .instantiate(&mut store, &component)
+                    .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
+                let rt = AsyncComponentRuntime::new();
+                rt.block_on(run_wasi_p3_command_async(&mut store, &instance, |ctx| ctx))
+                    .map_err(|e| format!("WASI Preview 3 execution failed: {e:?}"))
+            } else {
+                add_wasi_p2_with_config_to_linker(
+                    &mut linker,
+                    wasi_cfg,
+                    |ctx: &mut WasiHostCtx| ctx,
+                )
                 .map_err(|e| format!("failed to register WASI Preview 2 imports: {e}"))?;
-            let instance = linker
-                .instantiate(&mut store, &component)
-                .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
-            run_wasi_p2_command(&mut store, &instance, |ctx| ctx)
-                .map_err(|e| format!("WASI Preview 2 execution failed: {e:?}"))
+                let instance = linker
+                    .instantiate(&mut store, &component)
+                    .map_err(|e| format!("failed to instantiate component: {e:?}"))?;
+                run_wasi_p2_command(&mut store, &instance, |ctx| ctx)
+                    .map_err(|e| format!("WASI Preview 2 execution failed: {e:?}"))
+            }
         }
     }
 }
@@ -842,12 +1160,40 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     if opts.spectre {
         config.spectre_mitigations(true);
     }
+    if opts.fuel.is_some() {
+        config.consume_fuel(true);
+    }
+    if opts.epoch_ms.is_some() {
+        config.epoch_interruption(true);
+    }
+    if opts.pooling {
+        let mut pool = PoolingAllocationConfig::new();
+        if let Some(max_inst) = opts.pooling_max_instances {
+            pool.total_core_instances(max_inst);
+            pool.total_memories(max_inst);
+            pool.total_tables(max_inst);
+            pool.total_stacks(max_inst);
+            pool.total_gc_heaps(max_inst);
+            pool.max_unused_warm_slots(max_inst.min(100));
+        }
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    }
     if let Some(ref dir) = opts.cache_dir {
         config.artifact_cache_dir(dir);
     }
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
     let component = NativeComponent::from_binary(&engine, &wasm_bytes)
         .map_err(|e| format!("failed to compile `{}`: {e}", opts.component.display()))?;
+
+    let is_p3_http = component_exports_interface(&component, WASI_P3_HTTP_HANDLER);
+    let is_p2_http = component_exports_interface(&component, WASI_HTTP_INCOMING_HANDLER);
+    if !is_p3_http && !is_p2_http {
+        return Err(format!(
+            "`{}` does not export '{WASI_HTTP_INCOMING_HANDLER}' (0.2.x) or '{WASI_P3_HTTP_HANDLER}' (0.3.x)",
+            opts.component.display()
+        ));
+    }
+
     let listener = TcpListener::bind(&opts.addr)
         .map_err(|e| format!("failed to bind `{}`: {e}", opts.addr))?;
     if let Ok(local) = listener.local_addr() {
@@ -856,24 +1202,85 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         } else {
             "http"
         };
+        let world_label = if is_p3_http {
+            "wasi:http@0.3"
+        } else {
+            "wasi:http@0.2"
+        };
         eprintln!(
-            "wtime-run: serving `{}` on {scheme}://{local}",
+            "wtime-run: serving `{}` ({world_label}) on {scheme}://{local}",
             opts.component.display()
         );
     }
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let _shutdown_signal =
+        ShutdownSignal::install_with_callback(Arc::clone(&shutdown_flag), || {
+            eprintln!("wtime-run: shutdown signal received, draining active connections...");
+        })
+        .map_err(|e| format!("failed to install shutdown signal handler: {e}"))?;
+
+    let on_request: Option<HttpRequestMetricsCallback> = if opts.access_log {
+        Some(Arc::new(|m: &HttpRequestMetrics| {
+            let dur_ms = m.duration.as_secs_f64() * 1000.0;
+            if let Some(ref err) = m.error {
+                eprintln!(
+                    "wtime-run: access worker={} proto={} method={} path={} status={} duration_ms={:.3} bytes_in={} bytes_out={} error={:?}",
+                    m.worker_id,
+                    m.protocol,
+                    m.method,
+                    m.path,
+                    m.status,
+                    dur_ms,
+                    m.bytes_in,
+                    m.bytes_out,
+                    err
+                );
+            } else {
+                eprintln!(
+                    "wtime-run: access worker={} proto={} method={} path={} status={} duration_ms={:.3} bytes_in={} bytes_out={}",
+                    m.worker_id,
+                    m.protocol,
+                    m.method,
+                    m.path,
+                    m.status,
+                    dur_ms,
+                    m.bytes_in,
+                    m.bytes_out
+                );
+            }
+        }))
+    } else {
+        None
+    };
+
     let mounts = opts.mounts;
     let envs = opts.envs;
     let server_cfg = HttpServerConfig {
         wasi_config: wasi_cfg,
         workers: opts.workers,
         tls_server,
+        shutdown: Some(shutdown_flag),
+        max_fuel: opts.fuel,
+        epoch_timeout: opts.epoch_ms.map(Duration::from_millis),
+        shutdown_timeout: Duration::from_millis(opts.shutdown_timeout_ms),
+        on_request,
         ..HttpServerConfig::default()
     };
-    serve_wasi_http_fallible(&engine, &component, listener, server_cfg, move || {
-        build_serve_wasi_ctx(&envs, &mounts)
-            .map_err(|msg| component_err(ComponentError::canon(msg)))
-    })
-    .map_err(|e| format!("HTTP server failed: {e}"))
+
+    if is_p3_http {
+        serve_wasi_p3_http_fallible(&engine, &component, listener, server_cfg, move || {
+            build_serve_wasi_ctx(&envs, &mounts)
+                .map_err(|msg| component_err(ComponentError::canon(msg)))
+        })
+        .map_err(|e| format!("WASI 0.3 HTTP server failed: {e}"))
+    } else {
+        serve_wasi_http_fallible(&engine, &component, listener, server_cfg, move || {
+            build_serve_wasi_ctx(&envs, &mounts)
+                .map_err(|msg| component_err(ComponentError::canon(msg)))
+        })
+        .map_err(|e| format!("HTTP server failed: {e}"))
+    }
 }
 
 fn main() -> ExitCode {
@@ -1121,6 +1528,80 @@ mod tests {
         assert_eq!(dash_serve_opts.cache_dir, Some(PathBuf::from("-cache")));
         assert_eq!(dash_serve_opts.tls_cert, Some(PathBuf::from("-cert.pem")));
         assert_eq!(dash_serve_opts.tls_key, Some(PathBuf::from("-key.pem")));
+
+        // v0.7.0 production serve flags & --max-threads parsing + option-shaped value rejection.
+        let prod_serve = parse_args(s(&[
+            "serve",
+            "--pooling",
+            "--pooling-max-instances",
+            "32",
+            "--fuel",
+            "100000",
+            "--epoch-ms=500",
+            "--shutdown-timeout-ms",
+            "5000",
+            "--access-log",
+            "handler.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Serve(prod_opts) = prod_serve else {
+            panic!("expected Serve");
+        };
+        assert!(prod_opts.pooling);
+        assert_eq!(prod_opts.pooling_max_instances, Some(32));
+        assert_eq!(prod_opts.fuel, Some(100_000));
+        assert_eq!(prod_opts.epoch_ms, Some(500));
+        assert_eq!(prod_opts.shutdown_timeout_ms, 5000);
+        assert!(prod_opts.access_log);
+
+        // --pooling-max-instances implies --pooling.
+        let implied_pool =
+            parse_args(s(&["serve", "--pooling-max-instances=16", "handler.wasm"])).unwrap();
+        let ParseAction::Serve(implied_opts) = implied_pool else {
+            panic!("expected Serve");
+        };
+        assert!(implied_opts.pooling);
+        assert_eq!(implied_opts.pooling_max_instances, Some(16));
+        assert_eq!(
+            implied_opts.shutdown_timeout_ms,
+            DEFAULT_SHUTDOWN_TIMEOUT_MS
+        );
+        assert!(!implied_opts.access_log);
+
+        // Reject invalid / zero / option-shaped values for v0.7.0 flags.
+        assert!(parse_args(s(&["serve", "--pooling-max-instances", "0", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--pooling-max-instances=0", "h.wasm"])).is_err());
+        assert!(
+            parse_args(s(&[
+                "serve",
+                "--pooling-max-instances",
+                "--access-log",
+                "h.wasm"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(s(&["serve", "--fuel", "--access-log", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--epoch-ms", "--pooling", "h.wasm"])).is_err());
+        assert!(
+            parse_args(s(&[
+                "serve",
+                "--shutdown-timeout-ms",
+                "--pooling",
+                "h.wasm"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(s(&["serve", "--fuel=", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--epoch-ms=", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--shutdown-timeout-ms=", "h.wasm"])).is_err());
+
+        let threads_run = parse_args(s(&["--max-threads", "8", "app.wasm"])).unwrap();
+        let ParseAction::Run(threads_opts) = threads_run else {
+            panic!("expected Run");
+        };
+        assert_eq!(threads_opts.max_threads, Some(8));
+        assert!(parse_args(s(&["--max-threads", "--spectre", "app.wasm"])).is_err());
+        assert!(parse_args(s(&["--max-threads=", "app.wasm"])).is_err());
     }
 
     #[test]
@@ -1253,6 +1734,12 @@ mod tests {
             }],
             envs: Vec::new(),
             spectre: false,
+            pooling: false,
+            pooling_max_instances: None,
+            fuel: None,
+            epoch_ms: None,
+            shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            access_log: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1276,6 +1763,12 @@ mod tests {
             }],
             envs: Vec::new(),
             spectre: false,
+            pooling: false,
+            pooling_max_instances: None,
+            fuel: None,
+            epoch_ms: None,
+            shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            access_log: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1296,6 +1789,12 @@ mod tests {
             mounts: Vec::new(),
             envs: Vec::new(),
             spectre: false,
+            pooling: false,
+            pooling_max_instances: None,
+            fuel: None,
+            epoch_ms: None,
+            shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            access_log: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,
@@ -1325,6 +1824,12 @@ mod tests {
             mounts: Vec::new(),
             envs: Vec::new(),
             spectre: false,
+            pooling: false,
+            pooling_max_instances: None,
+            fuel: None,
+            epoch_ms: None,
+            shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            access_log: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
             cache_dir: None,

@@ -42,7 +42,7 @@ use crate::async_rt::{
     AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, TimerRegistration,
     register_current_tcp_listener, register_current_tcp_stream,
 };
-use crate::instance::{NativeComponent, NativeComponentInstance};
+use crate::instance::{NativeComponent, NativeComponentInstance, NativeComponentInstancePre};
 use crate::linker::{NativeComponentLinker, NativeHostCallContext, NativeHostFunc};
 use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_net::{WasiNetPolicy, WasiP2Config};
@@ -181,13 +181,40 @@ impl TlsServerConfig {
     }
 }
 
-/// Configuration for [`serve_wasi_http`].
-#[derive(Clone, Debug)]
+/// Per-request observability telemetry emitted via [`HttpServerConfig::on_request`] once an HTTP
+/// request finishes (successfully or with an error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequestMetrics {
+    /// HTTP request method token (e.g., `"GET"`, `"POST"`).
+    pub method: String,
+    /// Request path and optional query string (e.g., `"/hello?name=world"`).
+    pub path: String,
+    /// HTTP status code transmitted for this request (e.g., `200`, `400`, `413`, `500`).
+    pub status: u16,
+    /// End-to-end request processing duration excluding idle Keep-Alive wait time.
+    pub duration: Duration,
+    /// Total HTTP/1.x request wire bytes consumed for this request (headers, body, and trailers).
+    pub bytes_in: u64,
+    /// Total HTTP/1.x response wire bytes written for this request (headers, body, and trailers).
+    pub bytes_out: u64,
+    /// Wire protocol label (e.g., `"HTTP/1.1"` or `"HTTP/1.0"`).
+    pub protocol: &'static str,
+    /// Zero-based index of the HTTP worker thread that processed this request.
+    pub worker_id: usize,
+    /// Optional human-readable error message when request handling or transmission failed.
+    pub error: Option<String>,
+}
+
+/// Callback invoked once per completed or errored HTTP request with its [`HttpRequestMetrics`].
+pub type HttpRequestMetricsCallback = Arc<dyn Fn(&HttpRequestMetrics) + Send + Sync>;
+
+/// Configuration for [`serve_wasi_http`] and [`crate::serve_wasi_p3_http`].
+#[derive(Clone)]
 pub struct HttpServerConfig {
-    /// WASI Preview 2 configuration applied to each request's component instance.
+    /// WASI Preview 2/3 configuration applied to each request's component instance.
     pub wasi_config: WasiP2Config,
-    /// Optional request cap after which [`serve_wasi_http`] returns cleanly (`None` = run until
-    /// `shutdown` is signalled).
+    /// Optional request cap after which the server returns cleanly (`None` = run until `shutdown`
+    /// is signalled).
     pub max_requests: Option<usize>,
     /// Read timeout per incoming HTTP request.
     pub read_timeout: Duration,
@@ -195,7 +222,7 @@ pub struct HttpServerConfig {
     pub write_timeout: Duration,
     /// Optional cooperative shutdown flag polled by the accept loop.
     pub shutdown: Option<Arc<AtomicBool>>,
-    /// Maximum simultaneous active TCP connections handled by [`serve_wasi_http`] (default: `64`).
+    /// Maximum simultaneous active TCP connections handled by the server (default: `64`).
     pub max_concurrent_connections: usize,
     /// Idle timeout between sequential HTTP/1.1 Keep-Alive requests on an open TCP connection
     /// before the server closes the connection cleanly (default: `2s`).
@@ -210,6 +237,50 @@ pub struct HttpServerConfig {
     /// Optional inbound TLS configuration for HTTPS termination (`Some(...)` requires building
     /// `wtime-component-host` with `--features tls`; default: `None` for plain HTTP/1.1).
     pub tls_server: Option<TlsServerConfig>,
+    /// Optional per-request Wasm fuel budget supplied to each request [`Store`] via
+    /// [`Store::set_fuel`]. When `Some(_)`, the [`Engine`] must have `consume_fuel(true)` enabled
+    /// or server startup returns an error immediately before accepting connections.
+    pub max_fuel: Option<u64>,
+    /// Optional per-request epoch preemption deadline. When `Some(_)`, the [`Engine`] must have
+    /// `epoch_interruption(true)` enabled or server startup returns an error immediately; active
+    /// requests exceeding this duration are trapped cleanly without leaking timers or threads.
+    pub epoch_timeout: Option<Duration>,
+    /// Maximum duration to wait for active in-flight HTTP requests and response streams to finish
+    /// draining once [`Self::shutdown`] is signaled before force-closing remaining connections
+    /// (default: `30s`).
+    pub shutdown_timeout: Duration,
+    /// Optional telemetry callback invoked once per completed or errored HTTP request.
+    pub on_request: Option<HttpRequestMetricsCallback>,
+}
+
+impl std::fmt::Debug for HttpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpServerConfig")
+            .field("wasi_config", &self.wasi_config)
+            .field("max_requests", &self.max_requests)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("shutdown", &self.shutdown)
+            .field(
+                "max_concurrent_connections",
+                &self.max_concurrent_connections,
+            )
+            .field("keep_alive_timeout", &self.keep_alive_timeout)
+            .field(
+                "max_requests_per_connection",
+                &self.max_requests_per_connection,
+            )
+            .field("workers", &self.workers)
+            .field("tls_server", &self.tls_server)
+            .field("max_fuel", &self.max_fuel)
+            .field("epoch_timeout", &self.epoch_timeout)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field(
+                "on_request",
+                &self.on_request.as_ref().map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for HttpServerConfig {
@@ -225,6 +296,10 @@ impl Default for HttpServerConfig {
             max_requests_per_connection: 100,
             workers: 1,
             tls_server: None,
+            max_fuel: None,
+            epoch_timeout: None,
+            shutdown_timeout: Duration::from_secs(30),
+            on_request: None,
         }
     }
 }
@@ -378,7 +453,7 @@ fn is_prohibited_trailer_name(name: &str) -> bool {
     )
 }
 
-fn validate_trailer_fields(
+pub(crate) fn validate_trailer_fields(
     trailers: &[(String, Vec<u8>)],
 ) -> std::result::Result<(), HttpErrorCode> {
     for (k, v) in trailers {
@@ -646,7 +721,7 @@ fn parse_header_line(line: &[u8]) -> std::result::Result<(String, Vec<u8>), Http
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BodyFraming {
+pub(crate) enum BodyFraming {
     None,
     ContentLength(usize),
     Chunked,
@@ -739,7 +814,7 @@ fn split_crlf_lines(head_without_term: &[u8]) -> std::result::Result<Vec<&[u8]>,
     Ok(lines)
 }
 
-fn connection_header_tokens(headers: &[(String, Vec<u8>)]) -> (bool, bool) {
+pub(crate) fn connection_header_tokens(headers: &[(String, Vec<u8>)]) -> (bool, bool) {
     let mut has_close = false;
     let mut has_keep_alive = false;
     for (k, v) in headers {
@@ -1847,10 +1922,10 @@ fn header_error_val(code: u32) -> ComponentVal {
     }
 }
 
-const STREAM_BODY_HIGH_WATER: usize = 64 * 1024;
+pub(crate) const STREAM_BODY_HIGH_WATER: usize = 64 * 1024;
 const STREAM_IO_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_STREAM_BLOCKING_WRITE_ZEROES: u64 = 64 * 1024 * 1024;
-const MAX_UNCONSUMED_DRAIN_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_UNCONSUMED_DRAIN_BYTES: usize = 64 * 1024;
 
 /// Host `wasi:io/error@0.2.0` payload produced by streaming HTTP body I/O operations.
 struct HttpIoErrorResource {
@@ -1904,13 +1979,13 @@ struct StreamingIncomingBodyInner {
 
 /// Bounded streaming channel delivering incoming HTTP/1.1 request body chunks & trailers from the
 /// connection socket into the guest's `incoming-body` / `input-stream` / `future-trailers`.
-struct StreamingIncomingBodyState {
+pub(crate) struct StreamingIncomingBodyState {
     inner: Mutex<StreamingIncomingBodyInner>,
     cvar: Condvar,
 }
 
 impl StreamingIncomingBodyState {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(StreamingIncomingBodyInner {
                 buf: VecDeque::new(),
@@ -1928,12 +2003,12 @@ impl StreamingIncomingBodyState {
         })
     }
 
-    fn set_pump_waker(&self, waker: &Waker) {
+    pub(crate) fn set_pump_waker(&self, waker: &Waker) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         store_waker(&mut g.pump_waker, waker);
     }
 
-    fn available_space(&self) -> usize {
+    pub(crate) fn available_space(&self) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.discarding {
             g.pump_backpressured = false;
@@ -1980,7 +2055,7 @@ impl StreamingIncomingBodyState {
         }
     }
 
-    fn finish_eof(&self, trailers: Option<HeaderList>) {
+    pub(crate) fn finish_eof(&self, trailers: Option<HeaderList>) {
         let (r_waker, t_waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.trailers = trailers;
@@ -1997,7 +2072,7 @@ impl StreamingIncomingBodyState {
         }
     }
 
-    fn fail(&self, err: HttpErrorCode) {
+    pub(crate) fn fail(&self, err: HttpErrorCode) {
         let (r_waker, t_waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.error.is_none() {
@@ -2073,7 +2148,10 @@ impl StreamingIncomingBodyState {
     /// - `Ok(Some(bytes))` when bytes were read (possibly empty only when `want == 0` or pending)
     /// - `Ok(None)` when clean EOF reached
     /// - `Err(code)` when wire/limit error occurred
-    fn try_read(&self, want: usize) -> std::result::Result<Option<(Vec<u8>, bool)>, HttpErrorCode> {
+    pub(crate) fn try_read(
+        &self,
+        want: usize,
+    ) -> std::result::Result<Option<(Vec<u8>, bool)>, HttpErrorCode> {
         let (res, pump) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.buf.is_empty() {
@@ -2110,7 +2188,7 @@ impl StreamingIncomingBodyState {
         res
     }
 
-    fn take_trailers(&self) -> TakeTrailersOutcome {
+    pub(crate) fn take_trailers(&self) -> TakeTrailersOutcome {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.eof && g.error.is_none() {
             return TakeTrailersOutcome::Pending;
@@ -2127,7 +2205,7 @@ impl StreamingIncomingBodyState {
     }
 }
 
-enum TakeTrailersOutcome {
+pub(crate) enum TakeTrailersOutcome {
     Pending,
     AlreadyTaken,
     Ready(std::result::Result<Option<HeaderList>, HttpErrorCode>),
@@ -7022,16 +7100,16 @@ fn install_server_streaming_hooks(
 
 #[cfg(feature = "tls")]
 #[derive(Clone)]
-struct SharedTlsServerConfig {
+pub(crate) struct SharedTlsServerConfig {
     inner: Arc<rustls::ServerConfig>,
 }
 
 #[cfg(not(feature = "tls"))]
 #[derive(Clone)]
-struct SharedTlsServerConfig;
+pub(crate) struct SharedTlsServerConfig;
 
 #[cfg(feature = "tls")]
-fn build_tls_server_config(cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
+pub(crate) fn build_tls_server_config(cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
     let mut cert_cursor = io::Cursor::new(cfg.cert_chain_pem.as_slice());
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut cert_cursor) {
@@ -7084,13 +7162,13 @@ fn build_tls_server_config(cfg: &TlsServerConfig) -> Result<SharedTlsServerConfi
 }
 
 #[cfg(not(feature = "tls"))]
-fn build_tls_server_config(_cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
+pub(crate) fn build_tls_server_config(_cfg: &TlsServerConfig) -> Result<SharedTlsServerConfig> {
     Err(component_err(ComponentError::canon(
         "HTTPS server TLS termination requires building wtime-component-host with --features tls",
     )))
 }
 
-fn resolve_worker_count(workers: usize) -> usize {
+pub(crate) fn resolve_worker_count(workers: usize) -> usize {
     if workers == 0 {
         thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
@@ -7118,7 +7196,7 @@ where
     serve_wasi_http_fallible(engine, component, listener, config, || Ok(make_ctx()))
 }
 
-struct SharedServerCoordinator {
+pub(crate) struct SharedServerCoordinator {
     max_requests: Option<usize>,
     handled: AtomicUsize,
     external_shutdown: Option<Arc<AtomicBool>>,
@@ -7130,7 +7208,7 @@ struct SharedServerCoordinator {
 }
 
 impl SharedServerCoordinator {
-    fn new(config: &HttpServerConfig, num_workers: usize) -> Arc<Self> {
+    pub(crate) fn new(config: &HttpServerConfig, num_workers: usize) -> Arc<Self> {
         let mut accept_wakers = Vec::with_capacity(num_workers);
         let mut idle_maps = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -7171,7 +7249,7 @@ impl SharedServerCoordinator {
         self.external_shutdown.is_some()
     }
 
-    fn notify_all_stop(&self) {
+    pub(crate) fn notify_all_stop(&self) {
         self.internal_stop.store(true, Ordering::Release);
         #[cfg(any(windows, test))]
         self.wake_acceptor();
@@ -7260,9 +7338,9 @@ impl SharedServerCoordinator {
     }
 }
 
-struct ServerControl {
+pub(crate) struct ServerControl {
     coordinator: Arc<SharedServerCoordinator>,
-    worker_idx: usize,
+    pub(crate) worker_idx: usize,
     max_concurrent: usize,
     active_connections: Cell<usize>,
     next_idle_waker_id: Cell<u64>,
@@ -7276,7 +7354,7 @@ impl ServerControl {
         Self::for_worker(coordinator, 0, config.max_concurrent_connections.max(1))
     }
 
-    fn for_worker(
+    pub(crate) fn for_worker(
         coordinator: Arc<SharedServerCoordinator>,
         worker_idx: usize,
         max_concurrent: usize,
@@ -7296,17 +7374,17 @@ impl ServerControl {
         self.coordinator.external_shutdown.is_some()
     }
 
-    fn is_shutdown(&self) -> bool {
+    pub(crate) fn is_shutdown(&self) -> bool {
         self.coordinator.is_shutdown()
     }
 
-    fn should_stop_accepting(&self) -> bool {
+    pub(crate) fn should_stop_accepting(&self) -> bool {
         self.coordinator.should_stop_accepting()
     }
 
     /// Atomically attempts to claim one global request slot toward `max_requests`.
     /// Returns `(claimed, reached_cap_now)`.
-    fn try_claim_request(&self) -> (bool, bool) {
+    pub(crate) fn try_claim_request(&self) -> (bool, bool) {
         if let Some(max) = self.coordinator.max_requests {
             loop {
                 let cur = self.coordinator.handled.load(Ordering::Acquire);
@@ -7333,7 +7411,7 @@ impl ServerControl {
         }
     }
 
-    fn notify_stop(&self) {
+    pub(crate) fn notify_stop(&self) {
         self.coordinator.notify_all_stop();
     }
 
@@ -7385,7 +7463,7 @@ impl ServerControl {
 }
 
 #[cfg(any(windows, test))]
-struct WorkerStreamQueue {
+pub(crate) struct WorkerStreamQueue {
     queue: Mutex<VecDeque<TcpStream>>,
     in_flight: AtomicUsize,
     max_conns: usize,
@@ -7425,7 +7503,7 @@ impl WorkerStreamQueue {
     }
 }
 
-enum WorkerAcceptSource {
+pub(crate) enum WorkerAcceptSource {
     Listener(TcpListener),
     #[cfg(any(windows, test))]
     Channel(Arc<WorkerStreamQueue>),
@@ -7441,14 +7519,14 @@ impl WorkerAcceptSource {
     }
 }
 
-struct ActiveConnGuard {
+pub(crate) struct ActiveConnGuard {
     ctrl: Rc<ServerControl>,
     #[cfg(any(windows, test))]
     channel_queue: Option<Arc<WorkerStreamQueue>>,
 }
 
 impl ActiveConnGuard {
-    fn new(ctrl: Rc<ServerControl>, source: &WorkerAcceptSource) -> Self {
+    pub(crate) fn new(ctrl: Rc<ServerControl>, source: &WorkerAcceptSource) -> Self {
         ctrl.active_connections
             .set(ctrl.active_connections.get().saturating_add(1));
         #[cfg(not(any(windows, test)))]
@@ -7475,11 +7553,11 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-struct AsyncAcceptFuture<'a> {
-    source: &'a WorkerAcceptSource,
-    ctrl: &'a Rc<ServerControl>,
-    io_guard: Option<ReactorIoGuard>,
-    timer: TimerRegistration,
+pub(crate) struct AsyncAcceptFuture<'a> {
+    pub(crate) source: &'a WorkerAcceptSource,
+    pub(crate) ctrl: &'a Rc<ServerControl>,
+    pub(crate) io_guard: Option<ReactorIoGuard>,
+    pub(crate) timer: TimerRegistration,
 }
 
 impl Drop for AsyncAcceptFuture<'_> {
@@ -7720,19 +7798,215 @@ impl Future for DedicatedAcceptorFuture<'_> {
     }
 }
 
-struct AsyncDrainConnectionsFuture<'a> {
-    ctrl: &'a Rc<ServerControl>,
+pub(crate) struct AsyncDrainConnectionsFuture<'a> {
+    pub(crate) ctrl: &'a Rc<ServerControl>,
+    pub(crate) deadline: Instant,
+    pub(crate) timer: TimerRegistration,
+}
+
+impl Drop for AsyncDrainConnectionsFuture<'_> {
+    fn drop(&mut self) {
+        self.timer.cancel();
+        self.ctrl.clear_accept_waker();
+    }
 }
 
 impl Future for AsyncDrainConnectionsFuture<'_> {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if self.ctrl.active_connections.get() == 0 {
+            self.timer.cancel();
+            self.ctrl.clear_accept_waker();
+            return Poll::Ready(());
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            self.timer.cancel();
+            self.ctrl.clear_accept_waker();
             return Poll::Ready(());
         }
         self.ctrl.set_accept_waker(cx.waker());
+        if self.ctrl.active_connections.get() == 0 {
+            self.timer.cancel();
+            self.ctrl.clear_accept_waker();
+            return Poll::Ready(());
+        }
+        let deadline = self.deadline;
+        self.timer.arm(cx, deadline);
         Poll::Pending
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared Server Validation, Epoch Ticker & Telemetry Helpers
+// -----------------------------------------------------------------------------
+
+pub(crate) fn validate_server_config_on_engine(
+    engine: &Engine,
+    config: &HttpServerConfig,
+) -> Result<()> {
+    if let Some(fuel) = config.max_fuel {
+        let mut probe = Store::try_new(engine, ()).map_err(|e| {
+            component_err(ComponentError::canon(format!(
+                "failed to validate fuel configuration on Engine: {e}"
+            )))
+        })?;
+        probe.set_fuel(fuel).map_err(|_| {
+            component_err(ComponentError::canon(
+                "HttpServerConfig::max_fuel requires Config::consume_fuel(true) on the Engine",
+            ))
+        })?;
+    }
+    if config.epoch_timeout.is_some() && !engine.get_epoch_interruption() {
+        return Err(component_err(ComponentError::canon(
+            "HttpServerConfig::epoch_timeout requires Config::epoch_interruption(true) on the Engine",
+        )));
+    }
+    Ok(())
+}
+
+struct EpochTickerState {
+    active_requests: usize,
+    stop: bool,
+}
+
+/// Shared single-thread epoch ticker driving per-request [`HttpServerConfig::epoch_timeout`]
+/// deadlines across all HTTP workers without spawning per-request threads or leaking timers.
+/// Sleeps on a [`Condvar`] with zero CPU usage whenever no requests are active.
+pub(crate) struct ServerEpochTicker {
+    state: Arc<(Mutex<EpochTickerState>, Condvar)>,
+    ticks_per_request: u64,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// RAII guard activating [`ServerEpochTicker`] for the duration of a single HTTP request.
+pub(crate) struct EpochRequestGuard {
+    state: Arc<(Mutex<EpochTickerState>, Condvar)>,
+}
+
+impl Drop for EpochRequestGuard {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_requests = st.active_requests.saturating_sub(1);
+    }
+}
+
+impl ServerEpochTicker {
+    pub(crate) fn start(engine: &Engine, timeout: Duration) -> Result<Self> {
+        let tick = (timeout / 10).clamp(Duration::from_millis(1), Duration::from_millis(10));
+        let ticks_per_request = if timeout.is_zero() {
+            0
+        } else {
+            let ceil_ticks = timeout.as_nanos().div_ceil(tick.as_nanos().max(1)).max(1);
+            u64::try_from(ceil_ticks)
+                .unwrap_or(u64::MAX - 1)
+                .saturating_add(1)
+        };
+        let state = Arc::new((
+            Mutex::new(EpochTickerState {
+                active_requests: 0,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let worker_engine = engine.clone();
+        let handle = thread::Builder::new()
+            .name("wtime-http-epoch-ticker".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let should_tick = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.stop && st.active_requests == 0 {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        let (next_st, _) = cvar
+                            .wait_timeout(st, tick)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if next_st.stop {
+                            return;
+                        }
+                        next_st.active_requests > 0
+                    };
+                    if should_tick {
+                        worker_engine.increment_epoch();
+                    }
+                }
+            })
+            .map_err(|e| {
+                component_err(ComponentError::canon(format!(
+                    "failed to spawn HTTP server epoch ticker thread: {e}"
+                )))
+            })?;
+        Ok(Self {
+            state,
+            ticks_per_request,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn arm_store<T>(&self, store: &mut Store<T>) -> EpochRequestGuard {
+        store.set_epoch_deadline(self.ticks_per_request);
+        let (lock, cvar) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_requests = st.active_requests.saturating_add(1);
+            if st.active_requests == 1 {
+                cvar.notify_all();
+            }
+        }
+        EpochRequestGuard {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for ServerEpochTicker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_request_metrics(
+    config: &HttpServerConfig,
+    method: String,
+    path: String,
+    status: u16,
+    started_at: Instant,
+    bytes_in: u64,
+    bytes_out: u64,
+    is_http_1_0: bool,
+    worker_id: usize,
+    error: Option<String>,
+) {
+    if let Some(cb) = &config.on_request {
+        let metrics = HttpRequestMetrics {
+            method,
+            path,
+            status,
+            duration: started_at.elapsed(),
+            bytes_in,
+            bytes_out,
+            protocol: if is_http_1_0 { "HTTP/1.0" } else { "HTTP/1.1" },
+            worker_id,
+            error,
+        };
+        cb(&metrics);
     }
 }
 
@@ -8324,42 +8598,47 @@ impl Future for AsyncWriteAllFuture<'_> {
     }
 }
 
-struct ParsedRequestHead {
-    method: String,
-    scheme: String,
-    authority: String,
-    path_with_query: String,
-    headers: HeaderList,
-    framing: BodyFraming,
-    client_keep_alive: bool,
-    is_http_1_0: bool,
-    read_deadline: Instant,
+pub(crate) struct ParsedRequestHead {
+    pub(crate) method: String,
+    pub(crate) scheme: String,
+    pub(crate) authority: String,
+    pub(crate) path_with_query: String,
+    pub(crate) headers: HeaderList,
+    pub(crate) framing: BodyFraming,
+    pub(crate) client_keep_alive: bool,
+    pub(crate) is_http_1_0: bool,
+    pub(crate) read_deadline: Instant,
+    pub(crate) started_at: Instant,
 }
 
-enum ReadRequestHeadOutcome {
+pub(crate) enum ReadRequestHeadOutcome {
     ClosedCleanly,
     Head(ParsedRequestHead),
-    Malformed(Option<String>),
-    ExpectationFailed(String),
+    Malformed(Option<String>, Instant),
+    ExpectationFailed(String, Instant),
 }
 
-struct AsyncServerConn {
+pub(crate) struct AsyncServerConn {
     transport: ServerTransport,
     buf: Vec<u8>,
     pos: usize,
+    bytes_consumed: u64,
+    bytes_written: u64,
 }
 
 impl AsyncServerConn {
-    fn new_plain(stream: TcpStream) -> Self {
+    pub(crate) fn new_plain(stream: TcpStream) -> Self {
         Self {
             transport: ServerTransport::Plain(stream),
             buf: Vec::new(),
             pos: 0,
+            bytes_consumed: 0,
+            bytes_written: 0,
         }
     }
 
     #[cfg(feature = "tls")]
-    fn new_tls(stream: TcpStream, tls_cfg: &SharedTlsServerConfig) -> io::Result<Self> {
+    pub(crate) fn new_tls(stream: TcpStream, tls_cfg: &SharedTlsServerConfig) -> io::Result<Self> {
         let conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg.inner))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Self {
@@ -8370,6 +8649,8 @@ impl AsyncServerConn {
             },
             buf: Vec::new(),
             pos: 0,
+            bytes_consumed: 0,
+            bytes_written: 0,
         })
     }
 
@@ -8377,12 +8658,21 @@ impl AsyncServerConn {
         self.transport.is_tls()
     }
 
-    fn available(&self) -> &[u8] {
+    pub(crate) fn bytes_consumed(&self) -> u64 {
+        self.bytes_consumed
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub(crate) fn available(&self) -> &[u8] {
         &self.buf[self.pos..]
     }
 
     fn consume(&mut self, n: usize) {
         self.pos += n;
+        self.bytes_consumed = self.bytes_consumed.saturating_add(n as u64);
         if self.pos >= self.buf.len() {
             self.buf.clear();
             self.pos = 0;
@@ -8396,7 +8686,7 @@ impl AsyncServerConn {
         }
     }
 
-    fn register_reactor(
+    pub(crate) fn register_reactor(
         &self,
         interest: ReactorInterest,
         cx: &Context<'_>,
@@ -8410,16 +8700,18 @@ impl AsyncServerConn {
             .try_read_plaintext_nonblocking(&mut self.buf, max_extra)
     }
 
-    fn try_write_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.transport.try_write_plaintext_nonblocking(data)
+    pub(crate) fn try_write_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.transport.try_write_plaintext_nonblocking(data)?;
+        self.bytes_written = self.bytes_written.saturating_add(n as u64);
+        Ok(n)
     }
 
-    fn try_flush_nonblocking(&mut self) -> io::Result<bool> {
+    pub(crate) fn try_flush_nonblocking(&mut self) -> io::Result<bool> {
         self.transport.try_flush_nonblocking()
     }
 
     #[cfg(feature = "tls")]
-    async fn handshake_tls(
+    pub(crate) async fn handshake_tls(
         &mut self,
         timeout: Duration,
         ctrl: &Rc<ServerControl>,
@@ -8447,7 +8739,7 @@ impl AsyncServerConn {
         .await;
     }
 
-    async fn graceful_close(&mut self, timeout: Duration) {
+    pub(crate) async fn graceful_close(&mut self, timeout: Duration) {
         #[cfg(feature = "tls")]
         if self.is_tls() {
             self.shutdown_tls(timeout).await;
@@ -8493,16 +8785,19 @@ impl AsyncServerConn {
         .await
     }
 
-    async fn write_all(&mut self, data: &[u8], timeout: Duration) -> io::Result<()> {
-        AsyncWriteAllFuture {
+    pub(crate) async fn write_all(&mut self, data: &[u8], timeout: Duration) -> io::Result<()> {
+        let mut fut = AsyncWriteAllFuture {
             transport: &mut self.transport,
             data,
             written: 0,
             deadline: Instant::now() + timeout,
             io_guard: None,
             timer: TimerRegistration::new(),
-        }
-        .await
+        };
+        let res = (&mut fut).await;
+        let written = fut.written as u64;
+        self.bytes_written = self.bytes_written.saturating_add(written);
+        res
     }
 
     async fn read_head(
@@ -8539,7 +8834,7 @@ impl AsyncServerConn {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn read_next_request_head(
+    pub(crate) async fn read_next_request_head(
         &mut self,
         is_keep_alive_wait: bool,
         idle_timeout: Duration,
@@ -8550,7 +8845,7 @@ impl AsyncServerConn {
         max_body_bytes: usize,
         ctrl: &Rc<ServerControl>,
     ) -> ReadRequestHeadOutcome {
-        let request_deadline = if self.available().is_empty() {
+        let (started_at, request_deadline) = if self.available().is_empty() {
             if is_keep_alive_wait {
                 match self
                     .fill_more(
@@ -8561,48 +8856,52 @@ impl AsyncServerConn {
                     .await
                 {
                     Ok(0) | Err(_) => return ReadRequestHeadOutcome::ClosedCleanly,
-                    Ok(_) => Instant::now() + read_timeout,
+                    Ok(_) => {
+                        let now = Instant::now();
+                        (now, now + read_timeout)
+                    }
                 }
             } else {
                 let dl = Instant::now() + read_timeout;
                 match self.fill_more(max_header_bytes + 4, dl, Some(ctrl)).await {
                     Ok(0) | Err(_) => return ReadRequestHeadOutcome::ClosedCleanly,
-                    Ok(_) => dl,
+                    Ok(_) => (Instant::now(), dl),
                 }
             }
         } else {
-            Instant::now() + read_timeout
+            let now = Instant::now();
+            (now, now + read_timeout)
         };
 
         let Ok(head) = self.read_head(max_header_bytes, request_deadline).await else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let head_body = &head[..head.len() - 4];
         let Ok(lines) = split_crlf_lines(head_body) else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let Some((&req_line, header_lines)) = lines.split_first() else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let Ok(req_str) = std::str::from_utf8(req_line) else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let mut parts = req_str.split(' ');
         let Some(method) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let Some(target) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         let Some(version) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         };
         if parts.next().is_some()
             || !is_valid_http_header_name(method)
             || !is_valid_request_target(target)
             || (version != "HTTP/1.1" && version != "HTTP/1.0")
         {
-            return ReadRequestHeadOutcome::Malformed(None);
+            return ReadRequestHeadOutcome::Malformed(None, started_at);
         }
         let parsed_method = Some(method.to_owned());
         let is_http_1_0 = version == "HTTP/1.0";
@@ -8610,7 +8909,7 @@ impl AsyncServerConn {
         let Ok((headers, framing)) =
             parse_headers_and_framing(header_lines, max_headers, max_header_bytes)
         else {
-            return ReadRequestHeadOutcome::Malformed(parsed_method);
+            return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
         };
 
         let default_port = if self.is_tls() { 443u16 } else { 80u16 };
@@ -8618,20 +8917,20 @@ impl AsyncServerConn {
         let mut host_iter = headers.iter().filter(|(k, _)| k == "host");
         let first_host = host_iter.next();
         if host_iter.next().is_some() {
-            return ReadRequestHeadOutcome::Malformed(parsed_method);
+            return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
         }
         let authority = match first_host {
             Some((_, raw_val)) => {
                 let Ok(host_str) = std::str::from_utf8(raw_val) else {
-                    return ReadRequestHeadOutcome::Malformed(parsed_method);
+                    return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
                 };
                 if parse_authority(host_str, default_port).is_err() {
-                    return ReadRequestHeadOutcome::Malformed(parsed_method);
+                    return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
                 }
                 host_str.to_owned()
             }
             None if version == "HTTP/1.1" => {
-                return ReadRequestHeadOutcome::Malformed(parsed_method);
+                return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
             }
             None => "localhost".to_owned(),
         };
@@ -8640,7 +8939,7 @@ impl AsyncServerConn {
         if let BodyFraming::ContentLength(len) = framing
             && len > max_body_bytes
         {
-            return ReadRequestHeadOutcome::Malformed(parsed_method);
+            return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
         }
 
         // RFC 9110 §10.1.1: Handle `Expect: 100-continue` on HTTP/1.1 requests after header and
@@ -8650,7 +8949,7 @@ impl AsyncServerConn {
         for (k, v) in &headers {
             if k == "expect" {
                 let Ok(s) = std::str::from_utf8(v) else {
-                    return ReadRequestHeadOutcome::Malformed(parsed_method);
+                    return ReadRequestHeadOutcome::Malformed(parsed_method, started_at);
                 };
                 for token in s.split(',') {
                     let tok = token.trim();
@@ -8666,7 +8965,7 @@ impl AsyncServerConn {
             }
         }
         if has_unsupported_expect {
-            return ReadRequestHeadOutcome::ExpectationFailed(method.to_owned());
+            return ReadRequestHeadOutcome::ExpectationFailed(method.to_owned(), started_at);
         }
         if version == "HTTP/1.1" && expects_100_continue {
             let body_expected = matches!(framing, BodyFraming::Chunked)
@@ -8698,6 +8997,7 @@ impl AsyncServerConn {
             client_keep_alive,
             is_http_1_0,
             read_deadline: request_deadline,
+            started_at,
         })
     }
 }
@@ -8706,14 +9006,14 @@ impl AsyncServerConn {
 // Incremental Bidirectional Request/Response Pump (`DriveExchangeFuture`)
 // -----------------------------------------------------------------------------
 
-enum ChunkedDecodePhase {
+pub(crate) enum ChunkedDecodePhase {
     SizeLine,
     Data { remaining: usize },
     DataCrlf,
     TrailerLine,
 }
 
-enum IncomingBodyDecoder {
+pub(crate) enum IncomingBodyDecoder {
     Done,
     FixedLength {
         remaining: usize,
@@ -8729,7 +9029,7 @@ enum IncomingBodyDecoder {
     },
 }
 
-enum IncomingPumpStep {
+pub(crate) enum IncomingPumpStep {
     Progress,
     Backpressured,
     WouldBlock { want_read: bool, want_write: bool },
@@ -8737,7 +9037,7 @@ enum IncomingPumpStep {
 }
 
 impl IncomingBodyDecoder {
-    fn from_framing(
+    pub(crate) fn from_framing(
         framing: BodyFraming,
         max_body_bytes: usize,
         max_headers: usize,
@@ -8758,14 +9058,14 @@ impl IncomingBodyDecoder {
         }
     }
 
-    fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         matches!(self, Self::Done)
     }
 
     /// Advances incoming body decoding non-blockingly. When `sink` is `Some`, decoded bytes are
     /// pushed into the guest's bounded channel (applying backpressure at `STREAM_BODY_HIGH_WATER`);
     /// when `sink` is `None`, decoded bytes are discarded (used for Keep-Alive draining).
-    fn step(
+    pub(crate) fn step(
         &mut self,
         conn: &mut AsyncServerConn,
         sink: Option<&StreamingIncomingBodyState>,
@@ -9099,7 +9399,7 @@ impl IncomingBodyDecoder {
 
     /// Best-effort non-blocking drain of already-arrived small unread request body bytes (used
     /// when a handler completes a buffered response without consuming the incoming body).
-    fn drain_available_nonblocking(
+    pub(crate) fn drain_available_nonblocking(
         &mut self,
         conn: &mut AsyncServerConn,
         mut max_bytes: usize,
@@ -9116,13 +9416,13 @@ impl IncomingBodyDecoder {
     }
 }
 
-struct AsyncDrainIncomingBodyFuture<'a> {
-    conn: &'a mut AsyncServerConn,
-    decoder: &'a mut IncomingBodyDecoder,
-    remaining_budget: usize,
-    deadline: Instant,
-    io_guard: Option<ReactorIoGuard>,
-    timer: TimerRegistration,
+pub(crate) struct AsyncDrainIncomingBodyFuture<'a> {
+    pub(crate) conn: &'a mut AsyncServerConn,
+    pub(crate) decoder: &'a mut IncomingBodyDecoder,
+    pub(crate) remaining_budget: usize,
+    pub(crate) deadline: Instant,
+    pub(crate) io_guard: Option<ReactorIoGuard>,
+    pub(crate) timer: TimerRegistration,
 }
 
 impl Future for AsyncDrainIncomingBodyFuture<'_> {
@@ -9173,14 +9473,14 @@ impl Future for AsyncDrainIncomingBodyFuture<'_> {
     }
 }
 
-enum StreamingResponseMode {
+pub(crate) enum StreamingResponseMode {
     Chunked,
     FixedLength { expected_len: usize },
     RawCloseDelimited,
     NoBody,
 }
 
-fn serialize_streaming_response_head(
+pub(crate) fn serialize_streaming_response_head(
     request_method: &str,
     status: u16,
     headers: &[(String, Vec<u8>)],
@@ -9268,7 +9568,7 @@ fn serialize_streaming_response_head(
     Ok((out, mode, effective_keep_alive))
 }
 
-fn serialize_error_response(request_method: &str, status: u16, msg: &str) -> Vec<u8> {
+pub(crate) fn serialize_error_response(request_method: &str, status: u16, msg: &str) -> Vec<u8> {
     let resp = HttpResponse {
         status,
         headers: vec![("content-type".into(), b"text/plain".to_vec())],
@@ -9323,10 +9623,12 @@ enum OutgoingPumpStep {
 struct ExchangeOutcome {
     keep_alive: bool,
     write_failed: bool,
+    status: u16,
+    error: Option<String>,
     remaining_decoder: IncomingBodyDecoder,
 }
 
-fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+pub(crate) fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
@@ -9350,6 +9652,8 @@ struct DriveExchangeFuture<'a> {
     req_method: String,
     is_http_1_0: bool,
     write_timeout: Duration,
+    response_status: u16,
+    response_error: Option<String>,
     io_guard: Option<ReactorIoGuard>,
     timer: TimerRegistration,
 }
@@ -9391,6 +9695,8 @@ impl DriveExchangeFuture<'_> {
                 resp.stream_out.fail_closed(msg);
             }
             self.keep_alive = false;
+            self.response_status = status;
+            self.response_error = Some(msg.to_owned());
             self.out_state = OutgoingPumpState::BufferedWrite {
                 wire: serialize_error_response(&self.req_method, status, msg),
                 written: 0,
@@ -9406,6 +9712,8 @@ impl DriveExchangeFuture<'_> {
                 Some(Err(e)) => format!("component error: {e}"),
                 _ => "component error: component incoming-handler::handle returned without setting response-outparam".to_owned(),
             };
+            self.response_status = 500;
+            self.response_error = Some(msg.clone());
             self.out_state = OutgoingPumpState::BufferedWrite {
                 wire: serialize_error_response(&self.req_method, 500, &msg),
                 written: 0,
@@ -9418,12 +9726,11 @@ impl DriveExchangeFuture<'_> {
             Ok(r) => r,
             Err(err_msg) => {
                 self.keep_alive = false;
+                let msg = format!("component error: {err_msg}");
+                self.response_status = 500;
+                self.response_error = Some(msg.clone());
                 self.out_state = OutgoingPumpState::BufferedWrite {
-                    wire: serialize_error_response(
-                        &self.req_method,
-                        500,
-                        &format!("component error: {err_msg}"),
-                    ),
+                    wire: serialize_error_response(&self.req_method, 500, &msg),
                     written: 0,
                     write_deadline: Instant::now() + self.write_timeout,
                 };
@@ -9439,6 +9746,8 @@ impl DriveExchangeFuture<'_> {
                 "invalid informational/final HTTP response status: {}",
                 resp.status
             );
+            self.response_status = 500;
+            self.response_error = Some(msg.clone());
             self.out_state = OutgoingPumpState::BufferedWrite {
                 wire: serialize_error_response(&self.req_method, 500, &msg),
                 written: 0,
@@ -9456,6 +9765,8 @@ impl DriveExchangeFuture<'_> {
                 Some(Err(e)) => format!("component error: {e}"),
                 _ => "component error: outgoing-body dropped or handler returned without calling outgoing-body.finish".to_owned(),
             };
+            self.response_status = 500;
+            self.response_error = Some(msg.clone());
             self.out_state = OutgoingPumpState::BufferedWrite {
                 wire: serialize_error_response(&self.req_method, 500, &msg),
                 written: 0,
@@ -9508,6 +9819,7 @@ impl DriveExchangeFuture<'_> {
                 self.is_http_1_0,
             ) {
                 Ok(wire) => {
+                    self.response_status = http_resp.status;
                     self.out_state = OutgoingPumpState::BufferedWrite {
                         wire,
                         written: 0,
@@ -9516,6 +9828,8 @@ impl DriveExchangeFuture<'_> {
                 }
                 Err(_) => {
                     self.keep_alive = false;
+                    self.response_status = 500;
+                    self.response_error = Some("invalid HTTP response headers".to_owned());
                     self.out_state = OutgoingPumpState::BufferedWrite {
                         wire: serialize_error_response(
                             &self.req_method,
@@ -9537,6 +9851,7 @@ impl DriveExchangeFuture<'_> {
             && resp.status != 304
             && !Self::has_explicit_valid_content_length(&resp.headers)
         {
+            self.response_status = resp.status;
             self.out_state = OutgoingPumpState::CountingHead {
                 status: resp.status,
                 headers: resp.headers,
@@ -9559,6 +9874,7 @@ impl DriveExchangeFuture<'_> {
                     resp.stream_out.set_committed_fixed_length();
                 }
                 self.keep_alive = effective_keep_alive;
+                self.response_status = resp.status;
                 let wire_buf: VecDeque<u8> = head_wire.into();
                 self.out_state = OutgoingPumpState::Streaming {
                     mode,
@@ -9573,6 +9889,8 @@ impl DriveExchangeFuture<'_> {
                 resp.stream_out
                     .fail_closed("invalid HTTP streaming response headers");
                 self.keep_alive = false;
+                self.response_status = 500;
+                self.response_error = Some("invalid HTTP response headers".to_owned());
                 self.out_state = OutgoingPumpState::BufferedWrite {
                     wire: serialize_error_response(
                         &self.req_method,
@@ -9600,6 +9918,8 @@ impl DriveExchangeFuture<'_> {
                 if let Some((err_status, err_msg)) = incoming_err {
                     stream_out.fail_closed(err_msg);
                     self.keep_alive = false;
+                    self.response_status = err_status;
+                    self.response_error = Some(err_msg.to_owned());
                     self.out_state = OutgoingPumpState::BufferedWrite {
                         wire: serialize_error_response(&self.req_method, err_status, err_msg),
                         written: 0,
@@ -9622,6 +9942,8 @@ impl DriveExchangeFuture<'_> {
                             Some(Err(e)) => format!("component error: {e}"),
                             _ => "component error: outgoing-body dropped or handler returned without calling outgoing-body.finish".to_owned(),
                         };
+                        self.response_status = 500;
+                        self.response_error = Some(msg.clone());
                         self.out_state = OutgoingPumpState::BufferedWrite {
                             wire: serialize_error_response(&self.req_method, 500, &msg),
                             written: 0,
@@ -9629,31 +9951,39 @@ impl DriveExchangeFuture<'_> {
                         };
                         return OutgoingPumpStep::Progress;
                     }
+                    let resp_status = *status;
                     let mut final_headers = std::mem::take(headers);
                     final_headers.push((
                         "content-length".into(),
                         counted_bytes.to_string().into_bytes(),
                     ));
                     let http_resp = HttpResponse {
-                        status: *status,
+                        status: resp_status,
                         headers: final_headers,
                         body: Vec::new(),
                     };
-                    let wire = serialize_http1_response_with_options(
+                    let wire = match serialize_http1_response_with_options(
                         &self.req_method,
                         &http_resp,
                         None,
                         self.keep_alive,
                         self.is_http_1_0,
-                    )
-                    .unwrap_or_else(|_| {
-                        self.keep_alive = false;
-                        serialize_error_response(
-                            &self.req_method,
-                            500,
-                            "invalid HTTP response headers",
-                        )
-                    });
+                    ) {
+                        Ok(w) => {
+                            self.response_status = resp_status;
+                            w
+                        }
+                        Err(_) => {
+                            self.keep_alive = false;
+                            self.response_status = 500;
+                            self.response_error = Some("invalid HTTP response headers".to_owned());
+                            serialize_error_response(
+                                &self.req_method,
+                                500,
+                                "invalid HTTP response headers",
+                            )
+                        }
+                    };
                     self.out_state = OutgoingPumpState::BufferedWrite {
                         wire,
                         written: 0,
@@ -10013,9 +10343,20 @@ impl Future for DriveExchangeFuture<'_> {
                     this.out_state,
                     OutgoingPumpState::Finished { write_failed: true }
                 );
+                let mut error = this.response_error.take();
+                if error.is_none()
+                    && let Some(Err(ref e)) = this.guest_result
+                {
+                    error = Some(e.to_string());
+                }
+                if error.is_none() && write_failed {
+                    error = Some("HTTP response transmission failed".to_owned());
+                }
                 return Poll::Ready(ExchangeOutcome {
                     keep_alive: this.keep_alive && !write_failed,
                     write_failed,
+                    status: this.response_status,
+                    error,
                     remaining_decoder: std::mem::replace(
                         &mut this.incoming_decoder,
                         IncomingBodyDecoder::Done,
@@ -10071,18 +10412,41 @@ impl Future for DriveExchangeFuture<'_> {
     }
 }
 
-/// Fallible variant of [`serve_wasi_http`] whose `make_ctx` closure may return `Err` (for example,
-/// when reopening configured `--dir`/`--ro-dir` preopens fails); failed context creation responds
-/// with HTTP `500` instead of silently invoking the component with missing capabilities.
-pub fn serve_wasi_http_fallible<F>(
+fn prelink_p2_http_component(
     engine: &Engine,
     component: &NativeComponent,
+    config: &HttpServerConfig,
+) -> Result<NativeComponentInstancePre<WasiHostCtx>> {
+    let mut linker: NativeComponentLinker<WasiHostCtx> = NativeComponentLinker::new(engine);
+    let wasi_cfg = config.wasi_config.clone().with_async_io(true);
+    let io_types = add_wasi_p2_with_config_async_to_linker(&mut linker, wasi_cfg, |ctx| ctx)?;
+    install_server_streaming_hooks(&mut linker, io_types)?;
+    linker.instantiate_pre(component)
+}
+
+/// Shared multi-worker HTTP/HTTPS server orchestration used by both WASI Preview 2
+/// ([`serve_wasi_http_fallible`]) and WASI Preview 3 ([`crate::serve_wasi_p3_http_fallible`]).
+///
+/// Validates engine fuel/epoch settings and TLS credentials upfront, manages the shared
+/// [`ServerEpochTicker`] when `config.epoch_timeout` is configured, and dispatches accepted
+/// connections across `1` or `N` worker threads (using a single-listener `OsReactor` acceptor on
+/// Windows so Winsock never shares duplicated listening sockets across `WSAPoll` reactors).
+pub(crate) fn run_http_server_workers<W>(
+    engine: &Engine,
     listener: TcpListener,
-    config: HttpServerConfig,
-    make_ctx: F,
+    config: &HttpServerConfig,
+    worker_fn: W,
 ) -> Result<()>
 where
-    F: Fn() -> Result<WasiHostCtx> + Sync,
+    W: Fn(
+            usize,
+            WorkerAcceptSource,
+            Option<&SharedTlsServerConfig>,
+            Arc<SharedServerCoordinator>,
+            usize,
+            Option<&ServerEpochTicker>,
+        ) -> Result<()>
+        + Sync,
 {
     let tls_cfg = match &config.tls_server {
         Some(tls) => Some(build_tls_server_config(tls)?),
@@ -10095,38 +10459,38 @@ where
         )))
     })?;
 
+    let epoch_ticker = match config.epoch_timeout {
+        Some(timeout) => Some(ServerEpochTicker::start(engine, timeout)?),
+        None => None,
+    };
+
     let total_max_conns = config.max_concurrent_connections.max(1);
     let requested_workers = resolve_worker_count(config.workers);
     let effective_workers = requested_workers.min(total_max_conns).max(1);
 
-    let coordinator = SharedServerCoordinator::new(&config, effective_workers);
+    let coordinator = SharedServerCoordinator::new(config, effective_workers);
 
     if effective_workers == 1 {
-        return run_http_worker(
+        return worker_fn(
             0,
-            engine,
-            component,
             WorkerAcceptSource::Listener(listener),
-            &config,
             tls_cfg.as_ref(),
-            &make_ctx,
             coordinator,
             total_max_conns,
+            epoch_ticker.as_ref(),
         );
     }
 
     #[cfg(windows)]
     {
-        serve_wasi_http_with_dedicated_acceptor(
-            engine,
-            component,
+        run_workers_with_dedicated_acceptor(
             listener,
-            &config,
             tls_cfg.as_ref(),
-            &make_ctx,
             coordinator,
             effective_workers,
             total_max_conns,
+            epoch_ticker.as_ref(),
+            &worker_fn,
         )
     }
 
@@ -10151,9 +10515,9 @@ where
 
         let base_conns = total_max_conns / effective_workers;
         let extra_conns = total_max_conns % effective_workers;
-        let config_ref = &config;
         let tls_ref = tls_cfg.as_ref();
-        let make_ctx_ref = &make_ctx;
+        let ticker_ref = epoch_ticker.as_ref();
+        let worker_fn_ref = &worker_fn;
 
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(effective_workers - 1);
@@ -10166,16 +10530,13 @@ where
                     .name(format!("wtime-http-worker-{worker_idx}"))
                     .spawn_scoped(scope, move || {
                         let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
-                        let res = run_http_worker(
+                        let res = worker_fn_ref(
                             worker_idx,
-                            engine,
-                            component,
                             WorkerAcceptSource::Listener(worker_listener),
-                            config_ref,
                             tls_ref,
-                            make_ctx_ref,
                             Arc::clone(&worker_coord),
                             worker_max_conns,
+                            ticker_ref,
                         );
                         if res.is_ok() {
                             unwind_guard.disarm();
@@ -10197,16 +10558,13 @@ where
             if first_err.is_none() {
                 let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
                 let mut worker0_unwind_guard = StopOnUnwindGuard::new(Arc::clone(&coordinator));
-                let worker0_res = run_http_worker(
+                let worker0_res = worker_fn_ref(
                     0,
-                    engine,
-                    component,
                     WorkerAcceptSource::Listener(listener),
-                    config_ref,
                     tls_ref,
-                    make_ctx_ref,
                     Arc::clone(&coordinator),
                     worker0_max_conns,
+                    ticker_ref,
                 );
                 if worker0_res.is_ok() {
                     worker0_unwind_guard.disarm();
@@ -10245,6 +10603,53 @@ where
     }
 }
 
+/// Fallible variant of [`serve_wasi_http`] whose `make_ctx` closure may return `Err` (for example,
+/// when reopening configured `--dir`/`--ro-dir` preopens fails); failed context creation responds
+/// with HTTP `500` instead of silently invoking the component with missing capabilities.
+pub fn serve_wasi_http_fallible<F>(
+    engine: &Engine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: HttpServerConfig,
+    make_ctx: F,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx> + Sync,
+{
+    validate_server_config_on_engine(engine, &config)?;
+    // Pre-link worker 0's template upfront so mismatched component imports fail fast before
+    // binding workers or accepting any connections.
+    let worker0_pre = Mutex::new(Some(prelink_p2_http_component(engine, component, &config)?));
+
+    run_http_server_workers(
+        engine,
+        listener,
+        &config,
+        |worker_idx, accept_source, tls_cfg, coordinator, worker_max_conns, epoch_ticker| {
+            let instance_pre = if worker_idx == 0 {
+                match worker0_pre.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(pre) => pre,
+                    None => prelink_p2_http_component(engine, component, &config)?,
+                }
+            } else {
+                prelink_p2_http_component(engine, component, &config)?
+            };
+            run_http_worker(
+                worker_idx,
+                engine,
+                &instance_pre,
+                accept_source,
+                &config,
+                tls_cfg,
+                &make_ctx,
+                coordinator,
+                worker_max_conns,
+                epoch_ticker,
+            )
+        },
+    )
+}
+
 struct StopOnUnwindGuard {
     coordinator: Arc<SharedServerCoordinator>,
     armed: bool,
@@ -10271,27 +10676,27 @@ impl Drop for StopOnUnwindGuard {
     }
 }
 
-/// Multi-worker HTTP/HTTPS server orchestration backed by a single non-blocking `OsReactor`
-/// acceptor thread dispatching accepted `TcpStream`s round-robin to per-worker queues.
-///
-/// Used on Windows (`workers > 1`) so Winsock never shares duplicated `TcpListener` handles
-/// (`WSADuplicateSocketW`) across multiple concurrent `WSAPoll` reactors, while preserving worker
-/// 0 execution on the calling thread and identical panic/shutdown coordination semantics.
 #[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
-fn serve_wasi_http_with_dedicated_acceptor<F>(
-    engine: &Engine,
-    component: &NativeComponent,
+fn run_workers_with_dedicated_acceptor<W>(
     listener: TcpListener,
-    config: &HttpServerConfig,
     tls_cfg: Option<&SharedTlsServerConfig>,
-    make_ctx: &F,
     coordinator: Arc<SharedServerCoordinator>,
     effective_workers: usize,
     total_max_conns: usize,
+    epoch_ticker: Option<&ServerEpochTicker>,
+    worker_fn: &W,
 ) -> Result<()>
 where
-    F: Fn() -> Result<WasiHostCtx> + Sync,
+    W: Fn(
+            usize,
+            WorkerAcceptSource,
+            Option<&SharedTlsServerConfig>,
+            Arc<SharedServerCoordinator>,
+            usize,
+            Option<&ServerEpochTicker>,
+        ) -> Result<()>
+        + Sync,
 {
     let base_conns = total_max_conns / effective_workers;
     let extra_conns = total_max_conns % effective_workers;
@@ -10305,7 +10710,8 @@ where
         let mut handles = Vec::with_capacity(effective_workers);
         let mut first_err: Option<wtime_aot_host::Error> = None;
 
-        // Spawn dedicated single-listener acceptor thread first.
+        // Spawn dedicated single-listener acceptor thread first, moving `listener` inside so it
+        // closes immediately once shutdown stops accepting (while workers finish draining).
         let acceptor_coord = Arc::clone(&coordinator);
         let acceptor_queues = queues.clone();
         let acceptor_handle = match thread::Builder::new()
@@ -10321,6 +10727,7 @@ where
                     io_guard: None,
                     timer: TimerRegistration::new(),
                 });
+                drop(listener);
                 match res {
                     Ok(()) => {
                         unwind_guard.disarm();
@@ -10350,16 +10757,13 @@ where
                     .name(format!("wtime-http-worker-{worker_idx}"))
                     .spawn_scoped(scope, move || {
                         let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
-                        let res = run_http_worker(
+                        let res = worker_fn(
                             worker_idx,
-                            engine,
-                            component,
                             WorkerAcceptSource::Channel(worker_queue),
-                            config,
                             tls_cfg,
-                            make_ctx,
                             Arc::clone(&worker_coord),
                             worker_max_conns,
+                            epoch_ticker,
                         );
                         if res.is_ok() {
                             unwind_guard.disarm();
@@ -10383,16 +10787,13 @@ where
             let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
             let worker0_queue = Arc::clone(&queues[0]);
             let mut worker0_unwind_guard = StopOnUnwindGuard::new(Arc::clone(&coordinator));
-            let worker0_res = run_http_worker(
+            let worker0_res = worker_fn(
                 0,
-                engine,
-                component,
                 WorkerAcceptSource::Channel(worker0_queue),
-                config,
                 tls_cfg,
-                make_ctx,
                 Arc::clone(&coordinator),
                 worker0_max_conns,
+                epoch_ticker,
             );
             if worker0_res.is_ok() {
                 worker0_unwind_guard.disarm();
@@ -10434,37 +10835,94 @@ where
     })
 }
 
+/// Multi-worker HTTP/HTTPS server orchestration backed by a single non-blocking `OsReactor`
+/// acceptor thread dispatching accepted `TcpStream`s round-robin to per-worker queues.
+///
+/// Used on Windows (`workers > 1`) so Winsock never shares duplicated `TcpListener` handles
+/// (`WSADuplicateSocketW`) across multiple concurrent `WSAPoll` reactors, while preserving worker
+/// 0 execution on the calling thread and identical panic/shutdown coordination semantics.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn serve_wasi_http_with_dedicated_acceptor<F>(
+    engine: &Engine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: &HttpServerConfig,
+    tls_cfg: Option<&SharedTlsServerConfig>,
+    make_ctx: &F,
+    coordinator: Arc<SharedServerCoordinator>,
+    effective_workers: usize,
+    total_max_conns: usize,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx> + Sync,
+{
+    validate_server_config_on_engine(engine, config)?;
+    let epoch_ticker = match config.epoch_timeout {
+        Some(timeout) => Some(ServerEpochTicker::start(engine, timeout)?),
+        None => None,
+    };
+    let worker0_pre = Mutex::new(Some(prelink_p2_http_component(engine, component, config)?));
+    run_workers_with_dedicated_acceptor(
+        listener,
+        tls_cfg,
+        coordinator,
+        effective_workers,
+        total_max_conns,
+        epoch_ticker.as_ref(),
+        &|worker_idx, accept_source, tls_ref, coord, worker_max_conns, ticker| {
+            let instance_pre = if worker_idx == 0 {
+                match worker0_pre.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(pre) => pre,
+                    None => prelink_p2_http_component(engine, component, config)?,
+                }
+            } else {
+                prelink_p2_http_component(engine, component, config)?
+            };
+            run_http_worker(
+                worker_idx,
+                engine,
+                &instance_pre,
+                accept_source,
+                config,
+                tls_ref,
+                make_ctx,
+                coord,
+                worker_max_conns,
+                ticker,
+            )
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_http_worker<F>(
     worker_idx: usize,
     engine: &Engine,
-    component: &NativeComponent,
+    instance_pre: &NativeComponentInstancePre<WasiHostCtx>,
     accept_source: WorkerAcceptSource,
     config: &HttpServerConfig,
     tls_cfg: Option<&SharedTlsServerConfig>,
     make_ctx: &F,
     coordinator: Arc<SharedServerCoordinator>,
     worker_max_conns: usize,
+    epoch_ticker: Option<&ServerEpochTicker>,
 ) -> Result<()>
 where
     F: Fn() -> Result<WasiHostCtx>,
 {
-    let mut linker: NativeComponentLinker<WasiHostCtx> = NativeComponentLinker::new(engine);
-    let wasi_cfg = config.wasi_config.clone().with_async_io(true);
-    let io_types = add_wasi_p2_with_config_async_to_linker(&mut linker, wasi_cfg, |ctx| ctx)?;
-    install_server_streaming_hooks(&mut linker, io_types)?;
-
     let ctrl = ServerControl::for_worker(coordinator, worker_idx, worker_max_conns);
     let rt = AsyncComponentRuntime::new();
-    let linker_ref = &linker;
 
     rt.run_local_set(|spawner| {
         let ctrl_root = Rc::clone(&ctrl);
         Box::pin(async move {
+            let mut accept_source = Some(accept_source);
             let mut accept_err: Option<io::Error> = None;
             loop {
+                let source_ref = accept_source.as_ref().expect("accept source present");
                 match (AsyncAcceptFuture {
-                    source: &accept_source,
+                    source: source_ref,
                     ctrl: &ctrl_root,
                     io_guard: None,
                     timer: TimerRegistration::new(),
@@ -10475,20 +10933,19 @@ where
                         let _ = stream.set_nonblocking(true);
                         let _ = stream.set_nodelay(true);
                         let conn_ctrl = Rc::clone(&ctrl_root);
-                        let conn_guard =
-                            ActiveConnGuard::new(Rc::clone(&conn_ctrl), &accept_source);
+                        let conn_guard = ActiveConnGuard::new(Rc::clone(&conn_ctrl), source_ref);
                         let conn_tls = tls_cfg.cloned();
                         spawner.spawn(async move {
                             let _guard = conn_guard;
                             drive_http_connection_async(
                                 engine,
-                                component,
-                                linker_ref,
+                                instance_pre,
                                 stream,
                                 config,
                                 conn_tls.as_ref(),
                                 make_ctx,
                                 conn_ctrl,
+                                epoch_ticker,
                             )
                             .await;
                         });
@@ -10502,8 +10959,16 @@ where
                 }
             }
 
-            // Wait for all active connections to finish writing in-flight responses cleanly.
-            AsyncDrainConnectionsFuture { ctrl: &ctrl_root }.await;
+            // Close listener / queue handle immediately upon stopping acceptance so new connections
+            // are refused while in-flight requests drain up to `config.shutdown_timeout`.
+            drop(accept_source.take());
+
+            AsyncDrainConnectionsFuture {
+                ctrl: &ctrl_root,
+                deadline: Instant::now() + config.shutdown_timeout,
+                timer: TimerRegistration::new(),
+            }
+            .await;
 
             if let Some(e) = accept_err {
                 return Err(component_err(ComponentError::canon(format!(
@@ -10518,13 +10983,13 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn drive_http_connection_async<F>(
     engine: &Engine,
-    component: &NativeComponent,
-    linker: &NativeComponentLinker<WasiHostCtx>,
+    instance_pre: &NativeComponentInstancePre<WasiHostCtx>,
     stream: TcpStream,
     config: &HttpServerConfig,
     tls_cfg: Option<&SharedTlsServerConfig>,
     make_ctx: &F,
     ctrl: Rc<ServerControl>,
+    epoch_ticker: Option<&ServerEpochTicker>,
 ) where
     F: Fn() -> Result<WasiHostCtx>,
 {
@@ -10553,11 +11018,14 @@ async fn drive_http_connection_async<F>(
     let max_per_conn = config.max_requests_per_connection.max(1);
     let mut reqs_on_conn = 0usize;
     let mut abort_close = false;
+    let worker_id = ctrl.worker_idx;
 
     loop {
-        if ctrl.should_stop_accepting() && conn.available().is_empty() {
+        if ctrl.is_shutdown() || (ctrl.should_stop_accepting() && conn.available().is_empty()) {
             break;
         }
+        let conn_in_before = conn.bytes_consumed();
+        let conn_out_before = conn.bytes_written();
         let outcome = conn
             .read_next_request_head(
                 reqs_on_conn > 0,
@@ -10573,7 +11041,7 @@ async fn drive_http_connection_async<F>(
 
         let head = match outcome {
             ReadRequestHeadOutcome::ClosedCleanly => break,
-            ReadRequestHeadOutcome::Malformed(method) => {
+            ReadRequestHeadOutcome::Malformed(method, started_at) => {
                 let (claimed, _) = ctrl.try_claim_request();
                 if claimed {
                     let wire: &[u8] = if method.as_deref() == Some("HEAD") {
@@ -10584,10 +11052,22 @@ async fn drive_http_connection_async<F>(
                     if conn.write_all(wire, config.write_timeout).await.is_err() {
                         abort_close = true;
                     }
+                    emit_request_metrics(
+                        config,
+                        method.unwrap_or_else(|| "UNKNOWN".to_owned()),
+                        String::new(),
+                        400,
+                        started_at,
+                        conn.bytes_consumed().saturating_sub(conn_in_before),
+                        conn.bytes_written().saturating_sub(conn_out_before),
+                        false,
+                        worker_id,
+                        Some("malformed HTTP request".to_owned()),
+                    );
                 }
                 break;
             }
-            ReadRequestHeadOutcome::ExpectationFailed(method) => {
+            ReadRequestHeadOutcome::ExpectationFailed(method, started_at) => {
                 let (claimed, _) = ctrl.try_claim_request();
                 if claimed {
                     let wire: &[u8] = if method == "HEAD" {
@@ -10598,6 +11078,18 @@ async fn drive_http_connection_async<F>(
                     if conn.write_all(wire, config.write_timeout).await.is_err() {
                         abort_close = true;
                     }
+                    emit_request_metrics(
+                        config,
+                        method,
+                        String::new(),
+                        417,
+                        started_at,
+                        conn.bytes_consumed().saturating_sub(conn_in_before),
+                        conn.bytes_written().saturating_sub(conn_out_before),
+                        false,
+                        worker_id,
+                        Some("expectation failed".to_owned()),
+                    );
                 }
                 break;
             }
@@ -10639,26 +11131,100 @@ async fn drive_http_connection_async<F>(
         };
 
         let req_method = head.method.clone();
+        let req_path = head.path_with_query.clone();
+        let req_started_at = head.started_at;
+        let req_is_http_1_0 = head.is_http_1_0;
+
         let ctx = match make_ctx() {
             Ok(c) => c,
             Err(e) => {
-                let wire =
-                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
                 break;
             }
         };
-        let mut store = Store::new(engine, ctx);
-        let inst = match linker.instantiate(&mut store, component) {
-            Ok(i) => i,
+        let mut store = match Store::try_new(engine, ctx) {
+            Ok(s) => s,
             Err(e) => {
-                let wire =
-                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                let msg = format!("store allocation error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+        if let Some(fuel) = config.max_fuel
+            && let Err(e) = store.set_fuel(fuel)
+        {
+            let msg = format!("fuel configuration error: {e}");
+            let wire = serialize_error_response(&req_method, 500, &msg);
+            if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                abort_close = true;
+            }
+            emit_request_metrics(
+                config,
+                req_method,
+                req_path,
+                500,
+                req_started_at,
+                conn.bytes_consumed().saturating_sub(conn_in_before),
+                conn.bytes_written().saturating_sub(conn_out_before),
+                req_is_http_1_0,
+                worker_id,
+                Some(msg),
+            );
+            break;
+        }
+        let _epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+
+        let inst = match instance_pre.instantiate(&mut store) {
+            Ok(i) => i,
+            Err(e) => {
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
                 break;
             }
         };
@@ -10678,11 +11244,23 @@ async fn drive_http_connection_async<F>(
         ) {
             Ok(triple) => triple,
             Err(e) => {
-                let wire =
-                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
                 break;
             }
         };
@@ -10711,23 +11289,21 @@ async fn drive_http_connection_async<F>(
                 outparam_notify,
                 out_state: OutgoingPumpState::WaitingForResponse,
                 keep_alive: initial_keep_alive,
-                req_method,
-                is_http_1_0: head.is_http_1_0,
+                req_method: req_method.clone(),
+                is_http_1_0: req_is_http_1_0,
                 write_timeout: config.write_timeout,
+                response_status: 500,
+                response_error: None,
                 io_guard: None,
                 timer: TimerRegistration::new(),
             }
             .await
         };
 
-        if exchange.write_failed {
-            abort_close = true;
-            break;
-        }
-        if !exchange.keep_alive {
-            break;
-        }
-        if !exchange.remaining_decoder.is_done() {
+        drop(_epoch_guard);
+
+        let mut drain_failed = false;
+        if !exchange.write_failed && exchange.keep_alive && !exchange.remaining_decoder.is_done() {
             let drained = AsyncDrainIncomingBodyFuture {
                 conn: &mut conn,
                 decoder: &mut exchange.remaining_decoder,
@@ -10738,8 +11314,29 @@ async fn drive_http_connection_async<F>(
             }
             .await;
             if !drained {
-                break;
+                drain_failed = true;
             }
+        }
+
+        emit_request_metrics(
+            config,
+            req_method,
+            req_path,
+            exchange.status,
+            req_started_at,
+            conn.bytes_consumed().saturating_sub(conn_in_before),
+            conn.bytes_written().saturating_sub(conn_out_before),
+            req_is_http_1_0,
+            worker_id,
+            exchange.error,
+        );
+
+        if exchange.write_failed {
+            abort_close = true;
+            break;
+        }
+        if !exchange.keep_alive || drain_failed {
+            break;
         }
     }
 

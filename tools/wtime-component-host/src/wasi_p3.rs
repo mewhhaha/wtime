@@ -29,7 +29,7 @@
 //! - All Component Model Async stream/future handles and host resources are cleaned up with RAII
 //!   guards so cancelled or errored calls never leak handles or OS file descriptors.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Cursor, IsTerminal, Read, Write};
 use std::net::{
@@ -37,6 +37,7 @@ use std::net::{
     UdpSocket,
 };
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
@@ -60,16 +61,26 @@ use wtime_wasi_host::{
 };
 
 use crate::async_rt::{
-    ComponentCallAsync, ReactorIoGuard, TimerRegistration, register_current_tcp_stream,
-    register_current_udp_socket, sleep_until,
+    AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, TimerRegistration,
+    register_current_tcp_stream, register_current_udp_socket, sleep_until,
 };
 use crate::canon::{async_state_for_resources, register_resource_async_state};
-use crate::instance::NativeComponentInstance;
+use crate::instance::{
+    NativeComponent, NativeComponentFunc, NativeComponentInstance, NativeComponentInstancePre,
+};
 use crate::linker::{NativeComponentLinker, NativeHostCallContext};
 use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_http::{
-    HttpErrorCode, HttpResponse, http_error_code_type, is_valid_http_header_name,
-    is_valid_http_header_value, parse_http1_response, serialize_http1_request,
+    ActiveConnGuard, AsyncAcceptFuture, AsyncDrainConnectionsFuture, AsyncDrainIncomingBodyFuture,
+    AsyncServerConn, HttpErrorCode, HttpRequest, HttpResponse, HttpServerConfig,
+    IncomingBodyDecoder, IncomingPumpStep, MAX_UNCONSUMED_DRAIN_BYTES, ReadRequestHeadOutcome,
+    STREAM_BODY_HIGH_WATER, ServerControl, ServerEpochTicker, SharedServerCoordinator,
+    SharedTlsServerConfig, StreamingIncomingBodyState, StreamingResponseMode, TakeTrailersOutcome,
+    WorkerAcceptSource, connection_header_tokens, emit_request_metrics, http_error_code_type,
+    is_valid_http_header_name, is_valid_http_header_value, min_instant, parse_http1_response,
+    run_http_server_workers, serialize_error_response, serialize_http1_request,
+    serialize_http1_response_with_options, serialize_streaming_response_head,
+    validate_server_config_on_engine, validate_trailer_fields,
 };
 use crate::wasi_net::{SocketQuota, SocketSlotGuard, WasiNetPolicy, WasiP2Config};
 
@@ -125,6 +136,8 @@ pub const WASI_P3_SOCKETS_IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.
 pub const WASI_P3_HTTP_TYPES: &str = "wasi:http/types@0.3.0";
 /// Interface name for `wasi:http/client@0.3.0`.
 pub const WASI_P3_HTTP_CLIENT: &str = "wasi:http/client@0.3.0";
+/// Interface name for `wasi:http/handler@0.3.0`.
+pub const WASI_P3_HTTP_HANDLER: &str = "wasi:http/handler@0.3.0";
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHUNK_ITEMS: usize = 16 * 1024;
@@ -5825,7 +5838,7 @@ impl Drop for P3HttpRequest {
     }
 }
 
-struct P3HttpResponse {
+struct P3HttpResponseState {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
     body_bytes: Option<Vec<u8>>,
@@ -5833,24 +5846,185 @@ struct P3HttpResponse {
     trailers_data: Option<Vec<(String, Vec<u8>)>>,
     trailers_future: Option<u32>,
     done_w: Option<u32>,
+    consumed_by_guest: bool,
+    dropped: bool,
+    claimed_by_server: bool,
+}
+
+struct P3ExtractedResponse {
+    status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    body_bytes: Option<Vec<u8>>,
+    body_stream: Option<u32>,
+    trailers_data: Option<Vec<(String, Vec<u8>)>>,
+    trailers_future: Option<u32>,
+    done_w: Option<u32>,
+}
+
+impl P3HttpResponseState {
+    fn extract_for_server(&mut self) -> Option<P3ExtractedResponse> {
+        if self.claimed_by_server {
+            return None;
+        }
+        self.claimed_by_server = true;
+        Some(P3ExtractedResponse {
+            status: self.status,
+            headers: self.headers.clone(),
+            body_bytes: self.body_bytes.take(),
+            body_stream: self.body_stream.take(),
+            trailers_data: self.trailers_data.take(),
+            trailers_future: self.trailers_future.take(),
+            done_w: self.done_w.take(),
+        })
+    }
+}
+
+struct P3HttpResponse {
+    state: Arc<Mutex<P3HttpResponseState>>,
     async_state: Option<Weak<Mutex<AsyncStateTable>>>,
+}
+
+impl P3HttpResponse {
+    fn new(
+        state: P3HttpResponseState,
+        async_state: Option<Weak<Mutex<AsyncStateTable>>>,
+    ) -> (Self, Arc<Mutex<P3HttpResponseState>>) {
+        let shared = Arc::new(Mutex::new(state));
+        (
+            Self {
+                state: Arc::clone(&shared),
+                async_state,
+            },
+            shared,
+        )
+    }
 }
 
 impl Drop for P3HttpResponse {
     fn drop(&mut self) {
+        let (body_stream, trailers_future, done_w) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.dropped = true;
+            if st.claimed_by_server {
+                (None, None, None)
+            } else {
+                (
+                    st.body_stream.take(),
+                    st.trailers_future.take(),
+                    st.done_w.take(),
+                )
+            }
+        };
         if let Some(table) = self.async_state.as_ref().and_then(Weak::upgrade) {
             if let Ok(mut guard) = table.lock() {
-                if let Some(s) = self.body_stream.take() {
+                if let Some(s) = body_stream {
                     let _ = guard.stream_drop_readable(s);
                 }
-                if let Some(t) = self.trailers_future.take() {
+                if let Some(t) = trailers_future {
                     let _ = guard.future_drop_readable(t);
                 }
             }
-            if let Some(dw) = self.done_w.take() {
+            if let Some(dw) = done_w {
                 write_future_reliably_sync(&table, dw, ComponentVal::ok(None));
             }
         }
+    }
+}
+
+/// Tracks `wasi:http/types@0.3.0::response` resources constructed during a single
+/// `wasi:http/handler@0.3.0::handle` call so the server can detect `canon task.return(Ok(resp))`
+/// immediately while the guest fiber continues running post-return to stream `stream<u8>` chunks
+/// and `trailers`.
+#[derive(Default)]
+struct P3ServerResponseTracker {
+    entries: Vec<(ResourceHandle, Arc<Mutex<P3HttpResponseState>>)>,
+}
+
+impl P3ServerResponseTracker {
+    fn record(&mut self, handle: ResourceHandle, state: Arc<Mutex<P3HttpResponseState>>) {
+        self.entries.push((handle, state));
+    }
+
+    /// Returns an extracted response as soon as its original guest handle was transferred out of
+    /// `resources` via `canon task.return(Ok(resp))` without being dropped or consumed by the
+    /// guest.
+    fn take_transferred_response(
+        &mut self,
+        resources: &Arc<Mutex<ResourceTable>>,
+    ) -> Option<P3ExtractedResponse> {
+        let table = resources.lock().ok()?;
+        for (guest_h, state) in &self.entries {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.consumed_by_guest || st.dropped || st.claimed_by_server {
+                continue;
+            }
+            let still_held_by_guest = table
+                .get_payload::<P3HttpResponse>(guest_h.type_id, guest_h.table_id)
+                .is_ok_and(|p| Arc::ptr_eq(&p.state, state));
+            if !still_held_by_guest {
+                return st.extract_for_server();
+            }
+        }
+        None
+    }
+}
+
+fn server_response_trackers() -> &'static Mutex<HashMap<usize, Weak<Mutex<P3ServerResponseTracker>>>>
+{
+    static TRACKERS: OnceLock<Mutex<HashMap<usize, Weak<Mutex<P3ServerResponseTracker>>>>> =
+        OnceLock::new();
+    TRACKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct P3ServerResponseTrackerGuard {
+    key: usize,
+    tracker: Arc<Mutex<P3ServerResponseTracker>>,
+}
+
+impl P3ServerResponseTrackerGuard {
+    fn register(resources: &Arc<Mutex<ResourceTable>>) -> Self {
+        let key = Arc::as_ptr(resources) as usize;
+        let tracker = Arc::new(Mutex::new(P3ServerResponseTracker::default()));
+        if let Ok(mut map) = server_response_trackers().lock() {
+            map.retain(|_, v| v.strong_count() > 0);
+            map.insert(key, Arc::downgrade(&tracker));
+        }
+        Self { key, tracker }
+    }
+
+    fn take_transferred_response(
+        &self,
+        resources: &Arc<Mutex<ResourceTable>>,
+    ) -> Option<P3ExtractedResponse> {
+        self.tracker
+            .lock()
+            .ok()?
+            .take_transferred_response(resources)
+    }
+}
+
+impl Drop for P3ServerResponseTrackerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = server_response_trackers().lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn record_server_response(
+    resources: &Arc<Mutex<ResourceTable>>,
+    handle: ResourceHandle,
+    state: &Arc<Mutex<P3HttpResponseState>>,
+) {
+    let key = Arc::as_ptr(resources) as usize;
+    let tracker = server_response_trackers()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).and_then(Weak::upgrade));
+    if let Some(tracker) = tracker
+        && let Ok(mut guard) = tracker.lock()
+    {
+        guard.record(handle, Arc::clone(state));
     }
 }
 
@@ -11564,18 +11738,34 @@ fn register_http<T: Send + 'static>(
                     )?
                 };
 
-                let resp = P3HttpResponse {
-                    status: 200,
-                    headers,
-                    body_bytes: None,
-                    body_stream: contents,
-                    trailers_data: None,
-                    trailers_future: Some(trailers),
-                    done_w: Some(done_w),
-                    async_state: Some(Arc::downgrade(&async_state)),
-                };
-                let resp_h =
-                    ctx.with_resources(|table| table.new_host_own(types.http_response, resp))?;
+                let (resp, shared_state) = P3HttpResponse::new(
+                    P3HttpResponseState {
+                        status: 200,
+                        headers,
+                        body_bytes: None,
+                        body_stream: contents,
+                        trailers_data: None,
+                        trailers_future: Some(trailers),
+                        done_w: Some(done_w),
+                        consumed_by_guest: false,
+                        dropped: false,
+                        claimed_by_server: false,
+                    },
+                    Some(Arc::downgrade(&async_state)),
+                );
+                let (resp_h, expected_guest_id) = ctx.with_resources(|table| {
+                    let h = table.new_host_own(types.http_response, resp)?;
+                    let mut guest_id = h.table_id.wrapping_add(1).max(1);
+                    while guest_id == h.table_id || table.contains(guest_id) {
+                        guest_id = guest_id.wrapping_add(1).max(1);
+                    }
+                    Ok((h, guest_id))
+                })?;
+                record_server_response(
+                    ctx.resources(),
+                    ResourceHandle::own(resp_h.type_id, resp_h.rep, expected_guest_id),
+                    &shared_state,
+                );
                 Ok(Some(ComponentVal::Tuple(vec![
                     ComponentVal::Own(resp_h),
                     ComponentVal::Future(done_r),
@@ -11592,7 +11782,8 @@ fn register_http<T: Send + 'static>(
             move |ctx, args| {
                 let h = expect_borrow_handle(args.first(), types.http_response, "response")?;
                 let status = ctx.with_resources(|table| {
-                    Ok(table.get_host_payload::<P3HttpResponse>(h)?.status)
+                    let state = &table.get_host_payload::<P3HttpResponse>(h)?.state;
+                    Ok(state.lock().unwrap_or_else(|e| e.into_inner()).status)
                 })?;
                 Ok(Some(ComponentVal::U16(status)))
             },
@@ -11614,7 +11805,8 @@ fn register_http<T: Send + 'static>(
                     return Ok(Some(ComponentVal::err(None)));
                 }
                 ctx.with_resources(|table| {
-                    table.get_host_payload_mut::<P3HttpResponse>(h)?.status = status;
+                    let state = &table.get_host_payload::<P3HttpResponse>(h)?.state;
+                    state.lock().unwrap_or_else(|e| e.into_inner()).status = status;
                     Ok(())
                 })?;
                 Ok(Some(ComponentVal::ok(None)))
@@ -11630,7 +11822,13 @@ fn register_http<T: Send + 'static>(
             move |ctx, args| {
                 let h = expect_borrow_handle(args.first(), types.http_response, "response")?;
                 let out_h = ctx.with_resources(|table| {
-                    let entries = table.get_host_payload::<P3HttpResponse>(h)?.headers.clone();
+                    let entries = table
+                        .get_host_payload::<P3HttpResponse>(h)?
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .headers
+                        .clone();
                     table.new_host_own(
                         types.http_fields,
                         P3HttpFields {
@@ -11671,14 +11869,18 @@ fn register_http<T: Send + 'static>(
 
                 let ((body_bytes, body_stream, trailers_data, trailers_future, done_w), _drop_resp) =
                     ctx.with_resources(|table| {
-                        let resp = table.get_host_payload_mut::<P3HttpResponse>(resp_h)?;
-                        let data = (
-                            resp.body_bytes.take(),
-                            resp.body_stream.take(),
-                            resp.trailers_data.take(),
-                            resp.trailers_future.take(),
-                            resp.done_w.take(),
-                        );
+                        let data = {
+                            let resp = table.get_host_payload::<P3HttpResponse>(resp_h)?;
+                            let mut st = resp.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.consumed_by_guest = true;
+                            (
+                                st.body_bytes.take(),
+                                st.body_stream.take(),
+                                st.trailers_data.take(),
+                                st.trailers_future.take(),
+                                st.done_w.take(),
+                            )
+                        };
                         let dtor = table.drop_handle(resp_h.type_id, resp_h.table_id)?;
                         Ok((data, dtor))
                     })?;
@@ -12045,16 +12247,21 @@ fn register_http<T: Send + 'static>(
                     match outcome {
                         Ok((resp, resp_trailers)) => {
                             send_guard.resolve_done_code(None);
-                            let p3_resp = P3HttpResponse {
-                                status: resp.status,
-                                headers: resp.headers,
-                                body_bytes: Some(resp.body),
-                                body_stream: None,
-                                trailers_data: resp_trailers,
-                                trailers_future: None,
-                                done_w: None,
-                                async_state: Some(Arc::downgrade(&async_state)),
-                            };
+                            let (p3_resp, _shared_state) = P3HttpResponse::new(
+                                P3HttpResponseState {
+                                    status: resp.status,
+                                    headers: resp.headers,
+                                    body_bytes: Some(resp.body),
+                                    body_stream: None,
+                                    trailers_data: resp_trailers,
+                                    trailers_future: None,
+                                    done_w: None,
+                                    consumed_by_guest: false,
+                                    dropped: false,
+                                    claimed_by_server: false,
+                                },
+                                Some(Arc::downgrade(&async_state)),
+                            );
                             let resp_h = ctx.with_resources(|table| {
                                 table.new_host_own(types.http_response, p3_resp)
                             })?;
@@ -12071,4 +12278,2856 @@ fn register_http<T: Send + 'static>(
     }
 
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// 7. WASI Preview 3 (`0.3.0`) HTTP Server (`wasi:http/handler@0.3.0`)
+// -----------------------------------------------------------------------------
+
+type P3HeaderList = Vec<(String, Vec<u8>)>;
+type P3DrainedResponse = (Vec<u8>, Option<P3HeaderList>);
+type P3GuestCallFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<ComponentVal>>> + 'a>>;
+
+/// Validates request/response header count, byte size, and RFC 9110 syntax against `WasiP2Config`
+/// limits and normalizes header names to lowercase.
+fn validate_p3_headers(
+    headers: Vec<(String, Vec<u8>)>,
+    max_headers: usize,
+    max_header_bytes: usize,
+) -> std::result::Result<P3HeaderList, &'static str> {
+    if headers.len() > max_headers {
+        return Err("HTTP header count exceeded max_http_headers");
+    }
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        if !is_valid_http_header_name(&k) || !is_valid_http_header_value(&v) {
+            return Err("invalid HTTP header name or value");
+        }
+        total_bytes = total_bytes
+            .saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(4);
+        if total_bytes > max_header_bytes {
+            return Err("HTTP header block exceeded max_http_header_bytes");
+        }
+        out.push((k.to_ascii_lowercase(), v));
+    }
+    Ok(out)
+}
+
+/// Resolves the component's exported `wasi:http/handler@0.3.0::handle` (or SemVer-compatible
+/// `0.3.*`) async function and extracts its nominal `request` and `response` resource type IDs.
+fn resolve_p3_http_handler_func<T>(
+    instance: &NativeComponentInstance<T>,
+) -> Result<(NativeComponentFunc<T>, ResourceTypeId, ResourceTypeId)> {
+    let iface = instance.get_instance(WASI_P3_HTTP_HANDLER)?;
+    let handle_fn = iface.get_func("handle").ok_or_else(|| {
+        component_err(ComponentError::link(format!(
+            "missing 'handle' function on exported interface '{WASI_P3_HTTP_HANDLER}'"
+        )))
+    })?;
+    let ty = handle_fn.ty();
+    if ty.params.len() != 1 {
+        return Err(component_err(ComponentError::link(
+            "wasi:http/handler@0.3.0::handle must take 1 parameter",
+        )));
+    }
+    let ValType::Own(req_ty) = ty.params[0].1 else {
+        return Err(component_err(ComponentError::link(
+            "wasi:http/handler@0.3.0::handle param 0 must be own<request>",
+        )));
+    };
+    let resp_ty = match ty.result.as_ref() {
+        Some(ValType::Result {
+            ok: Some(ok_ty),
+            err: Some(_),
+        }) => match ok_ty.as_ref() {
+            ValType::Own(id) => *id,
+            _ => {
+                return Err(component_err(ComponentError::link(
+                    "wasi:http/handler@0.3.0::handle ok result must be own<response>",
+                )));
+            }
+        },
+        _ => {
+            return Err(component_err(ComponentError::link(
+                "wasi:http/handler@0.3.0::handle must return result<own<response>, error-code>",
+            )));
+        }
+    };
+    Ok((handle_fn.clone(), req_ty, resp_ty))
+}
+
+fn trailers_future_val_type(fields_ty: Option<ResourceTypeId>) -> ValType {
+    let inner = match fields_ty {
+        Some(ty) => ValType::option(ValType::Own(ty)),
+        None => ValType::option(ValType::U32),
+    };
+    ValType::result(Some(inner), Some(http_error_code_type()))
+}
+
+enum P3IncomingFeedStep {
+    Progress,
+    Backpressured,
+    Idle,
+    Done,
+}
+
+/// Non-blocking, zero-thread feeder pumping incoming HTTP request body chunks and trailers into
+/// a WASI `0.3.0` guest's `stream<u8>` (`contents`) and `future<result<option<fields>, error-code>>`
+/// (`trailers`).
+struct P3IncomingBodyFeeder {
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    resources: Arc<Mutex<ResourceTable>>,
+    fields_ty: Option<ResourceTypeId>,
+    max_headers: usize,
+    max_header_bytes: usize,
+    req_body_w: Option<u32>,
+    req_tr_w: Option<u32>,
+    pending_bytes: VecDeque<u8>,
+    write_ws: Option<u32>,
+    ws_joined: bool,
+    pending_stream_write: bool,
+    ws_waker_tok: Option<u64>,
+    buf_waker_tok: Option<u64>,
+    source_eof: bool,
+    source_trailers: Option<P3HeaderList>,
+    source_error: Option<HttpErrorCode>,
+    trailers_resolved: bool,
+}
+
+impl P3IncomingBodyFeeder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        async_state: Arc<Mutex<AsyncStateTable>>,
+        resources: Arc<Mutex<ResourceTable>>,
+        fields_ty: Option<ResourceTypeId>,
+        max_headers: usize,
+        max_header_bytes: usize,
+        req_body_w: Option<u32>,
+        req_tr_w: Option<u32>,
+        initial_bytes: Vec<u8>,
+        initial_eof: bool,
+        initial_trailers: Option<P3HeaderList>,
+    ) -> Self {
+        Self {
+            async_state,
+            resources,
+            fields_ty,
+            max_headers,
+            max_header_bytes,
+            req_body_w,
+            req_tr_w,
+            pending_bytes: initial_bytes.into(),
+            write_ws: None,
+            ws_joined: false,
+            pending_stream_write: false,
+            ws_waker_tok: None,
+            buf_waker_tok: None,
+            source_eof: initial_eof,
+            source_trailers: initial_trailers,
+            source_error: None,
+            trailers_resolved: false,
+        }
+    }
+
+    fn is_accepting_stream(&self) -> bool {
+        self.req_body_w.is_some()
+    }
+
+    fn is_done(&self) -> bool {
+        self.req_body_w.is_none() && self.req_tr_w.is_none()
+    }
+
+    fn unregister_wakers(&mut self, ag: &mut AsyncStateTable) {
+        if let Some(tok) = self.buf_waker_tok.take() {
+            ag.unregister_buffer_waker(tok);
+        }
+        if let (Some(set), Some(tok)) = (self.write_ws, self.ws_waker_tok.take()) {
+            ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+        }
+    }
+
+    fn drop_writable_stream(&mut self, ag: &mut AsyncStateTable) {
+        if let Some(sw) = self.req_body_w.take() {
+            if self.pending_stream_write {
+                let _ = ag.stream_cancel_write(sw);
+                self.pending_stream_write = false;
+            }
+            if self.ws_joined {
+                let _ = ag.waitable_join(sw, 0);
+                self.ws_joined = false;
+            }
+            let _ = ag.stream_drop_writable(sw);
+        }
+        if let Some(set) = self.write_ws.take() {
+            let _ = ag.waitable_set_drop(set);
+        }
+        self.pending_bytes.clear();
+    }
+
+    fn ensure_write_ws(&mut self, ag: &mut AsyncStateTable, sw: u32) -> Option<u32> {
+        if let Some(set) = self.write_ws {
+            return Some(set);
+        }
+        let set = ag.waitable_set_new().ok()?;
+        if ag.waitable_join(sw, set).is_err() {
+            let _ = ag.waitable_set_drop(set);
+            return None;
+        }
+        self.ws_joined = true;
+        self.write_ws = Some(set);
+        Some(set)
+    }
+
+    fn build_trailers_val(&mut self) -> ComponentVal {
+        if let Some(ref err) = self.source_error {
+            return ComponentVal::err(Some(err.to_val()));
+        }
+        if let Some(entries) = self.source_trailers.take()
+            && !entries.is_empty()
+            && let Some(fields_ty) = self.fields_ty
+            && let Ok(mut table) = self.resources.lock()
+            && let Ok(fh) = table.new_host_own(
+                fields_ty,
+                P3HttpFields {
+                    entries,
+                    immutable: true,
+                    max_headers: self.max_headers,
+                    max_header_bytes: self.max_header_bytes,
+                },
+            )
+        {
+            return ComponentVal::ok(Some(ComponentVal::some(ComponentVal::Own(fh))));
+        }
+        ComponentVal::ok(Some(ComponentVal::none()))
+    }
+
+    fn try_resolve_trailers(&mut self, ag: &mut AsyncStateTable, cx: &Context<'_>) -> bool {
+        let Some(tr_w) = self.req_tr_w else {
+            self.trailers_resolved = true;
+            return false;
+        };
+        if !ag.future_has_readable(tr_w).unwrap_or(false) {
+            let _ = ag.future_drop_writable(tr_w);
+            self.req_tr_w = None;
+            self.trailers_resolved = true;
+            return true;
+        }
+        let val = self.build_trailers_val();
+        match ag.future_write(tr_w, Some(val)) {
+            Ok(_) => {
+                let _ = ag.future_drop_writable(tr_w);
+                self.req_tr_w = None;
+                self.trailers_resolved = true;
+                true
+            }
+            Err(e) if e.kind == ComponentErrorKind::LimitExceeded => {
+                self.buf_waker_tok = Some(ag.register_buffer_waker(cx.waker().clone()));
+                false
+            }
+            Err(_) => {
+                let _ = ag.future_drop_writable(tr_w);
+                self.req_tr_w = None;
+                self.trailers_resolved = true;
+                true
+            }
+        }
+    }
+
+    /// Pulls any available bytes/EOF/error from `incoming_state` (when streaming from TCP) and
+    /// advances writes into `req_body_w` and `req_tr_w` non-blockingly.
+    fn step(
+        &mut self,
+        incoming_state: Option<&StreamingIncomingBodyState>,
+        cx: &Context<'_>,
+    ) -> P3IncomingFeedStep {
+        if self.is_done() {
+            return P3IncomingFeedStep::Done;
+        }
+
+        let mut progressed = false;
+
+        // 1. Pull decoded chunks from `StreamingIncomingBodyState` while we have local buffer room.
+        if !self.source_eof
+            && self.source_error.is_none()
+            && self.pending_bytes.len() < STREAM_BODY_HIGH_WATER
+            && let Some(inc) = incoming_state
+        {
+            let want = STREAM_BODY_HIGH_WATER.saturating_sub(self.pending_bytes.len());
+            match inc.try_read(want) {
+                Ok(Some((bytes, _would_wait))) => {
+                    if !bytes.is_empty() {
+                        self.pending_bytes.extend(bytes);
+                        progressed = true;
+                    }
+                }
+                Ok(None) => {
+                    self.source_eof = true;
+                    match inc.take_trailers() {
+                        TakeTrailersOutcome::Ready(Ok(tr)) => self.source_trailers = tr,
+                        TakeTrailersOutcome::Ready(Err(err)) => self.source_error = Some(err),
+                        TakeTrailersOutcome::Pending | TakeTrailersOutcome::AlreadyTaken => {}
+                    }
+                    progressed = true;
+                }
+                Err(err) => {
+                    self.source_error = Some(err);
+                    progressed = true;
+                }
+            }
+        }
+
+        let async_state = Arc::clone(&self.async_state);
+        let Ok(mut ag) = async_state.lock() else {
+            return P3IncomingFeedStep::Done;
+        };
+        self.unregister_wakers(&mut ag);
+
+        // 2. Poll any in-flight blocked `stream_write`.
+        if self.pending_stream_write {
+            if let Some(set) = self.write_ws {
+                match ag.waitable_set_poll(set) {
+                    Ok(Some(ev)) if ev.code == AsyncEventCode::StreamWrite => {
+                        self.pending_stream_write = false;
+                        let status = AsyncResultCode::status(ev.payload);
+                        if status == AsyncResultCode::DROPPED
+                            || status == AsyncResultCode::CANCELLED
+                        {
+                            self.drop_writable_stream(&mut ag);
+                        }
+                        progressed = true;
+                    }
+                    Ok(Some(_)) => {
+                        progressed = true;
+                    }
+                    Ok(None) => {
+                        self.ws_waker_tok = ag
+                            .register_waitable_set_waker_in(
+                                HOST_ASYNC_INSTANCE_ID,
+                                set,
+                                cx.waker().clone(),
+                            )
+                            .ok();
+                        return if progressed {
+                            P3IncomingFeedStep::Progress
+                        } else {
+                            P3IncomingFeedStep::Backpressured
+                        };
+                    }
+                    Err(_) => {
+                        self.drop_writable_stream(&mut ag);
+                        progressed = true;
+                    }
+                }
+            } else {
+                self.pending_stream_write = false;
+            }
+        }
+
+        // 3. Push buffered bytes into `req_body_w`.
+        while let Some(sw) = self.req_body_w {
+            if !ag.stream_has_readable(sw).unwrap_or(false) {
+                self.drop_writable_stream(&mut ag);
+                progressed = true;
+                break;
+            }
+            if self.pending_bytes.is_empty() {
+                break;
+            }
+            let free = ag.max_buffered_items().saturating_sub(ag.buffered_items());
+            if free == 0 {
+                self.buf_waker_tok = Some(ag.register_buffer_waker(cx.waker().clone()));
+                return if progressed {
+                    P3IncomingFeedStep::Progress
+                } else {
+                    P3IncomingFeedStep::Backpressured
+                };
+            }
+            let chunk_len = self.pending_bytes.len().min(STREAM_CHUNK_ITEMS).min(free);
+            let items: Vec<ComponentVal> = self
+                .pending_bytes
+                .iter()
+                .take(chunk_len)
+                .map(|&b| ComponentVal::U8(b))
+                .collect();
+            match ag.stream_write(sw, items) {
+                Ok(code) if AsyncResultCode::is_blocked(code) => {
+                    self.pending_bytes.drain(..chunk_len);
+                    self.pending_stream_write = true;
+                    if let Some(set) = self.ensure_write_ws(&mut ag, sw) {
+                        self.ws_waker_tok = ag
+                            .register_waitable_set_waker_in(
+                                HOST_ASYNC_INSTANCE_ID,
+                                set,
+                                cx.waker().clone(),
+                            )
+                            .ok();
+                    }
+                    return P3IncomingFeedStep::Progress;
+                }
+                Ok(code) => {
+                    let written = (AsyncResultCode::count(code) as usize).min(chunk_len);
+                    self.pending_bytes.drain(..written);
+                    if written > 0 {
+                        progressed = true;
+                    }
+                    let status = AsyncResultCode::status(code);
+                    if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
+                        self.drop_writable_stream(&mut ag);
+                        progressed = true;
+                        break;
+                    }
+                    if written == 0 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind == ComponentErrorKind::LimitExceeded => {
+                    self.buf_waker_tok = Some(ag.register_buffer_waker(cx.waker().clone()));
+                    return if progressed {
+                        P3IncomingFeedStep::Progress
+                    } else {
+                        P3IncomingFeedStep::Backpressured
+                    };
+                }
+                Err(_) => {
+                    self.drop_writable_stream(&mut ag);
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+
+        // 4. Close stream & resolve trailers once source EOF or error is reached and drained.
+        let source_finished =
+            self.source_error.is_some() || (self.source_eof && self.pending_bytes.is_empty());
+        if source_finished && !self.pending_stream_write {
+            if self.req_body_w.is_some() {
+                self.drop_writable_stream(&mut ag);
+                progressed = true;
+            }
+            if self.req_tr_w.is_some() && self.try_resolve_trailers(&mut ag, cx) {
+                progressed = true;
+            }
+        }
+
+        if self.is_done() {
+            P3IncomingFeedStep::Done
+        } else if progressed {
+            P3IncomingFeedStep::Progress
+        } else {
+            P3IncomingFeedStep::Idle
+        }
+    }
+}
+
+impl Drop for P3IncomingBodyFeeder {
+    fn drop(&mut self) {
+        let async_state = Arc::clone(&self.async_state);
+        if let Ok(mut ag) = async_state.lock() {
+            self.unregister_wakers(&mut ag);
+            self.drop_writable_stream(&mut ag);
+        }
+        if let Some(tr_w) = self.req_tr_w.take() {
+            write_future_reliably_sync(
+                &self.async_state,
+                tr_w,
+                ComponentVal::err(Some(HttpErrorCode::ConnectionTerminated.to_val())),
+            );
+        }
+    }
+}
+
+enum P3OutgoingReadChunk {
+    Bytes(Vec<u8>),
+    Eof,
+    Pending,
+    Aborted(String),
+}
+
+enum P3TrailersPoll {
+    Ready(Option<P3HeaderList>),
+    Pending,
+    Aborted(String),
+}
+
+/// Non-blocking, zero-thread reader draining a WASI `0.3.0` guest `response`'s `stream<u8>`
+/// contents and `future<result<option<fields>, error-code>>` trailers, plus resolving its
+/// transmission completion future (`done_w`).
+struct P3OutgoingReader {
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    resources: Arc<Mutex<ResourceTable>>,
+    body_bytes: Option<VecDeque<u8>>,
+    body_stream: Option<u32>,
+    body_ws: Option<u32>,
+    body_ws_joined: bool,
+    pending_body_read: bool,
+    body_ws_waker_tok: Option<u64>,
+    body_eof: bool,
+    total_body_read: usize,
+    max_body_bytes: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+    trailers_data: Option<P3HeaderList>,
+    trailers_future: Option<u32>,
+    trailers_ws: Option<u32>,
+    trailers_ws_joined: bool,
+    pending_trailers_read: bool,
+    trailers_ws_waker_tok: Option<u64>,
+    done_w: Option<u32>,
+}
+
+impl P3OutgoingReader {
+    fn from_extracted(
+        async_state: Arc<Mutex<AsyncStateTable>>,
+        resources: Arc<Mutex<ResourceTable>>,
+        resp: P3ExtractedResponse,
+        max_body_bytes: usize,
+        max_headers: usize,
+        max_header_bytes: usize,
+    ) -> Self {
+        let body_eof = resp.body_bytes.is_none() && resp.body_stream.is_none();
+        Self {
+            async_state,
+            resources,
+            body_bytes: resp.body_bytes.map(VecDeque::from),
+            body_stream: resp.body_stream,
+            body_ws: None,
+            body_ws_joined: false,
+            pending_body_read: false,
+            body_ws_waker_tok: None,
+            body_eof,
+            total_body_read: 0,
+            max_body_bytes,
+            max_headers,
+            max_header_bytes,
+            trailers_data: resp.trailers_data,
+            trailers_future: resp.trailers_future,
+            trailers_ws: None,
+            trailers_ws_joined: false,
+            pending_trailers_read: false,
+            trailers_ws_waker_tok: None,
+            done_w: resp.done_w,
+        }
+    }
+
+    fn resolve_done_ok(&mut self) {
+        if let Some(dw) = self.done_w.take() {
+            write_future_reliably_sync(&self.async_state, dw, ComponentVal::ok(None));
+        }
+    }
+
+    fn resolve_done_err(&mut self, err: &HttpErrorCode) {
+        if let Some(dw) = self.done_w.take() {
+            write_future_reliably_sync(
+                &self.async_state,
+                dw,
+                ComponentVal::err(Some(err.to_val())),
+            );
+        }
+    }
+
+    fn cleanup_body(&mut self, ag: &mut AsyncStateTable) {
+        if let (Some(set), Some(tok)) = (self.body_ws, self.body_ws_waker_tok.take()) {
+            ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+        }
+        if let Some(r) = self.body_stream.take() {
+            if self.pending_body_read {
+                let _ = ag.stream_cancel_read(r);
+                self.pending_body_read = false;
+            }
+            if self.body_ws_joined {
+                let _ = ag.waitable_join(r, 0);
+                self.body_ws_joined = false;
+            }
+            let _ = ag.stream_drop_readable(r);
+        }
+        if let Some(set) = self.body_ws.take() {
+            let _ = ag.waitable_set_drop(set);
+        }
+    }
+
+    fn cleanup_trailers(&mut self, ag: &mut AsyncStateTable) {
+        if let (Some(set), Some(tok)) = (self.trailers_ws, self.trailers_ws_waker_tok.take()) {
+            ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+        }
+        if let Some(r) = self.trailers_future.take() {
+            if self.pending_trailers_read {
+                let _ = ag.future_cancel_read(r);
+                self.pending_trailers_read = false;
+            }
+            if self.trailers_ws_joined {
+                let _ = ag.waitable_join(r, 0);
+                self.trailers_ws_joined = false;
+            }
+            let _ = ag.future_drop_readable(r);
+        }
+        if let Some(set) = self.trailers_ws.take() {
+            let _ = ag.waitable_set_drop(set);
+        }
+    }
+
+    fn ensure_body_ws(&mut self, ag: &mut AsyncStateTable, r: u32) -> Option<u32> {
+        if let Some(set) = self.body_ws {
+            return Some(set);
+        }
+        let set = ag.waitable_set_new().ok()?;
+        if ag.waitable_join(r, set).is_err() {
+            let _ = ag.waitable_set_drop(set);
+            return None;
+        }
+        self.body_ws_joined = true;
+        self.body_ws = Some(set);
+        Some(set)
+    }
+
+    fn ensure_trailers_ws(&mut self, ag: &mut AsyncStateTable, r: u32) -> Option<u32> {
+        if let Some(set) = self.trailers_ws {
+            return Some(set);
+        }
+        let set = ag.waitable_set_new().ok()?;
+        if ag.waitable_join(r, set).is_err() {
+            let _ = ag.waitable_set_drop(set);
+            return None;
+        }
+        self.trailers_ws_joined = true;
+        self.trailers_ws = Some(set);
+        Some(set)
+    }
+
+    fn decode_and_account(&mut self, items: Vec<ComponentVal>) -> P3OutgoingReadChunk {
+        let mut chunk = Vec::with_capacity(items.len());
+        if let Err(e) = decode_u8_items(items, &mut chunk) {
+            return P3OutgoingReadChunk::Aborted(e.to_string());
+        }
+        let next_total = self.total_body_read.saturating_add(chunk.len());
+        if next_total > self.max_body_bytes {
+            return P3OutgoingReadChunk::Aborted(format!(
+                "HTTP response body exceeded max_http_body_bytes ({})",
+                self.max_body_bytes
+            ));
+        }
+        self.total_body_read = next_total;
+        P3OutgoingReadChunk::Bytes(chunk)
+    }
+
+    /// Attempts to pull the next chunk of response body bytes non-blockingly.
+    fn poll_body_chunk(
+        &mut self,
+        max_bytes: usize,
+        guest_done: bool,
+        cx: &Context<'_>,
+    ) -> P3OutgoingReadChunk {
+        if self.body_eof {
+            return P3OutgoingReadChunk::Eof;
+        }
+        if let Some(ref mut buf) = self.body_bytes {
+            if buf.is_empty() {
+                self.body_bytes = None;
+                self.body_eof = true;
+                return P3OutgoingReadChunk::Eof;
+            }
+            let take = buf.len().min(max_bytes.max(1));
+            let chunk: Vec<u8> = buf.drain(..take).collect();
+            let next_total = self.total_body_read.saturating_add(chunk.len());
+            if next_total > self.max_body_bytes {
+                self.body_bytes = None;
+                return P3OutgoingReadChunk::Aborted(format!(
+                    "HTTP response body exceeded max_http_body_bytes ({})",
+                    self.max_body_bytes
+                ));
+            }
+            self.total_body_read = next_total;
+            return P3OutgoingReadChunk::Bytes(chunk);
+        }
+
+        let Some(br) = self.body_stream else {
+            self.body_eof = true;
+            return P3OutgoingReadChunk::Eof;
+        };
+
+        let async_state = Arc::clone(&self.async_state);
+        let Ok(mut ag) = async_state.lock() else {
+            return P3OutgoingReadChunk::Aborted("async state lock poisoned".to_owned());
+        };
+        if let (Some(set), Some(tok)) = (self.body_ws, self.body_ws_waker_tok.take()) {
+            ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+        }
+
+        if self.pending_body_read {
+            if let Some(set) = self.body_ws {
+                match ag.waitable_set_poll(set) {
+                    Ok(Some(ev)) if ev.code == AsyncEventCode::StreamRead => {
+                        self.pending_body_read = false;
+                        let count = AsyncResultCode::count(ev.payload);
+                        if count > 0 {
+                            match ag.stream_take_delivered(br) {
+                                Ok(items) => return self.decode_and_account(items),
+                                Err(e) => {
+                                    self.cleanup_body(&mut ag);
+                                    return P3OutgoingReadChunk::Aborted(e.to_string());
+                                }
+                            }
+                        }
+                        let status = AsyncResultCode::status(ev.payload);
+                        if status == AsyncResultCode::DROPPED
+                            || status == AsyncResultCode::CANCELLED
+                        {
+                            self.cleanup_body(&mut ag);
+                            self.body_eof = true;
+                            return P3OutgoingReadChunk::Eof;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        if guest_done {
+                            self.cleanup_body(&mut ag);
+                            return P3OutgoingReadChunk::Aborted(
+                                "WASI 0.3 HTTP handler exited without closing response body stream"
+                                    .to_owned(),
+                            );
+                        }
+                        self.body_ws_waker_tok = ag
+                            .register_waitable_set_waker_in(
+                                HOST_ASYNC_INSTANCE_ID,
+                                set,
+                                cx.waker().clone(),
+                            )
+                            .ok();
+                        return P3OutgoingReadChunk::Pending;
+                    }
+                    Err(e) => {
+                        self.cleanup_body(&mut ag);
+                        return P3OutgoingReadChunk::Aborted(e.to_string());
+                    }
+                }
+            } else {
+                self.pending_body_read = false;
+            }
+        }
+
+        let cap = max_bytes.clamp(1, STREAM_CHUNK_ITEMS);
+        match ag.stream_read(br, cap) {
+            Ok((code, _items)) if AsyncResultCode::is_blocked(code) => {
+                self.pending_body_read = true;
+                if guest_done {
+                    self.cleanup_body(&mut ag);
+                    return P3OutgoingReadChunk::Aborted(
+                        "WASI 0.3 HTTP handler exited without closing response body stream"
+                            .to_owned(),
+                    );
+                }
+                if let Some(set) = self.ensure_body_ws(&mut ag, br) {
+                    self.body_ws_waker_tok = ag
+                        .register_waitable_set_waker_in(
+                            HOST_ASYNC_INSTANCE_ID,
+                            set,
+                            cx.waker().clone(),
+                        )
+                        .ok();
+                }
+                P3OutgoingReadChunk::Pending
+            }
+            Ok((_, items)) if !items.is_empty() => self.decode_and_account(items),
+            Ok((code, _)) => {
+                let status = AsyncResultCode::status(code);
+                if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
+                    self.cleanup_body(&mut ag);
+                    self.body_eof = true;
+                    P3OutgoingReadChunk::Eof
+                } else {
+                    P3OutgoingReadChunk::Pending
+                }
+            }
+            Err(e) => {
+                self.cleanup_body(&mut ag);
+                P3OutgoingReadChunk::Aborted(e.to_string())
+            }
+        }
+    }
+
+    fn decode_trailers_val(&self, val: Option<ComponentVal>) -> P3TrailersPoll {
+        match val {
+            Some(ComponentVal::Result(Ok(Some(inner)))) => match *inner {
+                ComponentVal::Option(None) => P3TrailersPoll::Ready(None),
+                ComponentVal::Option(Some(h_val)) => match *h_val {
+                    ComponentVal::Own(fh) => {
+                        let extracted = {
+                            let Ok(mut table) = self.resources.lock() else {
+                                return P3TrailersPoll::Aborted(
+                                    "resource table lock poisoned".to_owned(),
+                                );
+                            };
+                            let entries = match table.get_host_payload::<P3HttpFields>(fh) {
+                                Ok(f) => f.entries.clone(),
+                                Err(e) => return P3TrailersPoll::Aborted(e.to_string()),
+                            };
+                            let dtor = table.drop_handle(fh.type_id, fh.table_id);
+                            (entries, dtor)
+                        };
+                        drop(extracted.1);
+                        match validate_p3_headers(
+                            extracted.0,
+                            self.max_headers,
+                            self.max_header_bytes,
+                        ) {
+                            Ok(valid) => {
+                                if valid.is_empty() {
+                                    P3TrailersPoll::Ready(None)
+                                } else {
+                                    P3TrailersPoll::Ready(Some(valid))
+                                }
+                            }
+                            Err(msg) => P3TrailersPoll::Aborted(msg.to_owned()),
+                        }
+                    }
+                    _ => P3TrailersPoll::Aborted("invalid response trailers handle".to_owned()),
+                },
+                _ => P3TrailersPoll::Aborted("invalid response trailers option".to_owned()),
+            },
+            Some(ComponentVal::Result(Err(Some(err_val)))) => {
+                P3TrailersPoll::Aborted(format!("response trailers future failed: {err_val:?}"))
+            }
+            Some(ComponentVal::Result(Err(None))) => {
+                P3TrailersPoll::Aborted("response trailers future returned error".to_owned())
+            }
+            None => P3TrailersPoll::Aborted(
+                "response trailers future dropped without resolving".to_owned(),
+            ),
+            _ => P3TrailersPoll::Aborted("unexpected response trailers value".to_owned()),
+        }
+    }
+
+    /// Polls response trailers after `body_eof` has been reached.
+    fn poll_trailers(&mut self, guest_done: bool, cx: &Context<'_>) -> P3TrailersPoll {
+        if let Some(tr_data) = self.trailers_data.take() {
+            return if tr_data.is_empty() {
+                P3TrailersPoll::Ready(None)
+            } else {
+                P3TrailersPoll::Ready(Some(tr_data))
+            };
+        }
+        let Some(tr_r) = self.trailers_future else {
+            return P3TrailersPoll::Ready(None);
+        };
+
+        let val_opt = {
+            let async_state = Arc::clone(&self.async_state);
+            let Ok(mut ag) = async_state.lock() else {
+                return P3TrailersPoll::Aborted("async state lock poisoned".to_owned());
+            };
+            if let (Some(set), Some(tok)) = (self.trailers_ws, self.trailers_ws_waker_tok.take()) {
+                ag.unregister_waitable_set_waker_in(HOST_ASYNC_INSTANCE_ID, set, tok);
+            }
+
+            if self.pending_trailers_read {
+                if let Some(set) = self.trailers_ws {
+                    match ag.waitable_set_poll(set) {
+                        Ok(Some(ev)) if ev.code == AsyncEventCode::FutureRead => {
+                            self.pending_trailers_read = false;
+                            let status = AsyncResultCode::status(ev.payload);
+                            let out = if status == AsyncResultCode::COMPLETED {
+                                ag.future_take_delivered(tr_r).ok().flatten()
+                            } else {
+                                None
+                            };
+                            self.cleanup_trailers(&mut ag);
+                            out
+                        }
+                        Ok(Some(_)) => return P3TrailersPoll::Pending,
+                        Ok(None) => {
+                            if guest_done {
+                                self.cleanup_trailers(&mut ag);
+                                return P3TrailersPoll::Aborted(
+                                    "WASI 0.3 HTTP handler exited without resolving response trailers future".to_owned(),
+                                );
+                            }
+                            self.trailers_ws_waker_tok = ag
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    cx.waker().clone(),
+                                )
+                                .ok();
+                            return P3TrailersPoll::Pending;
+                        }
+                        Err(e) => {
+                            self.cleanup_trailers(&mut ag);
+                            return P3TrailersPoll::Aborted(e.to_string());
+                        }
+                    }
+                } else {
+                    self.pending_trailers_read = false;
+                    return P3TrailersPoll::Pending;
+                }
+            } else {
+                match ag.future_read(tr_r) {
+                    Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                        self.pending_trailers_read = true;
+                        if guest_done {
+                            self.cleanup_trailers(&mut ag);
+                            return P3TrailersPoll::Aborted(
+                                "WASI 0.3 HTTP handler exited without resolving response trailers future".to_owned(),
+                            );
+                        }
+                        if let Some(set) = self.ensure_trailers_ws(&mut ag, tr_r) {
+                            self.trailers_ws_waker_tok = ag
+                                .register_waitable_set_waker_in(
+                                    HOST_ASYNC_INSTANCE_ID,
+                                    set,
+                                    cx.waker().clone(),
+                                )
+                                .ok();
+                        }
+                        return P3TrailersPoll::Pending;
+                    }
+                    Ok((_, val)) => {
+                        self.cleanup_trailers(&mut ag);
+                        val
+                    }
+                    Err(e) => {
+                        self.cleanup_trailers(&mut ag);
+                        return P3TrailersPoll::Aborted(e.to_string());
+                    }
+                }
+            }
+        };
+        self.decode_trailers_val(val_opt)
+    }
+
+    /// Fast buffered drain helper used when `guest_done == true` and all response body bytes and
+    /// trailers are already sitting ready in `AsyncStateTable`. Returns `Some(Ok((body, trailers)))`
+    /// if completely drained immediately, `Some(Err(msg))` on limit/protocol error, or `None` if
+    /// still blocked.
+    fn try_drain_all_immediate(
+        &mut self,
+    ) -> Option<std::result::Result<P3DrainedResponse, String>> {
+        let mut body = Vec::new();
+        let noop_waker = Waker::noop();
+        let cx = Context::from_waker(noop_waker);
+        loop {
+            match self.poll_body_chunk(STREAM_CHUNK_ITEMS, true, &cx) {
+                P3OutgoingReadChunk::Bytes(chunk) => body.extend_from_slice(&chunk),
+                P3OutgoingReadChunk::Eof => break,
+                P3OutgoingReadChunk::Pending => return None,
+                P3OutgoingReadChunk::Aborted(msg) => return Some(Err(msg)),
+            }
+        }
+        match self.poll_trailers(true, &cx) {
+            P3TrailersPoll::Ready(tr) => Some(Ok((body, tr))),
+            P3TrailersPoll::Pending => None,
+            P3TrailersPoll::Aborted(msg) => Some(Err(msg)),
+        }
+    }
+}
+
+impl Drop for P3OutgoingReader {
+    fn drop(&mut self) {
+        let async_state = Arc::clone(&self.async_state);
+        if let Ok(mut ag) = async_state.lock() {
+            self.cleanup_body(&mut ag);
+            self.cleanup_trailers(&mut ag);
+        }
+        if let Some(dw) = self.done_w.take() {
+            write_future_reliably_sync(
+                &self.async_state,
+                dw,
+                ComponentVal::err(Some(HttpErrorCode::ConnectionTerminated.to_val())),
+            );
+        }
+    }
+}
+
+fn extract_p3_response_from_result(
+    resources: &Arc<Mutex<ResourceTable>>,
+    resp_ty: ResourceTypeId,
+    val: Option<ComponentVal>,
+) -> std::result::Result<Option<P3ExtractedResponse>, String> {
+    match val {
+        Some(ComponentVal::Result(Ok(Some(inner)))) => match *inner {
+            ComponentVal::Own(resp_h) => {
+                if resp_h.type_id != resp_ty {
+                    return Err(
+                        "wasi:http/handler@0.3.0::handle returned wrong resource type".to_owned(),
+                    );
+                }
+                let (extracted, _drop_resp) = {
+                    let mut table = resources
+                        .lock()
+                        .map_err(|_| "resource table lock poisoned".to_owned())?;
+                    let extracted = {
+                        let resp = table
+                            .get_host_payload::<P3HttpResponse>(resp_h)
+                            .map_err(|e| e.to_string())?;
+                        let mut st = resp.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.extract_for_server()
+                    };
+                    let dtor = table
+                        .drop_handle(resp_h.type_id, resp_h.table_id)
+                        .map_err(|e| e.to_string())?;
+                    (extracted, dtor)
+                };
+                drop(_drop_resp);
+                Ok(extracted)
+            }
+            _ => Err("wasi:http/handler@0.3.0::handle ok value was not own<response>".to_owned()),
+        },
+        Some(ComponentVal::Result(Err(Some(err_val)))) => {
+            Err(format!("handler returned error-code: {err_val:?}"))
+        }
+        Some(ComponentVal::Result(Err(None))) => Err("handler returned error-code".to_owned()),
+        _ => Err("unexpected return value from wasi:http/handler@0.3.0::handle".to_owned()),
+    }
+}
+
+/// Allocates a `wasi:http/types@0.3.0::request` resource plus host-owned writable body stream and
+/// trailers future handles for invoking `wasi:http/handler@0.3.0::handle`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_p3_incoming_request<T>(
+    instance: &NativeComponentInstance<T>,
+    req_ty: ResourceTypeId,
+    fields_ty: Option<ResourceTypeId>,
+    method: String,
+    scheme: String,
+    authority: String,
+    path_with_query: String,
+    headers: P3HeaderList,
+    has_body: bool,
+    max_headers: usize,
+    max_header_bytes: usize,
+) -> Result<(ResourceHandle, Option<u32>, Option<u32>)> {
+    let valid_headers = validate_p3_headers(headers, max_headers, max_header_bytes)
+        .map_err(|msg| component_err(ComponentError::canon(msg)))?;
+    let async_state = Arc::clone(instance.async_state());
+    let trailers_ty = trailers_future_val_type(fields_ty);
+
+    let (req_body_r, req_body_w, req_tr_r, req_tr_w) = {
+        let mut ag = async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let (br, bw) = if has_body {
+            let (r, w) = ag.stream_new(Some(ValType::U8)).map_err(component_err)?;
+            (Some(r), Some(w))
+        } else {
+            (None, None)
+        };
+        let (tr, tw) = match alloc_completion_future(&mut ag, trailers_ty) {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(w) = bw {
+                    let _ = ag.stream_drop_writable(w);
+                }
+                if let Some(r) = br {
+                    let _ = ag.stream_drop_readable(r);
+                }
+                return Err(e);
+            }
+        };
+        (br, bw, tr, tw)
+    };
+
+    let p3_req = P3HttpRequest {
+        method,
+        scheme: Some(scheme),
+        authority: Some(authority),
+        path_with_query: Some(path_with_query),
+        headers: valid_headers,
+        contents: req_body_r,
+        trailers: Some(req_tr_r),
+        done_w: None,
+        options: P3HttpRequestOptions::default(),
+        async_state: Some(Arc::downgrade(&async_state)),
+    };
+
+    let req_h = {
+        let mut table = instance
+            .resources()
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("resource table poisoned")))?;
+        match table.new_host_own(req_ty, p3_req) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Ok(mut ag) = async_state.lock() {
+                    if let Some(w) = req_body_w {
+                        let _ = ag.stream_drop_writable(w);
+                    }
+                    let _ = ag.future_drop_writable(req_tr_w);
+                }
+                return Err(component_err(e));
+            }
+        }
+    };
+
+    Ok((req_h, req_body_w, Some(req_tr_w)))
+}
+
+struct RunSingleP3HandlerFuture<'a> {
+    guest_fut: Option<P3GuestCallFuture<'a>>,
+    guest_result: Option<Result<Option<ComponentVal>>>,
+    resources: Arc<Mutex<ResourceTable>>,
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    resp_ty: ResourceTypeId,
+    tracker: P3ServerResponseTrackerGuard,
+    incoming_feeder: P3IncomingBodyFeeder,
+    outgoing: Option<(u16, P3HeaderList, P3OutgoingReader, Vec<u8>)>,
+    outgoing_done: Option<(HttpResponse, Option<P3HeaderList>)>,
+    max_body_bytes: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+}
+
+impl Future for RunSingleP3HandlerFuture<'_> {
+    type Output = Result<(HttpResponse, Option<P3HeaderList>)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            let mut progressed = false;
+
+            if !this.incoming_feeder.is_done() {
+                match this.incoming_feeder.step(None, cx) {
+                    P3IncomingFeedStep::Progress | P3IncomingFeedStep::Done => progressed = true,
+                    P3IncomingFeedStep::Backpressured | P3IncomingFeedStep::Idle => {}
+                }
+            }
+
+            if let Some(mut gf) = this.guest_fut.take() {
+                match gf.as_mut().poll(cx) {
+                    Poll::Ready(res) => {
+                        this.guest_result = Some(res);
+                        progressed = true;
+                    }
+                    Poll::Pending => {
+                        this.guest_fut = Some(gf);
+                    }
+                }
+            }
+
+            let guest_done = this.guest_fut.is_none();
+
+            if this.outgoing.is_none() && this.outgoing_done.is_none() {
+                let extracted = if !guest_done {
+                    this.tracker.take_transferred_response(&this.resources)
+                } else {
+                    match this.guest_result.take() {
+                        Some(Ok(val)) => {
+                            match extract_p3_response_from_result(
+                                &this.resources,
+                                this.resp_ty,
+                                val,
+                            ) {
+                                Ok(Some(resp)) => Some(resp),
+                                Ok(None) => {
+                                    return Poll::Ready(Err(component_err(ComponentError::canon(
+                                        "wasi:http/handler@0.3.0::handle response already consumed",
+                                    ))));
+                                }
+                                Err(msg) => {
+                                    return Poll::Ready(Err(component_err(ComponentError::canon(
+                                        msg,
+                                    ))));
+                                }
+                            }
+                        }
+                        Some(Err(err)) => return Poll::Ready(Err(err)),
+                        None => None,
+                    }
+                };
+
+                if let Some(resp) = extracted {
+                    let valid_headers = match validate_p3_headers(
+                        resp.headers.clone(),
+                        this.max_headers,
+                        this.max_header_bytes,
+                    ) {
+                        Ok(h) => h,
+                        Err(msg) => {
+                            return Poll::Ready(Err(component_err(ComponentError::canon(msg))));
+                        }
+                    };
+                    let status = resp.status;
+                    let reader = P3OutgoingReader::from_extracted(
+                        Arc::clone(&this.async_state),
+                        Arc::clone(&this.resources),
+                        resp,
+                        this.max_body_bytes,
+                        this.max_headers,
+                        this.max_header_bytes,
+                    );
+                    this.outgoing = Some((status, valid_headers, reader, Vec::new()));
+                    progressed = true;
+                }
+            } else if guest_done && let Some(res) = this.guest_result.take() {
+                match res {
+                    Ok(val) => {
+                        // Drop the transferred response handle now that `guest_fut` returned it.
+                        let _ = extract_p3_response_from_result(&this.resources, this.resp_ty, val);
+                    }
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+            }
+
+            if let Some((status, headers, reader, body)) = this.outgoing.as_mut() {
+                if !reader.body_eof {
+                    match reader.poll_body_chunk(STREAM_CHUNK_ITEMS, guest_done, cx) {
+                        P3OutgoingReadChunk::Bytes(chunk) => {
+                            body.extend_from_slice(&chunk);
+                            progressed = true;
+                        }
+                        P3OutgoingReadChunk::Eof => progressed = true,
+                        P3OutgoingReadChunk::Pending => {}
+                        P3OutgoingReadChunk::Aborted(msg) => {
+                            reader.resolve_done_err(&HttpErrorCode::HttpResponseIncomplete);
+                            return Poll::Ready(Err(component_err(ComponentError::canon(msg))));
+                        }
+                    }
+                }
+                if reader.body_eof {
+                    match reader.poll_trailers(guest_done, cx) {
+                        P3TrailersPoll::Ready(trailers) => {
+                            reader.resolve_done_ok();
+                            let resp = HttpResponse {
+                                status: *status,
+                                headers: std::mem::take(headers),
+                                body: std::mem::take(body),
+                            };
+                            this.outgoing = None;
+                            this.outgoing_done = Some((resp, trailers));
+                            progressed = true;
+                        }
+                        P3TrailersPoll::Pending => {}
+                        P3TrailersPoll::Aborted(msg) => {
+                            reader.resolve_done_err(&HttpErrorCode::HttpResponseIncomplete);
+                            return Poll::Ready(Err(component_err(ComponentError::canon(msg))));
+                        }
+                    }
+                }
+            }
+
+            if guest_done && this.outgoing_done.is_some() {
+                if let Some(Err(err)) = this.guest_result.take() {
+                    return Poll::Ready(Err(err));
+                }
+                return Poll::Ready(Ok(this.outgoing_done.take().expect("outgoing done")));
+            }
+
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+/// Invokes a component's exported `wasi:http/handler@0.3.0::handle` (or SemVer-compatible `0.3.*`)
+/// async function with `request` on a managed guest fiber and returns its [`HttpResponse`].
+///
+/// Streams the incoming request body over native WASI `0.3.0` `stream<u8>` + trailers
+/// `future<result<option<fields>, error-code>>` and drains the guest's response stream and
+/// trailers concurrently while enforcing default [`WasiP2Config`] header and body size limits.
+pub async fn run_wasi_p3_http_handler_async<T: Send + 'static>(
+    store: &mut Store<T>,
+    instance: &NativeComponentInstance<T>,
+    request: HttpRequest,
+) -> Result<HttpResponse> {
+    let default_cfg = WasiP2Config::default();
+    let (resp, _) = run_wasi_p3_http_handler_with_config_async(
+        store,
+        instance,
+        request,
+        None,
+        None,
+        &default_cfg,
+    )
+    .await?;
+    Ok(resp)
+}
+
+/// Configurable variant of [`run_wasi_p3_http_handler_async`] supporting optional incoming
+/// trailers, explicit [`WasiP3Types`], and custom [`WasiP2Config`] HTTP size limits, returning
+/// both the [`HttpResponse`] and any response trailers.
+pub async fn run_wasi_p3_http_handler_with_config_async<T: Send + 'static>(
+    store: &mut Store<T>,
+    instance: &NativeComponentInstance<T>,
+    request: HttpRequest,
+    trailers: Option<Vec<(String, Vec<u8>)>>,
+    types: Option<WasiP3Types>,
+    config: &WasiP2Config,
+) -> Result<(HttpResponse, Option<Vec<(String, Vec<u8>)>>)> {
+    attach_wasi_p3_instance(instance);
+    if request.body.len() > config.max_http_body_bytes {
+        return Err(component_err(ComponentError::canon(format!(
+            "HTTP request body exceeded max_http_body_bytes ({})",
+            config.max_http_body_bytes
+        ))));
+    }
+    let valid_trailers = match trailers {
+        Some(tr) => Some(
+            validate_p3_headers(tr, config.max_http_headers, config.max_http_header_bytes)
+                .map_err(|msg| component_err(ComponentError::canon(msg)))?,
+        ),
+        None => None,
+    };
+
+    let (handle_fn, req_ty, resp_ty) = resolve_p3_http_handler_func(instance)?;
+    let fields_ty = types.map(|t| t.http_fields);
+    let has_body = !request.body.is_empty();
+    let (req_h, req_body_w, req_tr_w) = prepare_p3_incoming_request(
+        instance,
+        req_ty,
+        fields_ty,
+        request.method,
+        request.scheme,
+        request.authority,
+        request.path_with_query,
+        request.headers,
+        has_body,
+        config.max_http_headers,
+        config.max_http_header_bytes,
+    )?;
+
+    let resources = Arc::clone(instance.resources());
+    let async_state = Arc::clone(instance.async_state());
+    let tracker = P3ServerResponseTrackerGuard::register(&resources);
+    let incoming_feeder = P3IncomingBodyFeeder::new(
+        Arc::clone(&async_state),
+        Arc::clone(&resources),
+        fields_ty,
+        config.max_http_headers,
+        config.max_http_header_bytes,
+        req_body_w,
+        req_tr_w,
+        request.body,
+        true,
+        valid_trailers,
+    );
+
+    let native_res = instance.native_resources().clone();
+    let guest_fut = Box::pin(async move {
+        handle_fn
+            .call_async(store, &native_res, &[ComponentVal::Own(req_h)])
+            .await
+    });
+
+    RunSingleP3HandlerFuture {
+        guest_fut: Some(guest_fut),
+        guest_result: None,
+        resources,
+        async_state,
+        resp_ty,
+        tracker,
+        incoming_feeder,
+        outgoing: None,
+        outgoing_done: None,
+        max_body_bytes: config.max_http_body_bytes,
+        max_headers: config.max_http_headers,
+        max_header_bytes: config.max_http_header_bytes,
+    }
+    .await
+}
+
+// -----------------------------------------------------------------------------
+// Native Streaming WASI Preview 3 (`0.3.0`) HTTP/1.1 & HTTPS Server
+// -----------------------------------------------------------------------------
+
+enum P3OutgoingPumpState {
+    WaitingForResponse,
+    CountingHead {
+        status: u16,
+        headers: P3HeaderList,
+        reader: P3OutgoingReader,
+        counted_bytes: usize,
+    },
+    Streaming {
+        mode: StreamingResponseMode,
+        reader: P3OutgoingReader,
+        wire_buf: VecDeque<u8>,
+        body_bytes_queued: usize,
+        final_frame_queued: bool,
+        write_deadline: Instant,
+    },
+    BufferedWrite {
+        wire: Vec<u8>,
+        written: usize,
+        write_deadline: Instant,
+        done_w: Option<u32>,
+    },
+    Finished {
+        write_failed: bool,
+    },
+}
+
+enum P3OutgoingPumpStep {
+    Progress,
+    WaitingForGuest,
+    WouldBlock { deadline: Instant },
+    Done,
+}
+
+struct P3ExchangeOutcome {
+    keep_alive: bool,
+    write_failed: bool,
+    status: u16,
+    error: Option<String>,
+    remaining_decoder: IncomingBodyDecoder,
+}
+
+struct DriveP3ExchangeFuture<'a> {
+    conn: &'a mut AsyncServerConn,
+    guest_fut: Option<P3GuestCallFuture<'a>>,
+    guest_result: Option<Result<Option<ComponentVal>>>,
+    resources: Arc<Mutex<ResourceTable>>,
+    async_state: Arc<Mutex<AsyncStateTable>>,
+    resp_ty: ResourceTypeId,
+    tracker: P3ServerResponseTrackerGuard,
+    incoming_decoder: IncomingBodyDecoder,
+    incoming_state: Option<Arc<StreamingIncomingBodyState>>,
+    incoming_feeder: P3IncomingBodyFeeder,
+    incoming_read_deadline: Instant,
+    incoming_backpressured_since: Option<Instant>,
+    incoming_error: Option<HttpErrorCode>,
+    out_state: P3OutgoingPumpState,
+    keep_alive: bool,
+    req_method: String,
+    is_http_1_0: bool,
+    write_timeout: Duration,
+    max_body_bytes: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+    response_status: u16,
+    response_error: Option<String>,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl DriveP3ExchangeFuture<'_> {
+    fn has_explicit_valid_content_length(headers: &[(String, Vec<u8>)]) -> bool {
+        headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-length")
+                && !v.is_empty()
+                && v.iter().all(u8::is_ascii_digit)
+        })
+    }
+
+    fn incoming_error_response(&self) -> Option<(u16, &'static str)> {
+        match self.incoming_error.as_ref()? {
+            HttpErrorCode::HttpRequestBodySize(_) => Some((413, "Payload Too Large")),
+            HttpErrorCode::HttpProtocolError
+            | HttpErrorCode::HttpResponseIncomplete
+            | HttpErrorCode::HttpResponseTrailerSectionSize(_) => Some((400, "Bad Request")),
+            _ => None,
+        }
+    }
+
+    fn set_buffered_error(&mut self, status: u16, msg: String, done_w: Option<u32>) {
+        if let Some(dw) = done_w {
+            write_future_reliably_sync(
+                &self.async_state,
+                dw,
+                ComponentVal::err(Some(HttpErrorCode::HttpProtocolError.to_val())),
+            );
+        }
+        self.keep_alive = false;
+        self.response_status = status;
+        self.response_error = Some(msg.clone());
+        self.out_state = P3OutgoingPumpState::BufferedWrite {
+            wire: serialize_error_response(&self.req_method, status, &msg),
+            written: 0,
+            write_deadline: Instant::now() + self.write_timeout,
+            done_w: None,
+        };
+    }
+
+    fn try_begin_outgoing_response(&mut self, guest_done: bool) -> bool {
+        let early = if !guest_done {
+            self.tracker.take_transferred_response(&self.resources)
+        } else {
+            None
+        };
+
+        if early.is_none() && !guest_done {
+            return false;
+        }
+
+        // If the incoming request body decoder already recorded a 400/413 error before response
+        // headers were committed, give that error precedence and close the connection.
+        if let Some((status, msg)) = self.incoming_error_response() {
+            if let Some(resp) = early {
+                drop(P3OutgoingReader::from_extracted(
+                    Arc::clone(&self.async_state),
+                    Arc::clone(&self.resources),
+                    resp,
+                    self.max_body_bytes,
+                    self.max_headers,
+                    self.max_header_bytes,
+                ));
+            }
+            if guest_done
+                && let Some(Ok(val)) = self.guest_result.take()
+                && let Ok(Some(resp)) =
+                    extract_p3_response_from_result(&self.resources, self.resp_ty, val)
+            {
+                drop(P3OutgoingReader::from_extracted(
+                    Arc::clone(&self.async_state),
+                    Arc::clone(&self.resources),
+                    resp,
+                    self.max_body_bytes,
+                    self.max_headers,
+                    self.max_header_bytes,
+                ));
+            }
+            self.set_buffered_error(status, msg.to_owned(), None);
+            return true;
+        }
+
+        let resp = if let Some(r) = early {
+            r
+        } else {
+            match self.guest_result.take() {
+                Some(Ok(val)) => {
+                    match extract_p3_response_from_result(&self.resources, self.resp_ty, val) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => {
+                            self.set_buffered_error(
+                                500,
+                                "component error: response handle already consumed".to_owned(),
+                                None,
+                            );
+                            return true;
+                        }
+                        Err(msg) => {
+                            self.set_buffered_error(500, format!("component error: {msg}"), None);
+                            return true;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    self.set_buffered_error(500, format!("component error: {e}"), None);
+                    return true;
+                }
+                None => {
+                    self.set_buffered_error(
+                        500,
+                        "component error: wasi:http/handler@0.3.0::handle exited without result"
+                            .to_owned(),
+                        None,
+                    );
+                    return true;
+                }
+            }
+        };
+
+        if !(200..=599).contains(&resp.status) {
+            let status_code = resp.status;
+            let done_w = resp.done_w;
+            drop(P3OutgoingReader::from_extracted(
+                Arc::clone(&self.async_state),
+                Arc::clone(&self.resources),
+                resp,
+                self.max_body_bytes,
+                self.max_headers,
+                self.max_header_bytes,
+            ));
+            self.set_buffered_error(
+                500,
+                format!("invalid informational/final HTTP response status: {status_code}"),
+                done_w,
+            );
+            return true;
+        }
+
+        let valid_headers = match validate_p3_headers(
+            resp.headers.clone(),
+            self.max_headers,
+            self.max_header_bytes,
+        ) {
+            Ok(h) => h,
+            Err(msg) => {
+                drop(P3OutgoingReader::from_extracted(
+                    Arc::clone(&self.async_state),
+                    Arc::clone(&self.resources),
+                    resp,
+                    self.max_body_bytes,
+                    self.max_headers,
+                    self.max_header_bytes,
+                ));
+                self.set_buffered_error(500, msg.to_owned(), None);
+                return true;
+            }
+        };
+
+        let (resp_has_close, _) = connection_header_tokens(&valid_headers);
+        if resp_has_close {
+            self.keep_alive = false;
+        }
+
+        let status = resp.status;
+        let mut reader = P3OutgoingReader::from_extracted(
+            Arc::clone(&self.async_state),
+            Arc::clone(&self.resources),
+            resp,
+            self.max_body_bytes,
+            self.max_headers,
+            self.max_header_bytes,
+        );
+
+        // Fast buffered path: guest has already finished and the entire body + trailers are ready.
+        if guest_done && let Some(drained) = reader.try_drain_all_immediate() {
+            let done_w = reader.done_w.take();
+            match drained {
+                Ok((body, trailers)) => {
+                    if !self.incoming_decoder.is_done() {
+                        self.incoming_state = None;
+                        if !self
+                            .incoming_decoder
+                            .drain_available_nonblocking(self.conn, MAX_UNCONSUMED_DRAIN_BYTES)
+                        {
+                            self.keep_alive = false;
+                        }
+                    }
+                    let http_resp = HttpResponse {
+                        status,
+                        headers: valid_headers,
+                        body,
+                    };
+                    match serialize_http1_response_with_options(
+                        &self.req_method,
+                        &http_resp,
+                        trailers.as_deref(),
+                        self.keep_alive,
+                        self.is_http_1_0,
+                    ) {
+                        Ok(wire) => {
+                            self.response_status = http_resp.status;
+                            self.out_state = P3OutgoingPumpState::BufferedWrite {
+                                wire,
+                                written: 0,
+                                write_deadline: Instant::now() + self.write_timeout,
+                                done_w,
+                            };
+                        }
+                        Err(_) => {
+                            self.set_buffered_error(
+                                500,
+                                "invalid HTTP response headers".to_owned(),
+                                done_w,
+                            );
+                        }
+                    }
+                }
+                Err(msg) => {
+                    self.set_buffered_error(500, msg, done_w);
+                }
+            }
+            return true;
+        }
+
+        // Streaming HEAD without explicit Content-Length: count guest bytes until EOF, then emit
+        // exact `content-length: N` with zero body bytes.
+        if self.req_method == "HEAD"
+            && status != 204
+            && status != 304
+            && !Self::has_explicit_valid_content_length(&valid_headers)
+        {
+            self.response_status = status;
+            self.out_state = P3OutgoingPumpState::CountingHead {
+                status,
+                headers: valid_headers,
+                reader,
+                counted_bytes: 0,
+            };
+            return true;
+        }
+
+        // True incremental streaming path: flush HTTP status + headers immediately!
+        match serialize_streaming_response_head(
+            &self.req_method,
+            status,
+            &valid_headers,
+            self.keep_alive,
+            self.is_http_1_0,
+        ) {
+            Ok((head_wire, mode, effective_keep_alive)) => {
+                self.keep_alive = effective_keep_alive;
+                self.response_status = status;
+                let wire_buf: VecDeque<u8> = head_wire.into();
+                self.out_state = P3OutgoingPumpState::Streaming {
+                    mode,
+                    reader,
+                    wire_buf,
+                    body_bytes_queued: 0,
+                    final_frame_queued: false,
+                    write_deadline: Instant::now() + self.write_timeout,
+                };
+            }
+            Err(_) => {
+                let done_w = reader.done_w.take();
+                drop(reader);
+                self.set_buffered_error(500, "invalid HTTP response headers".to_owned(), done_w);
+            }
+        }
+        true
+    }
+
+    fn step_outgoing_response(&mut self, guest_done: bool, cx: &Context<'_>) -> P3OutgoingPumpStep {
+        let incoming_err = self.incoming_error_response();
+        match &mut self.out_state {
+            P3OutgoingPumpState::WaitingForResponse => P3OutgoingPumpStep::WaitingForGuest,
+            P3OutgoingPumpState::CountingHead {
+                status,
+                headers,
+                reader,
+                counted_bytes,
+            } => {
+                if let Some((err_status, err_msg)) = incoming_err {
+                    let done_w = reader.done_w.take();
+                    self.set_buffered_error(err_status, err_msg.to_owned(), done_w);
+                    return P3OutgoingPumpStep::Progress;
+                }
+                let mut progressed = false;
+                if !reader.body_eof {
+                    match reader.poll_body_chunk(STREAM_CHUNK_ITEMS, guest_done, cx) {
+                        P3OutgoingReadChunk::Bytes(chunk) => {
+                            *counted_bytes = counted_bytes.saturating_add(chunk.len());
+                            progressed = true;
+                        }
+                        P3OutgoingReadChunk::Eof => progressed = true,
+                        P3OutgoingReadChunk::Pending => {}
+                        P3OutgoingReadChunk::Aborted(msg) => {
+                            let done_w = reader.done_w.take();
+                            self.set_buffered_error(500, msg, done_w);
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+                if reader.body_eof {
+                    match reader.poll_trailers(guest_done, cx) {
+                        P3TrailersPoll::Ready(_) => {
+                            let resp_status = *status;
+                            let done_w = reader.done_w.take();
+                            let mut final_headers = std::mem::take(headers);
+                            final_headers.push((
+                                "content-length".into(),
+                                counted_bytes.to_string().into_bytes(),
+                            ));
+                            let http_resp = HttpResponse {
+                                status: resp_status,
+                                headers: final_headers,
+                                body: Vec::new(),
+                            };
+                            match serialize_http1_response_with_options(
+                                &self.req_method,
+                                &http_resp,
+                                None,
+                                self.keep_alive,
+                                self.is_http_1_0,
+                            ) {
+                                Ok(wire) => {
+                                    self.response_status = resp_status;
+                                    self.out_state = P3OutgoingPumpState::BufferedWrite {
+                                        wire,
+                                        written: 0,
+                                        write_deadline: Instant::now() + self.write_timeout,
+                                        done_w,
+                                    };
+                                }
+                                Err(_) => {
+                                    self.set_buffered_error(
+                                        500,
+                                        "invalid HTTP response headers".to_owned(),
+                                        done_w,
+                                    );
+                                }
+                            }
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                        P3TrailersPoll::Pending => {}
+                        P3TrailersPoll::Aborted(msg) => {
+                            let done_w = reader.done_w.take();
+                            self.set_buffered_error(500, msg, done_w);
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+                if progressed {
+                    P3OutgoingPumpStep::Progress
+                } else {
+                    P3OutgoingPumpStep::WaitingForGuest
+                }
+            }
+            P3OutgoingPumpState::BufferedWrite {
+                wire,
+                written,
+                write_deadline,
+                done_w,
+            } => {
+                let mut progressed = false;
+                while *written < wire.len() {
+                    match self.conn.try_write_nonblocking(&wire[*written..]) {
+                        Ok(0) => {
+                            return if progressed {
+                                P3OutgoingPumpStep::Progress
+                            } else {
+                                P3OutgoingPumpStep::WouldBlock {
+                                    deadline: *write_deadline,
+                                }
+                            };
+                        }
+                        Ok(n) => {
+                            *written += n;
+                            *write_deadline = Instant::now() + self.write_timeout;
+                            progressed = true;
+                        }
+                        Err(_) => {
+                            if let Some(dw) = done_w.take() {
+                                write_future_reliably_sync(
+                                    &self.async_state,
+                                    dw,
+                                    ComponentVal::err(Some(
+                                        HttpErrorCode::ConnectionTerminated.to_val(),
+                                    )),
+                                );
+                            }
+                            self.keep_alive = false;
+                            self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+                match self.conn.try_flush_nonblocking() {
+                    Ok(true) => {
+                        if let Some(dw) = done_w.take() {
+                            write_future_reliably_sync(
+                                &self.async_state,
+                                dw,
+                                ComponentVal::ok(None),
+                            );
+                        }
+                        self.out_state = P3OutgoingPumpState::Finished {
+                            write_failed: false,
+                        };
+                        P3OutgoingPumpStep::Progress
+                    }
+                    Ok(false) => {
+                        if progressed {
+                            P3OutgoingPumpStep::Progress
+                        } else {
+                            P3OutgoingPumpStep::WouldBlock {
+                                deadline: *write_deadline,
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(dw) = done_w.take() {
+                            write_future_reliably_sync(
+                                &self.async_state,
+                                dw,
+                                ComponentVal::err(Some(
+                                    HttpErrorCode::ConnectionTerminated.to_val(),
+                                )),
+                            );
+                        }
+                        self.keep_alive = false;
+                        self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                        P3OutgoingPumpStep::Progress
+                    }
+                }
+            }
+            P3OutgoingPumpState::Streaming {
+                mode,
+                reader,
+                wire_buf,
+                body_bytes_queued,
+                final_frame_queued,
+                write_deadline,
+            } => {
+                let mut progressed = false;
+
+                // 1. Pull pending body bytes from guest `stream<u8>` into `wire_buf`.
+                if !*final_frame_queued
+                    && !reader.body_eof
+                    && wire_buf.len() < STREAM_BODY_HIGH_WATER
+                {
+                    let max_pull = STREAM_BODY_HIGH_WATER.saturating_sub(wire_buf.len());
+                    match reader.poll_body_chunk(max_pull, guest_done, cx) {
+                        P3OutgoingReadChunk::Bytes(chunk) => {
+                            progressed = true;
+                            match mode {
+                                StreamingResponseMode::Chunked => {
+                                    let header = format!("{:x}\r\n", chunk.len());
+                                    wire_buf.extend(header.as_bytes());
+                                    wire_buf.extend(&chunk);
+                                    wire_buf.extend(b"\r\n");
+                                    *body_bytes_queued =
+                                        body_bytes_queued.saturating_add(chunk.len());
+                                }
+                                StreamingResponseMode::FixedLength { expected_len } => {
+                                    let rem = expected_len.saturating_sub(*body_bytes_queued);
+                                    if chunk.len() > rem {
+                                        wire_buf.extend(&chunk[..rem]);
+                                        *body_bytes_queued = *expected_len;
+                                        self.keep_alive = false;
+                                        reader.resolve_done_err(&HttpErrorCode::HttpProtocolError);
+                                        self.response_error.get_or_insert_with(|| {
+                                            "HTTP response body exceeded declared Content-Length"
+                                                .to_owned()
+                                        });
+                                        *final_frame_queued = true;
+                                    } else {
+                                        wire_buf.extend(&chunk);
+                                        *body_bytes_queued =
+                                            body_bytes_queued.saturating_add(chunk.len());
+                                    }
+                                }
+                                StreamingResponseMode::RawCloseDelimited => {
+                                    wire_buf.extend(&chunk);
+                                    *body_bytes_queued =
+                                        body_bytes_queued.saturating_add(chunk.len());
+                                }
+                                StreamingResponseMode::NoBody => {
+                                    *body_bytes_queued =
+                                        body_bytes_queued.saturating_add(chunk.len());
+                                }
+                            }
+                        }
+                        P3OutgoingReadChunk::Eof => {
+                            progressed = true;
+                        }
+                        P3OutgoingReadChunk::Pending => {}
+                        P3OutgoingReadChunk::Aborted(msg) => {
+                            reader.resolve_done_err(&HttpErrorCode::HttpResponseIncomplete);
+                            self.keep_alive = false;
+                            self.response_error.get_or_insert(msg);
+                            self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+
+                // 2. Once body reaches EOF, await trailers future and enqueue final frame.
+                if !*final_frame_queued && reader.body_eof {
+                    match reader.poll_trailers(guest_done, cx) {
+                        P3TrailersPoll::Ready(trailers) => {
+                            progressed = true;
+                            match mode {
+                                StreamingResponseMode::Chunked => {
+                                    let mut term = b"0\r\n".to_vec();
+                                    if let Some(tr_list) = trailers {
+                                        if validate_trailer_fields(&tr_list).is_err() {
+                                            reader.resolve_done_err(
+                                                &HttpErrorCode::HttpProtocolError,
+                                            );
+                                            self.keep_alive = false;
+                                            self.response_error.get_or_insert_with(|| {
+                                                "prohibited or invalid HTTP response trailers"
+                                                    .to_owned()
+                                            });
+                                            self.out_state = P3OutgoingPumpState::Finished {
+                                                write_failed: true,
+                                            };
+                                            return P3OutgoingPumpStep::Progress;
+                                        }
+                                        for (k, v) in &tr_list {
+                                            term.extend_from_slice(k.as_bytes());
+                                            term.extend_from_slice(b": ");
+                                            term.extend_from_slice(v);
+                                            term.extend_from_slice(b"\r\n");
+                                        }
+                                    }
+                                    term.extend_from_slice(b"\r\n");
+                                    wire_buf.extend(&term);
+                                    *final_frame_queued = true;
+                                }
+                                StreamingResponseMode::FixedLength { expected_len } => {
+                                    if *body_bytes_queued != *expected_len || trailers.is_some() {
+                                        reader.resolve_done_err(&HttpErrorCode::HttpProtocolError);
+                                        self.keep_alive = false;
+                                        self.response_error.get_or_insert_with(|| {
+                                            "HTTP response body length mismatched Content-Length"
+                                                .to_owned()
+                                        });
+                                        self.out_state =
+                                            P3OutgoingPumpState::Finished { write_failed: true };
+                                        return P3OutgoingPumpStep::Progress;
+                                    }
+                                    *final_frame_queued = true;
+                                }
+                                StreamingResponseMode::RawCloseDelimited
+                                | StreamingResponseMode::NoBody => {
+                                    *final_frame_queued = true;
+                                }
+                            }
+                        }
+                        P3TrailersPoll::Pending => {}
+                        P3TrailersPoll::Aborted(msg) => {
+                            reader.resolve_done_err(&HttpErrorCode::HttpResponseIncomplete);
+                            self.keep_alive = false;
+                            self.response_error.get_or_insert(msg);
+                            self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+
+                // 3. Flush serialized wire bytes onto TCP / TLS socket non-blockingly.
+                while !wire_buf.is_empty() {
+                    let (front, _) = wire_buf.as_slices();
+                    match self.conn.try_write_nonblocking(front) {
+                        Ok(0) => {
+                            return if progressed {
+                                P3OutgoingPumpStep::Progress
+                            } else {
+                                P3OutgoingPumpStep::WouldBlock {
+                                    deadline: *write_deadline,
+                                }
+                            };
+                        }
+                        Ok(n) => {
+                            wire_buf.drain(..n);
+                            *write_deadline = Instant::now() + self.write_timeout;
+                            progressed = true;
+                        }
+                        Err(e) => {
+                            reader.resolve_done_err(&HttpErrorCode::ConnectionTerminated);
+                            self.keep_alive = false;
+                            self.response_error
+                                .get_or_insert_with(|| format!("HTTP socket write failed: {e}"));
+                            self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                    }
+                }
+
+                // 4. Flush TLS records and complete transmission once final frame has flushed.
+                match self.conn.try_flush_nonblocking() {
+                    Ok(true) => {
+                        if *final_frame_queued {
+                            reader.resolve_done_ok();
+                            self.out_state = P3OutgoingPumpState::Finished {
+                                write_failed: false,
+                            };
+                            return P3OutgoingPumpStep::Progress;
+                        }
+                        if progressed {
+                            P3OutgoingPumpStep::Progress
+                        } else {
+                            P3OutgoingPumpStep::WaitingForGuest
+                        }
+                    }
+                    Ok(false) => {
+                        if progressed {
+                            P3OutgoingPumpStep::Progress
+                        } else {
+                            P3OutgoingPumpStep::WouldBlock {
+                                deadline: *write_deadline,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        reader.resolve_done_err(&HttpErrorCode::ConnectionTerminated);
+                        self.keep_alive = false;
+                        self.response_error
+                            .get_or_insert_with(|| format!("HTTP socket flush failed: {e}"));
+                        self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                        P3OutgoingPumpStep::Progress
+                    }
+                }
+            }
+            P3OutgoingPumpState::Finished { .. } => P3OutgoingPumpStep::Done,
+        }
+    }
+
+    fn fail_outgoing_if_timed_out(&mut self, now: Instant) -> bool {
+        match &mut self.out_state {
+            P3OutgoingPumpState::Streaming {
+                reader,
+                write_deadline,
+                ..
+            } if now >= *write_deadline => {
+                reader.resolve_done_err(&HttpErrorCode::ConnectionWriteTimeout);
+                self.keep_alive = false;
+                self.response_error
+                    .get_or_insert_with(|| "http connection write timed out".to_owned());
+                self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                true
+            }
+            P3OutgoingPumpState::BufferedWrite {
+                write_deadline,
+                done_w,
+                ..
+            } if now >= *write_deadline => {
+                if let Some(dw) = done_w.take() {
+                    write_future_reliably_sync(
+                        &self.async_state,
+                        dw,
+                        ComponentVal::err(Some(HttpErrorCode::ConnectionWriteTimeout.to_val())),
+                    );
+                }
+                self.keep_alive = false;
+                self.response_error
+                    .get_or_insert_with(|| "http connection write timed out".to_owned());
+                self.out_state = P3OutgoingPumpState::Finished { write_failed: true };
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Future for DriveP3ExchangeFuture<'_> {
+    type Output = P3ExchangeOutcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        this.io_guard = None;
+
+        if let Some(inc) = &this.incoming_state {
+            inc.set_pump_waker(cx.waker());
+        }
+
+        loop {
+            let mut made_progress = false;
+            let mut need_socket_read = false;
+            let mut need_socket_write = false;
+            let mut earliest_deadline: Option<Instant> = None;
+
+            // 1. Pump incoming request body from TCP/TLS socket into bounded channel and guest stream.
+            if !this.incoming_decoder.is_done() && this.incoming_feeder.is_accepting_stream() {
+                let sink = this.incoming_state.as_deref();
+                match this.incoming_decoder.step(this.conn, sink, None) {
+                    IncomingPumpStep::Progress => {
+                        if let Some(paused_at) = this.incoming_backpressured_since.take() {
+                            this.incoming_read_deadline +=
+                                Instant::now().saturating_duration_since(paused_at);
+                        }
+                        made_progress = true;
+                    }
+                    IncomingPumpStep::Backpressured => {
+                        this.incoming_backpressured_since
+                            .get_or_insert_with(Instant::now);
+                    }
+                    IncomingPumpStep::WouldBlock {
+                        want_read,
+                        want_write,
+                    } => {
+                        if let Some(paused_at) = this.incoming_backpressured_since.take() {
+                            this.incoming_read_deadline +=
+                                Instant::now().saturating_duration_since(paused_at);
+                        }
+                        need_socket_read |= want_read;
+                        need_socket_write |= want_write;
+                        earliest_deadline =
+                            min_instant(earliest_deadline, Some(this.incoming_read_deadline));
+                    }
+                    IncomingPumpStep::Failed(err) => {
+                        this.incoming_backpressured_since = None;
+                        this.incoming_error = Some(err.clone());
+                        this.keep_alive = false;
+                        if let Some(inc) = &this.incoming_state {
+                            inc.fail(err);
+                        }
+                        this.incoming_decoder = IncomingBodyDecoder::Done;
+                        made_progress = true;
+                    }
+                }
+            }
+
+            if !this.incoming_feeder.is_done() {
+                let inc_ref = this.incoming_state.as_deref();
+                match this.incoming_feeder.step(inc_ref, cx) {
+                    P3IncomingFeedStep::Progress | P3IncomingFeedStep::Done => {
+                        made_progress = true;
+                    }
+                    P3IncomingFeedStep::Backpressured => {
+                        this.incoming_backpressured_since
+                            .get_or_insert_with(Instant::now);
+                    }
+                    P3IncomingFeedStep::Idle => {}
+                }
+            }
+
+            // 2. Poll the managed guest fiber future.
+            if let Some(mut gf) = this.guest_fut.take() {
+                match gf.as_mut().poll(cx) {
+                    Poll::Ready(res) => {
+                        this.guest_result = Some(res);
+                        made_progress = true;
+                    }
+                    Poll::Pending => {
+                        this.guest_fut = Some(gf);
+                    }
+                }
+            }
+
+            // 3. Begin sending response as soon as `task.return(Ok(resp))` fires or guest exits.
+            let guest_done = this.guest_fut.is_none();
+            if matches!(this.out_state, P3OutgoingPumpState::WaitingForResponse) {
+                if this.try_begin_outgoing_response(guest_done) {
+                    made_progress = true;
+                }
+            } else if guest_done && let Some(res) = this.guest_result.take() {
+                match res {
+                    Ok(val) => {
+                        let _ = extract_p3_response_from_result(&this.resources, this.resp_ty, val);
+                    }
+                    Err(e) => {
+                        this.response_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+
+            // 4. Pump outgoing response bytes (headers + live streaming chunks + trailers) to socket.
+            match this.step_outgoing_response(guest_done, cx) {
+                P3OutgoingPumpStep::Progress => made_progress = true,
+                P3OutgoingPumpStep::WaitingForGuest | P3OutgoingPumpStep::Done => {}
+                P3OutgoingPumpStep::WouldBlock { deadline } => {
+                    need_socket_write = true;
+                    earliest_deadline = min_instant(earliest_deadline, Some(deadline));
+                }
+            }
+
+            // 5. Complete exchange once both guest fiber and response flushing finish.
+            let out_done = matches!(this.out_state, P3OutgoingPumpState::Finished { .. });
+            if guest_done && out_done {
+                this.timer.cancel();
+                this.io_guard = None;
+                let write_failed = matches!(
+                    this.out_state,
+                    P3OutgoingPumpState::Finished { write_failed: true }
+                );
+                let mut error = this.response_error.take();
+                if error.is_none()
+                    && let Some(Err(ref e)) = this.guest_result
+                {
+                    error = Some(e.to_string());
+                }
+                if error.is_none() && write_failed {
+                    error = Some("HTTP response transmission failed".to_owned());
+                }
+                return Poll::Ready(P3ExchangeOutcome {
+                    keep_alive: this.keep_alive && !write_failed,
+                    write_failed,
+                    status: this.response_status,
+                    error,
+                    remaining_decoder: std::mem::replace(
+                        &mut this.incoming_decoder,
+                        IncomingBodyDecoder::Done,
+                    ),
+                });
+            }
+
+            if made_progress {
+                continue;
+            }
+
+            // 6. Enforce deadlines and register combined OS reactor interest.
+            let now = Instant::now();
+            if let Some(dl) = earliest_deadline
+                && now >= dl
+            {
+                if !this.incoming_decoder.is_done() && now >= this.incoming_read_deadline {
+                    this.incoming_error = Some(HttpErrorCode::ConnectionReadTimeout);
+                    this.keep_alive = false;
+                    if let Some(inc) = &this.incoming_state {
+                        inc.fail(HttpErrorCode::ConnectionReadTimeout);
+                    }
+                    this.incoming_decoder = IncomingBodyDecoder::Done;
+                    continue;
+                }
+                if this.fail_outgoing_if_timed_out(now) {
+                    continue;
+                }
+            }
+
+            let interest = match (need_socket_read, need_socket_write) {
+                (true, true) => Some(ReactorInterest::READABLE | ReactorInterest::WRITABLE),
+                (true, false) => Some(ReactorInterest::READABLE),
+                (false, true) => Some(ReactorInterest::WRITABLE),
+                (false, false) => None,
+            };
+
+            let mut wake_at = earliest_deadline;
+            if let Some(int) = interest {
+                if let Some(Ok(guard)) = this.conn.register_reactor(int, cx) {
+                    this.io_guard = Some(guard);
+                } else {
+                    wake_at = min_instant(wake_at, Some(now + Duration::from_millis(5)));
+                }
+            }
+            if let Some(dl) = wake_at {
+                this.timer.arm(cx, dl);
+            } else {
+                this.timer.cancel();
+            }
+            return Poll::Pending;
+        }
+    }
+}
+
+fn prelink_p3_http_component(
+    engine: &AotEngine,
+    component: &NativeComponent,
+    config: &HttpServerConfig,
+) -> Result<(NativeComponentInstancePre<WasiHostCtx>, WasiP3Types)> {
+    let mut linker: NativeComponentLinker<WasiHostCtx> = NativeComponentLinker::new(engine);
+    let wasi_cfg = config.wasi_config.clone().with_async_io(true);
+    let types = add_wasi_p3_with_config_to_linker(&mut linker, wasi_cfg, |ctx| ctx)?;
+    let instance_pre = linker.instantiate_pre(component)?;
+    Ok((instance_pre, types))
+}
+
+/// Runs a non-blocking, OS-reactor-driven streaming HTTP/1.1 & HTTPS server for WASI Preview 3
+/// (`wasi:http/handler@0.3.0` / `0.3.*`) components on `listener`.
+///
+/// Scales across [`HttpServerConfig::workers`] independent [`AsyncComponentRuntime`] threads
+/// (using a dedicated single-listener `OsReactor` acceptor on Windows), pre-links the component
+/// once per worker via [`NativeComponentInstancePre`], streams incoming request bodies and
+/// outgoing response chunks + trailers bidirectionally over native WASI `0.3.0` `stream<u8>` and
+/// `future<result<option<fields>, error-code>>`, and supports TLS 1.3 (`--features tls`),
+/// Keep-Alive, `HEAD` body suppression, `max_fuel`, `epoch_timeout`, `shutdown_timeout` draining,
+/// and [`crate::HttpRequestMetrics`] telemetry.
+pub fn serve_wasi_p3_http<F>(
+    engine: &AotEngine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: HttpServerConfig,
+    make_ctx: F,
+) -> Result<()>
+where
+    F: Fn() -> WasiHostCtx + Sync,
+{
+    serve_wasi_p3_http_fallible(engine, component, listener, config, || Ok(make_ctx()))
+}
+
+/// Fallible variant of [`serve_wasi_p3_http`] whose `make_ctx` closure may return `Err` (for
+/// example, when reopening configured `--dir`/`--ro-dir` preopens fails); failed context creation
+/// responds with HTTP `500` instead of invoking the component with missing capabilities.
+pub fn serve_wasi_p3_http_fallible<F>(
+    engine: &AotEngine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: HttpServerConfig,
+    make_ctx: F,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx> + Sync,
+{
+    validate_server_config_on_engine(engine, &config)?;
+    // Pre-link worker 0 upfront so mismatched imports fail fast before spawning workers or
+    // accepting connections.
+    let worker0_pre = Mutex::new(Some(prelink_p3_http_component(engine, component, &config)?));
+
+    run_http_server_workers(
+        engine,
+        listener,
+        &config,
+        |worker_idx, accept_source, tls_cfg, coordinator, worker_max_conns, epoch_ticker| {
+            let (instance_pre, types) = if worker_idx == 0 {
+                match worker0_pre.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(pre) => pre,
+                    None => prelink_p3_http_component(engine, component, &config)?,
+                }
+            } else {
+                prelink_p3_http_component(engine, component, &config)?
+            };
+            run_p3_http_worker(
+                worker_idx,
+                engine,
+                &instance_pre,
+                types,
+                accept_source,
+                &config,
+                tls_cfg,
+                &make_ctx,
+                coordinator,
+                worker_max_conns,
+                epoch_ticker,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_p3_http_worker<F>(
+    worker_idx: usize,
+    engine: &AotEngine,
+    instance_pre: &NativeComponentInstancePre<WasiHostCtx>,
+    types: WasiP3Types,
+    accept_source: WorkerAcceptSource,
+    config: &HttpServerConfig,
+    tls_cfg: Option<&SharedTlsServerConfig>,
+    make_ctx: &F,
+    coordinator: Arc<SharedServerCoordinator>,
+    worker_max_conns: usize,
+    epoch_ticker: Option<&ServerEpochTicker>,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx>,
+{
+    let ctrl = ServerControl::for_worker(coordinator, worker_idx, worker_max_conns);
+    let rt = AsyncComponentRuntime::new();
+
+    rt.run_local_set(|spawner| {
+        let ctrl_root = Rc::clone(&ctrl);
+        Box::pin(async move {
+            let mut accept_source = Some(accept_source);
+            let mut accept_err: Option<io::Error> = None;
+            loop {
+                let source_ref = accept_source.as_ref().expect("accept source present");
+                match (AsyncAcceptFuture {
+                    source: source_ref,
+                    ctrl: &ctrl_root,
+                    io_guard: None,
+                    timer: TimerRegistration::new(),
+                })
+                .await
+                {
+                    Ok(Some(stream)) => {
+                        let _ = stream.set_nonblocking(true);
+                        let _ = stream.set_nodelay(true);
+                        let conn_ctrl = Rc::clone(&ctrl_root);
+                        let conn_guard = ActiveConnGuard::new(Rc::clone(&conn_ctrl), source_ref);
+                        let conn_tls = tls_cfg.cloned();
+                        spawner.spawn(async move {
+                            let _guard = conn_guard;
+                            drive_p3_http_connection_async(
+                                engine,
+                                instance_pre,
+                                types,
+                                stream,
+                                config,
+                                conn_tls.as_ref(),
+                                make_ctx,
+                                conn_ctrl,
+                                epoch_ticker,
+                            )
+                            .await;
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        accept_err = Some(e);
+                        ctrl_root.notify_stop();
+                        break;
+                    }
+                }
+            }
+
+            drop(accept_source.take());
+
+            AsyncDrainConnectionsFuture {
+                ctrl: &ctrl_root,
+                deadline: Instant::now() + config.shutdown_timeout,
+                timer: TimerRegistration::new(),
+            }
+            .await;
+
+            if let Some(e) = accept_err {
+                return Err(component_err(ComponentError::canon(format!(
+                    "HTTP listener accept failed: {e}"
+                ))));
+            }
+            Ok(())
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_p3_http_connection_async<F>(
+    engine: &AotEngine,
+    instance_pre: &NativeComponentInstancePre<WasiHostCtx>,
+    types: WasiP3Types,
+    stream: TcpStream,
+    config: &HttpServerConfig,
+    tls_cfg: Option<&SharedTlsServerConfig>,
+    make_ctx: &F,
+    ctrl: Rc<ServerControl>,
+    epoch_ticker: Option<&ServerEpochTicker>,
+) where
+    F: Fn() -> Result<WasiHostCtx>,
+{
+    #[cfg(feature = "tls")]
+    let mut conn = if let Some(tls) = tls_cfg {
+        let Ok(mut tls_conn) = AsyncServerConn::new_tls(stream, tls) else {
+            return;
+        };
+        if tls_conn
+            .handshake_tls(config.read_timeout, &ctrl)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        tls_conn
+    } else {
+        AsyncServerConn::new_plain(stream)
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut conn = {
+        let _ = tls_cfg;
+        AsyncServerConn::new_plain(stream)
+    };
+
+    let max_per_conn = config.max_requests_per_connection.max(1);
+    let mut reqs_on_conn = 0usize;
+    let mut abort_close = false;
+    let worker_id = ctrl.worker_idx;
+
+    loop {
+        if ctrl.is_shutdown() || (ctrl.should_stop_accepting() && conn.available().is_empty()) {
+            break;
+        }
+        let conn_in_before = conn.bytes_consumed();
+        let conn_out_before = conn.bytes_written();
+        let outcome = conn
+            .read_next_request_head(
+                reqs_on_conn > 0,
+                config.keep_alive_timeout,
+                config.read_timeout,
+                config.write_timeout,
+                config.wasi_config.max_http_headers,
+                config.wasi_config.max_http_header_bytes,
+                config.wasi_config.max_http_body_bytes,
+                &ctrl,
+            )
+            .await;
+
+        let head = match outcome {
+            ReadRequestHeadOutcome::ClosedCleanly => break,
+            ReadRequestHeadOutcome::Malformed(method, started_at) => {
+                let (claimed, _) = ctrl.try_claim_request();
+                if claimed {
+                    let wire: &[u8] = if method.as_deref() == Some("HEAD") {
+                        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Request"
+                    };
+                    if conn.write_all(wire, config.write_timeout).await.is_err() {
+                        abort_close = true;
+                    }
+                    emit_request_metrics(
+                        config,
+                        method.unwrap_or_else(|| "UNKNOWN".to_owned()),
+                        String::new(),
+                        400,
+                        started_at,
+                        conn.bytes_consumed().saturating_sub(conn_in_before),
+                        conn.bytes_written().saturating_sub(conn_out_before),
+                        false,
+                        worker_id,
+                        Some("malformed HTTP request".to_owned()),
+                    );
+                }
+                break;
+            }
+            ReadRequestHeadOutcome::ExpectationFailed(method, started_at) => {
+                let (claimed, _) = ctrl.try_claim_request();
+                if claimed {
+                    let wire: &[u8] = if method == "HEAD" {
+                        b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\nExpectation Failed"
+                    };
+                    if conn.write_all(wire, config.write_timeout).await.is_err() {
+                        abort_close = true;
+                    }
+                    emit_request_metrics(
+                        config,
+                        method,
+                        String::new(),
+                        417,
+                        started_at,
+                        conn.bytes_consumed().saturating_sub(conn_in_before),
+                        conn.bytes_written().saturating_sub(conn_out_before),
+                        false,
+                        worker_id,
+                        Some("expectation failed".to_owned()),
+                    );
+                }
+                break;
+            }
+            ReadRequestHeadOutcome::Head(h) => h,
+        };
+
+        let (claimed, reached_cap) = ctrl.try_claim_request();
+        if !claimed {
+            break;
+        }
+
+        reqs_on_conn += 1;
+        let initial_keep_alive = head.client_keep_alive
+            && !head.is_http_1_0
+            && !reached_cap
+            && !ctrl.is_shutdown()
+            && reqs_on_conn < max_per_conn;
+
+        let incoming_decoder = IncomingBodyDecoder::from_framing(
+            head.framing,
+            config.wasi_config.max_http_body_bytes,
+            config.wasi_config.max_http_headers,
+            config.wasi_config.max_http_header_bytes,
+        );
+        let has_body = !incoming_decoder.is_done();
+        let incoming_state = if has_body {
+            Some(StreamingIncomingBodyState::new())
+        } else {
+            None
+        };
+
+        let req_method = head.method.clone();
+        let req_path = head.path_with_query.clone();
+        let req_started_at = head.started_at;
+        let req_is_http_1_0 = head.is_http_1_0;
+
+        let ctx = match make_ctx() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+        let mut store = match Store::try_new(engine, ctx) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("store allocation error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+        if let Some(fuel) = config.max_fuel
+            && let Err(e) = store.set_fuel(fuel)
+        {
+            let msg = format!("fuel configuration error: {e}");
+            let wire = serialize_error_response(&req_method, 500, &msg);
+            if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                abort_close = true;
+            }
+            emit_request_metrics(
+                config,
+                req_method,
+                req_path,
+                500,
+                req_started_at,
+                conn.bytes_consumed().saturating_sub(conn_in_before),
+                conn.bytes_written().saturating_sub(conn_out_before),
+                req_is_http_1_0,
+                worker_id,
+                Some(msg),
+            );
+            break;
+        }
+        let _epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+
+        let inst = match instance_pre.instantiate(&mut store) {
+            Ok(i) => i,
+            Err(e) => {
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+        attach_wasi_p3_instance(&inst);
+
+        let (handle_fn, req_ty, resp_ty) = match resolve_p3_http_handler_func(&inst) {
+            Ok(triple) => triple,
+            Err(e) => {
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+
+        let (req_h, req_body_w, req_tr_w) = match prepare_p3_incoming_request(
+            &inst,
+            req_ty,
+            Some(types.http_fields),
+            head.method,
+            head.scheme,
+            head.authority,
+            head.path_with_query,
+            head.headers,
+            has_body,
+            config.wasi_config.max_http_headers,
+            config.wasi_config.max_http_header_bytes,
+        ) {
+            Ok(triple) => triple,
+            Err(e) => {
+                let msg = format!("component error: {e}");
+                let wire = serialize_error_response(&req_method, 500, &msg);
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
+                emit_request_metrics(
+                    config,
+                    req_method,
+                    req_path,
+                    500,
+                    req_started_at,
+                    conn.bytes_consumed().saturating_sub(conn_in_before),
+                    conn.bytes_written().saturating_sub(conn_out_before),
+                    req_is_http_1_0,
+                    worker_id,
+                    Some(msg),
+                );
+                break;
+            }
+        };
+
+        let resources = Arc::clone(inst.resources());
+        let async_state = Arc::clone(inst.async_state());
+        let tracker = P3ServerResponseTrackerGuard::register(&resources);
+        let incoming_feeder = P3IncomingBodyFeeder::new(
+            Arc::clone(&async_state),
+            Arc::clone(&resources),
+            Some(types.http_fields),
+            config.wasi_config.max_http_headers,
+            config.wasi_config.max_http_header_bytes,
+            req_body_w,
+            req_tr_w,
+            Vec::new(),
+            !has_body,
+            None,
+        );
+
+        let mut exchange = {
+            let native_res = inst.native_resources().clone();
+            let guest_fut = Box::pin(async move {
+                handle_fn
+                    .call_async(&mut store, &native_res, &[ComponentVal::Own(req_h)])
+                    .await
+            });
+            DriveP3ExchangeFuture {
+                conn: &mut conn,
+                guest_fut: Some(guest_fut),
+                guest_result: None,
+                resources,
+                async_state,
+                resp_ty,
+                tracker,
+                incoming_decoder,
+                incoming_state,
+                incoming_feeder,
+                incoming_read_deadline: head.read_deadline,
+                incoming_backpressured_since: None,
+                incoming_error: None,
+                out_state: P3OutgoingPumpState::WaitingForResponse,
+                keep_alive: initial_keep_alive,
+                req_method: req_method.clone(),
+                is_http_1_0: req_is_http_1_0,
+                write_timeout: config.write_timeout,
+                max_body_bytes: config.wasi_config.max_http_body_bytes,
+                max_headers: config.wasi_config.max_http_headers,
+                max_header_bytes: config.wasi_config.max_http_header_bytes,
+                response_status: 500,
+                response_error: None,
+                io_guard: None,
+                timer: TimerRegistration::new(),
+            }
+            .await
+        };
+
+        drop(_epoch_guard);
+
+        let mut drain_failed = false;
+        if !exchange.write_failed && exchange.keep_alive && !exchange.remaining_decoder.is_done() {
+            let drained = AsyncDrainIncomingBodyFuture {
+                conn: &mut conn,
+                decoder: &mut exchange.remaining_decoder,
+                remaining_budget: MAX_UNCONSUMED_DRAIN_BYTES,
+                deadline: Instant::now() + config.read_timeout.min(Duration::from_millis(250)),
+                io_guard: None,
+                timer: TimerRegistration::new(),
+            }
+            .await;
+            if !drained {
+                drain_failed = true;
+            }
+        }
+
+        emit_request_metrics(
+            config,
+            req_method,
+            req_path,
+            exchange.status,
+            req_started_at,
+            conn.bytes_consumed().saturating_sub(conn_in_before),
+            conn.bytes_written().saturating_sub(conn_out_before),
+            req_is_http_1_0,
+            worker_id,
+            exchange.error,
+        );
+
+        if exchange.write_failed {
+            abort_close = true;
+            break;
+        }
+        if !exchange.keep_alive || drain_failed {
+            break;
+        }
+    }
+
+    if !abort_close {
+        conn.graceful_close(config.write_timeout).await;
+    }
 }

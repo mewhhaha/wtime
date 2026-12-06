@@ -63,6 +63,7 @@ mod os_fs_windows;
 pub mod os_reactor;
 mod preview1;
 mod random;
+mod shutdown_signal;
 mod state;
 mod stdio;
 mod threads;
@@ -80,6 +81,7 @@ pub use clock::{DeterministicClock, WasiClock};
 pub use os_fs::DirReadEntry;
 pub use os_reactor::{OsReactor, ReactorEvent, ReactorInterest, ReactorToken, ReactorWaker};
 pub use random::RandomSource;
+pub use shutdown_signal::ShutdownSignal;
 pub use stdio::{DEFAULT_MAX_PIPE_BYTES, MemoryPipe, StdinStream, StdoutStream};
 pub use threads::{
     DEFAULT_MAX_WASI_THREADS, WASI_THREAD_SPAWN, WASI_THREAD_START, WASI_THREADS_MODULE,

@@ -124,10 +124,11 @@ pub use resource::{
 };
 pub use typed::{ComponentLift, ComponentLower, FlatTypeBuf, FlatValBuf, TypedComponentFunc};
 pub use wasi_http::{
-    HttpRequest, HttpResponse, HttpServerConfig, TlsServerConfig, WASI_HTTP_INCOMING_HANDLER,
-    WASI_HTTP_OUTGOING_HANDLER, WASI_HTTP_TYPES, encode_http_chunked, is_valid_http_header_name,
-    is_valid_http_header_value, run_wasi_http_incoming_handler,
-    run_wasi_http_incoming_handler_async, serve_wasi_http, serve_wasi_http_fallible,
+    HttpRequest, HttpRequestMetrics, HttpRequestMetricsCallback, HttpResponse, HttpServerConfig,
+    TlsServerConfig, WASI_HTTP_INCOMING_HANDLER, WASI_HTTP_OUTGOING_HANDLER, WASI_HTTP_TYPES,
+    encode_http_chunked, is_valid_http_header_name, is_valid_http_header_value,
+    run_wasi_http_incoming_handler, run_wasi_http_incoming_handler_async, serve_wasi_http,
+    serve_wasi_http_fallible,
 };
 pub use wasi_net::{
     WASI_SOCKETS_INSTANCE_NETWORK, WASI_SOCKETS_IP_NAME_LOOKUP, WASI_SOCKETS_NETWORK,
@@ -148,10 +149,12 @@ pub use wasi_p3::{
     WASI_P3_CLI_STDIN, WASI_P3_CLI_STDOUT, WASI_P3_CLI_TERMINAL_INPUT, WASI_P3_CLI_TERMINAL_OUTPUT,
     WASI_P3_CLI_TERMINAL_STDERR, WASI_P3_CLI_TERMINAL_STDIN, WASI_P3_CLI_TERMINAL_STDOUT,
     WASI_P3_CLI_TYPES, WASI_P3_CLOCKS_MONOTONIC, WASI_P3_CLOCKS_SYSTEM, WASI_P3_CLOCKS_TYPES,
-    WASI_P3_FILESYSTEM_PREOPENS, WASI_P3_FILESYSTEM_TYPES, WASI_P3_HTTP_CLIENT, WASI_P3_HTTP_TYPES,
-    WASI_P3_RANDOM, WASI_P3_RANDOM_INSECURE, WASI_P3_RANDOM_INSECURE_SEED,
-    WASI_P3_SOCKETS_IP_NAME_LOOKUP, WASI_P3_SOCKETS_TYPES, WasiP3Types, add_wasi_p3_to_linker,
-    add_wasi_p3_with_config_to_linker, attach_wasi_p3_instance, run_wasi_p3_command_async,
+    WASI_P3_FILESYSTEM_PREOPENS, WASI_P3_FILESYSTEM_TYPES, WASI_P3_HTTP_CLIENT,
+    WASI_P3_HTTP_HANDLER, WASI_P3_HTTP_TYPES, WASI_P3_RANDOM, WASI_P3_RANDOM_INSECURE,
+    WASI_P3_RANDOM_INSECURE_SEED, WASI_P3_SOCKETS_IP_NAME_LOOKUP, WASI_P3_SOCKETS_TYPES,
+    WasiP3Types, add_wasi_p3_to_linker, add_wasi_p3_with_config_to_linker, attach_wasi_p3_instance,
+    run_wasi_p3_command_async, run_wasi_p3_http_handler_async,
+    run_wasi_p3_http_handler_with_config_async, serve_wasi_p3_http, serve_wasi_p3_http_fallible,
 };
 pub use wtime_aot_host::{
     Error, PRECOMPILED_COMPONENT_MAGIC, PrecompiledBundle, PrecompiledKind, Result, Store,
@@ -166,4 +169,6 @@ pub use wtime_component::{
     StringEncoding, SubtaskState, ValType, VariantCase, WaitableEvent, WasiP2Types,
     fresh_resource_type_id, pack_handle_pair, unpack_handle_pair, wit,
 };
-pub use wtime_wasi_host::{DirPerms, FilePerms, WasiExit, WasiHostCtx, WasiHostCtxBuilder};
+pub use wtime_wasi_host::{
+    DirPerms, FilePerms, ShutdownSignal, WasiExit, WasiHostCtx, WasiHostCtxBuilder,
+};
