@@ -316,11 +316,17 @@ fn decode_trie() -> &'static [TrieNode] {
 
 /// Computes the exact encoded byte length of `input` using RFC 7541 Appendix B Huffman coding.
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
-    let mut total_bits: usize = 0;
+    let mut whole_bytes: usize = 0;
+    let mut rem_bits: usize = 0;
     for &b in input {
-        total_bits = total_bits.saturating_add(usize::from(HUFFMAN_TABLE[usize::from(b)].1));
+        rem_bits += usize::from(HUFFMAN_TABLE[usize::from(b)].1);
+        whole_bytes = whole_bytes.saturating_add(rem_bits / 8);
+        rem_bits %= 8;
     }
-    total_bits.div_ceil(8)
+    if rem_bits > 0 {
+        whole_bytes = whole_bytes.saturating_add(1);
+    }
+    whole_bytes
 }
 
 /// Encodes `input` into `out` using RFC 7541 Appendix B Huffman coding, padding any final partial

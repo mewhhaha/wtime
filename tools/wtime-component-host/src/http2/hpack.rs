@@ -286,6 +286,10 @@ impl DynamicTable {
         }
     }
 
+    fn set_hard_max_size_deferred(&mut self, new_hard_max: usize) {
+        self.hard_max_size = new_hard_max;
+    }
+
     fn get_indexed(&self, index: usize) -> Option<(&[u8], &[u8])> {
         if index == 0 {
             return None;
@@ -341,6 +345,10 @@ pub struct HpackDecoder {
     dynamic: DynamicTable,
     max_header_list_size: usize,
     max_size_updates_per_block: usize,
+    /// When a `SETTINGS_HEADER_TABLE_SIZE` reduction has been acknowledged by the peer, RFC 7541
+    /// §4.2 requires a Dynamic Table Size Update `<= required_size_update` at the start of the
+    /// next decoded header block.
+    required_size_update: Option<usize>,
 }
 
 impl Default for HpackDecoder {
@@ -357,12 +365,33 @@ impl HpackDecoder {
             dynamic: DynamicTable::new(max_table_size),
             max_header_list_size,
             max_size_updates_per_block: MAX_DYNAMIC_TABLE_SIZE_UPDATES_PER_BLOCK,
+            required_size_update: None,
         }
     }
 
     /// Updates the hard maximum dynamic table size advertised via `SETTINGS_HEADER_TABLE_SIZE`.
     pub fn set_max_table_size(&mut self, max_table_size: usize) {
         self.dynamic.set_hard_max_size(max_table_size);
+        if let Some(req) = self.required_size_update {
+            self.required_size_update = Some(req.min(max_table_size));
+        }
+    }
+
+    /// Applies a `SETTINGS_HEADER_TABLE_SIZE` update at the RFC 7541 §4.2 / RFC 9113 §4.3
+    /// `SETTINGS(ACK)` boundary.
+    ///
+    /// If `new_max` is smaller than the currently active dynamic table max size, records that the
+    /// peer MUST emit a Dynamic Table Size Update `<= new_max` at the start of its next header
+    /// block rather than immediately rejecting in-flight blocks sent prior to the `ACK`.
+    pub fn acknowledge_max_table_size(&mut self, new_max: usize) {
+        let needs_reduction = new_max < self.dynamic.max_size();
+        self.dynamic.set_hard_max_size_deferred(new_max);
+        if needs_reduction {
+            self.required_size_update = Some(match self.required_size_update {
+                Some(prev) => prev.min(new_max),
+                None => new_max,
+            });
+        }
     }
 
     /// Updates `SETTINGS_MAX_HEADER_LIST_SIZE` enforced during decoding.
@@ -407,12 +436,14 @@ impl HpackDecoder {
         let mut seen_header = false;
         let mut size_updates = 0usize;
         let mut header_list_size = 0usize;
+        let mut min_size_update_seen: Option<usize> = None;
 
         while pos < block.len() {
             let first = block[pos];
 
             if (first & 0x80) != 0 {
                 // RFC 7541 §6.1: Indexed Header Field Representation (7-bit prefix).
+                self.enforce_required_size_update(&mut min_size_update_seen)?;
                 let idx = decode_hpack_int(block, &mut pos, 7)?;
                 let (name, value) = self.dynamic.get_indexed(idx).ok_or_else(|| {
                     H2Error::connection(
@@ -427,6 +458,7 @@ impl HpackDecoder {
                 headers.push((name, value));
             } else if (first & 0x40) != 0 {
                 // RFC 7541 §6.2.1: Literal Header Field with Incremental Indexing (6-bit prefix).
+                self.enforce_required_size_update(&mut min_size_update_seen)?;
                 let name_idx = decode_hpack_int(block, &mut pos, 6)?;
                 let name = self.decode_name(block, &mut pos, name_idx, header_list_size)?;
                 let value = self.decode_string(block, &mut pos, header_list_size, name.len())?;
@@ -451,8 +483,13 @@ impl HpackDecoder {
                 }
                 let new_size = decode_hpack_int(block, &mut pos, 5)?;
                 self.dynamic.apply_size_update(new_size)?;
+                min_size_update_seen = Some(match min_size_update_seen {
+                    Some(prev) => prev.min(new_size),
+                    None => new_size,
+                });
             } else {
                 // RFC 7541 §6.2.2 (Without Indexing, 0000xxxx) and §6.2.3 (Never Indexed, 0001xxxx).
+                self.enforce_required_size_update(&mut min_size_update_seen)?;
                 let name_idx = decode_hpack_int(block, &mut pos, 4)?;
                 let name = self.decode_name(block, &mut pos, name_idx, header_list_size)?;
                 let value = self.decode_string(block, &mut pos, header_list_size, name.len())?;
@@ -462,7 +499,27 @@ impl HpackDecoder {
             }
         }
 
+        self.enforce_required_size_update(&mut min_size_update_seen)?;
+
         Ok(headers)
+    }
+
+    fn enforce_required_size_update(
+        &mut self,
+        min_size_update_seen: &mut Option<usize>,
+    ) -> Result<(), H2Error> {
+        if let Some(required) = self.required_size_update {
+            if min_size_update_seen.is_none_or(|seen| seen > required) {
+                return Err(H2Error::connection(
+                    H2ErrorCode::CompressionError,
+                    format!(
+                        "missing required HPACK dynamic table size update <= {required} after SETTINGS_HEADER_TABLE_SIZE reduction"
+                    ),
+                ));
+            }
+            self.required_size_update = None;
+        }
+        Ok(())
     }
 
     fn account_header_size(
@@ -797,11 +854,32 @@ pub fn is_valid_h2_header_value(value: &[u8]) -> bool {
         .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-/// Returns `true` iff `(name, value)` violates RFC 9113 §8.2.2 connection-specific header rules.
+/// Returns `true` iff `(name, value)` violates RFC 9113 §8.2.2 connection-specific header rules
+/// in an HTTP/2 **request** header block (where `te: trailers` is permitted case-insensitively).
 pub fn is_forbidden_connection_header(name: &str, value: &[u8]) -> bool {
+    is_forbidden_connection_header_in_context(name, value, HeaderMessageContext::Request)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderMessageContext {
+    Request,
+    Response,
+    Trailers,
+}
+
+fn is_forbidden_connection_header_in_context(
+    name: &str,
+    value: &[u8],
+    ctx: HeaderMessageContext,
+) -> bool {
     match name {
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true,
-        "te" => value != b"trailers",
+        // RFC 9113 §8.2.2: `te` is only permitted in requests with the single token `trailers`
+        // (case-insensitive per RFC 9110 §10.1.4). It is always forbidden in responses/trailers.
+        "te" => match ctx {
+            HeaderMessageContext::Request => !value.eq_ignore_ascii_case(b"trailers"),
+            HeaderMessageContext::Response | HeaderMessageContext::Trailers => true,
+        },
         _ => false,
     }
 }
@@ -830,11 +908,47 @@ fn is_valid_authority(authority: &[u8]) -> bool {
         .all(|&b| (0x21..=0x7e).contains(&b) && b != b'@')
 }
 
+/// Validates RFC 9110 §9.3.6 / RFC 9113 §8.5 `CONNECT` `:authority` (`host ":" port`).
+fn is_valid_connect_authority(authority: &[u8]) -> bool {
+    if !is_valid_authority(authority) {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(authority) else {
+        return false;
+    };
+    let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
+        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        let Some(port) = after_bracket.strip_prefix(':') else {
+            return false;
+        };
+        (ipv6, port)
+    } else {
+        let Some((h, port)) = s.rsplit_once(':') else {
+            return false;
+        };
+        if h.contains(':') || h.contains('[') || h.contains(']') {
+            return false;
+        }
+        (h, port)
+    };
+    if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
 fn is_valid_path_value(path: &[u8], method: &str, scheme: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    if !path.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+    // Reject non-visible ASCII, whitespace, and raw fragment delimiters (`#` is never transmitted
+    // in HTTP request-target / `:path` per RFC 9110 §7.1 / RFC 3986).
+    if !path
+        .iter()
+        .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
+    {
         return false;
     }
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
@@ -875,6 +989,7 @@ fn validate_regular_header(
     name_bytes: &[u8],
     value: &[u8],
     content_length: &mut Option<u64>,
+    ctx: HeaderMessageContext,
 ) -> Result<String, H2Error> {
     if !is_valid_h2_header_name(name_bytes) {
         return Err(H2Error::stream(
@@ -898,7 +1013,7 @@ fn validate_regular_header(
             "non-UTF8 HTTP/2 header name",
         )
     })?;
-    if is_forbidden_connection_header(&name, value) {
+    if is_forbidden_connection_header_in_context(&name, value, ctx) {
         return Err(H2Error::stream(
             stream_id,
             H2ErrorCode::ProtocolError,
@@ -1033,8 +1148,13 @@ pub fn validate_request_headers(
             }
         } else {
             seen_regular = true;
-            let name =
-                validate_regular_header(stream_id, &name_bytes, &value_bytes, &mut content_length)?;
+            let name = validate_regular_header(
+                stream_id,
+                &name_bytes,
+                &value_bytes,
+                &mut content_length,
+                HeaderMessageContext::Request,
+            )?;
             if name == "host" {
                 if host_header.is_some() {
                     return Err(H2Error::stream(
@@ -1075,7 +1195,7 @@ pub fn validate_request_headers(
     })?;
 
     if method == "CONNECT" {
-        // RFC 9113 §8.5: CONNECT requests omit :scheme and :path and require non-empty :authority.
+        // RFC 9113 §8.5: CONNECT requests omit :scheme and :path and require valid `host:port` :authority.
         if scheme.is_some() || path.is_some() {
             return Err(H2Error::stream(
                 stream_id,
@@ -1083,13 +1203,15 @@ pub fn validate_request_headers(
                 "CONNECT request must not include :scheme or :path",
             ));
         }
-        let authority = authority.filter(|a| !a.is_empty()).ok_or_else(|| {
-            H2Error::stream(
-                stream_id,
-                H2ErrorCode::ProtocolError,
-                "CONNECT request requires non-empty :authority",
-            )
-        })?;
+        let authority = authority
+            .filter(|a| is_valid_connect_authority(a.as_bytes()))
+            .ok_or_else(|| {
+                H2Error::stream(
+                    stream_id,
+                    H2ErrorCode::ProtocolError,
+                    "CONNECT request requires valid host:port :authority",
+                )
+            })?;
         return Ok((
             H2RequestHead {
                 method,
@@ -1216,8 +1338,13 @@ pub fn validate_response_headers(
             status = Some(code);
         } else {
             seen_regular = true;
-            let name =
-                validate_regular_header(stream_id, &name_bytes, &value_bytes, &mut content_length)?;
+            let name = validate_regular_header(
+                stream_id,
+                &name_bytes,
+                &value_bytes,
+                &mut content_length,
+                HeaderMessageContext::Response,
+            )?;
             regular_headers.push(H2Header {
                 name,
                 value: value_bytes,
@@ -1259,7 +1386,13 @@ pub fn validate_trailers(
                 "pseudo-header is forbidden in trailers",
             ));
         }
-        let name = validate_regular_header(stream_id, &name_bytes, &value_bytes, &mut dummy_cl)?;
+        let name = validate_regular_header(
+            stream_id,
+            &name_bytes,
+            &value_bytes,
+            &mut dummy_cl,
+            HeaderMessageContext::Trailers,
+        )?;
         trailers.push(H2Header {
             name,
             value: value_bytes,
@@ -1273,9 +1406,9 @@ pub(crate) fn validate_outgoing_request_head(head: &H2RequestHead) -> Result<(),
         return Err(H2Error::protocol("invalid outgoing HTTP/2 :method"));
     }
     if head.method == "CONNECT" {
-        if !is_valid_authority(head.authority.as_bytes()) {
+        if !is_valid_connect_authority(head.authority.as_bytes()) {
             return Err(H2Error::protocol(
-                "outgoing CONNECT request requires valid :authority",
+                "outgoing CONNECT request requires valid host:port :authority",
             ));
         }
     } else {
@@ -1291,7 +1424,13 @@ pub(crate) fn validate_outgoing_request_head(head: &H2RequestHead) -> Result<(),
     }
     let mut cl = None;
     for h in &head.headers {
-        let _ = validate_regular_header(0, h.name.as_bytes(), &h.value, &mut cl)?;
+        let _ = validate_regular_header(
+            0,
+            h.name.as_bytes(),
+            &h.value,
+            &mut cl,
+            HeaderMessageContext::Request,
+        )?;
     }
     Ok(())
 }
@@ -1305,7 +1444,13 @@ pub(crate) fn validate_outgoing_response_head(head: &H2ResponseHead) -> Result<(
     }
     let mut cl = None;
     for h in &head.headers {
-        let _ = validate_regular_header(0, h.name.as_bytes(), &h.value, &mut cl)?;
+        let _ = validate_regular_header(
+            0,
+            h.name.as_bytes(),
+            &h.value,
+            &mut cl,
+            HeaderMessageContext::Response,
+        )?;
     }
     Ok(())
 }
@@ -1316,7 +1461,13 @@ pub(crate) fn validate_outgoing_trailers(trailers: &[H2Header]) -> Result<(), H2
         if h.name.starts_with(':') {
             return Err(H2Error::protocol("pseudo-header is forbidden in trailers"));
         }
-        let _ = validate_regular_header(0, h.name.as_bytes(), &h.value, &mut cl)?;
+        let _ = validate_regular_header(
+            0,
+            h.name.as_bytes(),
+            &h.value,
+            &mut cl,
+            HeaderMessageContext::Trailers,
+        )?;
     }
     Ok(())
 }

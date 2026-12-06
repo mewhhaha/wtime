@@ -101,9 +101,39 @@ impl RawFrameHeader {
         })
     }
 
+    /// Appends this 9-byte frame header to `dst`, ensuring the reserved stream-ID MSB is `0` and
+    /// `self.length <= MAX_MAX_FRAME_SIZE` (24-bit wire limit).
+    pub fn try_encode(&self, dst: &mut Vec<u8>) -> Result<(), H2Error> {
+        if self.length > MAX_MAX_FRAME_SIZE {
+            return Err(H2Error::connection(
+                H2ErrorCode::FrameSizeError,
+                format!(
+                    "frame payload length {} exceeds 24-bit wire limit ({MAX_MAX_FRAME_SIZE})",
+                    self.length
+                ),
+            ));
+        }
+        dst.push(((self.length >> 16) & 0xff) as u8);
+        dst.push(((self.length >> 8) & 0xff) as u8);
+        dst.push((self.length & 0xff) as u8);
+        dst.push(self.frame_type);
+        dst.push(self.flags);
+        dst.extend_from_slice(&(self.stream_id & MAX_STREAM_ID).to_be_bytes());
+        Ok(())
+    }
+
     /// Appends this 9-byte frame header to `dst`, ensuring the reserved stream-ID MSB is `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.length > MAX_MAX_FRAME_SIZE` (cannot be represented in 24 wire bits);
+    /// prefer [`Self::try_encode`] when encoding untrusted or dynamically sized payloads.
     pub fn encode(&self, dst: &mut Vec<u8>) {
-        debug_assert!(self.length <= MAX_MAX_FRAME_SIZE);
+        assert!(
+            self.length <= MAX_MAX_FRAME_SIZE,
+            "HTTP/2 frame payload length {} exceeds 24-bit wire limit ({MAX_MAX_FRAME_SIZE})",
+            self.length
+        );
         dst.push(((self.length >> 16) & 0xff) as u8);
         dst.push(((self.length >> 8) & 0xff) as u8);
         dst.push((self.length & 0xff) as u8);
@@ -300,6 +330,19 @@ pub enum Frame {
     },
 }
 
+/// Error returned by [`parse_frame_with_consumed`] carrying the exact number of wire bytes
+/// belonging to the rejected frame so connection loops always advance past recoverable
+/// stream-scoped frame errors and preserve HPACK synchronization on rejected `HEADERS`.
+#[derive(Clone, Debug)]
+pub(crate) struct FrameParseError {
+    pub(crate) error: H2Error,
+    pub(crate) consumed: usize,
+    /// Present when a `HEADERS` frame fails stream-level validation (such as self-dependency
+    /// `PRIORITY`), allowing the connection to still assemble and decode the HPACK header block
+    /// before resetting the stream.
+    pub(crate) rejected_headers: Option<(u32, Vec<u8>, bool)>,
+}
+
 /// Attempts to parse one complete RFC 9113 frame from the front of `buf`.
 ///
 /// Returns:
@@ -307,18 +350,29 @@ pub enum Frame {
 /// - `Ok(Some((frame, bytes_consumed)))` on success.
 /// - `Err(H2Error)` on any RFC 9113 framing or structural violation.
 pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<Option<(Frame, usize)>, H2Error> {
+    parse_frame_with_consumed(buf, max_frame_size).map_err(|e| e.error)
+}
+
+pub(crate) fn parse_frame_with_consumed(
+    buf: &[u8],
+    max_frame_size: u32,
+) -> Result<Option<(Frame, usize)>, FrameParseError> {
     let Some(hdr) = RawFrameHeader::parse(buf) else {
         return Ok(None);
     };
 
     if hdr.length > max_frame_size {
-        return Err(H2Error::connection(
-            H2ErrorCode::FrameSizeError,
-            format!(
-                "frame payload length {} exceeds SETTINGS_MAX_FRAME_SIZE ({max_frame_size})",
-                hdr.length
+        return Err(FrameParseError {
+            error: H2Error::connection(
+                H2ErrorCode::FrameSizeError,
+                format!(
+                    "frame payload length {} exceeds SETTINGS_MAX_FRAME_SIZE ({max_frame_size})",
+                    hdr.length
+                ),
             ),
-        ));
+            consumed: 0,
+            rejected_headers: None,
+        });
     }
 
     let payload_len = hdr.length as usize;
@@ -329,16 +383,64 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<Option<(Frame, usi
     let payload = &buf[FRAME_HEADER_LEN..total_len];
 
     let frame = match hdr.frame_type {
-        FRAME_TYPE_DATA => parse_data_frame(hdr, payload)?,
-        FRAME_TYPE_HEADERS => parse_headers_frame(hdr, payload)?,
-        FRAME_TYPE_PRIORITY => parse_priority_frame(hdr, payload)?,
-        FRAME_TYPE_RST_STREAM => parse_rst_stream_frame(hdr, payload)?,
-        FRAME_TYPE_SETTINGS => parse_settings_frame(hdr, payload)?,
-        FRAME_TYPE_PUSH_PROMISE => parse_push_promise_frame(hdr, payload)?,
-        FRAME_TYPE_PING => parse_ping_frame(hdr, payload)?,
-        FRAME_TYPE_GOAWAY => parse_goaway_frame(hdr, payload)?,
-        FRAME_TYPE_WINDOW_UPDATE => parse_window_update_frame(hdr, payload)?,
-        FRAME_TYPE_CONTINUATION => parse_continuation_frame(hdr, payload)?,
+        FRAME_TYPE_DATA => parse_data_frame(hdr, payload).map_err(|error| FrameParseError {
+            error,
+            consumed: total_len,
+            rejected_headers: None,
+        })?,
+        FRAME_TYPE_HEADERS => parse_headers_frame_detailed(hdr, payload, total_len)?,
+        FRAME_TYPE_PRIORITY => {
+            parse_priority_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
+        FRAME_TYPE_RST_STREAM => {
+            parse_rst_stream_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
+        FRAME_TYPE_SETTINGS => {
+            parse_settings_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
+        FRAME_TYPE_PUSH_PROMISE => {
+            parse_push_promise_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
+        FRAME_TYPE_PING => parse_ping_frame(hdr, payload).map_err(|error| FrameParseError {
+            error,
+            consumed: total_len,
+            rejected_headers: None,
+        })?,
+        FRAME_TYPE_GOAWAY => parse_goaway_frame(hdr, payload).map_err(|error| FrameParseError {
+            error,
+            consumed: total_len,
+            rejected_headers: None,
+        })?,
+        FRAME_TYPE_WINDOW_UPDATE => {
+            parse_window_update_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
+        FRAME_TYPE_CONTINUATION => {
+            parse_continuation_frame(hdr, payload).map_err(|error| FrameParseError {
+                error,
+                consumed: total_len,
+                rejected_headers: None,
+            })?
+        }
         other => Frame::Unknown {
             frame_type: other,
             flags: hdr.flags,
@@ -405,12 +507,18 @@ fn parse_priority_bytes(bytes: &[u8], stream_id: u32) -> Result<PrioritySpec, H2
     })
 }
 
-fn parse_headers_frame(hdr: RawFrameHeader, payload: &[u8]) -> Result<Frame, H2Error> {
+fn parse_headers_frame_detailed(
+    hdr: RawFrameHeader,
+    payload: &[u8],
+    total_len: usize,
+) -> Result<Frame, FrameParseError> {
+    let conn_err = |msg: &'static str| FrameParseError {
+        error: H2Error::connection(H2ErrorCode::ProtocolError, msg),
+        consumed: total_len,
+        rejected_headers: None,
+    };
     if hdr.stream_id == 0 {
-        return Err(H2Error::connection(
-            H2ErrorCode::ProtocolError,
-            "HEADERS frame must not have stream_id == 0",
-        ));
+        return Err(conn_err("HEADERS frame must not have stream_id == 0"));
     }
     let padded = (hdr.flags & FLAG_PADDED) != 0;
     let has_priority = (hdr.flags & FLAG_PRIORITY) != 0;
@@ -420,51 +528,60 @@ fn parse_headers_frame(hdr: RawFrameHeader, payload: &[u8]) -> Result<Frame, H2E
     let mut offset = 0usize;
     let pad_len = if padded {
         if payload.is_empty() {
-            return Err(H2Error::connection(
-                H2ErrorCode::ProtocolError,
-                "PADDED HEADERS frame has empty payload",
-            ));
+            return Err(conn_err("PADDED HEADERS frame has empty payload"));
         }
         let pl = usize::from(payload[0]);
         offset = 1;
         if pl >= payload.len() {
-            return Err(H2Error::connection(
-                H2ErrorCode::ProtocolError,
-                "HEADERS frame pad_length >= payload length",
-            ));
+            return Err(conn_err("HEADERS frame pad_length >= payload length"));
         }
         pl
     } else {
         0
     };
 
+    let mut priority_stream_err: Option<H2Error> = None;
     let priority = if has_priority {
         if offset + 5 + pad_len > payload.len() {
-            return Err(H2Error::connection(
-                H2ErrorCode::ProtocolError,
+            return Err(conn_err(
                 "HEADERS frame payload too short for PRIORITY fields and padding",
             ));
         }
-        let spec = parse_priority_bytes(&payload[offset..offset + 5], hdr.stream_id)?;
-        offset += 5;
-        Some(spec)
+        match parse_priority_bytes(&payload[offset..offset + 5], hdr.stream_id) {
+            Ok(spec) => {
+                offset += 5;
+                Some(spec)
+            }
+            Err(e) => {
+                offset += 5;
+                priority_stream_err = Some(e);
+                None
+            }
+        }
     } else {
         None
     };
 
-    let end = payload.len().checked_sub(pad_len).ok_or_else(|| {
-        H2Error::connection(H2ErrorCode::ProtocolError, "HEADERS frame padding overflow")
-    })?;
+    let end = payload
+        .len()
+        .checked_sub(pad_len)
+        .ok_or_else(|| conn_err("HEADERS frame padding overflow"))?;
     if offset > end {
-        return Err(H2Error::connection(
-            H2ErrorCode::ProtocolError,
-            "HEADERS frame padding exceeds remaining payload",
-        ));
+        return Err(conn_err("HEADERS frame padding exceeds remaining payload"));
+    }
+
+    let fragment = payload[offset..end].to_vec();
+    if let Some(error) = priority_stream_err {
+        return Err(FrameParseError {
+            error,
+            consumed: total_len,
+            rejected_headers: Some((hdr.stream_id, fragment, end_headers)),
+        });
     }
 
     Ok(Frame::Headers(HeadersFrame {
         stream_id: hdr.stream_id,
-        header_block_fragment: payload[offset..end].to_vec(),
+        header_block_fragment: fragment,
         end_stream,
         end_headers,
         priority,
@@ -738,18 +855,30 @@ fn parse_continuation_frame(hdr: RawFrameHeader, payload: &[u8]) -> Result<Frame
 // Frame Serialization Helpers
 // -----------------------------------------------------------------------------
 
-/// Serializes `frame` into `dst` in wire RFC 9113 format.
-pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
+fn checked_wire_len(len: usize) -> Result<u32, H2Error> {
+    if len > MAX_MAX_FRAME_SIZE as usize {
+        return Err(H2Error::connection(
+            H2ErrorCode::FrameSizeError,
+            format!("frame payload length {len} exceeds 24-bit wire limit ({MAX_MAX_FRAME_SIZE})"),
+        ));
+    }
+    Ok(len as u32)
+}
+
+/// Fallibly serializes `frame` into `dst` in wire RFC 9113 format, validating that the frame
+/// payload fits within the 24-bit HTTP/2 wire length limit before appending any bytes.
+pub fn try_encode_frame(frame: &Frame, dst: &mut Vec<u8>) -> Result<(), H2Error> {
     match frame {
         Frame::Data(f) => {
+            let length = checked_wire_len(f.data.len())?;
             let flags = if f.end_stream { FLAG_END_STREAM } else { 0 };
             RawFrameHeader {
-                length: f.data.len() as u32,
+                length,
                 frame_type: FRAME_TYPE_DATA,
                 flags,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&f.data);
         }
         Frame::Headers(f) => {
@@ -766,13 +895,24 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
             } else {
                 0
             };
+            let total = f
+                .header_block_fragment
+                .len()
+                .checked_add(extra)
+                .ok_or_else(|| {
+                    H2Error::connection(
+                        H2ErrorCode::FrameSizeError,
+                        "HEADERS frame payload length overflow",
+                    )
+                })?;
+            let length = checked_wire_len(total)?;
             RawFrameHeader {
-                length: (f.header_block_fragment.len() + extra) as u32,
+                length,
                 frame_type: FRAME_TYPE_HEADERS,
                 flags,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             if let Some(p) = f.priority {
                 let raw_dep = (p.stream_dependency & MAX_STREAM_ID)
                     | if p.exclusive { 0x8000_0000 } else { 0 };
@@ -788,7 +928,7 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
                 flags: 0,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             let raw_dep = (f.spec.stream_dependency & MAX_STREAM_ID)
                 | if f.spec.exclusive { 0x8000_0000 } else { 0 };
             dst.extend_from_slice(&raw_dep.to_be_bytes());
@@ -801,7 +941,7 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
                 flags: 0,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&f.error_code.as_u32().to_be_bytes());
         }
         Frame::Settings(f) => {
@@ -812,15 +952,22 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
                     flags: FLAG_ACK,
                     stream_id: 0,
                 }
-                .encode(dst);
+                .try_encode(dst)?;
             } else {
+                let total = f.entries.len().checked_mul(6).ok_or_else(|| {
+                    H2Error::connection(
+                        H2ErrorCode::FrameSizeError,
+                        "SETTINGS frame payload length overflow",
+                    )
+                })?;
+                let length = checked_wire_len(total)?;
                 RawFrameHeader {
-                    length: (f.entries.len() * 6) as u32,
+                    length,
                     frame_type: FRAME_TYPE_SETTINGS,
                     flags: 0,
                     stream_id: 0,
                 }
-                .encode(dst);
+                .try_encode(dst)?;
                 for entry in &f.entries {
                     let (id, val) = entry.to_wire();
                     dst.extend_from_slice(&id.to_be_bytes());
@@ -829,14 +976,25 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
             }
         }
         Frame::PushPromise(f) => {
+            let total = f
+                .header_block_fragment
+                .len()
+                .checked_add(4)
+                .ok_or_else(|| {
+                    H2Error::connection(
+                        H2ErrorCode::FrameSizeError,
+                        "PUSH_PROMISE frame payload length overflow",
+                    )
+                })?;
+            let length = checked_wire_len(total)?;
             let flags = if f.end_headers { FLAG_END_HEADERS } else { 0 };
             RawFrameHeader {
-                length: (4 + f.header_block_fragment.len()) as u32,
+                length,
                 frame_type: FRAME_TYPE_PUSH_PROMISE,
                 flags,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&(f.promised_stream_id & MAX_STREAM_ID).to_be_bytes());
             dst.extend_from_slice(&f.header_block_fragment);
         }
@@ -847,17 +1005,24 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
                 flags: if f.ack { FLAG_ACK } else { 0 },
                 stream_id: 0,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&f.payload);
         }
         Frame::GoAway(f) => {
+            let total = f.debug_data.len().checked_add(8).ok_or_else(|| {
+                H2Error::connection(
+                    H2ErrorCode::FrameSizeError,
+                    "GOAWAY frame payload length overflow",
+                )
+            })?;
+            let length = checked_wire_len(total)?;
             RawFrameHeader {
-                length: (8 + f.debug_data.len()) as u32,
+                length,
                 frame_type: FRAME_TYPE_GOAWAY,
                 flags: 0,
                 stream_id: 0,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&(f.last_stream_id & MAX_STREAM_ID).to_be_bytes());
             dst.extend_from_slice(&f.error_code.as_u32().to_be_bytes());
             dst.extend_from_slice(&f.debug_data);
@@ -869,17 +1034,18 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
                 flags: 0,
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&(f.increment & MAX_STREAM_ID).to_be_bytes());
         }
         Frame::Continuation(f) => {
+            let length = checked_wire_len(f.header_block_fragment.len())?;
             RawFrameHeader {
-                length: f.header_block_fragment.len() as u32,
+                length,
                 frame_type: FRAME_TYPE_CONTINUATION,
                 flags: if f.end_headers { FLAG_END_HEADERS } else { 0 },
                 stream_id: f.stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.extend_from_slice(&f.header_block_fragment);
         }
         Frame::Unknown {
@@ -888,16 +1054,28 @@ pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
             stream_id,
             payload_len,
         } => {
+            let length = checked_wire_len(*payload_len)?;
             RawFrameHeader {
-                length: *payload_len as u32,
+                length,
                 frame_type: *frame_type,
                 flags: *flags,
                 stream_id: *stream_id,
             }
-            .encode(dst);
+            .try_encode(dst)?;
             dst.resize(dst.len() + *payload_len, 0);
         }
     }
+    Ok(())
+}
+
+/// Serializes `frame` into `dst` in wire RFC 9113 format.
+///
+/// # Panics
+///
+/// Panics if the frame's payload length exceeds `MAX_MAX_FRAME_SIZE` (`16,777,215` bytes); use
+/// [`try_encode_frame`] for fallible encoding of untrusted/dynamic payloads.
+pub fn encode_frame(frame: &Frame, dst: &mut Vec<u8>) {
+    try_encode_frame(frame, dst).expect("HTTP/2 frame payload exceeds 24-bit wire limit");
 }
 
 /// Encodes an HPACK header block as a `HEADERS` frame followed by zero or more contiguous
@@ -1220,9 +1398,16 @@ impl DoSGuard {
     }
 
     /// Resets the consecutive empty-DATA and control-without-progress counters upon forward
-    /// application progress (such as a new request/response or non-empty `DATA` payload).
+    /// inbound application progress (such as a new request/response or non-empty `DATA` payload).
     pub fn record_progress(&mut self) {
         self.consecutive_empty_data = 0;
+        self.control_frames_without_progress = 0;
+    }
+
+    /// Resets only the control-without-progress counter upon actual outbound `DATA` transmission
+    /// progress so long one-way uploads/downloads receiving `WINDOW_UPDATE` frames do not falsely
+    /// trip `ENHANCE_YOUR_CALM`, while keeping empty-DATA and rapid-reset guards independent.
+    pub fn record_outbound_progress(&mut self) {
         self.control_frames_without_progress = 0;
     }
 }

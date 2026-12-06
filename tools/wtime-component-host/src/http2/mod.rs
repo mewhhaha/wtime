@@ -24,7 +24,8 @@ use std::time::Duration;
 
 pub use conn::{
     H2BodyChunk, H2BodySender, H2BodyStream, H2ClientConn, H2ClientPool, H2PoolKey,
-    H2ResponseFuture, H2ResponseSender, H2ServerConn, H2ShutdownHandle, H2Transport,
+    H2ResponseFuture, H2ResponseSender, H2SendCompletion, H2ServerConn, H2ShutdownHandle,
+    H2Transport,
 };
 pub use frame::{
     AssembledFrame, ContinuationFrame, DEFAULT_INITIAL_WINDOW_SIZE, DataFrame, DoSGuard,
@@ -32,7 +33,7 @@ pub use frame::{
     MAX_STREAM_ID, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, PingFrame, PriorityFrame, PrioritySpec,
     PushPromiseFrame, RawFrameHeader, RstStreamFrame, Setting, SettingsFrame, WindowUpdateFrame,
     apply_initial_window_delta, apply_window_update, encode_frame, encode_header_block_frames,
-    parse_frame,
+    parse_frame, try_encode_frame,
 };
 pub use hpack::{
     DEFAULT_HEADER_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE, HEADER_ENTRY_OVERHEAD, HpackDecoder,
@@ -307,6 +308,18 @@ pub struct H2Config {
     pub max_outbound_control_queue: usize,
     /// Per-connection I/O idle/operation timeout (default: `30s`).
     pub io_timeout: Duration,
+    /// Optional per-stream request-body read stall timeout on servers (default: `None`).
+    ///
+    /// When set, an open server stream expecting request body bytes or trailers that makes no
+    /// inbound read progress for this duration is reset individually with `RST_STREAM(CANCEL)`
+    /// even if sibling streams on the same connection remain active.
+    pub stream_read_timeout: Option<Duration>,
+    /// Optional per-stream response-body write stall timeout on servers (default: `None`).
+    ///
+    /// When set, an open server stream with queued response bytes that makes no outbound write or
+    /// flow-control progress for this duration is reset individually with `RST_STREAM(CANCEL)`
+    /// even if sibling streams on the same connection remain active.
+    pub stream_write_timeout: Option<Duration>,
     /// Maximum duration to wait for active streams to complete during graceful `GOAWAY` drain
     /// (default: `5s`).
     pub goaway_drain_timeout: Duration,
@@ -328,6 +341,8 @@ impl Default for H2Config {
             max_control_frames_without_progress: 1_000,
             max_outbound_control_queue: 1_024,
             io_timeout: Duration::from_secs(30),
+            stream_read_timeout: None,
+            stream_write_timeout: None,
             goaway_drain_timeout: Duration::from_secs(5),
         }
     }

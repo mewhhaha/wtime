@@ -12,11 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_component_host::http2::frame::{
-    AssembledFrame, ContinuationFrame, DoSGuard, FRAME_TYPE_DATA, FRAME_TYPE_PRIORITY,
-    FRAME_TYPE_RST_STREAM, FRAME_TYPE_SETTINGS, FRAME_TYPE_WINDOW_UPDATE, Frame, GoAwayFrame,
-    HeaderBlockAssembler, HeadersFrame, PingFrame, PrioritySpec, PushPromiseFrame, RawFrameHeader,
-    RstStreamFrame, SettingsFrame, apply_initial_window_delta, apply_window_update, encode_frame,
-    encode_header_block_frames, parse_frame,
+    AssembledFrame, ContinuationFrame, DataFrame, DoSGuard, FRAME_TYPE_DATA, FRAME_TYPE_HEADERS,
+    FRAME_TYPE_PRIORITY, FRAME_TYPE_RST_STREAM, FRAME_TYPE_SETTINGS, FRAME_TYPE_WINDOW_UPDATE,
+    Frame, GoAwayFrame, HeaderBlockAssembler, HeadersFrame, PingFrame, PrioritySpec,
+    PushPromiseFrame, RawFrameHeader, RstStreamFrame, Setting, SettingsFrame,
+    apply_initial_window_delta, apply_window_update, encode_frame, encode_header_block_frames,
+    parse_frame, try_encode_frame,
 };
 use wtime_component_host::http2::hpack::{
     decode_hpack_int, encode_hpack_int, is_forbidden_connection_header, is_valid_h2_header_name,
@@ -1778,4 +1779,827 @@ fn tls13_alpn_h2_multiplexed_streams_and_large_body() {
     });
 
     server_thread.join().unwrap();
+}
+
+// =============================================================================
+// 6. Domain 2 Hardening Regression Tests
+// =============================================================================
+
+fn read_next_raw_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Frame {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some((frame, consumed)) = parse_frame(buf, 16_777_215).unwrap() {
+            buf.drain(..consumed);
+            return frame;
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for HTTP/2 frame");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+#[test]
+fn stream_scoped_parse_error_consumes_frame_and_preserves_hpack_sync() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let (srv_tcp, _) = listener.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), H2Config::default());
+        rt.block_on(conn.serve(|req, _body, resp| async move {
+            let hdr_val = req
+                .headers
+                .iter()
+                .find(|h| h.name == "x-shared-key")
+                .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                .unwrap_or_default();
+            resp.send_full_response(
+                H2ResponseHead::new(200, false),
+                format!("ok:{}:{hdr_val}", req.path).into_bytes(),
+                None,
+            )
+            .await
+            .unwrap();
+        }))
+        .unwrap();
+    });
+
+    let mut raw = TcpStream::connect(addr).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    raw.write_all(HTTP2_PREFACE).unwrap();
+
+    let mut wire = Vec::new();
+    encode_frame(
+        &Frame::Settings(SettingsFrame {
+            ack: false,
+            entries: Vec::new(),
+        }),
+        &mut wire,
+    );
+    // Stream 1: HEADERS with self-dependency PRIORITY (stream-scoped PROTOCOL_ERROR),
+    // carrying a custom header indexed into the HPACK dynamic table.
+    let mut enc = HpackEncoder::new(4096);
+    let mut req1 = H2RequestHead::get("http", "localhost", "/bad-priority");
+    req1.headers
+        .push(H2Header::new("x-shared-key", b"sync-preserved".to_vec()));
+    let block1 = enc.encode_request_head(&req1).unwrap();
+    let mut bad_hdr_payload = Vec::new();
+    bad_hdr_payload.extend_from_slice(&1u32.to_be_bytes()); // self-dependency on stream 1!
+    bad_hdr_payload.push(15);
+    bad_hdr_payload.extend_from_slice(&block1);
+    RawFrameHeader {
+        length: bad_hdr_payload.len() as u32,
+        frame_type: FRAME_TYPE_HEADERS,
+        flags: 0x01 | 0x04 | 0x20, // END_STREAM | END_HEADERS | PRIORITY
+        stream_id: 1,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&bad_hdr_payload);
+
+    // Stream 5: malformed PRIORITY frame (wrong length = 3 != 5, stream FRAME_SIZE_ERROR).
+    RawFrameHeader {
+        length: 3,
+        frame_type: FRAME_TYPE_PRIORITY,
+        flags: 0,
+        stream_id: 5,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&[0u8; 3]);
+
+    // Stream 3: valid GET reusing the HPACK dynamic table entry inserted by rejected stream 1!
+    let mut req3 = H2RequestHead::get("http", "localhost", "/good");
+    req3.headers
+        .push(H2Header::new("x-shared-key", b"sync-preserved".to_vec()));
+    let block3 = enc.encode_request_head(&req3).unwrap();
+    encode_header_block_frames(3, &block3, true, 16_384, &mut wire);
+
+    raw.write_all(&wire).unwrap();
+
+    let mut rbuf = Vec::new();
+    let mut saw_rst_1 = false;
+    let mut saw_rst_5 = false;
+    let mut stream3_data = Vec::new();
+    let mut stream3_done = false;
+    while !(saw_rst_1 && saw_rst_5 && stream3_done) {
+        match read_next_raw_frame(&mut raw, &mut rbuf) {
+            Frame::RstStream(r) if r.stream_id == 1 => {
+                assert_eq!(r.error_code, H2ErrorCode::ProtocolError);
+                saw_rst_1 = true;
+            }
+            Frame::RstStream(r) if r.stream_id == 5 => {
+                assert_eq!(r.error_code, H2ErrorCode::FrameSizeError);
+                saw_rst_5 = true;
+            }
+            Frame::Data(d) if d.stream_id == 3 => {
+                stream3_data.extend_from_slice(&d.data);
+                if d.end_stream {
+                    stream3_done = true;
+                }
+            }
+            Frame::Settings(s) if !s.ack => {
+                let mut ack = Vec::new();
+                encode_frame(
+                    &Frame::Settings(SettingsFrame {
+                        ack: true,
+                        entries: Vec::new(),
+                    }),
+                    &mut ack,
+                );
+                raw.write_all(&ack).unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stream3_data, b"ok:/good:sync-preserved");
+
+    let mut ga = Vec::new();
+    encode_frame(
+        &Frame::GoAway(GoAwayFrame {
+            last_stream_id: 0,
+            error_code: H2ErrorCode::NoError,
+            debug_data: Vec::new(),
+        }),
+        &mut ga,
+    );
+    raw.write_all(&ga).unwrap();
+    drop(raw);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn client_preserves_early_response_after_rst_no_error_and_full_duplex_no_deadlock() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cfg = H2Config {
+        initial_window_size: 32_768,
+        connection_window_size: 65_535,
+        ..H2Config::default()
+    };
+    let srv_cfg = cfg.clone();
+
+    let server_thread = thread::spawn(move || {
+        let (srv_tcp, _) = listener.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), srv_cfg);
+        rt.block_on(conn.serve(|req, mut req_body, resp| async move {
+            if req.path == "/reject-early" {
+                // Drop unread request body immediately and send a full 413 response ->
+                // server sends HEADERS + DATA(END_STREAM) + RST_STREAM(NO_ERROR) per RFC 9113 §8.1.
+                drop(req_body);
+                resp.send_full_response(
+                    H2ResponseHead::new(413, false),
+                    b"payload-too-large-preserved".to_vec(),
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                // Full-duplex streaming echo: begin sending >128 KiB response chunks BEFORE
+                // the upload finishes (with 32 KiB windows, sequential send-then-read deadlocks!).
+                let mut tx = resp.send_response(H2ResponseHead::new(200, false)).unwrap();
+                while let Some(chunk) = req_body.next_chunk().await.unwrap() {
+                    if let H2BodyChunk::Data(bytes) = chunk {
+                        tx.send_data(bytes).await.unwrap();
+                    }
+                }
+                tx.finish().await.unwrap();
+            }
+        }))
+        .unwrap();
+    });
+
+    let rt = AsyncComponentRuntime::new();
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr, cfg).await.unwrap();
+
+        // 1. Early 413 response with 200 KiB upload exceeding 32 KiB window.
+        let big_upload = vec![0x42u8; 200_000];
+        let (head, mut body) = client
+            .send_request(
+                H2RequestHead::post("http", "localhost", "/reject-early"),
+                big_upload,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 413);
+        let (resp_bytes, _) = body.collect_all().await.unwrap();
+        assert_eq!(resp_bytes, b"payload-too-large-preserved");
+
+        // 2. Full-duplex 160 KiB echo over 32 KiB stream / 64 KiB connection windows.
+        let duplex_payload: Vec<u8> = (0..160_000usize).map(|i| (i % 251) as u8).collect();
+        let (head2, mut body2) = client
+            .send_request(
+                H2RequestHead::post("http", "localhost", "/duplex"),
+                duplex_payload.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head2.status, 200);
+        let (echoed, _) = body2.collect_all().await.unwrap();
+        assert_eq!(echoed, duplex_payload);
+
+        client.goaway(H2ErrorCode::NoError).await.unwrap();
+    });
+
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn dropped_response_future_reclaims_stream_slot_and_goaway_preserves_refused_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_cfg = H2Config {
+        max_concurrent_streams: 1,
+        ..H2Config::default()
+    };
+
+    let server_thread = thread::spawn(move || {
+        let (srv_tcp, _) = listener.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), srv_cfg);
+        rt.block_on(conn.serve(|req, _body, resp| async move {
+            if req.path == "/abandoned" {
+                async_delay(Duration::from_millis(20)).await;
+                let _ = resp
+                    .send_full_response(H2ResponseHead::new(200, false), vec![b'x'; 4096], None)
+                    .await;
+            } else {
+                resp.send_full_response(
+                    H2ResponseHead::new(200, false),
+                    b"reclaimed-ok".to_vec(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        }))
+        .unwrap();
+    });
+
+    let rt = AsyncComponentRuntime::new();
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr, H2Config::default())
+            .await
+            .unwrap();
+
+        // Wait for server SETTINGS(MAX_CONCURRENT_STREAMS=1) via a quick PING.
+        client.ping(*b"syncset!").await.unwrap();
+        assert_eq!(client.peer_max_concurrent_streams(), 1);
+
+        // Start a request and immediately drop its H2ResponseFuture before receiving headers.
+        let (_tx, resp_fut) = client
+            .start_request(H2RequestHead::get("http", "localhost", "/abandoned"))
+            .unwrap();
+        assert_eq!(client.active_stream_count(), 1);
+        drop(resp_fut);
+        assert_eq!(client.active_stream_count(), 0);
+
+        // Because the dropped future reset and freed the single stream slot, a second request
+        // MUST succeed immediately on the same connection!
+        let (h, mut b) = client
+            .send_request(H2RequestHead::get("http", "localhost", "/next"), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(h.status, 200);
+        assert_eq!(b.collect_all().await.unwrap().0, b"reclaimed-ok");
+
+        client.goaway(H2ErrorCode::NoError).await.unwrap();
+    });
+    server_thread.join().unwrap();
+
+    // Part 2: Verify GOAWAY refusal delivers exact `H2ErrorCode::RefusedStream` (not Cancel).
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let raw_srv = thread::spawn(move || {
+        let (mut srv, _) = listener2.accept().unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut preface = [0u8; 24];
+        srv.read_exact(&mut preface).unwrap();
+        let mut rbuf = Vec::new();
+        let _client_settings = read_next_raw_frame(&mut srv, &mut rbuf);
+
+        let mut out = Vec::new();
+        encode_frame(
+            &Frame::Settings(SettingsFrame {
+                ack: false,
+                entries: Vec::new(),
+            }),
+            &mut out,
+        );
+        encode_frame(
+            &Frame::Settings(SettingsFrame {
+                ack: true,
+                entries: Vec::new(),
+            }),
+            &mut out,
+        );
+        srv.write_all(&out).unwrap();
+
+        // Wait for stream 1 HEADERS, then reply with GOAWAY(last_stream_id=0, NO_ERROR).
+        loop {
+            if let Frame::Headers(h) = read_next_raw_frame(&mut srv, &mut rbuf)
+                && h.stream_id == 1
+            {
+                let mut ga = Vec::new();
+                encode_frame(
+                    &Frame::GoAway(GoAwayFrame {
+                        last_stream_id: 0,
+                        error_code: H2ErrorCode::NoError,
+                        debug_data: b"draining".to_vec(),
+                    }),
+                    &mut ga,
+                );
+                srv.write_all(&ga).unwrap();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    });
+
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr2, H2Config::default())
+            .await
+            .unwrap();
+        let err = client
+            .send_request(
+                H2RequestHead::get("http", "localhost", "/refused"),
+                Vec::new(),
+            )
+            .await
+            .err()
+            .expect("expected GOAWAY refusal error");
+        assert_eq!(err.code, H2ErrorCode::RefusedStream);
+    });
+    raw_srv.join().unwrap();
+}
+
+#[test]
+fn server_goaway_discards_refused_stream_data_and_half_closed_headers_only_resets_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let (srv_tcp, _) = listener.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), H2Config::default());
+        let shutdown = conn.shutdown_handle();
+        rt.block_on(conn.serve(move |req, _body, resp| {
+            let shutdown = shutdown.clone();
+            async move {
+                if req.path == "/drain-survivor" {
+                    shutdown.initiate_graceful_shutdown();
+                    async_delay(Duration::from_millis(80)).await;
+                }
+                resp.send_full_response(
+                    H2ResponseHead::new(200, false),
+                    format!("survived:{}", req.path).into_bytes(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        }))
+        .unwrap();
+    });
+
+    let mut raw = TcpStream::connect(addr).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    raw.write_all(HTTP2_PREFACE).unwrap();
+
+    let mut enc = HpackEncoder::new(4096);
+    let mut wire = Vec::new();
+    encode_frame(
+        &Frame::Settings(SettingsFrame {
+            ack: false,
+            entries: Vec::new(),
+        }),
+        &mut wire,
+    );
+    // Stream 1: valid GET (END_STREAM) that triggers graceful GOAWAY and sleeps 80ms.
+    let b1 = enc
+        .encode_request_head(&H2RequestHead::get("http", "localhost", "/drain-survivor"))
+        .unwrap();
+    encode_header_block_frames(1, &b1, true, 16_384, &mut wire);
+    raw.write_all(&wire).unwrap();
+
+    let mut rbuf = Vec::new();
+    let mut saw_goaway = false;
+    while !saw_goaway {
+        match read_next_raw_frame(&mut raw, &mut rbuf) {
+            Frame::GoAway(ga) => {
+                assert_eq!(ga.last_stream_id, 1);
+                saw_goaway = true;
+            }
+            Frame::Settings(s) if !s.ack => {
+                let mut ack = Vec::new();
+                encode_frame(
+                    &Frame::Settings(SettingsFrame {
+                        ack: true,
+                        entries: Vec::new(),
+                    }),
+                    &mut ack,
+                );
+                raw.write_all(&ack).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    // Now send stream 3 (above GOAWAY cutoff) with HEADERS + in-flight DATA!
+    // Server must refuse stream 3 and discard its DATA WITHOUT killing draining stream 1!
+    let mut wire2 = Vec::new();
+    let b3 = enc
+        .encode_request_head(&H2RequestHead::post("http", "localhost", "/refused-post"))
+        .unwrap();
+    encode_header_block_frames(3, &b3, false, 16_384, &mut wire2);
+    encode_frame(
+        &Frame::Data(DataFrame {
+            stream_id: 3,
+            data: vec![0xab; 1024],
+            end_stream: true,
+            flow_controlled_len: 1024,
+        }),
+        &mut wire2,
+    );
+    raw.write_all(&wire2).unwrap();
+
+    let mut saw_refused_3 = false;
+    let mut stream1_body = Vec::new();
+    let mut stream1_done = false;
+    while !(saw_refused_3 && stream1_done) {
+        match read_next_raw_frame(&mut raw, &mut rbuf) {
+            Frame::RstStream(r) if r.stream_id == 3 => {
+                assert_eq!(r.error_code, H2ErrorCode::RefusedStream);
+                saw_refused_3 = true;
+            }
+            Frame::Data(d) if d.stream_id == 1 => {
+                stream1_body.extend_from_slice(&d.data);
+                if d.end_stream {
+                    stream1_done = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stream1_body, b"survived:/drain-survivor");
+    drop(raw);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn large_max_frame_size_above_128k_and_per_stream_timeouts_plus_pool_eviction() {
+    // 1. Verify configured max_frame_size > 128 KiB (256 KiB) receives a 200 KiB frame without stalling.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let big_cfg = H2Config {
+        max_frame_size: 262_144,
+        initial_window_size: 524_288,
+        connection_window_size: 1_048_576,
+        ..H2Config::default()
+    };
+    let srv_cfg = big_cfg.clone();
+
+    let server_thread = thread::spawn(move || {
+        let (srv_tcp, _) = listener.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), srv_cfg);
+        rt.block_on(conn.serve(|_req, mut body, resp| async move {
+            let (bytes, _) = body.collect_all().await.unwrap();
+            resp.send_full_response(H2ResponseHead::new(200, false), bytes, None)
+                .await
+                .unwrap();
+        }))
+        .unwrap();
+    });
+
+    let rt = AsyncComponentRuntime::new();
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr, big_cfg).await.unwrap();
+        client.ping(*b"bigframe").await.unwrap();
+        let payload = vec![0x7fu8; 200_000];
+        let (head, mut body) = client
+            .send_request(
+                H2RequestHead::post("http", "localhost", "/big-frame"),
+                payload.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(body.collect_all().await.unwrap().0, payload);
+        client.goaway(H2ErrorCode::NoError).await.unwrap();
+    });
+    server_thread.join().unwrap();
+
+    // 2. Verify server per-stream `stream_read_timeout` resets ONLY the stalled stream even
+    //    while a sibling stream keeps the connection active, AND client body-read `io_timeout`
+    //    expires cleanly on a stalled response body.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv_timeout_cfg = H2Config {
+        io_timeout: Duration::from_secs(5),
+        stream_read_timeout: Some(Duration::from_millis(120)),
+        ..H2Config::default()
+    };
+    let srv2 = thread::spawn(move || {
+        let (srv_tcp, _) = listener2.accept().unwrap();
+        let rt = AsyncComponentRuntime::new();
+        let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), srv_timeout_cfg);
+        rt.block_on(conn.serve(|req, mut body, resp| async move {
+            if req.path == "/stall-req" {
+                let _ = body.collect_all().await;
+            } else if req.path == "/stall-resp" {
+                let _tx = resp.send_response(H2ResponseHead::new(200, false)).unwrap();
+                async_delay(Duration::from_millis(500)).await;
+            } else {
+                resp.send_full_response(H2ResponseHead::new(200, false), b"alive".to_vec(), None)
+                    .await
+                    .unwrap();
+            }
+        }))
+        .unwrap();
+    });
+
+    rt.block_on(async {
+        let client_cfg = H2Config {
+            io_timeout: Duration::from_millis(150),
+            ..H2Config::default()
+        };
+        let client = H2ClientConn::connect_h2c(addr2, client_cfg).await.unwrap();
+
+        // Open stalled POST stream 1 (never sends body).
+        let (_tx1, resp1) = client
+            .start_request(H2RequestHead::post("http", "localhost", "/stall-req"))
+            .unwrap();
+
+        // Keep connection busy with sibling GETs past 120ms.
+        for _ in 0..4 {
+            async_delay(Duration::from_millis(45)).await;
+            let (h, mut b) = client
+                .send_request(H2RequestHead::get("http", "localhost", "/ping"), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(h.status, 200);
+            assert_eq!(b.collect_all().await.unwrap().0, b"alive");
+        }
+        // Stream 1 MUST have been reset individually by server `stream_read_timeout`!
+        let err1 = resp1.await.err().expect("stalled stream 1 should be reset");
+        assert_eq!(err1.code, H2ErrorCode::Cancel);
+
+        // Client body-read deadline MUST expire cleanly on stalled response body.
+        let (h_stall, mut b_stall) = client
+            .send_request(
+                H2RequestHead::get("http", "localhost", "/stall-resp"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h_stall.status, 200);
+        let read_err = b_stall
+            .next_chunk()
+            .await
+            .expect_err("stalled response body read must time out");
+        assert!(
+            matches!(
+                read_err.scope,
+                wtime_component_host::H2ErrorScope::Io(std::io::ErrorKind::TimedOut)
+            ),
+            "expected TimedOut, got {read_err:?}"
+        );
+
+        client.goaway(H2ErrorCode::NoError).await.unwrap();
+        assert!(!client.can_open_stream());
+        assert!(client.is_draining());
+    });
+    srv2.join().unwrap();
+
+    // 3. Verify H2ClientPool enforces pool-wide idle connection cap across origins.
+    let mut listeners = Vec::new();
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        listeners.push(a);
+        threads.push(thread::spawn(move || {
+            let (srv_tcp, _) = l.accept().unwrap();
+            let rt = AsyncComponentRuntime::new();
+            let conn = H2ServerConn::new(H2Transport::plain(srv_tcp).unwrap(), H2Config::default());
+            let _ = rt.block_on(conn.serve(|_req, _body, resp| async move {
+                resp.send_full_response(H2ResponseHead::new(200, false), b"ok".to_vec(), None)
+                    .await
+                    .unwrap();
+            }));
+        }));
+    }
+    let pool = H2ClientPool::new(H2Config::default());
+    pool.set_idle_limits(2, Duration::from_secs(60));
+    rt.block_on(async {
+        for addr in &listeners {
+            let (h, mut b) = pool
+                .send_request(
+                    "http",
+                    "127.0.0.1",
+                    addr.port(),
+                    H2RequestHead::get("http", "127.0.0.1", "/"),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(h.status, 200);
+            let _ = b.collect_all().await.unwrap();
+        }
+        assert!(
+            pool.total_connection_count() <= 2,
+            "expected pool idle cap <= 2, got {}",
+            pool.total_connection_count()
+        );
+    });
+    drop(pool);
+    for t in threads {
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn rfc_protocol_validations_deferred_hpack_enable_push_idle_bodyless_and_frame_encode() {
+    // 1. Deferred HPACK dynamic table size reduction enforcement (RFC 7541 §4.2).
+    let mut dec = HpackDecoder::new(4096, 65_536);
+    let mut enc = HpackEncoder::new(4096);
+    let block_before_ack = enc
+        .encode_request_head(&H2RequestHead::get("http", "example.com", "/before"))
+        .unwrap();
+    // Before ACK, decoder accepts blocks encoded under default 4096.
+    assert!(dec.decode_block(&block_before_ack).is_ok());
+    // Acknowledge reduction to 512: next block WITHOUT size update MUST fail with CompressionError!
+    dec.acknowledge_max_table_size(512);
+    let err = dec
+        .decode_block(&block_before_ack)
+        .expect_err("missing table size update after ACK must fail");
+    assert_eq!(err.code, H2ErrorCode::CompressionError);
+
+    // With compliant size update <= 512 on a synchronized decoder, decoding succeeds cleanly.
+    let mut dec2 = HpackDecoder::new(4096, 65_536);
+    assert!(dec2.decode_block(&block_before_ack).is_ok());
+    dec2.acknowledge_max_table_size(512);
+    enc.set_max_table_size(512);
+    let block_with_update = enc
+        .encode_request_head(&H2RequestHead::get("http", "example.com", "/after"))
+        .unwrap();
+    assert!(dec2.decode_block(&block_with_update).is_ok());
+
+    // 2. Context-aware TE, path fragment `#`, CONNECT host:port, and try_encode_frame > 24-bit.
+    assert!(!is_forbidden_connection_header("te", b"Trailers"));
+    assert!(is_forbidden_connection_header("te", b"gzip"));
+    let req_with_fragment = vec![
+        (b":method".to_vec(), b"GET".to_vec()),
+        (b":scheme".to_vec(), b"https".to_vec()),
+        (b":authority".to_vec(), b"example.com".to_vec()),
+        (b":path".to_vec(), b"/a#frag".to_vec()),
+    ];
+    assert!(validate_request_headers(1, req_with_fragment, true).is_err());
+
+    let connect_no_port = vec![
+        (b":method".to_vec(), b"CONNECT".to_vec()),
+        (b":authority".to_vec(), b"example.com".to_vec()),
+    ];
+    assert!(validate_request_headers(1, connect_no_port, false).is_err());
+
+    let connect_ok = vec![
+        (b":method".to_vec(), b"CONNECT".to_vec()),
+        (b":authority".to_vec(), b"example.com:443".to_vec()),
+    ];
+    assert!(validate_request_headers(1, connect_ok, false).is_ok());
+
+    let resp_with_te = vec![
+        (b":status".to_vec(), b"200".to_vec()),
+        (b"te".to_vec(), b"trailers".to_vec()),
+    ];
+    assert!(validate_response_headers(1, resp_with_te, true).is_err());
+
+    let mut out = Vec::new();
+    let oversized = RawFrameHeader {
+        length: 0x0100_0000,
+        frame_type: FRAME_TYPE_DATA,
+        flags: 0,
+        stream_id: 1,
+    };
+    assert_eq!(
+        oversized.try_encode(&mut out).unwrap_err().code,
+        H2ErrorCode::FrameSizeError
+    );
+    assert!(out.is_empty());
+    let oversized_frame = Frame::Data(DataFrame {
+        stream_id: 1,
+        data: vec![0u8; 16_777_216],
+        end_stream: false,
+        flow_controlled_len: 16_777_216,
+    });
+    assert_eq!(
+        try_encode_frame(&oversized_frame, &mut out)
+            .unwrap_err()
+            .code,
+        H2ErrorCode::FrameSizeError
+    );
+    assert!(out.is_empty());
+
+    // 3. Client rejects server SETTINGS_ENABLE_PUSH=1 with connection PROTOCOL_ERROR.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let push_srv = thread::spawn(move || {
+        let (mut srv, _) = listener.accept().unwrap();
+        let mut preface = [0u8; 24];
+        srv.read_exact(&mut preface).unwrap();
+        let mut out = Vec::new();
+        encode_frame(
+            &Frame::Settings(SettingsFrame {
+                ack: false,
+                entries: vec![Setting::EnablePush(true)],
+            }),
+            &mut out,
+        );
+        srv.write_all(&out).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    });
+    let rt = AsyncComponentRuntime::new();
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr, H2Config::default())
+            .await
+            .unwrap();
+        let err = client
+            .send_request(H2RequestHead::get("http", "localhost", "/"), Vec::new())
+            .await
+            .err()
+            .expect("client must reject server SETTINGS_ENABLE_PUSH=1");
+        assert_eq!(err.code, H2ErrorCode::ProtocolError);
+    });
+    push_srv.join().unwrap();
+
+    // 4. Client rejects non-empty DATA on 204 response with stream PROTOCOL_ERROR.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let bodyless_srv = thread::spawn(move || {
+        let (mut srv, _) = listener2.accept().unwrap();
+        let mut preface = [0u8; 24];
+        srv.read_exact(&mut preface).unwrap();
+        let mut rbuf = Vec::new();
+        let _settings = read_next_raw_frame(&mut srv, &mut rbuf);
+        let mut out = Vec::new();
+        encode_frame(
+            &Frame::Settings(SettingsFrame {
+                ack: false,
+                entries: Vec::new(),
+            }),
+            &mut out,
+        );
+        encode_frame(
+            &Frame::Settings(SettingsFrame {
+                ack: true,
+                entries: Vec::new(),
+            }),
+            &mut out,
+        );
+        srv.write_all(&out).unwrap();
+        loop {
+            if let Frame::Headers(h) = read_next_raw_frame(&mut srv, &mut rbuf)
+                && h.stream_id == 1
+            {
+                let mut enc = HpackEncoder::new(4096);
+                let block = enc
+                    .encode_response_head(&H2ResponseHead::new(204, false))
+                    .unwrap();
+                let mut resp = Vec::new();
+                encode_header_block_frames(1, &block, false, 16_384, &mut resp);
+                encode_frame(
+                    &Frame::Data(DataFrame {
+                        stream_id: 1,
+                        data: b"illegal-204-body".to_vec(),
+                        end_stream: true,
+                        flow_controlled_len: 16,
+                    }),
+                    &mut resp,
+                );
+                srv.write_all(&resp).unwrap();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    });
+    rt.block_on(async {
+        let client = H2ClientConn::connect_h2c(addr2, H2Config::default())
+            .await
+            .unwrap();
+        let (head, mut body) = client
+            .send_request(H2RequestHead::get("http", "localhost", "/204"), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(head.status, 204);
+        let err = body
+            .collect_all()
+            .await
+            .expect_err("non-empty DATA on 204 must fail with stream PROTOCOL_ERROR");
+        assert_eq!(err.code, H2ErrorCode::ProtocolError);
+    });
+    bodyless_srv.join().unwrap();
 }
