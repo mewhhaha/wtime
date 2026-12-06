@@ -422,7 +422,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wtime-aot"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "sha2",
  "wtime-types",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-aot-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "sha2",
@@ -442,14 +442,14 @@ dependencies = [
 
 [[package]]
 name = "wtime-bindgen"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-component",
 ]
 
 [[package]]
 name = "wtime-component"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-decode",
  "wtime-runtime",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-component-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "rcgen",
  "ring",
@@ -477,14 +477,14 @@ dependencies = [
 
 [[package]]
 name = "wtime-decode"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-types",
 ]
 
 [[package]]
 name = "wtime-runtime"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-types",
  "wtime-validate",
@@ -492,11 +492,11 @@ dependencies = [
 
 [[package]]
 name = "wtime-types"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "wtime-validate"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-decode",
  "wtime-types",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-wasi"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "wtime-runtime",
  "wtime-types",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-wasi-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "wtime-aot-host",

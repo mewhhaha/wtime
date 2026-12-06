@@ -2,6 +2,55 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.7.1] - 2026-12-06
+
+Stack-switching runtime optimizations, dedicated continuation fiber stack sizing
+and pooling, warm fiber pool eviction fix, and `StoreSnapshot` serialization for
+unstarted continuations in `wtime-aot-host`. Core crates (`wtime-types`,
+`wtime-decode`, `wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies.
+
+### Stack Switching, Fiber Pooling, & Snapshot Support (`tools/wtime-aot/host`)
+- **Zero-allocation continuation fast path & cached suspend type lookup (`cont.rs`, `types.rs`)**:
+  - Replaced per-operation `Vec` allocations across `resume`, `suspend`, `switch`,
+    `cont.bind`, and fiber return paths with inline stack buffers (`WordBuf` for up
+    to 16 `u64` words and `HandlerBuf` for up to 8 handlers, spilling transparently
+    to `Vec` for wider signatures/handler tables).
+  - Removed the per-`resume` `cont_results.to_vec()` clone and added a 1-entry
+    inline + per-`Store` `(tag_fcid, resume_func_cid) -> suspended_cont_cid` cache
+    in `ContArena` (eliminating per-`suspend` `RwLock` + canonical rec-group key
+    allocations; `intern_final_cont_cid` also now publishes the types snapshot on
+    cache miss).
+  - Achieves **199.1 ns/round-trip** (~100 ns per context switch) across 200,000
+    `resume`/`suspend` yields in release mode.
+- **Dedicated `Config::cont_stack_size`, separate continuation warm pool, & overflow scrub fix (`config.rs`, `fiber.rs`, `cont.rs`)**:
+  - Added `Config::cont_stack_size(bytes)` and `Engine::get_cont_stack_size()`,
+    defaulting to `min(async_stack_size, 2 MiB)` (32× leaner than the 64 MiB
+    `async_stack_size` default) across both guarded fiber stacks and the Windows
+    CET `CreateFiberEx` path.
+  - Split `EnginePool` warm stack reuse into separate `free_stacks` (`Async`) and
+    `free_cont_stacks` (`Cont`) buckets with exact-size matching so large async
+    stacks and compact continuation stacks never cross-contaminate.
+  - Fixed `PooledFiberStack::drop` to reserve a warm slot atomically
+    (`try_reserve_warm_stack`) before running `scrub_for_reuse(keep_resident)` so
+    overflow stacks evicted past `max_unused_warm_slots` skip `madvise`/`memset`
+    and `munmap` directly — restoring `N = 5,000` simultaneous pooled fan-out
+    (`cont_stack_size = 64 KiB`, `keep_resident = 64 KiB`, `max_unused_warm_slots = 100`)
+    to **44.54 ms**.
+- **Unstarted `ContBody::Start` continuation serialization in `StoreSnapshot` (`snapshot.rs`, `cont.rs`)**:
+  - `capture_snapshot` and `restore_snapshot` now reject only live **suspended**
+    mid-execution fibers (`has_suspended_fibers()`), while serializing and
+    restoring unstarted `ContBody::Start` continuations (sweeping unreachable
+    unstarted ones before compaction) and `contref` values across GC structs, GC
+    arrays, defined/standalone globals, dynamic tables, and bound continuation
+    arguments (scalars, `v128`, GC refs, `funcref`s, `externref`s, nested
+    `contref`s, and permanently consumed handles).
+  - Added backwards-compatible v1/v2 wire framing (emitting v1 when no
+    continuations are present and v2 when continuations exist) with full
+    `SnapshotValidator` type checking, cross-Engine `cid_remap` remapping, and
+    generation bounds validation (rejecting mismatched live `contref` types and
+    forged future-generation handles).
+
 ## [0.7.0] - 2026-12-06
 
 Production WASI HTTP/1.1 & HTTP/2 (`h2` / `h2c`) serving with per-worker pooled
