@@ -596,10 +596,11 @@ where
     }))
 }
 
-fn parse_compile_args<I>(mut iter: I) -> Result<ParseAction, String>
+fn parse_compile_args<I>(iter: I) -> Result<ParseAction, String>
 where
     I: Iterator<Item = OsString>,
 {
+    let mut iter = iter.peekable();
     let mut spectre = false;
     let mut fuel = false;
     let mut epoch = false;
@@ -636,8 +637,13 @@ where
             continue;
         }
         if arg == OsStr::new("--epoch-ms") {
-            let val_str = parse_separated_value_flag("--epoch-ms", &mut iter)?;
-            let _ = parse_u64_flag("--epoch-ms", &val_str)?;
+            // `--epoch-ms [N]` accepts an optional numeric value in compile mode so bare
+            // `--epoch-ms app.wasm -o out.cwasm` does not swallow the input filename.
+            if let Some(next) = iter.peek()
+                && next.to_str().is_some_and(|s| s.parse::<u64>().is_ok())
+            {
+                let _ = iter.next();
+            }
             epoch = true;
             continue;
         }
@@ -910,6 +916,39 @@ where
     }))
 }
 
+/// Process-wide epoch deadline coordinator shared between the timer thread, the parent store,
+/// and any late-starting `wasi:threads` child stores so no child can register past the sole tick.
+struct SharedEpochDeadline {
+    expired: Mutex<bool>,
+}
+
+impl SharedEpochDeadline {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            expired: Mutex::new(false),
+        })
+    }
+
+    fn arm_store<T>(&self, store: &mut Store<T>) -> bool {
+        let expired = self.expired.lock().unwrap_or_else(|e| e.into_inner());
+        if *expired {
+            store.set_epoch_deadline(0);
+            false
+        } else {
+            store.set_epoch_deadline(1);
+            true
+        }
+    }
+
+    fn fire(&self, engine: &Engine) {
+        let mut expired = self.expired.lock().unwrap_or_else(|e| e.into_inner());
+        if !*expired {
+            *expired = true;
+            engine.increment_epoch();
+        }
+    }
+}
+
 struct EpochTimerGuard {
     state: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<thread::JoinHandle<()>>,
@@ -917,6 +956,14 @@ struct EpochTimerGuard {
 
 impl EpochTimerGuard {
     fn start(engine: Engine, timeout_ms: u64) -> Self {
+        Self::start_shared(engine, timeout_ms, SharedEpochDeadline::new())
+    }
+
+    fn start_shared(
+        engine: Engine,
+        timeout_ms: u64,
+        shared_deadline: Arc<SharedEpochDeadline>,
+    ) -> Self {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let handle = thread::spawn(move || {
@@ -926,11 +973,13 @@ impl EpochTimerGuard {
             while !*guard {
                 if let Some(dl) = deadline {
                     let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                        engine.increment_epoch();
+                        drop(guard);
+                        shared_deadline.fire(&engine);
                         return;
                     };
                     if rem.is_zero() {
-                        engine.increment_epoch();
+                        drop(guard);
+                        shared_deadline.fire(&engine);
                         return;
                     }
                     let (next_guard, _result) = cvar
@@ -1046,8 +1095,10 @@ fn run_core_module_with_threads(
     let threads_ctx = WasiThreadsCtx::new(threads_cfg);
     threads_ctx.set_wasi_ctx(&wasi_ctx);
 
+    let shared_epoch = opts.epoch_ms.map(|_| SharedEpochDeadline::new());
+
     if enable_threads {
-        let has_epoch = opts.epoch_ms.is_some();
+        let child_epoch = shared_epoch.clone();
         add_wasi_threads_to_linker_with_store_init(
             &mut linker,
             module,
@@ -1060,8 +1111,12 @@ fn run_core_module_with_threads(
                 threads: child_threads.child_handle(),
             },
             move |child_store| {
-                if has_epoch {
-                    child_store.set_epoch_deadline(1);
+                if let Some(ref shared) = child_epoch
+                    && !shared.arm_store(child_store)
+                {
+                    return Err(wtime_aot_host::Error::msg(
+                        "command epoch deadline already expired before child thread started",
+                    ));
                 }
                 Ok(())
             },
@@ -1081,9 +1136,9 @@ fn run_core_module_with_threads(
             .set_fuel(fuel)
             .map_err(|e| format!("failed to set fuel: {e}"))?;
     }
-    let _epoch_guard = if let Some(ms) = opts.epoch_ms {
-        store.set_epoch_deadline(1);
-        Some(EpochTimerGuard::start(engine.clone(), ms))
+    let _epoch_guard = if let (Some(ms), Some(shared)) = (opts.epoch_ms, shared_epoch) {
+        let _ = shared.arm_store(&mut store);
+        Some(EpochTimerGuard::start_shared(engine.clone(), ms, shared))
     } else {
         None
     };
@@ -1093,6 +1148,16 @@ fn run_core_module_with_threads(
         .instantiate(&mut store, module)
         .map_err(|e| format!("failed to instantiate core module: {e:?}"))?;
     let main_res = run_wasi_start(&mut store, &instance, |data| &mut data.wasi);
+    let main_proc_exit = store.data().wasi.exit_code();
+
+    // If the main thread exited via `proc_exit` or trapped, initiate process-wide termination
+    // across all child threads and wake any blocked atomic waits BEFORE joining them.
+    // A normal `_start` return (`main_res.is_ok()` && `main_proc_exit.is_none()`) waits for live
+    // child threads to finish cleanly per WASI threads semantics.
+    if main_res.is_err() || main_proc_exit.is_some() {
+        store.data().threads.terminate_all();
+    }
+
     let child_errors = store.data().threads.join_all_threads();
     let termination = store.data().threads.termination();
 
@@ -1103,6 +1168,9 @@ fn run_core_module_with_threads(
         }
         None => {
             let code = main_res.map_err(|e| format!("WASI Preview 1 execution failed: {e:?}"))?;
+            if main_proc_exit.is_some() {
+                return Ok(code);
+            }
             if let Some(err) = child_errors.first() {
                 return Err(format!("WASI thread {} failed: {}", err.tid, err.message));
             }
@@ -1173,44 +1241,95 @@ fn load_trusted_precompiled(
 
 static COMPILE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+struct OwnedTempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl OwnedTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for OwnedTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let seq = COMPILE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = format!(".wtime-compile-{}-{seq}.tmp", std::process::id());
-    let tmp_path = parent.join(file_name);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    let mut last_err = None;
+    for attempt in 0..64u32 {
+        let seq = COMPILE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let file_name = format!(".wtime-compile-{pid}-{seq}-{nanos:09x}-{attempt}.tmp");
+        let candidate = parent.join(file_name);
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        let _ = file.sync_all();
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write `{}`: {err}", path.display()));
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary output for `{}`: {err}",
+                    path.display()
+                ));
+            }
+        }
     }
 
-    let rename_res = match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(_) if path.exists() => {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path)
-        }
-        Err(err) => Err(err),
+    let Some((tmp_path, mut file)) = created else {
+        let err = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "exhausted temporary filename attempts".to_owned());
+        return Err(format!(
+            "failed to create exclusive temporary output for `{}`: {err}",
+            path.display()
+        ));
     };
 
-    if let Err(err) = rename_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to commit `{}`: {err}", path.display()));
+    // Only arm temp-file cleanup AFTER `create_new(true)` succeeded, so collisions can never
+    // delete a pre-existing file we did not create.
+    let mut guard = OwnedTempFileGuard::new(tmp_path.clone());
+
+    if let Err(err) = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })() {
+        drop(file);
+        return Err(format!("failed to write `{}`: {err}", path.display()));
     }
+    drop(file);
+
+    // `std::fs::rename` replaces existing destinations atomically on POSIX and uses
+    // `FileRenameInfoEx` / `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows without deleting
+    // the destination first, preserving the previous artifact if replacement fails.
+    fs::rename(&tmp_path, path)
+        .map_err(|err| format!("failed to commit `{}`: {err}", path.display()))?;
+    guard.disarm();
     Ok(())
 }
 
@@ -2331,5 +2450,51 @@ mod tests {
         };
         assert!(serve_def_opts.enable_http2);
         assert!(!serve_def_opts.allow_precompiled);
+
+        // Bare `--epoch-ms` in compile mode must not consume the input filename.
+        let comp_bare =
+            parse_args(s(&["compile", "--epoch-ms", "in.wasm", "-o", "out.cwasm"])).unwrap();
+        let ParseAction::Compile(comp_bare_opts) = comp_bare else {
+            panic!("expected Compile");
+        };
+        assert!(comp_bare_opts.epoch);
+        assert_eq!(comp_bare_opts.input, PathBuf::from("in.wasm"));
+        assert_eq!(comp_bare_opts.output, PathBuf::from("out.cwasm"));
+
+        // Valued `--epoch-ms 500` in compile mode still works cleanly.
+        let comp_val = parse_args(s(&[
+            "compile",
+            "--epoch-ms",
+            "500",
+            "in.wasm",
+            "-o",
+            "out.cwasm",
+        ]))
+        .unwrap();
+        let ParseAction::Compile(comp_val_opts) = comp_val else {
+            panic!("expected Compile");
+        };
+        assert!(comp_val_opts.epoch);
+        assert_eq!(comp_val_opts.input, PathBuf::from("in.wasm"));
+        assert_eq!(comp_val_opts.output, PathBuf::from("out.cwasm"));
+    }
+
+    #[test]
+    fn write_file_atomically_overwrites_cleanly_and_leaves_no_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("wtime-atomic-write-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("artifact.cwasm");
+
+        write_file_atomically(&target, b"first-version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first-version");
+
+        write_file_atomically(&target, b"second-version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-version");
+
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files should remain");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
