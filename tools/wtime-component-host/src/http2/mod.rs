@@ -22,6 +22,8 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
+#[cfg(feature = "tls")]
+pub(crate) use conn::H2StreamPermit;
 pub use conn::{
     H2BodyChunk, H2BodySender, H2BodyStream, H2ClientConn, H2ClientPool, H2PoolKey,
     H2ResponseFuture, H2ResponseSender, H2SendCompletion, H2ServerConn, H2ShutdownHandle,

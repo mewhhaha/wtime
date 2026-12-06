@@ -25,13 +25,13 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wtime_aot_host::{AsContextMut, Engine, Result, Store};
+use wtime_aot_host::{AsContextMut, Engine, InterruptHandle, Result, Store};
 use wtime_component::{
     ComponentError, ComponentFuncType, ComponentType, ComponentVal, ResourceHandle, ResourceTypeId,
     ValType, VariantCase, WasiP2Types, fresh_resource_type_id,
@@ -49,7 +49,9 @@ use crate::http2::{
     is_valid_h2_header_value,
 };
 #[cfg(feature = "tls")]
-use crate::http2::{H2ClientConn, H2ClientPool, H2ErrorScope, alpn_protocols_with_h2};
+use crate::http2::{
+    H2ClientConn, H2ClientPool, H2ErrorScope, H2StreamPermit, alpn_protocols_with_h2,
+};
 use crate::instance::{NativeComponent, NativeComponentInstance, NativeComponentInstancePre};
 use crate::linker::{NativeComponentLinker, NativeHostCallContext, NativeHostFunc};
 use crate::resource::{NativeResourceDestructor, component_err};
@@ -553,6 +555,11 @@ impl<R: Read> BoundedReader<R> {
     fn read_head(&mut self, max_bytes: usize) -> std::result::Result<Vec<u8>, HttpErrorCode> {
         loop {
             if let Some(idx) = find_double_crlf(self.available()) {
+                if idx > max_bytes {
+                    return Err(HttpErrorCode::HttpResponseHeaderSectionSize(Some(
+                        max_bytes as u32,
+                    )));
+                }
                 let end = idx + 4;
                 let head = self.available()[..end].to_vec();
                 self.consume(end);
@@ -3268,6 +3275,15 @@ pub(crate) fn build_tls_client_config(
     use_webpki_roots: bool,
     extra_ca_pems: &[Vec<u8>],
 ) -> std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode> {
+    build_tls_client_config_with_alpn(use_webpki_roots, extra_ca_pems, true)
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn build_tls_client_config_with_alpn(
+    use_webpki_roots: bool,
+    extra_ca_pems: &[Vec<u8>],
+    offer_h2: bool,
+) -> std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode> {
     let mut roots = rustls::RootCertStore::empty();
     if use_webpki_roots {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -3293,7 +3309,11 @@ pub(crate) fn build_tls_client_config(
         .map_err(|_| HttpErrorCode::TlsProtocolError)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = alpn_protocols_with_h2();
+    cfg.alpn_protocols = if offer_h2 {
+        alpn_protocols_with_h2()
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(Arc::new(cfg))
 }
 
@@ -3379,10 +3399,11 @@ fn connect_outbound_transport(
     policy: &WasiNetPolicy,
     connect_timeout: Duration,
     tls_cfg: &SharedTlsClientConfig,
+    offer_h2: bool,
 ) -> std::result::Result<HttpClientTransport, HttpErrorCode> {
     #[cfg(not(feature = "tls"))]
     {
-        let _ = tls_cfg;
+        let _ = (tls_cfg, offer_h2);
         if is_https {
             return Err(HttpErrorCode::TlsProtocolError);
         }
@@ -3448,7 +3469,12 @@ fn connect_outbound_transport(
         deadline_tcp.set_read_policy(SocketTimeoutPolicy::Deadline(connect_deadline));
         deadline_tcp.set_write_policy(SocketTimeoutPolicy::Deadline(connect_deadline));
 
-        let client_cfg = tls_cfg.get()?;
+        let mut client_cfg = tls_cfg.get()?;
+        if !offer_h2 {
+            let mut http1_only = (*client_cfg).clone();
+            http1_only.alpn_protocols = vec![b"http/1.1".to_vec()];
+            client_cfg = Arc::new(http1_only);
+        }
         let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| HttpErrorCode::TlsProtocolError)?;
         let mut conn = rustls::ClientConnection::new(client_cfg, server_name)
@@ -3476,32 +3502,6 @@ fn connect_outbound_transport(
     {
         drop(tcp);
         Err(HttpErrorCode::TlsProtocolError)
-    }
-}
-
-#[cfg(feature = "tls")]
-struct TimeoutFuture<F> {
-    inner: Pin<Box<F>>,
-    deadline: Instant,
-    timer: TimerRegistration,
-}
-
-#[cfg(feature = "tls")]
-impl<F: Future> Future for TimeoutFuture<F> {
-    type Output = std::result::Result<F::Output, ()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Poll::Ready(v) = self.inner.as_mut().poll(cx) {
-            self.timer.cancel();
-            return Poll::Ready(Ok(v));
-        }
-        if Instant::now() >= self.deadline {
-            self.timer.cancel();
-            return Poll::Ready(Err(()));
-        }
-        let deadline = self.deadline;
-        self.timer.arm(cx, deadline);
-        Poll::Pending
     }
 }
 
@@ -3624,6 +3624,7 @@ pub(crate) fn h2_error_to_http_error(err: &H2Error) -> HttpErrorCode {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_h2_outbound_on_conn(
     h2_conn: &H2ClientConn,
+    permit: Option<H2StreamPermit>,
     method: &str,
     scheme: &str,
     authority: &str,
@@ -3631,6 +3632,7 @@ pub(crate) async fn execute_h2_outbound_on_conn(
     headers: &[(String, Vec<u8>)],
     body: &[u8],
     req_trailers: Option<&[(String, Vec<u8>)]>,
+    write_timeout: Duration,
     first_byte_timeout: Duration,
     between_bytes_timeout: Duration,
     max_headers: usize,
@@ -3661,45 +3663,105 @@ pub(crate) async fn execute_h2_outbound_on_conn(
         end_stream,
     };
 
-    let (mut body_tx, resp_fut) = h2_conn
-        .start_request(req_head)
-        .map_err(|e| h2_error_to_http_error(&e))?;
+    let (body_tx, mut resp_fut) = match permit {
+        Some(p) => h2_conn.start_request_with_permit(p, req_head),
+        None => h2_conn.start_request(req_head),
+    }
+    .map_err(|e| h2_error_to_http_error(&e))?;
     let stream_id = body_tx.stream_id();
 
-    if !end_stream {
-        if !body.is_empty() {
-            body_tx
-                .send_data(body.to_vec())
-                .await
-                .map_err(|e| h2_error_to_http_error(&e))?;
-        }
-        if let Some(tr) = h2_req_trailers {
-            body_tx
-                .send_trailers(tr)
-                .await
-                .map_err(|e| h2_error_to_http_error(&e))?;
-        } else {
-            body_tx
-                .finish()
-                .await
-                .map_err(|e| h2_error_to_http_error(&e))?;
-        }
-    }
-
-    let (resp_head, mut resp_stream) = match (TimeoutFuture {
-        inner: Box::pin(resp_fut),
-        deadline: Instant::now() + first_byte_timeout,
-        timer: TimerRegistration::new(),
-    })
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return Err(h2_error_to_http_error(&e)),
-        Err(()) => {
-            h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
-            return Err(HttpErrorCode::ConnectionReadTimeout);
-        }
+    let mut pending_upload: Option<(H2BodySender, usize, Option<Vec<H2Header>>)> = if !end_stream {
+        Some((body_tx, 0, h2_req_trailers))
+    } else {
+        None
     };
+
+    // Phase 1: Drive request upload and response-head arrival concurrently so bidirectional
+    // exchanges cannot deadlock on flow control and early final responses (including RFC 9113
+    // §8.1 `RST_STREAM(NO_ERROR)`) are preserved even when upload is cut short.
+    let mut upload_deadline = Instant::now() + write_timeout;
+    let mut first_byte_deadline = Instant::now() + first_byte_timeout;
+    let mut phase1_timer = TimerRegistration::new();
+    let mut upload_error: Option<HttpErrorCode> = None;
+
+    let (resp_head, mut resp_stream) = std::future::poll_fn(|cx| {
+        if let Some((ref mut sender, ref mut offset, _)) = pending_upload {
+            let mut upload_progressed = false;
+            while *offset < body.len() {
+                let end = (*offset + 16_384).min(body.len());
+                match sender.try_push_data_or_register(cx, body[*offset..end].to_vec()) {
+                    Ok(None) => {
+                        *offset = end;
+                        upload_progressed = true;
+                    }
+                    Ok(Some(_)) => break,
+                    Err(e) => {
+                        if e.code != H2ErrorCode::NoError {
+                            upload_error = Some(h2_error_to_http_error(&e));
+                        }
+                        pending_upload = None;
+                        break;
+                    }
+                }
+            }
+            if upload_progressed {
+                let now = Instant::now();
+                upload_deadline = now + write_timeout;
+                first_byte_deadline = now + first_byte_timeout;
+                resp_fut.set_timeout(first_byte_timeout);
+            }
+            if let Some((_, off, _)) = pending_upload.as_ref()
+                && *off >= body.len()
+            {
+                let (sender, _, tr) = pending_upload.take().expect("pending upload present");
+                if let Err(e) = sender.finish_sync(tr)
+                    && e.code != H2ErrorCode::NoError
+                {
+                    upload_error = Some(h2_error_to_http_error(&e));
+                }
+                first_byte_deadline = Instant::now() + first_byte_timeout;
+                resp_fut.set_timeout(first_byte_timeout);
+            }
+        }
+
+        match Pin::new(&mut resp_fut).poll(cx) {
+            Poll::Ready(Ok(pair)) => {
+                phase1_timer.cancel();
+                return Poll::Ready(Ok(pair));
+            }
+            Poll::Ready(Err(e)) => {
+                phase1_timer.cancel();
+                return Poll::Ready(Err(h2_error_to_http_error(&e)));
+            }
+            Poll::Pending => {}
+        }
+
+        if let Some(err) = upload_error.take() {
+            phase1_timer.cancel();
+            return Poll::Ready(Err(err));
+        }
+
+        let now = Instant::now();
+        if pending_upload.is_some() && now >= upload_deadline {
+            phase1_timer.cancel();
+            h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+            return Poll::Ready(Err(HttpErrorCode::ConnectionWriteTimeout));
+        }
+        if pending_upload.is_none() && now >= first_byte_deadline {
+            phase1_timer.cancel();
+            h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+            return Poll::Ready(Err(HttpErrorCode::ConnectionReadTimeout));
+        }
+
+        let wake_at = if pending_upload.is_some() {
+            upload_deadline
+        } else {
+            first_byte_deadline
+        };
+        phase1_timer.arm(cx, wake_at);
+        Poll::Pending
+    })
+    .await?;
 
     if resp_head.headers.len() > max_headers
         || h2_headers_byte_size(&resp_head.headers) as usize > max_header_bytes
@@ -3715,58 +3777,143 @@ pub(crate) async fn execute_h2_outbound_on_conn(
         .map(|h| (h.name, h.value))
         .collect();
 
+    // If the response already ended on HEADERS (`END_STREAM`), stop any unnecessary remaining
+    // upload cleanly without discarding the completed response.
+    if resp_head.end_stream
+        && let Some((sender, _, _)) = pending_upload.take()
+    {
+        sender.abort(H2ErrorCode::NoError);
+    }
+
     let mut resp_body = Vec::new();
     let mut resp_trailers: Option<HeaderList> = None;
     let mut trailer_bytes = 0usize;
     let mut trailer_count = 0usize;
 
-    loop {
-        let next = match (TimeoutFuture {
-            inner: Box::pin(resp_stream.next_chunk()),
-            deadline: Instant::now() + between_bytes_timeout,
-            timer: TimerRegistration::new(),
-        })
-        .await
-        {
-            Ok(Ok(chunk)) => chunk,
-            Ok(Err(e)) => return Err(h2_error_to_http_error(&e)),
-            Err(()) => {
-                h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
-                return Err(HttpErrorCode::ConnectionReadTimeout);
-            }
-        };
-        let Some(chunk) = next else {
-            break;
-        };
-        match chunk {
-            H2BodyChunk::Data(bytes) => {
-                if resp_body.len().saturating_add(bytes.len()) > max_body_bytes {
-                    h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
-                    return Err(HttpErrorCode::HttpResponseBodySize(Some(
-                        max_body_bytes as u64,
-                    )));
-                }
-                resp_body.extend_from_slice(&bytes);
-            }
-            H2BodyChunk::Trailers(tr) => {
-                for h in tr {
-                    trailer_count += 1;
-                    trailer_bytes = trailer_bytes
-                        .saturating_add(h.name.len())
-                        .saturating_add(h.value.len());
-                    if trailer_count > max_headers || trailer_bytes > max_header_bytes {
-                        h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
-                        return Err(HttpErrorCode::HttpResponseTrailerSectionSize(Some(
-                            max_header_bytes as u32,
-                        )));
+    // Phase 2: Continue pumping any remaining upload slices concurrently while draining response
+    // `DATA` and `Trailers`, preventing full-duplex flow-control deadlocks.
+    let mut read_deadline = Instant::now() + between_bytes_timeout;
+    let mut phase2_timer = TimerRegistration::new();
+    let mut phase2_upload_err: Option<HttpErrorCode> = None;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            let mut progressed = false;
+
+            if let Some((ref mut sender, ref mut offset, _)) = pending_upload {
+                let mut upload_progressed = false;
+                while *offset < body.len() {
+                    let end = (*offset + 16_384).min(body.len());
+                    match sender.try_push_data_or_register(cx, body[*offset..end].to_vec()) {
+                        Ok(None) => {
+                            *offset = end;
+                            upload_progressed = true;
+                            progressed = true;
+                        }
+                        Ok(Some(_)) => break,
+                        Err(e) => {
+                            if e.code != H2ErrorCode::NoError {
+                                phase2_upload_err = Some(h2_error_to_http_error(&e));
+                            }
+                            pending_upload = None;
+                            progressed = true;
+                            break;
+                        }
                     }
-                    resp_trailers
-                        .get_or_insert_with(Vec::new)
-                        .push((h.name, h.value));
+                }
+                if upload_progressed {
+                    upload_deadline = Instant::now() + write_timeout;
+                }
+                if let Some((_, off, _)) = pending_upload.as_ref()
+                    && *off >= body.len()
+                {
+                    let (sender, _, tr) = pending_upload.take().expect("pending upload present");
+                    if let Err(e) = sender.finish_sync(tr)
+                        && e.code != H2ErrorCode::NoError
+                    {
+                        phase2_upload_err = Some(h2_error_to_http_error(&e));
+                    }
+                    progressed = true;
+                }
+            }
+
+            match resp_stream.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    read_deadline = Instant::now() + between_bytes_timeout;
+                    match chunk {
+                        H2BodyChunk::Data(bytes) => {
+                            if resp_body.len().saturating_add(bytes.len()) > max_body_bytes {
+                                phase2_timer.cancel();
+                                h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                                return Poll::Ready(Err(HttpErrorCode::HttpResponseBodySize(
+                                    Some(max_body_bytes as u64),
+                                )));
+                            }
+                            resp_body.extend_from_slice(&bytes);
+                        }
+                        H2BodyChunk::Trailers(tr) => {
+                            for h in tr {
+                                trailer_count += 1;
+                                trailer_bytes = trailer_bytes
+                                    .saturating_add(h.name.len())
+                                    .saturating_add(h.value.len());
+                                if trailer_count > max_headers || trailer_bytes > max_header_bytes {
+                                    phase2_timer.cancel();
+                                    h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                                    return Poll::Ready(Err(
+                                        HttpErrorCode::HttpResponseTrailerSectionSize(Some(
+                                            max_header_bytes as u32,
+                                        )),
+                                    ));
+                                }
+                                resp_trailers
+                                    .get_or_insert_with(Vec::new)
+                                    .push((h.name, h.value));
+                            }
+                        }
+                    }
+                }
+                Poll::Ready(Ok(None)) => {
+                    phase2_timer.cancel();
+                    if let Some((sender, _, _)) = pending_upload.take() {
+                        sender.abort(H2ErrorCode::NoError);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(e)) => {
+                    phase2_timer.cancel();
+                    return Poll::Ready(Err(h2_error_to_http_error(&e)));
+                }
+                Poll::Pending => {
+                    if let Some(err) = phase2_upload_err.take() {
+                        phase2_timer.cancel();
+                        return Poll::Ready(Err(err));
+                    }
+                    let now = Instant::now();
+                    if now >= read_deadline {
+                        phase2_timer.cancel();
+                        h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                        return Poll::Ready(Err(HttpErrorCode::ConnectionReadTimeout));
+                    }
+                    if pending_upload.is_some() && now >= upload_deadline {
+                        phase2_timer.cancel();
+                        h2_conn.reset_stream(stream_id, H2ErrorCode::Cancel);
+                        return Poll::Ready(Err(HttpErrorCode::ConnectionWriteTimeout));
+                    }
+                    if !progressed {
+                        let wake_at = if pending_upload.is_some() {
+                            read_deadline.min(upload_deadline)
+                        } else {
+                            read_deadline
+                        };
+                        phase2_timer.arm(cx, wake_at);
+                        return Poll::Pending;
+                    }
                 }
             }
         }
-    }
+    })
+    .await?;
 
     Ok((
         HttpResponse {
@@ -3926,15 +4073,17 @@ fn execute_outbound_http_sync(
     let origin_key = PoolOriginKey::new(if is_https { "https" } else { "http" }, &host, port);
     let mut tried_fresh = false;
 
-    // For HTTPS origins, reuse an already-negotiated multiplexed HTTP/2 connection if available.
+    // For HTTPS origins, atomically reserve a stream slot on an already-negotiated multiplexed
+    // HTTP/2 connection if available.
     #[cfg(feature = "tls")]
     if is_https
         && !is_connect
-        && let Some(h2_conn) = h2_pool.get_existing("https", &host, port)
+        && let Some((h2_conn, permit)) = h2_pool.acquire_existing_permit("https", &host, port)
     {
         let rt = AsyncComponentRuntime::new();
         match rt.block_on(execute_h2_outbound_on_conn(
             &h2_conn,
+            Some(permit),
             method,
             "https",
             authority,
@@ -3942,6 +4091,7 @@ fn execute_outbound_http_sync(
             headers,
             &body,
             req_trailers.as_deref(),
+            write_timeout,
             first_byte_timeout,
             between_bytes_timeout,
             max_headers,
@@ -3979,6 +4129,7 @@ fn execute_outbound_http_sync(
                 policy,
                 connect_timeout,
                 tls_cfg,
+                !is_connect,
             )?;
             #[cfg(feature = "tls")]
             if is_https
@@ -4002,6 +4153,7 @@ fn execute_outbound_http_sync(
                     let rt = AsyncComponentRuntime::new();
                     return rt.block_on(execute_h2_outbound_on_conn(
                         &h2_conn,
+                        None,
                         method,
                         "https",
                         authority,
@@ -4009,6 +4161,7 @@ fn execute_outbound_http_sync(
                         headers,
                         &body,
                         req_trailers.as_deref(),
+                        write_timeout,
                         first_byte_timeout,
                         between_bytes_timeout,
                         max_headers,
@@ -7607,6 +7760,31 @@ where
     serve_wasi_http_fallible(engine, component, listener, config, || Ok(make_ctx()))
 }
 
+struct ActiveStoresState {
+    next_id: u64,
+    handles: HashMap<u64, InterruptHandle>,
+    hard_shutdown_expired: bool,
+}
+
+/// RAII guard registering an active request `Store`'s [`InterruptHandle`] with
+/// [`SharedServerCoordinator`] so the off-reactor shutdown watchdog can preempt non-yielding Wasm
+/// execution (including component initialization) if `shutdown_timeout` expires.
+pub(crate) struct ActiveStoreGuard {
+    coordinator: Arc<SharedServerCoordinator>,
+    id: u64,
+}
+
+impl Drop for ActiveStoreGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .coordinator
+            .active_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.handles.remove(&self.id);
+    }
+}
+
 pub(crate) struct SharedServerCoordinator {
     max_requests: Option<usize>,
     handled: AtomicUsize,
@@ -7614,6 +7792,7 @@ pub(crate) struct SharedServerCoordinator {
     internal_stop: AtomicBool,
     worker_accept_wakers: Mutex<Vec<Option<Waker>>>,
     worker_idle_maps: Vec<Arc<Mutex<HashMap<u64, Waker>>>>,
+    active_stores: Mutex<ActiveStoresState>,
     #[cfg(any(windows, test))]
     acceptor_waker: Mutex<Option<Waker>>,
 }
@@ -7633,9 +7812,46 @@ impl SharedServerCoordinator {
             internal_stop: AtomicBool::new(false),
             worker_accept_wakers: Mutex::new(accept_wakers),
             worker_idle_maps: idle_maps,
+            active_stores: Mutex::new(ActiveStoresState {
+                next_id: 1,
+                handles: HashMap::new(),
+                hard_shutdown_expired: false,
+            }),
             #[cfg(any(windows, test))]
             acceptor_waker: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn register_active_store(
+        self: &Arc<Self>,
+        handle: InterruptHandle,
+    ) -> ActiveStoreGuard {
+        let (id, already_expired) = {
+            let mut st = self.active_stores.lock().unwrap_or_else(|e| e.into_inner());
+            let id = st.next_id;
+            st.next_id = id.wrapping_add(1);
+            let expired = st.hard_shutdown_expired;
+            st.handles.insert(id, handle.clone());
+            (id, expired)
+        };
+        if already_expired {
+            handle.interrupt();
+        }
+        ActiveStoreGuard {
+            coordinator: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn interrupt_all_active_stores(&self) {
+        let handles: Vec<InterruptHandle> = {
+            let mut st = self.active_stores.lock().unwrap_or_else(|e| e.into_inner());
+            st.hard_shutdown_expired = true;
+            st.handles.values().cloned().collect()
+        };
+        for h in handles {
+            h.interrupt();
+        }
     }
 
     fn is_shutdown(&self) -> bool {
@@ -7826,6 +8042,10 @@ impl ServerControl {
         self.coordinator.notify_all_stop();
     }
 
+    pub(crate) fn register_active_store(&self, handle: InterruptHandle) -> ActiveStoreGuard {
+        self.coordinator.register_active_store(handle)
+    }
+
     fn set_accept_waker(&self, waker: &Waker) {
         self.coordinator.set_accept_waker(self.worker_idx, waker);
     }
@@ -7877,6 +8097,7 @@ impl ServerControl {
 pub(crate) struct WorkerStreamQueue {
     queue: Mutex<VecDeque<TcpStream>>,
     in_flight: AtomicUsize,
+    closed: AtomicBool,
     max_conns: usize,
 }
 
@@ -7886,17 +8107,21 @@ impl WorkerStreamQueue {
         Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
             in_flight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
             max_conns: max_conns.max(1),
         })
     }
 
     fn has_capacity(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) < self.max_conns
+        !self.closed.load(Ordering::Acquire)
+            && self.in_flight.load(Ordering::Acquire) < self.max_conns
     }
 
     fn try_push(&self, stream: TcpStream) -> std::result::Result<(), TcpStream> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if self.in_flight.load(Ordering::Acquire) >= self.max_conns {
+        if self.closed.load(Ordering::Acquire)
+            || self.in_flight.load(Ordering::Acquire) >= self.max_conns
+        {
             return Err(stream);
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -7906,7 +8131,23 @@ impl WorkerStreamQueue {
 
     fn try_pop(&self) -> Option<TcpStream> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         q.pop_front()
+    }
+
+    fn close_and_discard(&self) {
+        let discarded: Vec<TcpStream> = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::Release);
+            let drained: Vec<TcpStream> = q.drain(..).collect();
+            if !drained.is_empty() {
+                self.in_flight.fetch_sub(drained.len(), Ordering::AcqRel);
+            }
+            drained
+        };
+        drop(discarded);
     }
 
     fn release_slot(&self) {
@@ -8140,6 +8381,9 @@ impl Future for DedicatedAcceptorFuture<'_> {
             if self.coordinator.should_stop_accepting() {
                 self.timer.cancel();
                 self.coordinator.clear_acceptor_waker();
+                for q in self.queues {
+                    q.close_and_discard();
+                }
                 self.coordinator.notify_all_stop();
                 return Poll::Ready(Ok(()));
             }
@@ -8148,6 +8392,9 @@ impl Future for DedicatedAcceptorFuture<'_> {
                 if self.coordinator.should_stop_accepting() {
                     self.timer.cancel();
                     self.coordinator.clear_acceptor_waker();
+                    for q in self.queues {
+                        q.close_and_discard();
+                    }
                     self.coordinator.notify_all_stop();
                     return Poll::Ready(Ok(()));
                 }
@@ -8172,6 +8419,9 @@ impl Future for DedicatedAcceptorFuture<'_> {
                     if self.coordinator.should_stop_accepting() {
                         self.timer.cancel();
                         self.coordinator.clear_acceptor_waker();
+                        for q in self.queues {
+                            q.close_and_discard();
+                        }
                         self.coordinator.notify_all_stop();
                         return Poll::Ready(Ok(()));
                     }
@@ -8277,76 +8527,161 @@ pub(crate) fn validate_server_config_on_engine(
     Ok(())
 }
 
+struct EpochDeadlineEntry {
+    deadline: Instant,
+    handle: InterruptHandle,
+    expired: Arc<AtomicBool>,
+}
+
 struct EpochTickerState {
-    active_requests: usize,
+    entries: HashMap<u64, EpochDeadlineEntry>,
     stop: bool,
 }
 
-/// Shared single-thread epoch ticker driving per-request [`HttpServerConfig::epoch_timeout`]
-/// deadlines across all HTTP workers without spawning per-request threads or leaking timers.
-/// Sleeps on a [`Condvar`] with zero CPU usage whenever no requests are active.
+/// Shared single-thread monotonic deadline watchdog driving per-request
+/// [`HttpServerConfig::epoch_timeout`] deadlines across all HTTP workers of a single server
+/// instance.
+///
+/// Targets each request's individual [`InterruptHandle`] directly rather than incrementing the
+/// shared [`Engine`] epoch counter, preventing interference across multiple servers sharing one
+/// [`Engine`] and never firing early on spurious condvar wakeups. Sleeps with zero CPU usage
+/// whenever no requests are active.
 pub(crate) struct ServerEpochTicker {
     state: Arc<(Mutex<EpochTickerState>, Condvar)>,
-    ticks_per_request: u64,
+    next_id: AtomicU64,
+    timeout: Duration,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-/// RAII guard activating [`ServerEpochTicker`] for the duration of a single HTTP request.
+/// RAII guard registering a request's [`Store`] with [`ServerEpochTicker`] and carrying its
+/// monotonic deadline for cooperative async reactor cancellation.
 pub(crate) struct EpochRequestGuard {
     state: Arc<(Mutex<EpochTickerState>, Condvar)>,
+    id: u64,
+    deadline: Instant,
+}
+
+impl EpochRequestGuard {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
 }
 
 impl Drop for EpochRequestGuard {
     fn drop(&mut self) {
         let (lock, _) = &*self.state;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.active_requests = st.active_requests.saturating_sub(1);
+        st.entries.remove(&self.id);
+    }
+}
+
+/// Pairs native Wasm preemption from [`ServerEpochTicker`] with a cooperative reactor timer so
+/// guests suspended inside async host waits (such as `wasi:io/poll` or outbound HTTP) are also
+/// cancelled promptly when `epoch_timeout` expires.
+pub(crate) struct EpochTimeoutFuture<F> {
+    inner: Pin<Box<F>>,
+    deadline: Option<Instant>,
+    timer: TimerRegistration,
+}
+
+impl<F> EpochTimeoutFuture<F> {
+    pub(crate) fn new(inner: F, deadline: Option<Instant>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            deadline,
+            timer: TimerRegistration::new(),
+        }
+    }
+}
+
+impl<F: Future<Output = Result<R>>, R> Future for EpochTimeoutFuture<F> {
+    type Output = Result<R>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(res) = self.inner.as_mut().poll(cx) {
+            self.timer.cancel();
+            return Poll::Ready(res);
+        }
+        if let Some(deadline) = self.deadline {
+            if Instant::now() >= deadline {
+                self.timer.cancel();
+                return Poll::Ready(Err(component_err(ComponentError::canon(
+                    "HTTP request epoch_timeout expired",
+                ))));
+            }
+            self.timer.arm(cx, deadline);
+        }
+        Poll::Pending
+    }
+}
+
+impl<F> Drop for EpochTimeoutFuture<F> {
+    fn drop(&mut self) {
+        self.timer.cancel();
     }
 }
 
 impl ServerEpochTicker {
-    pub(crate) fn start(engine: &Engine, timeout: Duration) -> Result<Self> {
-        let tick = (timeout / 10).clamp(Duration::from_millis(1), Duration::from_millis(10));
-        let ticks_per_request = if timeout.is_zero() {
-            0
-        } else {
-            let ceil_ticks = timeout.as_nanos().div_ceil(tick.as_nanos().max(1)).max(1);
-            u64::try_from(ceil_ticks)
-                .unwrap_or(u64::MAX - 1)
-                .saturating_add(1)
-        };
+    pub(crate) fn start(_engine: &Engine, timeout: Duration) -> Result<Self> {
         let state = Arc::new((
             Mutex::new(EpochTickerState {
-                active_requests: 0,
+                entries: HashMap::new(),
                 stop: false,
             }),
             Condvar::new(),
         ));
         let worker_state = Arc::clone(&state);
-        let worker_engine = engine.clone();
         let handle = thread::Builder::new()
             .name("wtime-http-epoch-ticker".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*worker_state;
                 loop {
-                    let should_tick = {
+                    let expired_handles: Vec<(InterruptHandle, Arc<AtomicBool>)> = {
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.stop && st.active_requests == 0 {
-                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if st.stop {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let mut due_ids = Vec::new();
+                            let mut earliest: Option<Instant> = None;
+                            for (&id, entry) in &st.entries {
+                                if entry.deadline <= now {
+                                    due_ids.push(id);
+                                } else {
+                                    earliest = Some(match earliest {
+                                        Some(prev) => prev.min(entry.deadline),
+                                        None => entry.deadline,
+                                    });
+                                }
+                            }
+                            if !due_ids.is_empty() {
+                                let mut to_interrupt = Vec::with_capacity(due_ids.len());
+                                for id in due_ids {
+                                    if let Some(entry) = st.entries.remove(&id) {
+                                        to_interrupt.push((entry.handle, entry.expired));
+                                    }
+                                }
+                                break to_interrupt;
+                            }
+                            st = match earliest {
+                                Some(dl) => {
+                                    let wait = dl.saturating_duration_since(Instant::now());
+                                    if wait.is_zero() {
+                                        continue;
+                                    }
+                                    let (next_st, _) = cvar
+                                        .wait_timeout(st, wait)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    next_st
+                                }
+                                None => cvar.wait(st).unwrap_or_else(|e| e.into_inner()),
+                            };
                         }
-                        if st.stop {
-                            return;
-                        }
-                        let (next_st, _) = cvar
-                            .wait_timeout(st, tick)
-                            .unwrap_or_else(|e| e.into_inner());
-                        if next_st.stop {
-                            return;
-                        }
-                        next_st.active_requests > 0
                     };
-                    if should_tick {
-                        worker_engine.increment_epoch();
+                    for (handle, expired) in expired_handles {
+                        expired.store(true, Ordering::Release);
+                        handle.interrupt();
                     }
                 }
             })
@@ -8357,23 +8692,46 @@ impl ServerEpochTicker {
             })?;
         Ok(Self {
             state,
-            ticks_per_request,
+            next_id: AtomicU64::new(1),
+            timeout,
             handle: Some(handle),
         })
     }
 
     pub(crate) fn arm_store<T>(&self, store: &mut Store<T>) -> EpochRequestGuard {
-        store.set_epoch_deadline(self.ticks_per_request);
-        let (lock, cvar) = &*self.state;
-        {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let deadline = now + self.timeout;
+        let handle = store.interrupt_handle();
+        let expired = Arc::new(AtomicBool::new(false));
+        if self.timeout.is_zero() {
+            expired.store(true, Ordering::Release);
+            handle.interrupt();
+        } else {
+            let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_requests = st.active_requests.saturating_add(1);
-            if st.active_requests == 1 {
+            let earlier = st
+                .entries
+                .values()
+                .map(|e| e.deadline)
+                .min()
+                .is_none_or(|min_dl| deadline < min_dl);
+            st.entries.insert(
+                id,
+                EpochDeadlineEntry {
+                    deadline,
+                    handle,
+                    expired,
+                },
+            );
+            if earlier {
                 cvar.notify_all();
             }
         }
         EpochRequestGuard {
             state: Arc::clone(&self.state),
+            id,
+            deadline,
         }
     }
 }
@@ -8389,6 +8747,186 @@ impl Drop for ServerEpochTicker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Off-reactor shutdown watchdog that monitors an external [`HttpServerConfig::shutdown`] flag
+/// and enforces `shutdown_timeout` against non-yielding Wasm guests by interrupting all active
+/// [`Store`] handles registered on [`SharedServerCoordinator`] once the drain grace period ends.
+struct ServerShutdownWatchdog {
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ServerShutdownWatchdog {
+    fn start(
+        coordinator: Arc<SharedServerCoordinator>,
+        shutdown_flag: Arc<AtomicBool>,
+        shutdown_timeout: Duration,
+    ) -> Result<Self> {
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = Arc::clone(&stop_state);
+        let handle = thread::Builder::new()
+            .name("wtime-http-shutdown-watchdog".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped && !shutdown_flag.load(Ordering::Acquire) {
+                    let (next, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(10))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = next;
+                }
+                if *stopped {
+                    return;
+                }
+                drop(stopped);
+
+                // Wake idle/accepting workers promptly as soon as shutdown is observed.
+                coordinator.notify_all_stop();
+
+                let drain_deadline = Instant::now() + shutdown_timeout;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let now = Instant::now();
+                    if now >= drain_deadline {
+                        drop(stopped);
+                        coordinator.interrupt_all_active_stores();
+                        coordinator.notify_all_stop();
+                        // Periodically re-interrupt until workers unwind cleanly in case a store
+                        // was mid-boundary right at the deadline.
+                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*stopped {
+                            let (next, _) = cvar
+                                .wait_timeout(stopped, Duration::from_millis(25))
+                                .unwrap_or_else(|e| e.into_inner());
+                            stopped = next;
+                            if !*stopped {
+                                drop(stopped);
+                                coordinator.interrupt_all_active_stores();
+                                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                        return;
+                    }
+                    let rem = drain_deadline.saturating_duration_since(now);
+                    let (next, _) = cvar
+                        .wait_timeout(stopped, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = next;
+                }
+            })
+            .map_err(|e| {
+                component_err(ComponentError::canon(format!(
+                    "failed to spawn HTTP shutdown watchdog thread: {e}"
+                )))
+            })?;
+        Ok(Self {
+            stop_state,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for ServerShutdownWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop_state;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Exactly-once RAII metrics guard guaranteeing that every claimed HTTP request reports to
+/// [`HttpServerConfig::on_request`], including requests aborted mid-flight by HTTP/2 peer resets
+/// or `shutdown_timeout` drain expiry.
+pub(crate) struct RequestMetricsGuard<'a> {
+    config: &'a HttpServerConfig,
+    method: String,
+    path: String,
+    status: u16,
+    started_at: Instant,
+    bytes_in: u64,
+    bytes_out: u64,
+    protocol: &'static str,
+    worker_id: usize,
+    error: Option<String>,
+    emitted: bool,
+}
+
+impl<'a> RequestMetricsGuard<'a> {
+    pub(crate) fn new(
+        config: &'a HttpServerConfig,
+        method: String,
+        path: String,
+        started_at: Instant,
+        protocol: &'static str,
+        worker_id: usize,
+        initial_bytes_in: u64,
+    ) -> Self {
+        Self {
+            config,
+            method,
+            path,
+            status: 499,
+            started_at,
+            bytes_in: initial_bytes_in,
+            bytes_out: 0,
+            protocol,
+            worker_id,
+            error: Some("request cancelled before completion".to_owned()),
+            emitted: false,
+        }
+    }
+
+    pub(crate) fn set_request_info(&mut self, method: String, path: String, bytes_in: u64) {
+        self.method = method;
+        self.path = path;
+        self.bytes_in = bytes_in;
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        status: u16,
+        bytes_in: u64,
+        bytes_out: u64,
+        error: Option<String>,
+    ) {
+        self.status = status;
+        self.bytes_in = bytes_in;
+        self.bytes_out = bytes_out;
+        self.error = error;
+        self.emit_once();
+    }
+
+    fn emit_once(&mut self) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        emit_request_metrics_with_protocol(
+            self.config,
+            std::mem::take(&mut self.method),
+            std::mem::take(&mut self.path),
+            self.status,
+            self.started_at,
+            self.bytes_in,
+            self.bytes_out,
+            self.protocol,
+            self.worker_id,
+            self.error.take(),
+        );
+    }
+}
+
+impl Drop for RequestMetricsGuard<'_> {
+    fn drop(&mut self) {
+        self.emit_once();
     }
 }
 
@@ -9315,6 +9853,11 @@ impl AsyncServerConn {
     ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
         loop {
             if let Some(idx) = find_double_crlf(self.available()) {
+                if idx > max_bytes {
+                    return Err(HttpErrorCode::HttpResponseHeaderSectionSize(Some(
+                        max_bytes as u32,
+                    )));
+                }
                 let end = idx + 4;
                 let head = self.available()[..end].to_vec();
                 self.consume(end);
@@ -10977,6 +11520,14 @@ where
     let effective_workers = requested_workers.min(total_max_conns).max(1);
 
     let coordinator = SharedServerCoordinator::new(config, effective_workers);
+    let _shutdown_watchdog = match &config.shutdown {
+        Some(flag) => Some(ServerShutdownWatchdog::start(
+            Arc::clone(&coordinator),
+            Arc::clone(flag),
+            config.shutdown_timeout,
+        )?),
+        None => None,
+    };
 
     if effective_workers == 1 {
         return worker_fn(
@@ -11236,6 +11787,9 @@ where
                     timer: TimerRegistration::new(),
                 });
                 drop(listener);
+                for q in &acceptor_queues {
+                    q.close_and_discard();
+                }
                 match res {
                     Ok(()) => {
                         unwind_guard.disarm();
@@ -11491,7 +12045,9 @@ where
 pub(crate) fn h2_server_config_from(config: &HttpServerConfig) -> H2Config {
     H2Config {
         io_timeout: config.read_timeout.max(config.write_timeout),
-        goaway_drain_timeout: config.shutdown_timeout.min(Duration::from_secs(30)),
+        stream_read_timeout: Some(config.read_timeout),
+        stream_write_timeout: Some(config.write_timeout),
+        goaway_drain_timeout: config.shutdown_timeout,
         max_header_list_size: config
             .wasi_config
             .max_http_header_bytes
@@ -11507,7 +12063,39 @@ pub(crate) struct H2ParsedRequestInfo {
     pub(crate) path_with_query: String,
     pub(crate) headers: HeaderList,
     pub(crate) end_stream: bool,
+    pub(crate) expect_100_continue: bool,
     pub(crate) header_bytes_in: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct H2RequestHeadReject {
+    pub(crate) status: u16,
+    pub(crate) message: &'static str,
+}
+
+pub(crate) fn parse_explicit_content_length_from_h2(
+    headers: &[H2Header],
+) -> std::result::Result<Option<u64>, &'static str> {
+    let mut declared: Option<u64> = None;
+    for h in headers {
+        if h.name == "content-length" {
+            let s = std::str::from_utf8(trim_http_ows(&h.value))
+                .map_err(|_| "invalid HTTP/2 content-length header")?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid HTTP/2 content-length header");
+            }
+            let val = s
+                .parse::<u64>()
+                .map_err(|_| "overflow in HTTP/2 content-length header")?;
+            if let Some(prev) = declared
+                && prev != val
+            {
+                return Err("conflicting HTTP/2 content-length headers");
+            }
+            declared = Some(val);
+        }
+    }
+    Ok(declared)
 }
 
 pub(crate) fn h2_request_head_to_wasi(
@@ -11515,14 +12103,53 @@ pub(crate) fn h2_request_head_to_wasi(
     is_tls: bool,
     max_headers: usize,
     max_header_bytes: usize,
-) -> std::result::Result<H2ParsedRequestInfo, &'static str> {
+    max_body_bytes: usize,
+) -> std::result::Result<H2ParsedRequestInfo, H2RequestHeadReject> {
     if req_head.headers.len() > max_headers {
-        return Err("HTTP/2 request header count exceeded max_http_headers");
+        return Err(H2RequestHeadReject {
+            status: 400,
+            message: "HTTP/2 request header count exceeded max_http_headers",
+        });
     }
     let header_bytes = h2_headers_byte_size(&req_head.headers);
     if header_bytes as usize > max_header_bytes {
-        return Err("HTTP/2 request header block exceeded max_http_header_bytes");
+        return Err(H2RequestHeadReject {
+            status: 400,
+            message: "HTTP/2 request header block exceeded max_http_header_bytes",
+        });
     }
+    let declared_cl = parse_explicit_content_length_from_h2(&req_head.headers).map_err(|msg| {
+        H2RequestHeadReject {
+            status: 400,
+            message: msg,
+        }
+    })?;
+    if let Some(cl) = declared_cl
+        && cl > max_body_bytes as u64
+    {
+        return Err(H2RequestHeadReject {
+            status: 413,
+            message: "Payload Too Large",
+        });
+    }
+
+    // RFC 9110 §10.1.1: validate `Expect` header; only `100-continue` is supported.
+    let mut saw_expect_100 = false;
+    for h in &req_head.headers {
+        if h.name == "expect" {
+            let trimmed = trim_http_ows(&h.value);
+            if trimmed.eq_ignore_ascii_case(b"100-continue") {
+                saw_expect_100 = true;
+            } else {
+                return Err(H2RequestHeadReject {
+                    status: 417,
+                    message: "Expectation Failed",
+                });
+            }
+        }
+    }
+    let expect_100_continue = saw_expect_100 && !req_head.end_stream;
+
     let pseudo_bytes = (req_head.method.len()
         + req_head.scheme.len()
         + req_head.authority.len()
@@ -11552,11 +12179,25 @@ pub(crate) fn h2_request_head_to_wasi(
     } else {
         req_head.path
     };
-    let headers: HeaderList = req_head
-        .headers
-        .into_iter()
-        .map(|h| (h.name, h.value))
-        .collect();
+
+    // RFC 9113 §8.2.3: concatenate multiple `cookie` header fields with `"; "` in arrival order
+    // before passing them across the non-HTTP/2 WASI boundary.
+    let mut headers: HeaderList = Vec::with_capacity(req_head.headers.len());
+    let mut cookie_slot: Option<usize> = None;
+    for h in req_head.headers {
+        if h.name == "cookie" {
+            if let Some(idx) = cookie_slot {
+                headers[idx].1.extend_from_slice(b"; ");
+                headers[idx].1.extend_from_slice(&h.value);
+            } else {
+                cookie_slot = Some(headers.len());
+                headers.push((h.name, h.value));
+            }
+        } else {
+            headers.push((h.name, h.value));
+        }
+    }
+
     Ok(H2ParsedRequestInfo {
         method: req_head.method,
         scheme,
@@ -11564,6 +12205,7 @@ pub(crate) fn h2_request_head_to_wasi(
         path_with_query,
         headers,
         end_stream: req_head.end_stream,
+        expect_100_continue,
         header_bytes_in: pseudo_bytes.saturating_add(header_bytes),
     })
 }
@@ -11591,8 +12233,10 @@ pub(crate) async fn send_h2_error_response(
         headers,
         end_stream: body.is_empty(),
     };
-    let _ = resp_sender.send_full_response(head, body, None).await;
-    bytes_out
+    match resp_sender.send_full_response(head, body, None).await {
+        Ok(()) => bytes_out,
+        Err(_) => 0,
+    }
 }
 
 pub(crate) fn send_h2_error_response_sync(
@@ -11610,9 +12254,9 @@ pub(crate) fn send_h2_error_response_sync(
         H2Header::new("content-type", b"text/plain".to_vec()),
         H2Header::new("content-length", msg.len().to_string().into_bytes()),
     ];
-    let bytes_out = h2_headers_byte_size(&headers)
-        .saturating_add(body.len() as u64)
-        .saturating_add(16);
+    // Return only the logical header estimate here; the buffered body pump accounts for each
+    // accepted body byte once so error-response bodies are never double-counted.
+    let head_bytes = h2_headers_byte_size(&headers).saturating_add(16);
     let head = H2ResponseHead {
         status,
         headers,
@@ -11621,9 +12265,9 @@ pub(crate) fn send_h2_error_response_sync(
     match resp_sender.send_response(head) {
         Ok(sender) if body.is_empty() => {
             let _ = sender.finish_sync(None);
-            (None, bytes_out)
+            (None, head_bytes)
         }
-        Ok(sender) => (Some((sender, body)), bytes_out),
+        Ok(sender) => (Some((sender, body)), head_bytes),
         Err(_) => (None, 0),
     }
 }
@@ -11844,6 +12488,7 @@ enum H2OutgoingPumpState {
         body_sender: Option<H2BodySender>,
         stream_out: Arc<StreamingOutputState>,
         no_body: bool,
+        expected_content_length: Option<u64>,
         pending_chunk: Option<Vec<u8>>,
         body_bytes_queued: usize,
         body_bytes_flushed: usize,
@@ -11984,6 +12629,14 @@ impl DriveH2ExchangeFuture<'_> {
                 return true;
             }
         };
+        let declared_cl = match parse_explicit_content_length_from_h2(&h2_headers) {
+            Ok(cl) => cl,
+            Err(msg) => {
+                resp.stream_out.fail_closed(msg);
+                self.start_error_response(resp_sender, 500, msg.to_owned());
+                return true;
+            }
+        };
 
         // Fast buffered path: guest already finished the response body.
         if resp.stream_out.is_finished() {
@@ -11994,6 +12647,20 @@ impl DriveH2ExchangeFuture<'_> {
                     body = g.data.clone();
                     trailers = g.trailers.clone();
                 }
+            }
+            if !no_body
+                && let Some(expected) = declared_cl
+                && body.len() as u64 != expected
+            {
+                self.start_error_response(
+                    resp_sender,
+                    500,
+                    format!(
+                        "response body length ({}) mismatched declared content-length ({expected})",
+                        body.len()
+                    ),
+                );
+                return true;
             }
             if is_head
                 && !is_204
@@ -12066,6 +12733,7 @@ impl DriveH2ExchangeFuture<'_> {
                     body_sender: Some(sender),
                     stream_out: resp.stream_out,
                     no_body,
+                    expected_content_length: if no_body { None } else { declared_cl },
                     pending_chunk: None,
                     body_bytes_queued: 0,
                     body_bytes_flushed: 0,
@@ -12137,6 +12805,7 @@ impl DriveH2ExchangeFuture<'_> {
                 body_sender,
                 stream_out,
                 no_body,
+                expected_content_length,
                 pending_chunk,
                 body_bytes_queued,
                 body_bytes_flushed,
@@ -12145,6 +12814,20 @@ impl DriveH2ExchangeFuture<'_> {
                     && let Some(sender) = body_sender.as_mut()
                 {
                     let len = chunk.len();
+                    if let Some(expected) = *expected_content_length
+                        && (*body_bytes_queued as u64).saturating_add(len as u64) > expected
+                    {
+                        let msg = format!(
+                            "streaming response body exceeded declared content-length ({expected})"
+                        );
+                        stream_out.fail_closed(&msg);
+                        if let Some(s) = body_sender.take() {
+                            s.abort(H2ErrorCode::InternalError);
+                        }
+                        self.response_error.get_or_insert(msg);
+                        self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                        return true;
+                    }
                     match sender.try_push_data_or_register(cx, chunk) {
                         Ok(None) => {
                             *body_bytes_queued = body_bytes_queued.saturating_add(len);
@@ -12175,6 +12858,20 @@ impl DriveH2ExchangeFuture<'_> {
                         stream_out.mark_flushed_up_to(*body_bytes_flushed);
                         progressed = true;
                         continue;
+                    }
+                    if let Some(expected) = *expected_content_length
+                        && (*body_bytes_queued as u64).saturating_add(len as u64) > expected
+                    {
+                        let msg = format!(
+                            "streaming response body exceeded declared content-length ({expected})"
+                        );
+                        stream_out.fail_closed(&msg);
+                        if let Some(s) = body_sender.take() {
+                            s.abort(H2ErrorCode::InternalError);
+                        }
+                        self.response_error.get_or_insert(msg);
+                        self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
+                        return true;
                     }
                     if let Some(sender) = body_sender.as_mut() {
                         match sender.try_push_data_or_register(cx, chunk) {
@@ -12242,6 +12939,20 @@ impl DriveH2ExchangeFuture<'_> {
                         self.out_state = H2OutgoingPumpState::Finished {
                             write_failed: false,
                         };
+                        return true;
+                    }
+                    if let Some(expected) = *expected_content_length
+                        && (*body_bytes_queued as u64) != expected
+                    {
+                        let msg = format!(
+                            "streaming response body length ({}) mismatched declared content-length ({expected})",
+                            *body_bytes_queued
+                        );
+                        if let Some(sender) = body_sender.take() {
+                            sender.abort(H2ErrorCode::InternalError);
+                        }
+                        self.response_error.get_or_insert(msg);
+                        self.out_state = H2OutgoingPumpState::Finished { write_failed: true };
                         return true;
                     }
                     let trailers = match stream_out.take_trailers().filter(|t| !t.is_empty()) {
@@ -12387,39 +13098,44 @@ async fn drive_h2_connection_async<F>(
     let h2_shutdown = h2_conn.shutdown_handle();
     let worker_id = ctrl.worker_idx;
 
-    let serve_fut = h2_conn.serve(|req_head, req_body, resp_sender| {
+    let ctrl_ref = &ctrl;
+    let serve_fut = h2_conn.serve(|req_head, req_body, mut resp_sender| {
         let started_at = Instant::now();
-        let (claimed, reached_cap) = ctrl.try_claim_request();
+        let (claimed, reached_cap) = ctrl_ref.try_claim_request();
         if reached_cap {
             h2_shutdown.initiate_graceful_shutdown();
         }
+        let metrics_guard = claimed.then(|| {
+            RequestMetricsGuard::new(
+                config,
+                req_head.method.clone(),
+                req_head.path.clone(),
+                started_at,
+                "HTTP/2",
+                worker_id,
+                0,
+            )
+        });
         async move {
-            if !claimed {
+            let Some(mut metrics_guard) = metrics_guard else {
                 resp_sender.reset(H2ErrorCode::RefusedStream);
                 return;
-            }
+            };
 
+            let raw_method = req_head.method.clone();
             let parsed = match h2_request_head_to_wasi(
                 req_head,
                 is_tls,
                 config.wasi_config.max_http_headers,
                 config.wasi_config.max_http_header_bytes,
+                config.wasi_config.max_http_body_bytes,
             ) {
                 Ok(p) => p,
-                Err(msg) => {
-                    let bytes_out = send_h2_error_response(resp_sender, "GET", 400, msg).await;
-                    emit_request_metrics_with_protocol(
-                        config,
-                        "UNKNOWN".to_owned(),
-                        String::new(),
-                        400,
-                        started_at,
-                        0,
-                        bytes_out,
-                        "HTTP/2",
-                        worker_id,
-                        Some(msg.to_owned()),
-                    );
+                Err(rej) => {
+                    let bytes_out =
+                        send_h2_error_response(resp_sender, &raw_method, rej.status, rej.message)
+                            .await;
+                    metrics_guard.finish(rej.status, 0, bytes_out, Some(rej.message.to_owned()));
                     return;
                 }
             };
@@ -12427,6 +13143,13 @@ async fn drive_h2_connection_async<F>(
             let req_method = parsed.method.clone();
             let req_path = parsed.path_with_query.clone();
             let header_bytes_in = parsed.header_bytes_in;
+            metrics_guard.set_request_info(req_method.clone(), req_path, header_bytes_in);
+
+            // RFC 9110 §10.1.1: after validating request head and size limits, emit `100 Continue`
+            // so clients awaiting the interim response proceed with sending request DATA.
+            if parsed.expect_100_continue {
+                let _ = resp_sender.send_informational(100, Vec::new());
+            }
 
             let (body_source, incoming_state, incoming_pump) = if parsed.end_stream {
                 drop(req_body);
@@ -12463,18 +13186,7 @@ async fn drive_h2_connection_async<F>(
                     let msg = format!("component error: {e}");
                     let bytes_out =
                         send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
-                    emit_request_metrics_with_protocol(
-                        config,
-                        req_method,
-                        req_path,
-                        500,
-                        started_at,
-                        header_bytes_in,
-                        bytes_out,
-                        "HTTP/2",
-                        worker_id,
-                        Some(msg),
-                    );
+                    metrics_guard.finish(500, header_bytes_in, bytes_out, Some(msg));
                     return;
                 }
             };
@@ -12484,18 +13196,7 @@ async fn drive_h2_connection_async<F>(
                     let msg = format!("store allocation error: {e}");
                     let bytes_out =
                         send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
-                    emit_request_metrics_with_protocol(
-                        config,
-                        req_method,
-                        req_path,
-                        500,
-                        started_at,
-                        header_bytes_in,
-                        bytes_out,
-                        "HTTP/2",
-                        worker_id,
-                        Some(msg),
-                    );
+                    metrics_guard.finish(500, header_bytes_in, bytes_out, Some(msg));
                     return;
                 }
             };
@@ -12504,21 +13205,12 @@ async fn drive_h2_connection_async<F>(
             {
                 let msg = format!("fuel configuration error: {e}");
                 let bytes_out = send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
-                emit_request_metrics_with_protocol(
-                    config,
-                    req_method,
-                    req_path,
-                    500,
-                    started_at,
-                    header_bytes_in,
-                    bytes_out,
-                    "HTTP/2",
-                    worker_id,
-                    Some(msg),
-                );
+                metrics_guard.finish(500, header_bytes_in, bytes_out, Some(msg));
                 return;
             }
-            let _epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+            let _shutdown_store_guard = ctrl_ref.register_active_store(store.interrupt_handle());
+            let epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+            let epoch_deadline = epoch_guard.as_ref().map(EpochRequestGuard::deadline);
 
             let inst = match instance_pre.instantiate(&mut store) {
                 Ok(i) => i,
@@ -12526,18 +13218,7 @@ async fn drive_h2_connection_async<F>(
                     let msg = format!("component error: {e}");
                     let bytes_out =
                         send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
-                    emit_request_metrics_with_protocol(
-                        config,
-                        req_method,
-                        req_path,
-                        500,
-                        started_at,
-                        header_bytes_in,
-                        bytes_out,
-                        "HTTP/2",
-                        worker_id,
-                        Some(msg),
-                    );
+                    metrics_guard.finish(500, header_bytes_in, bytes_out, Some(msg));
                     return;
                 }
             };
@@ -12560,33 +13241,25 @@ async fn drive_h2_connection_async<F>(
                     let msg = format!("component error: {e}");
                     let bytes_out =
                         send_h2_error_response(resp_sender, &req_method, 500, &msg).await;
-                    emit_request_metrics_with_protocol(
-                        config,
-                        req_method,
-                        req_path,
-                        500,
-                        started_at,
-                        header_bytes_in,
-                        bytes_out,
-                        "HTTP/2",
-                        worker_id,
-                        Some(msg),
-                    );
+                    metrics_guard.finish(500, header_bytes_in, bytes_out, Some(msg));
                     return;
                 }
             };
 
             let outcome = {
-                let guest_fut = Box::pin(async {
-                    inst.call_interface_async(
-                        &mut store,
-                        WASI_HTTP_INCOMING_HANDLER,
-                        "handle",
-                        &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
-                    )
-                    .await
-                    .map(|_| ())
-                });
+                let guest_fut = Box::pin(EpochTimeoutFuture::new(
+                    async {
+                        inst.call_interface_async(
+                            &mut store,
+                            WASI_HTTP_INCOMING_HANDLER,
+                            "handle",
+                            &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
+                        )
+                        .await
+                        .map(|_| ())
+                    },
+                    epoch_deadline,
+                ));
                 DriveH2ExchangeFuture {
                     guest_fut: Some(guest_fut),
                     guest_result: None,
@@ -12607,18 +13280,13 @@ async fn drive_h2_connection_async<F>(
                 .await
             };
 
-            drop(_epoch_guard);
+            drop(epoch_guard);
+            drop(_shutdown_store_guard);
 
-            emit_request_metrics_with_protocol(
-                config,
-                req_method,
-                req_path,
+            metrics_guard.finish(
                 outcome.status,
-                started_at,
                 outcome.bytes_in,
                 outcome.bytes_out,
-                "HTTP/2",
-                worker_id,
                 outcome.error,
             );
         }
@@ -12846,6 +13514,20 @@ async fn drive_http_connection_async<F>(
         let req_path = head.path_with_query.clone();
         let req_started_at = head.started_at;
         let req_is_http_1_0 = head.is_http_1_0;
+        let req_proto = if req_is_http_1_0 {
+            "HTTP/1.0"
+        } else {
+            "HTTP/1.1"
+        };
+        let metrics_guard = RequestMetricsGuard::new(
+            config,
+            req_method.clone(),
+            req_path.clone(),
+            req_started_at,
+            req_proto,
+            worker_id,
+            conn.bytes_consumed().saturating_sub(conn_in_before),
+        );
 
         let ctx = match make_ctx() {
             Ok(c) => c,
@@ -12855,16 +13537,10 @@ async fn drive_http_connection_async<F>(
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
-                emit_request_metrics(
-                    config,
-                    req_method,
-                    req_path,
+                metrics_guard.finish(
                     500,
-                    req_started_at,
                     conn.bytes_consumed().saturating_sub(conn_in_before),
                     conn.bytes_written().saturating_sub(conn_out_before),
-                    req_is_http_1_0,
-                    worker_id,
                     Some(msg),
                 );
                 break;
@@ -12878,16 +13554,10 @@ async fn drive_http_connection_async<F>(
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
-                emit_request_metrics(
-                    config,
-                    req_method,
-                    req_path,
+                metrics_guard.finish(
                     500,
-                    req_started_at,
                     conn.bytes_consumed().saturating_sub(conn_in_before),
                     conn.bytes_written().saturating_sub(conn_out_before),
-                    req_is_http_1_0,
-                    worker_id,
                     Some(msg),
                 );
                 break;
@@ -12901,21 +13571,17 @@ async fn drive_http_connection_async<F>(
             if conn.write_all(&wire, config.write_timeout).await.is_err() {
                 abort_close = true;
             }
-            emit_request_metrics(
-                config,
-                req_method,
-                req_path,
+            metrics_guard.finish(
                 500,
-                req_started_at,
                 conn.bytes_consumed().saturating_sub(conn_in_before),
                 conn.bytes_written().saturating_sub(conn_out_before),
-                req_is_http_1_0,
-                worker_id,
                 Some(msg),
             );
             break;
         }
-        let _epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+        let _shutdown_store_guard = ctrl.register_active_store(store.interrupt_handle());
+        let epoch_guard = epoch_ticker.map(|ticker| ticker.arm_store(&mut store));
+        let epoch_deadline = epoch_guard.as_ref().map(EpochRequestGuard::deadline);
 
         let inst = match instance_pre.instantiate(&mut store) {
             Ok(i) => i,
@@ -12925,16 +13591,10 @@ async fn drive_http_connection_async<F>(
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
-                emit_request_metrics(
-                    config,
-                    req_method,
-                    req_path,
+                metrics_guard.finish(
                     500,
-                    req_started_at,
                     conn.bytes_consumed().saturating_sub(conn_in_before),
                     conn.bytes_written().saturating_sub(conn_out_before),
-                    req_is_http_1_0,
-                    worker_id,
                     Some(msg),
                 );
                 break;
@@ -12961,16 +13621,10 @@ async fn drive_http_connection_async<F>(
                 if conn.write_all(&wire, config.write_timeout).await.is_err() {
                     abort_close = true;
                 }
-                emit_request_metrics(
-                    config,
-                    req_method,
-                    req_path,
+                metrics_guard.finish(
                     500,
-                    req_started_at,
                     conn.bytes_consumed().saturating_sub(conn_in_before),
                     conn.bytes_written().saturating_sub(conn_out_before),
-                    req_is_http_1_0,
-                    worker_id,
                     Some(msg),
                 );
                 break;
@@ -12978,16 +13632,19 @@ async fn drive_http_connection_async<F>(
         };
 
         let mut exchange = {
-            let guest_fut = Box::pin(async {
-                inst.call_interface_async(
-                    &mut store,
-                    WASI_HTTP_INCOMING_HANDLER,
-                    "handle",
-                    &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
-                )
-                .await
-                .map(|_| ())
-            });
+            let guest_fut = Box::pin(EpochTimeoutFuture::new(
+                async {
+                    inst.call_interface_async(
+                        &mut store,
+                        WASI_HTTP_INCOMING_HANDLER,
+                        "handle",
+                        &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
+                    )
+                    .await
+                    .map(|_| ())
+                },
+                epoch_deadline,
+            ));
             DriveExchangeFuture {
                 conn: &mut conn,
                 guest_fut: Some(guest_fut),
@@ -13012,7 +13669,8 @@ async fn drive_http_connection_async<F>(
             .await
         };
 
-        drop(_epoch_guard);
+        drop(epoch_guard);
+        drop(_shutdown_store_guard);
 
         let mut drain_failed = false;
         if !exchange.write_failed && exchange.keep_alive && !exchange.remaining_decoder.is_done() {
@@ -13030,16 +13688,10 @@ async fn drive_http_connection_async<F>(
             }
         }
 
-        emit_request_metrics(
-            config,
-            req_method,
-            req_path,
+        metrics_guard.finish(
             exchange.status,
-            req_started_at,
             conn.bytes_consumed().saturating_sub(conn_in_before),
             conn.bytes_written().saturating_sub(conn_out_before),
-            req_is_http_1_0,
-            worker_id,
             exchange.error,
         );
 
@@ -14164,5 +14816,82 @@ mod tests {
                 assert!(res.is_err());
             }
         }
+    }
+
+    #[test]
+    fn h2_request_head_joins_cookies_validates_expect_and_content_length() {
+        // 1. Multiple RFC 9113 §8.2.3 `cookie` fields are joined with `"; "`, and `Expect: 100-continue`
+        //    is recognized when `content-length <= max_body_bytes`.
+        let head = H2RequestHead {
+            method: "POST".to_owned(),
+            scheme: "https".to_owned(),
+            authority: "example.test".to_owned(),
+            path: "/upload".to_owned(),
+            headers: vec![
+                H2Header::new("cookie", b"a=1".to_vec()),
+                H2Header::new("x-custom", b"ok".to_vec()),
+                H2Header::new("cookie", b"b=2".to_vec()),
+                H2Header::new("expect", b"100-Continue".to_vec()),
+                H2Header::new("content-length", b"16".to_vec()),
+            ],
+            end_stream: false,
+        };
+        let parsed = h2_request_head_to_wasi(head, true, 64, 4096, 32).expect("valid h2 head");
+        assert!(parsed.expect_100_continue);
+        let cookies: Vec<&[u8]> = parsed
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_slice())
+            .collect();
+        assert_eq!(cookies, vec![b"a=1; b=2".as_slice()]);
+
+        // 2. Oversized `content-length` rejects with 413 before 100 Continue.
+        let oversized = H2RequestHead {
+            method: "POST".to_owned(),
+            scheme: "http".to_owned(),
+            authority: "example.test".to_owned(),
+            path: "/upload".to_owned(),
+            headers: vec![
+                H2Header::new("expect", b"100-continue".to_vec()),
+                H2Header::new("content-length", b"1024".to_vec()),
+            ],
+            end_stream: false,
+        };
+        let err = h2_request_head_to_wasi(oversized, false, 64, 4096, 32)
+            .err()
+            .expect("must reject oversized content-length");
+        assert_eq!(err.status, 413);
+
+        // 3. Unsupported `Expect` token rejects with 417.
+        let bad_expect = H2RequestHead {
+            method: "POST".to_owned(),
+            scheme: "http".to_owned(),
+            authority: "example.test".to_owned(),
+            path: "/upload".to_owned(),
+            headers: vec![H2Header::new("expect", b"unsupported-token".to_vec())],
+            end_stream: false,
+        };
+        let err = h2_request_head_to_wasi(bad_expect, false, 64, 4096, 32)
+            .err()
+            .expect("must reject unsupported expect");
+        assert_eq!(err.status, 417);
+
+        // 4. `parse_explicit_content_length_from_h2` parses consistent lengths and rejects conflicts.
+        assert_eq!(
+            parse_explicit_content_length_from_h2(&[
+                H2Header::new("content-length", b"42".to_vec()),
+                H2Header::new("content-length", b"42".to_vec()),
+            ])
+            .unwrap(),
+            Some(42)
+        );
+        assert!(
+            parse_explicit_content_length_from_h2(&[
+                H2Header::new("content-length", b"42".to_vec()),
+                H2Header::new("content-length", b"43".to_vec()),
+            ])
+            .is_err()
+        );
     }
 }

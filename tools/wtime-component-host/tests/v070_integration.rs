@@ -4535,3 +4535,293 @@ fn wtime_run_compile_and_allow_precompiled_e2e_core_component_and_serve() {
         }
     }
 }
+
+#[test]
+fn h2_expect_100_continue_413_417_and_cancelled_request_metrics() {
+    use wtime_component_host::http2::{
+        DataFrame, Frame, H2ErrorCode, HTTP2_PREFACE, HeadersFrame, HpackDecoder, HpackEncoder,
+        RstStreamFrame, SettingsFrame, encode_frame, parse_frame,
+    };
+
+    let engine = Engine::default();
+    let comp = NativeComponent::from_bytes(&engine, &build_p2_streaming_and_echo_component(300))
+        .expect("compile P2 streaming component");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2c expect server");
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let metrics: Arc<Mutex<Vec<HttpRequestMetrics>>> = Arc::new(Mutex::new(Vec::new()));
+    let metrics_cb = Arc::clone(&metrics);
+
+    let mut cfg = HttpServerConfig {
+        workers: 1,
+        shutdown: Some(Arc::clone(&shutdown)),
+        shutdown_timeout: Duration::from_secs(2),
+        on_request: Some(Arc::new(move |m: &HttpRequestMetrics| {
+            metrics_cb.lock().unwrap().push(m.clone());
+        })),
+        ..HttpServerConfig::default()
+    };
+    cfg.wasi_config.max_http_body_bytes = 32;
+
+    let srv_engine = engine.clone();
+    let srv_comp = comp.clone();
+    let srv = thread::spawn(move || {
+        serve_wasi_http_fallible(&srv_engine, &srv_comp, listener, cfg, || {
+            Ok(WasiHostCtxBuilder::new().build())
+        })
+    });
+
+    let write_frame = |tcp: &mut TcpStream, frame: &Frame| {
+        let mut buf = Vec::new();
+        encode_frame(frame, &mut buf);
+        tcp.write_all(&buf).unwrap();
+    };
+    let find_raw = |hdrs: &[(Vec<u8>, Vec<u8>)], name: &[u8]| -> Option<Vec<u8>> {
+        hdrs.iter()
+            .find(|(k, _)| k.as_slice() == name)
+            .map(|(_, v)| v.clone())
+    };
+
+    // 1. Raw h2c client: verify `Expect: 100-continue` elicits an interim `:status = 100`
+    //    HEADERS frame BEFORE sending request DATA, then send DATA and verify final `200`,
+    //    plus verify `RST_STREAM(CANCEL)` still records metrics via `RequestMetricsGuard`.
+    {
+        let mut tcp = TcpStream::connect(addr).expect("connect raw h2c");
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.write_all(HTTP2_PREFACE).unwrap();
+        write_frame(
+            &mut tcp,
+            &Frame::Settings(SettingsFrame {
+                ack: false,
+                entries: Vec::new(),
+            }),
+        );
+
+        let mut enc = HpackEncoder::new(4096);
+        let mut dec = HpackDecoder::new(4096, 16_384);
+        let auth = format!("127.0.0.1:{}", addr.port());
+
+        // Stream 1: POST /echo with `expect: 100-continue` and `content-length: 5` (no DATA yet!)
+        let block1 = enc.encode(&[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":authority", auth.as_bytes()),
+            (b":path", b"/echo"),
+            (b"expect", b"100-continue"),
+            (b"content-length", b"5"),
+        ]);
+        write_frame(
+            &mut tcp,
+            &Frame::Headers(HeadersFrame {
+                stream_id: 1,
+                end_stream: false,
+                end_headers: true,
+                priority: None,
+                header_block_fragment: block1,
+            }),
+        );
+        tcp.flush().unwrap();
+
+        let mut rx_buf = Vec::new();
+        let mut got_100 = false;
+        let mut tmp = [0u8; 4096];
+        while !got_100 {
+            let n = tcp.read(&mut tmp).expect("read 100 continue");
+            assert!(n > 0, "unexpected EOF waiting for 100 Continue");
+            rx_buf.extend_from_slice(&tmp[..n]);
+            while let Some((frame, consumed)) = parse_frame(&rx_buf, 16_384).expect("parse frame") {
+                rx_buf.drain(..consumed);
+                if let Frame::Settings(ref s) = frame
+                    && !s.ack
+                {
+                    write_frame(
+                        &mut tcp,
+                        &Frame::Settings(SettingsFrame {
+                            ack: true,
+                            entries: Vec::new(),
+                        }),
+                    );
+                    tcp.flush().unwrap();
+                } else if let Frame::Headers(hf) = frame
+                    && hf.stream_id == 1
+                {
+                    let hdrs = dec
+                        .decode_block(&hf.header_block_fragment)
+                        .expect("decode 100 headers");
+                    assert_eq!(
+                        find_raw(&hdrs, b":status").as_deref(),
+                        Some(b"100".as_slice())
+                    );
+                    assert!(!hf.end_stream, "100 Continue must not set END_STREAM");
+                    got_100 = true;
+                }
+            }
+        }
+
+        // Now send the request body DATA(END_STREAM) on stream 1 and also open stream 3
+        // (`GET /stream`) and immediately cancel it with `RST_STREAM(CANCEL)` to verify
+        // `RequestMetricsGuard` still records metrics for cancelled requests!
+        write_frame(
+            &mut tcp,
+            &Frame::Data(DataFrame {
+                stream_id: 1,
+                end_stream: true,
+                data: b"hello".to_vec(),
+                flow_controlled_len: 5,
+            }),
+        );
+
+        let block3 = enc.encode(&[
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":authority", auth.as_bytes()),
+            (b":path", b"/sse"),
+        ]);
+        write_frame(
+            &mut tcp,
+            &Frame::Headers(HeadersFrame {
+                stream_id: 3,
+                end_stream: true,
+                end_headers: true,
+                priority: None,
+                header_block_fragment: block3,
+            }),
+        );
+        tcp.flush().unwrap();
+
+        // Wait briefly so stream 3 enters its 300ms async sleep, then cancel stream 3!
+        thread::sleep(Duration::from_millis(40));
+        write_frame(
+            &mut tcp,
+            &Frame::RstStream(RstStreamFrame {
+                stream_id: 3,
+                error_code: H2ErrorCode::Cancel,
+            }),
+        );
+
+        // Also send stream 5 (`GET /instant-cancel`) + `RST_STREAM(CANCEL)` back-to-back in a
+        // single write so even an unpolled cancelled stream emits metrics via `RequestMetricsGuard`.
+        let block5 = enc.encode(&[
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":authority", auth.as_bytes()),
+            (b":path", b"/instant-cancel"),
+        ]);
+        let mut burst = Vec::new();
+        encode_frame(
+            &Frame::Headers(HeadersFrame {
+                stream_id: 5,
+                end_stream: true,
+                end_headers: true,
+                priority: None,
+                header_block_fragment: block5,
+            }),
+            &mut burst,
+        );
+        encode_frame(
+            &Frame::RstStream(RstStreamFrame {
+                stream_id: 5,
+                error_code: H2ErrorCode::Cancel,
+            }),
+            &mut burst,
+        );
+        tcp.write_all(&burst).unwrap();
+        tcp.flush().unwrap();
+
+        // Drain stream 1's final 200 response + body.
+        let mut s1_status = None;
+        let mut s1_body = Vec::new();
+        let mut s1_done = false;
+        while !s1_done {
+            let n = tcp.read(&mut tmp).expect("read stream 1 response");
+            assert!(n > 0, "unexpected EOF waiting for stream 1 final response");
+            rx_buf.extend_from_slice(&tmp[..n]);
+            while let Some((frame, consumed)) = parse_frame(&rx_buf, 16_384).expect("parse frame") {
+                rx_buf.drain(..consumed);
+                match frame {
+                    Frame::Headers(hf) if hf.stream_id == 1 => {
+                        let hdrs = dec
+                            .decode_block(&hf.header_block_fragment)
+                            .expect("decode 200 headers");
+                        s1_status = find_raw(&hdrs, b":status");
+                        if hf.end_stream {
+                            s1_done = true;
+                        }
+                    }
+                    Frame::Data(df) if df.stream_id == 1 => {
+                        s1_body.extend_from_slice(&df.data);
+                        if df.end_stream {
+                            s1_done = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(s1_status.as_deref(), Some(b"200".as_slice()));
+        assert_eq!(s1_body, b"http|/echo|hello|tr=0");
+    }
+
+    // 2. Verify `413` on oversized `content-length` with `expect: 100-continue` AND `417` on
+    //    unsupported `expect` token via `H2ClientConn`.
+    {
+        let tcp = TcpStream::connect(addr).expect("connect h2 client");
+        let client = H2ClientConn::from_transport(
+            H2Transport::plain(tcp).expect("plain"),
+            H2Config::default(),
+        );
+        let rt = AsyncComponentRuntime::new();
+        rt.block_on(async {
+            let mut req_413 =
+                H2RequestHead::post("http", format!("127.0.0.1:{}", addr.port()), "/echo");
+            req_413.headers = vec![
+                H2Header::new("expect", b"100-continue".to_vec()),
+                H2Header::new("content-length", b"128".to_vec()),
+            ];
+            let (head_413, mut body_413) = client
+                .send_request(req_413, vec![b'x'; 128])
+                .await
+                .expect("413 response");
+            assert_eq!(head_413.status, 413);
+            let _ = body_413.collect_all().await;
+
+            let mut req_417 =
+                H2RequestHead::post("http", format!("127.0.0.1:{}", addr.port()), "/echo");
+            req_417.headers = vec![H2Header::new("expect", b"bogus-expect".to_vec())];
+            let (head_417, mut body_417) = client
+                .send_request(req_417, Vec::new())
+                .await
+                .expect("417 response");
+            assert_eq!(head_417.status, 417);
+            let _ = body_417.collect_all().await;
+        });
+    }
+
+    shutdown.store(true, Ordering::Release);
+    srv.join().expect("server join").expect("server ok");
+
+    // Verify all requests — including both mid-flight cancelled `/sse` and same-packet cancelled
+    // `/instant-cancel` — emitted metrics!
+    let rec = metrics.lock().unwrap();
+    assert!(
+        rec.iter()
+            .any(|m| m.path == "/sse" && m.protocol == "HTTP/2" && m.error.is_some()),
+        "expected RequestMetricsGuard to emit metric for cancelled HTTP/2 /sse request; got: {rec:?}"
+    );
+    assert!(
+        rec.iter()
+            .any(|m| m.path == "/instant-cancel" && m.protocol == "HTTP/2" && m.error.is_some()),
+        "expected RequestMetricsGuard to emit metric for back-to-back cancelled /instant-cancel; got: {rec:?}"
+    );
+    assert!(
+        rec.iter()
+            .any(|m| m.status == 413 && m.protocol == "HTTP/2"),
+        "expected 413 metric; got: {rec:?}"
+    );
+    assert!(
+        rec.iter()
+            .any(|m| m.status == 417 && m.protocol == "HTTP/2"),
+        "expected 417 metric; got: {rec:?}"
+    );
+}

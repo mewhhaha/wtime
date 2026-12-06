@@ -364,6 +364,23 @@ impl<T> NativeComponentFunc<T> {
         }
     }
 
+    /// Returns `true` if this function was lifted with the Component Model Async `async` option
+    /// (or is an async host function).
+    pub(crate) fn is_async_lift(&self) -> bool {
+        match self {
+            Self::Lifted { is_async, .. } => *is_async,
+            Self::Host(h) => h.ty.is_async,
+        }
+    }
+
+    /// Returns the Component Model Async instance ID associated with a lifted guest function.
+    pub(crate) fn async_instance_id(&self) -> Option<u64> {
+        match self {
+            Self::Lifted { opts, .. } => Some(opts.async_instance_id),
+            Self::Host(_) => None,
+        }
+    }
+
     /// Invokes this component function with `args` inside `store`.
     pub fn call(
         &self,

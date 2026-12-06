@@ -749,6 +749,18 @@ impl AsyncStateTable {
             .map_or(0, |inst| inst.task_stack.len())
     }
 
+    /// Peeks the value already delivered via `canon task.return` for the outermost active async
+    /// task frame (`task_stack[0]`) in `instance_id`, if it has returned and was not cancelled.
+    pub fn peek_root_task_returned_in(&self, instance_id: u64) -> Option<Option<&ComponentVal>> {
+        let inst = self.instances.get(&instance_id)?;
+        let frame = inst.task_stack.first()?;
+        if frame.resolved && !frame.cancelled {
+            frame.returned.as_ref().map(|opt| opt.as_ref())
+        } else {
+            None
+        }
+    }
+
     /// Reads task-local storage slot `slot` (`0` or `1`) in `instance_id` (`canon context.get`).
     pub fn context_get_in(&self, instance_id: u64, slot: u32) -> ComponentResult<u32> {
         let idx = usize::try_from(slot)
@@ -1349,6 +1361,30 @@ impl AsyncStateTable {
     /// host namespace is still open.
     pub fn future_has_readable(&self, handle: u32) -> ComponentResult<bool> {
         self.future_has_readable_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+
+    /// Returns `true` if the writable end of the future channel referenced by `handle` in the
+    /// host namespace is still open and owned by the host (`HOST_ASYNC_INSTANCE_ID`), meaning a
+    /// host producer can still resolve it even after the guest fiber has exited.
+    pub fn future_writable_is_host(&self, handle: u32) -> ComponentResult<bool> {
+        let channel_id = match self.instance(HOST_ASYNC_INSTANCE_ID)?.handles.get(&handle) {
+            Some(
+                HandleEntry::FutureReadable { channel_id }
+                | HandleEntry::FutureWritable { channel_id },
+            ) => *channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid future handle {handle}"
+                )));
+            }
+        };
+        let ch = self
+            .futures
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+        Ok(ch
+            .writable
+            .is_some_and(|(owner_inst, _)| owner_inst == HOST_ASYNC_INSTANCE_ID))
     }
 
     /// Allocates a new future `(readable, writable)` handle pair in the host namespace.
@@ -2036,6 +2072,30 @@ impl AsyncStateTable {
     /// namespace is still open.
     pub fn stream_has_readable(&self, handle: u32) -> ComponentResult<bool> {
         self.stream_has_readable_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+
+    /// Returns `true` if the writable end of the stream channel referenced by `handle` in the
+    /// host namespace is still open and owned by the host (`HOST_ASYNC_INSTANCE_ID`), meaning a
+    /// host producer can still push chunks or EOF even after the guest fiber has exited.
+    pub fn stream_writable_is_host(&self, handle: u32) -> ComponentResult<bool> {
+        let channel_id = match self.instance(HOST_ASYNC_INSTANCE_ID)?.handles.get(&handle) {
+            Some(
+                HandleEntry::StreamReadable { channel_id }
+                | HandleEntry::StreamWritable { channel_id },
+            ) => *channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid stream handle {handle}"
+                )));
+            }
+        };
+        let ch = self
+            .streams
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        Ok(ch
+            .writable
+            .is_some_and(|(owner_inst, _)| owner_inst == HOST_ASYNC_INSTANCE_ID))
     }
 
     /// Allocates a new stream `(readable, writable)` handle pair in the host namespace with an

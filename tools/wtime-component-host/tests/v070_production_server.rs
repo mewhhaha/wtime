@@ -3490,3 +3490,188 @@ fn wtime_run_cli_auto_dispatch_p3_cli_wasi_threads_and_p3_serve_sigterm() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remediation_p3_auto_types_shutdown_preempts_hang_and_multi_server_epoch_isolation() {
+    // 1. `run_wasi_p3_http_handler_async` (no explicit `WasiP3Types`) automatically resolves
+    //    `types.http_fields` so body-consuming handlers receiving trailers futures never trap.
+    {
+        let engine = Engine::default();
+        let comp = NativeComponent::from_bytes(
+            &engine,
+            &build_p3_http_handler_component(WASI_P3_HTTP_HANDLER, 0),
+        )
+        .expect("compile P3 handler");
+        let mut linker = NativeComponentLinker::new(&engine);
+        let _types = add_wasi_p3_to_linker(&mut linker, |ctx| ctx).expect("link P3");
+        let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
+        let inst = linker
+            .instantiate(&mut store, &comp)
+            .expect("instantiate P3");
+        let req = HttpRequest {
+            method: "POST".to_owned(),
+            scheme: "http".to_owned(),
+            authority: "localhost".to_owned(),
+            path_with_query: "/echo".to_owned(),
+            headers: vec![("content-type".to_owned(), b"text/plain".to_vec())],
+            body: b"auto-resolved-fields".to_vec(),
+        };
+        let rt = AsyncComponentRuntime::new();
+        let resp = rt
+            .block_on(run_wasi_p3_http_handler_async(&mut store, &inst, req))
+            .expect("run_wasi_p3_http_handler_async must auto-resolve fields type");
+        assert_eq!(resp.status, 201);
+        assert_eq!(resp.body, b"auto-resolved-fields");
+    }
+
+    // 2. `shutdown_timeout` preempts a CPU-bound non-yielding Wasm HTTP handler even when
+    //    `max_fuel: None` and `epoch_timeout: None`.
+    {
+        let engine = Engine::default();
+        let comp = NativeComponent::from_bytes(&engine, &build_p2_http_test_component(10))
+            .expect("compile P2 hang component");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind shutdown preemption");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = HttpServerConfig {
+            workers: 1,
+            max_fuel: None,
+            epoch_timeout: None,
+            shutdown: Some(Arc::clone(&shutdown)),
+            shutdown_timeout: Duration::from_millis(180),
+            ..HttpServerConfig::default()
+        };
+        let srv_engine = engine.clone();
+        let srv_comp = comp.clone();
+        let srv = thread::spawn(move || {
+            serve_wasi_http_fallible(&srv_engine, &srv_comp, listener, cfg, || {
+                Ok(WasiHostCtxBuilder::new().build())
+            })
+        });
+
+        let mut hang_client = TcpStream::connect(addr).expect("connect /hang");
+        let _ = hang_client.set_read_timeout(Some(Duration::from_secs(3)));
+        hang_client
+            .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write /hang");
+        hang_client.flush().unwrap();
+
+        // Give the handler time to enter the infinite Wasm loop, then request graceful shutdown.
+        thread::sleep(Duration::from_millis(40));
+        let stop_started = Instant::now();
+        shutdown.store(true, Ordering::Release);
+
+        let srv_res = srv.join().expect("server thread must not panic");
+        assert!(
+            srv_res.is_ok(),
+            "server must exit cleanly after preempting non-yielding guest: {srv_res:?}"
+        );
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "shutdown_timeout watchdog failed to preempt spinning guest promptly ({:?})",
+            stop_started.elapsed()
+        );
+        drop(hang_client);
+    }
+
+    // 3. Shared-Engine multi-server epoch isolation + async suspended guest cancellation:
+    //    Server A (`epoch_timeout = 60ms`) cancels an async sleeping P3 handler (`wait-for 1500ms`)
+    //    well before 1500ms WITHOUT shortening Server B's (`epoch_timeout = 2000ms`) 250ms sleep
+    //    on the exact same `Engine`!
+    {
+        let mut ecfg = Config::new();
+        ecfg.epoch_interruption(true);
+        let engine = Engine::new(&ecfg).expect("epoch engine");
+
+        let comp_a = NativeComponent::from_bytes(
+            &engine,
+            &build_p3_http_handler_component(WASI_P3_HTTP_HANDLER, 1500),
+        )
+        .expect("compile P3 slow stream");
+        let comp_b = NativeComponent::from_bytes(&engine, &build_p2_http_test_component(250))
+            .expect("compile P2 250ms sleep");
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind server A");
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind server B");
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let metrics_a: Arc<Mutex<Vec<HttpRequestMetrics>>> = Arc::new(Mutex::new(Vec::new()));
+        let metrics_a_cb = Arc::clone(&metrics_a);
+
+        let cfg_a = HttpServerConfig {
+            workers: 1,
+            epoch_timeout: Some(Duration::from_millis(60)),
+            shutdown: Some(Arc::clone(&stop_a)),
+            shutdown_timeout: Duration::from_secs(2),
+            on_request: Some(Arc::new(move |m: &HttpRequestMetrics| {
+                metrics_a_cb.lock().unwrap().push(m.clone());
+            })),
+            ..HttpServerConfig::default()
+        };
+        let cfg_b = HttpServerConfig {
+            workers: 1,
+            epoch_timeout: Some(Duration::from_millis(2000)),
+            shutdown: Some(Arc::clone(&stop_b)),
+            shutdown_timeout: Duration::from_secs(2),
+            ..HttpServerConfig::default()
+        };
+
+        let eng_a = engine.clone();
+        let srv_a = thread::spawn(move || {
+            serve_wasi_p3_http_fallible(&eng_a, &comp_a, listener_a, cfg_a, || {
+                Ok(WasiHostCtxBuilder::new().build())
+            })
+        });
+        let eng_b = engine.clone();
+        let srv_b = thread::spawn(move || {
+            serve_wasi_http_fallible(&eng_b, &comp_b, listener_b, cfg_b, || {
+                Ok(WasiHostCtxBuilder::new().build())
+            })
+        });
+
+        // Drive both servers concurrently so Server A's 60ms epoch deadline ticks while Server B's
+        // 250ms request is in flight on the shared Engine.
+        let t_a = thread::spawn(move || {
+            let started = Instant::now();
+            let resp = send_raw_http(
+                addr_a,
+                b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            (started.elapsed(), resp)
+        });
+        let t_b = thread::spawn(move || {
+            send_raw_http(
+                addr_b,
+                b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+        });
+
+        let (elapsed_a, _resp_a) = t_a.join().expect("client A");
+        let resp_b = t_b.join().expect("client B");
+
+        stop_a.store(true, Ordering::Release);
+        stop_b.store(true, Ordering::Release);
+        srv_a.join().expect("srv_a thread").expect("srv_a ok");
+        srv_b.join().expect("srv_b thread").expect("srv_b ok");
+
+        assert!(
+            elapsed_a < Duration::from_millis(900),
+            "Server A epoch_timeout (60ms) did not cancel async-suspended guest promptly ({elapsed_a:?})"
+        );
+        let rec_a = metrics_a.lock().unwrap();
+        assert_eq!(rec_a.len(), 1, "expected 1 metric on Server A: {rec_a:?}");
+        assert!(
+            rec_a[0].error.is_some(),
+            "expected timeout error recorded on Server A: {:?}",
+            rec_a[0]
+        );
+
+        assert!(
+            resp_b.starts_with("HTTP/1.1 200 OK") && resp_b.ends_with("slow-done"),
+            "Server B's 2000ms epoch budget was corrupted by Server A on shared Engine: {resp_b:?}"
+        );
+    }
+}
