@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 49;
+const FORMAT_VERSION: u32 = 50;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -237,6 +237,8 @@ pub struct CachedFn {
     pub written_globals: CachedSlice<u64>,
     pub writes_all_tables: bool,
     pub written_tables: u64,
+    pub writes_gc: bool,
+    pub allocs_gc: bool,
     pub direct_callees: CachedSlice<u32>,
     // Flattened `FnElideInput`:
     pub own_stack_bytes: i32,
@@ -274,6 +276,8 @@ impl CachedFn {
             written_globals: self.written_globals.as_slice(&pools.written_globals),
             writes_all_tables: self.writes_all_tables,
             written_tables: self.written_tables,
+            writes_gc: self.writes_gc,
+            allocs_gc: self.allocs_gc,
             direct_callees: self.direct_callees.as_slice(&pools.direct_callees),
         }
     }
@@ -478,6 +482,8 @@ impl IncCacheData {
                 written_globals,
                 writes_all_tables: f.writes_all_tables,
                 written_tables: f.written_tables,
+                writes_gc: f.writes_gc,
+                allocs_gc: f.allocs_gc,
                 direct_callees,
                 own_stack_bytes: f.own_stack_bytes,
                 local_may_trap: f.local_may_trap,
@@ -1037,7 +1043,9 @@ pub fn hash_callee_effects(callees: &[u32], effects: &ModuleEffects) -> [u8; 32]
         let flags = u8::from(effects.writes_mem[f])
             | (u8::from(effects.grows_mem[f]) << 1)
             | (u8::from(effects.writes_all_globals[f]) << 2)
-            | (u8::from(effects.writes_all_tables[f]) << 3);
+            | (u8::from(effects.writes_all_tables[f]) << 3)
+            | (u8::from(effects.writes_gc[f]) << 4)
+            | (u8::from(effects.allocs_gc[f]) << 5);
         h.update(&[flags]);
         for &w in effects.written_globals_slice(f) {
             hash_u64(&mut h, w);
@@ -1328,10 +1336,13 @@ fn decode_cached_fn(
     let calls_import_or_indirect = (flags & 64) != 0;
     let needs_stack_check = (flags & 128) != 0;
 
-    let ctx_local_flags = r.read_u8()?;
-    if (ctx_local_flags & !0x03) != 0 {
+    let ctx_and_gc_flags = r.read_u8()?;
+    if (ctx_and_gc_flags & !0x0f) != 0 {
         return None;
     }
+    let ctx_local_flags = ctx_and_gc_flags & 0x03;
+    let writes_gc = (ctx_and_gc_flags & 0x04) != 0;
+    let allocs_gc = (ctx_and_gc_flags & 0x08) != 0;
 
     let n_pre = r.read_u32()? as usize;
     if n_pre > n_defs {
@@ -1731,6 +1742,8 @@ fn decode_cached_fn(
             written_globals,
             writes_all_tables,
             written_tables,
+            writes_gc,
+            allocs_gc,
             direct_callees,
             own_stack_bytes,
             local_may_trap,
@@ -2413,7 +2426,9 @@ fn write_cached_fn(
         | (u8::from(f.calls_import_or_indirect) << 6)
         | (u8::from(f.needs_stack_check) << 7);
     w.write_u8(flags);
-    w.write_u8(f.ctx_local_flags);
+    let ctx_and_gc_flags =
+        (f.ctx_local_flags & 0x03) | (u8::from(f.writes_gc) << 2) | (u8::from(f.allocs_gc) << 3);
+    w.write_u8(ctx_and_gc_flags);
 
     let pre = f.pre_inline_callees.as_slice(&pools.pre_inline_callees);
     w.write_u32(pre.len() as u32);

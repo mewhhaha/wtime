@@ -1606,6 +1606,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                     written_globals: inc_cache::CachedSlice::Owned(own_eff.written_globals),
                     writes_all_tables: own_eff.writes_all_tables,
                     written_tables: own_eff.written_tables,
+                    writes_gc: own_eff.writes_gc,
+                    allocs_gc: own_eff.allocs_gc,
                     direct_callees: inc_cache::CachedSlice::Owned(own_eff.direct_callees),
                     own_stack_bytes: elide_in.own_stack_bytes,
                     local_may_trap: elide_in.local_may_trap,

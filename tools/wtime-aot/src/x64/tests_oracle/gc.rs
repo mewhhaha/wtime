@@ -1605,3 +1605,371 @@ fn x64_gc_licm_immutable_field_array_len_ref_get_desc_hoist_and_null_trap_soundn
         "x64-inc cold vs warm GC LICM ELF must be byte-identical"
     );
 }
+
+#[test]
+fn x64_gc_v080_br_on_cast_gvn_imm_array_cse_licm_effects_and_tail_inline() {
+    use crate::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
+    use crate::x64::ir::{Op, Term, lower_wasm_to_ir};
+    use crate::x64::module::{
+        X64Target, admit_x64_module_for_target, x64_validate_features, x64_validate_limits,
+    };
+    use crate::x64::opt::{compute_module_effects, inline_small_helpers, optimize_func_stage2};
+    use crate::x64::regalloc::{AllocConfig, allocate_with_config};
+    use crate::x64::verify::{verify_alloc_with_config, verify_ir};
+
+    fn enc_gc_body(locals: &[(u32, &[u8])], instrs: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        leb_u32(&mut body, locals.len() as u32);
+        for &(cnt, vt) in locals {
+            leb_u32(&mut body, cnt);
+            body.extend_from_slice(vt);
+        }
+        body.extend_from_slice(instrs);
+        body.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, body.len() as u32);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    // Type section (9 types 0..=8):
+    // - type 0: (struct (field (mut i32)) (field i32))  [Pair: f0 mut, f1 imm]
+    // - type 1: (array i32)                             [ImmArr: immutable i32 array]
+    // - type 2: (func (param anyref) (result i32))      [br_on_cast_inner]
+    // - type 3: (func (param i32) (result i32))         [pure_helper, exported wrappers, tail_callee, tail_caller]
+    // - type 4: (func (param (ref 0) i32))              [mut_helper]
+    // - type 5: (func (param (ref 0) i32) (result i32)) [effects_cse_inner]
+    // - type 6: (func (param (ref 1) i32) (result i32)) [imm_arr_licm_inner]
+    let mut tsec = Vec::new();
+    leb_u32(&mut tsec, 7);
+    tsec.extend_from_slice(&[
+        0x5f, 2, 0x7f, 1, 0x7f, 0, // type 0: (struct (mut i32) (i32))
+        0x5e, 0x7f, 0, // type 1: (array i32) [immutable]
+        0x60, 1, 0x6e, 1, 0x7f, // type 2: (anyref) -> i32
+        0x60, 1, 0x7f, 1, 0x7f, // type 3: (i32) -> i32
+        0x60, 2, 0x64, 0, 0x7f, 0, // type 4: ((ref 0), i32) -> ()
+        0x60, 2, 0x64, 0, 0x7f, 1, 0x7f, // type 5: ((ref 0), i32) -> i32
+        0x60, 2, 0x64, 1, 0x7f, 1, 0x7f, // type 6: ((ref 1), i32) -> i32
+    ]);
+
+    // Func 0 (type 2): `br_on_cast_inner(x: anyref) -> i32`
+    // Uses `br_on_cast $hit anyref (ref 0)` -> in `$hit`, performs redundant
+    // `ref.test (ref 0)` + `ref.as_non_null` + `struct.get 0 0` + `struct.get 0 1`!
+    // EdgeFact::RefTest on `CmpBranch(I32Imm)` MUST eliminate the second `RefTest`
+    // and fold the `ref.as_non_null` branch!
+    let f0 = vec![
+        0x02, 0x7f, // block $out (result i32)
+        0x02, 0x64, 0, // block $hit (result (ref 0))
+        0x20, 0, // local.get 0 (x)
+        0xfb, 0x18, 0x01, 0, 0x6e, 0,    // br_on_cast 0 (nullable->nonnull) $hit anyref 0
+        0x1a, // drop (failed cast)
+        0x41, 0x7f, // i32.const -1
+        0x0c, 1,    // br $out
+        0x0b, // end $hit -> top of stack is (ref 0)
+        0x22, 1, // local.tee 1 (p: (ref null 0))
+        0xfb, 0x14, 0, // redundant ref.test (ref 0) -> MUST fold to 1!
+        0x20, 1, 0xd4, // redundant ref.as_non_null -> MUST fold!
+        0xfb, 0x02, 0, 0,    // struct.get 0 0
+        0x6a, // i32.add
+        0x20, 1, 0xfb, 0x02, 0, 1,    // struct.get 0 1
+        0x6a, // i32.add
+        0x0b, // end $out
+    ];
+
+    // Func 1 (type 3): `pure_helper(x: i32) -> i32` (uses br_table so it is NOT inlined,
+    // keeping a real `Op::Call` across which `ModuleEffects::writes_gc == false` is tested!).
+    let f1 = vec![
+        0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 1, 0, 1, // br_table [0] 1
+        0x0b, 0x20, 0, 0x41, 7, 0x6a, 0x0f, // case 0: return x + 7
+        0x0b, 0x20, 0, 0x41, 3, 0x6a, // default: return x + 3
+    ];
+
+    // Func 2 (type 4): `mut_helper(p: (ref 0), v: i32)` (mutates GC field -> writes_gc = true)
+    let f2 = vec![0x20, 0, 0x20, 1, 0xfb, 0x05, 0, 0];
+
+    // Func 3 (type 5): `effects_cse_inner(p: (ref 0), x: i32) -> i32`
+    // Reads mutable `p.f0`, calls pure non-inlined `f1(x)`, reads `p.f0` again (MUST CSE!),
+    // then calls `mut_helper(p, 99)` and reads `p.f0` a third time (MUST NOT CSE!).
+    let f3 = vec![
+        0x20, 0, 0xfb, 0x02, 0, 0, // a = p.f0
+        0x20, 1, 0x10, 1,    // b = pure_helper(x)
+        0x6a, // a + b
+        0x20, 0, 0xfb, 0x02, 0, 0,    // c = p.f0 (MUST CSE with a!)
+        0x6a, // a + b + c
+        0x20, 0, 0x41, 0xe3, 0x00, 0x10, 2, // mut_helper(p, 99)
+        0x20, 0, 0xfb, 0x02, 0, 0, // d = p.f0 (MUST reload -> 99!)
+        0x6a,
+    ];
+
+    // Func 4 (type 6): `imm_arr_licm_inner(arr: (ref 1), n: i32) -> i32`
+    // Checks `1 < array.len(arr)` before loop, then inside loop reads immutable `arr[1]` twice!
+    // Immutable `ArrayGet` MUST both CSE inside loop AND hoist out of loop!
+    let f4 = vec![
+        0x41, 1, 0x20, 0, 0xfb, 0x0f, 0x4f, 0x04, 0x40, 0x41, 0, 0x0f,
+        0x0b, // if 1 >=u array.len(arr) return 0
+        0x02, 0x40, 0x20, 1, 0x41, 0, 0x4c, 0x0d, 0, // if n <= 0 br $done
+        0x03, 0x40, // loop
+        0x20, 3, 0x20, 0, 0x41, 1, 0xfb, 0x0b, 1, 0x6a, // acc += arr[1]
+        0x20, 0, 0x41, 1, 0xfb, 0x0b, 1, 0x6a, 0x21, 3, // acc += arr[1] (CSE + LICM!)
+        0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x20, 1, 0x48, 0x0d, 0, 0x0b, 0x0b, 0x20, 3,
+    ];
+
+    // Func 5 (type 3, export `run_folds`): tests `ArrayLen(ArrayNewFixed)`, `StructNewDefault`
+    // immutable zero-field fold, `RefEq(a, a) -> 1`, `RefEq(pair, arr) -> 0`, and `ImmArrayGet` CSE!
+    let f5 = vec![
+        0x41, 10, 0x41, 20, 0x41, 30, 0xfb, 0x08, 1, 3, 0x22, 1, // arr = [10,20,30]
+        0xfb, 0x0f, // array.len(arr) -> MUST fold to 3!
+        0xfb, 0x01, 0, 0x22, 2, // def = struct.new_default 0
+        0xfb, 0x02, 0, 1, // def.f1 (imm) -> MUST fold to 0!
+        0x6a, 0x20, 1, 0x20, 1, 0xd3, // ref.eq(arr, arr) -> MUST fold to 1!
+        0x6a, 0x20, 1, 0x20, 2, 0xd3, // ref.eq(arr, def) -> MUST fold to 0!
+        0x6a, 0x20, 1, 0x41, 2, 0xfb, 0x0b, 1, // arr[2] = 30
+        0x6a, 0x20, 1, 0x41, 2, 0xfb, 0x0b, 1, // arr[2] = 30 (MUST CSE!)
+        0x6a, 0x20, 0, 0x6a, // + param
+    ];
+
+    // Func 6 (type 3): `tail_leaf(x: i32) -> i32` = x * 3 + 11 (inlined into `run_tail_inline`!)
+    let f6 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 11, 0x6a];
+
+    // Func 7 (type 3, export `run_tail_inline`): `return_call tail_leaf(x + 2)`
+    let f7 = vec![0x20, 0, 0x41, 2, 0x6a, 0x12, 6];
+
+    // Func 8 (type 3, export `run_br_on_cast`): mode 0=null, 1=i31, 2=Pair(10,32)
+    let f8 = vec![
+        0x20, 0, 0x45, 0x04, 0x7f, 0xd0, 0x6e, 0x10, 0, // null -> -1
+        0x05, 0x20, 0, 0x41, 1, 0x46, 0x04, 0x7f, 0x41, 5, 0xfb, 0x1c, 0x10, 0, // i31 -> -1
+        0x05, 0x41, 10, 0x41, 32, 0xfb, 0x00, 0, 0x10, 0, // Pair(10,32) -> 1 + 10 + 32 = 43
+        0x0b, 0x0b,
+    ];
+
+    // Func 9 (type 3, export `run_effects_cse`): allocates Pair(x, 5) and calls f3(pair, x)
+    let f9 = vec![0x20, 0, 0x41, 5, 0xfb, 0x00, 0, 0x20, 0, 0x10, 3];
+
+    // Func 10 (type 3, export `run_imm_arr_licm`): allocates [7, 13, 29] and calls f4(arr, n)
+    let f10 = vec![
+        0x41, 7, 0x41, 13, 0x41, 29, 0xfb, 0x08, 1, 3, 0x20, 0, 0x10, 4,
+    ];
+
+    let wasm = wasm_module(&[
+        section(1, &tsec),
+        func_sec(&[2, 3, 4, 5, 6, 3, 3, 3, 3, 3, 3]),
+        export_sec(&[
+            ("run_folds", 0, 5),
+            ("run_tail_inline", 0, 7),
+            ("run_br_on_cast", 0, 8),
+            ("run_effects_cse", 0, 9),
+            ("run_imm_arr_licm", 0, 10),
+        ]),
+        code_sec(&[
+            enc_gc_body(&[(1, &[0x63, 0])], &f0),
+            enc_gc_body(&[], &f1),
+            enc_gc_body(&[], &f2),
+            enc_gc_body(&[], &f3),
+            enc_gc_body(&[(2, &[0x7f])], &f4),
+            enc_gc_body(&[(1, &[0x63, 1]), (1, &[0x63, 0])], &f5),
+            enc_gc_body(&[], &f6),
+            enc_gc_body(&[], &f7),
+            enc_gc_body(&[], &f8),
+            enc_gc_body(&[], &f9),
+            enc_gc_body(&[], &f10),
+        ]),
+    ]);
+
+    // 1. Inspect IR after inlining + ModuleEffects + Stage 2 optimization!
+    let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+        .expect("validate v0.8.0 gc opt wasm");
+    let module = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("admit v0.8.0 gc opt module");
+    let mut irs: Vec<_> = (0..11)
+        .map(|fi| lower_wasm_to_ir(val.decoded(), &module, fi).unwrap())
+        .collect();
+    inline_small_helpers(&mut irs, &module, None).unwrap();
+
+    // Verify intra-module Term::ReturnCall inlining eliminated `Term::ReturnCall` in func 7!
+    assert!(
+        !irs[7]
+            .blocks
+            .iter()
+            .any(|bb| matches!(bb.term, Term::ReturnCall { .. })),
+        "func 7 `return_call tail_leaf` must be inlined intra-module"
+    );
+
+    // Verify exact interprocedural `writes_gc` and `allocs_gc`!
+    let effects = compute_module_effects(&irs, &module, None).unwrap();
+    assert!(
+        !effects.writes_gc[1] && !effects.allocs_gc[1],
+        "pure_helper (f1) must have writes_gc=false and allocs_gc=false"
+    );
+    assert!(
+        effects.writes_gc[2] && !effects.allocs_gc[2],
+        "mut_helper (f2) must have writes_gc=true and allocs_gc=false"
+    );
+    assert!(
+        effects.allocs_gc[5],
+        "run_folds (f5) allocates GC objects and must have allocs_gc=true"
+    );
+
+    for ir in &mut irs {
+        optimize_func_stage2(ir, &module, &effects, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+        let cfg = AllocConfig {
+            allow_r12: true,
+            allow_r13: true,
+            allow_r14: true,
+            is_store: true,
+            coalesce_joins: true,
+            ..AllocConfig::default()
+        }
+        .for_function(ir);
+        let alloc = allocate_with_config(ir, cfg, None).unwrap();
+        verify_alloc_with_config(ir, &alloc, cfg).unwrap();
+    }
+
+    // Func 0 (`br_on_cast_inner`): exactly 1 RefTest (from br_on_cast itself); the redundant
+    // second RefTest AND the ref.as_non_null null-check branch MUST both be eliminated!
+    let f0_ref_tests: usize = irs[0]
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|ins| matches!(ins.op, Op::RefTest { .. }))
+        .count();
+    assert_eq!(
+        f0_ref_tests, 1,
+        "br_on_cast EdgeFact::RefTest must eliminate redundant RefTest in hit block"
+    );
+    let f0_null_traps: usize = irs[0]
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|ins| matches!(ins.op, Op::Trap(_)))
+        .count();
+    assert_eq!(
+        f0_null_traps, 0,
+        "br_on_cast non-null fact + I64Imm fold must eliminate ref.as_non_null trap block"
+    );
+
+    // Func 3 (`effects_cse_inner`): 3 source StructGets -> first 2 CSE across pure_helper,
+    // 3rd stays after mut_helper => exactly 2 StructGets!
+    let f3_struct_gets: usize = irs[3]
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|ins| matches!(ins.op, Op::StructGet { .. }))
+        .count();
+    assert_eq!(
+        f3_struct_gets, 2,
+        "mutable StructGet must CSE across pure_helper (writes_gc=false) and reload after mut_helper"
+    );
+
+    // Func 4 (`imm_arr_licm_inner`): both immutable ArrayGets CSE to 1 AND hoist out of loop!
+    let f4_total_arr_gets: usize = irs[4]
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|ins| matches!(ins.op, Op::ArrayGet { .. }))
+        .count();
+    assert_eq!(
+        f4_total_arr_gets, 1,
+        "duplicate immutable ArrayGet must CSE to a single load"
+    );
+    let dom4 = crate::x64::opt::CfgDom::compute_with_budget(&irs[4], None).unwrap();
+    let mut f4_loop_bbs = std::collections::HashSet::new();
+    for (bi, bb) in irs[4].blocks.iter().enumerate() {
+        let b = bi as u32;
+        bb.term.for_each_succ(&irs[4].br_tables, |succ| {
+            if dom4.dominates(succ.0, b) {
+                f4_loop_bbs.insert(succ.0);
+                f4_loop_bbs.insert(b);
+            }
+        });
+    }
+    assert!(!f4_loop_bbs.is_empty(), "func 4 must retain its loop");
+    for &b in &f4_loop_bbs {
+        assert!(
+            !irs[4].blocks[b as usize]
+                .insts
+                .iter()
+                .any(|ins| matches!(ins.op, Op::ArrayGet { .. })),
+            "checked immutable ArrayGet must hoist out of loop header bb{b}"
+        );
+    }
+
+    // Func 5 (`run_folds`): zero ArrayLen, zero StructGet, zero RefEq, and only 1 ArrayGet!
+    let f5_insts: Vec<_> = irs[5]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter().map(|i| i.op))
+        .collect();
+    assert!(
+        !f5_insts.iter().any(|op| matches!(op, Op::ArrayLen(_))),
+        "ArrayLen(ArrayNewFixed) must fold to ConstI32"
+    );
+    assert!(
+        !f5_insts.iter().any(|op| matches!(op, Op::StructGet { .. })),
+        "immutable scalar StructGet(StructNewDefault) must fold to 0"
+    );
+    assert!(
+        !f5_insts.iter().any(|op| matches!(op, Op::RefEq(_, _))),
+        "RefEq(a, a) and disjoint-type RefEq must fold to constants"
+    );
+    let f5_arr_gets = f5_insts
+        .iter()
+        .filter(|op| matches!(op, Op::ArrayGet { .. }))
+        .count();
+    assert_eq!(
+        f5_arr_gets, 0,
+        "folds + GC SRA must eliminate both ArrayGets in run_folds completely"
+    );
+    assert!(
+        !f5_insts
+            .iter()
+            .any(|op| matches!(op, Op::ArrayNewFixed { .. })),
+        "folds must unlock GC SRA elimination of non-escaping ArrayNewFixed"
+    );
+
+    // 2. Native x86-64 differential oracle against `wtime-runtime`!
+    let calls = vec![
+        c("run_folds", ArgSpec::I32(5)),
+        c("run_tail_inline", ArgSpec::I32(10)),
+        c("run_br_on_cast", ArgSpec::I32(0)),
+        c("run_br_on_cast", ArgSpec::I32(1)),
+        c("run_br_on_cast", ArgSpec::I32(2)),
+        c("run_effects_cse", ArgSpec::I32(0)),
+        c("run_effects_cse", ArgSpec::I32(10)),
+        c("run_imm_arr_licm", ArgSpec::I32(0)),
+        c("run_imm_arr_licm", ArgSpec::I32(7)),
+    ];
+    assert_oracle_matrix_with_gc_heap("x64_gc_v080_opts", &wasm, &calls, &[], &[], 16384, 0);
+
+    // 3. Both `x64-inc` and `a64-inc` cold-vs-warm byte-identical ELF parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-v080-gc-inc");
+    let x64_opts = X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(root.0.join("x64-inc")),
+        cache_key_salt: Some([0x80u8; 32]),
+        ..Default::default()
+    };
+    let cold_x64 = compile_wasm_to_x64_so(&wasm, &x64_opts).unwrap();
+    let warm_x64 = compile_wasm_to_x64_so(&wasm, &x64_opts).unwrap();
+    assert_eq!(
+        cold_x64, warm_x64,
+        "x64-inc cold vs warm must be byte-identical"
+    );
+
+    let a64_opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        verify: true,
+        inc_cache_dir: Some(root.0.join("a64-inc")),
+        gen_fingerprint: [0x80u8; 32],
+        ..Default::default()
+    };
+    let cold_a64 = compile_wasm_to_aarch64_so(&wasm, &a64_opts).unwrap();
+    let warm_a64 = compile_wasm_to_aarch64_so(&wasm, &a64_opts).unwrap();
+    assert_eq!(
+        cold_a64, warm_a64,
+        "a64-inc cold vs warm must be byte-identical"
+    );
+}

@@ -71,6 +71,8 @@ pub(super) enum GvnKey {
     I31GetS(Val),
     I31GetU(Val),
     ArrayLen(Val),
+    ImmArrayGet(u32, crate::x64::ir::GcFieldLoadKind, Val, Val, u32),
+    ImmArrayGetConst(u32, crate::x64::ir::GcFieldLoadKind, Val, i32, u32),
     ImmStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val),
     MutStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val, u64, u32),
     RefGetDesc(Val, u32),
@@ -433,6 +435,7 @@ pub(super) enum UndoEntry {
     Bound(Val, Option<u64>),
     CheckedMax(Val, Option<u64>),
     NonZero(Val, bool),
+    MinU(Val, Option<u32>),
     Global(u32, Option<(u32, Val)>),
     MemSize(Option<(u32, Val)>),
     Table((u32, Val), Option<(u32, Val)>),
@@ -464,6 +467,7 @@ pub struct Stage2Scratch {
     pub(super) non_wrap_bound: Vec<Option<u64>>,
     pub(super) checked_max: Vec<Option<u64>>,
     pub(super) non_zero: Vec<bool>,
+    pub(super) min_u: HashMap<Val, u32>,
     pub(super) globals: Vec<Option<(u32, Val)>>,
     pub(super) tables: HashMap<(u32, Val), (u32, Val)>,
     pub(super) mem_facts: Vec<MemFact>,
@@ -498,6 +502,7 @@ impl Default for Stage2Scratch {
             non_wrap_bound: Vec::new(),
             checked_max: Vec::new(),
             non_zero: Vec::new(),
+            min_u: fx_map(),
             globals: Vec::new(),
             tables: fx_map(),
             mem_facts: Vec::new(),
@@ -546,6 +551,7 @@ pub(super) struct GvnState<'a> {
     pub(super) non_wrap_bound: Vec<Option<u64>>,
     pub(super) checked_max: Vec<Option<u64>>,
     pub(super) non_zero: Vec<bool>,
+    pub(super) min_u: HashMap<Val, u32>,
     pub(super) globals: Vec<Option<(u32, Val)>>,
     pub(super) mem_size: Option<(u32, Val)>,
     pub(super) tables: HashMap<(u32, Val), (u32, Val)>,
@@ -648,6 +654,17 @@ impl<'a> GvnState<'a> {
             *slot = true;
             if self.record_undo {
                 self.undo.push(UndoEntry::NonZero(v, false));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn raise_min_u(&mut self, v: Val, lb: u32) {
+        let prev = self.min_u.get(&v).copied();
+        if prev.is_none_or(|old| lb > old) {
+            self.min_u.insert(v, lb);
+            if self.record_undo {
+                self.undo.push(UndoEntry::MinU(v, prev));
             }
         }
     }
@@ -1085,6 +1102,12 @@ impl<'a> GvnState<'a> {
                 }
                 UndoEntry::NonZero(k, prev) => {
                     self.non_zero[k.0 as usize] = prev;
+                }
+                UndoEntry::MinU(k, Some(prev)) => {
+                    self.min_u.insert(k, prev);
+                }
+                UndoEntry::MinU(k, None) => {
+                    self.min_u.remove(&k);
                 }
                 UndoEntry::Global(k, prev) => {
                     self.globals[k as usize] = prev;

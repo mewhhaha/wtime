@@ -2079,9 +2079,11 @@ impl<'a> Lower<'a> {
                 let lbl_false = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
                 let vr = self.gp_read(val, SCRATCH_GP2);
-                self.asm.test_rr(true, vr, vr);
-                self.asm
-                    .jcc(Cond::E, if nullable { lbl_true } else { lbl_false });
+                if !self.is_known_nonnull(val) {
+                    self.asm.test_rr(true, vr, vr);
+                    self.asm
+                        .jcc(Cond::E, if nullable { lbl_true } else { lbl_false });
+                }
                 self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
                 self.asm.bind(lbl_true);
                 let d = self.gp_write_reg(r);
@@ -2168,9 +2170,11 @@ impl<'a> Lower<'a> {
                 let lbl_false = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
                 let vr = self.gp_read(val, SCRATCH_GP2);
-                self.asm.test_rr(true, vr, vr);
-                self.asm
-                    .jcc(Cond::E, if nullable { lbl_true } else { lbl_false });
+                if !self.is_known_nonnull(val) {
+                    self.asm.test_rr(true, vr, vr);
+                    self.asm
+                        .jcc(Cond::E, if nullable { lbl_true } else { lbl_false });
+                }
                 self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
                 let vr2 = self.gp_read(val, SCRATCH_GP2);
                 self.asm.mov_rm(true, SCRATCH_GP2, Mem::base_disp(vr2, 8));

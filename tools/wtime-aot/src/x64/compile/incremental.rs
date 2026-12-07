@@ -1079,6 +1079,8 @@ pub(super) fn try_compile_defs_incremental(
                     written_globals,
                     writes_all_tables,
                     written_tables,
+                    writes_gc,
+                    allocs_gc,
                     direct_callees,
                 ) = if let Some(b) = own_effects_dirty[bi].take() {
                     let e = *b;
@@ -1089,6 +1091,8 @@ pub(super) fn try_compile_defs_incremental(
                         inc_cache::CachedSlice::Owned(e.written_globals),
                         e.writes_all_tables,
                         e.written_tables,
+                        e.writes_gc,
+                        e.allocs_gc,
                         inc_cache::CachedSlice::Owned(e.direct_callees),
                     )
                 } else {
@@ -1099,6 +1103,8 @@ pub(super) fn try_compile_defs_incremental(
                         prev_cached.written_globals,
                         prev_cached.writes_all_tables,
                         prev_cached.written_tables,
+                        prev_cached.writes_gc,
+                        prev_cached.allocs_gc,
                         prev_cached.direct_callees,
                     )
                 };
@@ -1179,6 +1185,8 @@ pub(super) fn try_compile_defs_incremental(
                     written_globals,
                     writes_all_tables,
                     written_tables,
+                    writes_gc,
+                    allocs_gc,
                     direct_callees,
                     own_stack_bytes,
                     local_may_trap,

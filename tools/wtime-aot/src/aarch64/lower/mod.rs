@@ -127,6 +127,9 @@ struct LowerA64<'a> {
     pushed_callee_mask: u8,
     hoisted_int_reg: Option<Reg>,
     elided_gc_null_checks: Vec<Vec<u32>>,
+    /// SSA values statically known to hold an immediate `i31` (tagged non-heap ref), enabling
+    /// card-marking write-barrier elision matching the x86-64 backend.
+    val_is_i31: Vec<bool>,
     /// Lazily populated map of SSA `Val`s whose AArch64 defining write guarantees bits `32..63 == 0`,
     /// allowing redundant `uxtw` on `I32WrapI64`/`I64ExtendI32U` to be elided.
     val_upper32_zero: Option<Vec<bool>>,

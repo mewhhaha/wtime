@@ -563,6 +563,8 @@ pub struct FnOwnEffects {
     pub written_globals: Vec<u64>,
     pub writes_all_tables: bool,
     pub written_tables: u64,
+    pub writes_gc: bool,
+    pub allocs_gc: bool,
     /// Unique sorted direct callee Wasm function indices (imports + defined).
     pub direct_callees: Vec<u32>,
 }
@@ -576,6 +578,8 @@ pub struct FnOwnEffectsRef<'a> {
     pub written_globals: &'a [u64],
     pub writes_all_tables: bool,
     pub written_tables: u64,
+    pub writes_gc: bool,
+    pub allocs_gc: bool,
     pub direct_callees: &'a [u32],
 }
 
@@ -589,6 +593,8 @@ impl FnOwnEffects {
             written_globals: &self.written_globals,
             writes_all_tables: self.writes_all_tables,
             written_tables: self.written_tables,
+            writes_gc: self.writes_gc,
+            allocs_gc: self.allocs_gc,
             direct_callees: &self.direct_callees,
         }
     }
@@ -609,6 +615,8 @@ pub fn try_compute_fn_own_effects(
     written_globals.resize(global_words, 0u64);
     let mut writes_all_tables = false;
     let mut written_tables = 0u64;
+    let mut writes_gc = false;
+    let mut allocs_gc = false;
     let mut direct_callees: Vec<u32> = Vec::new();
     for bb in &ir.blocks {
         for inst in &bb.insts {
@@ -660,6 +668,27 @@ pub fn try_compute_fn_own_effects(
                         writes_all_tables = true;
                     }
                 }
+                Op::StructSet { .. }
+                | Op::ArraySet { .. }
+                | Op::ArrayFill { .. }
+                | Op::ArrayCopy { .. }
+                | Op::ArrayInitData { .. }
+                | Op::ArrayInitElem { .. } => {
+                    writes_gc = true;
+                }
+                Op::StructNew { .. }
+                | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
+                | Op::ArrayNew { .. }
+                | Op::ArrayNewDefault { .. }
+                | Op::ArrayNewFixed { .. }
+                | Op::ArrayNewData { .. }
+                | Op::ArrayNewElem { .. }
+                | Op::AnyConvertExtern(_)
+                | Op::ExnAlloc { .. } => {
+                    allocs_gc = true;
+                }
                 Op::CallIndirect { .. }
                 | Op::ContNew { .. }
                 | Op::ContBind { .. }
@@ -670,6 +699,8 @@ pub fn try_compute_fn_own_effects(
                     grows_mem = any_mem_can_grow;
                     writes_all_globals = true;
                     writes_all_tables = true;
+                    writes_gc = true;
+                    allocs_gc = true;
                 }
                 Op::Call { func, .. } if (func as usize) < n_total => {
                     if direct_callees.len() == direct_callees.capacity() {
@@ -694,6 +725,8 @@ pub fn try_compute_fn_own_effects(
                 grows_mem = any_mem_can_grow;
                 writes_all_globals = true;
                 writes_all_tables = true;
+                writes_gc = true;
+                allocs_gc = true;
             }
             _ => {}
         }
@@ -707,6 +740,8 @@ pub fn try_compute_fn_own_effects(
         written_globals,
         writes_all_tables,
         written_tables,
+        writes_gc,
+        allocs_gc,
         direct_callees,
     })
 }
@@ -720,6 +755,8 @@ pub struct ModuleEffects {
     pub global_words: usize,
     pub writes_all_tables: Vec<bool>,
     pub written_tables: Vec<u64>,
+    pub writes_gc: Vec<bool>,
+    pub allocs_gc: Vec<bool>,
 }
 
 impl ModuleEffects {
@@ -786,6 +823,12 @@ where
         let mut written_tables = Vec::new();
         written_tables.try_reserve_exact(n_total).ok()?;
         written_tables.resize(n_total, 0u64);
+        let mut writes_gc = Vec::new();
+        writes_gc.try_reserve_exact(n_total).ok()?;
+        writes_gc.resize(n_total, false);
+        let mut allocs_gc = Vec::new();
+        allocs_gc.try_reserve_exact(n_total).ok()?;
+        allocs_gc.resize(n_total, false);
         Some((
             writes_mem,
             grows_mem,
@@ -793,6 +836,8 @@ where
             written_globals,
             writes_all_tables,
             written_tables,
+            writes_gc,
+            allocs_gc,
         ))
     })();
     let Some((
@@ -802,6 +847,8 @@ where
         mut written_globals,
         mut writes_all_tables,
         mut written_tables,
+        mut writes_gc,
+        mut allocs_gc,
     )) = alloc_res
     else {
         return Ok(None);
@@ -812,6 +859,8 @@ where
         grows_mem[fi] = any_mem_can_grow;
         writes_all_globals[fi] = true;
         writes_all_tables[fi] = true;
+        writes_gc[fi] = true;
+        allocs_gc[fi] = true;
     }
     for bi in 0..n_defs {
         let s = get(bi);
@@ -825,6 +874,8 @@ where
         }
         writes_all_tables[fi] = s.writes_all_tables;
         written_tables[fi] = s.written_tables;
+        writes_gc[fi] = s.writes_gc;
+        allocs_gc[fi] = s.allocs_gc;
     }
 
     let mut changed = true;
@@ -839,7 +890,9 @@ where
                        writes_all_globals: &mut [bool],
                        written_globals: &mut [u64],
                        writes_all_tables: &mut [bool],
-                       written_tables: &mut [u64]|
+                       written_tables: &mut [u64],
+                       writes_gc: &mut [bool],
+                       allocs_gc: &mut [bool]|
          -> Res<()> {
             let s = get(bi);
             let fi = n_imports + bi;
@@ -895,6 +948,14 @@ where
                         *changed = true;
                     }
                 }
+                if writes_gc[c] && !writes_gc[fi] {
+                    writes_gc[fi] = true;
+                    *changed = true;
+                }
+                if allocs_gc[c] && !allocs_gc[fi] {
+                    allocs_gc[fi] = true;
+                    *changed = true;
+                }
             }
             Ok(())
         };
@@ -910,6 +971,8 @@ where
                     &mut written_globals,
                     &mut writes_all_tables,
                     &mut written_tables,
+                    &mut writes_gc,
+                    &mut allocs_gc,
                 )?;
             }
         } else {
@@ -924,6 +987,8 @@ where
                     &mut written_globals,
                     &mut writes_all_tables,
                     &mut written_tables,
+                    &mut writes_gc,
+                    &mut allocs_gc,
                 )?;
             }
         }
@@ -937,6 +1002,8 @@ where
         global_words,
         writes_all_tables,
         written_tables,
+        writes_gc,
+        allocs_gc,
     }))
 }
 
@@ -983,6 +1050,12 @@ where
         let mut written_tables = Vec::new();
         written_tables.try_reserve_exact(n_total).ok()?;
         written_tables.resize(n_total, 0u64);
+        let mut writes_gc = Vec::new();
+        writes_gc.try_reserve_exact(n_total).ok()?;
+        writes_gc.resize(n_total, false);
+        let mut allocs_gc = Vec::new();
+        allocs_gc.try_reserve_exact(n_total).ok()?;
+        allocs_gc.resize(n_total, false);
         let mut in_cone = Vec::new();
         in_cone.try_reserve_exact(n_defs).ok()?;
         in_cone.resize(n_defs, false);
@@ -995,6 +1068,8 @@ where
             written_globals,
             writes_all_tables,
             written_tables,
+            writes_gc,
+            allocs_gc,
             in_cone,
             cone,
         ))
@@ -1006,6 +1081,8 @@ where
         mut written_globals,
         mut writes_all_tables,
         mut written_tables,
+        mut writes_gc,
+        mut allocs_gc,
         mut in_cone,
         mut cone,
     )) = alloc_res
@@ -1046,6 +1123,8 @@ where
         grows_mem[fi] = any_mem_can_grow;
         writes_all_globals[fi] = true;
         writes_all_tables[fi] = true;
+        writes_gc[fi] = true;
+        allocs_gc[fi] = true;
     }
     for &bi in &cone {
         let s = get(bi);
@@ -1059,6 +1138,8 @@ where
         }
         writes_all_tables[fi] = s.writes_all_tables;
         written_tables[fi] = s.written_tables;
+        writes_gc[fi] = s.writes_gc;
+        allocs_gc[fi] = s.allocs_gc;
     }
 
     let mut changed = true;
@@ -1120,6 +1201,14 @@ where
                         changed = true;
                     }
                 }
+                if writes_gc[c] && !writes_gc[fi] {
+                    writes_gc[fi] = true;
+                    changed = true;
+                }
+                if allocs_gc[c] && !allocs_gc[fi] {
+                    allocs_gc[fi] = true;
+                    changed = true;
+                }
             }
         }
     }
@@ -1132,6 +1221,8 @@ where
         global_words,
         writes_all_tables,
         written_tables,
+        writes_gc,
+        allocs_gc,
     }))
 }
 

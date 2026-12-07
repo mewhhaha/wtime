@@ -166,6 +166,10 @@ pub(super) fn run_licm_with_guarded_preheader(
     let mut guarded_candidates = Vec::new();
     let mut loop_written_globals = vec![0u64; effects.global_words];
     let mut known_nonnull_at_pre = fx_set();
+    let mut fixed_arr_lens: HashMap<Val, u32> = fx_map();
+    let mut arr_len_to_arr: HashMap<Val, Val> = fx_map();
+    let mut arr_min_len_at_pre: HashMap<Val, u64> = fx_map();
+    let mut checked_arr_elem_at_pre: HashSet<(Val, Val)> = fx_set();
     let mut checked_end_at_pre: HashMap<(u32, Val), u64> = fx_map();
     for (li, lp) in loops.iter().filter(|lp| lp.header != 0).enumerate() {
         let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
@@ -206,9 +210,10 @@ pub(super) fn run_licm_with_guarded_preheader(
         for &b in body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
-                    Op::ArrayLen(_) | Op::StructGet { .. } | Op::RefGetDesc { .. } => {
-                        has_gc_hoist_candidate = true
-                    }
+                    Op::ArrayLen(_)
+                    | Op::StructGet { .. }
+                    | Op::RefGetDesc { .. }
+                    | Op::ArrayGet { .. } => has_gc_hoist_candidate = true,
                     Op::Load { .. } | Op::LoadMem { .. } => has_load_hoist_candidate = true,
                     Op::Store { .. }
                     | Op::StoreScaled { .. }
@@ -338,6 +343,10 @@ pub(super) fn run_licm_with_guarded_preheader(
         // `pre` (for hoisting provably read-only `Load`/`LoadMem` without ever introducing a
         // new OOB trap on a zero-trip or unreached path).
         known_nonnull_at_pre.clear();
+        fixed_arr_lens.clear();
+        arr_len_to_arr.clear();
+        arr_min_len_at_pre.clear();
+        checked_arr_elem_at_pre.clear();
         checked_end_at_pre.clear();
         let collect_nonnull = ir.uses_gc && has_gc_hoist_candidate;
         if collect_nonnull || has_load_hoist_candidate {
@@ -372,19 +381,97 @@ pub(super) fn run_licm_with_guarded_preheader(
                         Term::CmpBranch {
                             kind,
                             a,
+                            b,
                             then_bb,
                             then_args,
                             else_bb,
                             else_args,
-                            ..
                         } if then_bb.0 != else_bb.0 && (then_bb.0 == blk || else_bb.0 == blk) => {
                             let taking_then = then_bb.0 == blk;
+                            let mut record_len_min = |len_v: Val, lb: u64| {
+                                if let Some(&arr_v) = arr_len_to_arr.get(&len_v) {
+                                    arr_min_len_at_pre
+                                        .entry(arr_v)
+                                        .and_modify(|e| *e = (*e).max(lb))
+                                        .or_insert(lb);
+                                }
+                            };
                             match kind {
                                 CmpBranchKind::I64Imm(CmpOp::Ne, 0) if taking_then => {
                                     known_nonnull_at_pre.insert(a);
                                 }
                                 CmpBranchKind::I64Imm(CmpOp::Eq, 0) if !taking_then => {
                                     known_nonnull_at_pre.insert(a);
+                                }
+                                CmpBranchKind::I32Imm(cop, imm) => {
+                                    let eff = if taking_then { cop } else { cop.invert_int() };
+                                    let ku = u64::from(imm as u32);
+                                    match eff {
+                                        CmpOp::GtU => record_len_min(a, ku.saturating_add(1)),
+                                        CmpOp::GeU if ku >= 1 => record_len_min(a, ku),
+                                        CmpOp::GtS if imm >= 0 => {
+                                            record_len_min(a, ku.saturating_add(1));
+                                        }
+                                        CmpOp::GeS if imm >= 1 => record_len_min(a, ku),
+                                        _ => {}
+                                    }
+                                    if imm == 0 && matches!(cop, CmpOp::Ne | CmpOp::Eq) {
+                                        let is_nz = (cop == CmpOp::Ne) == taking_then;
+                                        if let Some(def_inst) = ir.blocks[prev as usize]
+                                            .insts
+                                            .iter()
+                                            .rev()
+                                            .find(|ins| ins.res == Some(a))
+                                        {
+                                            match def_inst.op {
+                                                Op::I64Eqz(v) if !is_nz => {
+                                                    known_nonnull_at_pre.insert(v);
+                                                }
+                                                Op::RefTest {
+                                                    val,
+                                                    nullable: false,
+                                                    ..
+                                                }
+                                                | Op::RefTestDescEq {
+                                                    val,
+                                                    nullable: false,
+                                                    ..
+                                                } if is_nz => {
+                                                    known_nonnull_at_pre.insert(val);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                CmpBranchKind::I32(cop) => {
+                                    let eff = if taking_then { cop } else { cop.invert_int() };
+                                    if let Some(&kb) = const_i32_vals.get(&b) {
+                                        match eff {
+                                            CmpOp::GtU => record_len_min(a, kb.saturating_add(1)),
+                                            CmpOp::GeU if kb >= 1 => record_len_min(a, kb),
+                                            CmpOp::GtS if (kb as u32 as i32) >= 0 => {
+                                                record_len_min(a, kb.saturating_add(1));
+                                            }
+                                            CmpOp::GeS if (kb as u32 as i32) >= 1 => {
+                                                record_len_min(a, kb);
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if let Some(&ka) = const_i32_vals.get(&a) {
+                                        let swapped = eff.swap();
+                                        match swapped {
+                                            CmpOp::GtU => record_len_min(b, ka.saturating_add(1)),
+                                            CmpOp::GeU if ka >= 1 => record_len_min(b, ka),
+                                            CmpOp::GtS if (ka as u32 as i32) >= 0 => {
+                                                record_len_min(b, ka.saturating_add(1));
+                                            }
+                                            CmpOp::GeS if (ka as u32 as i32) >= 1 => {
+                                                record_len_min(b, ka);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -474,7 +561,6 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 | Op::RefGetDesc { .. }
                                 | Op::ArrayNew { .. }
                                 | Op::ArrayNewDefault { .. }
-                                | Op::ArrayNewFixed { .. }
                                 | Op::ArrayNewData { .. }
                                 | Op::ArrayNewElem { .. }
                                 | Op::RefI31(_)
@@ -486,6 +572,13 @@ pub(super) fn run_licm_with_guarded_preheader(
                                     nullable: false, ..
                                 } => {
                                     known_nonnull_at_pre.insert(r);
+                                }
+                                Op::ArrayNewFixed { elems, .. } => {
+                                    known_nonnull_at_pre.insert(r);
+                                    fixed_arr_lens.insert(r, elems.len);
+                                }
+                                Op::ArrayLen(arr) => {
+                                    arr_len_to_arr.insert(r, arr);
                                 }
                                 Op::StructGet { ty, field, .. } => {
                                     if let crate::x64::module::GcCompositeInfo::Struct {
@@ -515,14 +608,16 @@ pub(super) fn run_licm_with_guarded_preheader(
                             }
                         }
                         match ins.op {
+                            Op::ArrayGet { arr, idx, .. } | Op::ArraySet { arr, idx, .. } => {
+                                known_nonnull_at_pre.insert(arr);
+                                checked_arr_elem_at_pre.insert((arr, idx));
+                            }
                             Op::StructGet { obj, .. }
                             | Op::StructSet { obj, .. }
                             | Op::StructNewDesc { desc: obj, .. }
                             | Op::StructNewDefaultDesc { desc: obj, .. }
                             | Op::RefGetDesc { obj, .. }
                             | Op::RefTestDescEq { desc: obj, .. }
-                            | Op::ArrayGet { arr: obj, .. }
-                            | Op::ArraySet { arr: obj, .. }
                             | Op::ArrayLen(obj)
                             | Op::ArrayFill { arr: obj, .. }
                             | Op::ArrayInitData { arr: obj, .. }
@@ -720,6 +815,32 @@ pub(super) fn run_licm_with_guarded_preheader(
                                     if fields.get(field as usize).is_some_and(|sf| !sf.mutable)
                                 )
                         }
+                        Op::ArrayGet {
+                            ty,
+                            arr,
+                            idx,
+                            checked,
+                            ..
+                        } => {
+                            known_nonnull_at_pre.contains(&arr)
+                                && matches!(
+                                    module.gc_type(ty).composite,
+                                    crate::x64::module::GcCompositeInfo::Array {
+                                        mutable: false,
+                                        ..
+                                    }
+                                )
+                                && ((b == hdr && checked)
+                                    || checked_arr_elem_at_pre.contains(&(arr, idx))
+                                    || arr_min_len_at_pre.get(&arr).is_some_and(|&min_len| {
+                                        const_i32_vals.get(&idx).is_some_and(|&c| c < min_len)
+                                    })
+                                    || fixed_arr_lens.get(&arr).is_some_and(|&len| {
+                                        const_i32_vals
+                                            .get(&idx)
+                                            .is_some_and(|&c| c < u64::from(len))
+                                    }))
+                        }
                         ref op => is_pure_licm_op(op),
                     };
                     if can_hoist && let Some(res) = inst.res {
@@ -746,6 +867,17 @@ pub(super) fn run_licm_with_guarded_preheader(
                                                 .get(field as usize)
                                                 .is_some_and(|sf| sf.non_null)
                                         {
+                                            known_nonnull_at_pre.insert(res);
+                                        }
+                                    }
+                                    Op::ArrayGet { ty, .. } => {
+                                        if matches!(
+                                            module.gc_type(ty).composite,
+                                            crate::x64::module::GcCompositeInfo::Array {
+                                                elem_non_null: true,
+                                                ..
+                                            }
+                                        ) {
                                             known_nonnull_at_pre.insert(res);
                                         }
                                     }
@@ -802,6 +934,54 @@ pub(super) fn run_licm_with_guarded_preheader(
                                         *addr = new_addr;
                                     }
                                     _ => unreachable!(),
+                                }
+                                ir.blocks[pre as usize].insts.push(removed);
+                                def_block[res.0 as usize] = pre;
+                                hoisted_count += 1;
+                                progress = true;
+                                continue;
+                            }
+                        }
+                        // Similarly, a provably safe immutable `ArrayGet` whose array is loop-invariant
+                        // and whose index is a loop-local `ConstI32` can hoist by cloning the constant
+                        // index into `pre` (cached per value).
+                        if let Op::ArrayGet { ty, arr, idx, .. } = inst.op
+                            && ir.val_tys.len() < MAX_IR_VALS_PER_FN
+                        {
+                            let arr_db = def_block[arr.0 as usize];
+                            if arr_db != u32::MAX
+                                && !body_set.contains(&arr_db)
+                                && dom.dominates(arr_db, pre)
+                                && let Some(&c) = const_i32_vals.get(&idx)
+                            {
+                                let imm = c as u32 as i32;
+                                let new_idx =
+                                    *hoisted_pre_const_i32.entry(imm).or_insert_with(|| {
+                                        let cv = ir.push_val(Ty::I32);
+                                        def_block.push(pre);
+                                        ir.blocks[pre as usize].insts.push(Inst {
+                                            res: Some(cv),
+                                            op: Op::ConstI32(imm),
+                                        });
+                                        cv
+                                    });
+                                let mut removed = ir.blocks[b as usize].insts.remove(i);
+                                if let Op::ArrayGet {
+                                    idx: ref mut ix, ..
+                                } = removed.op
+                                {
+                                    *ix = new_idx;
+                                }
+                                if collect_nonnull
+                                    && matches!(
+                                        module.gc_type(ty).composite,
+                                        crate::x64::module::GcCompositeInfo::Array {
+                                            elem_non_null: true,
+                                            ..
+                                        }
+                                    )
+                                {
+                                    known_nonnull_at_pre.insert(res);
                                 }
                                 ir.blocks[pre as usize].insts.push(removed);
                                 def_block[res.0 as usize] = pre;

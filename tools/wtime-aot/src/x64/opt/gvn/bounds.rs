@@ -13,6 +13,7 @@ pub(super) enum EdgeFact {
     LtU(Val, Val),
     LeU(Val, Val),
     NonZero(Val),
+    MinU(Val, u32),
     RefTest(Val, bool, crate::x64::ir::GcHeapTarget, bool),
 }
 
@@ -47,6 +48,12 @@ pub(super) fn apply_edge_fact(edge_fact: EdgeFact, val_tys: &[Ty], st: &mut GvnS
             }
         }
         EdgeFact::NonZero(v) => st.mark_non_zero(v),
+        EdgeFact::MinU(v, lb) => {
+            if lb >= 1 {
+                st.mark_non_zero(v);
+            }
+            st.raise_min_u(v, lb);
+        }
         EdgeFact::RefTest(v, nullable, heap, is_true) => {
             if is_true && !nullable {
                 st.mark_non_zero(v);
@@ -474,29 +481,70 @@ pub(super) fn compute_child_edge_fact(
                         CmpBranchKind::I32Imm(cop, imm) => {
                             let eff = if on_then { cop } else { cop.invert_int() };
                             let ku = imm as u32;
-                            match eff {
-                                CmpOp::LtU if ku > 0 => {
-                                    ef = EdgeFact::Bound(a, u64::from(ku - 1));
+                            if uses_gc && imm == 0 && matches!(eff, CmpOp::Eq | CmpOp::Ne) {
+                                let (eff_cond, inverted) = match st.def_op[a.0 as usize] {
+                                    Some(Op::I32Eqz(inner)) => (inner, true),
+                                    _ => (a, false),
+                                };
+                                let truth = matches!(eff, CmpOp::Ne) ^ inverted;
+                                match st.def_op[eff_cond.0 as usize] {
+                                    Some(Op::RefTest {
+                                        val,
+                                        nullable,
+                                        heap,
+                                    }) => {
+                                        ef = EdgeFact::RefTest(val, nullable, heap, truth);
+                                    }
+                                    Some(Op::RefTestDescEq {
+                                        val,
+                                        nullable,
+                                        heap,
+                                        ..
+                                    }) if truth => {
+                                        ef = EdgeFact::RefTest(val, nullable, heap, true);
+                                    }
+                                    Some(Op::I64Eqz(val)) if !truth => {
+                                        ef = EdgeFact::NonZero(val);
+                                    }
+                                    _ => {}
                                 }
-                                CmpOp::LeU => {
-                                    ef = EdgeFact::Bound(a, u64::from(ku));
+                            }
+                            if matches!(ef, EdgeFact::None) {
+                                match eff {
+                                    CmpOp::LtU if ku > 0 => {
+                                        ef = EdgeFact::Bound(a, u64::from(ku - 1));
+                                    }
+                                    CmpOp::LeU => {
+                                        ef = EdgeFact::Bound(a, u64::from(ku));
+                                    }
+                                    CmpOp::Ne if imm == 0 => {
+                                        ef = EdgeFact::NonZero(a);
+                                    }
+                                    CmpOp::GtU => {
+                                        if let Some(lb) = ku.checked_add(1) {
+                                            ef = EdgeFact::MinU(a, lb);
+                                        } else {
+                                            ef = EdgeFact::NonZero(a);
+                                        }
+                                    }
+                                    CmpOp::GeU if ku >= 1 => {
+                                        ef = EdgeFact::MinU(a, ku);
+                                    }
+                                    CmpOp::GtS if imm >= 0 => {
+                                        if let Some(lb) = ku.checked_add(1) {
+                                            ef = EdgeFact::MinU(a, lb);
+                                        } else {
+                                            ef = EdgeFact::NonZero(a);
+                                        }
+                                    }
+                                    CmpOp::GeS if imm >= 1 => {
+                                        ef = EdgeFact::MinU(a, ku);
+                                    }
+                                    CmpOp::LtS if imm <= 0 => {
+                                        ef = EdgeFact::NonZero(a);
+                                    }
+                                    _ => {}
                                 }
-                                CmpOp::Ne if imm == 0 => {
-                                    ef = EdgeFact::NonZero(a);
-                                }
-                                CmpOp::GtU => {
-                                    ef = EdgeFact::NonZero(a);
-                                }
-                                CmpOp::GeU if ku >= 1 => {
-                                    ef = EdgeFact::NonZero(a);
-                                }
-                                CmpOp::GtS if imm >= 0 => {
-                                    ef = EdgeFact::NonZero(a);
-                                }
-                                CmpOp::LtS if imm <= 0 => {
-                                    ef = EdgeFact::NonZero(a);
-                                }
-                                _ => {}
                             }
                         }
                         CmpBranchKind::I32(cop) => {
@@ -571,6 +619,14 @@ pub(super) fn compute_child_edge_fact(
                             heap,
                         }) => {
                             ef = EdgeFact::RefTest(val, nullable, heap, truth);
+                        }
+                        Some(Op::RefTestDescEq {
+                            val,
+                            nullable,
+                            heap,
+                            ..
+                        }) if truth => {
+                            ef = EdgeFact::RefTest(val, nullable, heap, true);
                         }
                         Some(Op::I64Eqz(val)) if !truth => {
                             ef = EdgeFact::NonZero(val);

@@ -425,7 +425,28 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         young_trail: Vec::new(),
         cur_bb: 0,
         cur_inst: 0,
-        elided_gc_null_checks: elided_gc_null_checks(ir, budget)?,
+        elided_gc_null_checks: elided_gc_null_checks(ir, module, budget)?,
+        val_is_i31: if ir.uses_gc && layout.is_store {
+            let mut flags = vec![false; ir.val_tys.len()];
+            for bb in &ir.blocks {
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        match inst.op {
+                            Op::RefI31(_) | Op::GcConstI31(_) | Op::ExternConstI31(_) => {
+                                flags[r.0 as usize] = true;
+                            }
+                            Op::Copy(src) if flags[src.0 as usize] => {
+                                flags[r.0 as usize] = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        },
         val_upper32_zero: None,
         val_const_i32: None,
         live_flags: None,

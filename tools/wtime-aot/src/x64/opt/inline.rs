@@ -512,13 +512,18 @@ fn count_insts(ir: &IrFunc) -> usize {
     ir.blocks.iter().map(|b| b.insts.len()).sum()
 }
 
+#[derive(Clone, Copy)]
+enum InlineCallSite {
+    Call { inst_idx: usize, rets: ValRange },
+    TailCall,
+}
+
 fn clone_callee_into_caller(
     caller: &mut IrFunc,
     callee: &IrFunc,
     call_bb: usize,
-    call_inst_idx: usize,
+    site: InlineCallSite,
     call_args: ValRange,
-    call_rets: ValRange,
 ) -> Res<()> {
     let base_val = caller.val_tys.len() as u32;
     let base_v128 = caller.v128_consts.len() as u32;
@@ -567,12 +572,17 @@ fn clone_callee_into_caller(
                     .saturating_add(else_args.len as usize);
             }
             Term::Return { vals } => needed_pool = needed_pool.saturating_add(vals.len as usize),
-            Term::ReturnCall { args, .. } => {
-                extra_ret_vals = extra_ret_vals.saturating_add(call_rets.len as usize);
-                needed_pool = needed_pool
-                    .saturating_add(args.len as usize)
-                    .saturating_add((call_rets.len as usize).saturating_mul(2));
-            }
+            Term::ReturnCall { args, .. } => match site {
+                InlineCallSite::Call { rets, .. } => {
+                    extra_ret_vals = extra_ret_vals.saturating_add(rets.len as usize);
+                    needed_pool = needed_pool
+                        .saturating_add(args.len as usize)
+                        .saturating_add((rets.len as usize).saturating_mul(2));
+                }
+                InlineCallSite::TailCall => {
+                    needed_pool = needed_pool.saturating_add(args.len as usize);
+                }
+            },
             Term::ReturnCallIndirect { .. }
             | Term::CallCatch { .. }
             | Term::CallIndirectCatch { .. }
@@ -591,11 +601,12 @@ fn clone_callee_into_caller(
     {
         return Err("x64: inline val limit".into());
     }
+    let extra_blocks = usize::from(matches!(site, InlineCallSite::Call { .. }));
     if caller
         .blocks
         .len()
         .saturating_add(callee.blocks.len())
-        .saturating_add(1)
+        .saturating_add(extra_blocks)
         > MAX_BLOCKS_PER_FN
     {
         return Err("x64: inline block limit".into());
@@ -631,20 +642,29 @@ fn clone_callee_into_caller(
             .resize(caller.val_tys.len(), crate::x64::ir::ValRefKind::None);
     }
 
-    // Split caller block at `call_inst_idx`:
-    let ret_vals: Vec<Val> = caller.pool_slice(call_rets).to_vec();
-    let tail_insts = caller.blocks[call_bb].insts.split_off(call_inst_idx + 1);
-    caller.blocks[call_bb].insts.pop(); // remove Op::Call
-    let orig_term = std::mem::replace(&mut caller.blocks[call_bb].term, Term::Unreachable);
+    let cont_bb = match site {
+        InlineCallSite::Call { inst_idx, rets } => {
+            // Split caller block at `inst_idx`:
+            let ret_vals: Vec<Val> = caller.pool_slice(rets).to_vec();
+            let tail_insts = caller.blocks[call_bb].insts.split_off(inst_idx + 1);
+            caller.blocks[call_bb].insts.pop(); // remove Op::Call
+            let orig_term = std::mem::replace(&mut caller.blocks[call_bb].term, Term::Unreachable);
 
-    let cont_bb = BlockId(caller.blocks.len() as u32);
-    caller.blocks.push(Block {
-        params: ret_vals,
-        insts: tail_insts,
-        term: orig_term,
-        is_loop_header: false,
-        preds: 0,
-    });
+            let cont_bb = BlockId(caller.blocks.len() as u32);
+            caller.blocks.push(Block {
+                params: ret_vals,
+                insts: tail_insts,
+                term: orig_term,
+                is_loop_header: false,
+                preds: 0,
+            });
+            Some(cont_bb)
+        }
+        InlineCallSite::TailCall => {
+            caller.blocks[call_bb].term = Term::Unreachable;
+            None
+        }
+    };
 
     let base_bb = caller.blocks.len() as u32;
     let map_v = |v: Val| Val(base_val + v.0);
@@ -1577,36 +1597,50 @@ fn clone_callee_into_caller(
                 idx: map_v(idx),
                 table_idx: base_bt + table_idx,
             },
-            Term::Return { vals } => Term::Jump {
-                target: cont_bb,
-                args: map_range(&mut caller.val_pool, &callee.val_pool, vals)?,
-            },
+            Term::Return { vals } => {
+                let mapped_vals = map_range(&mut caller.val_pool, &callee.val_pool, vals)?;
+                if let Some(cont_bb) = cont_bb {
+                    Term::Jump {
+                        target: cont_bb,
+                        args: mapped_vals,
+                    }
+                } else {
+                    Term::Return { vals: mapped_vals }
+                }
+            }
             Term::ReturnCall { func, args } => {
                 let mapped_args = map_range(&mut caller.val_pool, &callee.val_pool, args)?;
-                let cont_params = caller.blocks[cont_bb.0 as usize].params.clone();
-                let mut fresh_rets = Vec::with_capacity(cont_params.len());
-                for orig_rv in cont_params {
-                    let ty = caller.val_tys[orig_rv.0 as usize];
-                    let nv = caller.push_val(ty);
-                    if caller.uses_gc {
-                        let rk = caller.val_ref_kind(orig_rv);
-                        caller.val_ref_kinds[nv.0 as usize] = rk;
+                if let Some(cont_bb) = cont_bb {
+                    let cont_params = caller.blocks[cont_bb.0 as usize].params.clone();
+                    let mut fresh_rets = Vec::with_capacity(cont_params.len());
+                    for orig_rv in cont_params {
+                        let ty = caller.val_tys[orig_rv.0 as usize];
+                        let nv = caller.push_val(ty);
+                        if caller.uses_gc {
+                            let rk = caller.val_ref_kind(orig_rv);
+                            caller.val_ref_kinds[nv.0 as usize] = rk;
+                        }
+                        fresh_rets.push(nv);
                     }
-                    fresh_rets.push(nv);
-                }
-                let call_rets_r = caller.push_pool(&fresh_rets)?;
-                let jump_args_r = caller.push_pool(&fresh_rets)?;
-                insts.push(Inst {
-                    res: None,
-                    op: Op::Call {
+                    let call_rets_r = caller.push_pool(&fresh_rets)?;
+                    let jump_args_r = caller.push_pool(&fresh_rets)?;
+                    insts.push(Inst {
+                        res: None,
+                        op: Op::Call {
+                            func,
+                            args: mapped_args,
+                            rets: call_rets_r,
+                        },
+                    });
+                    Term::Jump {
+                        target: cont_bb,
+                        args: jump_args_r,
+                    }
+                } else {
+                    Term::ReturnCall {
                         func,
                         args: mapped_args,
-                        rets: call_rets_r,
-                    },
-                });
-                Term::Jump {
-                    target: cont_bb,
-                    args: jump_args_r,
+                    }
                 }
             }
             Term::ReturnCallIndirect { .. }
@@ -1764,6 +1798,7 @@ fn inline_single_caller(
         let edge_cold = edge_temp < 0;
         let site_is_hot = (caller_is_hot || edge_hot) && !edge_cold;
         let site_is_cold = caller_is_cold || edge_cold;
+        let mut split_block = false;
         let mut ii = 0usize;
         while ii < caller_ir.blocks[bi].insts.len() {
             inline_steps += 1;
@@ -2027,7 +2062,14 @@ fn inline_single_caller(
                     return Err("x64: out of memory extending loop blocks during inlining".into());
                 }
             }
-            let ok = clone_callee_into_caller(caller_ir, callee_ir, bi, ii, args, rets).is_ok();
+            let ok = clone_callee_into_caller(
+                caller_ir,
+                callee_ir,
+                bi,
+                InlineCallSite::Call { inst_idx: ii, rets },
+                args,
+            )
+            .is_ok();
             if ok {
                 let new_blocks_len = caller_ir.blocks.len();
                 if let Some(ref mut cil) = caller_in_loop {
@@ -2040,6 +2082,7 @@ fn inline_single_caller(
                 caller_insts += cost;
                 caller_added += cost;
                 did_inline = true;
+                split_block = true;
                 if track_ok {
                     let src = &inlined_ro[callee_bi];
                     if local_inlined.try_reserve(1 + src.len()).is_ok() {
@@ -2053,6 +2096,163 @@ fn inline_single_caller(
                 break;
             }
             ii += 1;
+        }
+        if !split_block && let Term::ReturnCall { func, args } = caller_ir.blocks[bi].term {
+            inline_steps += 1;
+            if let Some(bg) = budget
+                && (inline_steps & 4095) == 0
+            {
+                bg.check_deadline()?;
+            }
+            let max_added_cap = if site_is_hot {
+                INLINE_MAX_CONST_DIV_ADDED_PER_CALLER.max(PGO_HOT_INLINE_ADDED_PER_CALLER)
+            } else if optimize_for_size {
+                12
+            } else {
+                INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
+            };
+            let max_caller_cap = if site_is_hot {
+                INLINE_MAX_CONST_DIV_CALLER_INSTS.max(PGO_HOT_INLINE_CALLER_INSTS)
+            } else {
+                INLINE_MAX_CONST_DIV_CALLER_INSTS
+            };
+            if caller_added >= max_total_add {
+                hit_module_cap = true;
+            } else if caller_added < max_added_cap && caller_insts < max_caller_cap {
+                let f = func as usize;
+                if f >= n_imports {
+                    let callee_bi = f - n_imports;
+                    if callee_bi != caller_bi
+                        && callee_bi < n_defs
+                        && !in_cycle[callee_bi]
+                        && !squid_cold.get(callee_bi).copied().unwrap_or(false)
+                        && let Some(callee_ir) = irs_ro[callee_bi].as_ref()
+                        && caller_ir.result_tys == callee_ir.result_tys
+                    {
+                        let c_insts = inst_counts[callee_bi];
+                        let c_blocks = callee_ir.blocks.len();
+                        let c_vals = callee_ir.val_tys.len();
+                        let pgo_hot_pair = !edge_cold
+                            && ((caller_is_hot && pgo.is_some_and(|p| p.is_hot_func(callee_bi)))
+                                || edge_hot);
+                        let hard_max_insts = if pgo_hot_pair {
+                            INLINE_MAX_CONST_DIV_CALLEE_INSTS.max(PGO_HOT_INLINE_CALLEE_INSTS)
+                        } else {
+                            INLINE_MAX_CONST_DIV_CALLEE_INSTS
+                        };
+                        let hard_max_blocks = if pgo_hot_pair {
+                            INLINE_MAX_CONST_DIV_CALLEE_BLOCKS.max(PGO_HOT_INLINE_CALLEE_BLOCKS)
+                        } else {
+                            INLINE_MAX_CONST_DIV_CALLEE_BLOCKS
+                        };
+                        let hard_max_vals = if pgo_hot_pair {
+                            INLINE_MAX_CONST_DIV_CALLEE_VALS.max(PGO_HOT_INLINE_CALLEE_VALS)
+                        } else {
+                            INLINE_MAX_CONST_DIV_CALLEE_VALS
+                        };
+                        let passes_hard_caps = !(site_is_cold
+                            && c_insts > PGO_COLD_INLINE_CALLEE_INSTS)
+                            && caller_can_inline_br_tables(caller_ir, callee_ir)
+                            && c_insts <= hard_max_insts
+                            && c_blocks <= hard_max_blocks
+                            && c_vals <= hard_max_vals
+                            && caller_ir.blocks.len() + c_blocks
+                                <= INLINE_MAX_CONST_DIV_CALLER_BLOCKS
+                            && caller_ir.val_tys.len() + c_vals <= INLINE_MAX_CONST_DIV_CALLER_VALS
+                            && callee_has_inlinable_ops(callee_ir);
+                        let qualifies_pgo_hot = passes_hard_caps
+                            && pgo_hot_pair
+                            && caller_added < PGO_HOT_INLINE_ADDED_PER_CALLER
+                            && caller_insts < PGO_HOT_INLINE_CALLER_INSTS
+                            && c_insts <= PGO_HOT_INLINE_CALLEE_INSTS
+                            && c_blocks <= PGO_HOT_INLINE_CALLEE_BLOCKS
+                            && c_vals <= PGO_HOT_INLINE_CALLEE_VALS;
+                        let size_ok = !optimize_for_size
+                            || qualifies_pgo_hot
+                            || (caller_added < 12
+                                && c_blocks == 1
+                                && callee_ir.params.len() <= 2
+                                && callee_ir.result_tys.len() <= 1
+                                && (c_insts == 0
+                                    || (!ext_ref[callee_bi]
+                                        && total_call_counts.get(callee_bi).copied() == Some(1)
+                                        && c_insts == 1
+                                        && matches!(
+                                            callee_ir.blocks[0].insts[0].op,
+                                            Op::ConstI32(_) | Op::Copy(_) | Op::I32WrapI64(_)
+                                        ))));
+                        let caller_fits_standard = caller_added < INLINE_MAX_ADDED_PER_CALLER
+                            && caller_insts < INLINE_MAX_CALLER_INSTS
+                            && caller_ir.blocks.len() + c_blocks <= INLINE_MAX_CALLER_BLOCKS
+                            && caller_ir.val_tys.len() + c_vals <= INLINE_MAX_CALLER_VALS;
+                        let is_single_site = caller_fits_standard
+                            && c_insts <= INLINE_MAX_SINGLE_CALLEE_INSTS
+                            && c_blocks <= INLINE_MAX_SINGLE_CALLEE_BLOCKS
+                            && c_vals <= INLINE_MAX_SINGLE_CALLEE_VALS
+                            && !ext_ref[callee_bi]
+                            && total_call_counts.get(callee_bi).copied().unwrap_or(0) == 1;
+                        let qualifies_tail = passes_hard_caps
+                            && size_ok
+                            && (qualifies_pgo_hot
+                                || (caller_fits_standard
+                                    && if is_single_site {
+                                        c_insts <= INLINE_MAX_SINGLE_CALLEE_INSTS
+                                            && c_blocks <= INLINE_MAX_SINGLE_CALLEE_BLOCKS
+                                            && c_vals <= INLINE_MAX_SINGLE_CALLEE_VALS
+                                    } else {
+                                        c_insts <= INLINE_MAX_CALLEE_INSTS
+                                            && c_blocks <= INLINE_MAX_CALLEE_BLOCKS
+                                            && c_vals <= INLINE_MAX_CALLEE_VALS
+                                    }));
+                        if qualifies_tail {
+                            let block_in_loop = caller_in_loop
+                                .as_ref()
+                                .and_then(|v| v.get(bi).copied())
+                                .unwrap_or(false);
+                            let mut reserve_ok = true;
+                            if let Some(ref mut cil) = caller_in_loop {
+                                let needed_blocks = caller_ir.blocks.len() + c_blocks;
+                                let extra_loop_slots = needed_blocks.saturating_sub(cil.len());
+                                if cil.try_reserve(extra_loop_slots).is_err() {
+                                    reserve_ok = false;
+                                }
+                            }
+                            if reserve_ok
+                                && clone_callee_into_caller(
+                                    caller_ir,
+                                    callee_ir,
+                                    bi,
+                                    InlineCallSite::TailCall,
+                                    args,
+                                )
+                                .is_ok()
+                            {
+                                let new_blocks_len = caller_ir.blocks.len();
+                                if let Some(ref mut cil) = caller_in_loop {
+                                    cil.resize(new_blocks_len, block_in_loop);
+                                }
+                                if let Some(ref mut bet) = block_edge_temp {
+                                    bet.resize(new_blocks_len, edge_temp);
+                                }
+                                let cost = c_insts.max(1);
+                                caller_insts += cost;
+                                caller_added += cost;
+                                did_inline = true;
+                                if track_ok {
+                                    let src = &inlined_ro[callee_bi];
+                                    if local_inlined.try_reserve(1 + src.len()).is_ok() {
+                                        local_inlined.push(callee_bi as u32);
+                                        local_inlined.extend_from_slice(src);
+                                    } else {
+                                        track_ok = false;
+                                        local_inlined.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         bi += 1;
     }
@@ -3723,7 +3923,13 @@ pub fn inline_cross_module_leaves_in_func(
                 ii += 1;
                 continue;
             }
-            clone_callee_into_caller(caller, callee, bi, ii, args, rets)?;
+            clone_callee_into_caller(
+                caller,
+                callee,
+                bi,
+                InlineCallSite::Call { inst_idx: ii, rets },
+                args,
+            )?;
             added += c_insts;
             inlined += 1;
             split_block = true;
@@ -3735,34 +3941,12 @@ pub fn inline_cross_module_leaves_in_func(
         {
             let c_insts = count_insts(callee).max(1);
             if added + c_insts <= INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
-                && caller.result_tys.len() == callee.result_tys.len()
+                && caller.result_tys == callee.result_tys
                 && caller_can_inline_br_tables(caller, callee)
-                && caller.blocks.len() + callee.blocks.len() < INLINE_MAX_CONST_DIV_CALLER_BLOCKS
-                && caller.val_tys.len() + callee.val_tys.len() + caller.result_tys.len()
-                    <= INLINE_MAX_CONST_DIV_CALLER_VALS
+                && caller.blocks.len() + callee.blocks.len() <= INLINE_MAX_CONST_DIV_CALLER_BLOCKS
+                && caller.val_tys.len() + callee.val_tys.len() <= INLINE_MAX_CONST_DIV_CALLER_VALS
             {
-                let res_tys = caller.result_tys.clone();
-                let mut fresh_rets = Vec::with_capacity(res_tys.len());
-                for ty in res_tys {
-                    let nv = caller.push_val(ty);
-                    if caller.uses_gc {
-                        caller.val_ref_kinds[nv.0 as usize] = crate::x64::ir::ValRefKind::None;
-                    }
-                    fresh_rets.push(nv);
-                }
-                let call_rets = caller.push_pool(&fresh_rets)?;
-                let ret_vals = caller.push_pool(&fresh_rets)?;
-                let call_ii = caller.blocks[bi].insts.len();
-                caller.blocks[bi].insts.push(Inst {
-                    res: None,
-                    op: Op::Call {
-                        func,
-                        args,
-                        rets: call_rets,
-                    },
-                });
-                caller.blocks[bi].term = Term::Return { vals: ret_vals };
-                clone_callee_into_caller(caller, callee, bi, call_ii, args, call_rets)?;
+                clone_callee_into_caller(caller, callee, bi, InlineCallSite::TailCall, args)?;
                 added += c_insts;
                 inlined += 1;
             }

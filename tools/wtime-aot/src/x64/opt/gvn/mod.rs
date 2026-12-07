@@ -119,6 +119,12 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         non_zero.shrink_to(4096);
     }
     non_zero.resize(n_vals, false);
+    let mut min_u = std::mem::take(&mut scratch.min_u);
+    if min_u.capacity() > 1024 && n_vals <= 512 {
+        min_u = fx_map();
+    } else {
+        min_u.clear();
+    }
     let mut globals = std::mem::take(&mut scratch.globals);
     globals.clear();
     globals.resize(module.globals.len(), None);
@@ -191,6 +197,7 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         non_wrap_bound,
         checked_max,
         non_zero,
+        min_u,
         globals,
         mem_size: None,
         tables,
@@ -403,6 +410,7 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     scratch.non_wrap_bound = st.non_wrap_bound;
     scratch.checked_max = st.checked_max;
     scratch.non_zero = st.non_zero;
+    scratch.min_u = st.min_u;
     scratch.globals = st.globals;
     scratch.tables = st.tables;
     scratch.mem_facts = st.mem_facts;

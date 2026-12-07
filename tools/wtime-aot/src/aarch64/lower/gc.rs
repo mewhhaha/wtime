@@ -128,6 +128,14 @@ impl<'a> LowerA64<'a> {
     /// (never a nursery heap pointer), allowing card-marking write barriers to be elided.
     #[inline]
     fn val_is_non_heap_ref(&self, val: Val) -> bool {
+        if self
+            .val_is_i31
+            .get(val.0 as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
         match self.loc(val) {
             A64Loc::Remat(A64RematConst::I32(0)) => true,
             A64Loc::Remat(A64RematConst::I64(c)) => {
@@ -2434,6 +2442,7 @@ fn gc_null_check_input(op: Op) -> Option<(Val, bool)> {
 /// Records the GC null checks that can be skipped, by block and instruction index.
 pub(super) fn elided_gc_null_checks(
     ir: &IrFunc,
+    module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Result<Vec<Vec<u32>>, String> {
     if !ir.uses_gc {
@@ -2446,38 +2455,57 @@ pub(super) fn elided_gc_null_checks(
         known[word] & mask != 0
     };
     let mut always_nonnull = vec![0u64; ir.val_tys.len().div_ceil(64)];
+    if let Some(fty) = module.func_type(ir.func_index) {
+        for (&pv, &vt) in ir.params.iter().zip(fty.params.iter()) {
+            if matches!(vt, wtime_types::ValType::Ref(rt) if !rt.nullable) {
+                let (word, mask) = bit(pv);
+                always_nonnull[word] |= mask;
+            }
+        }
+    }
     let mut has_null_checks = false;
     for inst in ir.blocks.iter().flat_map(|bb| &bb.insts) {
         has_null_checks |= gc_null_check_input(inst.op).is_some();
-        if let Some(res) = inst.res
-            && matches!(
-                inst.op,
+        if let Some(res) = inst.res {
+            let def_nonnull = match inst.op {
                 Op::FuncRef(_)
-                    | Op::GcConstI31(_)
-                    | Op::ExternConstI31(_)
-                    | Op::RefI31(_)
-                    | Op::StructNew { .. }
-                    | Op::StructNewDefault(_)
-                    | Op::StructNewDesc { .. }
-                    | Op::StructNewDefaultDesc { .. }
-                    | Op::RefGetDesc { .. }
-                    | Op::ArrayNew { .. }
-                    | Op::ArrayNewDefault { .. }
-                    | Op::ArrayNewFixed { .. }
-                    | Op::ArrayNewData { .. }
-                    | Op::ArrayNewElem { .. }
-                    | Op::RefCast {
-                        nullable: false,
+                | Op::GcConstI31(_)
+                | Op::ExternConstI31(_)
+                | Op::RefI31(_)
+                | Op::StructNew { .. }
+                | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
+                | Op::RefGetDesc { .. }
+                | Op::ArrayNew { .. }
+                | Op::ArrayNewDefault { .. }
+                | Op::ArrayNewFixed { .. }
+                | Op::ArrayNewData { .. }
+                | Op::ArrayNewElem { .. }
+                | Op::RefCast {
+                    nullable: false, ..
+                }
+                | Op::RefCastDescEq {
+                    nullable: false, ..
+                } => true,
+                Op::StructGet { ty, field, .. } => matches!(
+                    &module.gc_type(ty).composite,
+                    GcCompositeInfo::Struct { fields, .. }
+                    if fields.get(field as usize).is_some_and(|sf| sf.non_null)
+                ),
+                Op::ArrayGet { ty, .. } => matches!(
+                    module.gc_type(ty).composite,
+                    GcCompositeInfo::Array {
+                        elem_non_null: true,
                         ..
                     }
-                    | Op::RefCastDescEq {
-                        nullable: false,
-                        ..
-                    }
-            )
-        {
-            let (word, mask) = bit(res);
-            always_nonnull[word] |= mask;
+                ),
+                _ => false,
+            };
+            if def_nonnull {
+                let (word, mask) = bit(res);
+                always_nonnull[word] |= mask;
+            }
         }
     }
 

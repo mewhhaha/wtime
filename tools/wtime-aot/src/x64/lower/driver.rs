@@ -257,7 +257,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                 for inst in &bb.insts {
                     if let Some(r) = inst.res {
                         match inst.op {
-                            Op::RefI31(_) => flags[r.0 as usize] = true,
+                            Op::RefI31(_) | Op::GcConstI31(_) | Op::ExternConstI31(_) => {
+                                flags[r.0 as usize] = true
+                            }
                             Op::Copy(src) if flags[src.0 as usize] => flags[r.0 as usize] = true,
                             _ => {}
                         }

@@ -39,7 +39,7 @@ use super::HELPER_STORE_COLLECT_COMMON;
 use super::asm::{A64Asm, A64Reloc, A64RelocKind, A64RelocTarget};
 
 const MAGIC: &[u8; 8] = b"WTA64INC";
-const FORMAT_VERSION: u32 = 33;
+const FORMAT_VERSION: u32 = 34;
 const DELTA_MAGIC: &[u8; 8] = b"WTA64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -555,7 +555,9 @@ fn write_cached_a64_fn(
         | (u8::from(f.own_effects.grows_mem) << 2)
         | (u8::from(f.own_effects.writes_all_globals) << 3)
         | (u8::from(f.own_effects.writes_all_tables) << 4)
-        | (u8::from(f.has_return_call_indirect) << 5);
+        | (u8::from(f.has_return_call_indirect) << 5)
+        | (u8::from(f.own_effects.writes_gc) << 6)
+        | (u8::from(f.own_effects.allocs_gc) << 7);
     w.u8(flags);
 
     w.u32(f.pre_inline_callees.len() as u32);
@@ -681,15 +683,14 @@ fn decode_cached_a64_fn(
     let raw_body_hash = r.hash32()?;
     let is_changed = expected_bh.is_some_and(|ebh| &raw_body_hash != ebh);
     let flags = r.u8()?;
-    if (flags & !0x3f) != 0 {
-        return None;
-    }
     let was_inlinable = (flags & 1) != 0;
     let writes_mem = (flags & 2) != 0;
     let grows_mem = (flags & 4) != 0;
     let writes_all_globals = (flags & 8) != 0;
     let writes_all_tables = (flags & 16) != 0;
     let has_return_call_indirect = (flags & 32) != 0;
+    let writes_gc = (flags & 64) != 0;
+    let allocs_gc = (flags & 128) != 0;
 
     let n_pre = r.u32()? as usize;
     if n_pre > expected_n_defs {
@@ -763,6 +764,8 @@ fn decode_cached_a64_fn(
         written_globals,
         writes_all_tables,
         written_tables,
+        writes_gc,
+        allocs_gc,
         direct_callees,
     };
     let callee_effects_hash = r.hash32()?;

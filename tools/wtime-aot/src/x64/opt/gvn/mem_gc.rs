@@ -752,7 +752,70 @@ pub(super) fn process_mem_gc_inst(
             out_insts.push(inst);
             return None;
         }
-        Op::StructNewDesc { ty, desc, .. } | Op::StructNewDefaultDesc { ty, desc } => {
+        Op::StructNewDesc { ty, desc, fields } => {
+            let desc_v = *desc;
+            let ty_u = *ty;
+            let fields_r = *fields;
+            st.mark_non_zero(desc_v);
+            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+            if let Some(res) = inst.res {
+                st.gc_exact_types[res.0 as usize] =
+                    Some(GcExactType::Concrete(st.module.type_canon[ty_u as usize]));
+                st.mark_non_zero(res);
+                st.insert_expr(GvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
+                if let crate::x64::module::GcCompositeInfo::Struct {
+                    fields: ref sfields,
+                    ..
+                } = st.module.gc_type(ty_u).composite
+                {
+                    let fvals = &pool
+                        [fields_r.start as usize..fields_r.start as usize + fields_r.len as usize];
+                    for (fi, (sf, &fv)) in sfields.iter().zip(fvals.iter()).enumerate() {
+                        let exact_kind = match sf.storage {
+                            crate::x64::module::GcStorageKind::I32 => {
+                                Some(crate::x64::ir::GcFieldLoadKind::Val(Ty::I32))
+                            }
+                            crate::x64::module::GcStorageKind::I64
+                            | crate::x64::module::GcStorageKind::GcRef
+                            | crate::x64::module::GcStorageKind::ExternRef
+                            | crate::x64::module::GcStorageKind::OtherRef => {
+                                Some(crate::x64::ir::GcFieldLoadKind::Val(Ty::I64))
+                            }
+                            crate::x64::module::GcStorageKind::F32 => {
+                                Some(crate::x64::ir::GcFieldLoadKind::Val(Ty::F32))
+                            }
+                            crate::x64::module::GcStorageKind::F64 => {
+                                Some(crate::x64::ir::GcFieldLoadKind::Val(Ty::F64))
+                            }
+                            crate::x64::module::GcStorageKind::V128 => {
+                                Some(crate::x64::ir::GcFieldLoadKind::Val(Ty::V128))
+                            }
+                            crate::x64::module::GcStorageKind::I8
+                            | crate::x64::module::GcStorageKind::I16 => None,
+                        };
+                        if let Some(lk) = exact_kind {
+                            let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
+                            let key = if !sf.mutable && !is_traced {
+                                GvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
+                            } else {
+                                let w_ep = if sf.mutable {
+                                    st.gc_struct_write_epoch(ty_u, fi as u32)
+                                } else {
+                                    0
+                                };
+                                let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
+                                GvnKey::MutStructGet(ty_u, fi as u32, lk, res, w_ep, a_ep)
+                            };
+                            st.insert_expr(key, fv);
+                        }
+                    }
+                }
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::StructNewDefaultDesc { ty, desc } => {
             let desc_v = *desc;
             st.mark_non_zero(desc_v);
             st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
@@ -945,6 +1008,27 @@ pub(super) fn process_mem_gc_inst(
                     st.module.gc_type(ty_u).composite
                     && let Some(sf) = fields.get(field_u as usize)
                 {
+                    if !sf.mutable
+                        && matches!(
+                            st.def_op[obj_v.0 as usize],
+                            Some(Op::StructNewDefault(_) | Op::StructNewDefaultDesc { .. })
+                        )
+                    {
+                        let zero_op = match sf.storage {
+                            crate::x64::module::GcStorageKind::I8
+                            | crate::x64::module::GcStorageKind::I16
+                            | crate::x64::module::GcStorageKind::I32 => Some(Op::ConstI32(0)),
+                            crate::x64::module::GcStorageKind::I64 => Some(Op::ConstI64(0)),
+                            crate::x64::module::GcStorageKind::F32 => Some(Op::ConstF32(0)),
+                            crate::x64::module::GcStorageKind::F64 => Some(Op::ConstF64(0)),
+                            _ => None,
+                        };
+                        if let Some(zop) = zero_op {
+                            inst.op = zop;
+                            *ir_mutated = true;
+                            return Some(inst);
+                        }
+                    }
                     let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
                     let key = if !sf.mutable && !is_traced {
                         GvnKey::ImmStructGet(ty_u, field_u, kind_v, obj_v)
@@ -973,30 +1057,45 @@ pub(super) fn process_mem_gc_inst(
             return None;
         }
         Op::ArrayLen(arr) => {
-            st.mark_non_zero(*arr);
+            let arr_v = *arr;
+            st.mark_non_zero(arr_v);
+            if let Some(Op::ArrayNewFixed { elems, .. }) = st.def_op[arr_v.0 as usize] {
+                inst.op = Op::ConstI32(elems.len as i32);
+                *ir_mutated = true;
+            }
         }
         Op::ArrayGet {
             ty,
+            kind,
             arr,
             idx,
             checked,
-            ..
         } => {
             let arr_v = *arr;
             let idx_v = *idx;
+            let ty_u = *ty;
+            let kind_v = *kind;
             if allow_bce && !*checked {
-                let proven_in_bounds = st
-                    .exprs
-                    .get(&GvnKey::ArrayLen(arr_v))
-                    .is_some_and(|&len_v| st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true))
-                    || matches!(
-                        st.def_op[arr_v.0 as usize],
-                        Some(Op::ArrayNewFixed { elems, .. })
-                            if st.const32[idx_v.0 as usize]
-                                .is_some_and(|c| (c as u32) < elems.len)
-                                || st.non_wrap_bound[idx_v.0 as usize]
-                                    .is_some_and(|b| b < u64::from(elems.len))
-                    );
+                let proven_in_bounds =
+                    st.exprs
+                        .get(&GvnKey::ArrayLen(arr_v))
+                        .is_some_and(|&len_v| {
+                            st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true)
+                                || st.min_u.get(&len_v).is_some_and(|&min_len| {
+                                    st.const32[idx_v.0 as usize]
+                                        .is_some_and(|c| (c as u32) < min_len)
+                                        || st.non_wrap_bound[idx_v.0 as usize]
+                                            .is_some_and(|b| b < u64::from(min_len))
+                                })
+                        })
+                        || matches!(
+                            st.def_op[arr_v.0 as usize],
+                            Some(Op::ArrayNewFixed { elems, .. })
+                                if st.const32[idx_v.0 as usize]
+                                    .is_some_and(|c| (c as u32) < elems.len)
+                                    || st.non_wrap_bound[idx_v.0 as usize]
+                                        .is_some_and(|b| b < u64::from(elems.len))
+                        );
                 if proven_in_bounds {
                     *checked = true;
                     *ir_mutated = true;
@@ -1004,14 +1103,31 @@ pub(super) fn process_mem_gc_inst(
             }
             st.mark_non_zero(arr_v);
             if let Some(res) = inst.res {
-                if matches!(
-                    st.module.gc_type(*ty).composite,
-                    crate::x64::module::GcCompositeInfo::Array {
-                        elem_non_null: true,
-                        ..
+                if let crate::x64::module::GcCompositeInfo::Array {
+                    elem,
+                    mutable,
+                    elem_non_null,
+                    ..
+                } = st.module.gc_type(ty_u).composite
+                {
+                    if !mutable {
+                        let is_traced = X64Module::storage_ref_kind(elem).is_traced();
+                        let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
+                        let key = if let Some(c) = st.const32[idx_v.0 as usize] {
+                            GvnKey::ImmArrayGetConst(ty_u, kind_v, arr_v, c, a_ep)
+                        } else {
+                            GvnKey::ImmArrayGet(ty_u, kind_v, arr_v, idx_v, a_ep)
+                        };
+                        if let Some(&prev_v) = st.exprs.get(&key) {
+                            st.set_subst(res, prev_v);
+                            *ir_mutated = true;
+                            return None;
+                        }
+                        st.insert_expr(key, res);
                     }
-                ) {
-                    st.mark_non_zero(res);
+                    if elem_non_null {
+                        st.mark_non_zero(res);
+                    }
                 }
                 st.def_op[res.0 as usize] = Some(inst.op);
             }
@@ -1024,18 +1140,26 @@ pub(super) fn process_mem_gc_inst(
             let arr_v = *arr;
             let idx_v = *idx;
             if allow_bce && !*checked {
-                let proven_in_bounds = st
-                    .exprs
-                    .get(&GvnKey::ArrayLen(arr_v))
-                    .is_some_and(|&len_v| st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true))
-                    || matches!(
-                        st.def_op[arr_v.0 as usize],
-                        Some(Op::ArrayNewFixed { elems, .. })
-                            if st.const32[idx_v.0 as usize]
-                                .is_some_and(|c| (c as u32) < elems.len)
-                                || st.non_wrap_bound[idx_v.0 as usize]
-                                    .is_some_and(|b| b < u64::from(elems.len))
-                    );
+                let proven_in_bounds =
+                    st.exprs
+                        .get(&GvnKey::ArrayLen(arr_v))
+                        .is_some_and(|&len_v| {
+                            st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true)
+                                || st.min_u.get(&len_v).is_some_and(|&min_len| {
+                                    st.const32[idx_v.0 as usize]
+                                        .is_some_and(|c| (c as u32) < min_len)
+                                        || st.non_wrap_bound[idx_v.0 as usize]
+                                            .is_some_and(|b| b < u64::from(min_len))
+                                })
+                        })
+                        || matches!(
+                            st.def_op[arr_v.0 as usize],
+                            Some(Op::ArrayNewFixed { elems, .. })
+                                if st.const32[idx_v.0 as usize]
+                                    .is_some_and(|c| (c as u32) < elems.len)
+                                    || st.non_wrap_bound[idx_v.0 as usize]
+                                        .is_some_and(|b| b < u64::from(elems.len))
+                        );
                 if proven_in_bounds {
                     *checked = true;
                     *ir_mutated = true;
@@ -1246,8 +1370,12 @@ pub(super) fn process_mem_gc_inst(
                 st.tbl_epoch = st.tbl_epoch.wrapping_add(1);
             }
             if uses_gc {
-                st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
-                st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                if st.effects.writes_gc[f] {
+                    st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
+                }
+                if st.effects.allocs_gc[f] {
+                    st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                }
             }
             if let Some(res) = inst.res {
                 st.def_op[res.0 as usize] = Some(inst.op);
@@ -1311,8 +1439,12 @@ pub(super) fn invalidate_catching_call_term(term_snap: Term, uses_gc: bool, st: 
                 st.tbl_epoch = st.tbl_epoch.wrapping_add(1);
             }
             if uses_gc {
-                st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
-                st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                if st.effects.writes_gc[f] {
+                    st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
+                }
+                if st.effects.allocs_gc[f] {
+                    st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                }
             }
         }
         Term::CallIndirectCatch { .. } => {

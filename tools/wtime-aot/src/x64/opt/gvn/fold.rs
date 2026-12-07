@@ -1,6 +1,6 @@
 //! Constant folding, algebraic simplification, schoolbook `mul_hi_u` recognition, and branch folding.
 
-use super::state::GvnState;
+use super::state::{GcExactType, GvnState};
 use crate::x64::ir::{
     CmpBranchKind, CmpOp, Inst, IntBinOp, LoadKind, Op, SimdLaneKind, SimdSplatKind, Term, Val,
 };
@@ -859,7 +859,9 @@ pub(super) fn fold_pure_inst(
             if let Some(ca) = st.get_const64(a) {
                 inst.op = Op::ConstI32(i32::from(fold_i64_cmp_const(cop, ca, i64::from(imm))));
                 *ir_mutated = true;
-            } else if let Some(bval) = fold_taut_i64_cmp_imm(cop, i64::from(imm)) {
+            } else if let Some(bval) = fold_taut_i64_cmp_imm(cop, i64::from(imm))
+                .or_else(|| fold_i64_cmp_zero_fact(st, cop, a, i64::from(imm)))
+            {
                 inst.op = Op::ConstI32(i32::from(bval));
                 *ir_mutated = true;
             }
@@ -885,7 +887,9 @@ pub(super) fn fold_pure_inst(
                     cb_opt
                 };
                 if let Some(cb) = eff_cb {
-                    if let Some(bval) = fold_taut_i64_cmp_imm(cop, cb) {
+                    if let Some(bval) = fold_taut_i64_cmp_imm(cop, cb)
+                        .or_else(|| fold_i64_cmp_zero_fact(st, cop, a, cb))
+                    {
                         inst.op = Op::ConstI32(i32::from(bval));
                         *ir_mutated = true;
                     } else if let Ok(imm32) = i32::try_from(cb) {
@@ -927,7 +931,8 @@ pub(super) fn fold_pure_inst(
                     .map(|(ca, cb)| fold_i64_cmp_const(cop, ca, cb)),
                 CmpBranchKind::I64Imm(cop, imm) => st
                     .get_const64(a)
-                    .map(|ca| fold_i64_cmp_const(cop, ca, i64::from(imm))),
+                    .map(|ca| fold_i64_cmp_const(cop, ca, i64::from(imm)))
+                    .or_else(|| fold_i64_cmp_zero_fact(st, cop, a, i64::from(imm))),
                 _ => None,
             };
             if let Some(take_tv) = known {
@@ -1054,6 +1059,40 @@ pub(super) fn fold_pure_inst(
                 }
             }
         }
+        Op::RefEq(a, b) => {
+            if a == b {
+                inst.op = Op::ConstI32(1);
+                *ir_mutated = true;
+            } else {
+                let ea = st.gc_exact_types[a.0 as usize];
+                let eb = st.gc_exact_types[b.0 as usize];
+                let known = match (ea, eb) {
+                    (Some(GcExactType::Null), Some(GcExactType::Null)) => Some(1),
+                    (
+                        Some(GcExactType::Null),
+                        Some(GcExactType::I31 | GcExactType::Concrete(_)),
+                    )
+                    | (
+                        Some(GcExactType::I31 | GcExactType::Concrete(_)),
+                        Some(GcExactType::Null),
+                    ) => Some(0),
+                    (Some(GcExactType::Null), _) if st.non_zero[b.0 as usize] => Some(0),
+                    (_, Some(GcExactType::Null)) if st.non_zero[a.0 as usize] => Some(0),
+                    (Some(GcExactType::I31), Some(GcExactType::Concrete(_)))
+                    | (Some(GcExactType::Concrete(_)), Some(GcExactType::I31)) => Some(0),
+                    (Some(GcExactType::Concrete(c1)), Some(GcExactType::Concrete(c2)))
+                        if c1 != c2 =>
+                    {
+                        Some(0)
+                    }
+                    _ => None,
+                };
+                if let Some(c) = known {
+                    inst.op = Op::ConstI32(c);
+                    *ir_mutated = true;
+                }
+            }
+        }
         _ => {}
     }
 
@@ -1123,17 +1162,23 @@ pub(super) fn fold_branch_term(term: &mut Term, st: &GvnState<'_>) -> bool {
                     .or_else(|| (a == b).then(|| fold_taut_cmp_same(cop)))
                     .or_else(|| st.eval_rel_u(cop, a, b))
                     .or_else(|| {
-                        st.get_const64(b)
-                            .and_then(|cb| fold_taut_i64_cmp_imm(cop, cb))
+                        st.get_const64(b).and_then(|cb| {
+                            fold_taut_i64_cmp_imm(cop, cb)
+                                .or_else(|| fold_i64_cmp_zero_fact(st, cop, a, cb))
+                        })
                     })
                     .or_else(|| {
-                        st.get_const64(a)
-                            .and_then(|ca| fold_taut_i64_cmp_imm(cop.swap(), ca))
+                        st.get_const64(a).and_then(|ca| {
+                            let sc = cop.swap();
+                            fold_taut_i64_cmp_imm(sc, ca)
+                                .or_else(|| fold_i64_cmp_zero_fact(st, sc, b, ca))
+                        })
                     }),
                 CmpBranchKind::I64Imm(cop, imm) => st
                     .get_const64(a)
                     .map(|ca| fold_i64_cmp_const(cop, ca, i64::from(imm)))
-                    .or_else(|| fold_taut_i64_cmp_imm(cop, i64::from(imm))),
+                    .or_else(|| fold_taut_i64_cmp_imm(cop, i64::from(imm)))
+                    .or_else(|| fold_i64_cmp_zero_fact(st, cop, a, i64::from(imm))),
                 _ => None,
             };
             if let Some(take_then) = known {
@@ -1155,6 +1200,27 @@ pub(super) fn fold_branch_term(term: &mut Term, st: &GvnState<'_>) -> bool {
     }
 
     folded
+}
+
+#[inline]
+fn fold_i64_cmp_zero_fact(st: &GvnState<'_>, op: CmpOp, a: Val, imm: i64) -> Option<bool> {
+    if st.gc_exact_types[a.0 as usize] == Some(GcExactType::Null) {
+        return Some(fold_i64_cmp_const(op, 0, imm));
+    }
+    if imm == 0
+        && (st.non_zero[a.0 as usize]
+            || matches!(
+                st.gc_exact_types[a.0 as usize],
+                Some(GcExactType::I31 | GcExactType::Concrete(_))
+            ))
+    {
+        return match op {
+            CmpOp::Eq | CmpOp::LeU => Some(false),
+            CmpOp::Ne | CmpOp::GtU => Some(true),
+            _ => None,
+        };
+    }
+    None
 }
 
 #[inline]
