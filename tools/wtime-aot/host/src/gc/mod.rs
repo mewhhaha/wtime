@@ -199,6 +199,10 @@ pub(crate) struct GcHeap {
     /// Currently committed RW prefix bytes (4 KiB-aligned) of `OLD_A` and `OLD_B`.
     pub(crate) old_a_commit: usize,
     pub(crate) old_b_commit: usize,
+    /// Page-aligned prefix of `OLD_A` currently backed by a `MAP_PRIVATE` CoW snapshot `memfd`.
+    /// Any reclamation or shrink overlapping `[0 .. old_a_cow_bytes)` replaces those pages with
+    /// anonymous memory instead of `MADV_DONTNEED` so stale snapshot bytes are never resurrected.
+    pub(crate) old_a_cow_bytes: usize,
     /// High-water 4 KiB-aligned dirty byte offset relative to `old_space_start(is_b)` that may
     /// hold non-zero bytes from prior cycles; pages at/beyond this offset are OS-zeroed.
     pub(crate) old_a_dirty: usize,

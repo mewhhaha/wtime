@@ -2194,6 +2194,8 @@ fn flush_sweep_free_run(
     old_free_lists: &mut OldFreeLists,
     card_first_obj: &mut Vec<u16>,
     old_space_start: usize,
+    old_is_b: bool,
+    old_a_cow_bytes: &mut usize,
     host_page: usize,
     free_run_start: u64,
     free_run_bytes: u64,
@@ -2210,8 +2212,11 @@ fn flush_sweep_free_run(
         let p_end = ((free_run_start + free_run_bytes) as usize) & !(host_page - 1);
         if p_end > p_start {
             unsafe {
-                crate::memory::reset_private_pages(
-                    p_start as *mut std::ffi::c_void,
+                crate::gc::GcHeap::discard_old_pages_raw(
+                    old_space_start,
+                    old_a_cow_bytes,
+                    old_is_b,
+                    p_start,
                     p_end - p_start,
                 );
             }
@@ -2287,6 +2292,8 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                     &mut old_free_lists,
                     &mut card_first_obj,
                     old_space_start,
+                    old_is_b,
+                    &mut store.gc.old_a_cow_bytes,
                     host_page,
                     free_run_start,
                     free_run_bytes,
@@ -2328,6 +2335,8 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                 &mut old_free_lists,
                 &mut card_first_obj,
                 old_space_start,
+                old_is_b,
+                &mut store.gc.old_a_cow_bytes,
                 host_page,
                 free_run_start,
                 free_run_bytes,
@@ -2390,6 +2399,8 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                 &mut old_free_lists,
                 &mut card_first_obj,
                 old_space_start,
+                old_is_b,
+                &mut store.gc.old_a_cow_bytes,
                 host_page,
                 free_run_start,
                 free_run_bytes,
@@ -2429,8 +2440,9 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
     let used_aligned = page_extent((final_end as usize) - old_space_start);
     if active_commit > used_aligned && active_commit - used_aligned >= 64 * 1024 {
         unsafe {
-            crate::memory::reset_private_pages(
-                (old_space_start + used_aligned) as *mut std::ffi::c_void,
+            store.gc.discard_old_pages(
+                old_is_b,
+                old_space_start + used_aligned,
                 active_commit - used_aligned,
             );
         }
@@ -3439,10 +3451,9 @@ unsafe fn collect_major_mark_sweep_inner(
                     let p_end = ((free_run_start + free_run_bytes) as usize) & !(host_page - 1);
                     if p_end > p_start {
                         unsafe {
-                            crate::memory::reset_private_pages(
-                                p_start as *mut std::ffi::c_void,
-                                p_end - p_start,
-                            );
+                            store
+                                .gc
+                                .discard_old_pages(old_is_b, p_start, p_end - p_start);
                         }
                     }
                 }
@@ -3498,8 +3509,9 @@ unsafe fn collect_major_mark_sweep_inner(
     let used_aligned = page_extent((last_live_end as usize) - old_space_start);
     if active_commit > used_aligned && (reclaim_old || active_commit - used_aligned >= 64 * 1024) {
         unsafe {
-            crate::memory::reset_private_pages(
-                (old_space_start + used_aligned) as *mut std::ffi::c_void,
+            store.gc.discard_old_pages(
+                old_is_b,
+                old_space_start + used_aligned,
                 active_commit - used_aligned,
             );
         }

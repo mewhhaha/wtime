@@ -270,6 +270,7 @@ impl GcHeap {
             heap_cap,
             old_a_commit: 0,
             old_b_commit: 0,
+            old_a_cow_bytes: 0,
             old_a_dirty: 0,
             old_b_dirty: 0,
             old_free_lists: OldFreeLists::new(),
@@ -613,6 +614,141 @@ impl GcHeap {
         true
     }
 
+    /// Maps a `MAP_PRIVATE` copy-on-write snapshot prefix from `fd` into `[OLD_A .. +cow_vma_bytes)`.
+    ///
+    /// Caller must ensure `cow_vma_bytes` is page-aligned, nonzero, and `<= self.old_a_commit`.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn map_old_a_cow_prefix(&mut self, fd: i32, cow_vma_bytes: usize) -> bool {
+        debug_assert!(cow_vma_bytes > 0 && cow_vma_bytes <= self.old_a_commit);
+        let space_start = self.old_space_start(false);
+        let mapped = unsafe {
+            libc::mmap(
+                space_start as *mut libc::c_void,
+                cow_vma_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return false;
+        }
+        let prev_cow = self.old_a_cow_bytes;
+        if prev_cow > cow_vma_bytes {
+            let tail_ptr = (space_start + cow_vma_bytes) as *mut libc::c_void;
+            let tail_len = prev_cow - cow_vma_bytes;
+            let replaced = unsafe {
+                libc::mmap(
+                    tail_ptr,
+                    tail_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if replaced == libc::MAP_FAILED {
+                unsafe {
+                    std::ptr::write_bytes(tail_ptr.cast::<u8>(), 0, tail_len);
+                }
+                self.old_a_cow_bytes = prev_cow;
+                return true;
+            }
+        }
+        self.old_a_cow_bytes = cow_vma_bytes;
+        true
+    }
+
+    /// Replaces any active `OLD_A` CoW `memfd` prefix with clean zero-on-demand anonymous RW pages.
+    pub(crate) unsafe fn detach_old_a_cow_prefix(&mut self) {
+        if self.old_a_cow_bytes == 0 {
+            return;
+        }
+        let len = self.old_a_cow_bytes;
+        let space_start = self.old_space_start(false);
+        #[cfg(target_os = "linux")]
+        {
+            let replaced = unsafe {
+                libc::mmap(
+                    space_start as *mut libc::c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if replaced != libc::MAP_FAILED {
+                self.old_a_cow_bytes = 0;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (space_start, len);
+            self.old_a_cow_bytes = 0;
+        }
+    }
+
+    /// Releases physical pages for `[addr .. addr + len)` inside Old Space `is_b`, replacing any
+    /// CoW `memfd` overlap with clean anonymous RW pages so `MADV_DONTNEED` cannot revert them to
+    /// snapshot contents.
+    pub(crate) unsafe fn discard_old_pages(&mut self, is_b: bool, addr: usize, len: usize) {
+        let space_start = self.old_space_start(is_b);
+        unsafe {
+            Self::discard_old_pages_raw(space_start, &mut self.old_a_cow_bytes, is_b, addr, len);
+        }
+    }
+
+    pub(crate) unsafe fn discard_old_pages_raw(
+        old_space_start: usize,
+        old_a_cow_bytes: &mut usize,
+        is_b: bool,
+        addr: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if !is_b && *old_a_cow_bytes > 0 {
+            let cow_end = old_space_start + *old_a_cow_bytes;
+            if addr < cow_end {
+                let overlap_end = (addr + len).min(cow_end);
+                let overlap_len = overlap_end - addr;
+                let replaced = unsafe {
+                    libc::mmap(
+                        addr as *mut libc::c_void,
+                        overlap_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE
+                            | libc::MAP_ANONYMOUS
+                            | libc::MAP_NORESERVE
+                            | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                if replaced != libc::MAP_FAILED && overlap_end == cow_end {
+                    *old_a_cow_bytes = addr - old_space_start;
+                }
+                if addr + len > cow_end {
+                    unsafe {
+                        crate::memory::reset_private_pages(
+                            cow_end as *mut std::ffi::c_void,
+                            addr + len - cow_end,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        let _ = (old_space_start, old_a_cow_bytes, is_b);
+        unsafe {
+            crate::memory::reset_private_pages(addr as *mut std::ffi::c_void, len);
+        }
+    }
+
     /// Reclaims pages above `keep_commit` (or all pages if `keep_commit == 0`) from Old Space `is_b`
     /// and its card table by discarding and protecting/decommitting their pages.
     pub(crate) fn shrink_old_space(&mut self, is_b: bool, keep_commit: usize) {
@@ -624,16 +760,42 @@ impl GcHeap {
             } else {
                 self.interrupt.set_region(space_start, keep_commit);
             }
-            let tail_ptr = (space_start + keep_commit) as *mut std::ffi::c_void;
-            let tail_len = cur_commit - keep_commit;
-            #[cfg(unix)]
-            unsafe {
-                crate::memory::reset_private_pages(tail_ptr, tail_len);
-                let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+            let mut anon_tail_start = keep_commit;
+            #[cfg(target_os = "linux")]
+            if !is_b && self.old_a_cow_bytes > keep_commit {
+                let cow_drop_end = self.old_a_cow_bytes.min(cur_commit);
+                let cow_drop_len = cow_drop_end - keep_commit;
+                let cow_ptr = (space_start + keep_commit) as *mut libc::c_void;
+                let replaced = unsafe {
+                    libc::mmap(
+                        cow_ptr,
+                        cow_drop_len,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE
+                            | libc::MAP_ANONYMOUS
+                            | libc::MAP_NORESERVE
+                            | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                if replaced != libc::MAP_FAILED {
+                    self.old_a_cow_bytes = keep_commit;
+                    anon_tail_start = cow_drop_end;
+                }
             }
-            #[cfg(windows)]
-            unsafe {
-                let _ = crate::os_windows::decommit_pages(tail_ptr, tail_len);
+            if cur_commit > anon_tail_start {
+                let tail_ptr = (space_start + anon_tail_start) as *mut std::ffi::c_void;
+                let tail_len = cur_commit - anon_tail_start;
+                #[cfg(unix)]
+                unsafe {
+                    crate::memory::reset_private_pages(tail_ptr, tail_len);
+                    let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    let _ = crate::os_windows::decommit_pages(tail_ptr, tail_len);
+                }
             }
             *self.old_commit_mut(is_b) = keep_commit;
             let dirty = self.old_dirty_mut(is_b);
@@ -723,8 +885,9 @@ impl GcHeap {
         let used_aligned = page_extent((self.old_alloc_ptr as usize).saturating_sub(active_start));
         if active_commit > used_aligned {
             unsafe {
-                crate::memory::reset_private_pages(
-                    (active_start + used_aligned) as *mut std::ffi::c_void,
+                self.discard_old_pages(
+                    active_is_b,
+                    active_start + used_aligned,
                     active_commit - used_aligned,
                 );
             }

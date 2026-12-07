@@ -10,6 +10,10 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use sha2::{Digest, Sha256};
@@ -190,6 +194,110 @@ struct SnapshotContSlot {
     start: Option<SnapshotContStart>,
 }
 
+#[cfg(target_os = "linux")]
+const MIN_COW_SNAPSHOT_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_COW_SNAPSHOT_FDS: usize = 64;
+#[cfg(target_os = "linux")]
+static ACTIVE_COW_SNAPSHOT_FDS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+struct CowHeapBacking {
+    fd: std::os::fd::OwnedFd,
+    vma_bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CowHeapBacking {
+    fn drop(&mut self) {
+        ACTIVE_COW_SNAPSHOT_FDS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CowHeapBacking {
+    fn create(heap_bytes: &[u8], vma_bytes: usize) -> Option<Arc<Self>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let page = crate::memory::host_page_size();
+        if vma_bytes < MIN_COW_SNAPSHOT_BYTES
+            || !vma_bytes.is_multiple_of(page)
+            || vma_bytes <= crate::gc::SPACE_START_PAD
+            || vma_bytes - crate::gc::SPACE_START_PAD > heap_bytes.len()
+        {
+            return None;
+        }
+        // Bound global file descriptor usage so workloads retaining thousands of
+        // snapshots gracefully fall back to normal memcpy without hitting NOFILE.
+        let mut cur = ACTIVE_COW_SNAPSHOT_FDS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_COW_SNAPSHOT_FDS {
+                return None;
+            }
+            match ACTIVE_COW_SNAPSHOT_FDS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+
+        let name = c"wtime-gc-cow";
+        let raw_fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if raw_fd < 0 {
+            ACTIVE_COW_SNAPSHOT_FDS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let backing = Arc::new(Self { fd, vma_bytes });
+
+        if unsafe { libc::ftruncate(backing.fd.as_raw_fd(), vma_bytes as libc::off_t) } != 0 {
+            return None;
+        }
+        let write_all = |mut data: &[u8]| -> bool {
+            while !data.is_empty() {
+                let n = unsafe {
+                    libc::write(
+                        backing.fd.as_raw_fd(),
+                        data.as_ptr().cast::<libc::c_void>(),
+                        data.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return false;
+                }
+                if n == 0 {
+                    return false;
+                }
+                data = &data[n as usize..];
+            }
+            true
+        };
+        let pad = [0u8; crate::gc::SPACE_START_PAD];
+        let heap_prefix_len = vma_bytes - crate::gc::SPACE_START_PAD;
+        if !write_all(&pad) || !write_all(&heap_bytes[..heap_prefix_len]) {
+            return None;
+        }
+        unsafe {
+            let _ = libc::fcntl(
+                backing.fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL,
+            );
+        }
+        Some(backing)
+    }
+}
+
 /// Shareable, immutable post-bootstrap snapshot of a `Store`'s compacted GC heap,
 /// module globals, linear memories, tables, passive element buffers, weak/ephemeron state,
 /// and unstarted stack-switching continuations.
@@ -220,6 +328,8 @@ pub struct StoreSnapshot {
     extra_roots: Vec<SnapshotRootWord>,
     cont_slots: Vec<SnapshotContSlot>,
     cont_free: Vec<u32>,
+    #[cfg(target_os = "linux")]
+    cow_backing: OnceLock<Option<Arc<CowHeapBacking>>>,
 }
 
 /// An initialized instance chain and its snapshot roots, all bound to one new Store.
@@ -278,6 +388,40 @@ impl StoreSnapshot {
     /// Returns the compacted GC heap size in bytes captured in this snapshot.
     pub fn heap_bytes_len(&self) -> usize {
         self.heap_bytes.len()
+    }
+
+    /// Returns the page-aligned `OLD_A` prefix length (including `SPACE_START_PAD`)
+    /// containing exclusively relocation-free GC objects eligible for `MAP_PRIVATE` CoW sharing.
+    pub fn cow_prefix_bytes(&self) -> usize {
+        let live_bytes = self.heap_bytes.len();
+        if live_bytes == 0 {
+            return 0;
+        }
+        let first_gc = self
+            .gc_ref_offsets
+            .iter()
+            .copied()
+            .min()
+            .map_or(live_bytes, |o| o as usize);
+        let first_fn = self
+            .func_ref_patches
+            .iter()
+            .map(|&(o, _)| o as usize)
+            .min()
+            .unwrap_or(live_bytes);
+        let first_reloc = first_gc.min(first_fn).min(live_bytes);
+        let page = crate::memory::host_page_size();
+        (crate::gc::SPACE_START_PAD + first_reloc) & !(page - 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cow_backing(&self) -> Option<&Arc<CowHeapBacking>> {
+        self.cow_backing
+            .get_or_init(|| {
+                let vma_bytes = self.cow_prefix_bytes();
+                CowHeapBacking::create(&self.heap_bytes, vma_bytes)
+            })
+            .as_ref()
     }
 
     /// Returns the number of Wasm module instances captured in this snapshot.
@@ -739,6 +883,8 @@ impl StoreSnapshot {
             extra_roots,
             cont_slots,
             cont_free,
+            #[cfg(target_os = "linux")]
+            cow_backing: OnceLock::new(),
         };
         snap.validate_internal_invariants()?;
         Ok(snap)
@@ -1618,11 +1764,23 @@ where
     let classifier = FuncRefClassifier::from_store(store);
 
     // 2. Scan the compacted Old Space heap once to precompute flat GC pointer and FuncRef patch lists.
+    struct CapturedObject {
+        old_off: u32,
+        size: u32,
+        gc_start: u32,
+        gc_end: u32,
+        fn_start: u32,
+        fn_end: u32,
+    }
+    let mut captured_objects: Vec<CapturedObject> = Vec::new();
     let mut gc_ref_offsets: Vec<u32> = Vec::new();
     let mut func_ref_patches: Vec<(u32, FuncRefTarget)> = Vec::new();
     let mut any_contref_seen = store.conts.has_live_continuations();
     let mut cur = old_base;
     while cur < old_end {
+        let obj_start = cur;
+        let gc_start = gc_ref_offsets.len() as u32;
+        let fn_start = func_ref_patches.len() as u32;
         let hdr = unsafe { *(cur as *const u64) };
         let kind = (hdr as u32) & 6;
         match kind {
@@ -1756,6 +1914,14 @@ where
                 )));
             }
         }
+        captured_objects.push(CapturedObject {
+            old_off: (obj_start - old_base) as u32,
+            size: (cur - obj_start) as u32,
+            gc_start,
+            gc_end: gc_ref_offsets.len() as u32,
+            fn_start,
+            fn_end: func_ref_patches.len() as u32,
+        });
     }
 
     // 3. Capture per-instance `ctx_buf` tail (defined globals + data_dropped + elem_dropped) and `elem_buf`.
@@ -2169,7 +2335,7 @@ where
         (Vec::new(), Vec::new())
     };
 
-    let snap = StoreSnapshot {
+    let mut snap = StoreSnapshot {
         source_old_base: old_base,
         source_engine_id: Some(store.engine.inner.id),
         from_wire: false,
@@ -2195,7 +2361,165 @@ where
         extra_roots: captured_roots,
         cont_slots,
         cont_free,
+        #[cfg(target_os = "linux")]
+        cow_backing: OnceLock::new(),
     };
+    // Segregate relocation-free leaf objects (primitive arrays, UTF-16 string buffers,
+    // pointer-free structs) into a dense prefix `[0 .. leaf_bytes)` so Linux snapshot restores
+    // can `MAP_PRIVATE` CoW-map full pages from a shared `memfd` with zero relocations.
+    let leaf_bytes: usize = captured_objects
+        .iter()
+        .filter(|o| o.gc_end == o.gc_start && o.fn_end == o.fn_start)
+        .map(|o| o.size as usize)
+        .sum();
+    let host_page = crate::memory::host_page_size();
+    if leaf_bytes > 0
+        && leaf_bytes < live_bytes
+        && crate::gc::SPACE_START_PAD + leaf_bytes >= host_page
+    {
+        let mut old_to_new = vec![u32::MAX; live_bytes >> 3];
+        let mut leaf_cursor = 0u32;
+        let mut ptr_cursor = leaf_bytes as u32;
+        for obj in &captured_objects {
+            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
+            let new_off = if !has_reloc {
+                let off = leaf_cursor;
+                leaf_cursor += obj.size;
+                off
+            } else {
+                let off = ptr_cursor;
+                ptr_cursor += obj.size;
+                off
+            };
+            old_to_new[(obj.old_off >> 3) as usize] = new_off;
+        }
+        debug_assert_eq!(leaf_cursor as usize, leaf_bytes);
+        debug_assert_eq!(ptr_cursor as usize, live_bytes);
+
+        let remap_off = |off: u64| -> u64 {
+            let mapped = old_to_new[(off as usize) >> 3];
+            debug_assert_ne!(mapped, u32::MAX, "snapshot remap missed offset {off:#x}");
+            u64::from(mapped)
+        };
+        let remap_addr = |addr: u64| -> u64 {
+            debug_assert!(addr >= old_base && addr < old_end);
+            old_base + remap_off(addr - old_base)
+        };
+
+        let mut new_heap = vec![0u8; live_bytes];
+        let mut new_card_first_obj = Vec::with_capacity(snap.old_card_first_obj.len());
+        let mut new_gc_ref_offsets = Vec::with_capacity(snap.gc_ref_offsets.len());
+        let mut new_func_ref_patches = Vec::with_capacity(snap.func_ref_patches.len());
+
+        for obj in &captured_objects {
+            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
+            if has_reloc {
+                continue;
+            }
+            let src = obj.old_off as usize;
+            let dst = old_to_new[(obj.old_off >> 3) as usize] as usize;
+            let sz = obj.size as usize;
+            new_heap[dst..dst + sz].copy_from_slice(&snap.heap_bytes[src..src + sz]);
+            crate::gc::record_card_first_obj_min(
+                &mut new_card_first_obj,
+                0,
+                (crate::gc::SPACE_START_PAD + dst) as u64,
+            );
+        }
+        for obj in &captured_objects {
+            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
+            if !has_reloc {
+                continue;
+            }
+            let src = obj.old_off as usize;
+            let dst = old_to_new[(obj.old_off >> 3) as usize] as usize;
+            let sz = obj.size as usize;
+            new_heap[dst..dst + sz].copy_from_slice(&snap.heap_bytes[src..src + sz]);
+            crate::gc::record_card_first_obj_min(
+                &mut new_card_first_obj,
+                0,
+                (crate::gc::SPACE_START_PAD + dst) as u64,
+            );
+            for &old_slot_off in &snap.gc_ref_offsets[obj.gc_start as usize..obj.gc_end as usize] {
+                let rel = (old_slot_off - obj.old_off) as usize;
+                let new_slot_off = dst + rel;
+                let old_ptr = read_word(&new_heap, new_slot_off);
+                let new_ptr = remap_addr(old_ptr);
+                new_heap[new_slot_off..new_slot_off + 8].copy_from_slice(&new_ptr.to_le_bytes());
+                new_gc_ref_offsets.push(new_slot_off as u32);
+            }
+            for &(old_slot_off, target) in
+                &snap.func_ref_patches[obj.fn_start as usize..obj.fn_end as usize]
+            {
+                let rel = (old_slot_off - obj.old_off) as usize;
+                let new_slot_off = dst + rel;
+                new_func_ref_patches.push((new_slot_off as u32, target));
+            }
+        }
+
+        for inst in &mut snap.instances {
+            for &g_off in &inst.gc_global_offs {
+                let tail_off = (g_off as usize) - CTX_HEADER_BYTES;
+                let old_ptr = read_word(&inst.ctx_tail, tail_off);
+                let new_ptr = remap_addr(old_ptr);
+                inst.ctx_tail[tail_off..tail_off + 8].copy_from_slice(&new_ptr.to_le_bytes());
+            }
+            for &e_off in &inst.elem_gc_offs {
+                let off = e_off as usize;
+                let old_ptr = read_word(&inst.elem_bytes, off);
+                let new_ptr = remap_addr(old_ptr);
+                inst.elem_bytes[off..off + 8].copy_from_slice(&new_ptr.to_le_bytes());
+            }
+        }
+        for tbl in &mut snap.tables {
+            for &idx in &tbl.traced_gc_indices {
+                let w = tbl.traced_words[idx as usize];
+                tbl.traced_words[idx as usize] = remap_addr(w);
+            }
+        }
+        for sg in &mut snap.standalone_globals {
+            if sg.is_gc_ptr {
+                sg.words[0] = remap_addr(sg.words[0]);
+            }
+        }
+        for off in &mut snap.weak_tables_offs {
+            *off = remap_off(*off);
+        }
+        for w in &mut snap.weak_refs {
+            if w.live {
+                w.owner_off = remap_off(w.owner_off);
+                w.target_off = remap_off(w.target_off);
+            }
+        }
+        for e in &mut snap.ephemerons {
+            if e.live {
+                e.owner_off = remap_off(e.owner_off);
+                e.key_off = remap_off(e.key_off);
+                if let SnapshotRootWord::HeapOff(ref mut o) = e.value {
+                    *o = remap_off(*o);
+                }
+            }
+        }
+        for root in &mut snap.extra_roots {
+            if let SnapshotRootWord::HeapOff(ref mut o) = *root {
+                *o = remap_off(*o);
+            }
+        }
+        for cs in &mut snap.cont_slots {
+            if let Some(ref mut start) = cs.start {
+                for &wi in &start.bound_gc_indices {
+                    let w = start.bound_words[wi as usize];
+                    start.bound_words[wi as usize] = remap_addr(w);
+                }
+            }
+        }
+
+        snap.heap_bytes = new_heap;
+        snap.old_card_first_obj = new_card_first_obj;
+        snap.gc_ref_offsets = new_gc_ref_offsets;
+        snap.func_ref_patches = new_func_ref_patches;
+    }
+
     snap.validate_internal_invariants()?;
     Ok(snap)
 }
@@ -3103,12 +3427,35 @@ where
         let delta = new_old_base.wrapping_sub(snap.source_old_base);
 
         if live_bytes > 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    snap.heap_bytes.as_ptr(),
-                    new_old_base as *mut u8,
-                    live_bytes,
-                );
+            let mut copied_prefix = 0usize;
+            #[cfg(target_os = "linux")]
+            if let Some(cow) = snap.cow_backing() {
+                use std::os::fd::AsRawFd;
+                let cow_vma_bytes = cow.vma_bytes;
+                let cow_heap_bytes = cow_vma_bytes - crate::gc::SPACE_START_PAD;
+                if cow_vma_bytes <= store.gc.old_a_commit
+                    && cow_heap_bytes <= live_bytes
+                    && header_patches.iter().all(|&(off, _)| off >= cow_heap_bytes)
+                    && unsafe {
+                        store
+                            .gc
+                            .map_old_a_cow_prefix(cow.fd.as_raw_fd(), cow_vma_bytes)
+                    }
+                {
+                    copied_prefix = cow_heap_bytes;
+                }
+            }
+            if copied_prefix == 0 {
+                unsafe { store.gc.detach_old_a_cow_prefix() };
+            }
+            if copied_prefix < live_bytes {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        snap.heap_bytes.as_ptr().add(copied_prefix),
+                        (new_old_base as *mut u8).add(copied_prefix),
+                        live_bytes - copied_prefix,
+                    );
+                }
             }
             // Rebase all GC heap pointers with a tight linear pass (`*slot += delta`).
             if delta != 0 {
@@ -3127,6 +3474,8 @@ where
             for (off, header) in header_patches {
                 unsafe { *((new_old_base + off as u64) as *mut u32) = header };
             }
+        } else {
+            unsafe { store.gc.detach_old_a_cow_prefix() };
         }
 
         // Track any nursery pages touched by `instantiate_module`'s `init_instance_fn`, then reset Nursery.
@@ -3546,4 +3895,226 @@ pub(crate) fn rebind_weak_ref(store: &StoreInner, mut weak: WeakAnyRef) -> WeakA
         .snapshot_weak_generations
         .resolve(weak.slot_idx, weak.generation);
     weak
+}
+
+#[cfg(test)]
+mod cow_tests {
+    use super::*;
+    use crate::{Config, Engine, Linker, Module, Store};
+
+    #[test]
+    fn leaf_partition_and_linux_cow_snapshot_share_pages_isolate_writes_and_survive_gc() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $bytes (array (mut i8)))
+                (type $node (struct (field (mut (ref null $bytes))) (field (mut (ref null $node))) (field (mut i32))))
+                (global $root (mut (ref null $node)) (ref.null $node))
+
+                (func (export "init")
+                    (local $i i32)
+                    (local $arr (ref $bytes))
+                    (local $n (ref $node))
+                    ;; Allocate pointer-bearing structs interleaved with large primitive leaf arrays
+                    ;; so Cheney BFS mixes them and only two-zone partitioning produces a CoW prefix.
+                    (loop $lp
+                        (local.set $arr (array.new $bytes (local.get $i) (i32.const 32768)))
+                        (local.set $n (struct.new $node (local.get $arr) (global.get $root) (local.get $i)))
+                        (global.set $root (local.get $n))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $lp (i32.lt_u (local.get $i) (i32.const 16)))
+                    )
+                )
+
+                (func (export "read_head_byte") (param $idx i32) (result i32)
+                    (array.get_u $bytes
+                        (ref.as_non_null (struct.get $node 0 (ref.as_non_null (global.get $root))))
+                        (local.get $idx))
+                )
+
+                (func (export "write_head_byte") (param $idx i32) (param $val i32)
+                    (array.set $bytes
+                        (ref.as_non_null (struct.get $node 0 (ref.as_non_null (global.get $root))))
+                        (local.get $idx)
+                        (local.get $val))
+                )
+
+                (func (export "checksum") (result i32)
+                    (local $cur (ref null $node))
+                    (local $sum i32)
+                    (local.set $cur (global.get $root))
+                    (block $done
+                        (loop $lp
+                            (br_if $done (ref.is_null (local.get $cur)))
+                            (local.set $sum
+                                (i32.add
+                                    (local.get $sum)
+                                    (array.get_u $bytes
+                                        (ref.as_non_null (struct.get $node 0 (ref.as_non_null (local.get $cur))))
+                                        (i32.const 12345))))
+                            (local.set $cur (struct.get $node 1 (ref.as_non_null (local.get $cur))))
+                            (br $lp)
+                        )
+                    )
+                    (local.get $sum)
+                )
+
+                (func (export "drop_head_bytes")
+                    (struct.set $node 0 (ref.as_non_null (global.get $root)) (ref.null $bytes))
+                )
+            )"#,
+        )
+        .expect("parse wat");
+
+        let mut cfg = Config::new();
+        cfg.gc_heap_initial_size(128 * 1024);
+        let engine = Engine::new(&cfg).expect("engine");
+        let module = Module::new(&engine, &wasm).expect("module");
+        let linker: Linker<()> = Linker::new(&engine);
+        let pre = linker.instantiate_pre(&module).expect("pre");
+
+        let mut src_store = Store::new(&engine, ());
+        let src_inst = pre.instantiate(&mut src_store).expect("inst");
+        src_inst
+            .get_typed_func::<(), ()>(&mut src_store, "init")
+            .unwrap()
+            .call(&mut src_store, ())
+            .unwrap();
+        let expected_sum = src_inst
+            .get_typed_func::<(), i32>(&mut src_store, "checksum")
+            .unwrap()
+            .call(&mut src_store, ())
+            .unwrap();
+        assert_eq!(expected_sum, (0..16).sum::<i32>());
+
+        let snap = src_store
+            .capture_snapshot::<crate::Rooted<EqRef>>(&[])
+            .expect("capture");
+        // All 16 x 32 KiB leaf byte arrays (512 KiB) must be partitioned ahead of any relocs.
+        assert!(
+            snap.cow_prefix_bytes() >= 512 * 1024,
+            "expected >= 512 KiB CoW leaf prefix, got {}",
+            snap.cow_prefix_bytes()
+        );
+        let cow_heap_end = snap.cow_prefix_bytes() - crate::gc::SPACE_START_PAD;
+        assert!(
+            snap.gc_ref_offsets
+                .iter()
+                .all(|&off| (off as usize) >= cow_heap_end),
+            "no GC relocation may fall inside the CoW leaf prefix"
+        );
+        assert!(
+            snap.func_ref_patches
+                .iter()
+                .all(|&(off, _)| (off as usize) >= cow_heap_end),
+            "no FuncRef relocation may fall inside the CoW leaf prefix"
+        );
+
+        // Wire round-trip must preserve the partitioned layout and CoW eligibility.
+        let wire = snap.to_bytes();
+        let decoded = StoreSnapshot::from_bytes(&wire).expect("from_bytes");
+        assert_eq!(decoded.cow_prefix_bytes(), snap.cow_prefix_bytes());
+
+        // Restore into 16 independent Stores and read every page so pages are faulted in.
+        let mut stores = Vec::new();
+        for _ in 0..16 {
+            let s = Store::new(&engine, ());
+            let restored =
+                unsafe { snap.instantiate_prepared(s, &pre, None, None, |_, _| unreachable!()) }
+                    .expect("restore");
+            let mut s = restored.store;
+            let inst = restored.first;
+            #[cfg(target_os = "linux")]
+            assert_eq!(s.inner.gc.old_a_cow_bytes, snap.cow_prefix_bytes());
+            let sum = inst
+                .get_typed_func::<(), i32>(&mut s, "checksum")
+                .unwrap()
+                .call(&mut s, ())
+                .unwrap();
+            assert_eq!(sum, expected_sum);
+            stores.push((s, inst));
+        }
+
+        // Verify Linux CoW sharing via /proc/self/smaps: total PSS across all 16 CoW VMAs
+        // should be roughly 1x the shared prefix (not 16x).
+        #[cfg(target_os = "linux")]
+        {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
+            let mut total_cow_pss_kib: usize = 0;
+            let mut cow_vmas_found: usize = 0;
+            let bases: HashSet<usize> = stores
+                .iter()
+                .map(|(s, _)| s.inner.gc.old_space_start(false))
+                .collect();
+            let mut in_cow = false;
+            for line in smaps.lines() {
+                if let Some((range, _)) = line.split_once(' ')
+                    && let Some((lo_hex, _)) = range.split_once('-')
+                    && let Ok(lo) = usize::from_str_radix(lo_hex, 16)
+                {
+                    in_cow = bases.contains(&lo);
+                    if in_cow {
+                        cow_vmas_found += 1;
+                    }
+                } else if in_cow
+                    && let Some(rest) = line.strip_prefix("Pss:")
+                    && let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                {
+                    total_cow_pss_kib += kib;
+                }
+            }
+            assert_eq!(cow_vmas_found, 16);
+            let single_kib = snap.cow_prefix_bytes() / 1024;
+            assert!(
+                total_cow_pss_kib <= single_kib * 2,
+                "expected 16 CoW Stores to share ~{single_kib} KiB total PSS, measured {total_cow_pss_kib} KiB"
+            );
+        }
+
+        // CoW write isolation: mutating Store 0's leaf array must not change Store 1.
+        {
+            let (s0, i0) = &mut stores[0];
+            i0.get_typed_func::<(i32, i32), ()>(&mut *s0, "write_head_byte")
+                .unwrap()
+                .call(&mut *s0, (12345, 99))
+                .unwrap();
+            assert_eq!(
+                i0.get_typed_func::<i32, i32>(&mut *s0, "read_head_byte")
+                    .unwrap()
+                    .call(&mut *s0, 12345)
+                    .unwrap(),
+                99
+            );
+        }
+        {
+            let (s1, i1) = &mut stores[1];
+            assert_eq!(
+                i1.get_typed_func::<i32, i32>(&mut *s1, "read_head_byte")
+                    .unwrap()
+                    .call(&mut *s1, 12345)
+                    .unwrap(),
+                15
+            );
+        }
+
+        // Dropping a leaf array inside the CoW prefix + running Major GC + re-restoring decoded wire snapshot.
+        {
+            let (s0, i0) = &mut stores[0];
+            i0.get_typed_func::<(), ()>(&mut *s0, "drop_head_bytes")
+                .unwrap()
+                .call(&mut *s0, ())
+                .unwrap();
+            s0.gc(None).expect("gc");
+            s0.restore_snapshot(&decoded).expect("re-restore decoded");
+            assert_eq!(
+                i0.get_typed_func::<i32, i32>(&mut *s0, "read_head_byte")
+                    .unwrap()
+                    .call(&mut *s0, 12345)
+                    .unwrap(),
+                15
+            );
+        }
+    }
 }
