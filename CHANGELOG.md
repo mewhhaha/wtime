@@ -2,6 +2,92 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.8.0] - 2026-12-07
+
+Sub-100 ns continuation switches and direct `call_async` / `func_wrap_async` /
+fuel-yield bridging through active Wasm continuations, AOT GC mid-end GVN/LICM
+and interprocedural effect analysis (`x64-inc` v50 / `a64-inc` v34), major WASI
+Preview 3 HTTP throughput gains and HTTP/1.1 client connection pooling, expanded
+`wtime-c-api` C99 embedding SDK (snapshots, `.cwasm`, WASI P3, config APIs),
+and full release automation (20 target archives + Homebrew `wtime.rb` +
+multi-arch GHCR images). Core crates (`wtime-types`, `wtime-decode`,
+`wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies.
+
+### Stack Switching & Cooperative Async Bridging (`tools/wtime-aot/host`)
+- **Sub-100 ns continuation round-trips (`cont.rs`, `fiber.rs`)**:
+  - Eliminated per-switch `ContFiber` scratch buffer zero-initialization and
+    large `ResumeMsg`/`FiberExit` moves with in-place ABI word transfer slots,
+    zero-copy `ActivePrompt` descriptors, a 1-entry inline `last_suspend_tag`
+    cache, single-lookup `ContArena::take_if_suspended`, and fast-path
+    `synced_code_ranges` / conditional `MXCSR`/`x87 CW` restores in
+    `wtime_fiber_switch`.
+  - Improves steady-state `resume`/`suspend` round-trip latency from **199.1 ns**
+    to **88.3 ns/round-trip** (~44 ns per context switch, **2.25×** faster) and
+    `N = 5,000` simultaneous pooled fan-out from **45.9 ms** to **42.63 ms**.
+- **Direct `call_async`, `func_wrap_async`, & `fuel_async_yield_interval` through active continuations (`fiber.rs`, `cont.rs`, `instance.rs`)**:
+  - Separated the enclosing `CallAsync` root fiber (`ACTIVE_ASYNC_FIBER`) from
+    the active fiber (`ACTIVE_FIBER`) so Wasm `stack-switching` continuations
+    running beneath `call_async` (including arbitrarily nested `resume` chains,
+    peer `switch` continuations, parked continuations resumed across distinct
+    `call_async` invocations, and `cont.new` wrapping async host imports) can
+    transparently invoke `func_wrap_async` host imports (including WASI Preview 3
+    async host calls and `waitable-set.wait`) and cooperatively yield on
+    `fuel_async_yield_interval`.
+  - Detaches and re-links the full `[ACTIVE_FRAME ..= async_ctrl.root_frame]`
+    chain across every `Poll::Pending`, preserves moving WasmGC root relocation
+    across nested continuation + async stacks, cooperatively unwinds all nested
+    `ContFiber`s and Rust futures on `CallAsync::drop`, guards synchronous host
+    callbacks and cross-`Store` calls from hijacking an enclosing async fiber,
+    avoids holding duplicate `SharedMemoryReadGuards` across `Poll::Pending`,
+    and fixes Windows CET nested `WinOsFiber` return targeting via
+    `get_current_fiber()` + `win_resume_fiber`.
+
+### AOT GC Mid-End Optimizations & Lowering Parity (`tools/wtime-aot`, `tools/wtime-aot/host`)
+- **GC GVN, LICM, interprocedural effects, & tail inlining (`ssa.rs`, `x64/`, `aarch64/`)**:
+  - Added GC read GVN (`struct.get`, `array.get`, `array.len`, `ref.test`,
+    `ref.cast`) and loop-invariant GC hoisting (`GcEffectSummary` /
+    `writes_gc` + `allocs_gc` interprocedural effect propagation across module
+    call graphs, bumping `x64-inc` v49 → v50 and `a64-inc` v33 → v34).
+  - Added intra-module and cross-module `return_call` tail-call inlining,
+    non-null/i31 write-barrier elision across both `--backend x64` and
+    `--backend aarch64`, and AArch64 GC null-check elision parity.
+
+### WASI Preview 3 HTTP Throughput & Client Pooling (`tools/wtime-component`, `tools/wtime-component-host`)
+- **2.7×–4.8× faster WASI Preview 3 HTTP serving (`async_abi.rs`, `instance.rs`, `wasi_p3.rs`, `wasi_http.rs`)**:
+  - Replaced per-byte `Vec<Val>` stream boxing with contiguous byte buffers
+    (`StreamStorage::Bytes`) for `stream<u8>` reads/writes/relays, `Arc`-shared
+    `PreRootPlan` and component ABI tables across pooled instances, switched
+    canonical ABI lookups to `std::ptr::eq`, and fast-pathed HTTP header parsing
+    and host body draining.
+  - Improves WASI P3 `GET /hello` from **2,667 → 7,228 req/s** (`2.71×`) on 1
+    worker and **2,979 → 8,736 req/s** (`2.93×`) on 4 workers, WASI P3
+    4 KiB streaming `POST /echo` + trailers from **1,226 → 5,641 req/s**
+    (`4.60×`) on 1 worker and **1,959 → 9,376 req/s** (`4.79×`) on 4 workers,
+    and WASI P2 `GET /fast` from **5,403 → 9,652 req/s** (`1.79×`) on 1 worker
+    (**12,889 req/s** on 4 workers).
+- **WASI Preview 3 HTTP/1.1 client connection pooling & `request.get-options` (`wasi_p3.rs`)**:
+  - Added HTTP/1.1 Keep-Alive connection pooling (`h1_pool`) with idle socket
+    eviction and automatic idempotent stale-connection retry for
+    `wasi:http/client@0.3.0`, plus `[method]request.get-options`.
+
+### C99 Embedding SDK & Release Automation (`tools/wtime-c-api`, `.github/workflows/release.yml`, `docs/`)
+- **Expanded `wtime-c-api` C99 SDK (`wtime.h`, `src/lib.rs`, `tests/c_smoke.rs`, `README.md`)**:
+  - Added `.cwasm` precompiled bundle serialize/deserialize, `StoreSnapshot`
+    capture/restore FFI, `wtime_run_wasi_p3_command`, engine configuration and
+    WASI network/epoch FFI APIs, end-to-end C99 smoke tests, and full SDK
+    documentation in `tools/wtime-c-api/README.md`.
+- **Release pipeline & documentation (`.github/workflows/release.yml`, `tools/wtime-component-host/README.md`, `docs/`)**:
+  - Wired `wtime-c-api` archives across all 4 release targets (20 checksummed
+    archives total + `SHA256SUMS.txt`), automated Homebrew formula generation
+    (`wtime.rb`) attached to GitHub Releases, and native multi-arch
+    (`linux/amd64` + `linux/arm64`) `ghcr.io/<owner>/wtime-run` container image
+    publishing.
+  - Rewrote `tools/wtime-component-host/README.md` for `wtime-run` / WASI P2 &
+    P3 serving, added `v0.8.0` benchmarks to `docs/benchmarks.md`, and refreshed
+    `README.md`, `docs/development.md`, `docs/release-readiness.md`,
+    `tools/wtime-aot/README.md`, and `tools/wtime-bindgen/README.md`.
+
 ## [0.7.1] - 2026-12-06
 
 Stack-switching runtime optimizations, dedicated continuation fiber stack sizing

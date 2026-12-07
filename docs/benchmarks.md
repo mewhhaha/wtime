@@ -394,7 +394,7 @@ Official WASI `0.3.0` async `wasi:http/handler@0.3.0` (`serve_wasi_p3_http` with
 
 ---
 
-## 3i. Post-`v0.7.1` Benchmarks (Sub-100 ns Continuation Switches & WASI Preview 3 HTTP Throughput)
+## 3i. `v0.8.0` Benchmarks (Sub-100 ns Continuation Switches & WASI Preview 3 HTTP Throughput)
 
 Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.0`), pinned to **4 cores (`taskset -c 0-3`)**.
 
@@ -402,7 +402,7 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 `bench_cont_switch_and_pooled_fanout` (`200,000` `resume`/`suspend` yields across 5 rounds; `N = 5,000` concurrent pooled continuations with `keep_resident = 64 KiB`). Adding compare-and-skip `ldmxcsr` (masking volatile status bits `0..5`) and `fldcw` on x86-64 `wtime_fiber_switch` eliminates serializing FP control-word reloads on the common unchanged-state switch path:
 
-| Workload | Before (`v0.7.1`) | After (`post-v0.7.1`) | Speedup |
+| Workload | Before (`v0.7.1`) | After (`v0.8.0`) | Speedup |
 | --- | ---: | ---: | ---: |
 | Continuation `resume`/`suspend` round-trip (`200,000` yields) | 199.1 ns/rt *(39.82 ms)* | **88.3 ns/rt** *(17.66 ms)* | **2.25×** |
 | `N = 5,000` pooled continuation fan-out (`keep_resident = 64 KiB`) | 45.9 ms | **42.63 ms** | **1.08×** |
@@ -411,7 +411,7 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 `bench_p2_vs_p3_http_server_throughput` (pooled `NativeComponentInstancePre` + `PoolingAllocationConfig`, `8` Keep-Alive clients × `400` GET requests/round and `8` clients × `100` 4 KiB streaming `POST /echo` requests/round, median of 3 rounds, server + clients sharing 4 pinned cores). Eliminating the global `resource_async_registry` mutex, introducing zero-boxing `VecDeque<u8>` `StreamStorage::Bytes`, `Arc`-sharing `NativeComponentInstanceBag` / `NativeComponentFunc` / `ResolvedType` + `PreRootPlan` with `std::ptr::eq` type-check short-circuiting, lazily allocating bodyless trailers futures, and caching per-worker handler metadata lifted **both** P2 and P3 throughput sharply:
 
-| Benchmark | Before (`v0.7.1`) | After (`post-v0.7.1`) | Speedup |
+| Benchmark | Before (`v0.7.1`) | After (`v0.8.0`) | Speedup |
 | --- | ---: | ---: | ---: |
 | Direct no-TCP phases: P2 (`instantiate` + `call`) | `85.3 + 45.9 = 131.3 µs` | **`29.1 + 45.5 = 74.7 µs`** | **1.76×** *(inst 2.93×)* |
 | Direct no-TCP phases: P3 (`instantiate` + `call`) | `154.2 + 71.7 = 225.9 µs` | **`52.5 + 52.7 = 105.3 µs`** | **2.15×** *(inst 2.94×)* |

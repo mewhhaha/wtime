@@ -21,6 +21,12 @@ Standalone tools excluded from the core workspace dependency graph:
 | Tool | Role |
 | --- | --- |
 | [`tools/wtime-aot`](../tools/wtime-aot/README.md) | Opt-in ahead-of-time compiler (`--backend x64`, `--backend aarch64`, `--backend c`, `--backend rust`) |
+| `tools/wtime-aot/host` | In-process native AOT embedding host (`Engine`, `Store`, `Linker`, WasmGC, stack switching, cooperative async fibers, pooling, `.cwasm`, `StoreSnapshot`) |
+| `tools/wtime-wasi` & `tools/wtime-wasi-host` | WASI Preview 1 + `wasi:threads` guest/host implementations |
+| `tools/wtime-component` | `#![forbid(unsafe_code)]`, zero-dep Component Model decoder, validator, WIT parser, & canonical ABI |
+| [`tools/wtime-component-host`](../tools/wtime-component-host/README.md) | Native Component Model & WASI Preview 2 / Preview 3 host + `wtime-run` CLI (HTTP/1.1, TLS 1.3, HTTP/2 `h2`/`h2c`, pooling, `.cwasm`) |
+| [`tools/wtime-bindgen`](../tools/wtime-bindgen/README.md) & `tools/wtime-bindgen-macro` | Zero-dep WIT-to-Rust host/guest bindings CLI & `bindgen!` proc-macro |
+| [`tools/wtime-c-api`](../tools/wtime-c-api/README.md) | Standalone C99 embedding SDK (`libwtime_c_api` + `include/wtime.h`) |
 | [`tools/wtime-goose`](../tools/wtime-goose/README.md) | Goose host & benchmark harness comparing `wtime`, `wtime-aot`, Wasmtime, and V8 |
 
 ---
@@ -86,13 +92,13 @@ WTIME_AOT_REQUIRE_NATIVE_TESTS=1 cargo test --locked --manifest-path tools/wtime
 
 ---
 
-## `v0.1.x` Release Scope & Further Reading
+## Release Scope & Further Reading
 
-- **Supported `v0.1.x` target**: `x86_64-unknown-linux-gnu` (native AArch64 release verification is planned for a follow-up release).
+- **Supported targets & release binaries**: Local strict release-manifest evidence is scoped to `x86_64-unknown-linux-gnu`, while native CI and release archives cover Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows x86-64 — see [Release readiness (`v0.8.0`)](release-readiness.md).
 - **Spec scope**: WebAssembly Core 3.0 plus active Phase 3–5 proposals listed in [architecture/scope.md](architecture/scope.md). Browser/JS embedding APIs are excluded.
 - **Additional docs**:
   - [Embedding guide](embedding.md) and [native examples](../examples/README.md)
   - [Embedding & ownership contract](architecture/api.md)
   - [Semantic invariants](architecture/hard_task_contracts.md) and [dependency policy](architecture/dependencies.md)
-  - [Release readiness](release-readiness.md) and [release manifest](architecture/release-manifest.json)
+  - [Release readiness (`v0.8.0`)](release-readiness.md) and [release manifest](architecture/release-manifest.json)
   - [`wtime-aot` x64 ABI contract](wtime-aot/x64-abi.md)

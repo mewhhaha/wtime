@@ -167,22 +167,21 @@ The CLI builds with the selected backend. For `--backend x64`, an admission
 rejection exits with code `4`. I/O failures, timeouts, and internal errors exit
 with code `1`.
 
-## Not covered
+## Not covered (standalone / single-module `--cdylib` / C / Rust backends)
 
-- **Fuel and in-process cancellation**: compiled artifacts run unmetered; use
-  the safe-Rust core interpreter (`wtime-runtime`) where fuel or in-process
-  cancellation is required, or isolate AOT binaries with OS cgroups and
-  `--time-limit`.
-- **GC and threads/atomics (standalone / `--cdylib` / C / Rust)**: WasmGC and
-  threads/atomics ARE supported for multi-module `StoreCdylib` builds via
-  `wtime-aot-host` on both `--backend x64` and `--backend aarch64`, but remain
-  unsupported in standalone `ET_EXEC`, single-module `--cdylib`, `--backend c`,
-  and `--backend rust` (use `wtime-aot-host` or the core interpreter
-  `wtime-runtime`).
-- **Continuations and custom page sizes**: handled by the core interpreter
-  (`wtime-runtime`), not `wtime-aot` (`exception_handling`, `multi-memory`, and
-  `wide-arithmetic` are supported on both `--backend x64` and
-  `--backend aarch64`).
+- **Fuel, epoch interruption, & in-process cancellation**: supported for
+  multi-module `StoreCdylib` builds via `wtime-aot-host` (`consume_fuel`,
+  `fuel_async_yield_interval`, `epoch_interruption`, `InterruptHandle`);
+  standalone `ET_EXEC` and single-module `--cdylib` artifacts run unmetered
+  (use `wtime-aot-host`, the safe-Rust core interpreter `wtime-runtime`, or OS
+  cgroups + `--time-limit`).
+- **WasmGC, threads/atomics, `stack-switching` continuations, & custom page sizes**:
+  all supported for multi-module `StoreCdylib` builds via `wtime-aot-host` on
+  both `--backend x64` and `--backend aarch64` (including sub-100 ns
+  continuation switches and direct `call_async` / `func_wrap_async` /
+  fuel-yield bridging through active continuations), and remain unsupported
+  only in standalone `ET_EXEC`, single-module `--cdylib`, `--backend c`, and
+  `--backend rust`.
 
 ## Uploaded modules & Threat Model
 
