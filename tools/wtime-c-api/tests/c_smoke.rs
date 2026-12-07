@@ -6,14 +6,20 @@
 //! 2. Core WASI Preview 1 `_start` execution with captured stdout/stderr and exit code.
 //! 3. Component Model WASI Preview 2 command execution with captured stdout and exit code.
 
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use wtime_component_host::{
     COMPONENT_HEADER, CORE_WASM_HEADER, WASI_CLI_EXIT, WASI_CLI_RUN, WASI_CLI_STDOUT,
-    WASI_IO_STREAMS, WASI_P3_CLI_RUN, WASI_P3_CLI_STDOUT,
+    WASI_HTTP_INCOMING_HANDLER, WASI_HTTP_TYPES, WASI_IO_STREAMS, WASI_P3_CLI_RUN,
+    WASI_P3_CLI_STDOUT,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -171,6 +177,344 @@ fn build_core_math_wasm() -> Vec<u8> {
     }
     push_sec(&mut out, 10, &code);
     out
+}
+
+/// Core Wasm module importing `("host", "mul_add"): (i32, i32) -> i32` and
+/// `("host", "fail_fn"): () -> ()` and exporting `run_mul(i32, i32) -> i32` and `run_fail() -> ()`.
+fn build_core_host_import_wasm() -> Vec<u8> {
+    let mut out = CORE_WASM_HEADER.to_vec();
+    let types = encode_vec(&[
+        vec![0x60, 2, 0x7f, 0x7f, 1, 0x7f], // 0: (i32, i32) -> i32
+        vec![0x60, 0, 0],                   // 1: () -> ()
+    ]);
+    push_sec(&mut out, 1, &types);
+
+    let mut imps = Vec::new();
+    for &(name, ty) in &[("mul_add", 0u32), ("fail_fn", 1u32)] {
+        let mut e = Vec::new();
+        push_str(&mut e, "host");
+        push_str(&mut e, name);
+        e.push(0x00);
+        push_u32(&mut e, ty);
+        imps.push(e);
+    }
+    push_sec(&mut out, 2, &encode_vec(&imps));
+    // func 2 = run_mul (type 0), func 3 = run_fail (type 1)
+    push_sec(&mut out, 3, &encode_vec(&[vec![0], vec![1]]));
+
+    let mut exps = Vec::new();
+    for &(name, idx) in &[("run_mul", 2u32), ("run_fail", 3u32)] {
+        let mut e = Vec::new();
+        push_str(&mut e, name);
+        e.push(0x00);
+        push_u32(&mut e, idx);
+        exps.push(e);
+    }
+    push_sec(&mut out, 7, &encode_vec(&exps));
+
+    // run_mul(a, b) => call host.mul_add(a, b)
+    let b_mul = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0b];
+    // run_fail() => call host.fail_fn()
+    let b_fail = vec![0x00, 0x10, 0x01, 0x0b];
+
+    let mut code = Vec::new();
+    push_u32(&mut code, 2);
+    for body in [&b_mul, &b_fail] {
+        push_u32(&mut code, body.len() as u32);
+        code.extend_from_slice(body);
+    }
+    push_sec(&mut out, 10, &code);
+    out
+}
+
+/// Minimal WASI Preview 2 `wasi:http/incoming-handler@0.2.0` component returning HTTP 200 OK
+/// with `body_text`.
+fn build_wasi_p2_http_hello_component(body_text: &str) -> Vec<u8> {
+    // Core module 0: memory (2 pages) + bump cabi_realloc at 4096 + body_text at offset 64.
+    let mut m_mem = CORE_WASM_HEADER.to_vec();
+    push_sec(
+        &mut m_mem,
+        1,
+        &encode_vec(&[vec![0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]]),
+    );
+    push_sec(&mut m_mem, 3, &encode_vec(&[vec![0]]));
+    push_sec(&mut m_mem, 5, &encode_vec(&[vec![0x00, 0x02]]));
+    let mut g0 = vec![0x7f, 0x01, 0x41];
+    push_i32(&mut g0, 4096);
+    g0.push(0x0b);
+    push_sec(&mut m_mem, 6, &encode_vec(&[g0]));
+    let mut m0_exps = Vec::new();
+    for &(name, kind, idx) in &[("memory", 0x02u8, 0u32), ("cabi_realloc", 0x00, 0)] {
+        let mut e = Vec::new();
+        push_str(&mut e, name);
+        e.push(kind);
+        push_u32(&mut e, idx);
+        m0_exps.push(e);
+    }
+    push_sec(&mut m_mem, 7, &encode_vec(&m0_exps));
+    let b_realloc = vec![
+        0x01, 0x01, 0x7f, // local 4: i32
+        0x23, 0x00, // global.get 0
+        0x20, 0x02, 0x41, 0x01, 0x6b, 0x6a, // + (align - 1)
+        0x20, 0x02, 0x41, 0x01, 0x6b, 0x41, 0x7f, 0x73, 0x71, // & !(align - 1)
+        0x22, 0x04, // local.tee 4
+        0x20, 0x03, 0x6a, // + new_size
+        0x24, 0x00, // global.set 0
+        0x20, 0x04, // local.get 4
+        0x0b,
+    ];
+    let mut m0_code = Vec::new();
+    push_u32(&mut m0_code, 1);
+    push_u32(&mut m0_code, b_realloc.len() as u32);
+    m0_code.extend_from_slice(&b_realloc);
+    push_sec(&mut m_mem, 10, &m0_code);
+    let mut m0_data = Vec::new();
+    push_u32(&mut m0_data, 1);
+    m0_data.push(0x00);
+    m0_data.push(0x41);
+    push_i32(&mut m0_data, 64);
+    m0_data.push(0x0b);
+    push_u32(&mut m0_data, body_text.len() as u32);
+    m0_data.extend_from_slice(body_text.as_bytes());
+    push_sec(&mut m_mem, 11, &m0_data);
+
+    // Core module 1: imports memory + 7 WASI HTTP/streams functions, exports handle(req, outparam).
+    let mut m_app = CORE_WASM_HEADER.to_vec();
+    let app_types = encode_vec(&[
+        vec![0x60, 0, 1, 0x7f],                   // 0: () -> i32
+        vec![0x60, 1, 0x7f, 1, 0x7f],             // 1: (i32) -> i32
+        vec![0x60, 2, 0x7f, 0x7f, 0],             // 2: (i32, i32) -> ()
+        vec![0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0], // 3: (4xi32) -> ()
+        vec![
+            0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f, 0,
+        ], // 4: outparam.set
+    ]);
+    push_sec(&mut m_app, 1, &app_types);
+
+    let mut app_imps = Vec::new();
+    let mut mem_imp = Vec::new();
+    push_str(&mut mem_imp, "env");
+    push_str(&mut mem_imp, "memory");
+    mem_imp.extend_from_slice(&[0x02, 0x00, 0x02]);
+    app_imps.push(mem_imp);
+    for &(name, ty) in &[
+        ("fields_new", 0u32),
+        ("resp_new", 1),
+        ("resp_body", 2),
+        ("body_write", 2),
+        ("stream_write", 3),
+        ("body_finish", 3),
+        ("outparam_set", 4),
+    ] {
+        let mut e = Vec::new();
+        push_str(&mut e, "wasi");
+        push_str(&mut e, name);
+        e.push(0x00);
+        push_u32(&mut e, ty);
+        app_imps.push(e);
+    }
+    push_sec(&mut m_app, 2, &encode_vec(&app_imps));
+    push_sec(&mut m_app, 3, &encode_vec(&[vec![2]])); // func 7 = handle(req, outparam)
+    let mut e_handle = Vec::new();
+    push_str(&mut e_handle, "handle");
+    e_handle.extend_from_slice(&[0x00, 0x07]);
+    push_sec(&mut m_app, 7, &encode_vec(&[e_handle]));
+
+    // handle(local 0 = req, local 1 = outparam), locals 2=resp_h, 3=body_h, 4=stream_h
+    let mut b = vec![0x01, 0x03, 0x7f];
+    // resp_h = resp_new(fields_new())
+    b.extend_from_slice(&[0x10, 0x00, 0x10, 0x01, 0x22, 0x02]);
+    // resp_body(resp_h, 1024); body_h = i32.load[1024 + 4]
+    b.push(0x41);
+    push_i32(&mut b, 1024);
+    b.extend_from_slice(&[0x10, 0x02]);
+    b.push(0x41);
+    push_i32(&mut b, 1024);
+    b.extend_from_slice(&[0x28, 0x02, 0x04, 0x22, 0x03]);
+    // body_write(body_h, 1056); stream_h = i32.load[1056 + 4]
+    b.push(0x41);
+    push_i32(&mut b, 1056);
+    b.extend_from_slice(&[0x10, 0x03]);
+    b.push(0x41);
+    push_i32(&mut b, 1056);
+    b.extend_from_slice(&[0x28, 0x02, 0x04, 0x22, 0x04]);
+    // stream_write(stream_h, 64, body_text.len(), 1088)
+    b.push(0x41);
+    push_i32(&mut b, 64);
+    b.push(0x41);
+    push_i32(&mut b, body_text.len() as i32);
+    b.push(0x41);
+    push_i32(&mut b, 1088);
+    b.extend_from_slice(&[0x10, 0x04]);
+    // body_finish(body_h, 0, 0, 1120)
+    b.extend_from_slice(&[0x20, 0x03, 0x41, 0x00, 0x41, 0x00, 0x41]);
+    push_i32(&mut b, 1120);
+    b.extend_from_slice(&[0x10, 0x05]);
+    // outparam_set(outparam, 0, resp_h, 0, 0i64, 0, 0, 0, 0)
+    b.extend_from_slice(&[
+        0x20, 0x01, 0x41, 0x00, 0x20, 0x02, 0x41, 0x00, 0x42, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41,
+        0x00, 0x41, 0x00, 0x10, 0x06, 0x0b,
+    ]);
+    let mut app_code = Vec::new();
+    push_u32(&mut app_code, 1);
+    push_u32(&mut app_code, b.len() as u32);
+    app_code.extend_from_slice(&b);
+    push_sec(&mut m_app, 10, &app_code);
+
+    // Component binary
+    let mut comp = COMPONENT_HEADER.to_vec();
+
+    // Types 0..1: empty instance type, http types instance type with incoming-request + response-outparam.
+    let ty_empty = vec![0x42, 0x00];
+    let mut http_decls = Vec::new();
+    for res_name in ["incoming-request", "response-outparam"] {
+        let mut d = vec![0x04, 0x00];
+        push_str(&mut d, res_name);
+        d.extend_from_slice(&[0x03, 0x01]);
+        http_decls.push(d);
+    }
+    let mut ty_http = vec![0x42];
+    ty_http.extend_from_slice(&encode_vec(&http_decls));
+    push_sec(&mut comp, 7, &encode_vec(&[ty_empty, ty_http]));
+
+    // Imports: inst 0 = WASI_HTTP_TYPES (type 1), inst 1 = WASI_IO_STREAMS (type 0)
+    let mut comp_imps = Vec::new();
+    for &(name, ty) in &[(WASI_HTTP_TYPES, 1u32), (WASI_IO_STREAMS, 0)] {
+        let mut e = vec![0x00];
+        push_str(&mut e, name);
+        e.push(0x05);
+        push_u32(&mut e, ty);
+        comp_imps.push(e);
+    }
+    push_sec(&mut comp, 10, &encode_vec(&comp_imps));
+
+    // Aliases: type 2 = incoming-request, type 3 = response-outparam, comp funcs 0..=6
+    let mut aliases1 = Vec::new();
+    for res_name in ["incoming-request", "response-outparam"] {
+        let mut a = vec![0x03, 0x00, 0x00];
+        push_str(&mut a, res_name);
+        aliases1.push(a);
+    }
+    for &(inst_idx, name) in &[
+        (0u32, "[constructor]fields"),
+        (0, "[constructor]outgoing-response"),
+        (0, "[method]outgoing-response.body"),
+        (0, "[method]outgoing-body.write"),
+        (1, "[method]output-stream.blocking-write-and-flush"),
+        (0, "[static]outgoing-body.finish"),
+        (0, "[static]response-outparam.set"),
+    ] {
+        let mut a = vec![0x01, 0x00];
+        push_u32(&mut a, inst_idx);
+        push_str(&mut a, name);
+        aliases1.push(a);
+    }
+    push_sec(&mut comp, 6, &encode_vec(&aliases1));
+
+    // Types 4..6: own<type 2>, own<type 3>, func(request: 4, response-out: 5) -> ()
+    let ty_own_req = vec![0x69, 0x02];
+    let ty_own_out = vec![0x69, 0x03];
+    let mut ty_handle = vec![0x40, 0x02];
+    push_str(&mut ty_handle, "request");
+    ty_handle.push(0x04);
+    push_str(&mut ty_handle, "response-out");
+    ty_handle.push(0x05);
+    ty_handle.extend_from_slice(&[0x01, 0x00]); // empty result list
+    push_sec(
+        &mut comp,
+        7,
+        &encode_vec(&[ty_own_req, ty_own_out, ty_handle]),
+    );
+
+    // Core modules 0 = m_mem, 1 = m_app
+    push_sec(&mut comp, 1, &m_mem);
+    push_sec(&mut comp, 1, &m_app);
+
+    // Core instance 0 = instantiate module 0 ()
+    push_sec(&mut comp, 2, &encode_vec(&[vec![0x00, 0x00, 0x00]]));
+
+    // Core aliases from core instance 0: core mem 0 = memory, core func 0 = cabi_realloc
+    let mut a_mem = vec![0x00, 0x02, 0x01, 0x00];
+    push_str(&mut a_mem, "memory");
+    let mut a_realloc = vec![0x00, 0x00, 0x01, 0x00];
+    push_str(&mut a_realloc, "cabi_realloc");
+    push_sec(&mut comp, 6, &encode_vec(&[a_mem, a_realloc]));
+
+    // Canons: lower comp funcs 0..=6 -> core funcs 1..=7
+    let opts_mem = [0x03u8, 0x00, 0x03, 0x00, 0x04, 0x00]; // 3 opts: utf8, mem 0, realloc 0
+    let mut canons = vec![
+        vec![0x01, 0x00, 0x00, 0x00], // fields.new
+        vec![0x01, 0x00, 0x01, 0x00], // outgoing-response.new
+    ];
+    for fidx in 2u8..=6 {
+        let mut c = vec![0x01, 0x00, fidx];
+        c.extend_from_slice(&opts_mem);
+        canons.push(c);
+    }
+    push_sec(&mut comp, 8, &encode_vec(&canons));
+
+    // Core instance 1 = env bag { memory: mem 0 }
+    let mut env_item = Vec::new();
+    push_str(&mut env_item, "memory");
+    env_item.extend_from_slice(&[0x02, 0x00]);
+    let mut ci_env = vec![0x01];
+    ci_env.extend_from_slice(&encode_vec(&[env_item]));
+
+    // Core instance 2 = wasi bag
+    let mut wasi_items = Vec::new();
+    for &(name, idx) in &[
+        ("fields_new", 1u32),
+        ("resp_new", 2),
+        ("resp_body", 3),
+        ("body_write", 4),
+        ("stream_write", 5),
+        ("body_finish", 6),
+        ("outparam_set", 7),
+    ] {
+        let mut it = Vec::new();
+        push_str(&mut it, name);
+        it.push(0x00);
+        push_u32(&mut it, idx);
+        wasi_items.push(it);
+    }
+    let mut ci_wasi = vec![0x01];
+    ci_wasi.extend_from_slice(&encode_vec(&wasi_items));
+
+    // Core instance 3 = instantiate module 1 (env => 1, wasi => 2)
+    let mut ci_app = vec![0x00, 0x01, 0x02];
+    push_str(&mut ci_app, "env");
+    ci_app.extend_from_slice(&[0x12, 0x01]);
+    push_str(&mut ci_app, "wasi");
+    ci_app.extend_from_slice(&[0x12, 0x02]);
+    push_sec(&mut comp, 2, &encode_vec(&[ci_env, ci_wasi, ci_app]));
+
+    // Core alias core func 8 = ci 3 "handle"
+    let mut a_handle = vec![0x00, 0x00, 0x01, 0x03];
+    push_str(&mut a_handle, "handle");
+    push_sec(&mut comp, 6, &encode_vec(&[a_handle]));
+
+    // Lift core func 8 as type 6 -> comp func 7
+    push_sec(
+        &mut comp,
+        8,
+        &encode_vec(&[vec![0x00, 0x00, 0x08, 0x00, 0x06]]),
+    );
+
+    // Component instance 2 = { handle: comp func 7 }
+    let mut exp_item = vec![0x00];
+    push_str(&mut exp_item, "handle");
+    exp_item.extend_from_slice(&[0x01, 0x07]);
+    let mut inst2 = vec![0x01];
+    inst2.extend_from_slice(&encode_vec(&[exp_item]));
+    push_sec(&mut comp, 5, &encode_vec(&[inst2]));
+
+    // Component export `wasi:http/incoming-handler@0.2.0` => inst 2
+    let mut ce = vec![0x00];
+    push_str(&mut ce, WASI_HTTP_INCOMING_HANDLER);
+    ce.extend_from_slice(&[0x05, 0x02, 0x00]);
+    push_sec(&mut comp, 11, &encode_vec(&[ce]));
+
+    comp
 }
 
 /// Core WASI Preview 1 module writing `msg` to stdout (fd 1) and calling `proc_exit(exit_code)`.
@@ -939,12 +1283,58 @@ static uint8_t *read_file_all(const char *path, size_t *out_len) {
     return buf;
 }
 
+typedef struct host_cb_state {
+    int32_t mult;
+    int calls;
+    int *finalized_count;
+} host_cb_state_t;
+
+static wtime_error_t *host_mul_add(
+    void *user_data,
+    const wtime_val_t *params,
+    size_t num_params,
+    wtime_val_t *results,
+    size_t num_results
+) {
+    host_cb_state_t *st = (host_cb_state_t *)user_data;
+    assert(st != NULL);
+    assert(num_params == 2 && num_results == 1);
+    assert(params[0].kind == WTIME_I32 && params[1].kind == WTIME_I32);
+    st->calls += 1;
+    results[0].kind = WTIME_I32;
+    results[0].of.i32 = st->mult * params[0].of.i32 + params[1].of.i32;
+    return NULL;
+}
+
+static wtime_error_t *host_fail_cb(
+    void *user_data,
+    const wtime_val_t *params,
+    size_t num_params,
+    wtime_val_t *results,
+    size_t num_results
+) {
+    (void)user_data;
+    (void)params;
+    (void)results;
+    assert(num_params == 0 && num_results == 0);
+    return wtime_error_new("custom-c-host-trap");
+}
+
+static void host_state_finalizer(void *user_data) {
+    host_cb_state_t *st = (host_cb_state_t *)user_data;
+    assert(st != NULL && st->finalized_count != NULL);
+    *(st->finalized_count) += 1;
+    free(st);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 5);
+    assert(argc == 7);
     const char *core_path = argv[1];
     const char *p1_path = argv[2];
     const char *p2_path = argv[3];
     const char *p3_path = argv[4];
+    const char *host_path = argv[5];
+    const char *http_path = argv[6];
 
     /* 0. Version & NULL safety checks */
     const char *ver = wtime_version();
@@ -1283,6 +1673,116 @@ int main(int argc, char **argv) {
     wtime_engine_delete(p3_engine);
     wtime_config_delete(p3_eng_cfg);
 
+    /* 6. Pooled engine + wtime_linker host callbacks, error propagation, and finalizer lifecycle */
+    wtime_config_t *pool_cfg = wtime_config_new();
+    assert(pool_cfg != NULL);
+    wtime_config_pooling(pool_cfg, true, 16);
+    wtime_engine_t *pool_engine = wtime_engine_new(pool_cfg, &err);
+    assert(err == NULL && pool_engine != NULL);
+
+    size_t host_len = 0;
+    uint8_t *host_bytes = read_file_all(host_path, &host_len);
+    wtime_module_t *host_mod = wtime_module_new(pool_engine, host_bytes, host_len, &err);
+    assert(err == NULL && host_mod != NULL);
+    free(host_bytes);
+
+    wtime_linker_t *linker = wtime_linker_new(pool_engine, &err);
+    assert(err == NULL && linker != NULL);
+
+    int finalized_count = 0;
+    host_cb_state_t *cb_state = (host_cb_state_t *)malloc(sizeof(host_cb_state_t));
+    assert(cb_state != NULL);
+    cb_state->mult = 10;
+    cb_state->calls = 0;
+    cb_state->finalized_count = &finalized_count;
+
+    const uint8_t mul_params[2] = { WTIME_I32, WTIME_I32 };
+    const uint8_t mul_results[1] = { WTIME_I32 };
+    err = wtime_linker_define_func(
+        linker,
+        "host",
+        "mul_add",
+        mul_params,
+        2,
+        mul_results,
+        1,
+        host_mul_add,
+        cb_state,
+        host_state_finalizer
+    );
+    assert(err == NULL);
+
+    err = wtime_linker_define_func(
+        linker,
+        "host",
+        "fail_fn",
+        NULL,
+        0,
+        NULL,
+        0,
+        host_fail_cb,
+        NULL,
+        NULL
+    );
+    assert(err == NULL);
+
+    wtime_store_t *host_store = wtime_store_new(pool_engine, &err);
+    assert(err == NULL && host_store != NULL);
+    wtime_instance_t *host_inst = wtime_linker_instantiate(linker, host_store, host_mod, &err);
+    assert(err == NULL && host_inst != NULL);
+
+    /* Drop linker early; finalizer must NOT run while store still holds callback reference */
+    wtime_linker_delete(linker);
+    assert(finalized_count == 0);
+
+    int32_t mul_out = 0;
+    err = wtime_instance_call_i32_i32_to_i32(host_store, host_inst, "run_mul", 6, 7, &mul_out);
+    assert(err == NULL && mul_out == 67 && cb_state->calls == 1);
+
+    err = wtime_instance_call(host_store, host_inst, "run_fail", NULL, 0, NULL, 0);
+    assert(err != NULL && strstr(wtime_error_message(err), "custom-c-host-trap") != NULL);
+    wtime_error_delete(err);
+    err = NULL;
+
+    wtime_instance_delete(host_inst);
+    wtime_store_delete(host_store);
+    assert(finalized_count == 1);
+    wtime_module_delete(host_mod);
+
+    /* 7. Non-blocking WASI HTTP server start/port/shutdown lifecycle on ephemeral port */
+    size_t http_len = 0;
+    uint8_t *http_bytes = read_file_all(http_path, &http_len);
+    wtime_component_t *http_comp = wtime_component_new(pool_engine, http_bytes, http_len, &err);
+    assert(err == NULL && http_comp != NULL);
+    free(http_bytes);
+
+    wtime_http_config_t *http_cfg = wtime_http_config_new();
+    assert(http_cfg != NULL);
+    err = wtime_http_config_set_bind_addr(http_cfg, "127.0.0.1:0");
+    assert(err == NULL);
+    wtime_http_config_set_workers(http_cfg, 1);
+    wtime_http_config_set_max_fuel(http_cfg, 0);
+    wtime_http_config_set_epoch_timeout_ms(http_cfg, 0);
+    wtime_http_config_set_shutdown_timeout_ms(http_cfg, 5000);
+    wtime_http_config_set_enable_http2(http_cfg, true);
+    err = wtime_http_config_set_wasi(http_cfg, NULL);
+    assert(err == NULL);
+
+    wtime_http_server_t *http_srv = wtime_http_server_start(pool_engine, http_comp, http_cfg, &err);
+    assert(err == NULL && http_srv != NULL);
+    uint16_t bound_port = wtime_http_server_port(http_srv);
+    assert(bound_port > 0);
+    err = wtime_http_server_shutdown(http_srv);
+    assert(err == NULL);
+    /* Second shutdown is idempotent */
+    err = wtime_http_server_shutdown(http_srv);
+    assert(err == NULL);
+    wtime_http_server_delete(http_srv);
+    wtime_http_config_delete(http_cfg);
+    wtime_component_delete(http_comp);
+    wtime_engine_delete(pool_engine);
+    wtime_config_delete(pool_cfg);
+
     printf("C_API_SMOKE_OK:%s\n", ver);
     return 0;
 }
@@ -1307,6 +1807,8 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
     let p1_wasm = tmp.path().join("wasi_p1_hello.wasm");
     let p2_wasm = tmp.path().join("wasi_p2_hello.wasm");
     let p3_wasm = tmp.path().join("wasi_p3_hello.wasm");
+    let host_wasm = tmp.path().join("core_host_import.wasm");
+    let http_wasm = tmp.path().join("wasi_p2_http_hello.wasm");
     fs::write(&core_wasm, build_core_math_wasm()).expect("write core_math.wasm");
     fs::write(
         &p1_wasm,
@@ -1323,6 +1825,12 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
         build_wasi_p3_hello_component("hello-from-wasi-p3\n"),
     )
     .expect("write wasi_p3_hello.wasm");
+    fs::write(&host_wasm, build_core_host_import_wasm()).expect("write core_host_import.wasm");
+    fs::write(
+        &http_wasm,
+        build_wasi_p2_http_hello_component("hello-c-http"),
+    )
+    .expect("write wasi_p2_http_hello.wasm");
 
     let c_src = tmp.path().join("smoke.c");
     let c_bin = tmp
@@ -1390,7 +1898,9 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
     run.arg(&core_wasm)
         .arg(&p1_wasm)
         .arg(&p2_wasm)
-        .arg(&p3_wasm);
+        .arg(&p3_wasm)
+        .arg(&host_wasm)
+        .arg(&http_wasm);
     #[cfg(target_os = "linux")]
     run.env("LD_LIBRARY_PATH", lib_dir);
     #[cfg(target_os = "macos")]
@@ -1417,4 +1927,101 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
         stdout.contains(concat!("C_API_SMOKE_OK:", env!("CARGO_PKG_VERSION"))),
         "unexpected C99 smoke stdout: {stdout}"
     );
+}
+
+#[test]
+fn c_api_http_server_serves_live_requests_and_shuts_down_cleanly() {
+    use wtime_c_api::{
+        wtime_component_delete, wtime_component_new, wtime_config_delete, wtime_config_new,
+        wtime_config_pooling, wtime_engine_delete, wtime_engine_new, wtime_error_delete,
+        wtime_error_message, wtime_error_t, wtime_http_config_delete, wtime_http_config_new,
+        wtime_http_config_set_bind_addr, wtime_http_config_set_enable_http2,
+        wtime_http_config_set_shutdown_timeout_ms, wtime_http_config_set_workers,
+        wtime_http_server_delete, wtime_http_server_port, wtime_http_server_shutdown,
+        wtime_http_server_start,
+    };
+
+    let comp_bytes = build_wasi_p2_http_hello_component("hello-c-http");
+    // SAFETY: Drives the public C FFI surface with valid owned handles and checks every error.
+    unsafe {
+        let cfg = wtime_config_new();
+        assert!(!cfg.is_null());
+        wtime_config_pooling(cfg, true, 16);
+
+        let mut err: *mut wtime_error_t = ptr::null_mut();
+        let engine = wtime_engine_new(cfg, &mut err);
+        assert!(err.is_null() && !engine.is_null());
+        wtime_config_delete(cfg);
+
+        let comp = wtime_component_new(engine, comp_bytes.as_ptr(), comp_bytes.len(), &mut err);
+        assert!(
+            err.is_null() && !comp.is_null(),
+            "component compile failed: {}",
+            if err.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(wtime_error_message(err))
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        );
+
+        let hcfg = wtime_http_config_new();
+        assert!(!hcfg.is_null());
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let e_addr = wtime_http_config_set_bind_addr(hcfg, addr.as_ptr());
+        assert!(e_addr.is_null());
+        wtime_http_config_set_workers(hcfg, 1);
+        wtime_http_config_set_enable_http2(hcfg, true);
+        wtime_http_config_set_shutdown_timeout_ms(hcfg, 5_000);
+
+        let srv = wtime_http_server_start(engine, comp, hcfg, &mut err);
+        assert!(
+            err.is_null() && !srv.is_null(),
+            "wtime_http_server_start failed: {}",
+            if err.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(wtime_error_message(err))
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        );
+        let port = wtime_http_server_port(srv);
+        assert!(port > 0);
+
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", port)).expect("connect to C API HTTP server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write HTTP request");
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .expect("read HTTP response");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "unexpected HTTP status/response: {resp:?}"
+        );
+        assert!(
+            resp.ends_with("hello-c-http"),
+            "unexpected HTTP body: {resp:?}"
+        );
+
+        let e_sd = wtime_http_server_shutdown(srv);
+        if !e_sd.is_null() {
+            let msg = CStr::from_ptr(wtime_error_message(e_sd))
+                .to_string_lossy()
+                .into_owned();
+            wtime_error_delete(e_sd);
+            panic!("wtime_http_server_shutdown failed: {msg}");
+        }
+        wtime_http_server_delete(srv);
+        wtime_http_config_delete(hcfg);
+        wtime_component_delete(comp);
+        wtime_engine_delete(engine);
+    }
 }

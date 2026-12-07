@@ -27,12 +27,15 @@ extern "C" {
 typedef struct wtime_config wtime_config_t;
 typedef struct wtime_engine wtime_engine_t;
 typedef struct wtime_store wtime_store_t;
+typedef struct wtime_linker wtime_linker_t;
 typedef struct wtime_module wtime_module_t;
 typedef struct wtime_instance wtime_instance_t;
 typedef struct wtime_component wtime_component_t;
 typedef struct wtime_snapshot wtime_snapshot_t;
 typedef struct wtime_error wtime_error_t;
 typedef struct wtime_wasi_config wtime_wasi_config_t;
+typedef struct wtime_http_config wtime_http_config_t;
+typedef struct wtime_http_server wtime_http_server_t;
 
 /* -------------------------------------------------------------------------
  * Value & buffer types
@@ -74,6 +77,12 @@ typedef struct wtime_wasi_result {
 
 /** Returns the NUL-terminated crate version string (static lifetime). */
 const char *wtime_version(void);
+
+/**
+ * Allocates a new error object from a UTF-8 message string (useful for returning host traps
+ * from `wtime_host_callback_t`). If `message_utf8` is NULL, defaults to `"host error"`.
+ */
+wtime_error_t *wtime_error_new(const char *message_utf8);
 
 /**
  * Returns a NUL-terminated UTF-8 error message owned by `err`.
@@ -124,6 +133,14 @@ void wtime_config_cont_stack_size(wtime_config_t *config, size_t bytes);
  * Configures the virtual stack size in bytes for managed async guest fibers.
  */
 void wtime_config_async_stack_size(wtime_config_t *config, size_t bytes);
+
+/**
+ * Enables or disables the warm virtual-memory pooling allocator on `config` (with `64 KiB`
+ * resident async stacks and `256 KiB` resident linear memories). When `enable` is `true` and
+ * `max_instances > 0`, caps pooled instances, memories, tables, stacks, and GC heaps to
+ * `max_instances`.
+ */
+void wtime_config_pooling(wtime_config_t *config, bool enable, uint32_t max_instances);
 
 /** Configures an on-disk precompiled native artifact cache directory (UTF-8 path). */
 wtime_error_t *wtime_config_artifact_cache_dir(wtime_config_t *config, const char *dir_utf8);
@@ -197,6 +214,63 @@ void wtime_module_delete(wtime_module_t *module);
 
 /** Instantiates a core WebAssembly module (with no imports) inside `store`. */
 wtime_instance_t *wtime_instance_new(
+    wtime_store_t *store,
+    const wtime_module_t *module,
+    wtime_error_t **err_out
+);
+
+/* -------------------------------------------------------------------------
+ * Core WebAssembly Linker & Host Callbacks
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Host callback invoked when WebAssembly calls a function defined via `wtime_linker_define_func`.
+ *
+ * Returning `NULL` indicates success (with `results[0..num_results]` populated). Returning a
+ * non-NULL `wtime_error_t *` (created via `wtime_error_new`) transfers ownership of the error to
+ * wtime and traps the guest call with its message.
+ */
+typedef wtime_error_t *(*wtime_host_callback_t)(
+    void *user_data,
+    const wtime_val_t *params,
+    size_t num_params,
+    wtime_val_t *results,
+    size_t num_results
+);
+
+/** Optional destructor invoked once when all references to `user_data` are released. */
+typedef void (*wtime_finalizer_t)(void *user_data);
+
+/** Creates a new core WebAssembly linker bound to `engine`. */
+wtime_linker_t *wtime_linker_new(const wtime_engine_t *engine, wtime_error_t **err_out);
+
+/** Deletes a linker handle. Safe to pass NULL. */
+void wtime_linker_delete(wtime_linker_t *linker);
+
+/**
+ * Defines a host function import `(module_name, func_name)` with scalar signature
+ * `param_kinds[0..num_params] -> result_kinds[0..num_results]` (each element a `wtime_val_kind_t`).
+ *
+ * On success, `finalizer` (if non-NULL) is invoked once with `user_data` when both `linker` and
+ * every `wtime_store_t` holding an instantiation of this callback have been deleted. On failure,
+ * `finalizer` is NOT called and ownership of `user_data` remains with the caller.
+ */
+wtime_error_t *wtime_linker_define_func(
+    wtime_linker_t *linker,
+    const char *module_name,
+    const char *func_name,
+    const uint8_t *param_kinds,
+    size_t num_params,
+    const uint8_t *result_kinds,
+    size_t num_results,
+    wtime_host_callback_t callback,
+    void *user_data,
+    wtime_finalizer_t finalizer
+);
+
+/** Instantiates a core WebAssembly `module` inside `store` using host imports registered on `linker`. */
+wtime_instance_t *wtime_linker_instantiate(
+    const wtime_linker_t *linker,
     wtime_store_t *store,
     const wtime_module_t *module,
     wtime_error_t **err_out
@@ -468,6 +542,79 @@ wtime_error_t *wtime_run_wasi_p3_command(
     const wtime_component_t *component,
     const wtime_wasi_config_t *wasi_cfg,
     wtime_wasi_result_t *result_out
+);
+
+/* -------------------------------------------------------------------------
+ * WASI HTTP Server (auto-dispatches WASI Preview 2 & Preview 3 handlers)
+ * ------------------------------------------------------------------------- */
+
+/** Creates a default HTTP server configuration (`127.0.0.1:8080`, 1 worker, HTTP/1.1 + HTTP/2). */
+wtime_http_config_t *wtime_http_config_new(void);
+
+/** Deletes an HTTP server configuration handle. Safe to pass NULL. */
+void wtime_http_config_delete(wtime_http_config_t *cfg);
+
+/** Sets the TCP bind address (`HOST:PORT`, e.g. `"127.0.0.1:0"` for an ephemeral port). */
+wtime_error_t *wtime_http_config_set_bind_addr(wtime_http_config_t *cfg, const char *addr_utf8);
+
+/** Sets the number of HTTP server worker threads (`0` = auto-detect host CPUs). */
+void wtime_http_config_set_workers(wtime_http_config_t *cfg, size_t workers);
+
+/** Sets the per-request WebAssembly fuel budget (`0` = unlimited). */
+void wtime_http_config_set_max_fuel(wtime_http_config_t *cfg, uint64_t max_fuel);
+
+/** Sets the per-request epoch preemption timeout in milliseconds (`0` = disabled). */
+void wtime_http_config_set_epoch_timeout_ms(wtime_http_config_t *cfg, uint64_t timeout_ms);
+
+/** Sets the graceful shutdown drain timeout in milliseconds (default `30000`). */
+void wtime_http_config_set_shutdown_timeout_ms(wtime_http_config_t *cfg, uint64_t timeout_ms);
+
+/** Enables or disables HTTP/2 (`h2c` / ALPN `h2`; default `true`). */
+void wtime_http_config_set_enable_http2(wtime_http_config_t *cfg, bool enable);
+
+/**
+ * Copies sandbox settings (env, args, preopened directories, network policy) from `wasi_cfg` into
+ * `cfg`. Passing `wasi_cfg == NULL` resets to default zero-capability settings.
+ */
+wtime_error_t *wtime_http_config_set_wasi(
+    wtime_http_config_t *cfg,
+    const wtime_wasi_config_t *wasi_cfg
+);
+
+/**
+ * Starts a non-blocking WASI HTTP server on a background thread, automatically dispatching
+ * `wasi:http/handler@0.3.x` (Preview 3) or `wasi:http/incoming-handler@0.2.x` (Preview 2).
+ *
+ * The TCP listener is bound synchronously before returning so bind errors are reported immediately
+ * and `wtime_http_server_port` returns the live bound port right away.
+ */
+wtime_http_server_t *wtime_http_server_start(
+    const wtime_engine_t *engine,
+    const wtime_component_t *component,
+    const wtime_http_config_t *http_cfg,
+    wtime_error_t **err_out
+);
+
+/** Returns the bound local TCP port of `server`, or `0` if `server == NULL`. */
+uint16_t wtime_http_server_port(const wtime_http_server_t *server);
+
+/**
+ * Signals `server` to drain active connections and waits for the background server thread to exit.
+ * Safe to call multiple times; returns any fatal server error encountered before exit.
+ */
+wtime_error_t *wtime_http_server_shutdown(wtime_http_server_t *server);
+
+/** Shuts down `server` (if still running) and frees its handle. Safe to pass NULL. */
+void wtime_http_server_delete(wtime_http_server_t *server);
+
+/**
+ * Blocking convenience entrypoint that binds and serves a WASI HTTP Preview 2 or Preview 3
+ * component on the calling thread until `SIGINT`/`SIGTERM` is received.
+ */
+wtime_error_t *wtime_serve_wasi_http(
+    const wtime_engine_t *engine,
+    const wtime_component_t *component,
+    const wtime_http_config_t *http_cfg
 );
 
 #ifdef __cplusplus

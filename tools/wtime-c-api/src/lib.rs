@@ -7,19 +7,28 @@
 //! buffer lengths, catch panics across the FFI boundary via [`std::panic::catch_unwind`], and
 //! return structured [`wtime_error_t`] diagnostics on failure.
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use wtime_aot_host::{
-    Config, Engine, EqRef, Instance, Linker, Module, OwnedRooted, PrecompiledBundle, Store,
-    StoreSnapshot, Val,
+    Config, Engine, EqRef, Error as HostError, FuncType, Instance, InstanceAllocationStrategy,
+    Linker, Module, OwnedRooted, PoolingAllocationConfig, PrecompiledBundle, Store, StoreSnapshot,
+    Val, ValType as HostValType,
 };
+use wtime_component_host::linker::semver_interfaces_compatible;
 use wtime_component_host::{
-    AsyncComponentRuntime, NativeComponent, NativeComponentLinker, WasiNetPolicy, WasiP2Config,
-    add_wasi_p2_with_config_to_linker, add_wasi_p3_with_config_to_linker, run_wasi_p2_command,
-    run_wasi_p3_command_async,
+    AsyncComponentRuntime, ComponentError, DecodedSection, HttpServerConfig, NativeComponent,
+    NativeComponentLinker, ShutdownSignal, Sort, WASI_HTTP_INCOMING_HANDLER, WASI_P3_HTTP_HANDLER,
+    WasiNetPolicy, WasiP2Config, add_wasi_p2_with_config_to_linker,
+    add_wasi_p3_with_config_to_linker, component_err, run_wasi_p2_command,
+    run_wasi_p3_command_async, serve_wasi_http_fallible, serve_wasi_p3_http_fallible,
 };
 use wtime_wasi_host::{
     DirPerms, FilePerms, WasiHostCtx, WasiHostCtxBuilder, add_to_linker as add_wasi_p1_to_linker,
@@ -42,6 +51,12 @@ pub struct wtime_engine_t {
 /// Opaque core WebAssembly execution store handle.
 pub struct wtime_store_t {
     inner: Store<()>,
+}
+
+/// Opaque core WebAssembly linker handle supporting C host function callbacks.
+pub struct wtime_linker_t {
+    engine: Engine,
+    inner: Linker<()>,
 }
 
 /// Opaque compiled core WebAssembly module handle.
@@ -85,6 +100,7 @@ enum OutputMode {
 }
 
 /// Reusable WASI sandbox configuration handle.
+#[derive(Clone)]
 pub struct wtime_wasi_config_t {
     args: Vec<String>,
     envs: Vec<(String, String)>,
@@ -160,6 +176,125 @@ impl wtime_wasi_config_t {
                 .map_err(|err| format!("failed to preopen '{}': {err}", host_path.display()))?;
         }
         Ok(builder.build())
+    }
+}
+
+/// Opaque HTTP server configuration handle for [`wtime_http_server_start`] and
+/// [`wtime_serve_wasi_http`].
+#[derive(Clone)]
+pub struct wtime_http_config_t {
+    bind_addr: String,
+    workers: usize,
+    max_fuel: Option<u64>,
+    epoch_timeout: Option<Duration>,
+    shutdown_timeout: Duration,
+    enable_http2: bool,
+    wasi: wtime_wasi_config_t,
+}
+
+impl Default for wtime_http_config_t {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:8080".to_owned(),
+            workers: 1,
+            max_fuel: None,
+            epoch_timeout: None,
+            shutdown_timeout: Duration::from_millis(30_000),
+            enable_http2: true,
+            wasi: wtime_wasi_config_t::default(),
+        }
+    }
+}
+
+/// Opaque running WASI HTTP server handle backed by a background serving thread.
+pub struct wtime_http_server_t {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    join_handle: Mutex<Option<JoinHandle<Result<(), String>>>>,
+}
+
+/// C host function callback signature registered via [`wtime_linker_define_func`].
+pub type wtime_host_callback_t = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        params: *const wtime_val_t,
+        num_params: usize,
+        results: *mut wtime_val_t,
+        num_results: usize,
+    ) -> *mut wtime_error_t,
+>;
+
+/// Optional destructor invoked once when all references to `user_data` are released.
+pub type wtime_finalizer_t = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
+
+struct HostUserData {
+    ptr: usize,
+    finalizer: wtime_finalizer_t,
+    armed: AtomicBool,
+}
+
+impl HostUserData {
+    fn new(ptr: *mut c_void, finalizer: wtime_finalizer_t) -> Self {
+        Self {
+            ptr: ptr as usize,
+            finalizer,
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.ptr as *mut c_void
+    }
+}
+
+impl Drop for HostUserData {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Acquire)
+            && let Some(fin) = self.finalizer
+        {
+            let ptr = self.as_ptr();
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: Caller registered `finalizer` to reclaim `user_data` once all live
+                // references (linker + instantiated stores) are dropped.
+                unsafe { fin(ptr) };
+            }));
+        }
+    }
+}
+
+fn c_kind_to_host_valtype(kind: u8) -> Result<HostValType, String> {
+    match kind {
+        WTIME_I32 => Ok(HostValType::I32),
+        WTIME_I64 => Ok(HostValType::I64),
+        WTIME_F32 => Ok(HostValType::F32),
+        WTIME_F64 => Ok(HostValType::F64),
+        other => Err(format!("unsupported wtime_val_kind_t {other}")),
+    }
+}
+
+fn zero_c_val_for_kind(kind: u8) -> Result<wtime_val_t, String> {
+    match kind {
+        WTIME_I32 => Ok(wtime_val_t {
+            kind: WTIME_I32,
+            of: wtime_val_union_t { i32: 0 },
+        }),
+        WTIME_I64 => Ok(wtime_val_t {
+            kind: WTIME_I64,
+            of: wtime_val_union_t { i64: 0 },
+        }),
+        WTIME_F32 => Ok(wtime_val_t {
+            kind: WTIME_F32,
+            of: wtime_val_union_t { f32: 0.0 },
+        }),
+        WTIME_F64 => Ok(wtime_val_t {
+            kind: WTIME_F64,
+            of: wtime_val_union_t { f64: 0.0 },
+        }),
+        other => Err(format!("unsupported wtime_val_kind_t {other}")),
     }
 }
 
@@ -386,6 +521,27 @@ pub extern "C" fn wtime_version() -> *const c_char {
     VERSION_CSTR.as_ptr().cast::<c_char>()
 }
 
+/// Allocates a new [`wtime_error_t`] carrying `message_utf8` (or `"host error"` if `NULL`).
+///
+/// # Safety
+/// If non-null, `message_utf8` must point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_error_new(message_utf8: *const c_char) -> *mut wtime_error_t {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if message_utf8.is_null() {
+            return make_error("host error");
+        }
+        // SAFETY: Caller guarantees `message_utf8` is a valid NUL-terminated C string.
+        let msg = unsafe { CStr::from_ptr(message_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        make_error(msg)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => make_error("host error"),
+    }
+}
+
 /// Returns the NUL-terminated error message owned by `err` (or `""` if `err` is `NULL`).
 ///
 /// # Safety
@@ -568,6 +724,43 @@ pub unsafe extern "C" fn wtime_config_async_stack_size(config: *mut wtime_config
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees `config` is a valid mutable handle.
         unsafe { (*config).inner.async_stack_size(bytes) };
+    }));
+}
+
+/// Enables or disables the warm virtual-memory pooling allocator on `config`. No-op if `config`
+/// is `NULL`.
+///
+/// # Safety
+/// If non-null, `config` must be a live handle returned by [`wtime_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_config_pooling(
+    config: *mut wtime_config_t,
+    enable: bool,
+    max_instances: u32,
+) {
+    if config.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `config` is a valid mutable handle.
+        let cfg = unsafe { &mut (*config).inner };
+        if enable {
+            let mut pool = PoolingAllocationConfig::new();
+            pool.async_stack_keep_resident(64 * 1024);
+            pool.linear_memory_keep_resident(256 * 1024);
+            if max_instances > 0 {
+                pool.total_core_instances(max_instances);
+                pool.total_memories(max_instances);
+                pool.total_tables(max_instances);
+                pool.total_stacks(max_instances);
+                pool.total_gc_heaps(max_instances);
+                pool.max_unused_warm_slots(max_instances.min(100));
+            }
+            cfg.async_stack_size(2 * 1024 * 1024);
+            cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        } else {
+            cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+        }
     }));
 }
 
@@ -875,6 +1068,185 @@ pub unsafe extern "C" fn wtime_instance_new(
         // SAFETY: Both pointers were validated non-null above.
         let inst = unsafe { Instance::new(&mut (*store).inner, &(*module).inner, &[]) }
             .map_err(|err| err.to_string())?;
+        Ok(wtime_instance_t { inner: inst })
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Core WebAssembly Linker & Host Callback API
+// -----------------------------------------------------------------------------
+
+/// Creates a new core WebAssembly [`wtime_linker_t`] bound to `engine`.
+///
+/// # Safety
+/// `engine` must be a live handle; `err_out` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_linker_new(
+    engine: *const wtime_engine_t,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_linker_t {
+    ffi_ptr_boundary(err_out, || {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let eng = unsafe { (*engine).inner.clone() };
+        let inner = Linker::<()>::new(&eng);
+        Ok(wtime_linker_t { engine: eng, inner })
+    })
+}
+
+/// Frees a [`wtime_linker_t`] handle. Safe to pass `NULL`.
+///
+/// # Safety
+/// If non-null, `linker` must be a live handle returned by [`wtime_linker_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_linker_delete(linker: *mut wtime_linker_t) {
+    if linker.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `linker` was allocated via `Box::into_raw` in `wtime_linker_new`.
+        let _ = unsafe { Box::from_raw(linker) };
+    }));
+}
+
+/// Registers a scalar C host function `(module_name, func_name)` on `linker`.
+///
+/// # Safety
+/// `linker`, `module_name`, `func_name`, and `callback` must be valid non-null pointers. When
+/// `num_params > 0`, `param_kinds` must point to `num_params` readable `uint8_t` values. When
+/// `num_results > 0`, `result_kinds` must point to `num_results` readable `uint8_t` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_linker_define_func(
+    linker: *mut wtime_linker_t,
+    module_name: *const c_char,
+    func_name: *const c_char,
+    param_kinds: *const u8,
+    num_params: usize,
+    result_kinds: *const u8,
+    num_results: usize,
+    callback: wtime_host_callback_t,
+    user_data: *mut c_void,
+    finalizer: wtime_finalizer_t,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if linker.is_null() {
+            return Err("null wtime_linker_t handle".to_owned());
+        }
+        let cb = callback
+            .ok_or_else(|| "null callback passed to wtime_linker_define_func".to_owned())?;
+        // SAFETY: Validated inside `read_utf8_cstr`.
+        let module = unsafe { read_utf8_cstr(module_name, "module_name")? }.to_owned();
+        // SAFETY: Validated inside `read_utf8_cstr`.
+        let name = unsafe { read_utf8_cstr(func_name, "func_name")? }.to_owned();
+        // SAFETY: Validated inside `read_byte_slice`.
+        let raw_params = unsafe { read_byte_slice(param_kinds, num_params, "param_kinds")? };
+        // SAFETY: Validated inside `read_byte_slice`.
+        let raw_results = unsafe { read_byte_slice(result_kinds, num_results, "result_kinds")? };
+
+        let mut host_params = Vec::with_capacity(raw_params.len());
+        for &k in raw_params {
+            host_params.push(c_kind_to_host_valtype(k)?);
+        }
+        let mut host_results = Vec::with_capacity(raw_results.len());
+        for &k in raw_results {
+            host_results.push(c_kind_to_host_valtype(k)?);
+        }
+        let expected_result_kinds: Vec<u8> = raw_results.to_vec();
+
+        // SAFETY: `linker` was validated non-null above.
+        let lnk = unsafe { &mut *linker };
+        let fty = FuncType::new(&lnk.engine, host_params, host_results);
+        let ud = Arc::new(HostUserData::new(user_data, finalizer));
+        let ud_cb = Arc::clone(&ud);
+
+        lnk.inner
+            .func_new(&module, &name, fty, move |_caller, wasm_params, wasm_results| {
+                let mut c_params = Vec::with_capacity(wasm_params.len());
+                for p in wasm_params {
+                    c_params.push(wasm_val_to_c(p).map_err(HostError::msg)?);
+                }
+                let mut c_results = Vec::with_capacity(expected_result_kinds.len());
+                for &k in &expected_result_kinds {
+                    c_results.push(zero_c_val_for_kind(k).map_err(HostError::msg)?);
+                }
+                let p_ptr = if c_params.is_empty() {
+                    ptr::null()
+                } else {
+                    c_params.as_ptr()
+                };
+                let r_ptr = if c_results.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    c_results.as_mut_ptr()
+                };
+                // SAFETY: `cb` is a caller-provided C callback valid for the lifetime of `ud_cb`.
+                let err_ptr = unsafe {
+                    cb(
+                        ud_cb.as_ptr(),
+                        p_ptr,
+                        c_params.len(),
+                        r_ptr,
+                        c_results.len(),
+                    )
+                };
+                if !err_ptr.is_null() {
+                    // SAFETY: Ownership of `err_ptr` (allocated via `wtime_error_new`) transfers
+                    // to wtime on non-NULL return.
+                    let owned_err = unsafe { Box::from_raw(err_ptr) };
+                    let msg = owned_err.message.to_string_lossy().into_owned();
+                    return Err(HostError::msg(msg));
+                }
+                for (i, (&expected_kind, &c_val)) in
+                    expected_result_kinds.iter().zip(&c_results).enumerate()
+                {
+                    if c_val.kind != expected_kind {
+                        return Err(HostError::msg(format!(
+                            "host callback result[{i}] kind mismatch: expected {expected_kind}, got {}",
+                            c_val.kind
+                        )));
+                    }
+                    wasm_results[i] = c_val_to_wasm(c_val).map_err(HostError::msg)?;
+                }
+                Ok(())
+            })
+            .map_err(|err| err.to_string())?;
+
+        // Arm finalizer only after registration succeeds so failures never drop caller data.
+        ud.arm();
+        Ok(())
+    })
+}
+
+/// Instantiates a core WebAssembly `module` inside `store` using imports registered on `linker`.
+///
+/// # Safety
+/// `linker`, `store`, and `module` must be live handles; `err_out` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_linker_instantiate(
+    linker: *const wtime_linker_t,
+    store: *mut wtime_store_t,
+    module: *const wtime_module_t,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_instance_t {
+    ffi_ptr_boundary(err_out, || {
+        if linker.is_null() {
+            return Err("null wtime_linker_t handle".to_owned());
+        }
+        if store.is_null() {
+            return Err("null wtime_store_t handle".to_owned());
+        }
+        if module.is_null() {
+            return Err("null wtime_module_t handle".to_owned());
+        }
+        // SAFETY: All three handles were checked non-null above.
+        let inst = unsafe {
+            (*linker)
+                .inner
+                .instantiate(&mut (*store).inner, &(*module).inner)
+        }
+        .map_err(|err| err.to_string())?;
         Ok(wtime_instance_t { inner: inst })
     })
 }
@@ -2016,6 +2388,404 @@ pub unsafe extern "C" fn wtime_run_wasi_p3_command(
     })
 }
 
+// -----------------------------------------------------------------------------
+// WASI HTTP Server API (auto-dispatches WASI Preview 2 & Preview 3 handlers)
+// -----------------------------------------------------------------------------
+
+fn component_exports_interface(component: &NativeComponent, interface: &str) -> bool {
+    for section in &component.decoded().sections {
+        if let DecodedSection::Exports(exports) = section {
+            for exp in exports {
+                if exp.sort == Sort::Instance
+                    && (exp.name.name == interface
+                        || semver_interfaces_compatible(interface, &exp.name.name))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Creates a default [`wtime_http_config_t`].
+#[unsafe(no_mangle)]
+pub extern "C" fn wtime_http_config_new() -> *mut wtime_http_config_t {
+    match catch_unwind(|| Box::into_raw(Box::new(wtime_http_config_t::default()))) {
+        Ok(ptr) => ptr,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Frees a [`wtime_http_config_t`] handle. Safe to pass `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_delete(cfg: *mut wtime_http_config_t) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `cfg` was allocated via `Box::into_raw` in `wtime_http_config_new`.
+        let _ = unsafe { Box::from_raw(cfg) };
+    }));
+}
+
+/// Sets the TCP bind address (`HOST:PORT`, e.g. `"127.0.0.1:0"`) on `cfg`.
+///
+/// # Safety
+/// `cfg` and `addr_utf8` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_bind_addr(
+    cfg: *mut wtime_http_config_t,
+    addr_utf8: *const c_char,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if cfg.is_null() {
+            return Err("null wtime_http_config_t handle".to_owned());
+        }
+        // SAFETY: Validated inside `read_utf8_cstr`.
+        let addr = unsafe { read_utf8_cstr(addr_utf8, "addr_utf8")? };
+        if addr.is_empty() {
+            return Err("bind address must not be empty".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).bind_addr = addr.to_owned() };
+        Ok(())
+    })
+}
+
+/// Sets the worker thread count on `cfg` (`0` = auto-detect host CPUs). No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_workers(
+    cfg: *mut wtime_http_config_t,
+    workers: usize,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).workers = workers };
+    }));
+}
+
+/// Sets the per-request WebAssembly fuel budget (`0` = unlimited). No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_max_fuel(
+    cfg: *mut wtime_http_config_t,
+    max_fuel: u64,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).max_fuel = if max_fuel == 0 { None } else { Some(max_fuel) } };
+    }));
+}
+
+/// Sets the per-request epoch preemption timeout in milliseconds (`0` = disabled). No-op if `cfg`
+/// is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_epoch_timeout_ms(
+    cfg: *mut wtime_http_config_t,
+    timeout_ms: u64,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe {
+            (*cfg).epoch_timeout = if timeout_ms == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(timeout_ms))
+            };
+        }
+    }));
+}
+
+/// Sets the graceful shutdown drain timeout in milliseconds. No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_shutdown_timeout_ms(
+    cfg: *mut wtime_http_config_t,
+    timeout_ms: u64,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).shutdown_timeout = Duration::from_millis(timeout_ms) };
+    }));
+}
+
+/// Enables or disables HTTP/2 (`h2c` / ALPN `h2`) on `cfg`. No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a live handle returned by [`wtime_http_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_enable_http2(
+    cfg: *mut wtime_http_config_t,
+    enable: bool,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).enable_http2 = enable };
+    }));
+}
+
+/// Deep-copies WASI sandbox settings from `wasi_cfg` into `cfg` (or resets to default if `NULL`).
+///
+/// # Safety
+/// `cfg` must be a valid non-null handle; `wasi_cfg` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_config_set_wasi(
+    cfg: *mut wtime_http_config_t,
+    wasi_cfg: *const wtime_wasi_config_t,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if cfg.is_null() {
+            return Err("null wtime_http_config_t handle".to_owned());
+        }
+        let cloned = if wasi_cfg.is_null() {
+            wtime_wasi_config_t::default()
+        } else {
+            // SAFETY: Checked non-null above.
+            unsafe { (*wasi_cfg).clone() }
+        };
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).wasi = cloned };
+        Ok(())
+    })
+}
+
+fn prepare_http_server_parts(
+    component: &NativeComponent,
+    cfg: &wtime_http_config_t,
+) -> Result<(bool, TcpListener), String> {
+    let is_p3_http = component_exports_interface(component, WASI_P3_HTTP_HANDLER);
+    let is_p2_http = component_exports_interface(component, WASI_HTTP_INCOMING_HANDLER);
+    if !is_p3_http && !is_p2_http {
+        return Err(format!(
+            "component does not export '{WASI_HTTP_INCOMING_HANDLER}' (0.2.x) or '{WASI_P3_HTTP_HANDLER}' (0.3.x)"
+        ));
+    }
+    // Validate preopens & sandbox upfront before binding the listener.
+    let _ = cfg.wasi.build_ctx()?;
+    let listener = TcpListener::bind(&cfg.bind_addr)
+        .map_err(|err| format!("failed to bind '{}': {err}", cfg.bind_addr))?;
+    Ok((is_p3_http, listener))
+}
+
+fn run_http_server_loop(
+    engine: &Engine,
+    component: &NativeComponent,
+    is_p3_http: bool,
+    listener: TcpListener,
+    cfg: wtime_http_config_t,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let wasi_template = cfg.wasi;
+    let wasi_p2_cfg = WasiP2Config::new().with_net_policy(wasi_template.net_policy.clone());
+    let server_cfg = HttpServerConfig {
+        wasi_config: wasi_p2_cfg,
+        workers: cfg.workers,
+        enable_http2: cfg.enable_http2,
+        shutdown: Some(shutdown),
+        max_fuel: cfg.max_fuel,
+        epoch_timeout: cfg.epoch_timeout,
+        shutdown_timeout: cfg.shutdown_timeout,
+        ..HttpServerConfig::default()
+    };
+    if is_p3_http {
+        serve_wasi_p3_http_fallible(engine, component, listener, server_cfg, move || {
+            wasi_template
+                .build_ctx()
+                .map_err(|msg| component_err(ComponentError::canon(msg)))
+        })
+        .map_err(|err| err.to_string())
+    } else {
+        serve_wasi_http_fallible(engine, component, listener, server_cfg, move || {
+            wasi_template
+                .build_ctx()
+                .map_err(|msg| component_err(ComponentError::canon(msg)))
+        })
+        .map_err(|err| err.to_string())
+    }
+}
+
+/// Starts a non-blocking WASI HTTP server on a background thread (auto-dispatching Preview 2 or
+/// Preview 3 HTTP handler components).
+///
+/// # Safety
+/// `engine` and `component` must be valid non-null handles; `http_cfg` and `err_out` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_server_start(
+    engine: *const wtime_engine_t,
+    component: *const wtime_component_t,
+    http_cfg: *const wtime_http_config_t,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_http_server_t {
+    ffi_ptr_boundary(err_out, || {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        if component.is_null() {
+            return Err("null wtime_component_t handle".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let eng = unsafe { (*engine).inner.clone() };
+        // SAFETY: Checked non-null above.
+        let comp = unsafe { (*component).inner.clone() };
+        let cfg = if http_cfg.is_null() {
+            wtime_http_config_t::default()
+        } else {
+            // SAFETY: Checked non-null above.
+            unsafe { (*http_cfg).clone() }
+        };
+
+        let (is_p3_http, listener) = prepare_http_server_parts(&comp, &cfg)?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| format!("failed to query listener address: {err}"))?
+            .port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("wtime-c-http-server".to_owned())
+            .spawn(move || {
+                run_http_server_loop(&eng, &comp, is_p3_http, listener, cfg, shutdown_bg)
+            })
+            .map_err(|err| format!("failed to spawn HTTP server thread: {err}"))?;
+
+        Ok(wtime_http_server_t {
+            port,
+            shutdown,
+            join_handle: Mutex::new(Some(handle)),
+        })
+    })
+}
+
+/// Returns the bound local TCP port of `server`, or `0` if `server` is `NULL`.
+///
+/// # Safety
+/// If non-null, `server` must be a live handle returned by [`wtime_http_server_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_server_port(server: *const wtime_http_server_t) -> u16 {
+    if server.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `server` is a live handle.
+    unsafe { (*server).port }
+}
+
+/// Signals `server` to stop accepting new connections, drains active requests, and joins the
+/// background server thread. Safe to call more than once.
+///
+/// # Safety
+/// `server` must be a valid non-null handle returned by [`wtime_http_server_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_server_shutdown(
+    server: *mut wtime_http_server_t,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if server.is_null() {
+            return Err("null wtime_http_server_t handle".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let srv = unsafe { &*server };
+        srv.shutdown.store(true, Ordering::Release);
+        let handle = srv
+            .join_handle
+            .lock()
+            .map_err(|_| "HTTP server state lock poisoned".to_owned())?
+            .take();
+        if let Some(h) = handle {
+            match h.join() {
+                Ok(res) => res?,
+                Err(payload) => return Err(panic_payload_to_string(payload)),
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Shuts down `server` (if still running) and frees its handle. Safe to pass `NULL`.
+///
+/// # Safety
+/// If non-null, `server` must be a live handle returned by [`wtime_http_server_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_http_server_delete(server: *mut wtime_http_server_t) {
+    if server.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `server` was allocated via `Box::into_raw` in `wtime_http_server_start`.
+        let boxed = unsafe { Box::from_raw(server) };
+        boxed.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = boxed.join_handle.lock()
+            && let Some(h) = guard.take()
+        {
+            let _ = h.join();
+        }
+    }));
+}
+
+/// Blocking convenience entrypoint serving a WASI HTTP Preview 2 or Preview 3 component on the
+/// calling thread until `SIGINT`/`SIGTERM` is received.
+///
+/// # Safety
+/// `engine` and `component` must be valid non-null handles; `http_cfg` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_serve_wasi_http(
+    engine: *const wtime_engine_t,
+    component: *const wtime_component_t,
+    http_cfg: *const wtime_http_config_t,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        if component.is_null() {
+            return Err("null wtime_component_t handle".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let eng = unsafe { &(*engine).inner };
+        // SAFETY: Checked non-null above.
+        let comp = unsafe { &(*component).inner };
+        let cfg = if http_cfg.is_null() {
+            wtime_http_config_t::default()
+        } else {
+            // SAFETY: Checked non-null above.
+            unsafe { (*http_cfg).clone() }
+        };
+        let (is_p3_http, listener) = prepare_http_server_parts(comp, &cfg)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let _sig = ShutdownSignal::install_with_flag(Arc::clone(&shutdown))
+            .map_err(|err| format!("failed to install shutdown signal: {err}"))?;
+        run_http_server_loop(eng, comp, is_p3_http, listener, cfg, shutdown)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2352,6 +3122,159 @@ mod tests {
                 wtime_component_deserialize(engine, &dummy_byte, too_big_bytes, &mut err);
             assert!(comp_ptr.is_null() && !err.is_null());
             wtime_error_delete(err);
+            wtime_engine_delete(engine);
+        }
+    }
+
+    #[test]
+    fn linker_error_pooling_and_http_null_and_error_guards() {
+        use std::sync::atomic::AtomicUsize;
+
+        static FIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn test_finalizer(_ud: *mut c_void) {
+            FIN_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn noop_cb(
+            _ud: *mut c_void,
+            _params: *const wtime_val_t,
+            _nparams: usize,
+            _results: *mut wtime_val_t,
+            _nresults: usize,
+        ) -> *mut wtime_error_t {
+            ptr::null_mut()
+        }
+
+        // SAFETY: Exercises NULL safety and validation errors on Track 4 C API entry points.
+        unsafe {
+            // wtime_error_new: non-null and null fallback.
+            let msg = CString::new("boom-custom").unwrap();
+            let e1 = wtime_error_new(msg.as_ptr());
+            assert!(!e1.is_null());
+            assert_eq!(
+                CStr::from_ptr(wtime_error_message(e1)).to_str().unwrap(),
+                "boom-custom"
+            );
+            wtime_error_delete(e1);
+
+            let e_null = wtime_error_new(ptr::null());
+            assert!(!e_null.is_null());
+            assert_eq!(
+                CStr::from_ptr(wtime_error_message(e_null))
+                    .to_str()
+                    .unwrap(),
+                "host error"
+            );
+            wtime_error_delete(e_null);
+
+            // wtime_config_pooling: NULL safe, toggles pooling cleanly.
+            wtime_config_pooling(ptr::null_mut(), true, 16);
+            let cfg = wtime_config_new();
+            assert!(!cfg.is_null());
+            wtime_config_pooling(cfg, true, 16);
+            wtime_config_pooling(cfg, false, 0);
+            wtime_config_pooling(cfg, true, 8);
+
+            let mut err: *mut wtime_error_t = ptr::null_mut();
+            let engine = wtime_engine_new(cfg, &mut err);
+            assert!(err.is_null() && !engine.is_null());
+            wtime_config_delete(cfg);
+
+            // Linker NULL safety & failed define_func must NOT invoke finalizer.
+            wtime_linker_delete(ptr::null_mut());
+            let bad_lnk = wtime_linker_new(ptr::null(), &mut err);
+            assert!(bad_lnk.is_null() && !err.is_null());
+            wtime_error_delete(err);
+            err = ptr::null_mut();
+
+            let lnk = wtime_linker_new(engine, &mut err);
+            assert!(err.is_null() && !lnk.is_null());
+
+            let mod_name = CString::new("host").unwrap();
+            let fn_name = CString::new("bad").unwrap();
+            let fin_before = FIN_COUNT.load(Ordering::SeqCst);
+            let invalid_kind: [u8; 1] = [0xff];
+            let err_kind = wtime_linker_define_func(
+                lnk,
+                mod_name.as_ptr(),
+                fn_name.as_ptr(),
+                invalid_kind.as_ptr(),
+                1,
+                ptr::null(),
+                0,
+                Some(noop_cb),
+                ptr::null_mut(),
+                Some(test_finalizer),
+            );
+            assert!(!err_kind.is_null());
+            wtime_error_delete(err_kind);
+            assert_eq!(
+                FIN_COUNT.load(Ordering::SeqCst),
+                fin_before,
+                "finalizer must not run when define_func fails"
+            );
+
+            let err_null_cb = wtime_linker_define_func(
+                lnk,
+                mod_name.as_ptr(),
+                fn_name.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                None,
+                ptr::null_mut(),
+                Some(test_finalizer),
+            );
+            assert!(!err_null_cb.is_null());
+            wtime_error_delete(err_null_cb);
+            assert_eq!(FIN_COUNT.load(Ordering::SeqCst), fin_before);
+
+            let inst_bad = wtime_linker_instantiate(lnk, ptr::null_mut(), ptr::null(), &mut err);
+            assert!(inst_bad.is_null() && !err.is_null());
+            wtime_error_delete(err);
+            err = ptr::null_mut();
+
+            wtime_linker_delete(lnk);
+
+            // HTTP config & server NULL safety and validation.
+            wtime_http_config_delete(ptr::null_mut());
+            wtime_http_config_set_workers(ptr::null_mut(), 4);
+            wtime_http_config_set_max_fuel(ptr::null_mut(), 100);
+            wtime_http_config_set_epoch_timeout_ms(ptr::null_mut(), 50);
+            wtime_http_config_set_shutdown_timeout_ms(ptr::null_mut(), 1000);
+            wtime_http_config_set_enable_http2(ptr::null_mut(), false);
+            assert_eq!(wtime_http_server_port(ptr::null()), 0);
+            wtime_http_server_delete(ptr::null_mut());
+
+            let err_sd = wtime_http_server_shutdown(ptr::null_mut());
+            assert!(!err_sd.is_null());
+            wtime_error_delete(err_sd);
+
+            let hcfg = wtime_http_config_new();
+            assert!(!hcfg.is_null());
+            let empty_addr = CString::new("").unwrap();
+            let err_empty = wtime_http_config_set_bind_addr(hcfg, empty_addr.as_ptr());
+            assert!(!err_empty.is_null());
+            wtime_error_delete(err_empty);
+
+            let ok_addr = CString::new("127.0.0.1:0").unwrap();
+            assert!(wtime_http_config_set_bind_addr(hcfg, ok_addr.as_ptr()).is_null());
+            wtime_http_config_set_workers(hcfg, 2);
+            wtime_http_config_set_max_fuel(hcfg, 500_000);
+            wtime_http_config_set_epoch_timeout_ms(hcfg, 250);
+            wtime_http_config_set_shutdown_timeout_ms(hcfg, 2_000);
+            wtime_http_config_set_enable_http2(hcfg, true);
+            assert!(wtime_http_config_set_wasi(hcfg, ptr::null()).is_null());
+
+            let bad_srv = wtime_http_server_start(engine, ptr::null(), hcfg, &mut err);
+            assert!(bad_srv.is_null() && !err.is_null());
+            wtime_error_delete(err);
+
+            let bad_serve = wtime_serve_wasi_http(ptr::null(), ptr::null(), hcfg);
+            assert!(!bad_serve.is_null());
+            wtime_error_delete(bad_serve);
+
+            wtime_http_config_delete(hcfg);
             wtime_engine_delete(engine);
         }
     }

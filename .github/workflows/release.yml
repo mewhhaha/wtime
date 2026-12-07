@@ -66,6 +66,7 @@ jobs:
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run compile --help >/dev/null
+          ./tools/wtime-component-host/target/release/wtime-run compose --help >/dev/null
           RUN_VER="$(./tools/wtime-component-host/target/release/wtime-run --version)"
           ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
           BINDGEN_VER="$(./tools/wtime-bindgen/target/release/wtime-bindgen --version)"
@@ -200,6 +201,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-component-host\target\release\wtime-run.exe compile --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-component-host\target\release\wtime-run.exe compose --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runVer = (.\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --help | Out-Null
@@ -326,6 +329,48 @@ jobs:
               --title "wtime ${TAG}" \
               --generate-notes
           fi
+      - name: Update Homebrew tap repository (optional)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *)
+              echo "Non-release tag '${TAG}'; skipping Homebrew tap update."
+              exit 0
+              ;;
+          esac
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap push (dist/wtime.rb is attached to the GitHub Release)."
+            exit 0
+          fi
+          if [ ! -f dist/wtime.rb ]; then
+            echo "error: dist/wtime.rb was not generated" >&2
+            exit 1
+          fi
+          TAP_REPO="${HOMEBREW_TAP_REPO:-${GITHUB_REPOSITORY_OWNER}/homebrew-tap}"
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TAP_DIR}"' EXIT
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Formula"
+          cp dist/wtime.rb "${TAP_DIR}/Formula/wtime.rb"
+          cd "${TAP_DIR}"
+          if git diff --quiet -- Formula/wtime.rb && [ -z "$(git status --porcelain -- Formula/wtime.rb)" ]; then
+            echo "Homebrew tap Formula/wtime.rb already up to date for ${TAG}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/wtime.rb
+          git commit -m "wtime ${TAG}"
+          git push origin HEAD
 
   publish-docker-arch:
     if: startsWith(github.ref, 'refs/tags/v')
