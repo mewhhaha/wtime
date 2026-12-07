@@ -344,6 +344,7 @@ fn ctx_layout_enforces_16_mib_cap() {
         elem_segs: Vec::new(),
         uses_bulk_elem: false,
         uses_gc: false,
+        compressed_gc_refs: false,
         uses_threads: false,
         uses_continuations: false,
         type_canon: Vec::new(),

@@ -37,7 +37,7 @@ unsafe fn object_or_free_size(infos: &[CanonTypeInfo], ptr: u64, hdr: u64) -> u6
             let cid = (hdr as u32) >> 3;
             let len = unsafe { *((ptr + 4) as *const u32) } as u64;
             let elem_sz = match &infos[cid as usize].composite {
-                CanonComposite::Array { elem, .. } => u64::from(elem.byte_size()),
+                CanonComposite::Array { elem, .. } => u64::from(elem.store_byte_size()),
                 _ => unreachable!("GC array header has non-array canon_id {cid}"),
             };
             ((8u64 + len * elem_sz) + 7) & !7
@@ -104,6 +104,7 @@ trait GcTracer {
 
 struct Collector<'a> {
     infos: &'a [CanonTypeInfo],
+    arena_base: u64,
     /// Minor GC: `[nursery_base .. nursery_end)` only (`from_old_base == from_old_end`).
     /// Compacting copy: BOTH `[from_old_base .. from_old_end)` AND `[from_nursery_base .. from_nursery_end)`.
     from_old_base: u64,
@@ -267,6 +268,21 @@ impl<'a> Collector<'a> {
         }
     }
 
+    #[inline]
+    unsafe fn trace_compressed_slot(&mut self, slot: *mut u32) {
+        let raw = unsafe { *slot };
+        if raw == 0 || (raw & 1) != 0 {
+            return;
+        }
+        let v = super::decode_compressed_slot_word(self.arena_base, raw);
+        if self.in_from(v) {
+            let nv = unsafe { self.evacuate(v) };
+            unsafe { *slot = super::encode_heap_ref(self.arena_base, nv) };
+        } else {
+            self.mark_extern_word(v);
+        }
+    }
+
     /// Traces all `GcRef`/`ExternRef` fields of one object at `obj` (skipping WeakMap tables and
     /// coalesced free blocks) and returns its 8-byte-aligned size in bytes.
     unsafe fn scan_object_fields(&mut self, obj: u64) -> u64 {
@@ -291,20 +307,20 @@ impl<'a> Collector<'a> {
                                 let slot = mask.trailing_zeros();
                                 mask &= mask - 1;
                                 unsafe {
-                                    self.trace_slot_inner(
-                                        (obj + 8 + u64::from(slot) * 8) as *mut u64,
+                                    self.trace_compressed_slot(
+                                        (obj + 8 + u64::from(slot) * 4) as *mut u32,
                                     );
                                 }
                             }
                         } else {
                             for &off in gc_ref_offs {
                                 unsafe {
-                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                    self.trace_compressed_slot((obj + u64::from(off)) as *mut u32)
                                 };
                             }
                             for &off in ext_ref_offs {
                                 unsafe {
-                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                    self.trace_compressed_slot((obj + u64::from(off)) as *mut u32)
                                 };
                             }
                         }
@@ -320,7 +336,7 @@ impl<'a> Collector<'a> {
                     CanonComposite::Array { elem, .. } => *elem,
                     _ => unreachable!(),
                 };
-                let obj_bytes = ((8u64 + len * u64::from(elem.byte_size())) + 7) & !7;
+                let obj_bytes = ((8u64 + len * u64::from(elem.store_byte_size())) + 7) & !7;
                 // Registered WeakMap reference arrays are NOT strongly traced during BFS / card scan;
                 // their `(key, value)` pairs are resolved in the ephemeron fixed-point loop!
                 if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
@@ -328,7 +344,7 @@ impl<'a> Collector<'a> {
                         || !self.live_weak_table_set.contains(&obj))
                 {
                     for i in 0..len {
-                        unsafe { self.trace_slot_inner((obj + 8 + i * 8) as *mut u64) };
+                        unsafe { self.trace_compressed_slot((obj + 8 + i * 4) as *mut u32) };
                     }
                 }
                 obj_bytes
@@ -666,6 +682,7 @@ pub(super) unsafe fn collect_minor_gc(
 
     let mut col = Collector {
         infos: &types_snap,
+        arena_base: store.gc.arena_base as u64,
         from_old_base: 0,
         from_old_end: 0,
         from_nursery_base: nursery_base,
@@ -839,6 +856,7 @@ pub(super) unsafe fn collect_minor_gc(
                     unsafe {
                         visit_backup_page_snapshot_fields(
                             col.infos,
+                            col.arena_base,
                             col.to_card_first_obj,
                             old_space_start,
                             old_base,
@@ -910,20 +928,22 @@ pub(super) unsafe fn collect_minor_gc(
                 let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
                 let pairs = len / 2;
                 for p in 0..pairs {
-                    let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-                    let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-                    let k = unsafe { *key_slot };
-                    if k == 0 {
+                    let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+                    let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+                    let k_raw = unsafe { *key_slot };
+                    if k_raw == 0 {
                         continue;
                     }
+                    let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
                     if col.in_from(k) {
                         if let Some(k_fwd) = unsafe { col.forwarded_addr(k) } {
-                            unsafe { *key_slot = k_fwd };
-                            let v = unsafe { *val_slot };
+                            unsafe { *key_slot = super::encode_heap_ref(col.arena_base, k_fwd) };
+                            let v_raw = unsafe { *val_slot };
+                            let v = super::decode_compressed_slot_word(col.arena_base, v_raw);
                             if v != 0 && (v & 1) == 0 && col.in_from(v) {
                                 let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
                                 let nv = unsafe { col.evacuate(v) };
-                                unsafe { *val_slot = nv };
+                                unsafe { *val_slot = super::encode_heap_ref(col.arena_base, nv) };
                                 if !was_fwd {
                                     progress = true;
                                     unsafe { col.scan_to_completion() };
@@ -932,11 +952,12 @@ pub(super) unsafe fn collect_minor_gc(
                         }
                     } else {
                         // Key is in Old Space or is an i31 (alive during Minor GC).
-                        let v = unsafe { *val_slot };
+                        let v_raw = unsafe { *val_slot };
+                        let v = super::decode_compressed_slot_word(col.arena_base, v_raw);
                         if v != 0 && (v & 1) == 0 && col.in_from(v) {
                             let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
                             let nv = unsafe { col.evacuate(v) };
-                            unsafe { *val_slot = nv };
+                            unsafe { *val_slot = super::encode_heap_ref(col.arena_base, nv) };
                             if !was_fwd {
                                 progress = true;
                                 unsafe { col.scan_to_completion() };
@@ -953,13 +974,16 @@ pub(super) unsafe fn collect_minor_gc(
         let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
         let pairs = len / 2;
         for p in 0..pairs {
-            let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-            let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-            let k = unsafe { *key_slot };
-            if k != 0 && col.in_from(k) {
-                unsafe {
-                    *key_slot = 0;
-                    *val_slot = 0;
+            let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+            let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+            let k_raw = unsafe { *key_slot };
+            if k_raw != 0 {
+                let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
+                if col.in_from(k) {
+                    unsafe {
+                        *key_slot = 0;
+                        *val_slot = 0;
+                    }
                 }
             }
         }
@@ -1216,6 +1240,7 @@ unsafe fn collect_major_copying(
 
     let mut col = Collector {
         infos: &types_snap,
+        arena_base: store.gc.arena_base as u64,
         from_old_base,
         from_old_end,
         from_nursery_base: nursery_base,
@@ -1300,20 +1325,22 @@ unsafe fn collect_major_copying(
             let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
             let pairs = len / 2;
             for p in 0..pairs {
-                let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-                let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-                let k = unsafe { *key_slot };
-                if k == 0 {
+                let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+                let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+                let k_raw = unsafe { *key_slot };
+                if k_raw == 0 {
                     continue;
                 }
+                let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
                 if col.in_from(k) {
                     if let Some(k_fwd) = unsafe { col.forwarded_addr(k) } {
-                        unsafe { *key_slot = k_fwd };
-                        let v = unsafe { *val_slot };
+                        unsafe { *key_slot = super::encode_heap_ref(col.arena_base, k_fwd) };
+                        let v_raw = unsafe { *val_slot };
+                        let v = super::decode_compressed_slot_word(col.arena_base, v_raw);
                         if v != 0 && (v & 1) == 0 && col.in_from(v) {
                             let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
                             let nv = unsafe { col.evacuate(v) };
-                            unsafe { *val_slot = nv };
+                            unsafe { *val_slot = super::encode_heap_ref(col.arena_base, nv) };
                             if !was_fwd {
                                 progress = true;
                                 unsafe { col.scan_to_completion() };
@@ -1324,11 +1351,12 @@ unsafe fn collect_major_copying(
                     }
                 } else if (k & 1) != 0 {
                     // Immediate i31 key (always alive if ever placed in a WeakMap table).
-                    let v = unsafe { *val_slot };
+                    let v_raw = unsafe { *val_slot };
+                    let v = super::decode_compressed_slot_word(col.arena_base, v_raw);
                     if v != 0 && (v & 1) == 0 && col.in_from(v) {
                         let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
                         let nv = unsafe { col.evacuate(v) };
-                        unsafe { *val_slot = nv };
+                        unsafe { *val_slot = super::encode_heap_ref(col.arena_base, nv) };
                         if !was_fwd {
                             progress = true;
                             unsafe { col.scan_to_completion() };
@@ -1346,13 +1374,16 @@ unsafe fn collect_major_copying(
         let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
         let pairs = len / 2;
         for p in 0..pairs {
-            let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-            let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-            let k = unsafe { *key_slot };
-            if k != 0 && col.in_from(k) {
-                unsafe {
-                    *key_slot = 0;
-                    *val_slot = 0;
+            let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+            let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+            let k_raw = unsafe { *key_slot };
+            if k_raw != 0 {
+                let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
+                if col.in_from(k) {
+                    unsafe {
+                        *key_slot = 0;
+                        *val_slot = 0;
+                    }
                 }
             }
         }
@@ -1553,6 +1584,7 @@ unsafe fn collect_major_copying(
 
 struct MarkSweepCollector<'a> {
     infos: &'a [CanonTypeInfo],
+    arena_base: u64,
     old_space_start: usize,
     old_base: u64,
     old_alloc: u64,
@@ -1698,6 +1730,19 @@ impl<'a> MarkSweepCollector<'a> {
         }
     }
 
+    #[inline]
+    unsafe fn trace_compressed_slot(&mut self, slot: *mut u32) {
+        let raw = unsafe { *slot };
+        if raw == 0 || (raw & 1) != 0 {
+            return;
+        }
+        let v = super::decode_compressed_slot_word(self.arena_base, raw);
+        let nv = unsafe { self.mark_or_evacuate(v) };
+        if nv != v {
+            unsafe { *slot = super::encode_heap_ref(self.arena_base, nv) };
+        }
+    }
+
     unsafe fn scan_object_fields(&mut self, obj: u64) {
         let hdr = unsafe { *(obj as *const u64) };
         let kind = (hdr as u32) & 6;
@@ -1719,20 +1764,20 @@ impl<'a> MarkSweepCollector<'a> {
                                 let slot = mask.trailing_zeros();
                                 mask &= mask - 1;
                                 unsafe {
-                                    self.trace_slot_inner(
-                                        (obj + 8 + u64::from(slot) * 8) as *mut u64,
+                                    self.trace_compressed_slot(
+                                        (obj + 8 + u64::from(slot) * 4) as *mut u32,
                                     );
                                 }
                             }
                         } else {
                             for &off in gc_ref_offs {
                                 unsafe {
-                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                    self.trace_compressed_slot((obj + u64::from(off)) as *mut u32)
                                 };
                             }
                             for &off in ext_ref_offs {
                                 unsafe {
-                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                    self.trace_compressed_slot((obj + u64::from(off)) as *mut u32)
                                 };
                             }
                         }
@@ -1752,7 +1797,7 @@ impl<'a> MarkSweepCollector<'a> {
                         || !self.live_weak_table_set.contains(&obj))
                 {
                     for i in 0..len {
-                        unsafe { self.trace_slot_inner((obj + 8 + i * 8) as *mut u64) };
+                        unsafe { self.trace_compressed_slot((obj + 8 + i * 4) as *mut u32) };
                     }
                 }
             }
@@ -1831,6 +1876,7 @@ pub(super) unsafe fn collect_major_mark_sweep(
 /// set, without moving them) to discover Old-gen pointers reachable through the Nursery.
 struct IncrementalMarker<'a> {
     infos: &'a [CanonTypeInfo],
+    arena_base: u64,
     old_base: u64,
     old_alloc: u64,
     nursery_base: u64,
@@ -1930,16 +1976,20 @@ impl<'a> IncrementalMarker<'a> {
                             while mask != 0 {
                                 let slot = mask.trailing_zeros();
                                 mask &= mask - 1;
-                                let v = unsafe { *((obj + 8 + u64::from(slot) * 8) as *const u64) };
+                                let raw =
+                                    unsafe { *((obj + 8 + u64::from(slot) * 4) as *const u32) };
+                                let v = super::decode_compressed_slot_word(self.arena_base, raw);
                                 unsafe { self.mark_word(v) };
                             }
                         } else {
                             for &off in gc_ref_offs {
-                                let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                                let raw = unsafe { *((obj + u64::from(off)) as *const u32) };
+                                let v = super::decode_compressed_slot_word(self.arena_base, raw);
                                 unsafe { self.mark_word(v) };
                             }
                             for &off in ext_ref_offs {
-                                let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                                let raw = unsafe { *((obj + u64::from(off)) as *const u32) };
+                                let v = super::decode_compressed_slot_word(self.arena_base, raw);
                                 unsafe { self.mark_word(v) };
                             }
                         }
@@ -1971,7 +2021,8 @@ impl<'a> IncrementalMarker<'a> {
                 }
                 if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) && !skip_weak {
                     for i in 0..len {
-                        let v = unsafe { *((obj + 8 + i * 8) as *const u64) };
+                        let raw = unsafe { *((obj + 8 + i * 4) as *const u32) };
+                        let v = super::decode_compressed_slot_word(self.arena_base, raw);
                         unsafe { self.mark_word(v) };
                     }
                 }
@@ -2133,6 +2184,7 @@ unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     {
         let mut marker = IncrementalMarker {
             infos: &types_snap,
+            arena_base: store.gc.arena_base as u64,
             old_base,
             old_alloc,
             nursery_base,
@@ -2528,6 +2580,7 @@ pub(crate) unsafe fn incremental_mark_step(
     {
         let mut marker = IncrementalMarker {
             infos: &types_snap,
+            arena_base: store.gc.arena_base as u64,
             old_base,
             old_alloc,
             nursery_base,
@@ -2592,6 +2645,7 @@ pub(crate) unsafe fn incremental_mark_step(
 #[allow(clippy::too_many_arguments)]
 unsafe fn visit_backup_page_snapshot_fields(
     infos: &[CanonTypeInfo],
+    arena_base: u64,
     card_first_obj: &[u16],
     old_space_start: usize,
     old_base: u64,
@@ -2667,6 +2721,16 @@ unsafe fn visit_backup_page_snapshot_fields(
             None
         }
     };
+    let read_backup_compressed = |field_addr: u64| -> Option<u64> {
+        let addr = field_addr as usize;
+        if addr >= page_base && addr.saturating_add(4) <= page_end {
+            let rel = addr - page_base;
+            let raw = u32::from_ne_bytes(page_bytes[rel..rel + 4].try_into().unwrap());
+            Some(super::decode_compressed_slot_word(arena_base, raw))
+        } else {
+            None
+        }
+    };
 
     while cur < limit {
         let hdr = unsafe { *(cur as *const u64) };
@@ -2695,18 +2759,20 @@ unsafe fn visit_backup_page_snapshot_fields(
                             while mask != 0 {
                                 let slot = mask.trailing_zeros();
                                 mask &= mask - 1;
-                                if let Some(w) = read_backup_word(cur + 8 + u64::from(slot) * 8) {
+                                if let Some(w) =
+                                    read_backup_compressed(cur + 8 + u64::from(slot) * 4)
+                                {
                                     visit_word(w);
                                 }
                             }
                         } else {
                             for &off in gc_ref_offs {
-                                if let Some(w) = read_backup_word(cur + u64::from(off)) {
+                                if let Some(w) = read_backup_compressed(cur + u64::from(off)) {
                                     visit_word(w);
                                 }
                             }
                             for &off in ext_ref_offs {
-                                if let Some(w) = read_backup_word(cur + u64::from(off)) {
+                                if let Some(w) = read_backup_compressed(cur + u64::from(off)) {
                                     visit_word(w);
                                 }
                             }
@@ -2723,11 +2789,11 @@ unsafe fn visit_backup_page_snapshot_fields(
                         let elems_start = cur + 8;
                         let start_i = (page_base as u64)
                             .saturating_sub(elems_start)
-                            .div_ceil(8)
+                            .div_ceil(4)
                             .min(len);
-                        let end_i = ((page_end as u64).saturating_sub(elems_start) / 8).min(len);
+                        let end_i = ((page_end as u64).saturating_sub(elems_start) / 4).min(len);
                         for i in start_i..end_i {
-                            if let Some(w) = read_backup_word(elems_start + i * 8) {
+                            if let Some(w) = read_backup_compressed(elems_start + i * 4) {
                                 visit_word(w);
                             }
                         }
@@ -3005,6 +3071,7 @@ unsafe fn collect_major_mark_sweep_inner(
 
     let mut col = MarkSweepCollector {
         infos: &types_snap,
+        arena_base: store.gc.arena_base as u64,
         old_space_start,
         old_base,
         old_alloc: old_alloc_before,
@@ -3120,6 +3187,7 @@ unsafe fn collect_major_mark_sweep_inner(
                     unsafe {
                         visit_backup_page_snapshot_fields(
                             col.infos,
+                            col.arena_base,
                             col.scratch_card_first_obj,
                             old_space_start,
                             old_base,
@@ -3208,30 +3276,32 @@ unsafe fn collect_major_mark_sweep_inner(
             let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
             let pairs = len / 2;
             for p in 0..pairs {
-                let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-                let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-                let k = unsafe { *key_slot };
-                if k == 0 {
+                let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+                let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+                let k_raw = unsafe { *key_slot };
+                if k_raw == 0 {
                     continue;
                 }
+                let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
                 let key_live = if (k & 1) != 0 {
                     true
                 } else if let Some(k_new) = unsafe { col.is_alive(k) } {
                     if k_new != k {
-                        unsafe { *key_slot = k_new };
+                        unsafe { *key_slot = super::encode_heap_ref(col.arena_base, k_new) };
                     }
                     true
                 } else {
                     false
                 };
                 if key_live {
-                    let v = unsafe { *val_slot };
+                    let v_raw = unsafe { *val_slot };
+                    let v = super::decode_compressed_slot_word(col.arena_base, v_raw);
                     if v != 0 && (v & 1) == 0 {
                         if col.in_nursery(v) || col.in_old(v) {
                             let was_alive = unsafe { col.is_alive(v).is_some() };
                             let nv = unsafe { col.mark_or_evacuate(v) };
                             if nv != v {
-                                unsafe { *val_slot = nv };
+                                unsafe { *val_slot = super::encode_heap_ref(col.arena_base, nv) };
                             }
                             if !was_alive {
                                 progress = true;
@@ -3251,13 +3321,16 @@ unsafe fn collect_major_mark_sweep_inner(
         let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
         let pairs = len / 2;
         for p in 0..pairs {
-            let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-            let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-            let k = unsafe { *key_slot };
-            if k != 0 && (k & 1) == 0 && unsafe { col.is_alive(k).is_none() } {
-                unsafe {
-                    *key_slot = 0;
-                    *val_slot = 0;
+            let key_slot = (arr_ptr + 8 + (p * 8) as u64) as *mut u32;
+            let val_slot = (arr_ptr + 8 + (p * 8 + 4) as u64) as *mut u32;
+            let k_raw = unsafe { *key_slot };
+            if k_raw != 0 {
+                let k = super::decode_compressed_slot_word(col.arena_base, k_raw);
+                if (k & 1) == 0 && unsafe { col.is_alive(k).is_none() } {
+                    unsafe {
+                        *key_slot = 0;
+                        *val_slot = 0;
+                    }
                 }
             }
         }
@@ -3716,6 +3789,7 @@ fn is_local_cont_val_type(
 
 struct ContLivenessTracer<'a> {
     infos: &'a [CanonTypeInfo],
+    arena_base: u64,
     old_base: u64,
     old_alloc: u64,
     nursery_base: u64,
@@ -3800,12 +3874,14 @@ impl ContLivenessTracer<'_> {
                         while mask != 0 {
                             let slot = mask.trailing_zeros();
                             mask &= mask - 1;
-                            let v = unsafe { *((obj + 8 + u64::from(slot) * 8) as *const u64) };
+                            let raw = unsafe { *((obj + 8 + u64::from(slot) * 4) as *const u32) };
+                            let v = super::decode_compressed_slot_word(self.arena_base, raw);
                             self.mark_gc_word(v);
                         }
                     } else {
                         for &off in gc_ref_offs {
-                            let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                            let raw = unsafe { *((obj + u64::from(off)) as *const u32) };
+                            let v = super::decode_compressed_slot_word(self.arena_base, raw);
                             self.mark_gc_word(v);
                         }
                     }
@@ -3832,7 +3908,9 @@ impl ContLivenessTracer<'_> {
                         match *elem {
                             GcStorageKind::GcRef => {
                                 for i in 0..len {
-                                    let v = unsafe { *((obj + 8 + i * 8) as *const u64) };
+                                    let raw = unsafe { *((obj + 8 + i * 4) as *const u32) };
+                                    let v =
+                                        super::decode_compressed_slot_word(self.arena_base, raw);
                                     self.mark_gc_word(v);
                                 }
                             }
@@ -3905,6 +3983,7 @@ pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize
     let live_conts = {
         let mut tracer = ContLivenessTracer {
             infos: &types_snap,
+            arena_base: store.gc.arena_base as u64,
             old_base,
             old_alloc,
             nursery_base,
@@ -4093,13 +4172,15 @@ pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize
                 ti += 1;
                 let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
                 for p in 0..(len / 2) {
-                    let k = unsafe { *((arr_ptr + 8 + (p * 16) as u64) as *const u64) };
-                    if k == 0 {
+                    let k_raw = unsafe { *((arr_ptr + 8 + (p * 8) as u64) as *const u32) };
+                    if k_raw == 0 {
                         continue;
                     }
+                    let k = super::decode_compressed_slot_word(tracer.arena_base, k_raw);
                     let key_live = (k & 1) != 0 || tracer.visited_gc.contains(&k);
                     if key_live {
-                        let v = unsafe { *((arr_ptr + 8 + (p * 16 + 8) as u64) as *const u64) };
+                        let v_raw = unsafe { *((arr_ptr + 8 + (p * 8 + 4) as u64) as *const u32) };
+                        let v = super::decode_compressed_slot_word(tracer.arena_base, v_raw);
                         if v != 0 && (v & 1) == 0 && tracer.mark_gc_word(v) {
                             progressed = true;
                         }

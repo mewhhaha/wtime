@@ -13,8 +13,8 @@ use crate::x64::ir::{
 };
 use crate::x64::module::{
     CompileBudget, GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY,
-    GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcCanonType, GcCompositeInfo, GcStorageKind,
-    X64Module,
+    GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GC_HOST_EXTERN_TAG_HI, GcCanonType,
+    GcCompositeInfo, GcRefShape, GcStorageKind, X64Module,
 };
 use crate::x64::opt::CfgDom;
 use crate::x64::{
@@ -1286,6 +1286,75 @@ impl<'a> LowerA64<'a> {
         });
     }
 
+    /// Decompresses a zero-extended 32-bit compressed GC/Extern heap word in `d` into a full
+    /// 64-bit register value for `StoreCdylib`. Uses `SGP3` as scratch.
+    fn emit_store_gc_decompress(
+        &mut self,
+        d: Reg,
+        storage: GcStorageKind,
+        shape: GcRefShape,
+        non_null: bool,
+    ) {
+        debug_assert!(self.layout.is_store && storage.is_compressed_ref());
+        debug_assert_ne!(d, SGP3);
+        match storage {
+            GcStorageKind::GcRef => match shape {
+                GcRefShape::I31Only => {}
+                GcRefShape::HeapOnly => {
+                    if non_null {
+                        self.asm.ldr_uimm(true, SGP3, CTX_REG, OFF_STORE_PTR as u32);
+                        self.asm.ldr_uimm(true, SGP3, SGP3, GC_OFF_FROM_BASE as u32);
+                        self.asm.add_r(true, d, d, SGP3);
+                    } else {
+                        let lbl_done = self.asm.new_label();
+                        self.asm.cbz(false, d, lbl_done);
+                        self.asm.ldr_uimm(true, SGP3, CTX_REG, OFF_STORE_PTR as u32);
+                        self.asm.ldr_uimm(true, SGP3, SGP3, GC_OFF_FROM_BASE as u32);
+                        self.asm.add_r(true, d, d, SGP3);
+                        self.asm.bind(lbl_done);
+                    }
+                }
+                GcRefShape::Any => {
+                    let lbl_done = self.asm.new_label();
+                    if !non_null {
+                        self.asm.cbz(false, d, lbl_done);
+                    }
+                    self.asm.tst_imm_low_bits(false, d, 1);
+                    self.asm.b_cond(Cond::Ne, lbl_done);
+                    self.asm.ldr_uimm(true, SGP3, CTX_REG, OFF_STORE_PTR as u32);
+                    self.asm.ldr_uimm(true, SGP3, SGP3, GC_OFF_FROM_BASE as u32);
+                    self.asm.add_r(true, d, d, SGP3);
+                    self.asm.bind(lbl_done);
+                }
+            },
+            GcStorageKind::ExternRef => {
+                let lbl_done = self.asm.new_label();
+                let lbl_ext_i31 = self.asm.new_label();
+                let lbl_host_ext = self.asm.new_label();
+                if !non_null {
+                    self.asm.cbz(false, d, lbl_done);
+                }
+                self.asm.tst_imm_low_bits(false, d, 1);
+                self.asm.b_cond(Cond::Ne, lbl_ext_i31);
+                self.asm.tst_imm_low_bits(false, d, 2);
+                self.asm.b_cond(Cond::Ne, lbl_host_ext);
+                self.asm.ldr_uimm(true, SGP3, CTX_REG, OFF_STORE_PTR as u32);
+                self.asm.ldr_uimm(true, SGP3, SGP3, GC_OFF_FROM_BASE as u32);
+                self.asm.add_r(true, d, d, SGP3);
+                self.asm.b(lbl_done);
+                self.asm.bind(lbl_ext_i31);
+                self.asm.mov_imm64(SGP3, GC_EXT_I31_TAG_HI);
+                self.asm.orr_r(true, d, d, SGP3);
+                self.asm.b(lbl_done);
+                self.asm.bind(lbl_host_ext);
+                self.asm.mov_imm64(SGP3, GC_HOST_EXTERN_TAG_HI);
+                self.asm.orr_r(true, d, d, SGP3);
+                self.asm.bind(lbl_done);
+            }
+            _ => unreachable!("non-compressed storage in emit_store_gc_decompress"),
+        }
+    }
+
     /// Stores a GC struct/array field of `storage` kind from SSA `val` into `[base + off]`.
     /// Must NOT clobber `base` (caller passes `SGP2` or an allocatable GP reg; uses `SGP1`/`SGP3`/`SFP1`).
     fn emit_gc_storage_store(&mut self, base: Reg, off: i32, storage: GcStorageKind, val: Val) {
@@ -1312,6 +1381,10 @@ impl<'a> LowerA64<'a> {
                 let vr = self.gp_read(val, SGP1);
                 emit_store_off(&mut self.asm, Ty::I32, Some(vr), None, base, off, SGP3);
             }
+            GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
+                let vr = self.gp_read(val, SGP1);
+                emit_store_off(&mut self.asm, Ty::I32, Some(vr), None, base, off, SGP3);
+            }
             GcStorageKind::I64
             | GcStorageKind::GcRef
             | GcStorageKind::ExternRef
@@ -1335,7 +1408,17 @@ impl<'a> LowerA64<'a> {
     }
 
     /// Loads a GC struct/array field of `kind` from `[base + off]` into SSA result `r`.
-    fn emit_gc_field_load(&mut self, r: Val, base: Reg, off: i32, kind: GcFieldLoadKind) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_gc_field_load(
+        &mut self,
+        r: Val,
+        base: Reg,
+        off: i32,
+        kind: GcFieldLoadKind,
+        storage: GcStorageKind,
+        ref_shape: GcRefShape,
+        non_null: bool,
+    ) {
         match kind {
             GcFieldLoadKind::I8S => {
                 let d = self.gp_write_reg(r);
@@ -1384,7 +1467,12 @@ impl<'a> LowerA64<'a> {
                     self.fp_commit(r, d);
                 } else {
                     let d = self.gp_write_reg(r);
-                    emit_load_off(&mut self.asm, ty, Some(d), None, base, off, SGP3);
+                    if self.layout.is_store && storage.is_compressed_ref() {
+                        emit_load_off(&mut self.asm, Ty::I32, Some(d), None, base, off, SGP3);
+                        self.emit_store_gc_decompress(d, storage, ref_shape, non_null);
+                    } else {
+                        emit_load_off(&mut self.asm, ty, Some(d), None, base, off, SGP3);
+                    }
                     self.gp_commit(r, d);
                 }
             }
@@ -1626,7 +1714,7 @@ impl<'a> LowerA64<'a> {
                 self.emit_gc_alloc_fixed(total_bytes)?;
                 self.emit_write_gc_header(SGP2, gt, true);
                 let dr2 = self.gp_read(desc, SGP1);
-                self.asm.str_uimm(true, dr2, SGP2, 8);
+                self.asm.str_uimm(!self.layout.is_store, dr2, SGP2, 8);
                 let fvals = self.ir.pool_slice(fields).to_vec();
                 for (&fv, fd) in fvals.iter().zip(field_defs.iter()) {
                     self.emit_gc_storage_store(SGP2, fd.offset as i32, fd.storage, fv);
@@ -1658,7 +1746,10 @@ impl<'a> LowerA64<'a> {
                 self.emit_gc_alloc_fixed(total_bytes)?;
                 self.emit_write_gc_header(SGP2, gt, true);
                 let dr2 = self.gp_read(desc, SGP1);
-                self.asm.str_uimm(true, dr2, SGP2, 8);
+                self.asm.str_uimm(!self.layout.is_store, dr2, SGP2, 8);
+                if self.layout.is_store {
+                    self.asm.str_uimm(false, Reg::XZR, SGP2, 12);
+                }
                 let zero_qwords = (total_bytes - 16) / 8;
                 for q in 0..zero_qwords {
                     emit_store_off(
@@ -1683,7 +1774,17 @@ impl<'a> LowerA64<'a> {
                 let or = self.gp_read(obj, SGP2);
                 self.emit_gc_null_check(or);
                 let d = self.gp_write_reg(r);
-                self.asm.ldr_uimm(true, d, or, 8);
+                if self.layout.is_store {
+                    self.asm.ldr_uimm(false, d, or, 8);
+                    self.emit_store_gc_decompress(
+                        d,
+                        GcStorageKind::GcRef,
+                        GcRefShape::HeapOnly,
+                        true,
+                    );
+                } else {
+                    self.asm.ldr_uimm(true, d, or, 8);
+                }
                 self.gp_commit(r, d);
             }
             Op::StructGet {
@@ -1694,13 +1795,21 @@ impl<'a> LowerA64<'a> {
             } => {
                 let r = res.unwrap();
                 let gt = self.module.gc_type(ty);
-                let foff = match &gt.composite {
-                    GcCompositeInfo::Struct { fields, .. } => fields[field as usize].offset as i32,
+                let fd = match &gt.composite {
+                    GcCompositeInfo::Struct { fields, .. } => fields[field as usize],
                     _ => return Err("aarch64: StructGet on non-struct type".into()),
                 };
                 let or = self.gp_read(obj, SGP2);
                 self.emit_gc_null_check(or);
-                self.emit_gc_field_load(r, or, foff, kind);
+                self.emit_gc_field_load(
+                    r,
+                    or,
+                    fd.offset as i32,
+                    kind,
+                    fd.storage,
+                    fd.ref_shape,
+                    fd.non_null,
+                );
             }
             Op::StructSet {
                 obj,
@@ -1734,7 +1843,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNew on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 self.emit_gc_alloc_array_dyn(len, elem_sz)?;
                 let len_ml = MoveLoc::from(self.loc(len));
                 match elem {
@@ -1802,7 +1911,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNewDefault on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 self.emit_gc_alloc_array_dyn(len, elem_sz)?;
                 let len_ml = MoveLoc::from(self.loc(len));
                 emit_parallel_moves(&mut self.asm, &[(MoveLoc::Gp(Reg::X1), len_ml, Ty::I32)]);
@@ -1839,7 +1948,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNewFixed on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 let evals = self.ir.pool_slice(elems).to_vec();
                 let byte_size = u32::try_from((8usize + evals.len() * (elem_sz as usize) + 7) & !7)
                     .map_err(|_| "aarch64: ArrayNewFixed byte size exceeds u32")?;
@@ -1864,7 +1973,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNewData on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 let drop_off = self
                     .layout
                     .data_dropped_off
@@ -1947,7 +2056,7 @@ impl<'a> LowerA64<'a> {
                 let r = res.unwrap();
                 let gt = self.module.gc_type(ty);
                 let elem_sz = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem.byte_size(),
+                    GcCompositeInfo::Array { elem, .. } => elem.byte_size_for(self.layout.is_store),
                     _ => return Err("aarch64: ArrayNewElem on non-array type".into()),
                 };
                 let gc_elem_desc_ro = self
@@ -2035,10 +2144,16 @@ impl<'a> LowerA64<'a> {
             } => {
                 let r = res.unwrap();
                 let gt = self.module.gc_type(ty);
-                let elem_sz = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem.byte_size(),
+                let (elem, elem_non_null, elem_ref_shape) = match gt.composite {
+                    GcCompositeInfo::Array {
+                        elem,
+                        elem_non_null,
+                        elem_ref_shape,
+                        ..
+                    } => (elem, elem_non_null, elem_ref_shape),
                     _ => return Err("aarch64: ArrayGet on non-array type".into()),
                 };
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 let ar = self.gp_read(arr, SGP2);
                 if !checked {
                     self.emit_gc_null_check(ar);
@@ -2058,7 +2173,7 @@ impl<'a> LowerA64<'a> {
                 }
                 self.asm.add_imm(true, SGP1, SGP1, 8);
                 self.asm.add_r(true, SGP2, ar, SGP1);
-                self.emit_gc_field_load(r, SGP2, 0, kind);
+                self.emit_gc_field_load(r, SGP2, 0, kind, elem, elem_ref_shape, elem_non_null);
             }
             Op::ArraySet {
                 arr,
@@ -2072,7 +2187,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArraySet on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 let ar = self.gp_read(arr, SGP2);
                 if !checked {
                     self.emit_gc_null_check(ar);
@@ -2126,7 +2241,7 @@ impl<'a> LowerA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayFill on non-array type".into()),
                 };
-                let elem_sz = elem.byte_size();
+                let elem_sz = elem.byte_size_for(self.layout.is_store);
                 match elem {
                     GcStorageKind::F32 | GcStorageKind::F64 | GcStorageKind::V128 => {
                         let moves = [
@@ -2180,7 +2295,9 @@ impl<'a> LowerA64<'a> {
             } => {
                 let gt = self.module.gc_type(dst_ty);
                 let (elem, elem_sz) = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => (elem, elem.byte_size()),
+                    GcCompositeInfo::Array { elem, .. } => {
+                        (elem, elem.byte_size_for(self.layout.is_store))
+                    }
                     _ => return Err("aarch64: ArrayCopy on non-array type".into()),
                 };
                 let moves = [
@@ -2220,7 +2337,7 @@ impl<'a> LowerA64<'a> {
             } => {
                 let gt = self.module.gc_type(ty);
                 let elem_sz = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem.byte_size(),
+                    GcCompositeInfo::Array { elem, .. } => elem.byte_size_for(self.layout.is_store),
                     _ => return Err("aarch64: ArrayInitData on non-array type".into()),
                 };
                 let moves = [
@@ -2361,9 +2478,9 @@ impl<'a> LowerA64<'a> {
                     .cbz(true, vr, if nullable { lbl_true } else { lbl_false });
                 self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
                 let vr2 = self.gp_read(val, SGP2);
-                self.asm.ldr_uimm(true, SGP2, vr2, 8);
+                self.asm.ldr_uimm(!self.layout.is_store, SGP2, vr2, 8);
                 let dr2 = self.gp_read(desc, SGP1);
-                self.asm.cmp_r(true, SGP2, dr2);
+                self.asm.cmp_r(!self.layout.is_store, SGP2, dr2);
                 self.asm.b_cond(Cond::Ne, lbl_false);
                 self.asm.bind(lbl_true);
                 let d = self.gp_write_reg(r);
@@ -2389,9 +2506,9 @@ impl<'a> LowerA64<'a> {
                 self.asm.cbz(true, vr, if nullable { lbl_ok } else { trap });
                 self.emit_gc_nonnull_matches_target(vr, heap, trap)?;
                 let vr2 = self.gp_read(val, SGP2);
-                self.asm.ldr_uimm(true, SGP2, vr2, 8);
+                self.asm.ldr_uimm(!self.layout.is_store, SGP2, vr2, 8);
                 let dr2 = self.gp_read(desc, SGP1);
-                self.asm.cmp_r(true, SGP2, dr2);
+                self.asm.cmp_r(!self.layout.is_store, SGP2, dr2);
                 self.asm.b_cond(Cond::Ne, trap);
                 self.asm.bind(lbl_ok);
                 match (self.loc(val), self.loc(r)) {
@@ -2628,7 +2745,11 @@ fn fixed_gc_alloc_bytes(op: Op, module: &X64Module) -> Option<u32> {
         },
         Op::ArrayNewFixed { ty, elems } => match module.gc_type(ty).composite {
             GcCompositeInfo::Array { elem, .. } => {
-                let sz = (8usize + (elems.len as usize) * (elem.byte_size() as usize) + 7) & !7;
+                let sz = (8usize
+                    + (elems.len as usize)
+                        * (elem.byte_size_for(module.compressed_gc_refs) as usize)
+                    + 7)
+                    & !7;
                 u32::try_from(sz).ok()
             }
             _ => None,
@@ -2684,7 +2805,7 @@ pub(super) fn outline_fixed_alloc_blocks(
         | Op::ArrayNewData { ty, len, .. }
         | Op::ArrayNewElem { ty, len, .. } => {
             matches!(module.gc_type(ty).composite, GcCompositeInfo::Array { elem, .. }
-                if constant_array_bytes(alloc.locs[len.0 as usize], elem.byte_size()).is_some())
+                if constant_array_bytes(alloc.locs[len.0 as usize], elem.byte_size_for(module.compressed_gc_refs)).is_some())
         }
         op => fixed_gc_alloc_bytes(op, module).is_some(),
     };

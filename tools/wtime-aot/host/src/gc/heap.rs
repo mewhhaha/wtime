@@ -3,10 +3,11 @@
 #[cfg(target_os = "linux")]
 use super::NURSERY_RESERVE_BYTES;
 use super::{
-    ARENA_TOTAL_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET, ExternArenaSlot, FREE_LIST_BINS,
-    GC_ADDR_RANGE_BYTES, GC_HDR_KIND_FREE, GcHeap, HostRootSlot, IncrementalPhase, NURSERY_OFFSET,
-    OLD_A_OFFSET, OLD_B_OFFSET, OLD_SPACE_CARDS_BYTES, OldFreeLists, SEMI_SPACE_RESERVE_BYTES,
-    SPACE_START_PAD, StoreExnBox, encode_free_block_hdr, page_extent, record_card_first_obj_min,
+    ARENA_TOTAL_BYTES, CAGE_ALIGN_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET,
+    ExternArenaSlot, FREE_LIST_BINS, GC_ADDR_RANGE_BYTES, GC_HDR_KIND_FREE, GcHeap, HostRootSlot,
+    IncrementalPhase, NURSERY_OFFSET, OLD_A_OFFSET, OLD_B_OFFSET, OLD_SPACE_CARDS_BYTES,
+    OldFreeLists, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox, encode_free_block_hdr,
+    page_extent, record_card_first_obj_min,
 };
 
 use crate::abi::{StoreState, decode_host_extern_slot, encode_host_extern_raw};
@@ -230,7 +231,9 @@ impl Drop for GcHeap {
             }
             #[cfg(windows)]
             unsafe {
-                let _ = crate::os_windows::release_region(self.arena_base as *mut std::ffi::c_void);
+                let _ = crate::os_windows::release_region(
+                    self.raw_reservation as *mut std::ffi::c_void,
+                );
             }
         }
     }
@@ -262,6 +265,8 @@ impl GcHeap {
 
         Self {
             arena_base: 0,
+            #[cfg(windows)]
+            raw_reservation: 0,
             old_active_is_b: false,
             init_cap,
             old_cap: init_cap,
@@ -343,20 +348,21 @@ impl GcHeap {
         }
     }
 
-    /// Reserves and commits the 16 GiB generational GC virtual arena on first use.
+    /// Reserves and commits the 4 GiB-aligned 4 GiB generational GC virtual arena on first use.
     pub(crate) fn initialize_arena(&mut self) -> Result<()> {
         if self.arena_base != 0 {
             return Ok(());
         }
         let init_cap = self.old_cap.min(self.heap_cap).max(64 * 1024);
         let nursery_cap = self.nursery_cap.min(self.heap_cap).max(32 * 1024);
+        let reserve_len = ARENA_TOTAL_BYTES + CAGE_ALIGN_BYTES;
 
         #[cfg(unix)]
-        let base = {
+        let arena_base = {
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    ARENA_TOTAL_BYTES,
+                    reserve_len,
                     libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                     -1,
@@ -364,19 +370,43 @@ impl GcHeap {
                 )
             };
             if p == libc::MAP_FAILED {
-                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+                return Err(Error::msg(
+                    "failed to reserve 4 GiB-aligned GC virtual cage",
+                ));
             }
-            p
+            let raw_base = p as usize;
+            let aligned_base = (raw_base + CAGE_ALIGN_BYTES - 1) & !(CAGE_ALIGN_BYTES - 1);
+            let lead = aligned_base - raw_base;
+            if lead > 0 {
+                unsafe {
+                    let _ = libc::munmap(raw_base as *mut libc::c_void, lead);
+                }
+            }
+            let tail_start = aligned_base + ARENA_TOTAL_BYTES;
+            let tail = (raw_base + reserve_len) - tail_start;
+            if tail > 0 {
+                unsafe {
+                    let _ = libc::munmap(tail_start as *mut libc::c_void, tail);
+                }
+            }
+            assert_eq!(aligned_base & (CAGE_ALIGN_BYTES - 1), 0);
+            assert!(aligned_base >= CAGE_ALIGN_BYTES);
+            aligned_base
         };
         #[cfg(windows)]
-        let base = {
-            let p = unsafe { crate::os_windows::reserve_region(ARENA_TOTAL_BYTES) };
+        let (arena_base, raw_reservation) = {
+            let p = unsafe { crate::os_windows::reserve_region(reserve_len) };
             if p.is_null() {
-                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+                return Err(Error::msg(
+                    "failed to reserve 4 GiB-aligned GC virtual cage",
+                ));
             }
-            p
+            let raw_base = p as usize;
+            let aligned_base = (raw_base + CAGE_ALIGN_BYTES - 1) & !(CAGE_ALIGN_BYTES - 1);
+            assert_eq!(aligned_base & (CAGE_ALIGN_BYTES - 1), 0);
+            assert!(aligned_base >= CAGE_ALIGN_BYTES);
+            (aligned_base, raw_base)
         };
-        let arena_base = base as usize;
         #[cfg(target_os = "linux")]
         unsafe {
             // Keep Young Nursery and Card Table on 4 KiB base pages so sparse young
@@ -430,11 +460,11 @@ impl GcHeap {
         if !commit_ok {
             #[cfg(unix)]
             unsafe {
-                let _ = libc::munmap(base, ARENA_TOTAL_BYTES);
+                let _ = libc::munmap(arena_base as *mut libc::c_void, ARENA_TOTAL_BYTES);
             }
             #[cfg(windows)]
             unsafe {
-                let _ = crate::os_windows::release_region(base);
+                let _ = crate::os_windows::release_region(raw_reservation as *mut std::ffi::c_void);
             }
             return Err(Error::msg(
                 "failed to commit initial generational GC spaces",
@@ -444,6 +474,10 @@ impl GcHeap {
         self.interrupt.set_region(nursery_start, nursery_commit);
 
         self.arena_base = arena_base;
+        #[cfg(windows)]
+        {
+            self.raw_reservation = raw_reservation;
+        }
         self.old_cap = init_cap;
         self.old_alloc_ptr = (arena_base + OLD_A_OFFSET + SPACE_START_PAD) as u64;
         self.old_a_commit = old_a_commit;
@@ -1096,7 +1130,8 @@ impl GcHeap {
         ptr >= base && ptr < base.wrapping_add(GC_ADDR_RANGE_BYTES as u64) && (ptr & 7) == 0
     }
 
-    /// Converts an active-heap 64-bit GC pointer / i31 / null into a compact 32-bit raw handle.
+    /// Converts an active-heap 64-bit GC pointer / i31 / null into a compact 32-bit raw handle
+    /// (identical to the 4 GiB cage-relative compressed pointer encoding).
     #[inline]
     pub(crate) fn abi_word_to_raw_u32(&self, word: u64) -> u32 {
         if word == 0 {
@@ -1110,8 +1145,8 @@ impl GcHeap {
                     && off < (GC_ADDR_RANGE_BYTES as u64)
                     && (off & 7) == 0
             );
-            let raw = (off >> 2) as u32;
-            debug_assert!(raw != 0 && (raw & 1) == 0);
+            let raw = off as u32;
+            debug_assert!(raw != 0 && (raw & 7) == 0);
             raw
         }
     }
@@ -1124,7 +1159,7 @@ impl GcHeap {
         } else if (raw & 1) != 0 {
             u64::from(raw)
         } else {
-            (self.arena_base as u64).wrapping_add(u64::from(raw) << 2)
+            (self.arena_base as u64) | u64::from(raw)
         }
     }
 

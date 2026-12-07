@@ -25,8 +25,7 @@ use wtime_aot::x64::store_rt::STORE_ABI_VERSION;
 use wtime_aot::x64::{CTX_HEADER_BYTES, OFF_STORE_INSTANCE_ID};
 
 const SNAPSHOT_WIRE_MAGIC: &[u8; 8] = b"WTSN0001";
-const SNAPSHOT_WIRE_VERSION_V1: u32 = 1;
-const SNAPSHOT_WIRE_VERSION_V2: u32 = 2;
+const SNAPSHOT_WIRE_VERSION_V3: u32 = 3;
 
 fn current_arch_tag() -> u8 {
     match std::env::consts::ARCH {
@@ -452,13 +451,7 @@ impl StoreSnapshot {
                 .map(|m| 12 + m.nonzero_pages.len() * (8 + 4096))
                 .sum::<usize>()
             + 4096;
-        let has_conts =
-            !self.cont_slots.is_empty() || self.tables.iter().any(|t| !t.cont_entries.is_empty());
-        let wire_version = if has_conts {
-            SNAPSHOT_WIRE_VERSION_V2
-        } else {
-            SNAPSHOT_WIRE_VERSION_V1
-        };
+        let wire_version = SNAPSHOT_WIRE_VERSION_V3;
         let mut out = Vec::with_capacity(estimated_cap);
         out.extend_from_slice(SNAPSHOT_WIRE_MAGIC);
         write_u32(&mut out, wire_version);
@@ -508,12 +501,10 @@ impl StoreSnapshot {
                 write_u32(&mut out, idx);
                 write_func_target(&mut out, target);
             }
-            if wire_version >= SNAPSHOT_WIRE_VERSION_V2 {
-                write_u32(&mut out, tbl.cont_entries.len() as u32);
-                for &(idx, handle) in &tbl.cont_entries {
-                    write_u32(&mut out, idx);
-                    write_u64(&mut out, handle);
-                }
+            write_u32(&mut out, tbl.cont_entries.len() as u32);
+            for &(idx, handle) in &tbl.cont_entries {
+                write_u32(&mut out, idx);
+                write_u64(&mut out, handle);
             }
         }
 
@@ -570,30 +561,28 @@ impl StoreSnapshot {
             write_root_word(&mut out, rw);
         }
 
-        if wire_version >= SNAPSHOT_WIRE_VERSION_V2 {
-            write_u32(&mut out, self.cont_slots.len() as u32);
-            for sc in &self.cont_slots {
-                write_u32(&mut out, sc.generation);
-                write_u32(&mut out, sc.last_cont_cid);
-                match &sc.start {
-                    None => out.push(0),
-                    Some(start) => {
-                        out.push(1);
-                        write_u32(&mut out, start.cont_cid);
-                        write_func_target(&mut out, start.func_target);
-                        write_u32(&mut out, start.rets_words);
-                        write_u64_slice(&mut out, &start.bound_words);
-                        write_u32_slice(&mut out, &start.bound_gc_indices);
-                        write_u32(&mut out, start.bound_func_patches.len() as u32);
-                        for &(wi, target) in &start.bound_func_patches {
-                            write_u32(&mut out, wi);
-                            write_func_target(&mut out, target);
-                        }
+        write_u32(&mut out, self.cont_slots.len() as u32);
+        for sc in &self.cont_slots {
+            write_u32(&mut out, sc.generation);
+            write_u32(&mut out, sc.last_cont_cid);
+            match &sc.start {
+                None => out.push(0),
+                Some(start) => {
+                    out.push(1);
+                    write_u32(&mut out, start.cont_cid);
+                    write_func_target(&mut out, start.func_target);
+                    write_u32(&mut out, start.rets_words);
+                    write_u64_slice(&mut out, &start.bound_words);
+                    write_u32_slice(&mut out, &start.bound_gc_indices);
+                    write_u32(&mut out, start.bound_func_patches.len() as u32);
+                    for &(wi, target) in &start.bound_func_patches {
+                        write_u32(&mut out, wi);
+                        write_func_target(&mut out, target);
                     }
                 }
             }
-            write_u32_slice(&mut out, &self.cont_free);
         }
+        write_u32_slice(&mut out, &self.cont_free);
 
         let digest = Sha256::digest(&out);
         out.extend_from_slice(&digest);
@@ -619,9 +608,9 @@ impl StoreSnapshot {
             return Err(Error::msg("invalid StoreSnapshot magic"));
         }
         let version = r.read_u32()?;
-        if version != SNAPSHOT_WIRE_VERSION_V1 && version != SNAPSHOT_WIRE_VERSION_V2 {
+        if version != SNAPSHOT_WIRE_VERSION_V3 {
             return Err(Error::msg(format!(
-                "unsupported StoreSnapshot wire version {version}"
+                "unsupported StoreSnapshot wire version {version} (expected {SNAPSHOT_WIRE_VERSION_V3})"
             )));
         }
         let abi = r.read_u32()?;
@@ -701,18 +690,13 @@ impl StoreSnapshot {
                 let target = r.read_func_target()?;
                 func_entries.push((idx, target));
             }
-            let cont_entries = if version >= SNAPSHOT_WIRE_VERSION_V2 {
-                let ce_len = r.read_count(12)?;
-                let mut entries = Vec::with_capacity(ce_len);
-                for _ in 0..ce_len {
-                    let idx = r.read_u32()?;
-                    let handle = r.read_u64()?;
-                    entries.push((idx, handle));
-                }
-                entries
-            } else {
-                Vec::new()
-            };
+            let ce_len = r.read_count(12)?;
+            let mut cont_entries = Vec::with_capacity(ce_len);
+            for _ in 0..ce_len {
+                let idx = r.read_u32()?;
+                let handle = r.read_u64()?;
+                cont_entries.push((idx, handle));
+            }
             tables.push(SnapshotTable {
                 cur_len,
                 is_traced,
@@ -805,7 +789,7 @@ impl StoreSnapshot {
             extra_roots.push(r.read_root_word()?);
         }
 
-        let (cont_slots, cont_free) = if version >= SNAPSHOT_WIRE_VERSION_V2 {
+        let (cont_slots, cont_free) = {
             let cs_len = r.read_count(9)?;
             let mut slots = Vec::with_capacity(cs_len);
             for _ in 0..cs_len {
@@ -849,8 +833,6 @@ impl StoreSnapshot {
             }
             let free = r.read_u32_vec()?;
             (slots, free)
-        } else {
-            (Vec::new(), Vec::new())
         };
 
         if !r.is_empty() {
@@ -894,7 +876,7 @@ impl StoreSnapshot {
     fn validate_internal_invariants(&self) -> Result<()> {
         let invalid = || Error::msg("StoreSnapshot invalid wire layout");
         let live_bytes = self.heap_bytes.len();
-        if live_bytes > u32::MAX as usize
+        if live_bytes > crate::gc::SEMI_SPACE_RESERVE_BYTES - crate::gc::SPACE_START_PAD
             || !self.source_old_base.is_multiple_of(8)
             || self
                 .source_old_base
@@ -902,6 +884,7 @@ impl StoreSnapshot {
                 .is_none()
             || !live_bytes.is_multiple_of(8)
             || (live_bytes != 0 && self.source_old_base == 0)
+            || !self.gc_ref_offsets.is_empty()
         {
             return Err(invalid());
         }
@@ -909,11 +892,6 @@ impl StoreSnapshot {
         let in_heap = |off: u64| off.is_multiple_of(8) && off < live_bytes as u64;
         let heap_word = |word: u64| word.checked_sub(self.source_old_base).is_some_and(in_heap);
         let heap_slot = |off: u32| off >= 8 && valid_word_slot(live_bytes, off as usize);
-        check_offsets(
-            &self.gc_ref_offsets,
-            |&off| heap_slot(off) && heap_word(read_word(&self.heap_bytes, off as usize)),
-            |&off| off,
-        )?;
         check_offsets(
             &self.func_ref_patches,
             |&(off, _)| heap_slot(off),
@@ -1750,20 +1728,28 @@ where
     };
 
     let live_bytes = (old_end - old_base) as usize;
-    if live_bytes > u32::MAX as usize {
+    if live_bytes > crate::gc::SEMI_SPACE_RESERVE_BYTES - crate::gc::SPACE_START_PAD {
         return Err(Error::msg(
-            "StoreSnapshot heap exceeds relocation offset range",
+            "StoreSnapshot heap exceeds semi-space cage range",
         ));
     }
-    let heap_bytes = if live_bytes > 0 {
+    let mut heap_bytes = if live_bytes > 0 {
         unsafe { std::slice::from_raw_parts(old_base as *const u8, live_bytes) }.to_vec()
     } else {
         Vec::new()
     };
+    let old_cage_start = if live_bytes > 0 {
+        (old_base - store.gc.arena_base as u64) as u32
+    } else {
+        crate::gc::SPACE_START_PAD as u32
+    };
+    let old_cage_end = old_cage_start + live_bytes as u32;
+    let old_a_pad = crate::gc::SPACE_START_PAD as u32;
 
     let classifier = FuncRefClassifier::from_store(store);
 
-    // 2. Scan the compacted Old Space heap once to precompute flat GC pointer and FuncRef patch lists.
+    // 2. Scan the compacted Old Space heap once to normalize compressed 32-bit cage offsets
+    //    to `OLD_A`-relative (`SPACE_START_PAD + off`) and precompute FuncRef patch lists.
     struct CapturedObject {
         old_off: u32,
         size: u32,
@@ -1773,13 +1759,13 @@ where
         fn_end: u32,
     }
     let mut captured_objects: Vec<CapturedObject> = Vec::new();
-    let mut gc_ref_offsets: Vec<u32> = Vec::new();
+    let mut heap_gc_slots: Vec<u32> = Vec::new();
     let mut func_ref_patches: Vec<(u32, FuncRefTarget)> = Vec::new();
     let mut any_contref_seen = store.conts.has_live_continuations();
     let mut cur = old_base;
     while cur < old_end {
         let obj_start = cur;
-        let gc_start = gc_ref_offsets.len() as u32;
+        let gc_start = heap_gc_slots.len() as u32;
         let fn_start = func_ref_patches.len() as u32;
         let hdr = unsafe { *(cur as *const u64) };
         let kind = (hdr as u32) & 6;
@@ -1797,26 +1783,48 @@ where
                 };
                 if descriptor_cid.is_some() {
                     let slot_addr = cur + 8;
-                    let w = unsafe { *(slot_addr as *const u64) };
-                    if is_immediate_traced_word(w) || w < old_base || w >= old_end {
+                    let slot_off = (slot_addr - old_base) as u32;
+                    let raw = unsafe { *(slot_addr as *const u32) };
+                    if raw == 0 || (raw & 7) != 0 || raw < old_cage_start || raw >= old_cage_end {
                         return Err(Error::msg(format!(
-                            "StoreSnapshot saw invalid struct custom descriptor ref {w:#x}"
+                            "StoreSnapshot saw invalid struct custom descriptor ref {raw:#x}"
                         )));
                     }
-                    gc_ref_offsets.push((slot_addr - old_base) as u32);
+                    if old_cage_start != old_a_pad {
+                        let norm = old_a_pad + (raw - old_cage_start);
+                        heap_bytes[slot_off as usize..slot_off as usize + 4]
+                            .copy_from_slice(&norm.to_le_bytes());
+                    }
+                    heap_gc_slots.push(slot_off);
                 }
                 for f in fields {
                     let slot_addr = cur + u64::from(f.offset);
                     match f.storage {
                         GcStorageKind::GcRef | GcStorageKind::ExternRef => {
-                            let w = unsafe { *(slot_addr as *const u64) };
-                            if !is_immediate_traced_word(w) {
-                                if w < old_base || w >= old_end {
+                            let slot_off = (slot_addr - old_base) as u32;
+                            let raw = unsafe { *(slot_addr as *const u32) };
+                            if raw != 0 && (raw & 1) == 0 {
+                                if (raw & 3) == 2 {
+                                    if f.storage != GcStorageKind::ExternRef {
+                                        return Err(Error::msg(format!(
+                                            "StoreSnapshot saw host externref encoding {raw:#x} in non-extern field"
+                                        )));
+                                    }
+                                } else if (raw & 7) == 0
+                                    && raw >= old_cage_start
+                                    && raw < old_cage_end
+                                {
+                                    if old_cage_start != old_a_pad {
+                                        let norm = old_a_pad + (raw - old_cage_start);
+                                        heap_bytes[slot_off as usize..slot_off as usize + 4]
+                                            .copy_from_slice(&norm.to_le_bytes());
+                                    }
+                                    heap_gc_slots.push(slot_off);
+                                } else {
                                     return Err(Error::msg(format!(
-                                        "StoreSnapshot saw out-of-heap traced ref {w:#x}"
+                                        "StoreSnapshot saw out-of-heap traced ref {raw:#x}"
                                     )));
                                 }
-                                gc_ref_offsets.push((slot_addr - old_base) as u32);
                             }
                         }
                         GcStorageKind::OtherRef => {
@@ -1857,15 +1865,31 @@ where
                 match *elem {
                     GcStorageKind::GcRef | GcStorageKind::ExternRef => {
                         for i in 0..len {
-                            let slot_addr = cur + 8 + i * 8;
-                            let w = unsafe { *(slot_addr as *const u64) };
-                            if !is_immediate_traced_word(w) {
-                                if w < old_base || w >= old_end {
+                            let slot_addr = cur + 8 + i * 4;
+                            let slot_off = (slot_addr - old_base) as u32;
+                            let raw = unsafe { *(slot_addr as *const u32) };
+                            if raw != 0 && (raw & 1) == 0 {
+                                if (raw & 3) == 2 {
+                                    if *elem != GcStorageKind::ExternRef {
+                                        return Err(Error::msg(format!(
+                                            "StoreSnapshot saw host externref encoding {raw:#x} in non-extern array"
+                                        )));
+                                    }
+                                } else if (raw & 7) == 0
+                                    && raw >= old_cage_start
+                                    && raw < old_cage_end
+                                {
+                                    if old_cage_start != old_a_pad {
+                                        let norm = old_a_pad + (raw - old_cage_start);
+                                        heap_bytes[slot_off as usize..slot_off as usize + 4]
+                                            .copy_from_slice(&norm.to_le_bytes());
+                                    }
+                                    heap_gc_slots.push(slot_off);
+                                } else {
                                     return Err(Error::msg(format!(
-                                        "StoreSnapshot saw out-of-heap array ref {w:#x}"
+                                        "StoreSnapshot saw out-of-heap array ref {raw:#x}"
                                     )));
                                 }
-                                gc_ref_offsets.push((slot_addr - old_base) as u32);
                             }
                         }
                     }
@@ -1897,7 +1921,7 @@ where
                     }
                     _ => {}
                 }
-                cur += ((8u64 + len * u64::from(elem.byte_size())) + 7) & !7;
+                cur += ((8u64 + len * u64::from(elem.store_byte_size())) + 7) & !7;
             }
             GC_HDR_KIND_INTERNAL_EXTERN => {
                 let payload = unsafe { *((cur + 8) as *const u64) };
@@ -1918,7 +1942,7 @@ where
             old_off: (obj_start - old_base) as u32,
             size: (cur - obj_start) as u32,
             gc_start,
-            gc_end: gc_ref_offsets.len() as u32,
+            gc_end: heap_gc_slots.len() as u32,
             fn_start,
             fn_end: func_ref_patches.len() as u32,
         });
@@ -2346,7 +2370,7 @@ where
         from_wire: false,
         heap_bytes,
         old_card_first_obj: store.gc.old_card_first_obj.clone(),
-        gc_ref_offsets,
+        gc_ref_offsets: Vec::new(),
         func_ref_patches,
         instances,
         memories,
@@ -2369,37 +2393,38 @@ where
         #[cfg(target_os = "linux")]
         cow_backing: OnceLock::new(),
     };
-    // Segregate relocation-free leaf objects (primitive arrays, UTF-16 string buffers,
-    // pointer-free structs) into a dense prefix `[0 .. leaf_bytes)` so Linux snapshot restores
+    // Segregate all non-FuncRef GC objects (both leaves AND pointer-bearing structs/arrays,
+    // since compressed 32-bit cage offsets are relocation-free across Stores!) into a dense
+    // prefix `[0 .. cow_obj_bytes)` ahead of FuncRef-bearing objects so Linux snapshot restores
     // can `MAP_PRIVATE` CoW-map full pages from a shared `memfd` with zero relocations.
-    let leaf_bytes: usize = captured_objects
+    let cow_obj_bytes: usize = captured_objects
         .iter()
-        .filter(|o| o.gc_end == o.gc_start && o.fn_end == o.fn_start)
+        .filter(|o| o.fn_end == o.fn_start)
         .map(|o| o.size as usize)
         .sum();
     let host_page = crate::memory::host_page_size();
-    if leaf_bytes > 0
-        && leaf_bytes < live_bytes
-        && crate::gc::SPACE_START_PAD + leaf_bytes >= host_page
+    if cow_obj_bytes > 0
+        && cow_obj_bytes < live_bytes
+        && crate::gc::SPACE_START_PAD + cow_obj_bytes >= host_page
     {
         let mut old_to_new = vec![u32::MAX; live_bytes >> 3];
-        let mut leaf_cursor = 0u32;
-        let mut ptr_cursor = leaf_bytes as u32;
+        let mut cow_cursor = 0u32;
+        let mut fn_cursor = cow_obj_bytes as u32;
         for obj in &captured_objects {
-            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
-            let new_off = if !has_reloc {
-                let off = leaf_cursor;
-                leaf_cursor += obj.size;
+            let has_fn_reloc = obj.fn_end > obj.fn_start;
+            let new_off = if !has_fn_reloc {
+                let off = cow_cursor;
+                cow_cursor += obj.size;
                 off
             } else {
-                let off = ptr_cursor;
-                ptr_cursor += obj.size;
+                let off = fn_cursor;
+                fn_cursor += obj.size;
                 off
             };
             old_to_new[(obj.old_off >> 3) as usize] = new_off;
         }
-        debug_assert_eq!(leaf_cursor as usize, leaf_bytes);
-        debug_assert_eq!(ptr_cursor as usize, live_bytes);
+        debug_assert_eq!(cow_cursor as usize, cow_obj_bytes);
+        debug_assert_eq!(fn_cursor as usize, live_bytes);
 
         let remap_off = |off: u64| -> u64 {
             let mapped = old_to_new[(off as usize) >> 3];
@@ -2413,12 +2438,10 @@ where
 
         let mut new_heap = vec![0u8; live_bytes];
         let mut new_card_first_obj = Vec::with_capacity(snap.old_card_first_obj.len());
-        let mut new_gc_ref_offsets = Vec::with_capacity(snap.gc_ref_offsets.len());
         let mut new_func_ref_patches = Vec::with_capacity(snap.func_ref_patches.len());
 
         for obj in &captured_objects {
-            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
-            if has_reloc {
+            if obj.fn_end > obj.fn_start {
                 continue;
             }
             let src = obj.old_off as usize;
@@ -2430,28 +2453,35 @@ where
                 0,
                 (crate::gc::SPACE_START_PAD + dst) as u64,
             );
-        }
-        for obj in &captured_objects {
-            let has_reloc = obj.gc_end > obj.gc_start || obj.fn_end > obj.fn_start;
-            if !has_reloc {
-                continue;
-            }
-            let src = obj.old_off as usize;
-            let dst = old_to_new[(obj.old_off >> 3) as usize] as usize;
-            let sz = obj.size as usize;
-            new_heap[dst..dst + sz].copy_from_slice(&snap.heap_bytes[src..src + sz]);
-            crate::gc::record_card_first_obj_min(
-                &mut new_card_first_obj,
-                0,
-                (crate::gc::SPACE_START_PAD + dst) as u64,
-            );
-            for &old_slot_off in &snap.gc_ref_offsets[obj.gc_start as usize..obj.gc_end as usize] {
+            for &old_slot_off in &heap_gc_slots[obj.gc_start as usize..obj.gc_end as usize] {
                 let rel = (old_slot_off - obj.old_off) as usize;
                 let new_slot_off = dst + rel;
-                let old_ptr = read_word(&new_heap, new_slot_off);
-                let new_ptr = remap_addr(old_ptr);
-                new_heap[new_slot_off..new_slot_off + 8].copy_from_slice(&new_ptr.to_le_bytes());
-                new_gc_ref_offsets.push(new_slot_off as u32);
+                let old_raw = read_u32(&new_heap, new_slot_off);
+                let old_target = u64::from(old_raw - old_a_pad);
+                let new_raw = old_a_pad + remap_off(old_target) as u32;
+                new_heap[new_slot_off..new_slot_off + 4].copy_from_slice(&new_raw.to_le_bytes());
+            }
+        }
+        for obj in &captured_objects {
+            if obj.fn_end == obj.fn_start {
+                continue;
+            }
+            let src = obj.old_off as usize;
+            let dst = old_to_new[(obj.old_off >> 3) as usize] as usize;
+            let sz = obj.size as usize;
+            new_heap[dst..dst + sz].copy_from_slice(&snap.heap_bytes[src..src + sz]);
+            crate::gc::record_card_first_obj_min(
+                &mut new_card_first_obj,
+                0,
+                (crate::gc::SPACE_START_PAD + dst) as u64,
+            );
+            for &old_slot_off in &heap_gc_slots[obj.gc_start as usize..obj.gc_end as usize] {
+                let rel = (old_slot_off - obj.old_off) as usize;
+                let new_slot_off = dst + rel;
+                let old_raw = read_u32(&new_heap, new_slot_off);
+                let old_target = u64::from(old_raw - old_a_pad);
+                let new_raw = old_a_pad + remap_off(old_target) as u32;
+                new_heap[new_slot_off..new_slot_off + 4].copy_from_slice(&new_raw.to_le_bytes());
             }
             for &(old_slot_off, target) in
                 &snap.func_ref_patches[obj.fn_start as usize..obj.fn_end as usize]
@@ -2521,12 +2551,15 @@ where
 
         snap.heap_bytes = new_heap;
         snap.old_card_first_obj = new_card_first_obj;
-        snap.gc_ref_offsets = new_gc_ref_offsets;
         snap.func_ref_patches = new_func_ref_patches;
     }
 
     snap.validate_internal_invariants()?;
     Ok(snap)
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
 }
 
 fn read_word(bytes: &[u8], off: usize) -> u64 {
@@ -2578,7 +2611,7 @@ impl<'a> SnapshotValidator<'a> {
                         *total_bytes as usize
                     }
                     (GC_HDR_KIND_ARRAY, Some(CanonComposite::Array { elem, .. })) => {
-                        (8 + len * elem.byte_size() as usize).next_multiple_of(8)
+                        (8 + len * elem.store_byte_size() as usize).next_multiple_of(8)
                     }
                     _ => {
                         return Err(Error::msg(
@@ -2746,6 +2779,45 @@ impl<'a> SnapshotValidator<'a> {
         Ok(())
     }
 
+    fn check_compressed_heap_ref(
+        &self,
+        bytes: &[u8],
+        slot_off: usize,
+        storage: GcStorageKind,
+        ty: WR,
+    ) -> Result<()> {
+        let raw = read_u32(bytes, slot_off);
+        let is_extern = storage == GcStorageKind::ExternRef;
+        let (word, gc_reloc) = if raw == 0 {
+            (0u64, false)
+        } else if (raw & 1) != 0 {
+            if is_extern {
+                (GC_EXT_I31_TAG_HI | u64::from(raw), false)
+            } else {
+                (u64::from(raw), false)
+            }
+        } else if (raw & 3) == 2 {
+            if !is_extern {
+                return Err(Error::msg(
+                    "StoreSnapshot host ExternRef encoding inside non-extern heap slot",
+                ));
+            }
+            (crate::abi::HOST_EXTERN_TAG_HI | u64::from(raw), false)
+        } else if (raw & 7) == 0 {
+            let off = u64::from(raw)
+                .checked_sub(crate::gc::SPACE_START_PAD as u64)
+                .ok_or_else(|| {
+                    Error::msg("StoreSnapshot compressed GC pointer precedes OLD_A start pad")
+                })?;
+            (self.snap.source_old_base.wrapping_add(off), true)
+        } else {
+            return Err(Error::msg(
+                "StoreSnapshot invalid compressed GC reference alignment",
+            ));
+        };
+        self.check_ref(word, gc_reloc, None, ty)
+    }
+
     fn check_heap_refs(&self) -> Result<()> {
         let mut patches =
             SnapshotPatches::new(&self.snap.gc_ref_offsets, &self.snap.func_ref_patches);
@@ -2771,24 +2843,41 @@ impl<'a> SnapshotValidator<'a> {
                     ..
                 } => {
                     if let Some(desc_cid) = *descriptor_cid {
-                        patches.check(
-                            self,
+                        self.check_compressed_heap_ref(
                             bytes,
-                            0,
                             offset + 8,
+                            GcStorageKind::GcRef,
                             WR::new(false, WH::ExactDefined(TypeIdx(desc_cid))),
                         )?;
                     }
                     for field in fields {
                         if let WV::Ref(ty) = field.wasm_storage.unpacked() {
-                            patches.check(self, bytes, 0, offset + field.offset as usize, ty)?;
+                            let slot_off = offset + field.offset as usize;
+                            if field.storage.is_compressed_ref() {
+                                self.check_compressed_heap_ref(bytes, slot_off, field.storage, ty)?;
+                            } else {
+                                patches.check(self, bytes, 0, slot_off, ty)?;
+                            }
                         }
                     }
                 }
-                CanonComposite::Array { wasm_storage, .. } => {
+                CanonComposite::Array {
+                    elem, wasm_storage, ..
+                } => {
                     if let WV::Ref(ty) = wasm_storage.unpacked() {
-                        for i in 0..obj.array_len {
-                            patches.check(self, bytes, 0, offset + 8 + i * 8, ty)?;
+                        if elem.is_compressed_ref() {
+                            for i in 0..obj.array_len {
+                                self.check_compressed_heap_ref(
+                                    bytes,
+                                    offset + 8 + i * 4,
+                                    *elem,
+                                    ty,
+                                )?;
+                            }
+                        } else {
+                            for i in 0..obj.array_len {
+                                patches.check(self, bytes, 0, offset + 8 + i * 8, ty)?;
+                            }
                         }
                     }
                 }
@@ -4001,10 +4090,18 @@ mod cow_tests {
         let snap = src_store
             .capture_snapshot::<crate::Rooted<EqRef>>(&[])
             .expect("capture");
-        // All 16 x 32 KiB leaf byte arrays (512 KiB) must be partitioned ahead of any relocs.
+        // With compressed 32-bit cage pointers, ALL full pages of OLD_A (both the 16 x 32 KiB
+        // leaf byte arrays AND the pointer-bearing $node structs!) are relocation-free and CoW-shared.
+        let page = crate::memory::host_page_size();
+        assert!(snap.gc_ref_offsets.is_empty());
+        assert_eq!(
+            snap.cow_prefix_bytes(),
+            (crate::gc::SPACE_START_PAD + snap.heap_bytes_len()) & !(page - 1),
+            "entire page-aligned OLD_A heap must be CoW-shared when no funcrefs exist"
+        );
         assert!(
             snap.cow_prefix_bytes() >= 512 * 1024,
-            "expected >= 512 KiB CoW leaf prefix, got {}",
+            "expected >= 512 KiB CoW prefix, got {}",
             snap.cow_prefix_bytes()
         );
         let cow_heap_end = snap.cow_prefix_bytes() - crate::gc::SPACE_START_PAD;
@@ -4128,5 +4225,148 @@ mod cow_tests {
                 15
             );
         }
+    }
+
+    #[test]
+    fn compressed_pointer_graph_segregates_ahead_of_funcref_objects_for_cow() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $fn_sig (func (param i32) (result i32)))
+                (type $fn_box (struct (field (ref $fn_sig)) (field i32)))
+                (type $node (struct
+                    (field (mut (ref null $node)))
+                    (field (mut (ref null $fn_box)))
+                    (field i32)
+                    (field i64)
+                    (field i64)
+                    (field i64)
+                    (field i64)
+                    (field i64)
+                    (field i64)
+                    (field i64)))
+                (global $root (mut (ref null $node)) (ref.null $node))
+                (elem declare func $inc)
+
+                (func $inc (type $fn_sig) (param $x i32) (result i32)
+                    (i32.add (local.get $x) (i32.const 1))
+                )
+
+                (func (export "init")
+                    (local $i i32)
+                    (local $fb (ref $fn_box))
+                    (local $n (ref $node))
+                    ;; Interleave 1024 pointer-bearing $node structs (72 B each = 72 KiB > 64 KiB
+                    ;; MIN_COW_SNAPSHOT_BYTES) with 1024 funcref-bearing $fn_box structs so segregation
+                    ;; must separate them and rewrite compressed 32-bit pointers across boundaries.
+                    (loop $lp
+                        (local.set $fb (struct.new $fn_box (ref.func $inc) (local.get $i)))
+                        (local.set $n (struct.new $node
+                            (global.get $root)
+                            (local.get $fb)
+                            (local.get $i)
+                            (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)
+                            (i64.const 5) (i64.const 6) (i64.const 7)))
+                        (global.set $root (local.get $n))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $lp (i32.lt_u (local.get $i) (i32.const 1024)))
+                    )
+                )
+
+                (func (export "eval_all") (result i32)
+                    (local $cur (ref null $node))
+                    (local $sum i32)
+                    (local $fb (ref $fn_box))
+                    (local.set $cur (global.get $root))
+                    (block $done
+                        (loop $lp
+                            (br_if $done (ref.is_null (local.get $cur)))
+                            (local.set $fb (ref.as_non_null (struct.get $node 1 (ref.as_non_null (local.get $cur)))))
+                            (local.set $sum
+                                (i32.add
+                                    (local.get $sum)
+                                    (call_ref $fn_sig
+                                        (struct.get $fn_box 1 (local.get $fb))
+                                        (struct.get $fn_box 0 (local.get $fb)))))
+                            (local.set $cur (struct.get $node 0 (ref.as_non_null (local.get $cur))))
+                            (br $lp)
+                        )
+                    )
+                    (local.get $sum)
+                )
+            )"#,
+        )
+        .expect("parse wat");
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, &wasm).expect("module");
+        let linker: Linker<()> = Linker::new(&engine);
+        let pre = linker.instantiate_pre(&module).expect("pre");
+
+        let mut src_store = Store::new(&engine, ());
+        let src_inst = pre.instantiate(&mut src_store).expect("inst");
+        src_inst
+            .get_typed_func::<(), ()>(&mut src_store, "init")
+            .unwrap()
+            .call(&mut src_store, ())
+            .unwrap();
+        let expected: i32 = (0..1024).map(|i| i + 1).sum();
+        assert_eq!(
+            src_inst
+                .get_typed_func::<(), i32>(&mut src_store, "eval_all")
+                .unwrap()
+                .call(&mut src_store, ())
+                .unwrap(),
+            expected
+        );
+
+        let snap = src_store
+            .capture_snapshot::<crate::Rooted<EqRef>>(&[])
+            .expect("capture");
+        assert!(snap.gc_ref_offsets.is_empty());
+        assert_eq!(snap.func_ref_patches.len(), 1024);
+        // All 1024 pointer-bearing $node structs (~72 KiB) must land in the CoW prefix ahead of
+        // every funcref patch, even though every $node holds compressed GcRefs to both prefix
+        // ($node) and suffix ($fn_box)!
+        assert!(
+            snap.cow_prefix_bytes() >= 72 * 1024,
+            "expected >= 72 KiB CoW prefix for pointer-bearing $node structs, got {}",
+            snap.cow_prefix_bytes()
+        );
+        let cow_heap_end = snap.cow_prefix_bytes() - crate::gc::SPACE_START_PAD;
+        assert!(
+            snap.func_ref_patches
+                .iter()
+                .all(|&(off, _)| (off as usize) >= cow_heap_end)
+        );
+
+        let decoded = StoreSnapshot::from_bytes(&snap.to_bytes()).expect("wire roundtrip");
+        assert_eq!(decoded.cow_prefix_bytes(), snap.cow_prefix_bytes());
+
+        let dst = Store::new(&engine, ());
+        let restored =
+            unsafe { decoded.instantiate_prepared(dst, &pre, None, None, |_, _| unreachable!()) }
+                .expect("restore");
+        let mut dst = restored.store;
+        #[cfg(target_os = "linux")]
+        assert_eq!(dst.inner.gc.old_a_cow_bytes, decoded.cow_prefix_bytes());
+        assert_eq!(
+            restored
+                .first
+                .get_typed_func::<(), i32>(&mut dst, "eval_all")
+                .unwrap()
+                .call(&mut dst, ())
+                .unwrap(),
+            expected
+        );
+        dst.gc(None).expect("post-restore gc");
+        assert_eq!(
+            restored
+                .first
+                .get_typed_func::<(), i32>(&mut dst, "eval_all")
+                .unwrap()
+                .call(&mut dst, ())
+                .unwrap(),
+            expected
+        );
     }
 }

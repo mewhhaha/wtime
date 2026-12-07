@@ -1201,10 +1201,10 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
         assert_eq!(vm.x[0] as i32, 375);
         assert_eq!(
             vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap(),
-            heap1 + 96,
-            "opt={opt}: 4-object batch must advance alloc_ptr by exactly 96 bytes"
+            heap1 + 80,
+            "opt={opt}: 4-object batch must advance alloc_ptr by exactly 80 bytes"
         );
-        // Verify all 4 objects in `[heap1 .. heap1 + 96]` were initialized cleanly!
+        // Verify all 4 objects in `[heap1 .. heap1 + 80]` were initialized cleanly!
         assert_eq!(vm.read_u32(heap1 + 8).unwrap() as i32, 10);
         assert_eq!(vm.read_u32(heap1 + 12).unwrap() as i32, 11);
         assert_eq!(vm.read_u32(heap1 + 16 + 4).unwrap(), 3); // array len
@@ -1212,15 +1212,15 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
         assert_eq!(vm.read_u32(heap1 + 16 + 12).unwrap() as i32, 13);
         assert_eq!(vm.read_u32(heap1 + 16 + 16).unwrap() as i32, 14);
         assert_eq!(vm.read_u64(heap1 + 40 + 8).unwrap(), 0); // struct.new_default zeroed!
-        assert_eq!(vm.read_u64(heap1 + 56 + 8).unwrap(), heap1); // outer.0 == s0
-        assert_eq!(vm.read_u64(heap1 + 56 + 16).unwrap(), heap1 + 16); // outer.1 == a0
-        assert_eq!(vm.read_u64(heap1 + 56 + 24).unwrap(), heap1 + 40); // outer.2 == s1
-        assert_eq!(vm.read_u32(heap1 + 56 + 32).unwrap() as i32, 15); // outer.3 == x + 5
+        assert_eq!(vm.read_u32(heap1 + 56 + 8).unwrap(), heap1 as u32); // outer.0 == s0 (compressed)
+        assert_eq!(vm.read_u32(heap1 + 56 + 12).unwrap(), (heap1 + 16) as u32); // outer.1 == a0
+        assert_eq!(vm.read_u32(heap1 + 56 + 16).unwrap(), (heap1 + 40) as u32); // outer.2 == s1
+        assert_eq!(vm.read_u32(heap1 + 56 + 20).unwrap() as i32, 15); // outer.3 == x + 5
 
         // (b) Forced-GC slow path for `batched(20, prev)`:
-        //     Limit has room for object 0 (16 B) + extra (32 B total), NOT for full 96 B batch!
-        //     Must trigger GC ONCE requesting 96 B, relocate `prev`, poison old `prev`, and fit all 4
-        //     objects inside tight `heap2 .. heap2 + 96`.
+        //     Limit has room for object 0 (16 B) + extra (32 B total), NOT for full 80 B batch!
+        //     Must trigger GC ONCE requesting 80 B, relocate `prev`, poison old `prev`, and fit all 4
+        //     objects inside tight `heap2 .. heap2 + 80`.
         let prev_gc = vm.alloc_seg(16);
         vm.write_bytes(prev_gc, &2u64.to_le_bytes()).unwrap();
         vm.write_bytes(prev_gc + 8, &100i32.to_le_bytes()).unwrap();
@@ -1246,8 +1246,8 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
             if vm.pc == gc_hook {
                 collects += 1;
                 assert_eq!(
-                    vm.x[1], 96,
-                    "opt={opt}: ReserveAndAlloc slow path must request full batch size 96 B"
+                    vm.x[1], 80,
+                    "opt={opt}: ReserveAndAlloc slow path must request full batch size 80 B"
                 );
                 let ret = vm.x[2];
                 let ret_pc = vm.read_u64(ret).unwrap();
@@ -1283,7 +1283,7 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
                     .unwrap();
                 vm.write_bytes(
                     state + GC_OFF_ALLOC_LIMIT as u64,
-                    &(heap2 + 96).to_le_bytes(),
+                    &(heap2 + 80).to_le_bytes(),
                 )
                 .unwrap();
                 vm.x[0] = 0;
@@ -1303,7 +1303,7 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
         assert_eq!(vm.x[0] as i32, 435);
         assert_eq!(
             vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap(),
-            heap2 + 96
+            heap2 + 80
         );
 
         // (c) OOM slow path cleanly traps with TRAP_ALLOC_FAILED.
@@ -1321,7 +1321,7 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
                 break;
             }
             if vm.pc == gc_hook {
-                assert_eq!(vm.x[1], 96);
+                assert_eq!(vm.x[1], 80);
                 vm.x[0] = u64::from(TRAP_ALLOC_FAILED);
                 vm.pc = vm.x[30];
             } else {
@@ -1352,12 +1352,12 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
             if vm.pc == gc_hook {
                 spilled_collects += 1;
                 assert_eq!(
-                    vm.x[1], 176,
-                    "opt={opt}: 7-struct + 7-elem-array batch must request 176 B"
+                    vm.x[1], 152,
+                    "opt={opt}: 7-struct + 7-elem-array batch must request 152 B"
                 );
                 vm.write_bytes(
                     state + GC_OFF_ALLOC_LIMIT as u64,
-                    &(heap3 + 176).to_le_bytes(),
+                    &(heap3 + 152).to_le_bytes(),
                 )
                 .unwrap();
                 vm.x[0] = 0;
@@ -2289,9 +2289,11 @@ fn aarch64_regalloc_parity_caller_saved_gc_roots_known_young_and_x25_x27_reclaim
         let state = vm.alloc_seg(4096);
         let canon = vm.alloc_seg(64);
         let gc_hook = vm.alloc_seg(8);
+        let card_table = vm.alloc_seg(4096);
+        // Align the mock GC cage to 4 GiB so compressed 32-bit heap refs decompress cleanly.
+        vm.align_next_mmap(0x1_0000_0000);
         let old_heap = vm.alloc_seg(8192);
         let nursery = vm.alloc_seg(4096);
-        let card_table = vm.alloc_seg(4096);
         let header_word = 2u32; // type_idx=0, GC_HDR_KIND_STRUCT=2
         vm.write_bytes(canon + 12, &header_word.to_le_bytes())
             .unwrap();

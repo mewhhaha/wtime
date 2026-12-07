@@ -33,7 +33,7 @@ use super::{
 };
 
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
-pub const STORE_ABI_VERSION: u32 = 3;
+pub const STORE_ABI_VERSION: u32 = 4;
 
 pub use super::{
     STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME, STORE_CONT_OP_RESUME_THROW,
@@ -2535,7 +2535,9 @@ fn emit_store_gc_array_init_elem(_module: &X64Module, layout: &CtxLayout) -> Res
     let lbl_not_dropped = a.new_label();
     let lbl_cmp_src = a.new_label();
     let lbl_gc_copy = a.new_label();
+    let lbl_gc_copy_64 = a.new_label();
     let lbl_gc_lp = a.new_label();
+    let lbl_gc_lp_64 = a.new_label();
     let lbl_fn_lp = a.new_label();
     let lbl_fn_store = a.new_label();
     let lbl_done = a.new_label();
@@ -2573,13 +2575,12 @@ fn emit_store_gc_array_init_elem(_module: &X64Module, layout: &CtxLayout) -> Res
     a.test_rr(true, Gp::Rcx, Gp::Rcx);
     a.jcc(Cond::E, lbl_done);
 
-    // Dst ptr = arr + 8 + dst * 8
-    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rsi, 8, 8));
     a.movsxd_rm(Gp::Rax, Mem::indexed(Gp::R11, Gp::R9, 1, 8)); // gc_buf_off
     a.test_rr(true, Gp::Rax, Gp::Rax);
     a.jcc(Cond::Ns, lbl_gc_copy);
 
-    // Static u32 funcref segment -> translate via OFF_STORE_FUNC_REFS
+    // Static u32 funcref segment -> 8-byte OtherRef dst = arr + 8 + dst * 8
+    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rsi, 8, 8));
     a.movsxd_rm(Gp::Rax, Mem::indexed(Gp::R11, Gp::R9, 1, 0));
     a.add_rr(true, Gp::R11, Gp::Rax);
     a.lea(true, Gp::Rsi, Mem::indexed(Gp::R11, Gp::Rdx, 4, 0));
@@ -2599,20 +2600,38 @@ fn emit_store_gc_array_init_elem(_module: &X64Module, layout: &CtxLayout) -> Res
     a.jmp(lbl_done);
 
     a.bind(lbl_gc_copy);
+    a.mov_rm(false, Gp::R10, Mem::indexed(Gp::R11, Gp::R9, 1, 12)); // is_traced (4B compressed vs 8B OtherRef)
     a.mov_rm(
         true,
         Gp::R8,
         Mem::base_disp(Gp::R15, OFF_STORE_ELEM_BUF_PTR),
     );
     a.add_rr(true, Gp::R8, Gp::Rax);
+    a.test_rr(false, Gp::R10, Gp::R10);
+    a.jcc(Cond::E, lbl_gc_copy_64);
+    // Compressed 4-byte GcRef/ExternRef array: dst = arr + 8 + dst * 4, store low 32 bits of each 64-bit elem_buf entry.
+    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rsi, 4, 8));
     a.lea(true, Gp::Rsi, Mem::indexed(Gp::R8, Gp::Rdx, 8, 0));
     a.bind(lbl_gc_lp);
+    a.mov_rm(false, Gp::Rax, Mem::base(Gp::Rsi));
+    a.mov_mr(false, Mem::base(Gp::Rdi), Gp::Rax);
+    a.add_ri(true, Gp::Rsi, 8);
+    a.add_ri(true, Gp::Rdi, 4);
+    a.sub_ri(true, Gp::Rcx, 1);
+    a.jcc(Cond::Ne, lbl_gc_lp);
+    a.jmp(lbl_done);
+
+    // Uncompressed 8-byte OtherRef (funcref/exnref/contref) dynamic elem segment.
+    a.bind(lbl_gc_copy_64);
+    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rsi, 8, 8));
+    a.lea(true, Gp::Rsi, Mem::indexed(Gp::R8, Gp::Rdx, 8, 0));
+    a.bind(lbl_gc_lp_64);
     a.mov_rm(true, Gp::Rax, Mem::base(Gp::Rsi));
     a.mov_mr(true, Mem::base(Gp::Rdi), Gp::Rax);
     a.add_ri(true, Gp::Rsi, 8);
     a.add_ri(true, Gp::Rdi, 8);
     a.sub_ri(true, Gp::Rcx, 1);
-    a.jcc(Cond::Ne, lbl_gc_lp);
+    a.jcc(Cond::Ne, lbl_gc_lp_64);
 
     a.bind(lbl_done);
     a.xor_rr(false, Gp::R11, Gp::R11);

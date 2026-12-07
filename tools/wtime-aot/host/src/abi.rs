@@ -27,10 +27,17 @@ pub const STORE_ABI_VERSION: u32 = wtime_aot::x64::store_rt::STORE_ABI_VERSION;
 /// (`low bits == 0b10`) so `any.convert_extern` immediately boxes it into `InternalExternBox`.
 pub const HOST_EXTERN_TAG_HI: u64 = 0x5754_4558_0000_0000;
 pub const HOST_EXTERN_TAG_MASK: u64 = 0xffff_ffff_0000_0000;
+const _: () = assert!(HOST_EXTERN_TAG_HI == wtime_aot::x64::module::GC_HOST_EXTERN_TAG_HI);
 
-/// Helper to pack a 0-based `extern_arena` slot index + generation into a host `externref` word.
+/// Helper to pack a 0-based `extern_arena` slot index into a host `externref` word.
+/// The 29-bit slot index fits cleanly in the low 32 bits (`(slot_idx << 3) | 2`) so
+/// compressed 32-bit heap `ExternRef` fields round-trip losslessly.
 #[inline]
 pub const fn encode_host_extern_raw(slot_idx: u32) -> u64 {
+    assert!(
+        slot_idx < (1u32 << 29),
+        "extern_arena slot index exceeds 29-bit compressed range"
+    );
     HOST_EXTERN_TAG_HI | ((slot_idx as u64) << 3) | 2
 }
 

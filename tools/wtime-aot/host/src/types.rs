@@ -338,7 +338,7 @@ impl CanonicalTypeRegistry {
                     },
                     CompositeType::Struct(s) => {
                         let descriptor_cid = norm_st.descriptor.map(resolve_norm);
-                        let mut off: u32 = if descriptor_cid.is_some() { 16 } else { 8 };
+                        let mut off: u32 = if descriptor_cid.is_some() { 12 } else { 8 };
                         let mut fields = Vec::with_capacity(s.fields.len());
                         let mut gc_ref_offs = Vec::new();
                         let mut ext_ref_offs = Vec::new();
@@ -352,14 +352,15 @@ impl CanonicalTypeRegistry {
                         for f in &s.fields {
                             let wst = resolve_storage(f.storage);
                             let sk = storage_gc_kind(wst, &self.infos);
-                            let align = sk.align();
+                            let align = sk.store_align();
                             off = off
                                 .checked_add(align - 1)
                                 .map(|v| v & !(align - 1))
                                 .ok_or_else(|| Error::msg("GC struct offset overflow"))?;
                             if sk == GcStorageKind::GcRef {
                                 gc_ref_offs.push(off);
-                                let slot = (off - 8) / 8;
+                                debug_assert_eq!((off - 8) % 4, 0);
+                                let slot = (off - 8) / 4;
                                 if slot < 64 {
                                     gc_ref_mask |= 1u64 << slot;
                                 } else {
@@ -367,7 +368,8 @@ impl CanonicalTypeRegistry {
                                 }
                             } else if sk == GcStorageKind::ExternRef {
                                 ext_ref_offs.push(off);
-                                let slot = (off - 8) / 8;
+                                debug_assert_eq!((off - 8) % 4, 0);
+                                let slot = (off - 8) / 4;
                                 if slot < 64 {
                                     ext_ref_mask |= 1u64 << slot;
                                 } else {
@@ -381,12 +383,12 @@ impl CanonicalTypeRegistry {
                                 wasm_storage: wst,
                             });
                             off = off
-                                .checked_add(sk.byte_size())
+                                .checked_add(sk.store_byte_size())
                                 .ok_or_else(|| Error::msg("GC struct size overflow"))?;
                         }
                         let total_bytes = off
                             .checked_add(7)
-                            .map(|v| (v & !7).max(8))
+                            .map(|v| (v & !7).max(if descriptor_cid.is_some() { 16 } else { 8 }))
                             .ok_or_else(|| Error::msg("GC struct size overflow"))?;
                         CanonComposite::Struct {
                             fields,
@@ -476,7 +478,7 @@ impl CanonicalTypeRegistry {
                                 GcStorageKind::ExternRef => 2u8,
                                 _ => 0u8,
                             };
-                            (2u8, rk, elem.byte_size(), 0u32)
+                            (2u8, rk, elem.store_byte_size(), 0u32)
                         }
                         CanonComposite::Cont { .. } => (3u8, 0u8, 0u32, 0u32),
                     };
@@ -596,11 +598,12 @@ impl CanonicalTypeRegistry {
                 let mut refs_inline = true;
                 for f in &s.fields {
                     let sk = storage_gc_kind(f.storage, &self.infos);
-                    let align = sk.align();
+                    let align = sk.store_align();
                     off = (off + align - 1) & !(align - 1);
                     if sk == GcStorageKind::GcRef {
                         gc_ref_offs.push(off);
-                        let slot = (off - 8) / 8;
+                        debug_assert_eq!((off - 8) % 4, 0);
+                        let slot = (off - 8) / 4;
                         if slot < 64 {
                             gc_ref_mask |= 1u64 << slot;
                         } else {
@@ -608,7 +611,8 @@ impl CanonicalTypeRegistry {
                         }
                     } else if sk == GcStorageKind::ExternRef {
                         ext_ref_offs.push(off);
-                        let slot = (off - 8) / 8;
+                        debug_assert_eq!((off - 8) % 4, 0);
+                        let slot = (off - 8) / 4;
                         if slot < 64 {
                             ext_ref_mask |= 1u64 << slot;
                         } else {
@@ -621,7 +625,7 @@ impl CanonicalTypeRegistry {
                         mutable: f.mutable,
                         wasm_storage: f.storage,
                     });
-                    off += sk.byte_size();
+                    off += sk.store_byte_size();
                 }
                 let total_bytes = ((off + 7) & !7).max(8);
                 CanonComposite::Struct {
@@ -678,7 +682,7 @@ impl CanonicalTypeRegistry {
                     GcStorageKind::ExternRef => 2u8,
                     _ => 0u8,
                 };
-                (2u8, rk, elem.byte_size(), 0u32)
+                (2u8, rk, elem.store_byte_size(), 0u32)
             }
             CanonComposite::Cont { .. } => (3u8, 0u8, 0u32, 0u32),
         };

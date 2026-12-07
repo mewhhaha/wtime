@@ -43,6 +43,7 @@ fn verifiers_catch_invalid_ir_and_alloc() {
         elem_segs: Vec::new(),
         uses_bulk_elem: false,
         uses_gc: false,
+        compressed_gc_refs: false,
         uses_threads: false,
         uses_continuations: false,
         type_canon: Vec::new(),

@@ -491,11 +491,20 @@ pub(super) unsafe fn read_gc_storage(
     sk: GcStorageKind,
     ty: wtime_types::StorageType,
 ) -> Result<Val> {
+    let arena_base = store.gc.arena_base as u64;
     let words = unsafe {
         match sk {
             GcStorageKind::I8 => [u64::from(*ptr), 0],
             GcStorageKind::I16 => [u64::from(ptr.cast::<u16>().read()), 0],
             GcStorageKind::I32 | GcStorageKind::F32 => [u64::from(ptr.cast::<u32>().read()), 0],
+            GcStorageKind::GcRef => [
+                super::decode_heap_gc_ref(arena_base, ptr.cast::<u32>().read()),
+                0,
+            ],
+            GcStorageKind::ExternRef => [
+                super::decode_heap_extern_ref(arena_base, ptr.cast::<u32>().read()),
+                0,
+            ],
             GcStorageKind::V128 => {
                 let v = ptr.cast::<u128>().read_unaligned();
                 [v as u64, (v >> 64) as u64]
@@ -516,7 +525,7 @@ pub(super) unsafe fn init_gc_storage(
     [lo, hi]: [u64; 2],
 ) {
     if store.gc.mark_phase_active && obj_ptr != 0 && obj_ptr < store.gc.nursery_base() {
-        let field_len = (sk.byte_size() as usize).max(8);
+        let field_len = sk.store_byte_size() as usize;
         store.gc.prepare_old_write_for_incremental(obj_ptr, 8);
         store
             .gc
@@ -532,7 +541,8 @@ pub(super) unsafe fn init_gc_storage(
                     .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
             }
             GcStorageKind::GcRef | GcStorageKind::ExternRef => {
-                ptr.cast::<u64>().write(lo);
+                ptr.cast::<u32>()
+                    .write(super::encode_heap_ref(store.gc.arena_base as u64, lo));
                 store.gc.write_barrier(obj_ptr, lo);
             }
             _ => ptr.cast::<u64>().write(lo),
@@ -547,16 +557,22 @@ pub(super) unsafe fn write_gc_storage(
     sk: GcStorageKind,
     [lo, hi]: [u64; 2],
 ) {
+    let arena_base = store.gc.arena_base as u64;
     if store.gc.mark_phase_active {
         if obj_ptr != 0 && obj_ptr < store.gc.nursery_base() {
-            let field_len = (sk.byte_size() as usize).max(8);
+            let field_len = sk.store_byte_size() as usize;
             store.gc.prepare_old_write_for_incremental(obj_ptr, 8);
             store
                 .gc
                 .prepare_old_write_for_incremental(ptr as u64, field_len);
         }
         if matches!(sk, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
-            let prev = unsafe { ptr.cast::<u64>().read() };
+            let raw = unsafe { ptr.cast::<u32>().read() };
+            let prev = if sk == GcStorageKind::ExternRef {
+                super::decode_heap_extern_ref(arena_base, raw)
+            } else {
+                super::decode_heap_gc_ref(arena_base, raw)
+            };
             store.gc.record_satb_old_val(prev);
         }
     }
@@ -570,7 +586,8 @@ pub(super) unsafe fn write_gc_storage(
                     .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
             }
             GcStorageKind::GcRef | GcStorageKind::ExternRef => {
-                ptr.cast::<u64>().write(lo);
+                ptr.cast::<u32>()
+                    .write(super::encode_heap_ref(arena_base, lo));
                 store.gc.write_barrier(obj_ptr, lo);
             }
             _ => ptr.cast::<u64>().write(lo),

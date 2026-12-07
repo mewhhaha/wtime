@@ -287,6 +287,7 @@ pub fn compute_a64_abi_hash(
                         gc_storage_tag(f.storage),
                         u8::from(f.mutable),
                         u8::from(f.non_null),
+                        f.ref_shape as u8,
                     ]);
                 }
                 hash_u32(&mut salt_h, gc_ref_offs.len() as u32);
@@ -302,16 +303,19 @@ pub fn compute_a64_abi_hash(
                 elem,
                 mutable,
                 elem_non_null,
+                elem_ref_shape,
             } => {
                 salt_h.update(&[
                     2,
                     gc_storage_tag(*elem),
                     u8::from(*mutable),
                     u8::from(*elem_non_null),
+                    *elem_ref_shape as u8,
                 ]);
             }
         }
     }
+    salt_h.update(&[u8::from(module.compressed_gc_refs)]);
     let salt = salt_h.finish();
     compute_abi_hash(
         &salt,

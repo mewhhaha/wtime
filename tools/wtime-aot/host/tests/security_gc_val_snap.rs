@@ -590,9 +590,10 @@ fn snapshot_rejects_resigned_forged_immediate_and_unaligned_relocation() {
         buf[payload_len..].copy_from_slice(&digest);
     };
 
-    // 1. Forged non-i31 Immediate(0x1000) in the final extra_roots slot, re-signed with SHA-256.
+    // 1. Forged non-i31 Immediate(0x1000) in the final extra_roots slot (preceding the empty
+    //    cont_slots + cont_free u32 counts and 32-byte SHA-256 trailer), re-signed with SHA-256.
     let mut forged_imm = valid_bytes.clone();
-    let root_word_pos = forged_imm.len() - 32 - 8;
+    let root_word_pos = forged_imm.len() - 32 - 8 - 8;
     forged_imm[root_word_pos..root_word_pos + 8].copy_from_slice(&0x1000u64.to_le_bytes());
     resign(&mut forged_imm);
     assert!(
@@ -600,21 +601,58 @@ fn snapshot_rejects_resigned_forged_immediate_and_unaligned_relocation() {
         "re-signed snapshot with forged Immediate(0x1000) root must be rejected"
     );
 
-    // 2. Unaligned heap GC relocation offset (off | 1), re-signed with SHA-256.
-    let mut unaligned = valid_bytes;
-    let mut pos = 8 + 4 + 4 + 1 + 8; // magic + ver + abi + arch + source_old_base
-    let heap_len = u32::from_le_bytes(unaligned[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4 + heap_len;
-    let card_len = u32::from_le_bytes(unaligned[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4 + card_len * 2;
-    let reloc_count = u32::from_le_bytes(unaligned[pos..pos + 4].try_into().unwrap()) as usize;
-    assert!(reloc_count > 0, "expected at least one GC heap relocation");
-    let first_reloc = u32::from_le_bytes(unaligned[pos + 4..pos + 8].try_into().unwrap());
-    unaligned[pos + 4..pos + 8].copy_from_slice(&(first_reloc | 1).to_le_bytes());
-    resign(&mut unaligned);
+    // 2. Wire v3 compressed heaps must carry zero GC heap relocations; forging a non-empty
+    //    gc_ref_offsets entry must be rejected by from_bytes, and forging an unaligned compressed
+    //    pointer in heap_bytes must be rejected on restore.
+    let heap_len_pos = 8 + 4 + 4 + 1 + 8; // magic + ver + abi + arch + source_old_base
+    let heap_len = u32::from_le_bytes(
+        valid_bytes[heap_len_pos..heap_len_pos + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let heap_start = heap_len_pos + 4;
+    let card_len_pos = heap_start + heap_len;
+    let card_len = u32::from_le_bytes(
+        valid_bytes[card_len_pos..card_len_pos + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let reloc_pos = card_len_pos + 4 + card_len * 2;
+    let reloc_count = u32::from_le_bytes(valid_bytes[reloc_pos..reloc_pos + 4].try_into().unwrap());
+    assert_eq!(
+        reloc_count, 0,
+        "compressed 4 GiB cage snapshots must emit zero GC heap relocations"
+    );
+
+    let mut forged_reloc = Vec::with_capacity(valid_bytes.len() + 4);
+    forged_reloc.extend_from_slice(&valid_bytes[..reloc_pos]);
+    forged_reloc.extend_from_slice(&1u32.to_le_bytes());
+    forged_reloc.extend_from_slice(&9u32.to_le_bytes());
+    forged_reloc.extend_from_slice(&valid_bytes[reloc_pos + 4..]);
+    resign(&mut forged_reloc);
     assert!(
-        StoreSnapshot::from_bytes(&unaligned).is_err(),
-        "re-signed snapshot with unaligned GC relocation offset must be rejected"
+        StoreSnapshot::from_bytes(&forged_reloc).is_err(),
+        "re-signed snapshot with forged gc_ref_offsets entry must be rejected"
+    );
+
+    let mut bad_ptr = valid_bytes;
+    let mut patched = false;
+    for off in (0..heap_len).step_by(16) {
+        let field_pos = heap_start + off + 8;
+        let raw = u32::from_le_bytes(bad_ptr[field_pos..field_pos + 4].try_into().unwrap());
+        if raw != 0 && (raw & 7) == 0 {
+            bad_ptr[field_pos..field_pos + 4].copy_from_slice(&(raw | 4).to_le_bytes());
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "expected at least one compressed heap pointer");
+    resign(&mut bad_ptr);
+    let bad_snap = StoreSnapshot::from_bytes(&bad_ptr).unwrap();
+    let mut dst_store = Store::new(&engine, ());
+    assert!(
+        dst_store.restore_snapshot(&bad_snap).is_err(),
+        "re-signed snapshot with unaligned compressed heap pointer must be rejected on restore"
     );
 }
 

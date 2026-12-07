@@ -31,30 +31,91 @@ pub(crate) use collect::{
     compact_for_snapshot, incremental_mark_step, reclaim_unreachable_continuations,
 };
 
-/// Generational GC arena layout (16 GiB object address space + 26 MiB card table):
-/// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 6.5 GiB)` (6.5 GiB Old semi-space A)
-/// - `OLD_B`:      `[arena_base + 6.5 GiB + 64,  arena_base + 13 GiB)`  (6.5 GiB Old semi-space B)
-/// - `NURSERY`:    `[arena_base + 13 GiB + 64,   arena_base + 16 GiB)`  (3 GiB young bump-alloc space)
-/// - `CARD_TABLE`: `[arena_base + 16 GiB,        arena_base + 16 GiB + 26 MiB)` (1 B / 512 B Old card)
+/// Generational GC arena layout (4 GiB-aligned 4 GiB pointer cage + 6 MiB card table):
+/// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 1.5 GiB)` (1.5 GiB Old semi-space A)
+/// - `OLD_B`:      `[arena_base + 1.5 GiB + 64,  arena_base + 3.0 GiB)` (1.5 GiB Old semi-space B)
+/// - `NURSERY`:    `[arena_base + 3.0 GiB + 64,  arena_base + 4.0 GiB)` (1.0 GiB young bump-alloc space)
+/// - `CARD_TABLE`: `[arena_base + 4.0 GiB,       arena_base + 4.0 GiB + 6 MiB)` (1 B / 512 B Old card)
 ///
-/// Skipping the first 64 bytes of each space guarantees every live 8-byte-aligned GC object pointer
-/// `p` has an offset `off = p - arena_base` in `[64, 16 GiB)` with `off & 7 == 0`. Encoding its
-/// 32-bit raw handle as `raw = (off >> 2) as u32` (decoded as `arena_base + ((raw as u64) << 2)`)
-/// guarantees `raw != 0`, `raw & 1 == 0` (distinct from null `0` and `i31` `bit 0 == 1`).
-/// `OLD_A`, `OLD_B`, and `NURSERY` occupy disjoint address ranges, so both Nursery promotion and
-/// Major GC (`OLD_A <-> OLD_B`) always move every surviving object to a distinct raw handle.
-pub const SEMI_SPACE_RESERVE_BYTES: usize = 13usize << 29; // 6.5 GiB per Old semi-space
+/// Aligning `arena_base` to 4 GiB (`(arena_base & 0xffff_ffff) == 0`) means every live 8-byte-aligned
+/// GC heap pointer `p = arena_base + off` (`64 <= off < 4 GiB`, `off & 7 == 0`) compresses to its
+/// low 32 bits `raw = p as u32` with zero shifts and decompresses via `arena_base | raw` (`+ arena_base`).
+/// `null` (`0`), `i31`/`ExternI31` (`bit 0 == 1`), and host `ExternRef` (`low 3 bits == 0b010`)
+/// all occupy disjoint low-bit encodings in the same 32-bit compressed heap slot.
+pub(crate) const CAGE_ALIGN_BYTES: usize = 1usize << 32; // 4 GiB alignment
+pub const SEMI_SPACE_RESERVE_BYTES: usize = 3usize << 29; // 1.5 GiB per Old semi-space
 const OLD_A_OFFSET: usize = 0;
-const OLD_B_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES; // 6.5 GiB
-const NURSERY_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES * 2; // 13 GiB
-const NURSERY_RESERVE_BYTES: usize = 3usize << 30; // 3 GiB Young Nursery
-const CARD_TABLE_OFFSET: usize = NURSERY_OFFSET + NURSERY_RESERVE_BYTES; // 16 GiB
+const OLD_B_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES; // 1.5 GiB
+const NURSERY_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES * 2; // 3.0 GiB
+const NURSERY_RESERVE_BYTES: usize = 1usize << 30; // 1.0 GiB Young Nursery
+const CARD_TABLE_OFFSET: usize = NURSERY_OFFSET + NURSERY_RESERVE_BYTES; // 4.0 GiB
 const CARD_SHIFT: usize = 9; // 512 bytes per card
 pub(crate) const CARD_BYTES: usize = 1usize << CARD_SHIFT;
-const OLD_SPACE_CARDS_BYTES: usize = SEMI_SPACE_RESERVE_BYTES >> CARD_SHIFT; // 13 MiB per Old space
-pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 16 GiB (OLD_A + OLD_B + NURSERY)
-const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 16 GiB + 26 MiB
+const OLD_SPACE_CARDS_BYTES: usize = SEMI_SPACE_RESERVE_BYTES >> CARD_SHIFT; // 3 MiB per Old space
+pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 4.0 GiB (OLD_A + OLD_B + NURSERY)
+const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 4.0 GiB + 6 MiB
 pub(crate) const SPACE_START_PAD: usize = 64;
+
+/// Compresses any 64-bit `GcRef` or `ExternRef` ABI word into a 32-bit cage-relative heap slot.
+#[inline]
+pub(crate) fn encode_heap_ref(arena_base: u64, word: u64) -> u32 {
+    debug_assert_eq!(arena_base & 0xffff_ffff, 0);
+    if word != 0 && (word & 1) == 0 && crate::abi::decode_host_extern_slot(word).is_none() {
+        let off = word.wrapping_sub(arena_base);
+        debug_assert!(
+            off >= SPACE_START_PAD as u64 && off < (GC_ADDR_RANGE_BYTES as u64) && (off & 7) == 0,
+            "heap pointer {word:#x} outside 4 GiB cage at {arena_base:#x}"
+        );
+    }
+    word as u32
+}
+
+/// Decompresses a 32-bit heap `GcRef` slot (`null`, `i31`, or heap pointer) into a 64-bit ABI word.
+#[inline]
+pub(crate) fn decode_heap_gc_ref(arena_base: u64, raw: u32) -> u64 {
+    if raw == 0 {
+        0
+    } else if (raw & 1) != 0 {
+        u64::from(raw)
+    } else {
+        debug_assert_eq!(arena_base & 0xffff_ffff, 0);
+        debug_assert_eq!(raw & 7, 0);
+        arena_base | u64::from(raw)
+    }
+}
+
+/// Decompresses a 32-bit heap `ExternRef` slot (`null`, `ExternI31`, host `ExternRef`, or GC heap
+/// object) into a 64-bit ABI word.
+#[inline]
+pub(crate) fn decode_heap_extern_ref(arena_base: u64, raw: u32) -> u64 {
+    if raw == 0 {
+        0
+    } else if (raw & 1) != 0 {
+        wtime_aot::x64::module::GC_EXT_I31_TAG_HI | u64::from(raw)
+    } else if (raw & 3) == 2 {
+        crate::abi::HOST_EXTERN_TAG_HI | u64::from(raw)
+    } else {
+        debug_assert_eq!(arena_base & 0xffff_ffff, 0);
+        debug_assert_eq!(raw & 7, 0);
+        arena_base | u64::from(raw)
+    }
+}
+
+/// Decodes a compressed 32-bit `GcRef` or `ExternRef` heap slot for GC tracing:
+/// returns `0` / `bit 0 == 1` for immediates (ignored by tracers), `HOST_EXTERN_TAG_HI | raw`
+/// for host `ExternRef` handles, and `arena_base | raw` for GC heap pointers.
+#[inline]
+pub(crate) fn decode_compressed_slot_word(arena_base: u64, raw: u32) -> u64 {
+    if raw == 0 || (raw & 1) != 0 {
+        u64::from(raw)
+    } else if (raw & 3) == 2 {
+        crate::abi::HOST_EXTERN_TAG_HI | u64::from(raw)
+    } else {
+        debug_assert_eq!(arena_base & 0xffff_ffff, 0);
+        debug_assert_eq!(raw & 7, 0);
+        arena_base | u64::from(raw)
+    }
+}
 /// Allocations at or above this threshold (32 KiB) bypass the Young Nursery and allocate
 /// directly into Old Space (reusing free-list blocks or bumping Old Space without inflating Nursery).
 pub(crate) const LARGE_OBJECT_THRESHOLD: usize = 32 * 1024;
@@ -184,7 +245,9 @@ pub(crate) enum IncrementalPhase {
 /// plus root tables and Weak/Ephemeron/Extern arenas.
 pub(crate) struct GcHeap {
     pub(crate) arena_base: usize,
-    /// Which Old semi-space is currently active (`false` = `OLD_A` @ +0, `true` = `OLD_B` @ +4 GiB).
+    #[cfg(windows)]
+    pub(crate) raw_reservation: usize,
+    /// Which Old semi-space is currently active (`false` = `OLD_A` @ +0, `true` = `OLD_B` @ +1.5 GiB).
     pub(crate) old_active_is_b: bool,
     /// Initial committed bytes of Old Space (floor when shrinking back after bursts).
     pub(crate) init_cap: usize,

@@ -1757,14 +1757,14 @@ fn emit_a64_store_gc_array_init_elem(layout: &CtxLayout) -> Result<A64Asm, Strin
     a.b_cond(Cond::Hi, lbl_oob);
     a.cbz(true, Reg::X3, lbl_done);
 
-    // Dst ptr = arr + 8 + dst * 8
+    // Dst base = arr + 8 (scaled by 8 for funcref/OtherRef, or 4 for compressed GcRef/ExternRef).
     a.add_imm(true, Reg::X0, Reg::X0, 8);
-    a.add_r_lsl(true, Reg::X0, Reg::X0, Reg::X1, 3);
     a.ldrsw_uimm(Reg::X5, Reg::X10, 8); // gc_buf_off
     a.cmp_imm(true, Reg::X5, 0);
     a.b_cond(Cond::Ge, lbl_gc_copy);
 
-    // Static u32 funcref segment -> translate via OFF_STORE_FUNC_REFS
+    // Static u32 funcref segment -> translate via OFF_STORE_FUNC_REFS (8B elements).
+    a.add_r_lsl(true, Reg::X0, Reg::X0, Reg::X1, 3);
     a.ldrsw_uimm(Reg::X5, Reg::X10, 0);
     a.add_r(true, Reg::X9, Reg::X9, Reg::X5);
     a.add_r_lsl(true, Reg::X9, Reg::X9, Reg::X2, 2);
@@ -1786,13 +1786,28 @@ fn emit_a64_store_gc_array_init_elem(layout: &CtxLayout) -> Result<A64Asm, Strin
     a.ldr_uimm(true, Reg::X11, CTX_REG, OFF_STORE_ELEM_BUF_PTR as u32);
     a.add_r(true, Reg::X11, Reg::X11, Reg::X5);
     a.add_r_lsl(true, Reg::X9, Reg::X11, Reg::X2, 3);
+    let lbl_gc_copy_64 = a.new_label();
+    let lbl_gc_lp_64 = a.new_label();
+    a.ldr_uimm(false, Reg::X6, Reg::X10, 12); // is_traced (non-zero => compressed 4B GcRef/ExternRef)
+    a.cbz(false, Reg::X6, lbl_gc_copy_64);
+    a.add_r_lsl(true, Reg::X0, Reg::X0, Reg::X1, 2);
     a.bind(lbl_gc_lp);
+    a.ldr_uimm(false, Reg::X5, Reg::X9, 0);
+    a.str_uimm(false, Reg::X5, Reg::X0, 0);
+    a.add_imm(true, Reg::X9, Reg::X9, 8);
+    a.add_imm(true, Reg::X0, Reg::X0, 4);
+    a.subs_imm(true, Reg::X3, Reg::X3, 1);
+    a.b_cond(Cond::Ne, lbl_gc_lp);
+    a.b(lbl_done);
+    a.bind(lbl_gc_copy_64);
+    a.add_r_lsl(true, Reg::X0, Reg::X0, Reg::X1, 3);
+    a.bind(lbl_gc_lp_64);
     a.ldr_uimm(true, Reg::X5, Reg::X9, 0);
     a.str_uimm(true, Reg::X5, Reg::X0, 0);
     a.add_imm(true, Reg::X9, Reg::X9, 8);
     a.add_imm(true, Reg::X0, Reg::X0, 8);
     a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lbl_gc_lp);
+    a.b_cond(Cond::Ne, lbl_gc_lp_64);
 
     a.bind(lbl_done);
     a.movz(false, SGP1, 0, 0);
@@ -2065,11 +2080,11 @@ impl<'a> InitExprCtxA64<'a> {
                 emit_load_off(a, Ty::I32, Some(SGP1), None, Reg::SP, stack_off, SGP3);
                 emit_store_off(a, Ty::I32, Some(SGP1), None, obj_reg, field_off, SGP3);
             }
-            GcStorageKind::I64
-            | GcStorageKind::F64
-            | GcStorageKind::GcRef
-            | GcStorageKind::ExternRef
-            | GcStorageKind::OtherRef => {
+            GcStorageKind::GcRef | GcStorageKind::ExternRef => {
+                emit_load_off(a, Ty::I64, Some(SGP1), None, Reg::SP, stack_off, SGP3);
+                emit_store_off(a, Ty::I32, Some(SGP1), None, obj_reg, field_off, SGP3);
+            }
+            GcStorageKind::I64 | GcStorageKind::F64 | GcStorageKind::OtherRef => {
                 emit_load_off(a, Ty::I64, Some(SGP1), None, Reg::SP, stack_off, SGP3);
                 emit_store_off(a, Ty::I64, Some(SGP1), None, obj_reg, field_off, SGP3);
             }
@@ -2241,6 +2256,7 @@ impl<'a> InitExprCtxA64<'a> {
                 self.emit_alloc_fixed(a, size);
                 self.emit_write_header(a, Reg::X0, gt, true);
                 self.emit_store_field_from_stack(a, Reg::X0, 8, GcStorageKind::GcRef, desc_off);
+                a.str_uimm(false, Reg::XZR, Reg::X0, 12);
                 let zero_qwords = (size - 16) / 8;
                 if zero_qwords > 0 && zero_qwords <= 8 {
                     for q in 0..zero_qwords {
@@ -2382,7 +2398,7 @@ impl<'a> InitExprCtxA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNewDefault on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.store_byte_size();
                 self.emit_eval(a, len, false, r_cur, s_cur)?;
                 a.uxtw(Reg::X1, Reg::X0); // len
                 a.mov_imm64(SGP2, u64::from(elem_sz));
@@ -2406,7 +2422,7 @@ impl<'a> InitExprCtxA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNew on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.store_byte_size();
                 let is_traced = X64Module::storage_ref_kind(elem_storage).is_traced();
                 let is_v128 = elem_storage == GcStorageKind::V128;
                 self.emit_eval(a, init, is_v128, r_cur, s_cur)?;
@@ -2451,7 +2467,7 @@ impl<'a> InitExprCtxA64<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("aarch64: ArrayNewFixed on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.store_byte_size();
                 let is_traced = X64Module::storage_ref_kind(elem_storage).is_traced();
                 let is_v128 = elem_storage == GcStorageKind::V128;
                 let mut r_next = r_cur;

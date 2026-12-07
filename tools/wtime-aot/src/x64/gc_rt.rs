@@ -192,7 +192,7 @@ pub fn build_gc_rodata(
             GcCompositeInfo::Array { elem, .. } => (
                 2u8,
                 X64Module::storage_ref_kind(*elem) as u8,
-                elem.byte_size(),
+                elem.byte_size_for(module.compressed_gc_refs),
             ),
         };
         rodata.push(kind);
@@ -2553,10 +2553,13 @@ impl<'a> InitExprCtx<'a> {
                 self.emit_alloc_fixed(a, size);
                 self.emit_write_header(a, Gp::Rax, gt, true);
                 a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
-                a.mov_mr(true, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
+                a.mov_mr(!self.layout.is_store, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
                 let zero_qwords = (size - 16) / 8;
-                if zero_qwords > 0 {
+                if self.layout.is_store || zero_qwords > 0 {
                     a.xor_rr(false, Gp::Rcx, Gp::Rcx);
+                    if self.layout.is_store {
+                        a.mov_mr(false, Mem::base_disp(Gp::Rax, 12), Gp::Rcx);
+                    }
                     for q in 0..zero_qwords {
                         a.mov_mr(true, Mem::base_disp(Gp::Rax, 16 + (q as i32) * 8), Gp::Rcx);
                     }
@@ -2609,7 +2612,7 @@ impl<'a> InitExprCtx<'a> {
                 self.emit_alloc_fixed(a, size);
                 self.emit_write_header(a, Gp::Rax, gt, true);
                 a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
-                a.mov_mr(true, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
+                a.mov_mr(!self.layout.is_store, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
                 for (&(src_off, st), fd) in saved_locs.iter().zip(field_defs.iter()) {
                     let dst = Mem::base_disp(Gp::Rax, fd.offset as i32);
                     match st {
@@ -2622,6 +2625,10 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_mr16(dst, Gp::Rcx);
                         }
                         GcStorageKind::I32 | GcStorageKind::F32 => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr(false, dst, Gp::Rcx);
+                        }
+                        GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
                             a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
@@ -2709,6 +2716,10 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
+                        GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr(false, dst, Gp::Rcx);
+                        }
                         GcStorageKind::I64
                         | GcStorageKind::F64
                         | GcStorageKind::GcRef
@@ -2733,7 +2744,7 @@ impl<'a> InitExprCtx<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("x64: ArrayNewDefault on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.byte_size_for(self.layout.is_store);
                 self.emit_eval(a, len, false, r_cur, s_cur)?;
                 // Eax = len (u32 zero-ext -> Rsi); compute req_bytes = align8(8 + len * elem_sz) in R10.
                 a.mov_rr(false, Gp::Rsi, Gp::Rax);
@@ -2758,7 +2769,7 @@ impl<'a> InitExprCtx<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("x64: ArrayNew on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.byte_size_for(self.layout.is_store);
                 let is_traced = X64Module::storage_ref_kind(elem_storage).is_traced();
                 let is_v128 = elem_storage == GcStorageKind::V128;
                 self.emit_eval(a, init, is_v128, r_cur, s_cur)?;
@@ -2803,7 +2814,7 @@ impl<'a> InitExprCtx<'a> {
                     GcCompositeInfo::Array { elem, .. } => elem,
                     _ => return Err("x64: ArrayNewFixed on non-array".into()),
                 };
-                let elem_sz = elem_storage.byte_size();
+                let elem_sz = elem_storage.byte_size_for(self.layout.is_store);
                 let is_traced = X64Module::storage_ref_kind(elem_storage).is_traced();
                 let is_v128 = elem_storage == GcStorageKind::V128;
                 let mut r_next = r_cur;
@@ -2849,6 +2860,10 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_mr16(dst, Gp::Rcx);
                         }
                         GcStorageKind::I32 | GcStorageKind::F32 => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr(false, dst, Gp::Rcx);
+                        }
+                        GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
                             a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
                             a.mov_mr(false, dst, Gp::Rcx);
                         }

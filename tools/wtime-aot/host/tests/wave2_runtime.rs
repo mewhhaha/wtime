@@ -2523,9 +2523,9 @@ fn incremental_gc_auto_triggers_on_minor_gc_and_handles_straddling_large_arrays(
         .get_typed_func::<i32, i32>(&mut store, "churn")
         .unwrap();
 
-    // 1. Allocate a 9_000-element array (72 KiB, direct-to-Old > 50% of 128 KiB initial Old cap!)
-    //    plus a 200-node chain in Nursery (promoted to Old on the first Minor GC).
-    init_big.call(&mut store, 9_000).unwrap();
+    // 1. Allocate an 18_000-element compressed-ref array (72 KiB, direct-to-Old > 50% of 128 KiB
+    //    initial Old cap!) plus a 200-node chain in Nursery (promoted to Old on the first Minor GC).
+    init_big.call(&mut store, 18_000).unwrap();
 
     // 2. Churn Nursery -> triggers Minor GC -> promotes the 200-node chain AND automatically
     //    starts & advances incremental marking because Old-gen occupancy exceeds 50% of `old_cap`!
@@ -2538,16 +2538,16 @@ fn incremental_gc_auto_triggers_on_minor_gc_and_handles_straddling_large_arrays(
     );
 
     // 3. Ensure an incremental mark cycle is mid-flight (with `$big` already BLACK), then write
-    //    an unmarked WHITE Old-gen box into element `8900` (on page +17 of `$big`!) via Wasm!
+    //    an unmarked WHITE Old-gen box into element `17900` (on page +17 of `$big`!) via Wasm!
     while store.gc_incremental_step(4).unwrap() {}
     // Now we are strictly mid-mark (slice 1 ran with budget 4, so `$big` root is BLACK while
     // deep nodes around depth 150 of `$holder` are still WHITE!).
-    move_into_far.call(&mut store, 8_900).unwrap();
+    move_into_far.call(&mut store, 17_900).unwrap();
 
     // Complete the incremental mark cycle and verify the far-page element survived intact!
     while !store.gc_incremental_step(16).unwrap() {}
     assert_eq!(
-        read_far.call(&mut store, 8_900).unwrap(),
+        read_far.call(&mut store, 17_900).unwrap(),
         49,
         "WHITE Old-gen object stored into far page of BLACK large array must survive STW Remark!"
     );

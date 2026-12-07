@@ -378,6 +378,8 @@ pub const GC_HDR_KIND_ARRAY: u32 = 2;
 pub const GC_HDR_KIND_INTERNAL_EXTERN: u32 = 4;
 /// Reserved high 32-bit sentinel tag distinguishing `extern.convert_any(i31)` from opaque host `externref`s.
 pub const GC_EXT_I31_TAG_HI: u64 = 0x5754_4933_0000_0000;
+/// High-32-bit tag (`"WTEX"`) placed on opaque host `externref` handles (`low 3 bits == 0b010`).
+pub const GC_HOST_EXTERN_TAG_HI: u64 = 0x5754_4558_0000_0000;
 /// Admission caps for Wasm GC types and constant initializers.
 pub const MAX_GC_STRUCT_FIELDS: usize = 4_096;
 pub const MAX_GC_CONST_NODES: usize = 1_000_000;
@@ -424,35 +426,72 @@ pub enum GcStorageKind {
     OtherRef = 9,
 }
 
+/// Static value-shape hint for a `GcStorageKind::GcRef` field or array element, used to omit
+/// unnecessary `i31`/null branches when decompressing 32-bit cage-relative heap pointers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcRefShape {
+    /// May hold a heap pointer, `i31ref`, or `null` (`anyref`, `eqref`).
+    Any,
+    /// Only heap objects (or `null` when nullable): `struct`, `array`, concrete struct/array, `none`.
+    HeapOnly,
+    /// Only `i31ref` (or `null` when nullable): zero-extended 32-bit value needs no cage rebase.
+    I31Only,
+}
+
 impl GcStorageKind {
     #[inline]
-    pub const fn byte_size(self) -> u32 {
+    pub const fn is_compressed_ref(self) -> bool {
+        matches!(self, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+    }
+
+    #[inline]
+    pub const fn byte_size_for(self, compressed_refs: bool) -> u32 {
         match self {
             GcStorageKind::I8 => 1,
             GcStorageKind::I16 => 2,
             GcStorageKind::I32 | GcStorageKind::F32 => 4,
-            GcStorageKind::I64
-            | GcStorageKind::F64
-            | GcStorageKind::GcRef
-            | GcStorageKind::ExternRef
-            | GcStorageKind::OtherRef => 8,
+            GcStorageKind::GcRef | GcStorageKind::ExternRef => {
+                if compressed_refs {
+                    4
+                } else {
+                    8
+                }
+            }
+            GcStorageKind::I64 | GcStorageKind::F64 | GcStorageKind::OtherRef => 8,
             GcStorageKind::V128 => 16,
         }
     }
 
     #[inline]
-    pub const fn align(self) -> u32 {
+    pub const fn align_for(self, compressed_refs: bool) -> u32 {
         match self {
             GcStorageKind::I8 => 1,
             GcStorageKind::I16 => 2,
             GcStorageKind::I32 | GcStorageKind::F32 => 4,
+            GcStorageKind::GcRef | GcStorageKind::ExternRef => {
+                if compressed_refs {
+                    4
+                } else {
+                    8
+                }
+            }
             GcStorageKind::I64
             | GcStorageKind::F64
             | GcStorageKind::V128
-            | GcStorageKind::GcRef
-            | GcStorageKind::ExternRef
             | GcStorageKind::OtherRef => 8,
         }
+    }
+
+    /// Physical byte size inside `StoreCdylib` GC heap objects (32-bit compressed `GcRef`/`ExternRef`).
+    #[inline]
+    pub const fn store_byte_size(self) -> u32 {
+        self.byte_size_for(true)
+    }
+
+    /// Physical alignment inside `StoreCdylib` GC heap objects (4-byte compressed `GcRef`/`ExternRef`).
+    #[inline]
+    pub const fn store_align(self) -> u32 {
+        self.align_for(true)
     }
 }
 
@@ -463,6 +502,7 @@ pub struct GcStructField {
     pub storage: GcStorageKind,
     pub mutable: bool,
     pub non_null: bool,
+    pub ref_shape: GcRefShape,
 }
 
 /// Canonical composite payload of a `GcCanonType`.
@@ -472,7 +512,7 @@ pub enum GcCompositeInfo {
     Struct {
         fields: Vec<GcStructField>,
         /// `true` iff this struct type has a Wasm `(descriptor $d)` clause, stored in an
-        /// implicit traced 8-byte `GcRef` slot at byte offset `+8` (before user `fields`).
+        /// implicit traced `GcRef` slot at byte offset `+8` (before user `fields`).
         has_descriptor: bool,
         /// 8-byte aligned total object byte size including the 8-byte header (`>= 8`, `>= 16` when `has_descriptor`).
         total_bytes: u32,
@@ -485,6 +525,7 @@ pub enum GcCompositeInfo {
         elem: GcStorageKind,
         mutable: bool,
         elem_non_null: bool,
+        elem_ref_shape: GcRefShape,
     },
     /// Wasm stack-switching continuation type referencing canonical function type ID `0`.
     Cont(u32),
@@ -848,6 +889,8 @@ pub struct X64Module {
     /// `true` iff the module uses any Wasm GC feature (rec groups, struct/array types, subtyping,
     /// GC heap types, GC const expressions, or GC opcodes `0xd3`/`0xfb00..=0xfb1e`).
     pub uses_gc: bool,
+    /// `true` iff GC heap objects store 32-bit cage-relative compressed `GcRef`/`ExternRef` fields (`StoreCdylib`).
+    pub compressed_gc_refs: bool,
     /// `true` iff the module declares any shared memory or uses any atomic opcode (`0xfe00..=0xfe4e`).
     pub uses_threads: bool,
     /// `true` iff the module uses Wasm `stack-switching` continuation types, heap types,
@@ -2601,7 +2644,11 @@ fn admit_x64_module_for_target_inner(
                     }
                     CompositeType::Struct(s) => {
                         let has_descriptor = orig_st.descriptor.is_some();
-                        let mut off: u32 = if has_descriptor { 16 } else { 8 };
+                        let mut off: u32 = if has_descriptor {
+                            if is_store { 12 } else { 16 }
+                        } else {
+                            8
+                        };
                         let mut fields = Vec::with_capacity(s.fields.len());
                         let mut gc_ref_offs = Vec::new();
                         if has_descriptor {
@@ -2610,7 +2657,7 @@ fn admit_x64_module_for_target_inner(
                         let mut ext_ref_offs = Vec::new();
                         for f in &s.fields {
                             let sk = storage_to_gc_kind(f.storage, &type_kinds)?;
-                            let align = sk.align();
+                            let align = sk.align_for(is_store);
                             off = off
                                 .checked_add(align - 1)
                                 .map(|v| v & !(align - 1))
@@ -2620,6 +2667,18 @@ fn admit_x64_module_for_target_inner(
                             } else if sk == GcStorageKind::ExternRef {
                                 ext_ref_offs.push(off);
                             }
+                            let ref_shape = match f.storage {
+                                StorageType::Val(ValType::Ref(rt)) => match rt.heap {
+                                    HeapType::I31 => GcRefShape::I31Only,
+                                    HeapType::Struct
+                                    | HeapType::Array
+                                    | HeapType::Defined(_)
+                                    | HeapType::ExactDefined(_)
+                                    | HeapType::None => GcRefShape::HeapOnly,
+                                    _ => GcRefShape::Any,
+                                },
+                                _ => GcRefShape::Any,
+                            };
                             fields.push(GcStructField {
                                 offset: off,
                                 storage: sk,
@@ -2628,9 +2687,10 @@ fn admit_x64_module_for_target_inner(
                                     f.storage,
                                     StorageType::Val(ValType::Ref(rt)) if !rt.nullable
                                 ),
+                                ref_shape,
                             });
                             off = off
-                                .checked_add(sk.byte_size())
+                                .checked_add(sk.byte_size_for(is_store))
                                 .ok_or("x64: GC struct size overflow")?;
                         }
                         let total_bytes = off
@@ -2652,6 +2712,18 @@ fn admit_x64_module_for_target_inner(
                             at.field.storage,
                             StorageType::Val(ValType::Ref(rt)) if !rt.nullable
                         ),
+                        elem_ref_shape: match at.field.storage {
+                            StorageType::Val(ValType::Ref(rt)) => match rt.heap {
+                                HeapType::I31 => GcRefShape::I31Only,
+                                HeapType::Struct
+                                | HeapType::Array
+                                | HeapType::Defined(_)
+                                | HeapType::ExactDefined(_)
+                                | HeapType::None => GcRefShape::HeapOnly,
+                                _ => GcRefShape::Any,
+                            },
+                            _ => GcRefShape::Any,
+                        },
                     },
                     CompositeType::Cont(_) => {
                         let CompositeType::Cont(norm_ct) = &norm_st.composite else {
@@ -4520,6 +4592,7 @@ fn admit_x64_module_for_target_inner(
             elem_segs,
             uses_bulk_elem,
             uses_gc,
+            compressed_gc_refs: is_store,
             uses_threads,
             uses_continuations,
             type_canon,

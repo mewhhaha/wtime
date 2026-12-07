@@ -125,6 +125,10 @@ impl A64Vm {
         vm
     }
 
+    pub(super) fn align_next_mmap(&mut self, addr: u64) {
+        self.next_mmap = self.next_mmap.max(addr);
+    }
+
     pub(super) fn alloc_seg(&mut self, len: usize) -> u64 {
         let al = (len as u64 + 0xffff) & !0xffff;
         let base = self.next_mmap;

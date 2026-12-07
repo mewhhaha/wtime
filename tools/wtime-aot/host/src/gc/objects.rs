@@ -155,7 +155,7 @@ impl Rooted<ArrayRef> {
             return Err(Error::msg("GC object is not an array"));
         };
         let (elem, ty) = (*elem, *wasm_storage);
-        let elem_sz = u64::from(elem.byte_size());
+        let elem_sz = u64::from(elem.store_byte_size());
         let mut out = Vec::with_capacity(len as usize);
         for i in 0..len {
             let off = 8u64 + u64::from(i) * elem_sz;
@@ -190,7 +190,7 @@ impl Rooted<ArrayRef> {
             return Err(Error::msg("GC object is not an array"));
         };
         let (elem, ty) = (*elem, *wasm_storage);
-        let off = 8u64 + u64::from(index) * u64::from(elem.byte_size());
+        let off = 8u64 + u64::from(index) * u64::from(elem.store_byte_size());
         unsafe { read_gc_storage(inner, (word + off) as *const u8, elem, ty) }
     }
 
@@ -215,7 +215,7 @@ impl Rooted<ArrayRef> {
         if !mutable {
             return Err(Error::msg("cannot mutate immutable array element"));
         }
-        let off = 8u64 + u64::from(index) * u64::from(elem.byte_size());
+        let off = 8u64 + u64::from(index) * u64::from(elem.store_byte_size());
         let encoded = val.encode(inner, ty.unpacked())?;
         unsafe { write_gc_storage(inner, word, (word + off) as *mut u8, elem, encoded) };
         Ok(())
@@ -435,7 +435,7 @@ impl ArrayRef {
             };
             (*elem, wasm_storage.unpacked())
         };
-        let elem_sz = u64::from(elem.byte_size());
+        let elem_sz = u64::from(elem.store_byte_size());
         let data_bytes = u64::from(len)
             .checked_mul(elem_sz)
             .ok_or_else(|| Error::from(GcHeapOutOfMemory::new((), u64::MAX)))?;
@@ -505,7 +505,7 @@ impl ArrayRef {
             };
             (*elem, wasm_storage.unpacked())
         };
-        let elem_sz = u64::from(elem.byte_size());
+        let elem_sz = u64::from(elem.store_byte_size());
         let data_bytes = u64::from(len)
             .checked_mul(elem_sz)
             .ok_or_else(|| Error::from(GcHeapOutOfMemory::new((), u64::MAX)))?;

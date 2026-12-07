@@ -1285,7 +1285,7 @@ fn host_import_preserves_callee_saved_xmm8_13_across_c_abi() {
 }
 
 #[test]
-fn large_byte_array_2gib_plus_16_survives_gc() {
+fn large_byte_array_1gib_plus_16_survives_gc() {
     use wtime_aot_host::{ArrayRef, ArrayRefPre, ArrayType, FieldType, Mutability, StorageType};
 
     let engine = Engine::default();
@@ -1293,11 +1293,11 @@ fn large_byte_array_2gib_plus_16_survives_gc() {
     let arr_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
     let pre = ArrayRefPre::new(&mut store, arr_ty);
 
-    let len: u32 = (1u32 << 31) + 16; // 2_147_483_664 bytes (> 2 GiB)
-    assert_eq!(len, 2_147_483_664);
+    let len: u32 = (1u32 << 30) + 16; // 1_073_741_840 bytes (> 1 GiB)
+    assert_eq!(len, 1_073_741_840);
 
     let arr = ArrayRef::new(&mut store, &pre, &Val::I32(0), len)
-        .expect("2 GiB + 16 byte ArrayRef allocation must succeed in 8 GiB semi-space");
+        .expect("1 GiB + 16 byte ArrayRef allocation must succeed in 1.5 GiB semi-space");
     assert_eq!(arr.len(&store).unwrap(), len);
 
     let raw_before = arr.to_anyref().to_raw(&mut store).unwrap();
@@ -1316,16 +1316,16 @@ fn large_byte_array_2gib_plus_16_survives_gc() {
     assert_eq!(arr.get(&mut store, 0).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, 15).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, 17).unwrap().i32(), Some(0));
-    assert_eq!(arr.get(&mut store, 1u32 << 30).unwrap().i32(), Some(0));
+    assert_eq!(arr.get(&mut store, 1u32 << 29).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, len - 2).unwrap().i32(), Some(0));
 
-    // Also allocate a small nursery array alongside the 2 GiB+ direct-to-old array to verify
-    // 32-bit raw handles across both sides of the 8 GiB bit-31 boundary.
+    // Also allocate a small nursery array alongside the 1 GiB+ direct-to-old array to verify
+    // 32-bit raw handles across both sides of the 2 GiB bit-31 boundary (OLD_A < 2 GiB, NURSERY >= 3 GiB).
     let small = ArrayRef::new(&mut store, &pre, &Val::I32(0x33), 64).expect("small nursery array");
     let small_raw_before = small.to_anyref().to_raw(&mut store).unwrap();
 
-    // Trigger in-place Mark-Sweep Major GC: the 2 GiB+ direct-to-old array stays pinned in place
-    // without copying 2 GiB, while the nursery array promotes across the 8 GiB bit-31 boundary.
+    // Trigger in-place Mark-Sweep Major GC: the 1 GiB+ direct-to-old array stays pinned in place
+    // without copying 1 GiB, while the nursery array promotes across the 2 GiB bit-31 boundary.
     store.gc(None).unwrap();
 
     let raw_after = arr.to_anyref().to_raw(&mut store).unwrap();
@@ -1334,12 +1334,12 @@ fn large_byte_array_2gib_plus_16_survives_gc() {
     assert_eq!(raw_after & 1, 0);
     assert_eq!(
         raw_after, raw_before,
-        "direct-to-old 2 GiB+ array must remain pinned in place across mark-sweep major GC"
+        "direct-to-old 1 GiB+ array must remain pinned in place across mark-sweep major GC"
     );
     assert_ne!(
         small_raw_before & (1u32 << 31),
         small_raw_after & (1u32 << 31),
-        "nursery promotion across the 8 GiB boundary must flip bit 31"
+        "nursery promotion across the 2 GiB boundary must flip bit 31"
     );
     assert_eq!(small.get(&mut store, 63).unwrap().i32(), Some(0x33));
 
@@ -1349,7 +1349,7 @@ fn large_byte_array_2gib_plus_16_survives_gc() {
     assert_eq!(arr.get(&mut store, 0).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, 15).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, 17).unwrap().i32(), Some(0));
-    assert_eq!(arr.get(&mut store, 1u32 << 30).unwrap().i32(), Some(0));
+    assert_eq!(arr.get(&mut store, 1u32 << 29).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, len - 2).unwrap().i32(), Some(0));
 }
 
@@ -3889,7 +3889,7 @@ fn outlined_fixed_allocations_keep_roots_and_unwind_on_oom() {
             .windows(11)
             .enumerate()
             .filter(|(i, w)| {
-                if w[..7] != [0x41, 0xba, 24, 0, 0, 0, 0xe8] {
+                if w[..7] != [0x41, 0xba, 16, 0, 0, 0, 0xe8] {
                     return false;
                 }
                 let disp = i32::from_le_bytes(w[7..].try_into().unwrap());
@@ -3919,7 +3919,7 @@ fn outlined_fixed_allocations_keep_roots_and_unwind_on_oom() {
         let inst = Instance::new(&mut store, &module, &[]).unwrap();
         let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
         let head = inst.get_typed_func::<(), i32>(&mut store, "head").unwrap();
-        assert_eq!(run.call(&mut store, 1500).unwrap(), 1500);
+        assert_eq!(run.call(&mut store, 2500).unwrap(), 2500);
         assert!(store.gc_minor_count() > 0);
         store.gc(None).unwrap();
         assert_eq!(head.call(&mut store, ()).unwrap(), 1);
