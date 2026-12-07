@@ -29,6 +29,7 @@
 //! - All Component Model Async stream/future handles and host resources are cleaned up with RAII
 //!   guards so cancelled or errored calls never leak handles or OS file descriptors.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Cursor, IsTerminal, Read, Write};
@@ -79,13 +80,14 @@ use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_http::{
     ActiveConnGuard, AsyncAcceptFuture, AsyncDrainConnectionsFuture, AsyncDrainIncomingBodyFuture,
     AsyncServerConn, DriveH2WithShutdownFuture, EpochRequestGuard, EpochTimeoutFuture,
-    H2IncomingPump, H2IncomingPumpStep, HttpErrorCode, HttpRequest, HttpResponse, HttpServerConfig,
-    IncomingBodyDecoder, IncomingPumpStep, MAX_UNCONSUMED_DRAIN_BYTES, PlaintextSniffResult,
-    ReadRequestHeadOutcome, RequestMetricsGuard, STREAM_BODY_HIGH_WATER, ServerControl,
-    ServerEpochTicker, SharedServerCoordinator, SharedTlsServerConfig, StreamingIncomingBodyState,
-    StreamingResponseMode, TakeTrailersOutcome, WorkerAcceptSource, connection_header_tokens,
-    emit_request_metrics, h2_headers_byte_size, h2_request_head_to_wasi, h2_server_config_from,
-    http_error_code_type, is_valid_http_header_name, is_valid_http_header_value, min_instant,
+    H2IncomingPump, H2IncomingPumpStep, HttpConnectionPool, HttpErrorCode, HttpRequest,
+    HttpResponse, HttpServerConfig, IncomingBodyDecoder, IncomingPumpStep,
+    MAX_UNCONSUMED_DRAIN_BYTES, PlaintextSniffResult, ReadRequestHeadOutcome, RequestMetricsGuard,
+    STREAM_BODY_HIGH_WATER, ServerControl, ServerEpochTicker, SharedServerCoordinator,
+    SharedTlsServerConfig, StreamingIncomingBodyState, StreamingResponseMode, TakeTrailersOutcome,
+    WorkerAcceptSource, connection_header_tokens, emit_request_metrics, h2_headers_byte_size,
+    h2_request_head_to_wasi, h2_server_config_from, http_error_code_type, http_error_code_type_ref,
+    is_valid_http_header_name, is_valid_http_header_value, min_instant,
     parse_explicit_content_length_from_h2, parse_http1_response, run_http_server_workers,
     sanitize_wasi_headers_for_h2, sanitize_wasi_trailers_for_h2, send_h2_error_response,
     send_h2_error_response_sync, serialize_error_response, serialize_http1_request,
@@ -423,9 +425,11 @@ async fn read_next_byte_chunk_async(
             let mut guard = reader.async_state.lock().map_err(|_| {
                 component_err(ComponentError::resource("async state lock poisoned"))
             })?;
-            guard.stream_read(readable, cap).map_err(component_err)?
+            guard
+                .stream_read_bytes(readable, cap)
+                .map_err(component_err)?
         };
-        let (code, items) = step;
+        let (code, bytes) = step;
         if AsyncResultCode::is_blocked(code) {
             reader.pending_read = true;
             let set = reader.ensure_waitable_set()?;
@@ -439,12 +443,10 @@ async fn read_next_byte_chunk_async(
                             component_err(ComponentError::resource("async state lock poisoned"))
                         })?;
                         guard
-                            .stream_take_delivered(readable)
+                            .stream_take_delivered_bytes(readable)
                             .map_err(component_err)?
                     };
-                    let mut chunk = Vec::with_capacity(delivered.len());
-                    decode_u8_items(delivered, &mut chunk)?;
-                    return Ok(Some(chunk));
+                    return Ok(Some(delivered));
                 }
                 let status = AsyncResultCode::status(ev.payload);
                 if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
@@ -453,10 +455,8 @@ async fn read_next_byte_chunk_async(
             }
             continue;
         }
-        if !items.is_empty() {
-            let mut chunk = Vec::with_capacity(items.len());
-            decode_u8_items(items, &mut chunk)?;
-            return Ok(Some(chunk));
+        if !bytes.is_empty() {
+            return Ok(Some(bytes));
         }
         let status = AsyncResultCode::status(code);
         if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
@@ -1023,6 +1023,69 @@ fn create_populated_byte_stream_and_future(
     bytes: Vec<u8>,
     completion_val: ComponentVal,
 ) -> Result<(u32, u32)> {
+    let inline = {
+        let mut guard = async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let free = guard
+            .max_buffered_items()
+            .saturating_sub(guard.buffered_items());
+        if bytes.len() <= STREAM_CHUNK_ITEMS && bytes.len() <= free {
+            let (sr, sw) = guard.stream_new(Some(ValType::U8)).map_err(component_err)?;
+            let (fr, fw) = match alloc_completion_future(&mut guard, future_ty.clone()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = guard.stream_drop_writable(sw);
+                    let _ = guard.stream_drop_readable(sr);
+                    return Err(e);
+                }
+            };
+            if bytes.is_empty() {
+                let _ = guard.stream_drop_writable(sw);
+                Some((sr, fr, fw))
+            } else {
+                match guard.stream_write_bytes(sw, &bytes) {
+                    Ok(code) if !AsyncResultCode::is_blocked(code) => {
+                        let written = AsyncResultCode::count(code) as usize;
+                        if written >= bytes.len()
+                            || AsyncResultCode::status(code) == AsyncResultCode::DROPPED
+                            || AsyncResultCode::status(code) == AsyncResultCode::CANCELLED
+                        {
+                            let _ = guard.stream_drop_writable(sw);
+                            Some((sr, fr, fw))
+                        } else {
+                            let _ = guard.stream_drop_writable(sw);
+                            let _ = guard.stream_drop_readable(sr);
+                            let _ = guard.future_drop_writable(fw);
+                            let _ = guard.future_drop_readable(fr);
+                            None
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = guard.stream_cancel_write(sw);
+                        let _ = guard.stream_drop_writable(sw);
+                        let _ = guard.stream_drop_readable(sr);
+                        let _ = guard.future_drop_writable(fw);
+                        let _ = guard.future_drop_readable(fr);
+                        None
+                    }
+                    Err(e) => {
+                        let _ = guard.stream_drop_writable(sw);
+                        let _ = guard.stream_drop_readable(sr);
+                        let _ = guard.future_drop_writable(fw);
+                        let _ = guard.future_drop_readable(fr);
+                        return Err(component_err(e));
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((sr, fr, fw)) = inline {
+        write_future_reliably_sync(async_state, fw, completion_val);
+        return Ok((sr, fr));
+    }
     let items: Vec<ComponentVal> = bytes.into_iter().map(ComponentVal::U8).collect();
     create_populated_stream_and_future(async_state, ValType::U8, future_ty, items, completion_val)
 }
@@ -5830,7 +5893,7 @@ struct P3HttpRequest {
     contents: Option<u32>,
     trailers: Option<u32>,
     done_w: Option<u32>,
-    options: P3HttpRequestOptions,
+    options: Option<P3HttpRequestOptions>,
     async_state: Option<Weak<Mutex<AsyncStateTable>>>,
 }
 
@@ -5883,7 +5946,7 @@ impl P3HttpResponseState {
         self.claimed_by_server = true;
         Some(P3ExtractedResponse {
             status: self.status,
-            headers: self.headers.clone(),
+            headers: std::mem::take(&mut self.headers),
             body_bytes: self.body_bytes.take(),
             body_stream: self.body_stream.take(),
             trailers_data: self.trailers_data.take(),
@@ -6258,42 +6321,39 @@ fn http1_chunked_body_looks_complete(body: &[u8]) -> bool {
     }
 }
 
-/// Checks if a buffered plain HTTP/1.1 response is already complete so keep-alive peers do not
-/// stall waiting for EOF, properly skipping leading `1xx` informational responses and parsing
-/// chunked framing lengths + trailers strictly.
-fn http1_buffer_looks_complete(buf: &[u8], is_head: bool) -> bool {
+/// Inspects a buffered plain HTTP/1.1 response: returns `None` if incomplete, `Some(true)` if
+/// complete and eligible for HTTP/1.1 Keep-Alive connection reuse, or `Some(false)` if complete
+/// but the connection must be closed after this response.
+fn http1_buffer_completeness(buf: &[u8], is_head: bool) -> Option<bool> {
     let mut pos = 0usize;
     loop {
         let slice = &buf[pos..];
-        let Some(rel_end) = slice.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
+        let rel_end = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
         let head = &slice[..rel_end];
         let body_start = pos + rel_end + 4;
         let Ok(head_str) = std::str::from_utf8(head) else {
-            return true;
+            return Some(false);
         };
         let mut lines = head_str.split("\r\n");
         let Some(status_line) = lines.next() else {
-            return true;
+            return Some(false);
         };
+        let is_http_1_1 = status_line.starts_with("HTTP/1.1");
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if status == 101 {
-            return true;
+            return Some(false);
         }
         if (100..200).contains(&status) {
             pos = body_start;
             continue;
         }
-        if is_head || status == 204 || status == 304 {
-            return true;
-        }
         let mut content_length: Option<usize> = None;
         let mut is_chunked = false;
+        let mut saw_close = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let k = k.trim();
@@ -6307,17 +6367,26 @@ fn http1_buffer_looks_complete(buf: &[u8], is_head: bool) -> bool {
                         .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
                 {
                     is_chunked = true;
+                } else if k.eq_ignore_ascii_case("connection")
+                    && v.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                {
+                    saw_close = true;
                 }
             }
         }
+        let keep_alive = is_http_1_1 && !saw_close;
+        if is_head || status == 204 || status == 304 {
+            return Some(keep_alive);
+        }
         let body = &buf[body_start..];
         if is_chunked {
-            return http1_chunked_body_looks_complete(body);
+            return http1_chunked_body_looks_complete(body).then_some(keep_alive);
         }
         if let Some(cl) = content_length {
-            return body.len() >= cl;
+            return (body.len() >= cl).then_some(keep_alive);
         }
-        return false;
+        return None;
     }
 }
 
@@ -6326,11 +6395,96 @@ type HttpClientOutcome =
 #[cfg(feature = "tls")]
 type HttpClientOutcomeCell = Arc<Mutex<Option<HttpClientOutcome>>>;
 
+#[allow(clippy::too_many_arguments)]
+async fn exchange_http1_on_plain_stream(
+    stream: &TcpStream,
+    wire_req: &[u8],
+    is_head: bool,
+    write_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
+    max_headers: usize,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> std::result::Result<(HttpResponse, Option<Vec<(String, Vec<u8>)>>, bool), (HttpErrorCode, bool)>
+{
+    let write_deadline = Instant::now() + write_timeout;
+    AsyncTcpWriteAllFuture::new(stream, wire_req, Some(write_deadline))
+        .await
+        .map_err(|e| {
+            let code = match e {
+                P3SocketErrorCode::Timeout => HttpErrorCode::ConnectionWriteTimeout,
+                _ => HttpErrorCode::ConnectionTerminated,
+            };
+            (code, false)
+        })?;
+
+    let max_raw = max_header_bytes
+        .saturating_add(max_body_bytes)
+        .saturating_add(64 * 1024);
+    let mut raw_resp = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let first_byte_deadline = Instant::now() + first_byte_timeout;
+    let mut received_first_byte = false;
+    let keep_alive_eligible = loop {
+        if let Some(ka) = http1_buffer_completeness(&raw_resp, is_head) {
+            break ka;
+        }
+        let read_deadline = if received_first_byte {
+            Instant::now() + between_bytes_timeout
+        } else {
+            first_byte_deadline
+        };
+        match AsyncTcpReadOnceFuture::new(stream, &mut tmp, Some(read_deadline)).await {
+            Ok(0) => {
+                break false;
+            }
+            Ok(n) => {
+                received_first_byte = true;
+                if raw_resp.len().saturating_add(n) > max_raw {
+                    return Err((
+                        HttpErrorCode::HttpResponseBodySize(Some(max_body_bytes as u64)),
+                        true,
+                    ));
+                }
+                raw_resp.extend_from_slice(&tmp[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err((HttpErrorCode::ConnectionReadTimeout, received_first_byte));
+            }
+            Err(_) => {
+                return Err((HttpErrorCode::ConnectionTerminated, received_first_byte));
+            }
+        }
+    };
+
+    if raw_resp.is_empty() {
+        return Err((HttpErrorCode::ConnectionTerminated, false));
+    }
+
+    let mut cursor = Cursor::new(&raw_resp);
+    let (resp, trailers) = parse_http1_response(
+        &mut cursor,
+        is_head,
+        max_headers,
+        max_header_bytes,
+        max_body_bytes,
+    )
+    .map_err(|e| (e, true))?;
+    let clean_framing = keep_alive_eligible && (cursor.position() as usize) == raw_resp.len();
+    Ok((resp, trailers, clean_framing))
+}
+
 /// Executes a plain HTTP/1.1 outbound request cooperatively on [`crate::AsyncComponentRuntime`]'s
-/// [`OsReactor`] + [`TimerRegistration`], enforcing `connect_timeout`, `write_timeout`,
-/// `first_byte_timeout`, and per-chunk `between_bytes_timeout` independently.
+/// [`OsReactor`] + [`TimerRegistration`], sharing [`HttpConnectionPool`] for HTTP/1.1 Keep-Alive
+/// connection reuse while enforcing `connect_timeout`, `write_timeout`, `first_byte_timeout`, and
+/// per-chunk `between_bytes_timeout` independently.
 #[allow(clippy::too_many_arguments)]
 async fn execute_http1_plain_async(
+    h1_pool: &HttpConnectionPool,
+    host: &str,
+    port: u16,
+    allow_keep_alive: bool,
     addrs: Vec<SocketAddr>,
     wire_req: Vec<u8>,
     is_head: bool,
@@ -6342,6 +6496,33 @@ async fn execute_http1_plain_async(
     max_header_bytes: usize,
     max_body_bytes: usize,
 ) -> HttpClientOutcome {
+    if let Some(pooled_stream) = h1_pool.take_plain_tcp(host, port) {
+        match exchange_http1_on_plain_stream(
+            &pooled_stream,
+            &wire_req,
+            is_head,
+            write_timeout,
+            first_byte_timeout,
+            between_bytes_timeout,
+            max_headers,
+            max_header_bytes,
+            max_body_bytes,
+        )
+        .await
+        {
+            Ok((resp, trailers, clean_framing)) => {
+                if allow_keep_alive && clean_framing {
+                    h1_pool.put_plain_tcp(host, port, pooled_stream);
+                }
+                return Ok((resp, trailers));
+            }
+            // Stale idle keep-alive socket closed by peer before returning any response bytes:
+            // transparently retry once on a fresh TCP connection.
+            Err((_, false)) => {}
+            Err((err, true)) => return Err(err),
+        }
+    }
+
     let mut stream_opt = None;
     let mut last_err = HttpErrorCode::ConnectionRefused;
     for addr in addrs {
@@ -6358,56 +6539,27 @@ async fn execute_http1_plain_async(
         }
     }
     let stream = stream_opt.ok_or(last_err)?;
-    let write_deadline = Instant::now() + write_timeout;
-
-    AsyncTcpWriteAllFuture::new(&stream, &wire_req, Some(write_deadline))
-        .await
-        .map_err(|e| match e {
-            P3SocketErrorCode::Timeout => HttpErrorCode::ConnectionWriteTimeout,
-            _ => HttpErrorCode::ConnectionTerminated,
-        })?;
-
-    let max_raw = max_header_bytes
-        .saturating_add(max_body_bytes)
-        .saturating_add(64 * 1024);
-    let mut raw_resp = Vec::new();
-    let mut tmp = [0u8; 8192];
-    let first_byte_deadline = Instant::now() + first_byte_timeout;
-    let mut received_first_byte = false;
-    loop {
-        if http1_buffer_looks_complete(&raw_resp, is_head) {
-            break;
-        }
-        let read_deadline = if received_first_byte {
-            Instant::now() + between_bytes_timeout
-        } else {
-            first_byte_deadline
-        };
-        match AsyncTcpReadOnceFuture::new(&stream, &mut tmp, Some(read_deadline)).await {
-            Ok(0) => break,
-            Ok(n) => {
-                received_first_byte = true;
-                if raw_resp.len().saturating_add(n) > max_raw {
-                    return Err(HttpErrorCode::HttpResponseBodySize(Some(
-                        max_body_bytes as u64,
-                    )));
-                }
-                raw_resp.extend_from_slice(&tmp[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                return Err(HttpErrorCode::ConnectionReadTimeout);
-            }
-            Err(_) => return Err(HttpErrorCode::ConnectionTerminated),
-        }
-    }
-
-    parse_http1_response(
-        Cursor::new(&raw_resp),
+    match exchange_http1_on_plain_stream(
+        &stream,
+        &wire_req,
         is_head,
+        write_timeout,
+        first_byte_timeout,
+        between_bytes_timeout,
         max_headers,
         max_header_bytes,
         max_body_bytes,
     )
+    .await
+    {
+        Ok((resp, trailers, clean_framing)) => {
+            if allow_keep_alive && clean_framing {
+                h1_pool.put_plain_tcp(host, port, stream);
+            }
+            Ok((resp, trailers))
+        }
+        Err((err, _)) => Err(err),
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -10825,6 +10977,7 @@ fn register_http<T: Send + 'static>(
 ) -> Result<()> {
     let cfg = config.clone();
     let inflight = Arc::new(AtomicUsize::new(0));
+    let h1_pool = HttpConnectionPool::new();
     #[cfg(feature = "tls")]
     let h2_pool = H2ClientPool::new(H2Config::default());
     let http_err_ty = http_error_code_type();
@@ -11386,24 +11539,26 @@ fn register_http<T: Send + 'static>(
                 let async_state = require_async_state(ctx.resources())?;
 
                 let (headers, _drop_hdrs) = ctx.with_resources(|table| {
-                    let entries = table
-                        .get_host_payload::<P3HttpFields>(headers_h)?
-                        .entries
-                        .clone();
+                    let entries = std::mem::take(
+                        &mut table
+                            .get_host_payload_mut::<P3HttpFields>(headers_h)?
+                            .entries,
+                    );
                     let dtor = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
                     Ok((entries, dtor))
                 })?;
                 drop(_drop_hdrs);
                 let options = if let Some(oh) = opts_h {
-                    let (o, _drop_opts) = ctx.with_resources(|table| {
+                    let (mut o, _drop_opts) = ctx.with_resources(|table| {
                         let o = table.get_host_payload::<P3HttpRequestOptions>(oh)?.clone();
                         let dtor = table.drop_handle(oh.type_id, oh.table_id)?;
                         Ok((o, dtor))
                     })?;
                     drop(_drop_opts);
-                    o
+                    o.immutable = true;
+                    Some(o)
                 } else {
-                    P3HttpRequestOptions::default()
+                    None
                 };
 
                 let (done_r, done_w) = {
@@ -11667,6 +11822,32 @@ fn register_http<T: Send + 'static>(
             },
         )?;
 
+        inst.func(
+            "[method]request.get-options",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(types.http_request))],
+                Some(ValType::option(ValType::Own(types.http_request_options))),
+            ),
+            move |ctx, args| {
+                let h = expect_borrow_handle(args.first(), types.http_request, "request")?;
+                let opt_h = ctx.with_resources(|table| {
+                    let Some(mut opts) =
+                        table.get_host_payload::<P3HttpRequest>(h)?.options.clone()
+                    else {
+                        return Ok(None);
+                    };
+                    opts.immutable = true;
+                    table
+                        .new_host_own(types.http_request_options, opts)
+                        .map(Some)
+                })?;
+                Ok(Some(match opt_h {
+                    Some(oh) => ComponentVal::some(ComponentVal::Own(oh)),
+                    None => ComponentVal::none(),
+                }))
+            },
+        )?;
+
         // `[static]request.consume-body`
         // Forwards the consumer's `res` future outcome directly to the producer's completion future
         // and preserves the real `trailers` future independently of whether `contents` is `none`.
@@ -11774,10 +11955,11 @@ fn register_http<T: Send + 'static>(
                 let async_state = require_async_state(ctx.resources())?;
 
                 let (headers, _drop_hdrs) = ctx.with_resources(|table| {
-                    let entries = table
-                        .get_host_payload::<P3HttpFields>(headers_h)?
-                        .entries
-                        .clone();
+                    let entries = std::mem::take(
+                        &mut table
+                            .get_host_payload_mut::<P3HttpFields>(headers_h)?
+                            .entries,
+                    );
                     let dtor = table.drop_handle(headers_h.type_id, headers_h.table_id)?;
                     Ok((entries, dtor))
                 })?;
@@ -12020,6 +12202,7 @@ fn register_http<T: Send + 'static>(
             move |ctx, args| {
                 let cfg = cfg.clone();
                 let inflight = Arc::clone(&inflight);
+                let h1_pool = Arc::clone(&h1_pool);
                 #[cfg(feature = "tls")]
                 let h2_pool = h2_pool.clone();
                 Box::pin(async move {
@@ -12031,15 +12214,15 @@ fn register_http<T: Send + 'static>(
                     let (req, _drop_req) = ctx.with_resources(|table| {
                         let r = table.get_host_payload_mut::<P3HttpRequest>(req_h)?;
                         let extracted = (
-                            r.method.clone(),
-                            r.scheme.clone(),
-                            r.authority.clone(),
-                            r.path_with_query.clone(),
-                            r.headers.clone(),
+                            std::mem::take(&mut r.method),
+                            r.scheme.take(),
+                            r.authority.take(),
+                            r.path_with_query.take(),
+                            std::mem::take(&mut r.headers),
                             r.contents.take(),
                             r.trailers.take(),
                             r.done_w.take(),
-                            r.options.clone(),
+                            r.options.take().unwrap_or_default(),
                         );
                         let dtor = table.drop_handle(req_h.type_id, req_h.table_id)?;
                         Ok((extracted, dtor))
@@ -12215,9 +12398,12 @@ fn register_http<T: Send + 'static>(
 
                     #[cfg(feature = "tls")]
                     let orig_headers = headers.clone();
-                    if !headers
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                    let (req_has_close, _) = connection_header_tokens(&headers);
+                    let allow_keep_alive = !req_has_close;
+                    if is_https
+                        && !headers
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
                     {
                         headers.push(("connection".to_owned(), b"close".to_vec()));
                     }
@@ -12285,6 +12471,10 @@ fn register_http<T: Send + 'static>(
                         }
                     } else {
                         execute_http1_plain_async(
+                            &h1_pool,
+                            &host,
+                            port,
+                            allow_keep_alive,
                             addrs,
                             wire_req,
                             is_head,
@@ -12346,7 +12536,7 @@ type P3GuestCallFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Component
 /// Validates request/response header count, byte size, and RFC 9110 syntax against `WasiP2Config`
 /// limits and normalizes header names to lowercase.
 fn validate_p3_headers(
-    headers: Vec<(String, Vec<u8>)>,
+    mut headers: Vec<(String, Vec<u8>)>,
     max_headers: usize,
     max_header_bytes: usize,
 ) -> std::result::Result<P3HeaderList, &'static str> {
@@ -12354,9 +12544,8 @@ fn validate_p3_headers(
         return Err("HTTP header count exceeded max_http_headers");
     }
     let mut total_bytes = 0usize;
-    let mut out = Vec::with_capacity(headers.len());
-    for (k, v) in headers {
-        if !is_valid_http_header_name(&k) || !is_valid_http_header_value(&v) {
+    for (k, v) in &mut headers {
+        if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
             return Err("invalid HTTP header name or value");
         }
         total_bytes = total_bytes
@@ -12366,9 +12555,9 @@ fn validate_p3_headers(
         if total_bytes > max_header_bytes {
             return Err("HTTP header block exceeded max_http_header_bytes");
         }
-        out.push((k.to_ascii_lowercase(), v));
+        k.make_ascii_lowercase();
     }
-    Ok(out)
+    Ok(headers)
 }
 
 /// Resolves the component's exported `wasi:http/handler@0.3.0::handle` (or SemVer-compatible
@@ -12424,7 +12613,7 @@ fn resolve_p3_http_handler_func<T>(
             )));
         }
     };
-    if err_ty != &http_error_code_type() {
+    if err_ty != http_error_code_type_ref() {
         return Err(component_err(ComponentError::link(
             "wasi:http/handler@0.3.0::handle error result must match wasi:http/types@0.3.0::error-code",
         )));
@@ -12450,7 +12639,7 @@ fn trailers_future_val_type(fields_ty: Option<ResourceTypeId>) -> ValType {
         Some(ty) => ValType::option(ValType::Own(ty)),
         None => ValType::option(ValType::U32),
     };
-    ValType::result(Some(inner), Some(http_error_code_type()))
+    ValType::result(Some(inner), Some(http_error_code_type_ref().clone()))
 }
 
 enum P3IncomingFeedStep {
@@ -12830,14 +13019,15 @@ impl P3IncomingBodyFeeder {
                     P3IncomingFeedStep::Backpressured
                 };
             }
-            let chunk_len = self.pending_bytes.len().min(STREAM_CHUNK_ITEMS).min(free);
-            let items: Vec<ComponentVal> = self
-                .pending_bytes
-                .iter()
-                .take(chunk_len)
-                .map(|&b| ComponentVal::U8(b))
-                .collect();
-            match ag.stream_write(sw, items) {
+            let max_chunk = self.pending_bytes.len().min(STREAM_CHUNK_ITEMS).min(free);
+            let (front, back) = self.pending_bytes.as_slices();
+            let slice = if !front.is_empty() {
+                &front[..front.len().min(max_chunk)]
+            } else {
+                &back[..back.len().min(max_chunk)]
+            };
+            let chunk_len = slice.len();
+            match ag.stream_write_bytes(sw, slice) {
                 Ok(code) if AsyncResultCode::is_blocked(code) => {
                     self.pending_bytes.drain(..chunk_len);
                     self.pending_stream_write = true;
@@ -13084,11 +13274,7 @@ impl P3OutgoingReader {
         Some(set)
     }
 
-    fn decode_and_account(&mut self, items: Vec<ComponentVal>) -> P3OutgoingReadChunk {
-        let mut chunk = Vec::with_capacity(items.len());
-        if let Err(e) = decode_u8_items(items, &mut chunk) {
-            return P3OutgoingReadChunk::Aborted(e.to_string());
-        }
+    fn account_bytes(&mut self, chunk: Vec<u8>) -> P3OutgoingReadChunk {
         let next_total = self.total_body_read.saturating_add(chunk.len());
         if next_total > self.max_body_bytes {
             return P3OutgoingReadChunk::Aborted(format!(
@@ -13157,8 +13343,8 @@ impl P3OutgoingReader {
                         self.pending_body_read = false;
                         let count = AsyncResultCode::count(ev.payload);
                         if count > 0 {
-                            match ag.stream_take_delivered(br) {
-                                Ok(items) => return self.decode_and_account(items),
+                            match ag.stream_take_delivered_bytes(br) {
+                                Ok(bytes) => return self.account_bytes(bytes),
                                 Err(e) => {
                                     self.cleanup_body(&mut ag);
                                     return P3OutgoingReadChunk::Aborted(e.to_string());
@@ -13205,8 +13391,8 @@ impl P3OutgoingReader {
         }
 
         let cap = max_bytes.clamp(1, STREAM_CHUNK_ITEMS);
-        match ag.stream_read(br, cap) {
-            Ok((code, _items)) if AsyncResultCode::is_blocked(code) => {
+        match ag.stream_read_bytes(br, cap) {
+            Ok((code, _bytes)) if AsyncResultCode::is_blocked(code) => {
                 self.pending_body_read = true;
                 let producer_dead = guest_done && !ag.stream_writable_is_host(br).unwrap_or(false);
                 if producer_dead {
@@ -13227,7 +13413,7 @@ impl P3OutgoingReader {
                 }
                 P3OutgoingReadChunk::Pending
             }
-            Ok((_, items)) if !items.is_empty() => self.decode_and_account(items),
+            Ok((_, bytes)) if !bytes.is_empty() => self.account_bytes(bytes),
             Ok((code, _)) => {
                 let status = AsyncResultCode::status(code);
                 if status == AsyncResultCode::DROPPED || status == AsyncResultCode::CANCELLED {
@@ -13508,15 +13694,16 @@ fn prepare_p3_incoming_request<T>(
     path_with_query: String,
     headers: P3HeaderList,
     has_body: bool,
+    has_trailers: bool,
     max_headers: usize,
     max_header_bytes: usize,
 ) -> Result<(ResourceHandle, Option<u32>, Option<u32>)> {
     let valid_headers = validate_p3_headers(headers, max_headers, max_header_bytes)
         .map_err(|msg| component_err(ComponentError::canon(msg)))?;
     let async_state = Arc::clone(instance.async_state());
-    let trailers_ty = trailers_future_val_type(fields_ty);
 
-    let (req_body_r, req_body_w, req_tr_r, req_tr_w) = {
+    let (req_body_r, req_body_w, req_tr_r, req_tr_w) = if has_body || has_trailers {
+        let trailers_ty = trailers_future_val_type(fields_ty);
         let mut ag = async_state
             .lock()
             .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
@@ -13538,7 +13725,9 @@ fn prepare_p3_incoming_request<T>(
                 return Err(e);
             }
         };
-        (br, bw, tr, tw)
+        (br, bw, Some(tr), Some(tw))
+    } else {
+        (None, None, None, None)
     };
 
     let p3_req = P3HttpRequest {
@@ -13548,9 +13737,9 @@ fn prepare_p3_incoming_request<T>(
         path_with_query: Some(path_with_query),
         headers: valid_headers,
         contents: req_body_r,
-        trailers: Some(req_tr_r),
+        trailers: req_tr_r,
         done_w: None,
-        options: P3HttpRequestOptions::default(),
+        options: None,
         async_state: Some(Arc::downgrade(&async_state)),
     };
 
@@ -13562,18 +13751,22 @@ fn prepare_p3_incoming_request<T>(
         match table.new_host_own(req_ty, p3_req) {
             Ok(h) => h,
             Err(e) => {
-                if let Ok(mut ag) = async_state.lock() {
+                if (req_body_w.is_some() || req_tr_w.is_some())
+                    && let Ok(mut ag) = async_state.lock()
+                {
                     if let Some(w) = req_body_w {
                         let _ = ag.stream_drop_writable(w);
                     }
-                    let _ = ag.future_drop_writable(req_tr_w);
+                    if let Some(tw) = req_tr_w {
+                        let _ = ag.future_drop_writable(tw);
+                    }
                 }
                 return Err(component_err(e));
             }
         }
     };
 
-    Ok((req_h, req_body_w, Some(req_tr_w)))
+    Ok((req_h, req_body_w, req_tr_w))
 }
 
 struct RunSingleP3HandlerFuture<'a> {
@@ -13654,9 +13847,9 @@ impl Future for RunSingleP3HandlerFuture<'_> {
                     }
                 };
 
-                if let Some(resp) = extracted {
+                if let Some(mut resp) = extracted {
                     let status = resp.status;
-                    let raw_headers = resp.headers.clone();
+                    let raw_headers = std::mem::take(&mut resp.headers);
                     let mut reader = P3OutgoingReader::from_extracted(
                         Arc::clone(&this.async_state),
                         Arc::clone(&this.resources),
@@ -13793,6 +13986,7 @@ pub async fn run_wasi_p3_http_handler_with_config_async<T: Send + 'static>(
     let (handle_fn, req_ty, resp_ty, fields_ty) = resolve_p3_http_handler_func(instance, types)?;
     let handler_async_instance_id = handle_fn.async_instance_id();
     let has_body = !request.body.is_empty();
+    let has_trailers = valid_trailers.is_some();
     let (req_h, req_body_w, req_tr_w) = prepare_p3_incoming_request(
         instance,
         req_ty,
@@ -13803,6 +13997,7 @@ pub async fn run_wasi_p3_http_handler_with_config_async<T: Send + 'static>(
         request.path_with_query,
         request.headers,
         has_body,
+        has_trailers,
         config.max_http_headers,
         config.max_http_header_bytes,
     )?;
@@ -14019,7 +14214,7 @@ impl DriveP3ExchangeFuture<'_> {
             return true;
         }
 
-        let resp = if let Some(r) = early {
+        let mut resp = if let Some(r) = early {
             r
         } else {
             match self.guest_result.take() {
@@ -14076,7 +14271,7 @@ impl DriveP3ExchangeFuture<'_> {
         }
 
         let valid_headers = match validate_p3_headers(
-            resp.headers.clone(),
+            std::mem::take(&mut resp.headers),
             self.max_headers,
             self.max_header_bytes,
         ) {
@@ -14886,6 +15081,42 @@ where
     )
 }
 
+#[derive(Clone, Copy)]
+struct CachedP3Handler {
+    req_ty: ResourceTypeId,
+    resp_ty: ResourceTypeId,
+    fields_ty: Option<ResourceTypeId>,
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_p3_http_handler_cached<T>(
+    instance: &NativeComponentInstance<T>,
+    types: WasiP3Types,
+    cache: &Cell<Option<CachedP3Handler>>,
+) -> Result<(
+    NativeComponentFunc<T>,
+    ResourceTypeId,
+    ResourceTypeId,
+    Option<ResourceTypeId>,
+)> {
+    if let Some(c) = cache.get() {
+        let iface = instance.get_instance(WASI_P3_HTTP_HANDLER)?;
+        let handle_fn = iface.get_func("handle").ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "missing 'handle' function on exported interface '{WASI_P3_HTTP_HANDLER}'"
+            )))
+        })?;
+        return Ok((handle_fn.clone(), c.req_ty, c.resp_ty, c.fields_ty));
+    }
+    let quad = resolve_p3_http_handler_func(instance, Some(types))?;
+    cache.set(Some(CachedP3Handler {
+        req_ty: quad.1,
+        resp_ty: quad.2,
+        fields_ty: quad.3,
+    }));
+    Ok(quad)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_p3_http_worker<F>(
     worker_idx: usize,
@@ -14904,10 +15135,12 @@ where
     F: Fn() -> Result<WasiHostCtx>,
 {
     let ctrl = ServerControl::for_worker(coordinator, worker_idx, worker_max_conns);
+    let handler_cache: Rc<Cell<Option<CachedP3Handler>>> = Rc::new(Cell::new(None));
     let rt = AsyncComponentRuntime::new();
 
     rt.run_local_set(|spawner| {
         let ctrl_root = Rc::clone(&ctrl);
+        let worker_handler_cache = Rc::clone(&handler_cache);
         Box::pin(async move {
             let mut accept_source = Some(accept_source);
             let mut accept_err: Option<io::Error> = None;
@@ -14925,6 +15158,7 @@ where
                         let _ = stream.set_nonblocking(true);
                         let _ = stream.set_nodelay(true);
                         let conn_ctrl = Rc::clone(&ctrl_root);
+                        let conn_cache = Rc::clone(&worker_handler_cache);
                         let conn_guard = ActiveConnGuard::new(Rc::clone(&conn_ctrl), source_ref);
                         let conn_tls = tls_cfg.cloned();
                         spawner.spawn(async move {
@@ -14939,6 +15173,7 @@ where
                                 make_ctx,
                                 conn_ctrl,
                                 epoch_ticker,
+                                conn_cache,
                             )
                             .await;
                         });
@@ -15140,7 +15375,7 @@ impl DriveP3H2ExchangeFuture<'_> {
             return true;
         }
 
-        let resp = if let Some(r) = early {
+        let mut resp = if let Some(r) = early {
             r
         } else {
             match self.guest_result.take() {
@@ -15190,7 +15425,7 @@ impl DriveP3H2ExchangeFuture<'_> {
         };
 
         let status = resp.status;
-        let raw_headers = resp.headers.clone();
+        let raw_headers = std::mem::take(&mut resp.headers);
         let mut reader = P3OutgoingReader::from_extracted(
             Arc::clone(&self.async_state),
             Arc::clone(&self.resources),
@@ -15821,6 +16056,7 @@ async fn drive_p3_h2_connection_async<F>(
     make_ctx: &F,
     ctrl: Rc<ServerControl>,
     epoch_ticker: Option<&ServerEpochTicker>,
+    handler_cache: Rc<Cell<Option<CachedP3Handler>>>,
 ) where
     F: Fn() -> Result<WasiHostCtx>,
 {
@@ -15831,6 +16067,7 @@ async fn drive_p3_h2_connection_async<F>(
     let worker_id = ctrl.worker_idx;
 
     let ctrl_ref = &ctrl;
+    let cache_ref = &handler_cache;
     let serve_fut = h2_conn.serve(|req_head, req_body, mut resp_sender| {
         let started_at = Instant::now();
         let (claimed, reached_cap) = ctrl_ref.try_claim_request();
@@ -15949,10 +16186,9 @@ async fn drive_p3_h2_connection_async<F>(
                     return;
                 }
             };
-            attach_wasi_p3_instance(&inst);
 
             let (handle_fn, req_ty, resp_ty, fields_ty) =
-                match resolve_p3_http_handler_func(&inst, Some(types)) {
+                match resolve_p3_http_handler_cached(&inst, types, cache_ref) {
                     Ok(quad) => quad,
                     Err(e) => {
                         let msg = format!("component error: {e}");
@@ -15974,6 +16210,7 @@ async fn drive_p3_h2_connection_async<F>(
                 parsed.path_with_query,
                 parsed.headers,
                 has_body,
+                false,
                 config.wasi_config.max_http_headers,
                 config.wasi_config.max_http_header_bytes,
             ) {
@@ -16064,6 +16301,7 @@ async fn drive_p3_http_connection_async<F>(
     make_ctx: &F,
     ctrl: Rc<ServerControl>,
     epoch_ticker: Option<&ServerEpochTicker>,
+    handler_cache: Rc<Cell<Option<CachedP3Handler>>>,
 ) where
     F: Fn() -> Result<WasiHostCtx>,
 {
@@ -16093,6 +16331,7 @@ async fn drive_p3_http_connection_async<F>(
                 make_ctx,
                 ctrl,
                 epoch_ticker,
+                handler_cache,
             )
             .await;
             return;
@@ -16116,6 +16355,7 @@ async fn drive_p3_http_connection_async<F>(
                         make_ctx,
                         ctrl,
                         epoch_ticker,
+                        handler_cache,
                     )
                     .await;
                     return;
@@ -16146,6 +16386,7 @@ async fn drive_p3_http_connection_async<F>(
                         make_ctx,
                         ctrl,
                         epoch_ticker,
+                        handler_cache,
                     )
                     .await;
                     return;
@@ -16353,10 +16594,9 @@ async fn drive_p3_http_connection_async<F>(
                 break;
             }
         };
-        attach_wasi_p3_instance(&inst);
 
         let (handle_fn, req_ty, resp_ty, fields_ty) =
-            match resolve_p3_http_handler_func(&inst, Some(types)) {
+            match resolve_p3_http_handler_cached(&inst, types, &handler_cache) {
                 Ok(quad) => quad,
                 Err(e) => {
                     let msg = format!("component error: {e}");
@@ -16385,6 +16625,7 @@ async fn drive_p3_http_connection_async<F>(
             head.path_with_query,
             head.headers,
             has_body,
+            false,
             config.wasi_config.max_http_headers,
             config.wasi_config.max_http_header_bytes,
         ) {

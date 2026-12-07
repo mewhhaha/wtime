@@ -3675,3 +3675,278 @@ fn remediation_p3_auto_types_shutdown_preempts_hang_and_multi_server_epoch_isola
         );
     }
 }
+
+#[test]
+#[ignore = "opt-in release HTTP throughput benchmark; run with --release -- --ignored --nocapture"]
+fn bench_p2_vs_p3_http_server_throughput() {
+    fn read_h1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> usize {
+        buf.clear();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).expect("read http response header");
+            assert!(n > 0, "unexpected EOF reading response header");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = std::str::from_utf8(&buf[..header_end]).expect("utf8 head");
+        let mut content_len = None;
+        let mut chunked = false;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().ok();
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+        if let Some(cl) = content_len {
+            let target = header_end + cl;
+            while buf.len() < target {
+                let n = stream.read(&mut tmp).expect("read body");
+                assert!(n > 0, "unexpected EOF reading body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            cl
+        } else if chunked {
+            let mut pos = header_end;
+            let mut body_bytes = 0usize;
+            loop {
+                let line_end = loop {
+                    if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                        break pos + rel;
+                    }
+                    let n = stream.read(&mut tmp).expect("read chunk size");
+                    assert!(n > 0, "unexpected EOF reading chunk size");
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let size_str = std::str::from_utf8(&buf[pos..line_end]).expect("chunk size utf8");
+                let sz = usize::from_str_radix(size_str.trim(), 16).expect("chunk size hex");
+                pos = line_end + 2;
+                if sz == 0 {
+                    // Consume trailing headers (if any) ending in empty `\r\n` line.
+                    loop {
+                        let tr_end = loop {
+                            if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                                break pos + rel;
+                            }
+                            let n = stream.read(&mut tmp).expect("read chunk trailer");
+                            assert!(n > 0, "unexpected EOF reading chunk trailer");
+                            buf.extend_from_slice(&tmp[..n]);
+                        };
+                        let is_empty = tr_end == pos;
+                        pos = tr_end + 2;
+                        if is_empty {
+                            return body_bytes;
+                        }
+                    }
+                }
+                let need = pos + sz + 2;
+                while buf.len() < need {
+                    let n = stream.read(&mut tmp).expect("read chunk data");
+                    assert!(n > 0, "unexpected EOF reading chunk data");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                body_bytes += sz;
+                pos = need;
+            }
+        } else {
+            0
+        }
+    }
+
+    fn run_h1_keepalive_bench(
+        addr: std::net::SocketAddr,
+        req_bytes: &[u8],
+        clients: usize,
+        reqs_per_client: usize,
+        rounds: usize,
+    ) -> f64 {
+        let mut rps_samples = Vec::with_capacity(rounds);
+        for round in 0..=rounds {
+            let t0 = Instant::now();
+            thread::scope(|s| {
+                for _ in 0..clients {
+                    s.spawn(|| {
+                        let mut stream = TcpStream::connect(addr).expect("connect");
+                        stream.set_nodelay(true).ok();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(10)))
+                            .expect("read timeout");
+                        let mut buf = Vec::with_capacity(8192);
+                        for _ in 0..reqs_per_client {
+                            stream.write_all(req_bytes).expect("write req");
+                            let _ = read_h1_response(&mut stream, &mut buf);
+                        }
+                    });
+                }
+            });
+            let elapsed = t0.elapsed().as_secs_f64();
+            if round > 0 {
+                rps_samples.push((clients * reqs_per_client) as f64 / elapsed);
+            }
+        }
+        rps_samples.sort_by(|a, b| a.total_cmp(b));
+        rps_samples[rps_samples.len() / 2]
+    }
+
+    let mut eng_cfg = Config::new();
+    let mut pool = PoolingAllocationConfig::new();
+    pool.total_core_instances(128);
+    pool.total_memories(128);
+    pool.total_tables(128);
+    pool.total_stacks(128);
+    pool.total_gc_heaps(128);
+    pool.max_unused_warm_slots(64);
+    eng_cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    let engine = Engine::new(&eng_cfg).unwrap();
+
+    let p2_comp = NativeComponent::from_binary(&engine, &build_p2_http_test_component(0)).unwrap();
+    let p3_comp = NativeComponent::from_binary(
+        &engine,
+        &build_p3_http_handler_component(WASI_P3_HTTP_HANDLER, 0),
+    )
+    .unwrap();
+
+    // Direct phase breakdown (no TCP): compare P2 vs P3 instantiation and handler call latency.
+    {
+        use wtime_component_host::{
+            AsyncComponentRuntime, NativeComponentLinker, add_wasi_p2_with_config_async_to_linker,
+            add_wasi_p3_with_config_to_linker, run_wasi_http_incoming_handler_async,
+            run_wasi_p3_http_handler_async,
+        };
+        use wtime_wasi_host::WasiHostCtx;
+        let mut p2_linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+        add_wasi_p2_with_config_async_to_linker(&mut p2_linker, Default::default(), |c| c).unwrap();
+        let p2_pre = p2_linker.instantiate_pre(&p2_comp).unwrap();
+
+        let mut p3_linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+        add_wasi_p3_with_config_to_linker(&mut p3_linker, Default::default(), |c| c).unwrap();
+        let p3_pre = p3_linker.instantiate_pre(&p3_comp).unwrap();
+
+        let n = 500usize;
+        let rt = AsyncComponentRuntime::new();
+        let (p2_inst_ns, p2_call_ns) = rt.block_on(async {
+            let mut inst_ns = 0u128;
+            let mut call_ns = 0u128;
+            for _ in 0..n {
+                let t0 = Instant::now();
+                let mut store =
+                    wtime_aot_host::Store::try_new(&engine, WasiHostCtxBuilder::new().build())
+                        .unwrap();
+                let inst = p2_pre.instantiate(&mut store).unwrap();
+                let t1 = Instant::now();
+                let resp = run_wasi_http_incoming_handler_async(
+                    &mut store,
+                    &inst,
+                    HttpRequest::get("/fast"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status, 200);
+                let t2 = Instant::now();
+                inst_ns += (t1 - t0).as_nanos();
+                call_ns += (t2 - t1).as_nanos();
+            }
+            (inst_ns as f64 / n as f64, call_ns as f64 / n as f64)
+        });
+        let (p3_inst_ns, p3_call_ns) = rt.block_on(async {
+            let mut inst_ns = 0u128;
+            let mut call_ns = 0u128;
+            for _ in 0..n {
+                let t0 = Instant::now();
+                let mut store =
+                    wtime_aot_host::Store::try_new(&engine, WasiHostCtxBuilder::new().build())
+                        .unwrap();
+                let inst = p3_pre.instantiate(&mut store).unwrap();
+                let t1 = Instant::now();
+                let resp =
+                    run_wasi_p3_http_handler_async(&mut store, &inst, HttpRequest::get("/hello"))
+                        .await
+                        .unwrap();
+                assert_eq!(resp.status, 200);
+                let t2 = Instant::now();
+                inst_ns += (t1 - t0).as_nanos();
+                call_ns += (t2 - t1).as_nanos();
+            }
+            (inst_ns as f64 / n as f64, call_ns as f64 / n as f64)
+        });
+        eprintln!(
+            "[bench] direct phases (no TCP): P2 inst={:.1}us call={:.1}us total={:.1}us | P3 inst={:.1}us call={:.1}us total={:.1}us",
+            p2_inst_ns / 1e3,
+            p2_call_ns / 1e3,
+            (p2_inst_ns + p2_call_ns) / 1e3,
+            p3_inst_ns / 1e3,
+            p3_call_ns / 1e3,
+            (p3_inst_ns + p3_call_ns) / 1e3,
+        );
+    }
+
+    let p2_req = b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    let p3_get_req = b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    let echo_body = vec![b'x'; 4096];
+    let mut p3_echo_req = format!(
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        echo_body.len()
+    )
+    .into_bytes();
+    p3_echo_req.extend_from_slice(&echo_body);
+
+    for &workers in &[1usize, 4usize] {
+        // P2 baseline
+        let p2_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p2_addr = p2_listener.local_addr().unwrap();
+        let p2_stop = Arc::new(AtomicBool::new(false));
+        let p2_cfg = HttpServerConfig {
+            workers,
+            max_requests_per_connection: 10_000,
+            shutdown: Some(Arc::clone(&p2_stop)),
+            ..Default::default()
+        };
+        let p2_srv = thread::spawn({
+            let engine = engine.clone();
+            let comp = p2_comp.clone();
+            move || {
+                serve_wasi_http_fallible(&engine, &comp, p2_listener, p2_cfg, || {
+                    Ok(WasiHostCtxBuilder::new().build())
+                })
+            }
+        });
+        let p2_rps = run_h1_keepalive_bench(p2_addr, p2_req, 8, 400, 3);
+        p2_stop.store(true, Ordering::Release);
+        p2_srv.join().unwrap().unwrap();
+
+        // P3 GET + P3 4 KiB POST /echo
+        let p3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p3_addr = p3_listener.local_addr().unwrap();
+        let p3_stop = Arc::new(AtomicBool::new(false));
+        let p3_cfg = HttpServerConfig {
+            workers,
+            max_requests_per_connection: 10_000,
+            shutdown: Some(Arc::clone(&p3_stop)),
+            ..Default::default()
+        };
+        let p3_srv = thread::spawn({
+            let engine = engine.clone();
+            let comp = p3_comp.clone();
+            move || {
+                serve_wasi_p3_http_fallible(&engine, &comp, p3_listener, p3_cfg, || {
+                    Ok(WasiHostCtxBuilder::new().build())
+                })
+            }
+        });
+        let p3_get_rps = run_h1_keepalive_bench(p3_addr, p3_get_req, 8, 400, 3);
+        let p3_echo_rps = run_h1_keepalive_bench(p3_addr, &p3_echo_req, 8, 100, 3);
+        p3_stop.store(true, Ordering::Release);
+        p3_srv.join().unwrap().unwrap();
+
+        eprintln!(
+            "[bench] workers={workers}: P2 GET={p2_rps:.1} req/s | P3 GET={p3_get_rps:.1} req/s ({:.1}% of P2) | P3 POST-4KiB={p3_echo_rps:.1} req/s",
+            (p3_get_rps / p2_rps) * 100.0
+        );
+    }
+}

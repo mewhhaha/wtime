@@ -306,13 +306,16 @@ impl NativeComponent {
 /// from native AOT guest Wasm).
 pub enum NativeComponentFunc<T> {
     /// Host function registered on a [`NativeComponentLinker`].
-    Host(NativeHostFunc<T>),
+    Host(Arc<NativeHostFunc<T>>),
     /// Guest core WebAssembly function wrapped via `canon lift`.
     Lifted {
         /// Underlying native AOT guest core WebAssembly function.
         core_func: Func,
         /// Component function signature.
-        ty: ComponentFuncType,
+        ty: Arc<ComponentFuncType>,
+        /// Shared `Arc<ValType>` for the function result (enables zero-clone `TaskFrameGuard`
+        /// and pointer-equality fast paths in `canon task.return`).
+        result_arc: Option<Arc<ValType>>,
         /// Resolved canonical options (memory, realloc, post-return, string encoding).
         opts: Box<NativeCanonOptions>,
         /// Shared component resource table and native destructors.
@@ -331,10 +334,11 @@ pub enum NativeComponentFunc<T> {
 impl<T> Clone for NativeComponentFunc<T> {
     fn clone(&self) -> Self {
         match self {
-            Self::Host(h) => Self::Host(h.clone()),
+            Self::Host(h) => Self::Host(Arc::clone(h)),
             Self::Lifted {
                 core_func,
                 ty,
+                result_arc,
                 opts,
                 resources,
                 is_async,
@@ -343,7 +347,8 @@ impl<T> Clone for NativeComponentFunc<T> {
                 pending_io,
             } => Self::Lifted {
                 core_func: *core_func,
-                ty: ty.clone(),
+                ty: Arc::clone(ty),
+                result_arc: result_arc.as_ref().map(Arc::clone),
                 opts: opts.clone(),
                 resources: resources.clone(),
                 is_async: *is_async,
@@ -410,11 +415,11 @@ impl<T> NativeComponentFunc<T> {
     {
         match self {
             Self::Host(h) => {
-                let h = h.clone();
+                let h = Arc::clone(h);
                 let res = resources.clone();
                 let owned_args = args.to_vec();
                 ComponentCallAsync::new(async move {
-                    if let Some(async_cb) = h.async_callback {
+                    if let Some(ref async_cb) = h.async_callback {
                         let async_ctx = NativeAsyncHostCallContext::from_store(
                             store.as_context_mut(),
                             Arc::clone(res.table()),
@@ -438,7 +443,7 @@ impl<T> NativeComponentFunc<T> {
             } => invoke_lifted_async(
                 store,
                 *core_func,
-                ty.clone(),
+                Arc::clone(ty),
                 (**opts).clone(),
                 res.clone(),
                 args.to_vec(),
@@ -446,6 +451,7 @@ impl<T> NativeComponentFunc<T> {
             Self::Lifted {
                 core_func,
                 ty,
+                result_arc,
                 opts,
                 resources: res,
                 is_async: true,
@@ -456,7 +462,8 @@ impl<T> NativeComponentFunc<T> {
                 store,
                 *core_func,
                 *callback,
-                ty.clone(),
+                Arc::clone(ty),
+                result_arc.as_ref().map(Arc::clone),
                 (**opts).clone(),
                 res.clone(),
                 Arc::clone(async_state),
@@ -494,6 +501,7 @@ impl<T> NativeComponentFunc<T> {
                 callback,
                 async_state,
                 pending_io,
+                ..
             } => invoke_async_lifted_with_native_resources(
                 store,
                 *core_func,
@@ -512,8 +520,8 @@ impl<T> NativeComponentFunc<T> {
 /// Resolved type entry tracked inside an instantiating component scope.
 #[derive(Clone)]
 enum ResolvedType {
-    Val(ValType),
-    Func(ComponentFuncType),
+    Val(Arc<ValType>, Option<Arc<ValType>>),
+    Func(Arc<ComponentFuncType>, Option<Arc<ValType>>),
     Resource(ResourceTypeId),
     Instance(Vec<InstanceTypeDecl>),
     Component,
@@ -553,13 +561,13 @@ impl<T> Clone for NativeComponentExport<T> {
 
 /// Bag of named exports produced by an instantiated native component or inline instance expression.
 pub struct NativeComponentInstanceBag<T> {
-    pub(crate) exports: BTreeMap<String, NativeComponentExport<T>>,
+    pub(crate) exports: Arc<BTreeMap<String, NativeComponentExport<T>>>,
 }
 
 impl<T> Default for NativeComponentInstanceBag<T> {
     fn default() -> Self {
         Self {
-            exports: BTreeMap::new(),
+            exports: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -567,7 +575,7 @@ impl<T> Default for NativeComponentInstanceBag<T> {
 impl<T> Clone for NativeComponentInstanceBag<T> {
     fn clone(&self) -> Self {
         Self {
-            exports: self.exports.clone(),
+            exports: Arc::clone(&self.exports),
         }
     }
 }
@@ -906,11 +914,31 @@ enum ImportBinding<T> {
     CoreModule(Module),
 }
 
+impl<T> Clone for ImportBinding<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Func(f) => Self::Func(f.clone()),
+            Self::Instance(i) => Self::Instance(i.clone()),
+            Self::Resource(id) => Self::Resource(*id),
+            Self::Type(t) => Self::Type(t.clone()),
+            Self::Value(v) => Self::Value(v.clone()),
+            Self::Component(c) => Self::Component(c.clone()),
+            Self::CoreModule(m) => Self::CoreModule(m.clone()),
+        }
+    }
+}
+
+struct PreRootPlan<T> {
+    types: Vec<Option<ResolvedType>>,
+    imports: Vec<ImportBinding<T>>,
+}
+
 struct PreState<T> {
     engine: Engine,
     component: NativeComponent,
     limits: ComponentLimits,
     bindings: BTreeMap<String, ImportBinding<T>>,
+    root_plan: PreRootPlan<T>,
     resources: Vec<NativeHostResource<T>>,
     waitable_wait_lowerer: Option<WaitableWaitLowerer<T>>,
 }
@@ -973,8 +1001,10 @@ impl<T: 'static> NativeComponentInstancePre<T> {
             self.inner.limits,
             &self.inner.resources,
             &self.inner.bindings,
+            Some(&self.inner.root_plan),
             store,
             &self.inner.component,
+            false,
         )
     }
 }
@@ -986,7 +1016,7 @@ fn build_linker_bindings<T>(
     for (name, hf) in &linker.funcs {
         bindings.insert(
             name.clone(),
-            ImportBinding::Func(NativeComponentFunc::Host(hf.clone())),
+            ImportBinding::Func(NativeComponentFunc::Host(Arc::new(hf.clone()))),
         );
     }
     for (name, hi) in &linker.instances {
@@ -1086,7 +1116,7 @@ struct PreScope {
 
 fn pre_instance_from_bag<T>(bag: &NativeComponentInstanceBag<T>) -> PreInstance {
     let mut exports = BTreeMap::new();
-    for (name, exp) in &bag.exports {
+    for (name, exp) in bag.exports.as_ref() {
         let pre_exp = match exp {
             NativeComponentExport::Func(_) => PreExport::Func,
             NativeComponentExport::Instance(sub) => PreExport::Instance(pre_instance_from_bag(sub)),
@@ -1184,11 +1214,24 @@ fn pre_export_from_sort(scope: &PreScope, sort: Sort, idx: u32) -> Result<PreExp
     }
 }
 
+fn resolve_pre_valtype_arc(vt: RawValType, scope: &PreScope) -> Result<Option<Arc<ValType>>> {
+    match vt {
+        RawValType::Primitive(p) => Ok(Some(Arc::new(ValType::from_primitive(p)))),
+        RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
+            Some(PreType::Known(ResolvedType::Val(v, _))) => Ok(Some(Arc::clone(v))),
+            Some(PreType::Opaque) => Ok(None),
+            _ => Err(component_err(ComponentError::validation(format!(
+                "type index {idx} is not a defined value type"
+            )))),
+        },
+    }
+}
+
 fn resolve_pre_valtype(vt: RawValType, scope: &PreScope) -> Result<Option<ValType>> {
     match vt {
         RawValType::Primitive(p) => Ok(Some(ValType::from_primitive(p))),
         RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
-            Some(PreType::Known(ResolvedType::Val(v))) => Ok(Some(v.clone())),
+            Some(PreType::Known(ResolvedType::Val(v, _))) => Ok(Some((**v).clone())),
             Some(PreType::Opaque) => Ok(None),
             _ => Err(component_err(ComponentError::validation(format!(
                 "type index {idx} is not a defined value type"
@@ -1200,7 +1243,7 @@ fn resolve_pre_valtype(vt: RawValType, scope: &PreScope) -> Result<Option<ValTyp
 fn resolve_pre_raw_func_type(
     rf: &RawFuncType,
     scope: &PreScope,
-) -> Result<Option<ComponentFuncType>> {
+) -> Result<Option<(ComponentFuncType, Option<Arc<ValType>>)>> {
     let mut params = Vec::with_capacity(rf.params.len());
     for (name, vt) in &rf.params {
         let Some(resolved) = resolve_pre_valtype(*vt, scope)? else {
@@ -1208,18 +1251,18 @@ fn resolve_pre_raw_func_type(
         };
         params.push((name.clone(), resolved));
     }
-    let result = if let Some(vt) = rf.result {
-        let Some(resolved) = resolve_pre_valtype(vt, scope)? else {
+    let (result, result_arc) = if let Some(vt) = rf.result {
+        let Some(resolved) = resolve_pre_valtype_arc(vt, scope)? else {
             return Ok(None);
         };
-        Some(resolved)
+        (Some((*resolved).clone()), Some(resolved))
     } else if rf.named_results.is_empty() {
-        None
+        (None, None)
     } else if rf.named_results.len() == 1 {
-        let Some(resolved) = resolve_pre_valtype(rf.named_results[0].1, scope)? else {
+        let Some(resolved) = resolve_pre_valtype_arc(rf.named_results[0].1, scope)? else {
             return Ok(None);
         };
-        Some(resolved)
+        (Some((*resolved).clone()), Some(resolved))
     } else {
         let mut fields = Vec::with_capacity(rf.named_results.len());
         for (name, vt) in &rf.named_results {
@@ -1228,11 +1271,13 @@ fn resolve_pre_raw_func_type(
             };
             fields.push((name.clone(), resolved));
         }
-        Some(ValType::Record(fields))
+        let rec = ValType::Record(fields);
+        (Some(rec.clone()), Some(Arc::new(rec)))
     };
-    Ok(Some(
+    Ok(Some((
         ComponentFuncType::new(params, result).with_async(rf.is_async),
-    ))
+        result_arc,
+    )))
 }
 
 fn resolve_pre_raw_type(raw: &RawComponentType, scope: &PreScope) -> Result<PreType> {
@@ -1333,35 +1378,43 @@ fn resolve_pre_raw_type(raw: &RawComponentType, scope: &PreScope) -> Result<PreT
                     }
                 },
                 RawDefinedType::Future(inner) => {
-                    let inner_ty = match inner {
+                    let inner_arc = match inner {
                         Some(t) => {
-                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                            let Some(resolved) = resolve_pre_valtype_arc(*t, scope)? else {
                                 return Ok(PreType::Opaque);
                             };
                             Some(resolved)
                         }
                         None => None,
                     };
-                    ValType::future(inner_ty)
+                    let outer = ValType::future(inner_arc.as_deref().cloned());
+                    return Ok(PreType::Known(ResolvedType::Val(
+                        Arc::new(outer),
+                        inner_arc,
+                    )));
                 }
                 RawDefinedType::Stream(inner) => {
-                    let inner_ty = match inner {
+                    let inner_arc = match inner {
                         Some(t) => {
-                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                            let Some(resolved) = resolve_pre_valtype_arc(*t, scope)? else {
                                 return Ok(PreType::Opaque);
                             };
                             Some(resolved)
                         }
                         None => None,
                     };
-                    ValType::stream(inner_ty)
+                    let outer = ValType::stream(inner_arc.as_deref().cloned());
+                    return Ok(PreType::Known(ResolvedType::Val(
+                        Arc::new(outer),
+                        inner_arc,
+                    )));
                 }
                 RawDefinedType::ErrorContext => ValType::ErrorContext,
             };
-            Ok(PreType::Known(ResolvedType::Val(vt)))
+            Ok(PreType::Known(ResolvedType::Val(Arc::new(vt), None)))
         }
         RawComponentType::Func(rf) => match resolve_pre_raw_func_type(rf, scope)? {
-            Some(ft) => Ok(PreType::Known(ResolvedType::Func(ft))),
+            Some((ft, res_arc)) => Ok(PreType::Known(ResolvedType::Func(Arc::new(ft), res_arc))),
             None => Ok(PreType::Opaque),
         },
         RawComponentType::Resource { .. } => Ok(PreType::Known(ResolvedType::Resource(
@@ -1524,7 +1577,7 @@ fn validate_pre_imported_instance<T>(
                                 "imported instance '{instance_name}' missing function export '{exp_name}'"
                             )))
                         })?;
-                        if let Some(PreType::Known(ResolvedType::Func(expected_ft))) =
+                        if let Some(PreType::Known(ResolvedType::Func(expected_ft, _))) =
                             local.types.get(*ft_idx as usize)
                             && !func_types_compatible(actual_fn.ty(), expected_ft)
                         {
@@ -1598,7 +1651,7 @@ fn apply_pre_import<T>(
     match (desc, binding) {
         (ExternDesc::Func(ty_idx), ImportBinding::Func(func)) => {
             match scope.types.get(ty_idx as usize) {
-                Some(PreType::Known(ResolvedType::Func(expected))) => {
+                Some(PreType::Known(ResolvedType::Func(expected, _))) => {
                     if !func_types_compatible(func.ty(), expected) {
                         return Err(component_err(ComponentError::link(format!(
                             "function import '{name}' type mismatch: host provides {:?}, component expects {:?}",
@@ -1838,10 +1891,13 @@ fn pre_validate_component_imports<T>(
     engine: &Engine,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
-) -> Result<()> {
+) -> Result<PreRootPlan<T>> {
     let mut scope = PreScope::default();
     let mut next_core_mod = 0usize;
     let mut next_nested_comp = 0usize;
+    let mut has_dynamic_types = false;
+    let mut pre_types: Vec<Option<ResolvedType>> = Vec::new();
+    let mut pre_imports: Vec<ImportBinding<T>> = Vec::new();
 
     for section in &compiled.decoded.get().sections {
         match section {
@@ -1881,7 +1937,27 @@ fn pre_validate_component_imports<T>(
             }
             DecodedSection::Types(raw_types) => {
                 for raw in raw_types {
+                    if matches!(raw, RawComponentType::Resource { .. }) {
+                        has_dynamic_types = true;
+                    }
                     let resolved = resolve_pre_raw_type(raw, &scope)?;
+                    let cached = if has_dynamic_types {
+                        None
+                    } else {
+                        match &resolved {
+                            PreType::Known(
+                                rt @ (ResolvedType::Val(_, _) | ResolvedType::Func(_, _)),
+                            ) => Some(rt.clone()),
+                            PreType::Known(ResolvedType::Instance(_)) => {
+                                Some(ResolvedType::Instance(Vec::new()))
+                            }
+                            PreType::Known(ResolvedType::Component) => {
+                                Some(ResolvedType::Component)
+                            }
+                            _ => None,
+                        }
+                    };
+                    pre_types.push(cached);
                     scope.types.push(resolved);
                 }
             }
@@ -1889,6 +1965,7 @@ fn pre_validate_component_imports<T>(
                 for expr in exprs {
                     match expr {
                         InstanceExpr::Instantiate { component, args } => {
+                            has_dynamic_types = true;
                             if (*component as usize) >= scope.components {
                                 return Err(component_err(ComponentError::link(format!(
                                     "component index {component} out of bounds"
@@ -1925,6 +2002,7 @@ fn pre_validate_component_imports<T>(
                             )))
                         })?;
                     apply_pre_import(engine, &mut scope, &imp.name.name, imp.desc, binding)?;
+                    pre_imports.push(binding.clone());
                 }
             }
             DecodedSection::Exports(exp_list) => {
@@ -1942,7 +2020,10 @@ fn pre_validate_component_imports<T>(
             }
         }
     }
-    Ok(())
+    Ok(PreRootPlan {
+        types: pre_types,
+        imports: pre_imports,
+    })
 }
 
 pub(crate) fn instantiate_pre_with_linker<T: 'static>(
@@ -1967,7 +2048,8 @@ pub(crate) fn instantiate_pre_with_linker<T: 'static>(
     }
     let bindings = build_linker_bindings(linker);
 
-    pre_validate_component_imports(linker.engine(), &component.compiled, &bindings)?;
+    let root_plan =
+        pre_validate_component_imports(linker.engine(), &component.compiled, &bindings)?;
 
     Ok(NativeComponentInstancePre {
         inner: Arc::new(PreState {
@@ -1975,6 +2057,7 @@ pub(crate) fn instantiate_pre_with_linker<T: 'static>(
             component: component.clone(),
             limits,
             bindings,
+            root_plan,
             resources,
             waitable_wait_lowerer: linker.waitable_wait_lowerer.as_ref().map(Arc::clone),
         }),
@@ -2000,19 +2083,24 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
         limits,
         &resources,
         &bindings,
+        None,
         store,
         component,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn instantiate_from_snapshot<T: 'static>(
     engine: &Engine,
     waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
     limits: ComponentLimits,
     host_resources: &[NativeHostResource<T>],
     bindings: &BTreeMap<String, ImportBinding<T>>,
+    root_plan: Option<&PreRootPlan<T>>,
     mut store: impl AsContextMut<Data = T>,
     component: &NativeComponent,
+    validate_root_imports: bool,
 ) -> Result<NativeComponentInstance<T>> {
     if !Engine::same(engine, store.as_context().engine()) {
         return Err(component_err(ComponentError::link(
@@ -2039,10 +2127,12 @@ fn instantiate_from_snapshot<T: 'static>(
         &mut ctx,
         &component.compiled,
         bindings,
+        root_plan,
         &resources,
         &async_state,
         &pending_io,
         true,
+        validate_root_imports,
         &mut outer,
         limits,
     )?;
@@ -2059,7 +2149,7 @@ fn host_instance_to_bag<T>(hi: &NativeHostInstance<T>) -> NativeComponentInstanc
     for (name, hf) in &hi.funcs {
         exports.insert(
             name.clone(),
-            NativeComponentExport::Func(NativeComponentFunc::Host(hf.clone())),
+            NativeComponentExport::Func(NativeComponentFunc::Host(Arc::new(hf.clone()))),
         );
     }
     for (name, hr) in &hi.resources {
@@ -2077,13 +2167,24 @@ fn host_instance_to_bag<T>(hi: &NativeHostInstance<T>) -> NativeComponentInstanc
             NativeComponentExport::Instance(host_instance_to_bag(sub)),
         );
     }
-    NativeComponentInstanceBag { exports }
+    NativeComponentInstanceBag {
+        exports: Arc::new(exports),
+    }
 }
 
 fn component_type_to_resolved(ty: &ComponentType) -> Option<ResolvedType> {
     match ty {
-        ComponentType::Val(vt) => Some(ResolvedType::Val(vt.clone())),
-        ComponentType::Func(ft) => Some(ResolvedType::Func(ft.clone())),
+        ComponentType::Val(vt) => {
+            let elem = match vt {
+                ValType::Future(e) | ValType::Stream(e) => e.as_deref().cloned().map(Arc::new),
+                _ => None,
+            };
+            Some(ResolvedType::Val(Arc::new(vt.clone()), elem))
+        }
+        ComponentType::Func(ft) => {
+            let res_arc = ft.result.clone().map(Arc::new);
+            Some(ResolvedType::Func(Arc::new(ft.clone()), res_arc))
+        }
         ComponentType::Resource(id) => Some(ResolvedType::Resource(*id)),
         ComponentType::Instance(_) | ComponentType::Component { .. } => None,
     }
@@ -2091,8 +2192,10 @@ fn component_type_to_resolved(ty: &ComponentType) -> Option<ResolvedType> {
 
 fn resolved_type_to_export<T>(rt: &ResolvedType) -> NativeComponentExport<T> {
     match rt {
-        ResolvedType::Val(vt) => NativeComponentExport::Type(ComponentType::Val(vt.clone())),
-        ResolvedType::Func(ft) => NativeComponentExport::Type(ComponentType::Func(ft.clone())),
+        ResolvedType::Val(vt, _) => NativeComponentExport::Type(ComponentType::Val((**vt).clone())),
+        ResolvedType::Func(ft, _) => {
+            NativeComponentExport::Type(ComponentType::Func((**ft).clone()))
+        }
         ResolvedType::Resource(id) => NativeComponentExport::ResourceType(*id),
         ResolvedType::Instance(_) => {
             NativeComponentExport::Type(ComponentType::Instance(Default::default()))
@@ -2111,10 +2214,12 @@ fn eval_component<T: 'static>(
     store: &mut StoreContextMut<'_, T>,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
+    root_plan: Option<&PreRootPlan<T>>,
     resources: &NativeResources<T>,
     async_state: &Arc<Mutex<AsyncStateTable>>,
     pending_io: &PendingNativeAsyncIo,
     is_root: bool,
+    validate_imports: bool,
     outer: &mut Vec<EvalScope<T>>,
     limits: ComponentLimits,
 ) -> Result<NativeComponentInstanceBag<T>> {
@@ -2134,6 +2239,8 @@ fn eval_component<T: 'static>(
     let mut component_exports = BTreeMap::new();
     let mut next_core_mod = 0usize;
     let mut next_nested_comp = 0usize;
+    let mut next_pre_type = 0usize;
+    let mut next_pre_import = 0usize;
 
     for section in &compiled.decoded.get().sections {
         match section {
@@ -2287,10 +2394,12 @@ fn eval_component<T: 'static>(
                                 store,
                                 &nested,
                                 &nested_imports,
+                                None,
                                 resources,
                                 async_state,
                                 pending_io,
                                 false,
+                                true,
                                 outer,
                                 limits,
                             );
@@ -2303,7 +2412,9 @@ fn eval_component<T: 'static>(
                                 let exp = export_from_sort(&scope, *sort, *idx)?;
                                 exports.insert(name.name.clone(), exp);
                             }
-                            NativeComponentInstanceBag { exports }
+                            NativeComponentInstanceBag {
+                                exports: Arc::new(exports),
+                            }
                         }
                     };
                     scope.instances.push(bag);
@@ -2316,6 +2427,14 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Types(raw_types) => {
                 for raw in raw_types {
+                    if let Some(plan) = root_plan
+                        && let Some(Some(cached)) = plan.types.get(next_pre_type)
+                    {
+                        next_pre_type += 1;
+                        scope.types.push(cached.clone());
+                        continue;
+                    }
+                    next_pre_type += 1;
                     let resolved = resolve_raw_type(
                         raw,
                         &scope,
@@ -2380,18 +2499,34 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Imports(imp_list) => {
                 for imp in imp_list {
-                    let binding = if is_root {
-                        lookup_root_import(imports, &imp.name.name, imp.desc)
+                    let binding = if let Some(plan) = root_plan
+                        && let Some(cached) = plan.imports.get(next_pre_import)
+                    {
+                        next_pre_import += 1;
+                        cached
                     } else {
-                        imports.get(&imp.name.name)
-                    }
-                    .ok_or_else(|| {
-                        component_err(ComponentError::link(format!(
-                            "missing component import '{}'",
-                            imp.name.name
-                        )))
-                    })?;
-                    apply_import(engine, &mut scope, outer, &imp.name.name, imp.desc, binding)?;
+                        next_pre_import += 1;
+                        if is_root {
+                            lookup_root_import(imports, &imp.name.name, imp.desc)
+                        } else {
+                            imports.get(&imp.name.name)
+                        }
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "missing component import '{}'",
+                                imp.name.name
+                            )))
+                        })?
+                    };
+                    apply_import(
+                        engine,
+                        &mut scope,
+                        outer,
+                        &imp.name.name,
+                        imp.desc,
+                        binding,
+                        validate_imports,
+                    )?;
                 }
             }
             DecodedSection::Exports(exp_list) => {
@@ -2423,7 +2558,7 @@ fn eval_component<T: 'static>(
     }
 
     Ok(NativeComponentInstanceBag {
-        exports: component_exports,
+        exports: Arc::new(component_exports),
     })
 }
 
@@ -2573,29 +2708,35 @@ fn apply_import<T>(
     name: &str,
     desc: ExternDesc,
     binding: &ImportBinding<T>,
+    validate_imports: bool,
 ) -> Result<()> {
     match (desc, binding) {
         (ExternDesc::Func(ty_idx), ImportBinding::Func(func)) => {
-            let expected = match scope.types.get(ty_idx as usize) {
-                Some(ResolvedType::Func(ft)) => ft,
-                _ => {
+            if validate_imports {
+                let expected = match scope.types.get(ty_idx as usize) {
+                    Some(ResolvedType::Func(ft, _)) => ft,
+                    _ => {
+                        return Err(component_err(ComponentError::link(format!(
+                            "import '{name}' type {ty_idx} is not a function type"
+                        ))));
+                    }
+                };
+                if !func_types_compatible(func.ty(), expected) {
                     return Err(component_err(ComponentError::link(format!(
-                        "import '{name}' type {ty_idx} is not a function type"
+                        "function import '{name}' type mismatch: host provides {:?}, component expects {:?}",
+                        func.ty(),
+                        expected
                     ))));
                 }
-            };
-            if !func_types_compatible(func.ty(), expected) {
-                return Err(component_err(ComponentError::link(format!(
-                    "function import '{name}' type mismatch: host provides {:?}, component expects {:?}",
-                    func.ty(),
-                    expected
-                ))));
             }
             scope.funcs.push(func.clone());
             Ok(())
         }
         (ExternDesc::Instance(ty_idx), ImportBinding::Instance(bag)) => {
-            if let Some(ResolvedType::Instance(decls)) = scope.types.get(ty_idx as usize).cloned() {
+            if validate_imports
+                && let Some(ResolvedType::Instance(decls)) =
+                    scope.types.get(ty_idx as usize).cloned()
+            {
                 validate_imported_instance(engine, scope, outer, name, &decls, bag)?;
             }
             scope.instances.push(bag.clone());
@@ -2810,7 +2951,7 @@ fn validate_imported_instance<T>(
                                 "imported instance '{instance_name}' missing function export '{exp_name}'"
                             )))
                         })?;
-                        if let Some(ResolvedType::Func(expected_ft)) =
+                        if let Some(ResolvedType::Func(expected_ft, _)) =
                             local.types.get(*ft_idx as usize)
                             && !func_types_compatible(actual_fn.ty(), expected_ft)
                         {
@@ -3038,11 +3179,11 @@ fn eval_alias<T>(
     }
 }
 
-fn resolve_valtype<T>(vt: RawValType, scope: &EvalScope<T>) -> Result<ValType> {
+fn resolve_valtype_arc<T>(vt: RawValType, scope: &EvalScope<T>) -> Result<Arc<ValType>> {
     match vt {
-        RawValType::Primitive(p) => Ok(ValType::from_primitive(p)),
+        RawValType::Primitive(p) => Ok(Arc::new(ValType::from_primitive(p))),
         RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
-            Some(ResolvedType::Val(v)) => Ok(v.clone()),
+            Some(ResolvedType::Val(v, _)) => Ok(Arc::clone(v)),
             _ => Err(component_err(ComponentError::validation(format!(
                 "type index {idx} is not a defined value type"
             )))),
@@ -3050,31 +3191,56 @@ fn resolve_valtype<T>(vt: RawValType, scope: &EvalScope<T>) -> Result<ValType> {
     }
 }
 
-fn resolve_raw_func_type<T>(rf: &RawFuncType, scope: &EvalScope<T>) -> Result<ComponentFuncType> {
+fn resolve_valtype<T>(vt: RawValType, scope: &EvalScope<T>) -> Result<ValType> {
+    match vt {
+        RawValType::Primitive(p) => Ok(ValType::from_primitive(p)),
+        RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
+            Some(ResolvedType::Val(v, _)) => Ok((**v).clone()),
+            _ => Err(component_err(ComponentError::validation(format!(
+                "type index {idx} is not a defined value type"
+            )))),
+        },
+    }
+}
+
+fn resolve_raw_func_type<T>(
+    rf: &RawFuncType,
+    scope: &EvalScope<T>,
+) -> Result<(ComponentFuncType, Option<Arc<ValType>>)> {
     let mut params = Vec::with_capacity(rf.params.len());
     for (name, vt) in &rf.params {
         params.push((name.clone(), resolve_valtype(*vt, scope)?));
     }
-    let result = if let Some(vt) = rf.result {
-        Some(resolve_valtype(vt, scope)?)
+    let (result, result_arc) = if let Some(vt) = rf.result {
+        let resolved = resolve_valtype_arc(vt, scope)?;
+        (Some((*resolved).clone()), Some(resolved))
     } else if rf.named_results.is_empty() {
-        None
+        (None, None)
     } else if rf.named_results.len() == 1 {
-        Some(resolve_valtype(rf.named_results[0].1, scope)?)
+        let resolved = resolve_valtype_arc(rf.named_results[0].1, scope)?;
+        (Some((*resolved).clone()), Some(resolved))
     } else {
         let mut fields = Vec::with_capacity(rf.named_results.len());
         for (name, vt) in &rf.named_results {
             fields.push((name.clone(), resolve_valtype(*vt, scope)?));
         }
-        Some(ValType::Record(fields))
+        let rec = ValType::Record(fields);
+        (Some(rec.clone()), Some(Arc::new(rec)))
     };
-    Ok(ComponentFuncType::new(params, result).with_async(rf.is_async))
+    Ok((
+        ComponentFuncType::new(params, result).with_async(rf.is_async),
+        result_arc,
+    ))
 }
 
 fn resolved_types_equal(actual: &ResolvedType, expected: &ResolvedType) -> bool {
     match (actual, expected) {
-        (ResolvedType::Val(a), ResolvedType::Val(b)) => val_types_compatible(a, b),
-        (ResolvedType::Func(a), ResolvedType::Func(b)) => func_types_compatible(a, b),
+        (ResolvedType::Val(a, _), ResolvedType::Val(b, _)) => {
+            Arc::ptr_eq(a, b) || val_types_compatible(a, b)
+        }
+        (ResolvedType::Func(a, _), ResolvedType::Func(b, _)) => {
+            Arc::ptr_eq(a, b) || func_types_compatible(a, b)
+        }
         (ResolvedType::Resource(a), ResolvedType::Resource(b)) => a == b,
         (ResolvedType::Instance(a), ResolvedType::Instance(b)) => a == b,
         (ResolvedType::Component, ResolvedType::Component) => true,
@@ -3145,24 +3311,29 @@ fn resolve_raw_type<T>(
                     ValType::Borrow(res_id)
                 }
                 RawDefinedType::Future(inner) => {
-                    let inner_ty = match inner {
-                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                    let inner_arc = match inner {
+                        Some(t) => Some(resolve_valtype_arc(*t, scope)?),
                         None => None,
                     };
-                    ValType::future(inner_ty)
+                    let outer = ValType::future(inner_arc.as_deref().cloned());
+                    return Ok(ResolvedType::Val(Arc::new(outer), inner_arc));
                 }
                 RawDefinedType::Stream(inner) => {
-                    let inner_ty = match inner {
-                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                    let inner_arc = match inner {
+                        Some(t) => Some(resolve_valtype_arc(*t, scope)?),
                         None => None,
                     };
-                    ValType::stream(inner_ty)
+                    let outer = ValType::stream(inner_arc.as_deref().cloned());
+                    return Ok(ResolvedType::Val(Arc::new(outer), inner_arc));
                 }
                 RawDefinedType::ErrorContext => ValType::ErrorContext,
             };
-            Ok(ResolvedType::Val(vt))
+            Ok(ResolvedType::Val(Arc::new(vt), None))
         }
-        RawComponentType::Func(rf) => Ok(ResolvedType::Func(resolve_raw_func_type(rf, scope)?)),
+        RawComponentType::Func(rf) => {
+            let (ft, res_arc) = resolve_raw_func_type(rf, scope)?;
+            Ok(ResolvedType::Func(Arc::new(ft), res_arc))
+        }
         RawComponentType::Resource { rep: _, dtor } => {
             let id = fresh_resource_type_id();
             let destructor = match dtor {
@@ -3228,8 +3399,10 @@ fn eval_canon<T: 'static>(
                 scope.core_funcs.len(),
             )
             .map_err(component_err)?;
-            let ty = match scope.types.get(*func_type as usize) {
-                Some(ResolvedType::Func(ft)) => ft.clone(),
+            let (ty, result_arc) = match scope.types.get(*func_type as usize) {
+                Some(ResolvedType::Func(ft, res_arc)) => {
+                    (Arc::clone(ft), res_arc.as_ref().map(Arc::clone))
+                }
                 _ => {
                     return Err(component_err(ComponentError::validation(format!(
                         "canon lift type {func_type} is not a function type"
@@ -3303,6 +3476,7 @@ fn eval_canon<T: 'static>(
             let func = NativeComponentFunc::Lifted {
                 core_func: cf,
                 ty,
+                result_arc,
                 opts: Box::new(runtime_opts),
                 resources: resources.clone(),
                 is_async: validated.is_async,
@@ -3329,8 +3503,7 @@ fn eval_canon<T: 'static>(
                     )))
                 })?
                 .clone();
-            let func_ty = target.ty().clone();
-            if validated.is_async && !func_ty.is_async {
+            if validated.is_async && !target.ty().is_async {
                 return Err(component_err(ComponentError::validation(
                     "canon lower with `async` option requires an async component function type",
                 )));
@@ -3369,11 +3542,17 @@ fn eval_canon<T: 'static>(
                 if let NativeComponentFunc::Host(ref hf) = target
                     && let Some(ref cm_async_lower) = hf.cm_async_lower
                 {
-                    let core_fn =
-                        cm_async_lower(engine, store, func_ty, runtime_opts, resources.clone())?;
+                    let core_fn = cm_async_lower(
+                        engine,
+                        store,
+                        hf.ty.clone(),
+                        runtime_opts,
+                        resources.clone(),
+                    )?;
                     scope.core_funcs.push(core_fn);
                     return Ok(());
                 }
+                let func_ty = target.ty().clone();
                 let core_fn =
                     eval_async_lower(engine, store, target, func_ty, runtime_opts, resources)?;
                 scope.core_funcs.push(core_fn);
@@ -3385,10 +3564,76 @@ fn eval_canon<T: 'static>(
             if let NativeComponentFunc::Host(ref hf) = target
                 && let Some(ref async_lower) = hf.async_lower
             {
-                let core_fn = async_lower(engine, store, func_ty, runtime_opts, resources.clone())?;
+                let core_fn = async_lower(
+                    engine,
+                    store,
+                    hf.ty.clone(),
+                    runtime_opts,
+                    resources.clone(),
+                )?;
                 scope.core_funcs.push(core_fn);
                 return Ok(());
             }
+
+            // Fast path 1b: Synchronous host function -> reuse cached `lower_core_sig` and shared
+            // `Arc<NativeHostFunc<T>>` with zero `ComponentFuncType` cloning.
+            if let NativeComponentFunc::Host(hf) = target {
+                let core_sig = core_func_type_to_aot(engine, &hf.lower_core_sig)?;
+                let res_handle = resources.clone();
+                let core_fn = Func::try_new(
+                    &mut *store,
+                    core_sig,
+                    move |mut caller, core_args, core_results| {
+                        ensure_may_leave(runtime_opts.may_leave.as_ref())?;
+                        let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
+                        let (lifted_args, retptr, lift_transfers) = lift_lowered_args_journaled(
+                            &caller,
+                            &hf.ty,
+                            &runtime_opts,
+                            res_handle.table(),
+                            borrow_guard.scope_mut(),
+                            core_args,
+                        )?;
+                        let result = {
+                            let mut ctx = NativeHostCallContext::new(
+                                caller.as_context_mut(),
+                                res_handle.table(),
+                            );
+                            (hf.callback)(&mut ctx, &lifted_args)
+                        };
+                        let result = match result {
+                            Ok(val) => val,
+                            Err(err) => {
+                                borrow_guard.release();
+                                let _ = lift_transfers;
+                                return Err(err);
+                            }
+                        };
+                        borrow_guard.release();
+                        let lowered = lower_lowered_result_with_native_resources(
+                            &mut caller,
+                            &hf.ty,
+                            &runtime_opts,
+                            &res_handle,
+                            retptr,
+                            result,
+                        )?;
+                        if lowered.len() != core_results.len() {
+                            return Err(component_err(ComponentError::canon(format!(
+                                "canon lower result count mismatch: expected {}, got {}",
+                                core_results.len(),
+                                lowered.len()
+                            ))));
+                        }
+                        core_results.copy_from_slice(&lowered);
+                        Ok(())
+                    },
+                )?;
+                scope.core_funcs.push(core_fn);
+                return Ok(());
+            }
+
+            let func_ty = target.ty().clone();
 
             // Fast path 2: Zero-allocation core-to-core flat scalar adapter for composed components
             // where component A's `canon lower` calls component B's `canon lift` and all
@@ -3579,15 +3824,25 @@ fn eval_canon<T: 'static>(
             scope.core_funcs.push(core_fn);
         }
         other => {
-            let resolve_vt = |vt: RawValType| resolve_valtype(vt, scope);
+            let resolve_vt = |vt: RawValType| resolve_valtype_arc(vt, scope);
             let expect_stream = |ty_idx: u32| match scope.types.get(ty_idx as usize) {
-                Some(ResolvedType::Val(ValType::Stream(elem))) => Ok(elem.as_deref().cloned()),
+                Some(ResolvedType::Val(v, elem)) => match v.as_ref() {
+                    ValType::Stream(_) => Ok(elem.as_ref().map(Arc::clone)),
+                    _ => Err(component_err(ComponentError::validation(format!(
+                        "type index {ty_idx} is not a stream type"
+                    )))),
+                },
                 _ => Err(component_err(ComponentError::validation(format!(
                     "type index {ty_idx} is not a stream type"
                 )))),
             };
             let expect_future = |ty_idx: u32| match scope.types.get(ty_idx as usize) {
-                Some(ResolvedType::Val(ValType::Future(elem))) => Ok(elem.as_deref().cloned()),
+                Some(ResolvedType::Val(v, elem)) => match v.as_ref() {
+                    ValType::Future(_) => Ok(elem.as_ref().map(Arc::clone)),
+                    _ => Err(component_err(ComponentError::validation(format!(
+                        "type index {ty_idx} is not a future type"
+                    )))),
+                },
                 _ => Err(component_err(ComponentError::validation(format!(
                     "type index {ty_idx} is not a future type"
                 )))),

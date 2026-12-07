@@ -17,6 +17,7 @@ use wtime_component::{
     ComponentError, ComponentFuncType, ComponentLimits, ComponentResult, ComponentType,
     ComponentVal, ResourceTable, ResourceTypeId, ValType, fresh_resource_type_id,
 };
+use wtime_types::FuncType as CoreFuncType;
 
 use crate::async_canon::{
     WaitableWaitLowerer, make_cm_async_core_lowerer, make_waitable_wait_lowerer,
@@ -24,6 +25,7 @@ use crate::async_canon::{
 use crate::async_rt::{
     AsyncCoreLowerer, NativeAsyncHostCallContext, NativeAsyncHostCallback, make_async_core_lowerer,
 };
+use crate::canon::core_func_type_for_lower;
 use crate::instance::{
     NativeComponent, NativeComponentInstance, NativeComponentInstancePre,
     instantiate_pre_with_linker, instantiate_with_linker,
@@ -97,6 +99,8 @@ pub type NativeHostCallback<T> = Arc<
 pub struct NativeHostFunc<T> {
     /// Component function signature.
     pub ty: ComponentFuncType,
+    /// Precomputed core WebAssembly signature for synchronous `canon lower`.
+    pub(crate) lower_core_sig: Arc<CoreFuncType>,
     /// Host callback invoked with lifted [`ComponentVal`] arguments.
     pub callback: NativeHostCallback<T>,
     /// Optional async host callback used when this host function is invoked directly via
@@ -113,6 +117,7 @@ impl<T> Clone for NativeHostFunc<T> {
     fn clone(&self) -> Self {
         Self {
             ty: self.ty.clone(),
+            lower_core_sig: Arc::clone(&self.lower_core_sig),
             callback: Arc::clone(&self.callback),
             async_callback: self.async_callback.as_ref().map(Arc::clone),
             async_lower: self.async_lower.as_ref().map(Arc::clone),
@@ -130,8 +135,10 @@ impl<T> NativeHostFunc<T> {
             + Sync
             + 'static,
     {
+        let lower_core_sig = Arc::new(core_func_type_for_lower(&ty));
         Self {
             ty,
+            lower_core_sig,
             callback: Arc::new(callback),
             async_callback: None,
             async_lower: None,
@@ -162,6 +169,7 @@ impl<T> NativeHostFunc<T> {
             + Sync
             + 'static,
     {
+        let lower_core_sig = Arc::new(core_func_type_for_lower(&ty));
         let async_cb: NativeAsyncHostCallback<T> = Arc::new(callback);
         let async_lower = make_async_core_lowerer(Arc::clone(&async_cb));
         let cm_async_lower = make_cm_async_core_lowerer(Arc::clone(&async_cb));
@@ -172,6 +180,7 @@ impl<T> NativeHostFunc<T> {
         });
         Self {
             ty,
+            lower_core_sig,
             callback: sync_stub,
             async_callback: Some(async_cb),
             async_lower: Some(async_lower),

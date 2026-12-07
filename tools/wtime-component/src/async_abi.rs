@@ -391,7 +391,7 @@ impl std::fmt::Debug for StreamDropItemsHook {
 
 #[derive(Clone, Debug)]
 struct FutureChannel {
-    elem_ty: Option<ValType>,
+    elem_ty: Option<Arc<ValType>>,
     readable: Option<(u64, u32)>,
     writable: Option<(u64, u32)>,
     state: FutureState,
@@ -403,15 +403,70 @@ struct FutureChannel {
 pub type StreamDropReadableOutcome = (Option<(u64, u32)>, Vec<ComponentVal>);
 
 #[derive(Clone, Debug)]
+enum StreamStorage {
+    Values {
+        buffer: VecDeque<ComponentVal>,
+        delivered_read: Vec<ComponentVal>,
+        pending_write: Option<Vec<ComponentVal>>,
+    },
+    Bytes {
+        buffer: VecDeque<u8>,
+        delivered_read: Vec<u8>,
+        pending_write: Option<Vec<u8>>,
+    },
+}
+
+impl StreamStorage {
+    fn for_elem_ty(elem_ty: Option<&ValType>) -> Self {
+        if matches!(elem_ty, Some(ValType::U8)) {
+            Self::Bytes {
+                buffer: VecDeque::new(),
+                delivered_read: Vec::new(),
+                pending_write: None,
+            }
+        } else {
+            Self::Values {
+                buffer: VecDeque::new(),
+                delivered_read: Vec::new(),
+                pending_write: None,
+            }
+        }
+    }
+
+    fn buffer_len(&self) -> usize {
+        match self {
+            Self::Values { buffer, .. } => buffer.len(),
+            Self::Bytes { buffer, .. } => buffer.len(),
+        }
+    }
+
+    fn buffer_is_empty(&self) -> bool {
+        self.buffer_len() == 0
+    }
+
+    fn delivered_len(&self) -> usize {
+        match self {
+            Self::Values { delivered_read, .. } => delivered_read.len(),
+            Self::Bytes { delivered_read, .. } => delivered_read.len(),
+        }
+    }
+
+    fn has_pending_write(&self) -> bool {
+        match self {
+            Self::Values { pending_write, .. } => pending_write.is_some(),
+            Self::Bytes { pending_write, .. } => pending_write.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct StreamChannel {
-    elem_ty: Option<ValType>,
+    elem_ty: Option<Arc<ValType>>,
     readable: Option<(u64, u32)>,
     writable: Option<(u64, u32)>,
     capacity: usize,
-    buffer: VecDeque<ComponentVal>,
+    storage: StreamStorage,
     pending_read_max: Option<usize>,
-    delivered_read: Vec<ComponentVal>,
-    pending_write: Option<Vec<ComponentVal>>,
     on_readable_drop: Option<StreamDropItemsHook>,
 }
 
@@ -436,7 +491,7 @@ struct ErrorContextEntry {
 
 #[derive(Clone, Debug)]
 struct AsyncTaskFrame {
-    expected_result: Option<ValType>,
+    expected_result: Option<Arc<ValType>>,
     resolved: bool,
     cancelled: bool,
     returned: Option<Option<ComponentVal>>,
@@ -649,6 +704,16 @@ impl AsyncStateTable {
         instance_id: u64,
         expected_result: Option<ValType>,
     ) -> ComponentResult<usize> {
+        self.push_task_frame_arc_in(instance_id, expected_result.map(Arc::new))
+    }
+
+    /// Pushes a new active async task frame with a shared [`Arc<ValType>`] expected result,
+    /// avoiding deep type clones and enabling pointer-equality fast paths in [`Self::task_return_in`].
+    pub fn push_task_frame_arc_in(
+        &mut self,
+        instance_id: u64,
+        expected_result: Option<Arc<ValType>>,
+    ) -> ComponentResult<usize> {
         let inst = self.instance_mut(instance_id)?;
         if inst.task_stack.len() >= MAX_TASK_STACK_DEPTH {
             return Err(ComponentError::limit(format!(
@@ -685,13 +750,13 @@ impl AsyncStateTable {
                 "canon task.return called more than once for the active async task",
             ));
         }
-        if !opt_val_types_compatible(declared_result, frame.expected_result.as_ref()) {
+        if !opt_val_types_compatible(declared_result, frame.expected_result.as_deref()) {
             return Err(ComponentError::canon(format!(
                 "canon task.return result type {:?} does not match active async task signature {:?}",
                 declared_result, frame.expected_result
             )));
         }
-        validate_opt_val_against_type(value.as_ref(), frame.expected_result.as_ref())?;
+        validate_opt_val_against_type(value.as_ref(), frame.expected_result.as_deref())?;
         frame.resolved = true;
         frame.returned = Some(value);
         Ok(())
@@ -1004,7 +1069,7 @@ impl AsyncStateTable {
                 .futures
                 .get(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected_elem_ty, "future transfer")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected_elem_ty, "future transfer")?;
             if matches!(ch.state, FutureState::PendingRead) {
                 return Err(ComponentError::resource(
                     "cannot transfer future readable handle while a read is pending",
@@ -1118,7 +1183,7 @@ impl AsyncStateTable {
                 .streams
                 .get(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected_elem_ty, "stream transfer")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected_elem_ty, "stream transfer")?;
             if ch.pending_read_max.is_some() {
                 return Err(ComponentError::resource(
                     "cannot transfer stream readable handle while a read is pending",
@@ -1251,6 +1316,16 @@ impl AsyncStateTable {
         instance_id: u64,
         elem_ty: Option<ValType>,
     ) -> ComponentResult<(u32, u32)> {
+        self.future_new_arc_in(instance_id, elem_ty.map(Arc::new))
+    }
+
+    /// Allocates a new future `(readable, writable)` handle pair in `instance_id` using a shared
+    /// [`Arc<ValType>`] payload type to avoid deep type clones.
+    pub fn future_new_arc_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<Arc<ValType>>,
+    ) -> ComponentResult<(u32, u32)> {
         self.ensure_handle_capacity(2)?;
         let channel_id = self.alloc_channel_id()?;
         let readable = self.alloc_handle_in(
@@ -1283,6 +1358,16 @@ impl AsyncStateTable {
         &mut self,
         instance_id: u64,
         elem_ty: Option<ValType>,
+    ) -> ComponentResult<(u32, u32)> {
+        self.future_new_reserved_arc_in(instance_id, elem_ty.map(Arc::new))
+    }
+
+    /// Allocates a new reserved future `(readable, writable)` handle pair in `instance_id` using a
+    /// shared [`Arc<ValType>`] payload type.
+    pub fn future_new_reserved_arc_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<Arc<ValType>>,
     ) -> ComponentResult<(u32, u32)> {
         self.ensure_handle_capacity(2)?;
         let _ = self.instance(instance_id)?;
@@ -1413,7 +1498,7 @@ impl AsyncStateTable {
             .futures
             .get(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
-        Ok(ch.elem_ty.as_ref())
+        Ok(ch.elem_ty.as_deref())
     }
 
     /// Returns the element [`ValType`] of a future handle (readable or writable) in the host namespace.
@@ -1441,7 +1526,7 @@ impl AsyncStateTable {
             .get(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
         if let Some(expected) = expected_elem_ty {
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.write")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon future.write")?;
         }
         if ch.readable.is_none() {
             return Ok(FutureWritePlan::Dropped);
@@ -1512,9 +1597,9 @@ impl AsyncStateTable {
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
             if let Some(expected) = expected_elem_ty {
-                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.write")?;
+                check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon future.write")?;
             }
-            validate_opt_val_against_type(value.as_ref(), ch.elem_ty.as_ref())?;
+            validate_opt_val_against_type(value.as_ref(), ch.elem_ty.as_deref())?;
             if ch.readable.is_none() {
                 let release_reserved = std::mem::take(&mut ch.reserved_slot);
                 if release_reserved {
@@ -1611,7 +1696,7 @@ impl AsyncStateTable {
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
             if let Some(expected) = expected_elem_ty {
-                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.read")?;
+                check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon future.read")?;
             }
             match std::mem::replace(&mut ch.state, FutureState::Empty) {
                 FutureState::ValueReady(v) => {
@@ -1729,7 +1814,7 @@ impl AsyncStateTable {
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
         if let Some(expected) = expected_elem_ty {
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.cancel-read")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon future.cancel-read")?;
         }
         match ch.state {
             FutureState::PendingRead => {
@@ -1770,7 +1855,7 @@ impl AsyncStateTable {
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
         if let Some(expected) = expected_elem_ty {
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.cancel-write")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon future.cancel-write")?;
         }
         match ch.state {
             FutureState::PendingWrite(_) => {
@@ -1815,7 +1900,7 @@ impl AsyncStateTable {
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
             if let Some(expected) = expected_elem_ty {
                 check_expected_elem_ty(
-                    ch.elem_ty.as_ref(),
+                    ch.elem_ty.as_deref(),
                     expected,
                     "canon future.drop-readable",
                 )?;
@@ -1891,7 +1976,7 @@ impl AsyncStateTable {
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
             if let Some(expected) = expected_elem_ty {
                 check_expected_elem_ty(
-                    ch.elem_ty.as_ref(),
+                    ch.elem_ty.as_deref(),
                     expected,
                     "canon future.drop-writable",
                 )?;
@@ -1957,7 +2042,21 @@ impl AsyncStateTable {
         instance_id: u64,
         elem_ty: Option<ValType>,
     ) -> ComponentResult<(u32, u32)> {
-        self.stream_new_with_capacity_in(instance_id, elem_ty, self.max_buffered_items)
+        self.stream_new_with_capacity_arc_in(
+            instance_id,
+            elem_ty.map(Arc::new),
+            self.max_buffered_items,
+        )
+    }
+
+    /// Allocates a new stream `(readable, writable)` handle pair in `instance_id` using a shared
+    /// [`Arc<ValType>`] element type to avoid deep type clones.
+    pub fn stream_new_arc_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<Arc<ValType>>,
+    ) -> ComponentResult<(u32, u32)> {
+        self.stream_new_with_capacity_arc_in(instance_id, elem_ty, self.max_buffered_items)
     }
 
     /// Allocates a new stream `(readable, writable)` handle pair in the host namespace with
@@ -1974,6 +2073,17 @@ impl AsyncStateTable {
         elem_ty: Option<ValType>,
         capacity: usize,
     ) -> ComponentResult<(u32, u32)> {
+        self.stream_new_with_capacity_arc_in(instance_id, elem_ty.map(Arc::new), capacity)
+    }
+
+    /// Allocates a new stream `(readable, writable)` handle pair in `instance_id` with an explicit
+    /// capacity cap using a shared [`Arc<ValType>`] element type.
+    pub fn stream_new_with_capacity_arc_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<Arc<ValType>>,
+        capacity: usize,
+    ) -> ComponentResult<(u32, u32)> {
         self.ensure_handle_capacity(2)?;
         let channel_id = self.alloc_channel_id()?;
         let readable = self.alloc_handle_in(
@@ -1986,6 +2096,7 @@ impl AsyncStateTable {
             HandleEntry::StreamWritable { channel_id },
             true,
         )?;
+        let storage = StreamStorage::for_elem_ty(elem_ty.as_deref());
         self.streams.insert(
             channel_id,
             StreamChannel {
@@ -1993,10 +2104,8 @@ impl AsyncStateTable {
                 readable: Some((instance_id, readable)),
                 writable: Some((instance_id, writable)),
                 capacity: capacity.min(self.max_buffered_items),
-                buffer: VecDeque::new(),
+                storage,
                 pending_read_max: None,
-                delivered_read: Vec::new(),
-                pending_write: None,
                 on_readable_drop: None,
             },
         );
@@ -2129,7 +2238,7 @@ impl AsyncStateTable {
             .streams
             .get(&channel_id)
             .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-        Ok(ch.elem_ty.as_ref())
+        Ok(ch.elem_ty.as_deref())
     }
 
     /// Returns the element [`ValType`] of a stream handle (readable or writable) in the host namespace.
@@ -2158,9 +2267,9 @@ impl AsyncStateTable {
             .get(&channel_id)
             .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
         if let Some(expected) = expected_elem_ty {
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.write")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon stream.write")?;
         }
-        if ch.pending_write.is_some() {
+        if ch.storage.has_pending_write() {
             return Err(ComponentError::resource(
                 "stream writable end already has a pending write",
             ));
@@ -2173,7 +2282,7 @@ impl AsyncStateTable {
         }
 
         let global_free = self.max_buffered_items.saturating_sub(self.buffered_items);
-        let ch_free = ch.capacity.saturating_sub(ch.buffer.len());
+        let ch_free = ch.capacity.saturating_sub(ch.storage.buffer_len());
         if let Some(max_read) = ch.pending_read_max {
             let deliver = requested_count.min(max_read).min(global_free);
             if deliver == 0 {
@@ -2229,9 +2338,9 @@ impl AsyncStateTable {
                 .get(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
             if let Some(expected) = expected_elem_ty {
-                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.write")?;
+                check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon stream.write")?;
             }
-            if ch.pending_write.is_some() {
+            if ch.storage.has_pending_write() {
                 return Err(ComponentError::resource(
                     "stream writable end already has a pending write",
                 ));
@@ -2254,7 +2363,7 @@ impl AsyncStateTable {
             (
                 ch.readable,
                 ch.pending_read_max,
-                ch.capacity.saturating_sub(ch.buffer.len()),
+                ch.capacity.saturating_sub(ch.storage.buffer_len()),
             )
         };
 
@@ -2282,9 +2391,35 @@ impl AsyncStateTable {
 
             if let Some(ch) = self.streams.get_mut(&channel_id) {
                 ch.pending_read_max = None;
-                ch.delivered_read = delivered;
-                for item in remaining.into_iter().take(extra_count) {
-                    ch.buffer.push_back(item);
+                match &mut ch.storage {
+                    StreamStorage::Values {
+                        buffer,
+                        delivered_read,
+                        ..
+                    } => {
+                        *delivered_read = delivered;
+                        for item in remaining.into_iter().take(extra_count) {
+                            buffer.push_back(item);
+                        }
+                    }
+                    StreamStorage::Bytes {
+                        buffer,
+                        delivered_read,
+                        ..
+                    } => {
+                        *delivered_read = delivered
+                            .into_iter()
+                            .map(|v| match v {
+                                ComponentVal::U8(b) => b,
+                                _ => unreachable!("validated u8 stream item"),
+                            })
+                            .collect();
+                        for item in remaining.into_iter().take(extra_count) {
+                            if let ComponentVal::U8(b) = item {
+                                buffer.push_back(b);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2315,10 +2450,25 @@ impl AsyncStateTable {
         // No pending reader and channel buffer is full: retain pending write items until space opens.
         if ch_free == 0 {
             let stage_n = items.len().min(global_free);
-            let staged: Vec<ComponentVal> = items.into_iter().take(stage_n).collect();
-            self.add_buffered(staged.len())?;
+            self.add_buffered(stage_n)?;
             if let Some(ch) = self.streams.get_mut(&channel_id) {
-                ch.pending_write = Some(staged);
+                match &mut ch.storage {
+                    StreamStorage::Values { pending_write, .. } => {
+                        *pending_write = Some(items.into_iter().take(stage_n).collect());
+                    }
+                    StreamStorage::Bytes { pending_write, .. } => {
+                        *pending_write = Some(
+                            items
+                                .into_iter()
+                                .take(stage_n)
+                                .map(|v| match v {
+                                    ComponentVal::U8(b) => b,
+                                    _ => unreachable!("validated u8 stream item"),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
             }
             return Ok(AsyncResultCode::BLOCKED);
         }
@@ -2326,8 +2476,19 @@ impl AsyncStateTable {
         let accept = items.len().min(ch_free).min(global_free);
         self.add_buffered(accept)?;
         if let Some(ch) = self.streams.get_mut(&channel_id) {
-            for item in items.into_iter().take(accept) {
-                ch.buffer.push_back(item);
+            match &mut ch.storage {
+                StreamStorage::Values { buffer, .. } => {
+                    for item in items.into_iter().take(accept) {
+                        buffer.push_back(item);
+                    }
+                }
+                StreamStorage::Bytes { buffer, .. } => {
+                    for item in items.into_iter().take(accept) {
+                        if let ComponentVal::U8(b) = item {
+                            buffer.push_back(b);
+                        }
+                    }
+                }
             }
         }
         let accept_u32 = u32::try_from(accept)
@@ -2342,6 +2503,150 @@ impl AsyncStateTable {
         items: Vec<ComponentVal>,
     ) -> ComponentResult<u32> {
         self.stream_write_in(HOST_ASYNC_INSTANCE_ID, writable, None, items)
+    }
+
+    /// Fast-path write of raw bytes into a `stream<u8>` writable end in `instance_id`, bypassing
+    /// per-byte [`ComponentVal::U8`] boxing and double-locking.
+    pub fn stream_write_bytes_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        bytes: &[u8],
+    ) -> ComponentResult<u32> {
+        let Some(HandleEntry::StreamWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid stream writable handle {writable}"
+            )));
+        };
+
+        let (readable_opt, pending_read_max, ch_free) = {
+            let ch = self
+                .streams
+                .get(&channel_id)
+                .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            check_expected_elem_ty(
+                ch.elem_ty.as_deref(),
+                Some(&ValType::U8),
+                "canon stream.write",
+            )?;
+            if ch.storage.has_pending_write() {
+                return Err(ComponentError::resource(
+                    "stream writable end already has a pending write",
+                ));
+            }
+            if ch.readable.is_none() {
+                return Ok(AsyncResultCode::DROPPED);
+            }
+            if bytes.is_empty() {
+                return AsyncResultCode::completed(0);
+            }
+            (
+                ch.readable,
+                ch.pending_read_max,
+                ch.capacity.saturating_sub(ch.storage.buffer_len()),
+            )
+        };
+
+        let global_free = self.max_buffered_items.saturating_sub(self.buffered_items);
+
+        if let Some(max_read) = pending_read_max {
+            let deliver_count = bytes.len().min(max_read).min(global_free);
+            if deliver_count == 0 {
+                return Err(ComponentError::limit(format!(
+                    "async buffered item limit {} exceeded",
+                    self.max_buffered_items
+                )));
+            }
+            self.add_buffered(deliver_count)?;
+            let remaining = &bytes[deliver_count..];
+            let extra_free = ch_free.min(self.max_buffered_items - self.buffered_items);
+            let extra_count = remaining.len().min(extra_free);
+            if extra_count > 0 {
+                self.add_buffered(extra_count)?;
+            }
+
+            if let Some(ch) = self.streams.get_mut(&channel_id) {
+                ch.pending_read_max = None;
+                match &mut ch.storage {
+                    StreamStorage::Bytes {
+                        buffer,
+                        delivered_read,
+                        ..
+                    } => {
+                        delivered_read.clear();
+                        delivered_read.extend_from_slice(&bytes[..deliver_count]);
+                        if extra_count > 0 {
+                            buffer.extend(&remaining[..extra_count]);
+                        }
+                    }
+                    StreamStorage::Values { .. } => {
+                        unreachable!("u8 stream always uses StreamStorage::Bytes")
+                    }
+                }
+            }
+
+            let total_written = u32::try_from(deliver_count + extra_count)
+                .map_err(|_| ComponentError::canon("stream write count overflow"))?;
+            let read_count_u32 = u32::try_from(deliver_count)
+                .map_err(|_| ComponentError::canon("stream read count overflow"))?;
+            if let Some((r_inst, r_handle)) = readable_opt {
+                self.notify_waitable(
+                    (r_inst, r_handle),
+                    WaitableEvent {
+                        code: AsyncEventCode::StreamRead,
+                        waitable: r_handle,
+                        payload: AsyncResultCode::completed(read_count_u32)?,
+                    },
+                );
+            }
+            return AsyncResultCode::completed(total_written);
+        }
+
+        if global_free == 0 {
+            return Err(ComponentError::limit(format!(
+                "async buffered item limit {} exceeded",
+                self.max_buffered_items
+            )));
+        }
+
+        if ch_free == 0 {
+            let stage_n = bytes.len().min(global_free);
+            self.add_buffered(stage_n)?;
+            if let Some(ch) = self.streams.get_mut(&channel_id) {
+                match &mut ch.storage {
+                    StreamStorage::Bytes { pending_write, .. } => {
+                        *pending_write = Some(bytes[..stage_n].to_vec());
+                    }
+                    StreamStorage::Values { .. } => {
+                        unreachable!("u8 stream always uses StreamStorage::Bytes")
+                    }
+                }
+            }
+            return Ok(AsyncResultCode::BLOCKED);
+        }
+
+        let accept = bytes.len().min(ch_free).min(global_free);
+        self.add_buffered(accept)?;
+        if let Some(ch) = self.streams.get_mut(&channel_id) {
+            match &mut ch.storage {
+                StreamStorage::Bytes { buffer, .. } => {
+                    buffer.extend(&bytes[..accept]);
+                }
+                StreamStorage::Values { .. } => {
+                    unreachable!("u8 stream always uses StreamStorage::Bytes")
+                }
+            }
+        }
+        let accept_u32 = u32::try_from(accept)
+            .map_err(|_| ComponentError::canon("stream write count overflow"))?;
+        AsyncResultCode::completed(accept_u32)
+    }
+
+    /// Fast-path write of raw bytes into a host-namespace `stream<u8>` writable end.
+    pub fn stream_write_bytes(&mut self, writable: u32, bytes: &[u8]) -> ComponentResult<u32> {
+        self.stream_write_bytes_in(HOST_ASYNC_INSTANCE_ID, writable, bytes)
     }
 
     /// Reads up to `max_items` from a stream's readable end in `instance_id` (`stream.read`).
@@ -2360,22 +2665,47 @@ impl AsyncStateTable {
             )));
         };
 
+        let is_bytes = matches!(
+            self.streams.get(&channel_id).map(|ch| &ch.storage),
+            Some(StreamStorage::Bytes { .. })
+        );
+        if is_bytes {
+            if let Some(expected) = expected_elem_ty {
+                let ch = self
+                    .streams
+                    .get(&channel_id)
+                    .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+                check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon stream.read")?;
+            }
+            let (code, bytes) = self.stream_read_bytes_in(instance_id, readable, max_items)?;
+            let vals = bytes.into_iter().map(ComponentVal::U8).collect();
+            return Ok((code, vals));
+        }
+
         let (result_code, out, sub_buffered_n, wake_writer) = {
             let ch = self
                 .streams
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
             if let Some(expected) = expected_elem_ty {
-                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.read")?;
+                check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon stream.read")?;
             }
             if ch.pending_read_max.is_some() {
                 return Err(ComponentError::resource(
                     "stream readable end already has a pending read",
                 ));
             }
-            if !ch.delivered_read.is_empty() {
-                let take_n = max_items.min(ch.delivered_read.len());
-                let drained: Vec<ComponentVal> = ch.delivered_read.drain(..take_n).collect();
+            let StreamStorage::Values {
+                buffer,
+                delivered_read,
+                pending_write,
+            } = &mut ch.storage
+            else {
+                unreachable!()
+            };
+            if !delivered_read.is_empty() {
+                let take_n = max_items.min(delivered_read.len());
+                let drained: Vec<ComponentVal> = delivered_read.drain(..take_n).collect();
                 let n_u32 = u32::try_from(drained.len())
                     .map_err(|_| ComponentError::canon("stream read count overflow"))?;
                 (
@@ -2385,34 +2715,34 @@ impl AsyncStateTable {
                     None::<((u64, u32), u32)>,
                 )
             } else if max_items == 0 {
-                if ch.buffer.is_empty() && ch.pending_write.is_none() && ch.writable.is_none() {
+                if buffer.is_empty() && pending_write.is_none() && ch.writable.is_none() {
                     (AsyncResultCode::DROPPED, Vec::new(), 0, None)
                 } else {
                     (AsyncResultCode::completed(0)?, Vec::new(), 0, None)
                 }
-            } else if !ch.buffer.is_empty() {
-                let take_n = max_items.min(ch.buffer.len());
+            } else if !buffer.is_empty() {
+                let take_n = max_items.min(buffer.len());
                 let mut drained = Vec::with_capacity(take_n);
                 for _ in 0..take_n {
-                    if let Some(item) = ch.buffer.pop_front() {
+                    if let Some(item) = buffer.pop_front() {
                         drained.push(item);
                     }
                 }
                 let mut sub_n = drained.len();
-                let wake = if let Some(staged) = ch.pending_write.take() {
-                    let free_space = ch.capacity.saturating_sub(ch.buffer.len());
+                let wake = if let Some(staged) = pending_write.take() {
+                    let free_space = ch.capacity.saturating_sub(buffer.len());
                     let staged_len = staged.len();
                     let move_n = staged_len.min(free_space);
                     if move_n > 0 {
                         for item in staged.into_iter().take(move_n) {
-                            ch.buffer.push_back(item);
+                            buffer.push_back(item);
                         }
                         sub_n += staged_len - move_n;
                         let move_u32 = u32::try_from(move_n)
                             .map_err(|_| ComponentError::canon("stream write count overflow"))?;
                         ch.writable.map(|w| (w, move_u32))
                     } else {
-                        ch.pending_write = Some(staged);
+                        *pending_write = Some(staged);
                         None
                     }
                 } else {
@@ -2421,8 +2751,7 @@ impl AsyncStateTable {
                 let n_u32 = u32::try_from(drained.len())
                     .map_err(|_| ComponentError::canon("stream read count overflow"))?;
                 (AsyncResultCode::completed(n_u32)?, drained, sub_n, wake)
-            } else if let Some(staged) = ch.pending_write.take() {
-                // Zero-capacity rendezvous stream with a pending writer: transfer directly.
+            } else if let Some(staged) = pending_write.take() {
                 let staged_len = staged.len();
                 let take_n = max_items.min(staged_len);
                 let drained: Vec<ComponentVal> = staged.into_iter().take(take_n).collect();
@@ -2468,6 +2797,139 @@ impl AsyncStateTable {
         self.stream_read_in(HOST_ASYNC_INSTANCE_ID, readable, None, max_items)
     }
 
+    /// Fast-path read of up to `max_bytes` raw bytes from a `stream<u8>` readable end in
+    /// `instance_id`, bypassing per-byte [`ComponentVal::U8`] boxing.
+    pub fn stream_read_bytes_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        max_bytes: usize,
+    ) -> ComponentResult<(u32, Vec<u8>)> {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid stream readable handle {readable}"
+            )));
+        };
+
+        let (result_code, out, sub_buffered_n, wake_writer) = {
+            let ch = self
+                .streams
+                .get_mut(&channel_id)
+                .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            check_expected_elem_ty(
+                ch.elem_ty.as_deref(),
+                Some(&ValType::U8),
+                "canon stream.read",
+            )?;
+            if ch.pending_read_max.is_some() {
+                return Err(ComponentError::resource(
+                    "stream readable end already has a pending read",
+                ));
+            }
+            let StreamStorage::Bytes {
+                buffer,
+                delivered_read,
+                pending_write,
+            } = &mut ch.storage
+            else {
+                unreachable!("u8 stream always uses StreamStorage::Bytes")
+            };
+            if !delivered_read.is_empty() {
+                let take_n = max_bytes.min(delivered_read.len());
+                let drained = if take_n == delivered_read.len() {
+                    std::mem::take(delivered_read)
+                } else {
+                    delivered_read.drain(..take_n).collect()
+                };
+                let n_u32 = u32::try_from(drained.len())
+                    .map_err(|_| ComponentError::canon("stream read count overflow"))?;
+                (
+                    AsyncResultCode::completed(n_u32)?,
+                    drained,
+                    take_n,
+                    None::<((u64, u32), u32)>,
+                )
+            } else if max_bytes == 0 {
+                if buffer.is_empty() && pending_write.is_none() && ch.writable.is_none() {
+                    (AsyncResultCode::DROPPED, Vec::new(), 0, None)
+                } else {
+                    (AsyncResultCode::completed(0)?, Vec::new(), 0, None)
+                }
+            } else if !buffer.is_empty() {
+                let take_n = max_bytes.min(buffer.len());
+                let mut drained = Vec::with_capacity(take_n);
+                let (s1, s2) = buffer.as_slices();
+                let n1 = take_n.min(s1.len());
+                drained.extend_from_slice(&s1[..n1]);
+                let n2 = take_n - n1;
+                if n2 > 0 {
+                    drained.extend_from_slice(&s2[..n2]);
+                }
+                buffer.drain(..take_n);
+                let mut sub_n = drained.len();
+                let wake = if let Some(staged) = pending_write.take() {
+                    let free_space = ch.capacity.saturating_sub(buffer.len());
+                    let staged_len = staged.len();
+                    let move_n = staged_len.min(free_space);
+                    if move_n > 0 {
+                        buffer.extend(&staged[..move_n]);
+                        sub_n += staged_len - move_n;
+                        let move_u32 = u32::try_from(move_n)
+                            .map_err(|_| ComponentError::canon("stream write count overflow"))?;
+                        ch.writable.map(|w| (w, move_u32))
+                    } else {
+                        *pending_write = Some(staged);
+                        None
+                    }
+                } else {
+                    None
+                };
+                let n_u32 = u32::try_from(drained.len())
+                    .map_err(|_| ComponentError::canon("stream read count overflow"))?;
+                (AsyncResultCode::completed(n_u32)?, drained, sub_n, wake)
+            } else if let Some(mut staged) = pending_write.take() {
+                let staged_len = staged.len();
+                let take_n = max_bytes.min(staged_len);
+                staged.truncate(take_n);
+                let n_u32 = u32::try_from(staged.len())
+                    .map_err(|_| ComponentError::canon("stream read count overflow"))?;
+                let wake = ch.writable.map(|w| (w, n_u32));
+                (AsyncResultCode::completed(n_u32)?, staged, staged_len, wake)
+            } else if ch.writable.is_none() {
+                (AsyncResultCode::DROPPED, Vec::new(), 0, None)
+            } else {
+                ch.pending_read_max = Some(max_bytes);
+                (AsyncResultCode::BLOCKED, Vec::new(), 0, None)
+            }
+        };
+
+        if sub_buffered_n > 0 {
+            self.sub_buffered(sub_buffered_n);
+        }
+        if let Some(((w_inst, w_handle), moved_count)) = wake_writer {
+            self.notify_waitable(
+                (w_inst, w_handle),
+                WaitableEvent {
+                    code: AsyncEventCode::StreamWrite,
+                    waitable: w_handle,
+                    payload: AsyncResultCode::completed(moved_count)?,
+                },
+            );
+        }
+        Ok((result_code, out))
+    }
+
+    /// Fast-path read of up to `max_bytes` raw bytes from a host-namespace `stream<u8>` readable end.
+    pub fn stream_read_bytes(
+        &mut self,
+        readable: u32,
+        max_bytes: usize,
+    ) -> ComponentResult<(u32, Vec<u8>)> {
+        self.stream_read_bytes_in(HOST_ASYNC_INSTANCE_ID, readable, max_bytes)
+    }
+
     /// Retrieves items delivered to a previously blocked `stream_read` in `instance_id`.
     pub fn stream_take_delivered_in(
         &mut self,
@@ -2485,7 +2947,13 @@ impl AsyncStateTable {
             .streams
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-        let delivered = std::mem::take(&mut ch.delivered_read);
+        let delivered = match &mut ch.storage {
+            StreamStorage::Values { delivered_read, .. } => std::mem::take(delivered_read),
+            StreamStorage::Bytes { delivered_read, .. } => std::mem::take(delivered_read)
+                .into_iter()
+                .map(ComponentVal::U8)
+                .collect(),
+        };
         self.sub_buffered(delivered.len());
         Ok(delivered)
     }
@@ -2493,6 +2961,45 @@ impl AsyncStateTable {
     /// Retrieves items delivered to a previously blocked `stream_read` in the host namespace.
     pub fn stream_take_delivered(&mut self, readable: u32) -> ComponentResult<Vec<ComponentVal>> {
         self.stream_take_delivered_in(HOST_ASYNC_INSTANCE_ID, readable)
+    }
+
+    /// Fast-path retrieval of raw bytes delivered to a previously blocked `stream<u8>` read in
+    /// `instance_id`.
+    pub fn stream_take_delivered_bytes_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+    ) -> ComponentResult<Vec<u8>> {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid stream readable handle {readable}"
+            )));
+        };
+        let ch = self
+            .streams
+            .get_mut(&channel_id)
+            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        check_expected_elem_ty(
+            ch.elem_ty.as_deref(),
+            Some(&ValType::U8),
+            "canon stream.read",
+        )?;
+        let delivered = match &mut ch.storage {
+            StreamStorage::Bytes { delivered_read, .. } => std::mem::take(delivered_read),
+            StreamStorage::Values { .. } => {
+                unreachable!("u8 stream always uses StreamStorage::Bytes")
+            }
+        };
+        self.sub_buffered(delivered.len());
+        Ok(delivered)
+    }
+
+    /// Fast-path retrieval of raw bytes delivered to a previously blocked host-namespace
+    /// `stream<u8>` read.
+    pub fn stream_take_delivered_bytes(&mut self, readable: u32) -> ComponentResult<Vec<u8>> {
+        self.stream_take_delivered_bytes_in(HOST_ASYNC_INSTANCE_ID, readable)
     }
 
     /// Cancels a pending read on a stream's readable end in `instance_id` (`stream.cancel-read`).
@@ -2514,15 +3021,16 @@ impl AsyncStateTable {
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
         if let Some(expected) = expected_elem_ty {
-            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.cancel-read")?;
+            check_expected_elem_ty(ch.elem_ty.as_deref(), expected, "canon stream.cancel-read")?;
         }
+        let delivered_len = ch.storage.delivered_len();
         if ch.pending_read_max.take().is_some() {
             Ok(AsyncResultCode::CANCELLED)
-        } else if !ch.delivered_read.is_empty() {
-            let n = u32::try_from(ch.delivered_read.len())
+        } else if delivered_len > 0 {
+            let n = u32::try_from(delivered_len)
                 .map_err(|_| ComponentError::canon("stream read count overflow"))?;
             AsyncResultCode::completed(n)
-        } else if ch.writable.is_none() && ch.buffer.is_empty() {
+        } else if ch.writable.is_none() && ch.storage.buffer_is_empty() {
             Ok(AsyncResultCode::DROPPED)
         } else {
             Err(ComponentError::resource(
@@ -2557,9 +3065,19 @@ impl AsyncStateTable {
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
             if let Some(expected) = expected_elem_ty {
-                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.cancel-write")?;
+                check_expected_elem_ty(
+                    ch.elem_ty.as_deref(),
+                    expected,
+                    "canon stream.cancel-write",
+                )?;
             }
-            if let Some(staged) = ch.pending_write.take() {
+            let staged = match &mut ch.storage {
+                StreamStorage::Values { pending_write, .. } => pending_write.take(),
+                StreamStorage::Bytes { pending_write, .. } => pending_write
+                    .take()
+                    .map(|v| v.into_iter().map(ComponentVal::U8).collect()),
+            };
+            if let Some(staged) = staged {
                 (AsyncResultCode::CANCELLED, staged)
             } else if ch.readable.is_none() {
                 (AsyncResultCode::DROPPED, Vec::new())
@@ -2615,14 +3133,14 @@ impl AsyncStateTable {
             )));
         };
 
-        let (notify_writer, undelivered, drop_hook, remove_channel) = {
+        let (notify_writer, undelivered, dropped_count, drop_hook, remove_channel) = {
             let ch = self
                 .streams
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
             if let Some(expected) = expected_elem_ty {
                 check_expected_elem_ty(
-                    ch.elem_ty.as_ref(),
+                    ch.elem_ty.as_deref(),
                     expected,
                     "canon stream.drop-readable",
                 )?;
@@ -2633,23 +3151,79 @@ impl AsyncStateTable {
                 ));
             }
             ch.readable = None;
-            let staged_len = ch.pending_write.as_ref().map_or(0, Vec::len);
-            let mut undelivered =
-                Vec::with_capacity(ch.buffer.len() + ch.delivered_read.len() + staged_len);
-            undelivered.extend(ch.buffer.drain(..));
-            undelivered.append(&mut ch.delivered_read);
-            let notify = if let Some(staged) = ch.pending_write.take() {
-                undelivered.extend(staged);
-                ch.writable
-            } else {
-                None
-            };
             let drop_hook = ch.on_readable_drop.take();
-            (notify, undelivered, drop_hook, ch.writable.is_none())
+            let need_vals = !invoke_hook_with_items || drop_hook.is_some();
+            let (notify, undelivered, dropped_count) = match &mut ch.storage {
+                StreamStorage::Values {
+                    buffer,
+                    delivered_read,
+                    pending_write,
+                } => {
+                    let staged_len = pending_write.as_ref().map_or(0, Vec::len);
+                    let total = buffer.len() + delivered_read.len() + staged_len;
+                    let mut out = if need_vals {
+                        Vec::with_capacity(total)
+                    } else {
+                        Vec::new()
+                    };
+                    if need_vals {
+                        out.extend(buffer.drain(..));
+                        out.append(delivered_read);
+                    } else {
+                        buffer.clear();
+                        delivered_read.clear();
+                    }
+                    let notify = if let Some(staged) = pending_write.take() {
+                        if need_vals {
+                            out.extend(staged);
+                        }
+                        ch.writable
+                    } else {
+                        None
+                    };
+                    (notify, out, total)
+                }
+                StreamStorage::Bytes {
+                    buffer,
+                    delivered_read,
+                    pending_write,
+                } => {
+                    let staged_len = pending_write.as_ref().map_or(0, Vec::len);
+                    let total = buffer.len() + delivered_read.len() + staged_len;
+                    let mut out = if need_vals {
+                        Vec::with_capacity(total)
+                    } else {
+                        Vec::new()
+                    };
+                    if need_vals {
+                        out.extend(buffer.drain(..).map(ComponentVal::U8));
+                        out.extend(delivered_read.drain(..).map(ComponentVal::U8));
+                    } else {
+                        buffer.clear();
+                        delivered_read.clear();
+                    }
+                    let notify = if let Some(staged) = pending_write.take() {
+                        if need_vals {
+                            out.extend(staged.into_iter().map(ComponentVal::U8));
+                        }
+                        ch.writable
+                    } else {
+                        None
+                    };
+                    (notify, out, total)
+                }
+            };
+            (
+                notify,
+                undelivered,
+                dropped_count,
+                drop_hook,
+                ch.writable.is_none(),
+            )
         };
 
-        if !undelivered.is_empty() {
-            self.sub_buffered(undelivered.len());
+        if dropped_count > 0 {
+            self.sub_buffered(dropped_count);
         }
         self.detach_and_remove_waitable_in(instance_id, readable);
         if let Some((w_inst, w_handle)) = notify_writer {
@@ -2743,18 +3317,18 @@ impl AsyncStateTable {
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
             if let Some(expected) = expected_elem_ty {
                 check_expected_elem_ty(
-                    ch.elem_ty.as_ref(),
+                    ch.elem_ty.as_deref(),
                     expected,
                     "canon stream.drop-writable",
                 )?;
             }
-            if ch.pending_write.is_some() {
+            if ch.storage.has_pending_write() {
                 return Err(ComponentError::resource(
                     "cannot drop stream writable handle while a write is pending",
                 ));
             }
             ch.writable = None;
-            let notify = if ch.pending_read_max.is_some() && ch.buffer.is_empty() {
+            let notify = if ch.pending_read_max.is_some() && ch.storage.buffer_is_empty() {
                 ch.pending_read_max = None;
                 ch.readable
             } else {
@@ -2938,14 +3512,14 @@ impl AsyncStateTable {
                 }
                 HandleEntry::StreamReadable { channel_id } => {
                     if let Some(ch) = self.streams.get(&channel_id)
-                        && (ch.pending_read_max.is_some() || !ch.delivered_read.is_empty())
+                        && (ch.pending_read_max.is_some() || ch.storage.delivered_len() > 0)
                     {
                         return Ok(true);
                     }
                 }
                 HandleEntry::StreamWritable { channel_id } => {
                     if let Some(ch) = self.streams.get(&channel_id)
-                        && ch.pending_write.is_some()
+                        && ch.storage.has_pending_write()
                     {
                         return Ok(true);
                     }
@@ -3294,7 +3868,7 @@ impl AsyncStateTable {
 fn opt_val_types_compatible(a: Option<&ValType>, b: Option<&ValType>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(ta), Some(tb)) => crate::linker::val_types_compatible(ta, tb),
+        (Some(ta), Some(tb)) => std::ptr::eq(ta, tb) || crate::linker::val_types_compatible(ta, tb),
         _ => false,
     }
 }
@@ -3448,5 +4022,76 @@ mod tests {
 
         let _ = tbl.stream_read(sr, 1).unwrap();
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stream_u8_byte_storage_parity_backpressure_cancel_and_drop_hook() {
+        let mut tbl = AsyncStateTable::new(32, 64);
+        let (sr, sw) = tbl.stream_new_with_capacity(Some(ValType::U8), 6).unwrap();
+
+        // 1) Mixed byte-slice write + generic ComponentVal read and vice versa.
+        let code = tbl.stream_write_bytes(sw, b"abcd").unwrap();
+        assert_eq!(AsyncResultCode::status(code), AsyncResultCode::COMPLETED);
+        assert_eq!(AsyncResultCode::count(code), 4);
+        assert_eq!(tbl.buffered_items(), 4);
+
+        let (rc, vals) = tbl.stream_read(sr, 2).unwrap();
+        assert_eq!(AsyncResultCode::count(rc), 2);
+        assert_eq!(vals, vec![ComponentVal::U8(b'a'), ComponentVal::U8(b'b')]);
+        assert_eq!(tbl.buffered_items(), 2);
+
+        // 2) Capacity backpressure: 2 bytes buffered, capacity 6 -> 4 slots free, writing 6 fits 4.
+        let code2 = tbl.stream_write_bytes(sw, b"efghij").unwrap();
+        assert_eq!(AsyncResultCode::count(code2), 4);
+        assert_eq!(tbl.buffered_items(), 6);
+
+        // Next write blocks when full; stream_cancel_write rolls back cleanly.
+        let blocked_w = tbl.stream_write_bytes(sw, b"kl").unwrap();
+        assert!(AsyncResultCode::is_blocked(blocked_w));
+        let cancel_w = tbl.stream_cancel_write(sw).unwrap();
+        assert_eq!(
+            AsyncResultCode::status(cancel_w),
+            AsyncResultCode::CANCELLED
+        );
+        assert_eq!(AsyncResultCode::count(cancel_w), 0);
+
+        // 3) Read remaining 6 bytes via zero-boxing byte read.
+        let (rc2, bytes) = tbl.stream_read_bytes(sr, 16).unwrap();
+        assert_eq!(AsyncResultCode::count(rc2), 6);
+        assert_eq!(bytes, b"cdefgh");
+        assert_eq!(tbl.buffered_items(), 0);
+
+        // 4) Blocked read woken by byte write delivers via stream_take_delivered_bytes.
+        let ws = tbl.waitable_set_new().unwrap();
+        tbl.waitable_join(sr, ws).unwrap();
+        let (br, empty) = tbl.stream_read_bytes(sr, 4).unwrap();
+        assert!(AsyncResultCode::is_blocked(br));
+        assert!(empty.is_empty());
+
+        let wc = tbl.stream_write_bytes(sw, b"xyz").unwrap();
+        assert_eq!(AsyncResultCode::count(wc), 3);
+        let ev = tbl.waitable_set_poll(ws).unwrap().expect("read ready");
+        assert_eq!(ev.code, AsyncEventCode::StreamRead);
+        assert_eq!(AsyncResultCode::count(ev.payload), 3);
+        assert_eq!(tbl.stream_take_delivered_bytes(sr).unwrap(), b"xyz");
+        tbl.waitable_join(sr, 0).unwrap();
+        tbl.waitable_set_drop(ws).unwrap();
+
+        // 5) on_readable_drop receives undelivered buffered bytes when readable drops.
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        tbl.stream_set_on_readable_drop(sw, move |items| {
+            cap_clone.lock().unwrap().extend(items);
+        })
+        .unwrap();
+        tbl.stream_write_bytes(sw, b"pq").unwrap();
+        tbl.stream_drop_readable(sr).unwrap();
+        assert_eq!(tbl.buffered_items(), 0);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![ComponentVal::U8(b'p'), ComponentVal::U8(b'q')]
+        );
+        tbl.stream_drop_writable(sw).unwrap();
+        assert_eq!(tbl.live_handles(), 0);
     }
 }

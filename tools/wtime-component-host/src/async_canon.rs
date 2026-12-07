@@ -23,8 +23,7 @@ use wtime_component::{
     ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, CallBorrowScope, CanonFunc,
     CanonOpt, ComponentError, ComponentFuncType, ComponentLimits, ComponentVal, FutureWritePlan,
     StreamWritePlan, SubtaskState, ValType, WaitableEvent, core_func_type_for_async_lift,
-    core_func_type_for_async_lower, core_func_type_for_task_return, pack_handle_pair,
-    validate_async_builtin_options,
+    core_func_type_for_async_lower, pack_handle_pair, validate_async_builtin_options,
 };
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
@@ -55,7 +54,7 @@ pub struct PendingNativeAsyncIo {
 
 struct PendingReadTarget {
     ptr: u32,
-    elem_ty: Option<ValType>,
+    elem_ty: Option<Arc<ValType>>,
     opts: NativeCanonOptions,
 }
 
@@ -237,15 +236,50 @@ fn commit_event_side_effects<T>(
             if AsyncResultCode::count(event.payload) > 0
                 && let Some(target) = target
             {
-                let items = async_state
-                    .lock()
-                    .map_err(|_| {
-                        component_err(ComponentError::resource("async state lock poisoned"))
-                    })?
-                    .stream_take_delivered_in(instance_id, event.waitable)
-                    .map_err(component_err)?;
-                if let Some(ety) = &target.elem_ty {
-                    store_stream_items(store, &target.opts, resources, target.ptr, ety, &items)?;
+                if matches!(target.elem_ty.as_deref(), Some(ValType::U8)) {
+                    let bytes = async_state
+                        .lock()
+                        .map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?
+                        .stream_take_delivered_bytes_in(instance_id, event.waitable)
+                        .map_err(component_err)?;
+                    if !bytes.is_empty() {
+                        let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+                            component_err(ComponentError::canon("stream.read buffer size overflow"))
+                        })?;
+                        let mem = check_aligned_range_opts(
+                            &*store,
+                            &target.opts,
+                            target.ptr,
+                            1,
+                            len_u32,
+                        )?;
+                        mem.write(&mut *store, target.ptr as usize, &bytes)
+                            .map_err(|e| {
+                                component_err(ComponentError::canon(format!(
+                                    "stream.read memory write failed: {e}"
+                                )))
+                            })?;
+                    }
+                } else {
+                    let items = async_state
+                        .lock()
+                        .map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?
+                        .stream_take_delivered_in(instance_id, event.waitable)
+                        .map_err(component_err)?;
+                    if let Some(ety) = &target.elem_ty {
+                        store_stream_items(
+                            store,
+                            &target.opts,
+                            resources,
+                            target.ptr,
+                            ety,
+                            &items,
+                        )?;
+                    }
                 }
             }
         }
@@ -288,12 +322,12 @@ impl TaskFrameGuard {
     fn enter(
         async_state: Arc<Mutex<AsyncStateTable>>,
         instance_id: u64,
-        expected_result: Option<ValType>,
+        expected_result: Option<Arc<ValType>>,
     ) -> Result<Self> {
         async_state
             .lock()
             .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
-            .push_task_frame_in(instance_id, expected_result)
+            .push_task_frame_arc_in(instance_id, expected_result)
             .map_err(component_err)?;
         Ok(Self {
             async_state,
@@ -560,7 +594,7 @@ pub(crate) fn invoke_async_lifted_with_native_resources<T>(
     let task_guard = match TaskFrameGuard::enter(
         Arc::clone(async_state),
         async_instance_id,
-        func_ty.result.clone(),
+        func_ty.result.clone().map(Arc::new),
     ) {
         Ok(g) => g,
         Err(err) => {
@@ -694,7 +728,8 @@ pub(crate) fn invoke_async_lifted_async<'a, T: Send + 'static>(
     store: &'a mut Store<T>,
     core_func: Func,
     callback: Option<Func>,
-    func_ty: ComponentFuncType,
+    func_ty: Arc<ComponentFuncType>,
+    result_arc: Option<Arc<ValType>>,
     opts: NativeCanonOptions,
     resources: NativeResources<T>,
     async_state: Arc<Mutex<AsyncStateTable>>,
@@ -713,11 +748,9 @@ pub(crate) fn invoke_async_lifted_async<'a, T: Send + 'static>(
         };
         let mut arg_guard =
             AsyncTransferRollbackGuard::new(resources.clone(), borrow_guard, arg_transfers);
-        let task_guard = TaskFrameGuard::enter(
-            Arc::clone(&async_state),
-            async_instance_id,
-            func_ty.result.clone(),
-        )?;
+        let expected_res = result_arc.or_else(|| func_ty.result.clone().map(Arc::new));
+        let task_guard =
+            TaskFrameGuard::enter(Arc::clone(&async_state), async_instance_id, expected_res)?;
 
         let raw_results = call_core_func_async_typed(&mut *store, core_func, &core_args).await?;
         arg_guard.disarm_transfers();
@@ -1333,9 +1366,9 @@ pub(crate) fn eval_async_builtin<T: 'static>(
     canon: &CanonFunc,
     core_memories: &[Memory],
     core_funcs: &[Func],
-    resolve_valtype_fn: &dyn Fn(wtime_component::RawValType) -> Result<ValType>,
-    expect_stream_elem: &dyn Fn(u32) -> Result<Option<ValType>>,
-    expect_future_elem: &dyn Fn(u32) -> Result<Option<ValType>>,
+    resolve_valtype_fn: &dyn Fn(wtime_component::RawValType) -> Result<Arc<ValType>>,
+    expect_stream_elem: &dyn Fn(u32) -> Result<Option<Arc<ValType>>>,
+    expect_future_elem: &dyn Fn(u32) -> Result<Option<Arc<ValType>>>,
     store: &mut StoreContextMut<'_, T>,
     resources: &NativeResources<T>,
     async_state: &Arc<Mutex<AsyncStateTable>>,
@@ -1351,7 +1384,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
             named_results,
             options,
         } => {
-            let res_ty = if let Some(vt) = result {
+            let res_ty: Option<Arc<ValType>> = if let Some(vt) = result {
                 Some(resolve_valtype_fn(*vt)?)
             } else if named_results.is_empty() {
                 None
@@ -1360,9 +1393,9 @@ pub(crate) fn eval_async_builtin<T: 'static>(
             } else {
                 let mut fields = Vec::with_capacity(named_results.len());
                 for (name, vt) in named_results {
-                    fields.push((name.clone(), resolve_valtype_fn(*vt)?));
+                    fields.push((name.clone(), (*resolve_valtype_fn(*vt)?).clone()));
                 }
-                Some(ValType::Record(fields))
+                Some(Arc::new(ValType::Record(fields)))
             };
             let runtime_opts = resolve_async_builtin_opts(
                 engine,
@@ -1380,18 +1413,27 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 async_state,
                 limits,
             )?;
-            let core_sig =
-                core_func_type_to_aot(engine, &core_func_type_for_task_return(res_ty.as_ref()))?;
+            let (core_ft, is_indirect) = match res_ty.as_deref() {
+                None => (CoreFuncType::new(Vec::new(), Vec::new()), false),
+                Some(ty) => {
+                    let flat = flat_types(ty);
+                    if flat.len() > MAX_FLAT_PARAMS {
+                        (CoreFuncType::new(vec![CoreValType::I32], Vec::new()), true)
+                    } else {
+                        (CoreFuncType::new(flat, Vec::new()), false)
+                    }
+                }
+            };
+            let core_sig = core_func_type_to_aot(engine, &core_ft)?;
             let res_handle = resources.clone();
             Func::try_new(&mut *store, core_sig, move |caller, args, _results| {
                 ensure_may_leave(Some(&may_leave_flag))?;
                 let mut borrow_scope = CallBorrowScope::new();
                 let mut transfers = OwnTransferJournal::default();
-                let lifted_res: Result<Option<ComponentVal>> = match &res_ty {
+                let lifted_res: Result<Option<ComponentVal>> = match res_ty.as_deref() {
                     None => Ok(None),
                     Some(ty) => {
-                        let flat = flat_types(ty);
-                        if flat.len() > MAX_FLAT_PARAMS {
+                        if is_indirect {
                             expect_i32_arg(args, 0, "canon task.return").and_then(|raw| {
                                 load_from_memory_journaled(
                                     &caller,
@@ -1435,7 +1477,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .task_return_in(async_instance_id, res_ty.as_ref(), lifted)
+                    .task_return_in(async_instance_id, res_ty.as_deref(), lifted)
                     .map_err(component_err);
                 if let Err(e) = delivery {
                     transfers.rollback(res_handle.table());
@@ -1755,7 +1797,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .stream_new_in(async_instance_id, elem_ty.clone())
+                    .stream_new_arc_in(async_instance_id, elem_ty.clone())
                     .map_err(component_err)?;
                 results[0] = Val::I64(pack_handle_pair(r, w) as i64);
                 Ok(())
@@ -1779,6 +1821,10 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 async_state,
                 limits,
             )?;
+            let elem_layout = match &elem_ty {
+                Some(ety) => Some((alignment(ety), byte_size(ety).map_err(component_err)?)),
+                None => None,
+            };
             let res_handle = resources.clone();
             let pending_io = pending_io.clone();
             let sig = core_func_type_to_aot(
@@ -1799,9 +1845,37 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         runtime_opts.limits.max_list_elements
                     ))));
                 }
-                if let Some(ety) = &elem_ty {
-                    let elem_align = alignment(ety);
-                    let elem_size = byte_size(ety).map_err(component_err)?;
+                if matches!(elem_ty.as_deref(), Some(ValType::U8)) {
+                    let mem = check_aligned_range_opts(&caller, &runtime_opts, ptr, 1, count)?;
+                    let (code, bytes) = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?
+                        .stream_read_bytes_in(async_instance_id, handle, count as usize)
+                        .map_err(component_err)?;
+                    if code == AsyncResultCode::BLOCKED {
+                        pending_io.insert_read(
+                            async_instance_id,
+                            handle,
+                            PendingReadTarget {
+                                ptr,
+                                elem_ty: elem_ty.clone(),
+                                opts: runtime_opts.clone(),
+                            },
+                        );
+                    } else if !bytes.is_empty() {
+                        mem.write(&mut caller.as_context_mut(), ptr as usize, &bytes)
+                            .map_err(|e| {
+                                component_err(ComponentError::canon(format!(
+                                    "stream.read memory write failed: {e}"
+                                )))
+                            })?;
+                    }
+                    results[0] = Val::I32(code as i32);
+                    return Ok(());
+                }
+                if let Some((elem_align, elem_size)) = elem_layout {
                     let total_bytes = count.checked_mul(elem_size).ok_or_else(|| {
                         component_err(ComponentError::canon("stream.read buffer size overflow"))
                     })?;
@@ -1815,7 +1889,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         .stream_read_in(
                             async_instance_id,
                             handle,
-                            Some(elem_ty.as_ref()),
+                            Some(elem_ty.as_deref()),
                             count as usize,
                         )
                         .map_err(component_err)?
@@ -1864,6 +1938,10 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 async_state,
                 limits,
             )?;
+            let elem_layout = match &elem_ty {
+                Some(ety) => Some((alignment(ety), byte_size(ety).map_err(component_err)?)),
+                None => None,
+            };
             let res_handle = resources.clone();
             let pending_io = pending_io.clone();
             let sig = core_func_type_to_aot(
@@ -1884,9 +1962,42 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         runtime_opts.limits.max_list_elements
                     ))));
                 }
-                if let Some(ety) = &elem_ty {
-                    let elem_align = alignment(ety);
-                    let elem_size = byte_size(ety).map_err(component_err)?;
+                if matches!(elem_ty.as_deref(), Some(ValType::U8)) {
+                    let mem = check_aligned_range_opts(&caller, &runtime_opts, ptr, 1, count)?;
+                    let len = count as usize;
+                    let mut stack_buf = [0u8; 4096];
+                    let mut heap_buf = Vec::new();
+                    let slice: &[u8] = if len == 0 {
+                        &[]
+                    } else if len <= stack_buf.len() {
+                        let dst = &mut stack_buf[..len];
+                        mem.read(&caller, ptr as usize, dst).map_err(|e| {
+                            component_err(ComponentError::canon(format!(
+                                "stream.write memory read failed: {e}"
+                            )))
+                        })?;
+                        dst
+                    } else {
+                        heap_buf.resize(len, 0);
+                        mem.read(&caller, ptr as usize, &mut heap_buf)
+                            .map_err(|e| {
+                                component_err(ComponentError::canon(format!(
+                                    "stream.write memory read failed: {e}"
+                                )))
+                            })?;
+                        &heap_buf
+                    };
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            component_err(ComponentError::resource("async state lock poisoned"))
+                        })?
+                        .stream_write_bytes_in(async_instance_id, handle, slice)
+                        .map_err(component_err)?;
+                    results[0] = Val::I32(code as i32);
+                    return Ok(());
+                }
+                if let Some((elem_align, elem_size)) = elem_layout {
                     let total_bytes = count.checked_mul(elem_size).ok_or_else(|| {
                         component_err(ComponentError::canon("stream.write buffer size overflow"))
                     })?;
@@ -1900,7 +2011,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .stream_write_plan_in(
                         async_instance_id,
                         handle,
-                        Some(elem_ty.as_ref()),
+                        Some(elem_ty.as_deref()),
                         count as usize,
                     )
                     .map_err(component_err)?;
@@ -1957,7 +2068,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .stream_write_in(async_instance_id, handle, Some(elem_ty.as_ref()), items)
+                    .stream_write_in(async_instance_id, handle, Some(elem_ty.as_deref()), items)
                     .map_err(component_err);
                 let code = match write_res {
                     Ok(c) => c,
@@ -1997,7 +2108,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
                     let code = guard
-                        .stream_cancel_read_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                        .stream_cancel_read_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                         .map_err(component_err)?;
                     let delivered = if AsyncResultCode::count(code) > 0 {
                         guard
@@ -2042,7 +2153,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .stream_cancel_write_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .stream_cancel_write_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 if let Some(mut journal) = pending_io.remove_write(async_instance_id, handle) {
                     if AsyncResultCode::count(code) == 0 {
@@ -2068,7 +2179,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .stream_drop_readable_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .stream_drop_readable_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 let _ = pending_io.remove_read(async_instance_id, handle);
                 Ok(())
@@ -2088,7 +2199,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .stream_drop_writable_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .stream_drop_writable_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 if let Some(mut journal) = pending_io.remove_write(async_instance_id, handle) {
                     journal.rollback(res_handle.table());
@@ -2107,7 +2218,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_new_in(async_instance_id, elem_ty.clone())
+                    .future_new_arc_in(async_instance_id, elem_ty.clone())
                     .map_err(component_err)?;
                 results[0] = Val::I64(pack_handle_pair(r, w) as i64);
                 Ok(())
@@ -2131,6 +2242,10 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 async_state,
                 limits,
             )?;
+            let elem_layout = match &elem_ty {
+                Some(ety) => Some((alignment(ety), byte_size(ety).map_err(component_err)?)),
+                None => None,
+            };
             let res_handle = resources.clone();
             let pending_io = pending_io.clone();
             let sig = core_func_type_to_aot(
@@ -2144,9 +2259,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 ensure_may_leave(Some(&may_leave_flag))?;
                 let handle = expect_i32_arg(args, 0, "canon future.read")? as u32;
                 let ptr = expect_i32_arg(args, 1, "canon future.read")? as u32;
-                if let Some(ety) = &elem_ty {
-                    let align = alignment(ety);
-                    let size = byte_size(ety).map_err(component_err)?;
+                if let Some((align, size)) = elem_layout {
                     check_aligned_range_opts(&caller, &runtime_opts, ptr, align, size)?;
                 }
                 let (code, value) = {
@@ -2154,7 +2267,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
                     guard
-                        .future_read_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                        .future_read_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                         .map_err(component_err)?
                 };
                 if code == AsyncResultCode::BLOCKED {
@@ -2205,6 +2318,10 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 async_state,
                 limits,
             )?;
+            let elem_layout = match &elem_ty {
+                Some(ety) => Some((alignment(ety), byte_size(ety).map_err(component_err)?)),
+                None => None,
+            };
             let res_handle = resources.clone();
             let pending_io = pending_io.clone();
             let sig = core_func_type_to_aot(
@@ -2218,9 +2335,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                 ensure_may_leave(Some(&may_leave_flag))?;
                 let handle = expect_i32_arg(args, 0, "canon future.write")? as u32;
                 let ptr = expect_i32_arg(args, 1, "canon future.write")? as u32;
-                if let Some(ety) = &elem_ty {
-                    let align = alignment(ety);
-                    let size = byte_size(ety).map_err(component_err)?;
+                if let Some((align, size)) = elem_layout {
                     check_aligned_range_opts(&caller, &runtime_opts, ptr, align, size)?;
                 }
                 let plan = async_handle
@@ -2228,7 +2343,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_write_plan_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .future_write_plan_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 if plan == FutureWritePlan::Dropped {
                     results[0] = Val::I32(AsyncResultCode::DROPPED as i32);
@@ -2263,7 +2378,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_write_in(async_instance_id, handle, Some(elem_ty.as_ref()), val)
+                    .future_write_in(async_instance_id, handle, Some(elem_ty.as_deref()), val)
                     .map_err(component_err);
                 let code = match write_res {
                     Ok(c) => c,
@@ -2301,7 +2416,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
                     let code = guard
-                        .future_cancel_read_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                        .future_cancel_read_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                         .map_err(component_err)?;
                     let delivered = if code == AsyncResultCode::COMPLETED {
                         guard
@@ -2350,7 +2465,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_cancel_write_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .future_cancel_write_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 if let Some(mut journal) = pending_io.remove_write(async_instance_id, handle) {
                     if code == AsyncResultCode::COMPLETED {
@@ -2376,7 +2491,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_drop_readable_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .future_drop_readable_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 let _ = pending_io.remove_read(async_instance_id, handle);
                 Ok(())
@@ -2396,7 +2511,7 @@ pub(crate) fn eval_async_builtin<T: 'static>(
                     .map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?
-                    .future_drop_writable_in(async_instance_id, handle, Some(elem_ty.as_ref()))
+                    .future_drop_writable_in(async_instance_id, handle, Some(elem_ty.as_deref()))
                     .map_err(component_err)?;
                 if let Some(mut journal) = pending_io.remove_write(async_instance_id, handle) {
                     journal.rollback(res_handle.table());

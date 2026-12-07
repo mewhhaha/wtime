@@ -1616,16 +1616,23 @@ fn field_size_payload_type() -> ValType {
     ])
 }
 
+pub(crate) fn http_error_code_type_ref() -> &'static ValType {
+    static CACHED: std::sync::OnceLock<ValType> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        ValType::Variant(
+            HttpErrorCodeKind::ALL
+                .iter()
+                .map(|&kind| VariantCase {
+                    name: kind.wit_name().to_owned(),
+                    ty: kind.payload_type(),
+                })
+                .collect(),
+        )
+    })
+}
+
 pub(crate) fn http_error_code_type() -> ValType {
-    ValType::Variant(
-        HttpErrorCodeKind::ALL
-            .iter()
-            .map(|&kind| VariantCase {
-                name: kind.wit_name().to_owned(),
-                ty: kind.payload_type(),
-            })
-            .collect(),
-    )
+    http_error_code_type_ref().clone()
 }
 
 fn http_method_type() -> ValType {
@@ -3151,7 +3158,7 @@ struct PooledHttpConn {
     last_used: Instant,
 }
 
-struct HttpConnectionPool {
+pub(crate) struct HttpConnectionPool {
     idle: Mutex<HashMap<PoolOriginKey, VecDeque<PooledHttpConn>>>,
     idle_ttl: Duration,
     max_per_origin: usize,
@@ -3159,13 +3166,40 @@ struct HttpConnectionPool {
 }
 
 impl HttpConnectionPool {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             idle: Mutex::new(HashMap::new()),
             idle_ttl: DEFAULT_POOL_IDLE_TTL,
             max_per_origin: DEFAULT_POOL_MAX_IDLE_PER_ORIGIN,
             max_total: DEFAULT_POOL_MAX_IDLE_TOTAL,
         })
+    }
+
+    /// Takes a clean idle plain HTTP/1.1 TCP stream for `(host, port)`, configured non-blocking
+    /// for async reactor use (shared with WASI 0.3 `wasi:http/client@0.3.0`).
+    pub(crate) fn take_plain_tcp(&self, host: &str, port: u16) -> Option<TcpStream> {
+        let key = PoolOriginKey::new("http", host, port);
+        match self.take(&key) {
+            Some(HttpClientTransport::Plain(dead)) => {
+                let sock = dead.sock;
+                if sock.set_nonblocking(true).is_ok() {
+                    let _ = sock.set_nodelay(true);
+                    Some(sock)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a clean keep-alive plain HTTP/1.1 TCP stream for `(host, port)` back to the pool.
+    pub(crate) fn put_plain_tcp(&self, host: &str, port: u16, sock: TcpStream) {
+        let key = PoolOriginKey::new("http", host, port);
+        self.put(
+            key,
+            HttpClientTransport::Plain(DeadlineTcpStream::new(sock)),
+        );
     }
 
     fn evict_expired_locked(

@@ -6500,3 +6500,357 @@ fn wasi_p3_http_1xx_chunked_framing_trailers_and_distinct_timeouts() {
 
     assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
 }
+
+#[test]
+fn wasi_p3_http_client_keepalive_pooling_stale_retry_and_request_get_options() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut store, inst) = instantiate_p3_harness(
+        &[WASI_P3_HTTP_TYPES, WASI_P3_HTTP_CLIENT],
+        WasiP2Config::new().with_net_policy(WasiNetPolicy::AllowLoopbackOnly),
+        None,
+        WasiHostCtxBuilder::new().build(),
+    );
+    let rt = AsyncComponentRuntime::new();
+
+    // 1) `[method]request.get-options`: returns `none` when omitted, and an immutable clone of
+    //    `request-options` with matching timeouts when supplied to `[static]request.new`.
+    {
+        let make_req = |store: &mut Store<WasiHostCtx>, opts: ComponentVal| {
+            let Some(ComponentVal::Own(hdrs)) = inst
+                .call_interface(&mut *store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+                .expect("fields")
+            else {
+                panic!("expected fields");
+            };
+            let (tr_r, tr_w) = inst
+                .async_state()
+                .lock()
+                .unwrap()
+                .future_new(Some(http_trailers_elem_ty(&inst)))
+                .expect("tr");
+            {
+                let mut ag = inst.async_state().lock().unwrap();
+                ag.future_write(tr_w, Some(ComponentVal::ok(Some(ComponentVal::none()))))
+                    .expect("write tr");
+                let _ = ag.future_drop_writable(tr_w);
+            }
+            let Some(ComponentVal::Tuple(created)) = inst
+                .call_interface(
+                    &mut *store,
+                    WASI_P3_HTTP_TYPES,
+                    "[static]request.new",
+                    &[
+                        ComponentVal::Own(hdrs),
+                        ComponentVal::none(),
+                        ComponentVal::Future(tr_r),
+                        opts,
+                    ],
+                )
+                .expect("request.new")
+            else {
+                panic!("expected tuple");
+            };
+            let (ComponentVal::Own(req_h), ComponentVal::Future(done_r)) =
+                (created[0].clone(), created[1].clone())
+            else {
+                panic!("expected (own, future)");
+            };
+            (req_h, done_r)
+        };
+
+        // Omitted options -> `get-options` returns `none`.
+        let (req_no_opts, done_no_opts) = make_req(&mut store, ComponentVal::none());
+        let got_none = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request.get-options",
+                &[ComponentVal::Borrow(req_no_opts)],
+            )
+            .expect("get-options none");
+        assert_eq!(got_none, Some(ComponentVal::none()));
+        drop_res(&inst, &mut store, req_no_opts);
+        let _ = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_drop_readable(done_no_opts);
+
+        // Explicit options -> `get-options` returns `some(opts)` with matching timeouts, immutable.
+        let Some(ComponentVal::Own(opts_in)) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[constructor]request-options",
+                &[],
+            )
+            .expect("opts")
+        else {
+            panic!("expected opts");
+        };
+        let _ = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request-options.set-connect-timeout",
+                &[
+                    ComponentVal::Borrow(opts_in),
+                    ComponentVal::some(ComponentVal::U64(123_000_000)),
+                ],
+            )
+            .expect("set connect timeout");
+        let _ = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request-options.set-between-bytes-timeout",
+                &[
+                    ComponentVal::Borrow(opts_in),
+                    ComponentVal::some(ComponentVal::U64(456_000_000)),
+                ],
+            )
+            .expect("set between-bytes timeout");
+        let (req_with_opts, done_with_opts) =
+            make_req(&mut store, ComponentVal::some(ComponentVal::Own(opts_in)));
+        let Some(ComponentVal::Option(Some(boxed_opts))) = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request.get-options",
+                &[ComponentVal::Borrow(req_with_opts)],
+            )
+            .expect("get-options some")
+        else {
+            panic!("expected some(request-options)");
+        };
+        let ComponentVal::Own(opts_out) = *boxed_opts else {
+            panic!("expected own<request-options>");
+        };
+        let got_conn = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request-options.get-connect-timeout",
+                &[ComponentVal::Borrow(opts_out)],
+            )
+            .expect("get connect timeout");
+        assert_eq!(
+            got_conn,
+            Some(ComponentVal::some(ComponentVal::U64(123_000_000)))
+        );
+        let got_bb = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request-options.get-between-bytes-timeout",
+                &[ComponentVal::Borrow(opts_out)],
+            )
+            .expect("get between-bytes timeout");
+        assert_eq!(
+            got_bb,
+            Some(ComponentVal::some(ComponentVal::U64(456_000_000)))
+        );
+        // Returned options handle must be immutable!
+        let mut_res = inst
+            .call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request-options.set-connect-timeout",
+                &[
+                    ComponentVal::Borrow(opts_out),
+                    ComponentVal::some(ComponentVal::U64(999)),
+                ],
+            )
+            .expect("set immutable");
+        assert!(
+            matches!(mut_res, Some(ComponentVal::Result(Err(_)))),
+            "returned request-options must be immutable, got {mut_res:?}"
+        );
+        drop_res(&inst, &mut store, opts_out);
+        drop_res(&inst, &mut store, req_with_opts);
+        let _ = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_drop_readable(done_with_opts);
+    }
+
+    // 2) HTTP/1.1 Keep-Alive connection pooling + stale idle socket transparent retry:
+    //    Connection #1 serves requests 1 & 2 with `connection: keep-alive`, then closes immediately
+    //    so the pooled socket becomes stale. Request 3 transparently retries on fresh connection #2,
+    //    and request 4 reuses connection #2 -> total `accept_count == 2` across all 4 requests!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive pool server");
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 4 {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let conn_idx = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                for seq_on_conn in 1..=2 {
+                    let mut req = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        let n = conn.read(&mut tmp).expect("read req");
+                        assert!(
+                            n > 0,
+                            "unexpected client EOF on conn {conn_idx} req {seq_on_conn}"
+                        );
+                        req.extend_from_slice(&tmp[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    served += 1;
+                    let body = format!("conn={conn_idx};seq={served}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    conn.write_all(resp.as_bytes()).expect("write resp");
+                    conn.flush().expect("flush");
+                }
+                drop(conn);
+            }
+        });
+
+        let mut bodies = Vec::new();
+        for i in 0..4 {
+            if i == 2 {
+                thread::sleep(Duration::from_millis(30));
+            }
+            let Some(ComponentVal::Own(hdrs)) = inst
+                .call_interface(&mut store, WASI_P3_HTTP_TYPES, "[constructor]fields", &[])
+                .expect("fields")
+            else {
+                panic!("expected fields");
+            };
+            let (tr_r, tr_w) = inst
+                .async_state()
+                .lock()
+                .unwrap()
+                .future_new(Some(http_trailers_elem_ty(&inst)))
+                .expect("tr");
+            {
+                let mut ag = inst.async_state().lock().unwrap();
+                ag.future_write(tr_w, Some(ComponentVal::ok(Some(ComponentVal::none()))))
+                    .expect("write tr");
+                let _ = ag.future_drop_writable(tr_w);
+            }
+            let Some(ComponentVal::Tuple(created)) = inst
+                .call_interface(
+                    &mut store,
+                    WASI_P3_HTTP_TYPES,
+                    "[static]request.new",
+                    &[
+                        ComponentVal::Own(hdrs),
+                        ComponentVal::none(),
+                        ComponentVal::Future(tr_r),
+                        ComponentVal::none(),
+                    ],
+                )
+                .expect("request.new")
+            else {
+                panic!("expected tuple");
+            };
+            let (ComponentVal::Own(req_h), ComponentVal::Future(done_r)) =
+                (created[0].clone(), created[1].clone())
+            else {
+                panic!("expected (own, future)");
+            };
+            let _ = inst.call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request.set-scheme",
+                &[
+                    ComponentVal::Borrow(req_h),
+                    ComponentVal::some(ComponentVal::variant(0, "HTTP", None)),
+                ],
+            );
+            let _ = inst.call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request.set-authority",
+                &[
+                    ComponentVal::Borrow(req_h),
+                    ComponentVal::some(ComponentVal::String(format!("127.0.0.1:{port}"))),
+                ],
+            );
+            let _ = inst.call_interface(
+                &mut store,
+                WASI_P3_HTTP_TYPES,
+                "[method]request.set-path-with-query",
+                &[
+                    ComponentVal::Borrow(req_h),
+                    ComponentVal::some(ComponentVal::String(format!("/pool/{i}"))),
+                ],
+            );
+            let res = rt
+                .block_on(inst.call_interface_async(
+                    &mut store,
+                    WASI_P3_HTTP_CLIENT,
+                    "send",
+                    &[ComponentVal::Own(req_h)],
+                ))
+                .expect("send");
+            let _ = read_future_blocking(inst.async_state(), done_r, Duration::from_secs(2));
+            let resp_h = unwrap_ok_own(res);
+            let (res_r, res_w) = inst
+                .async_state()
+                .lock()
+                .unwrap()
+                .future_new(Some(http_done_elem_ty(&inst)))
+                .expect("res");
+            {
+                let mut ag = inst.async_state().lock().unwrap();
+                ag.future_write(res_w, Some(ComponentVal::ok(None)))
+                    .expect("write res ok");
+                let _ = ag.future_drop_writable(res_w);
+            }
+            let Some(ComponentVal::Tuple(consumed)) = inst
+                .call_interface(
+                    &mut store,
+                    WASI_P3_HTTP_TYPES,
+                    "[static]response.consume-body",
+                    &[ComponentVal::Own(resp_h), ComponentVal::Future(res_r)],
+                )
+                .expect("consume-body")
+            else {
+                panic!("expected tuple");
+            };
+            let (ComponentVal::Stream(body_r), ComponentVal::Future(tr_resp_r)) =
+                (consumed[0].clone(), consumed[1].clone())
+            else {
+                panic!("expected stream & future");
+            };
+            let body_bytes =
+                drain_u8_stream_blocking(inst.async_state(), body_r, 64, Duration::from_secs(2));
+            let _ = read_future_blocking(inst.async_state(), tr_resp_r, Duration::from_secs(2));
+            bodies.push(String::from_utf8(body_bytes).expect("utf8"));
+        }
+
+        server.join().expect("keepalive server");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "expected exactly 2 TCP accepts across 4 requests (reuse on #2 & #4, stale retry on #3)"
+        );
+        assert_eq!(
+            bodies,
+            vec![
+                "conn=1;seq=1",
+                "conn=1;seq=2",
+                "conn=2;seq=3",
+                "conn=2;seq=4",
+            ]
+        );
+    }
+
+    assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+}

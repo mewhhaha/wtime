@@ -8,9 +8,11 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use wtime_runtime::{Func, RunOutcome, Store, Value};
+
+use crate::async_abi::AsyncStateTable;
 
 use crate::types::{ComponentError, ComponentLimits, ComponentResult, ResourceTypeId};
 use crate::value::ResourceHandle;
@@ -175,6 +177,7 @@ pub struct ResourceTable {
     handles: BTreeMap<u32, HandleEntry>,
     next_handle: u32,
     max_handles: usize,
+    async_state: Option<Weak<Mutex<AsyncStateTable>>>,
 }
 
 impl Default for ResourceTable {
@@ -191,7 +194,20 @@ impl ResourceTable {
             handles: BTreeMap::new(),
             next_handle: 1,
             max_handles,
+            async_state: None,
         }
+    }
+
+    /// Associates this component instance's [`AsyncStateTable`] with this resource table via a
+    /// weak reference so host callbacks can access async streams and futures in O(1) without a
+    /// process-wide registry lock.
+    pub fn set_async_state(&mut self, state: Weak<Mutex<AsyncStateTable>>) {
+        self.async_state = Some(state);
+    }
+
+    /// Returns the associated [`AsyncStateTable`] if one has been attached and is still live.
+    pub fn async_state(&self) -> Option<Arc<Mutex<AsyncStateTable>>> {
+        self.async_state.as_ref().and_then(Weak::upgrade)
     }
 
     /// Registers a nominal resource type and its optional destructor.

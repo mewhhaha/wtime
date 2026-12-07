@@ -2343,7 +2343,7 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
             realloc,
             post_return,
             opts: (**opts).clone(),
-            ty: ty.clone(),
+            ty: (**ty).clone(),
             _marker: PhantomData,
         })
     }

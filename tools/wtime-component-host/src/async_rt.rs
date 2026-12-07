@@ -2636,7 +2636,7 @@ pub(crate) async fn prealloc_guest_ptrs_async<T: Send + 'static>(
 pub(crate) fn invoke_lifted_async<'a, T: Send + 'static>(
     store: &'a mut Store<T>,
     core_func: Func,
-    func_ty: ComponentFuncType,
+    func_ty: Arc<ComponentFuncType>,
     opts: NativeCanonOptions,
     resources: NativeResources<T>,
     args: Vec<ComponentVal>,

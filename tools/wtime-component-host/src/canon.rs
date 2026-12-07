@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
     AsContext, AsContextMut, Engine, Error, Func, FuncType as AotFuncType, Memory, Result,
@@ -1070,43 +1070,22 @@ pub(crate) fn lift_async_lowered_args_journaled(
     )
 }
 
-/// Process-wide weak registry associating a component instance's [`ResourceTable`] with its
-/// [`AsyncStateTable`] so WASI 0.3 host callbacks can allocate and drain Component Model Async
-/// `stream<T>` / `future<T>` handles in `HOST_ASYNC_INSTANCE_ID` without extra caller plumbing.
-type ResourceAsyncRegistry = Vec<(Weak<Mutex<ResourceTable>>, Weak<Mutex<AsyncStateTable>>)>;
-
-fn resource_async_registry() -> &'static Mutex<ResourceAsyncRegistry> {
-    static REGISTRY: OnceLock<Mutex<ResourceAsyncRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Associates `resources` with `async_state` via weak references, pruning any dropped instances.
+/// Associates `resources` with `async_state` via a per-instance weak reference stored directly
+/// on [`ResourceTable`] (O(1), zero global lock contention).
 pub(crate) fn register_resource_async_state(
     resources: &Arc<Mutex<ResourceTable>>,
     async_state: &Arc<Mutex<AsyncStateTable>>,
 ) {
-    let target_ptr = Arc::as_ptr(resources);
-    if let Ok(mut guard) = resource_async_registry().lock() {
-        guard.retain(|(r, a)| r.strong_count() > 0 && a.strong_count() > 0);
-        if let Some((_, existing)) = guard.iter_mut().find(|(r, _)| r.as_ptr() == target_ptr) {
-            *existing = Arc::downgrade(async_state);
-        } else {
-            guard.push((Arc::downgrade(resources), Arc::downgrade(async_state)));
-        }
+    if let Ok(mut guard) = resources.lock() {
+        guard.set_async_state(Arc::downgrade(async_state));
     }
 }
 
-/// Looks up the [`AsyncStateTable`] associated with `resources`, pruning any dropped instances.
+/// Looks up the [`AsyncStateTable`] associated with `resources` in O(1) via its per-instance slot.
 pub(crate) fn async_state_for_resources(
     resources: &Arc<Mutex<ResourceTable>>,
 ) -> Option<Arc<Mutex<AsyncStateTable>>> {
-    let target_ptr = Arc::as_ptr(resources);
-    let mut guard = resource_async_registry().lock().ok()?;
-    guard.retain(|(r, a)| r.strong_count() > 0 && a.strong_count() > 0);
-    guard
-        .iter()
-        .find(|(r, _)| r.as_ptr() == target_ptr)
-        .and_then(|(_, a)| a.upgrade())
+    resources.lock().ok()?.async_state()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1120,9 +1099,6 @@ fn lift_lowered_args_with_limit(
     max_flat_params: usize,
     is_async_lower: bool,
 ) -> Result<(Vec<ComponentVal>, Option<u32>, OwnTransferJournal)> {
-    if let Some(async_state) = opts.async_state.as_ref() {
-        register_resource_async_state(resources, async_state);
-    }
     let ctx = store.as_context();
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
