@@ -394,6 +394,36 @@ Official WASI `0.3.0` async `wasi:http/handler@0.3.0` (`serve_wasi_p3_http` with
 
 ---
 
+## 3i. Post-`v0.7.1` Benchmarks (Sub-100 ns Continuation Switches & WASI Preview 3 HTTP Throughput)
+
+Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.0`), pinned to **4 cores (`taskset -c 0-3`)**.
+
+### `wtime-aot-host`: Stack-Switching Continuation Round-Trips & Pooled Fiber Fan-Out
+
+`bench_cont_switch_and_pooled_fanout` (`200,000` `resume`/`suspend` yields across 5 rounds; `N = 5,000` concurrent pooled continuations with `keep_resident = 64 KiB`). Adding compare-and-skip `ldmxcsr` (masking volatile status bits `0..5`) and `fldcw` on x86-64 `wtime_fiber_switch` eliminates serializing FP control-word reloads on the common unchanged-state switch path:
+
+| Workload | Before (`v0.7.1`) | After (`post-v0.7.1`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Continuation `resume`/`suspend` round-trip (`200,000` yields) | 199.1 ns/rt *(39.82 ms)* | **88.3 ns/rt** *(17.66 ms)* | **2.25×** |
+| `N = 5,000` pooled continuation fan-out (`keep_resident = 64 KiB`) | 45.9 ms | **42.63 ms** | **1.08×** |
+
+### `wtime-component-host`: WASI Preview 2 vs. WASI Preview 3 Pooled HTTP/1.1 Server Throughput
+
+`bench_p2_vs_p3_http_server_throughput` (pooled `NativeComponentInstancePre` + `PoolingAllocationConfig`, `8` Keep-Alive clients × `400` GET requests/round and `8` clients × `100` 4 KiB streaming `POST /echo` requests/round, median of 3 rounds, server + clients sharing 4 pinned cores). Eliminating the global `resource_async_registry` mutex, introducing zero-boxing `VecDeque<u8>` `StreamStorage::Bytes`, `Arc`-sharing `NativeComponentInstanceBag` / `NativeComponentFunc` / `ResolvedType` + `PreRootPlan` with `std::ptr::eq` type-check short-circuiting, lazily allocating bodyless trailers futures, and caching per-worker handler metadata lifted **both** P2 and P3 throughput sharply:
+
+| Benchmark | Before (`v0.7.1`) | After (`post-v0.7.1`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Direct no-TCP phases: P2 (`instantiate` + `call`) | `85.3 + 45.9 = 131.3 µs` | **`29.1 + 45.5 = 74.7 µs`** | **1.76×** *(inst 2.93×)* |
+| Direct no-TCP phases: P3 (`instantiate` + `call`) | `154.2 + 71.7 = 225.9 µs` | **`52.5 + 52.7 = 105.3 µs`** | **2.15×** *(inst 2.94×)* |
+| `workers=1` P2 `GET /fast` | 5,403.1 req/s | **9,651.5 req/s** | **1.79×** |
+| `workers=1` P3 `GET /hello` | 2,667.2 req/s *(49.4% of P2)* | **7,228.3 req/s** *(74.9% of new P2)* | **2.71×** |
+| `workers=1` P3 `POST /echo` (4 KiB streaming + trailers) | 1,226.4 req/s | **5,641.3 req/s** | **4.60×** |
+| `workers=4` P2 `GET /fast` | 12,035.8 req/s | **12,889.3 req/s** | **1.07×** |
+| `workers=4` P3 `GET /hello` | 2,979.1 req/s *(24.8% of P2)* | **8,735.6 req/s** *(67.8% of P2)* | **2.93×** |
+| `workers=4` P3 `POST /echo` (4 KiB streaming + trailers) | 1,959.1 req/s | **9,375.6 req/s** | **4.79×** |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).

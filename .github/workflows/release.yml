@@ -48,9 +48,14 @@ jobs:
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
           cargo build --release --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
           cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
+          cargo build --release --locked --manifest-path tools/wtime-c-api/Cargo.toml
           strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen
           if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen
+            install_name_tool -id @rpath/libwtime_c_api.dylib tools/wtime-c-api/target/release/libwtime_c_api.dylib
+            strip -x tools/wtime-c-api/target/release/libwtime_c_api.dylib
+            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen tools/wtime-c-api/target/release/libwtime_c_api.dylib
+          else
+            strip --strip-unneeded tools/wtime-c-api/target/release/libwtime_c_api.so
           fi
       - name: Smoke test built binaries
         run: |
@@ -64,6 +69,23 @@ jobs:
           RUN_VER="$(./tools/wtime-component-host/target/release/wtime-run --version)"
           ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
           BINDGEN_VER="$(./tools/wtime-bindgen/target/release/wtime-bindgen --version)"
+
+          C_API_LIB_DIR="$(pwd)/tools/wtime-c-api/target/release"
+          cat <<'EOF' > /tmp/wtime_c_api_ver.c
+          #include <stdio.h>
+          #include "wtime.h"
+          int main(void) {
+              puts(wtime_version());
+              return 0;
+          }
+          EOF
+          cc -std=c99 -Wall -Wextra -Werror \
+            -I"tools/wtime-c-api/include" /tmp/wtime_c_api_ver.c \
+            -L"${C_API_LIB_DIR}" -lwtime_c_api -Wl,-rpath,"${C_API_LIB_DIR}" \
+            -o /tmp/wtime_c_api_ver
+          C_API_VER="$(/tmp/wtime_c_api_ver)"
+          rm -f /tmp/wtime_c_api_ver.c /tmp/wtime_c_api_ver
+
           case "${TAG}" in
             v*)
               EXPECTED="${TAG#v}"
@@ -77,6 +99,10 @@ jobs:
               }
               echo "${BINDGEN_VER}" | grep -Fq "${EXPECTED}" || {
                 echo "error: wtime-bindgen --version ('${BINDGEN_VER}') does not match tag '${TAG}'" >&2
+                exit 1
+              }
+              echo "${C_API_VER}" | grep -Fq "${EXPECTED}" || {
+                echo "error: wtime-c-api wtime_version() ('${C_API_VER}') does not match tag '${TAG}'" >&2
                 exit 1
               }
               ;;
@@ -104,12 +130,23 @@ jobs:
           cp tools/wtime-bindgen/target/release/wtime-bindgen LICENSE-MIT LICENSE-APACHE tools/wtime-bindgen/README.md "stage/wtime-bindgen/"
           tar -C "stage/wtime-bindgen" -czf "dist/wtime-bindgen-${TAG}-${TARGET}.tar.gz" wtime-bindgen LICENSE-MIT LICENSE-APACHE README.md
 
+          mkdir -p "stage/wtime-c-api/include" "stage/wtime-c-api/lib"
+          cp tools/wtime-c-api/include/wtime.h "stage/wtime-c-api/include/"
+          cp tools/wtime-c-api/target/release/libwtime_c_api.a "stage/wtime-c-api/lib/"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cp tools/wtime-c-api/target/release/libwtime_c_api.dylib "stage/wtime-c-api/lib/"
+          else
+            cp tools/wtime-c-api/target/release/libwtime_c_api.so "stage/wtime-c-api/lib/"
+          fi
+          cp LICENSE-MIT LICENSE-APACHE tools/wtime-c-api/README.md "stage/wtime-c-api/"
+          tar -C "stage/wtime-c-api" -czf "dist/wtime-c-api-${TAG}-${TARGET}.tar.gz" include lib LICENSE-MIT LICENSE-APACHE README.md
+
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" "wtime-c-api-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             else
-              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" "wtime-c-api-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             fi
           )
       - uses: actions/upload-artifact@v4
@@ -146,6 +183,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path tools/wtime-c-api/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test built Windows binaries
         shell: pwsh
         run: |
@@ -167,6 +206,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bindgenVer = (.\tools\wtime-bindgen\target\release\wtime-bindgen.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $cApiDll = (Resolve-Path tools\wtime-c-api\target\release\wtime_c_api.dll).Path
+          $cApiDllEsc = $cApiDll.Replace('\', '\\')
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WtimeCApiProbe {
+              [DllImport("$cApiDllEsc", CallingConvention = CallingConvention.Cdecl)]
+              private static extern IntPtr wtime_version();
+              public static string Version() {
+                  return Marshal.PtrToStringUTF8(wtime_version());
+              }
+          }
+          "@
+          $cApiVer = [WtimeCApiProbe]::Version()
+          if ([string]::IsNullOrEmpty($cApiVer)) {
+            throw "wtime_c_api.dll wtime_version() returned empty string"
+          }
+
           if ($tag.StartsWith("v")) {
             $expected = $tag.Substring(1)
             if (-not $cliVer.Contains($expected)) {
@@ -177,6 +235,9 @@ jobs:
             }
             if (-not $bindgenVer.Contains($expected)) {
               throw "wtime-bindgen.exe --version ('$bindgenVer') does not match tag '$tag'"
+            }
+            if (-not $cApiVer.Contains($expected)) {
+              throw "wtime_c_api.dll wtime_version() ('$cApiVer') does not match tag '$tag'"
             }
           }
       - name: Package zip archives and checksums
@@ -189,7 +250,8 @@ jobs:
           $aotArchive = "wtime-aot-$tag-$target.zip"
           $runArchive = "wtime-run-$tag-$target.zip"
           $bindgenArchive = "wtime-bindgen-$tag-$target.zip"
-          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run, stage\wtime-bindgen | Out-Null
+          $cApiArchive = "wtime-c-api-$tag-$target.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run, stage\wtime-bindgen, stage\wtime-c-api\include, stage\wtime-c-api\lib | Out-Null
           Copy-Item target\release\wtime-cli.exe, LICENSE-MIT, LICENSE-APACHE, README.md -Destination stage\wtime-cli\
           Compress-Archive -Path stage\wtime-cli\wtime-cli.exe, stage\wtime-cli\LICENSE-MIT, stage\wtime-cli\LICENSE-APACHE, stage\wtime-cli\README.md -DestinationPath "dist\$cliArchive" -Force
           Copy-Item tools\wtime-aot\target\release\wtime-aot.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-aot\README.md -Destination stage\wtime-aot\
@@ -198,14 +260,19 @@ jobs:
           Compress-Archive -Path stage\wtime-run\wtime-run.exe, stage\wtime-run\LICENSE-MIT, stage\wtime-run\LICENSE-APACHE, stage\wtime-run\README.md -DestinationPath "dist\$runArchive" -Force
           Copy-Item tools\wtime-bindgen\target\release\wtime-bindgen.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-bindgen\README.md -Destination stage\wtime-bindgen\
           Compress-Archive -Path stage\wtime-bindgen\wtime-bindgen.exe, stage\wtime-bindgen\LICENSE-MIT, stage\wtime-bindgen\LICENSE-APACHE, stage\wtime-bindgen\README.md -DestinationPath "dist\$bindgenArchive" -Force
+          Copy-Item tools\wtime-c-api\include\wtime.h -Destination stage\wtime-c-api\include\
+          Copy-Item tools\wtime-c-api\target\release\wtime_c_api.dll, tools\wtime-c-api\target\release\wtime_c_api.dll.lib, tools\wtime-c-api\target\release\wtime_c_api.lib -Destination stage\wtime-c-api\lib\
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, tools\wtime-c-api\README.md -Destination stage\wtime-c-api\
+          Compress-Archive -Path stage\wtime-c-api\include, stage\wtime-c-api\lib, stage\wtime-c-api\LICENSE-MIT, stage\wtime-c-api\LICENSE-APACHE, stage\wtime-c-api\README.md -DestinationPath "dist\$cApiArchive" -Force
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cliArchive").Hash.ToLowerInvariant()
           $aotHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$aotArchive").Hash.ToLowerInvariant()
           $runHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$runArchive").Hash.ToLowerInvariant()
           $bindgenHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$bindgenArchive").Hash.ToLowerInvariant()
+          $cApiHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cApiArchive").Hash.ToLowerInvariant()
           $distDir = (Resolve-Path dist).Path
           [System.IO.File]::WriteAllText(
             (Join-Path $distDir "SHA256SUMS-$target.txt"),
-            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n$bindgenHash  $bindgenArchive`n",
+            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n$bindgenHash  $bindgenArchive`n$cApiHash  $cApiArchive`n",
             (New-Object System.Text.UTF8Encoding($false))
           )
       - uses: actions/upload-artifact@v4
@@ -223,7 +290,7 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Assemble SHA256SUMS.txt and publish GitHub Release
+      - name: Assemble SHA256SUMS.txt, Homebrew formula, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -237,9 +304,21 @@ jobs:
             cd dist
             cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
             rm -f SHA256SUMS-*.txt
-            test "$(wc -l < SHA256SUMS.txt)" -eq 16
+            test "$(wc -l < SHA256SUMS.txt)" -eq 20
             sha256sum -c SHA256SUMS.txt
           )
+          case "${TAG}" in
+            v*)
+              python3 -B tools/checks/homebrew_formula.py \
+                --version "${TAG}" \
+                --checksums dist/SHA256SUMS.txt \
+                --repo "${GITHUB_REPOSITORY}" \
+                --output dist/wtime.rb
+              if command -v ruby >/dev/null 2>&1; then
+                ruby -c dist/wtime.rb
+              fi
+              ;;
+          esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber
           else
@@ -247,3 +326,91 @@ jobs:
               --title "wtime ${TAG}" \
               --generate-notes
           fi
+
+  publish-docker-arch:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute lowercase GHCR image repository
+        id: repo
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${OWNER}/wtime-run" >> "$GITHUB_OUTPUT"
+      - name: Build and push arch image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  publish-docker-manifest:
+    needs: [publish-docker-arch]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Create and push multi-arch GHCR manifest
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          IMAGE="ghcr.io/${OWNER}/wtime-run"
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          test "${#DIGEST_REFS[@]}" -eq 2
+          TAG_ARGS=(-t "${IMAGE}:${TAG}" -t "${IMAGE}:${VERSION}")
+          case "${VERSION}" in
+            *-*) ;;
+            *) TAG_ARGS+=(-t "${IMAGE}:latest") ;;
+          esac
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
