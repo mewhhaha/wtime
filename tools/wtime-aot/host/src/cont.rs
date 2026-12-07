@@ -111,42 +111,41 @@ impl Drop for ContBoundaryGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ContHandler {
-    global_tag_id: u32,
-    is_switch: bool,
-}
-
-/// Inline stack capacity for ABI word transfers (`resume`, `suspend`, `switch`, `cont.bind`,
-/// return buffers). Covers up to 16 `u64` words (e.g., 16 scalars/refs or 8 `v128`s) with zero
-/// heap allocation, spilling transparently to `Vec` for larger signatures.
+/// Inline stack capacity for ABI word transfers (`resume`, `suspend`, `switch`, return buffers).
+/// Covers up to 16 `u64` words (e.g., 16 scalars/refs or 8 `v128`s) with zero heap allocation,
+/// spilling transparently to `Vec` for larger signatures.
 const INLINE_WORDS: usize = 16;
 
-/// Inline stack capacity for `resume` handler tables (`(on $tag $l)` / `(on $tag switch)`).
-const INLINE_HANDLERS: usize = 8;
-
-/// Small inline-first buffer that avoids heap allocation on the common continuation fast path and
-/// spills transparently to `Vec<T>` when capacity exceeds `N`.
+/// Small inline-first buffer used for fiber entry args/returns that avoids heap allocation on the
+/// common path and spills transparently to `Vec<T>` when capacity exceeds `N`.
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 pub(crate) enum InlineBuf<T: Copy + Default, const N: usize> {
     Inline { buf: [T; N], len: usize },
     Heap(Vec<T>),
 }
 
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn new() -> Self {
         Self::Inline {
             buf: [T::default(); N],
             len: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        if cap <= N {
-            Self::new()
-        } else {
-            Self::Heap(Vec::with_capacity(cap))
         }
     }
 
@@ -176,6 +175,7 @@ impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_two_slices(a: &[T], b: &[T]) -> Self {
         let total = a.len().saturating_add(b.len());
@@ -192,6 +192,7 @@ impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn push(&mut self, val: T) {
         match self {
@@ -210,6 +211,7 @@ impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, slice: &[T]) {
         if slice.is_empty() {
@@ -249,6 +251,14 @@ impl<T: Copy + Default, const N: usize> InlineBuf<T, N> {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 impl<T: Copy + Default, const N: usize> Deref for InlineBuf<T, N> {
     type Target = [T];
 
@@ -258,6 +268,14 @@ impl<T: Copy + Default, const N: usize> Deref for InlineBuf<T, N> {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 impl<T: Copy + Default, const N: usize> DerefMut for InlineBuf<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -265,37 +283,55 @@ impl<T: Copy + Default, const N: usize> DerefMut for InlineBuf<T, N> {
     }
 }
 
-pub(crate) type WordBuf = InlineBuf<u64, INLINE_WORDS>;
-type HandlerBuf = InlineBuf<ContHandler, INLINE_HANDLERS>;
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+type WordBuf = InlineBuf<u64, INLINE_WORDS>;
 
+/// Zero-copy prompt descriptor pointing directly at the caller's `[global_tag_id, is_switch]`
+/// pairs in `payload[3..3 + 2 * handlers_len]` (immutable while the `resume` loop is active).
 struct ActivePrompt {
     parent: *const ActivePrompt,
-    handlers_ptr: *const ContHandler,
+    handlers_ptr: *const u64,
     handlers_len: usize,
 }
 
 impl ActivePrompt {
     #[inline]
-    fn handlers(&self) -> &[ContHandler] {
-        if self.handlers_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(self.handlers_ptr, self.handlers_len) }
-        }
-    }
-
-    #[inline]
     fn find_suspend_handler(&self, global_tag_id: u32) -> Option<usize> {
-        self.handlers()
-            .iter()
-            .position(|h| h.global_tag_id == global_tag_id && !h.is_switch)
+        let len = self.handlers_len;
+        if len == 0 {
+            return None;
+        }
+        let ptr = self.handlers_ptr;
+        for i in 0..len {
+            let tag = unsafe { *ptr.add(i * 2) } as u32;
+            if tag == global_tag_id && unsafe { *ptr.add(i * 2 + 1) } == 0 {
+                return Some(i);
+            }
+        }
+        None
     }
 
     #[inline]
     fn has_switch_handler(&self, global_tag_id: u32) -> bool {
-        self.handlers()
-            .iter()
-            .any(|h| h.global_tag_id == global_tag_id && h.is_switch)
+        let len = self.handlers_len;
+        if len == 0 {
+            return false;
+        }
+        let ptr = self.handlers_ptr;
+        for i in 0..len {
+            let tag = unsafe { *ptr.add(i * 2) } as u32;
+            if tag == global_tag_id && unsafe { *ptr.add(i * 2 + 1) } != 0 {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -325,14 +361,17 @@ fn any_prompt_handles_switch(mut cur: *const ActivePrompt, global_tag_id: u32) -
 // Continuation Messages, Fiber State & Arena
 // =========================================================================
 
-enum ResumeMsg {
-    Values(WordBuf),
+#[derive(Clone, Copy)]
+enum ResumeTag {
+    None,
+    Values,
     Throw(u64),
     Abort,
 }
 
-enum FiberExit {
-    Returned(WordBuf),
+enum FiberExitTag {
+    None,
+    Returned,
     Exception(u64),
     Trap {
         code: u32,
@@ -340,13 +379,11 @@ enum FiberExit {
     },
     Suspend {
         global_tag_id: u32,
-        payload_words: WordBuf,
     },
     Switch {
         global_tag_id: u32,
         target_handle: u64,
         out_cont_cid: u32,
-        switch_args: WordBuf,
     },
 }
 
@@ -360,8 +397,15 @@ pub(crate) struct ContFiber {
     store_ptr: *mut StoreInner,
     func_ref: StoreFuncRef,
     rets_words: usize,
-    resume_msg: Option<ResumeMsg>,
-    exit_msg: Option<FiberExit>,
+    /// In-place ABI word transfer slot avoiding per-switch zero-init and large struct moves.
+    /// Words are stored in `xfer_inline[..xfer_len]` when `xfer_len <= INLINE_WORDS`, else `xfer_heap`.
+    xfer_inline: [u64; INLINE_WORDS],
+    xfer_heap: Vec<u64>,
+    xfer_len: usize,
+    resume_tag: ResumeTag,
+    exit_tag: FiberExitTag,
+    synced_code_ranges_ptr: usize,
+    synced_code_ranges_len: usize,
     parent_prompt: *const ActivePrompt,
     entry_chain_head: u64,
     is_suspended: bool,
@@ -373,6 +417,68 @@ pub(crate) struct ContFiber {
     saved_arg_spill_ptr: *const u8,
     saved_entry_instance: Option<usize>,
     bubbled_child: *mut ContFiber,
+}
+
+impl ContFiber {
+    #[inline]
+    fn write_xfer_slice(&mut self, src: &[u64]) {
+        let len = src.len();
+        self.xfer_len = len;
+        if len <= INLINE_WORDS {
+            if len > 0 {
+                self.xfer_inline[..len].copy_from_slice(src);
+            }
+        } else {
+            self.xfer_heap.clear();
+            self.xfer_heap.extend_from_slice(src);
+        }
+    }
+
+    #[inline]
+    fn write_xfer_two_slices(&mut self, a: &[u64], b: &[u64]) {
+        let total = a.len().saturating_add(b.len());
+        self.xfer_len = total;
+        if total <= INLINE_WORDS {
+            if !a.is_empty() {
+                self.xfer_inline[..a.len()].copy_from_slice(a);
+            }
+            if !b.is_empty() {
+                self.xfer_inline[a.len()..total].copy_from_slice(b);
+            }
+        } else {
+            self.xfer_heap.clear();
+            self.xfer_heap.reserve(total);
+            self.xfer_heap.extend_from_slice(a);
+            self.xfer_heap.extend_from_slice(b);
+        }
+    }
+
+    #[inline]
+    fn push_xfer(&mut self, val: u64) {
+        let len = self.xfer_len;
+        if len < INLINE_WORDS {
+            self.xfer_inline[len] = val;
+            self.xfer_len = len + 1;
+        } else if len == INLINE_WORDS {
+            self.xfer_heap.clear();
+            self.xfer_heap.reserve(INLINE_WORDS + 1);
+            self.xfer_heap.extend_from_slice(&self.xfer_inline);
+            self.xfer_heap.push(val);
+            self.xfer_len = len + 1;
+        } else {
+            self.xfer_heap.push(val);
+            self.xfer_len = len + 1;
+        }
+    }
+
+    #[inline]
+    fn xfer_slice(&self) -> &[u64] {
+        if self.xfer_len <= INLINE_WORDS {
+            &self.xfer_inline[..self.xfer_len]
+        } else {
+            &self.xfer_heap[..self.xfer_len]
+        }
+    }
 }
 
 // SAFETY: Owned exclusively by `StoreInner` under `&mut Store` (and `StoreInner` is heap-pinned
@@ -389,7 +495,7 @@ pub(crate) enum ContBody {
 
 pub(crate) struct ContSlot {
     pub(crate) cont_cid: u32,
-    pub(crate) bound_words: WordBuf,
+    pub(crate) bound_words: Vec<u64>,
     pub(crate) bound_traced_indices: Vec<usize>,
     pub(crate) bound_cont_indices: Vec<usize>,
     pub(crate) bound_func_indices: Vec<usize>,
@@ -415,16 +521,29 @@ pub(crate) struct ContArena {
     free_indices: Vec<usize>,
     live_count: usize,
     live_suspended_fibers: usize,
-    /// 1-entry fast-path inline cache mapping `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
+    /// 1-entry inline cache: `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
     last_suspend_cid: (u32, u32, u32),
-    /// Per-Store overflow cache mapping `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
+    /// Per-Store overflow cache: `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
     suspend_cid_cache: HashMap<(u32, u32), u32>,
+    /// 1-entry inline cache: `(inst_id, local_cont_ty) -> (func_cid, arg_words, ret_words)`.
+    last_resume_sig: (usize, u32, u32, usize, usize),
+    /// 1-entry inline cache: `global_tag_id -> (tag_fcid, param_words, result_words)`.
+    last_suspend_tag: (u32, u32, usize, usize),
 }
 
 impl Default for ContArena {
     fn default() -> Self {
         Self::new()
     }
+}
+
+enum TakeResumeSlot {
+    Suspended(Box<ContFiber>, Vec<u64>),
+    Start {
+        func_ref: StoreFuncRef,
+        rets_words: usize,
+    },
+    Consumed,
 }
 
 impl ContArena {
@@ -436,6 +555,8 @@ impl ContArena {
             live_suspended_fibers: 0,
             last_suspend_cid: (u32::MAX, u32::MAX, u32::MAX),
             suspend_cid_cache: HashMap::new(),
+            last_resume_sig: (usize::MAX, u32::MAX, u32::MAX, 0, 0),
+            last_suspend_tag: (u32::MAX, u32::MAX, 0, 0),
         }
     }
 
@@ -485,6 +606,8 @@ impl ContArena {
         self.live_suspended_fibers = 0;
         self.last_suspend_cid = (u32::MAX, u32::MAX, u32::MAX);
         self.suspend_cid_cache.clear();
+        self.last_resume_sig = (usize::MAX, u32::MAX, u32::MAX, 0, 0);
+        self.last_suspend_tag = (u32::MAX, u32::MAX, 0, 0);
     }
 
     /// Returns the canonical continuation type ID for `handle` when the slot's generation still
@@ -598,6 +721,43 @@ impl ContArena {
             self.free_indices.push(idx);
         }
         Some(slot)
+    }
+
+    /// Single-lookup fast path for resuming an already-suspended continuation: consumes the slot
+    /// directly without separate `is_live` + `get` + `take` lookups.
+    #[inline]
+    fn take_if_suspended(&mut self, handle: u64) -> TakeResumeSlot {
+        let Some((idx, gen_id)) = Self::decode_handle(handle) else {
+            return TakeResumeSlot::Consumed;
+        };
+        let Some(entry) = self.slots.get_mut(idx) else {
+            return TakeResumeSlot::Consumed;
+        };
+        if entry.generation != gen_id {
+            return TakeResumeSlot::Consumed;
+        }
+        match entry.slot.as_ref().map(|s| &s.body) {
+            Some(ContBody::Suspended(_)) => {
+                let slot = entry.slot.take().expect("checked Some");
+                self.live_count = self.live_count.saturating_sub(1);
+                self.live_suspended_fibers = self.live_suspended_fibers.saturating_sub(1);
+                if entry.generation < u32::MAX {
+                    self.free_indices.push(idx);
+                }
+                let ContBody::Suspended(fiber) = slot.body else {
+                    unreachable!("checked Suspended")
+                };
+                TakeResumeSlot::Suspended(fiber, slot.bound_words)
+            }
+            Some(ContBody::Start {
+                func_ref,
+                rets_words,
+            }) => TakeResumeSlot::Start {
+                func_ref: *func_ref,
+                rets_words: *rets_words,
+            },
+            None => TakeResumeSlot::Consumed,
+        }
     }
 
     /// Removes every live continuation whose handle is not in `live_handles`, returning
@@ -768,6 +928,7 @@ fn save_stack_bounds(store: &StoreInner) -> SavedStackBounds {
     }
 }
 
+#[inline]
 fn restore_stack_bounds(store: &mut StoreInner, saved: SavedStackBounds) {
     if saved.floor == 0 {
         store.stamped_instances_len = 0;
@@ -776,14 +937,25 @@ fn restore_stack_bounds(store: &mut StoreInner, saved: SavedStackBounds) {
         store.stamp_stack_floors();
         return;
     }
-    for inst in &mut store.instances {
+    if store.instances.len() == 1 {
         let ptr = unsafe {
-            inst.ctx_buf
+            store.instances[0]
+                .ctx_buf
                 .as_mut_ptr()
                 .offset(OFF_STACK_FLOOR as isize)
                 .cast::<u64>()
         };
         unsafe { *ptr = saved.floor };
+    } else {
+        for inst in &mut store.instances {
+            let ptr = unsafe {
+                inst.ctx_buf
+                    .as_mut_ptr()
+                    .offset(OFF_STACK_FLOOR as isize)
+                    .cast::<u64>()
+            };
+            unsafe { *ptr = saved.floor };
+        }
     }
     store.stamped_stack_lo = saved.lo;
     store.stamped_stack_hi = saved.hi;
@@ -808,8 +980,10 @@ fn restore_stack_bounds(store: &mut StoreInner, saved: SavedStackBounds) {
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
-    let (store_ptr, fr, rets_words, stack_lo, stack_hi, stack_floor, init_msg) = unsafe {
+    let (store_ptr, fr, rets_words, stack_lo, stack_hi, stack_floor, init_tag) = unsafe {
         let f = &mut *fiber_ptr;
+        let tag = f.resume_tag;
+        f.resume_tag = ResumeTag::None;
         (
             f.store_ptr,
             f.func_ref,
@@ -817,25 +991,28 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
             f.ctrl.stack_lo,
             f.ctrl.stack_hi,
             f.ctrl.stack_floor,
-            f.resume_msg.take(),
+            tag,
         )
     };
 
-    let args = match init_msg {
-        Some(ResumeMsg::Values(v)) => v,
-        Some(ResumeMsg::Throw(exn_ptr)) => {
+    let args = match init_tag {
+        ResumeTag::Values => {
+            let f = unsafe { &*fiber_ptr };
+            WordBuf::from_slice(f.xfer_slice())
+        }
+        ResumeTag::Throw(exn_ptr) => {
             let f = unsafe { &mut *fiber_ptr };
-            f.exit_msg = Some(FiberExit::Exception(exn_ptr));
+            f.exit_tag = FiberExitTag::Exception(exn_ptr);
             f.ctrl.root_frame = std::ptr::null_mut();
             f.ctrl.finished = true;
             return;
         }
-        Some(ResumeMsg::Abort) | None => {
+        ResumeTag::Abort | ResumeTag::None => {
             let f = unsafe { &mut *fiber_ptr };
-            f.exit_msg = Some(FiberExit::Trap {
+            f.exit_tag = FiberExitTag::Trap {
                 code: TRAP_CONT_ABORT,
                 backtrace: None,
-            });
+            };
             f.ctrl.root_frame = std::ptr::null_mut();
             f.ctrl.finished = true;
             return;
@@ -854,7 +1031,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                     fr.host_func_id
                 )));
                 inner.state.last_trap_code = TRAP_HOST_STORED_ERROR;
-                return FiberExit::Trap {
+                return FiberExitTag::Trap {
                     code: TRAP_HOST_STORED_ERROR,
                     backtrace: None,
                 };
@@ -885,14 +1062,17 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                 inner.fuel_active_loaded = Some(reloaded);
             }
             return match res {
-                Ok(()) => FiberExit::Returned(rets),
+                Ok(()) => {
+                    unsafe { (*fiber_ptr).write_xfer_slice(&rets) };
+                    FiberExitTag::Returned
+                }
                 Err(err) => {
                     if let Some(sig) = err.downcast_ref::<ThrownExnSignal>() {
-                        FiberExit::Exception(sig.exn_ptr)
+                        FiberExitTag::Exception(sig.exn_ptr)
                     } else {
                         inner.pending_host_error = Some(err);
                         inner.state.last_trap_code = TRAP_HOST_STORED_ERROR;
-                        FiberExit::Trap {
+                        FiberExitTag::Trap {
                             code: TRAP_HOST_STORED_ERROR,
                             backtrace: None,
                         }
@@ -904,7 +1084,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
         if let Err(err) = inner.check_entry_epoch() {
             inner.pending_host_error = Some(err);
             inner.state.last_trap_code = TRAP_INTERRUPT_CODE;
-            return FiberExit::Trap {
+            return FiberExitTag::Trap {
                 code: TRAP_INTERRUPT_CODE,
                 backtrace: None,
             };
@@ -913,7 +1093,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
         if let Err(err) = check_windows_cet_trap_compat() {
             inner.pending_host_error = Some(err);
             inner.state.last_trap_code = TRAP_HOST_STORED_ERROR;
-            return FiberExit::Trap {
+            return FiberExitTag::Trap {
                 code: TRAP_HOST_STORED_ERROR,
                 backtrace: None,
             };
@@ -925,7 +1105,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                 "no export-entry trampoline for continuation function signature",
             ));
             inner.state.last_trap_code = TRAP_HOST_STORED_ERROR;
-            return FiberExit::Trap {
+            return FiberExitTag::Trap {
                 code: TRAP_HOST_STORED_ERROR,
                 backtrace: None,
             };
@@ -946,6 +1126,11 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
         let saved_init_ptr = inner.state.gc_init_roots_ptr;
         let saved_init_len = inner.state.gc_init_roots_len;
         let (code_ranges_ptr, code_ranges_len) = inner.pinned_code_ranges_raw();
+        unsafe {
+            let f = &mut *fiber_ptr;
+            f.synced_code_ranges_ptr = code_ranges_ptr as usize;
+            f.synced_code_ranges_len = code_ranges_len;
+        }
         let store_state_ptr = std::ptr::addr_of_mut!(inner.state);
 
         let mut frame = ActiveWasmFrame {
@@ -1010,11 +1195,14 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
 
         let inner = unsafe { &mut *store_ptr };
         match status {
-            Ok(0) => FiberExit::Returned(rets),
+            Ok(0) => {
+                unsafe { (*fiber_ptr).write_xfer_slice(&rets) };
+                FiberExitTag::Returned
+            }
             Ok(code) if code == u32::from(INTERNAL_EXN_SIGNAL) => {
                 let exn_ptr = inner.state.exn_active_ptr;
                 inner.state.exn_active_ptr = 0;
-                FiberExit::Exception(exn_ptr)
+                FiberExitTag::Exception(exn_ptr)
             }
             Ok(code) => {
                 let signal_bt = if frame.backtrace_len > 0 {
@@ -1028,7 +1216,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                 } else {
                     None
                 };
-                FiberExit::Trap {
+                FiberExitTag::Trap {
                     code,
                     backtrace: signal_bt,
                 }
@@ -1036,7 +1224,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
             Err(err) => {
                 inner.pending_host_error = Some(err);
                 inner.state.last_trap_code = TRAP_HOST_STORED_ERROR;
-                FiberExit::Trap {
+                FiberExitTag::Trap {
                     code: TRAP_HOST_STORED_ERROR,
                     backtrace: None,
                 }
@@ -1048,7 +1236,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
             let inner = unsafe { &mut *store_ptr };
             inner.pending_host_panic = Some(panic_payload);
             inner.state.last_trap_code = TRAP_HOST_PANIC;
-            FiberExit::Trap {
+            FiberExitTag::Trap {
                 code: TRAP_HOST_PANIC,
                 backtrace: None,
             }
@@ -1056,7 +1244,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
     };
 
     let f = unsafe { &mut *fiber_ptr };
-    f.exit_msg = Some(exit);
+    f.exit_tag = exit;
     f.ctrl.root_frame = std::ptr::null_mut();
     f.ctrl.finished = true;
 }
@@ -1157,8 +1345,13 @@ fn acquire_cont_fiber(
             store_ptr,
             func_ref,
             rets_words,
-            resume_msg: None,
-            exit_msg: None,
+            xfer_inline: [0u64; INLINE_WORDS],
+            xfer_heap: Vec::new(),
+            xfer_len: 0,
+            resume_tag: ResumeTag::None,
+            exit_tag: FiberExitTag::None,
+            synced_code_ranges_ptr: 0,
+            synced_code_ranges_len: 0,
             parent_prompt: std::ptr::null(),
             entry_chain_head: 0,
             is_suspended: false,
@@ -1236,8 +1429,13 @@ fn acquire_cont_fiber(
             store_ptr,
             func_ref,
             rets_words,
-            resume_msg: None,
-            exit_msg: None,
+            xfer_inline: [0u64; INLINE_WORDS],
+            xfer_heap: Vec::new(),
+            xfer_len: 0,
+            resume_tag: ResumeTag::None,
+            exit_tag: FiberExitTag::None,
+            synced_code_ranges_ptr: 0,
+            synced_code_ranges_len: 0,
             parent_prompt: std::ptr::null(),
             entry_chain_head: 0,
             is_suspended: false,
@@ -1258,15 +1456,17 @@ fn acquire_cont_fiber(
     }
 }
 
-/// Switches from the parent prompt into `child`, delivering `msg`, and returns when `child`
-/// either finishes, traps, throws, suspends, or switches.
+/// Switches from the parent prompt into `child`, delivering `msg_tag` (with any value payload
+/// already written into `child`'s in-place transfer buffer), and returns the `FiberExitTag` when
+/// `child` finishes, traps, throws, suspends, or switches.
+#[inline]
 fn switch_into_child(
     store_ptr: *mut StoreInner,
     child: &mut ContFiber,
-    msg: ResumeMsg,
+    msg_tag: ResumeTag,
     prompt_ptr: *const ActivePrompt,
     caller_ret_rsp: u64,
-) -> Result<FiberExit> {
+) -> Result<FiberExitTag> {
     let (
         prev_bounds,
         prev_chain,
@@ -1328,7 +1528,7 @@ fn switch_into_child(
 
         child.entry_chain_head = prompt_chain;
         child.parent_prompt = prompt_ptr;
-        child.resume_msg = Some(msg);
+        child.resume_tag = msg_tag;
 
         if child.ctrl.stack_floor != 0 {
             store.stamp_exact_stack_bounds(
@@ -1368,10 +1568,9 @@ fn switch_into_child(
     // Keep `chain_node` alive on stack until `gc_stack_chain` has been restored.
     let _ = chain_node;
     switch_err?;
-    Ok(child
-        .exit_msg
-        .take()
-        .expect("continuation fiber must leave an exit message"))
+    let exit = std::mem::replace(&mut child.exit_tag, FiberExitTag::None);
+    debug_assert!(!matches!(exit, FiberExitTag::None));
+    Ok(exit)
 }
 
 fn perform_switch_to_child(child: &mut ContFiber) -> Result<()> {
@@ -1420,15 +1619,15 @@ fn perform_switch_to_child(child: &mut ContFiber) -> Result<()> {
 
 /// Suspends the currently running continuation fiber back to its parent prompt, detaching its
 /// `ActiveWasmFrame` chain and internal `GcStackChainNode` segment, and returns the next
-/// `ResumeMsg` when later resumed (or `ResumeMsg::Abort` if abandoned).
+/// `ResumeTag` when later resumed (with any resumed words in `(*fiber_ptr).xfer_slice()`).
+#[inline]
 fn suspend_current_cont_fiber(
     store_ptr: *mut StoreInner,
+    fiber_ptr: *mut ContFiber,
     caller_ret_rsp: u64,
     bubbled_child: *mut ContFiber,
-    exit: FiberExit,
-) -> ResumeMsg {
-    let fiber_ptr = current_cont_fiber_for_store(store_ptr)
-        .expect("suspend_current_cont_fiber outside matching Store cont fiber");
+    exit: FiberExitTag,
+) -> ResumeTag {
     let root_frame = {
         let store = unsafe { &mut *store_ptr };
         let fiber = unsafe { &mut *fiber_ptr };
@@ -1463,7 +1662,7 @@ fn suspend_current_cont_fiber(
         fiber.saved_entry_instance = store.active_entry_instance;
         fiber.bubbled_child = bubbled_child;
         fiber.is_suspended = true;
-        fiber.exit_msg = Some(exit);
+        fiber.exit_tag = exit;
         fiber.ctrl.root_frame
     };
 
@@ -1496,24 +1695,39 @@ fn suspend_current_cont_fiber(
     }
 
     // Resumed! Re-link this fiber's `ActiveWasmFrame` chain and refresh `pinned_code_ranges`
-    // in case new modules were instantiated while this continuation was suspended.
+    // ONLY when new modules were instantiated while this continuation was suspended.
     ensure_thread_altstack();
     if !root_frame.is_null() {
         unsafe { resume_active_frame_chain(saved_chain_head, root_frame) };
         let store = unsafe { &mut *store_ptr };
         store.sync_pinned_code_ranges();
         let (cr_ptr, cr_len) = store.pinned_code_ranges_raw();
-        unsafe {
-            update_active_frames_code_ranges(std::ptr::addr_of_mut!(store.state), cr_ptr, cr_len);
+        let fiber = unsafe { &mut *fiber_ptr };
+        if fiber.synced_code_ranges_ptr != cr_ptr as usize || fiber.synced_code_ranges_len != cr_len
+        {
+            fiber.synced_code_ranges_ptr = cr_ptr as usize;
+            fiber.synced_code_ranges_len = cr_len;
+            unsafe {
+                update_active_frames_code_ranges(
+                    std::ptr::addr_of_mut!(store.state),
+                    cr_ptr,
+                    cr_len,
+                );
+            }
         }
     }
 
     let fiber = unsafe { &mut *fiber_ptr };
     fiber.bubbled_child = std::ptr::null_mut();
     if fiber.ctrl.aborting {
-        return ResumeMsg::Abort;
+        return ResumeTag::Abort;
     }
-    fiber.resume_msg.take().unwrap_or(ResumeMsg::Abort)
+    let tag = fiber.resume_tag;
+    fiber.resume_tag = ResumeTag::None;
+    match tag {
+        ResumeTag::None => ResumeTag::Abort,
+        other => other,
+    }
 }
 
 /// Cooperatively unwinds a suspended continuation fiber (and any nested bubbled child fibers) so
@@ -1588,11 +1802,11 @@ pub(crate) fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber
         }
         fiber.entry_chain_head = prev_chain;
         fiber.parent_prompt = std::ptr::null();
-        fiber.resume_msg = Some(ResumeMsg::Abort);
+        fiber.resume_tag = ResumeTag::Abort;
         if perform_switch_to_child(fiber).is_err() {
             break;
         }
-        fiber.exit_msg.take();
+        fiber.exit_tag = FiberExitTag::None;
         spins += 1;
     }
 
@@ -1693,13 +1907,64 @@ pub(crate) fn is_exn_val_type(vt: WValType) -> bool {
 }
 
 #[inline]
+fn resolve_resume_sig(
+    store: &mut StoreInner,
+    ctx_ptr: *mut u8,
+    local_cont_ty: u32,
+) -> Option<(u32, usize, usize)> {
+    let inst_id =
+        unsafe { *(ctx_ptr.offset(OFF_STORE_INSTANCE_ID as isize).cast::<u64>()) } as usize;
+    let (cached_inst, cached_local, cached_fcid, cached_args, cached_rets) =
+        store.conts.last_resume_sig;
+    if cached_inst == inst_id && cached_local == local_cont_ty {
+        return Some((cached_fcid, cached_args, cached_rets));
+    }
+    let inst = store.instances.get(inst_id)?;
+    let cont_cid = inst
+        .module
+        .inner
+        .local_type_to_global_canon
+        .get(local_cont_ty as usize)
+        .copied()?;
+    let func_cid = cont_func_cid(&store.types_snapshot, cont_cid)?;
+    let (cont_params, cont_results) = func_params_results(&store.types_snapshot, func_cid)?;
+    let arg_words = val_types_words(cont_params);
+    let ret_words = val_types_words(cont_results);
+    store.conts.last_resume_sig = (inst_id, local_cont_ty, func_cid, arg_words, ret_words);
+    Some((func_cid, arg_words, ret_words))
+}
+
+#[inline]
+fn resolve_suspend_tag_words(
+    store: &mut StoreInner,
+    global_tag_id: u32,
+) -> Option<(u32, usize, usize)> {
+    let (cached_tag, cached_fcid, cached_params, cached_results) = store.conts.last_suspend_tag;
+    if cached_tag == global_tag_id {
+        return Some((cached_fcid, cached_params, cached_results));
+    }
+    let tag_info = find_tag_info(store, global_tag_id)?;
+    let tag_fcid = tag_info.ty.ty().canon_id;
+    let (tag_params, tag_results) = func_params_results(&store.types_snapshot, tag_fcid)?;
+    let param_words = val_types_words(tag_params);
+    let result_words = val_types_words(tag_results);
+    store.conts.last_suspend_tag = (global_tag_id, tag_fcid, param_words, result_words);
+    Some((tag_fcid, param_words, result_words))
+}
+
+#[inline]
 fn resolve_suspended_cont_cid(
     store: &mut StoreInner,
     global_tag_id: u32,
     resume_func_cid: u32,
 ) -> u32 {
-    let Some(tag_fcid) = find_tag_info(store, global_tag_id).map(|ti| ti.ty.ty().canon_id) else {
-        return u32::MAX;
+    let tag_fcid = if store.conts.last_suspend_tag.0 == global_tag_id {
+        store.conts.last_suspend_tag.1
+    } else {
+        let Some(fcid) = find_tag_info(store, global_tag_id).map(|ti| ti.ty.ty().canon_id) else {
+            return u32::MAX;
+        };
+        fcid
     };
     let (last_tag, last_func, last_cid) = store.conts.last_suspend_cid;
     if last_tag == tag_fcid && last_func == resume_func_cid {
@@ -1932,7 +2197,7 @@ fn handle_cont_new(
     let rets_words = val_types_words(results);
     let handle = store.conts.insert(ContSlot {
         cont_cid,
-        bound_words: WordBuf::new(),
+        bound_words: Vec::new(),
         bound_traced_indices: Vec::new(),
         bound_cont_indices: Vec::new(),
         bound_func_indices: Vec::new(),
@@ -2042,158 +2307,148 @@ fn handle_cont_resume(
         return u64::from(TRAP_UNREACHABLE);
     }
 
-    // Parse handler table from `payload[3..3 + 2*n_handlers]`.
-    let mut handlers = HandlerBuf::with_capacity(n_handlers);
-    for hi in 0..n_handlers {
-        let base = 3 + 2 * hi;
-        handlers.push(ContHandler {
-            global_tag_id: payload[base] as u32,
-            is_switch: payload[base + 1] != 0,
-        });
-    }
-
-    let (resume_ret_words, resume_func_cid, prev_exn_active, mut active_child, mut next_msg) = {
+    let (resume_ret_words, resume_func_cid, prev_exn_active, mut active_child, mut next_tag) = {
         let store = unsafe { &mut *store_ptr };
         if cont_handle == 0 {
             return trap_with_trap(store, Trap::NullReference, caller_ret_rsp);
         }
-        if !store.conts.is_live(cont_handle) {
-            return trap_with_trap(store, Trap::ContinuationAlreadyConsumed, caller_ret_rsp);
-        }
 
         let local_cont_ty = type_or_tag as u32;
-        let Some(cont_cid) = resolve_local_type_to_global(store, ctx_ptr, local_cont_ty) else {
-            return u64::from(TRAP_UNREACHABLE);
-        };
-        let Some(func_cid) = cont_func_cid(&store.types_snapshot, cont_cid) else {
-            return u64::from(TRAP_UNREACHABLE);
-        };
-        let Some((cont_params, cont_results)) =
-            func_params_results(&store.types_snapshot, func_cid)
+        let Some((func_cid, resume_arg_words, resume_ret_words)) =
+            resolve_resume_sig(store, ctx_ptr, local_cont_ty)
         else {
             return u64::from(TRAP_UNREACHABLE);
         };
-        let resume_arg_words = val_types_words(cont_params);
-        let resume_ret_words = val_types_words(cont_results);
 
-        // Validate/prepare resume message BEFORE consuming `cont_handle` so null `exnref` traps cleanly.
-        let initial_throw_exn: Option<u64> = match kind {
-            ResumeOpKind::Resume => {
-                if payload.len() < args_off + resume_arg_words {
-                    return u64::from(TRAP_UNREACHABLE);
-                }
-                None
+        if kind == ResumeOpKind::Resume {
+            if payload.len() < args_off + resume_arg_words {
+                return u64::from(TRAP_UNREACHABLE);
             }
-            ResumeOpKind::ResumeThrow => {
-                let global_exn_tag = (type_or_tag >> 32) as u32;
-                let Some(tag_info) = find_tag_info(store, global_exn_tag).cloned() else {
-                    return u64::from(TRAP_UNREACHABLE);
-                };
-                let exn_ptr = store_exn_alloc_impl(
-                    std::ptr::addr_of_mut!(store.state),
-                    global_exn_tag,
-                    tag_info.rec_size,
-                );
-                if exn_ptr.is_null() {
-                    return u64::from(TRAP_ALLOC_FAILED);
+            let (mut active_child, bound_words) = match store.conts.take_if_suspended(cont_handle) {
+                TakeResumeSlot::Suspended(fiber, bound) => (fiber, bound),
+                TakeResumeSlot::Start {
+                    func_ref,
+                    rets_words,
+                } => {
+                    // Acquire fiber stack BEFORE consuming `cont_handle` when starting a fresh
+                    // continuation so `total_stacks` limit failures leave the Store consistent.
+                    let fresh_fiber = match acquire_cont_fiber(store, func_ref, rets_words) {
+                        Ok(f) => f,
+                        Err(err) => return trap_with_error(store, err, caller_ret_rsp),
+                    };
+                    let slot = store.conts.take(cont_handle).expect("checked live");
+                    (fresh_fiber, slot.bound_words)
                 }
-                let mut w = args_off;
-                for &(ty_code, foff, _rk) in &tag_info.fields {
-                    let needed = if ty_code == TY_V128 { 2 } else { 1 };
-                    if w + needed > payload.len() {
-                        return u64::from(TRAP_UNREACHABLE);
-                    }
-                    unsafe {
-                        let dst = exn_ptr.offset(foff as isize);
-                        match ty_code {
-                            TY_I32 | TY_F32 => dst.cast::<u32>().write(payload[w] as u32),
-                            TY_I64 | TY_F64 => dst.cast::<u64>().write(payload[w]),
-                            TY_V128 => {
-                                let val =
-                                    u128::from(payload[w]) | (u128::from(payload[w + 1]) << 64);
-                                dst.cast::<u128>().write_unaligned(val);
-                            }
-                            _ => return u64::from(TRAP_UNREACHABLE),
-                        }
-                    }
-                    w += needed;
+                TakeResumeSlot::Consumed => {
+                    return trap_with_trap(
+                        store,
+                        Trap::ContinuationAlreadyConsumed,
+                        caller_ret_rsp,
+                    );
                 }
-                Some(exn_ptr as u64)
+            };
+            let arg_slice = &payload[args_off..args_off + resume_arg_words];
+            if bound_words.is_empty() {
+                active_child.write_xfer_slice(arg_slice);
+            } else {
+                active_child.write_xfer_two_slices(&bound_words, arg_slice);
             }
-            ResumeOpKind::ResumeThrowRef => {
-                if payload.len() < args_off + 1 {
-                    return u64::from(TRAP_UNREACHABLE);
-                }
-                let exn_ptr = payload[args_off];
-                if exn_ptr == 0 {
-                    return trap_with_trap(store, Trap::NullReference, caller_ret_rsp);
-                }
-                Some(exn_ptr)
-            }
-        };
-
-        // Per Wasm stack-switching spec, throwing into a freshly created (not yet started)
-        // continuation consumes it and immediately throws the exception back out without
-        // entering the continuation body.
-        if let Some(exn_ptr) = initial_throw_exn
-            && matches!(
-                store.conts.get(cont_handle).map(|s| &s.body),
-                Some(ContBody::Start { .. })
+            (
+                resume_ret_words,
+                func_cid,
+                store.state.exn_active_ptr,
+                active_child,
+                ResumeTag::Values,
             )
-        {
-            let _ = store.conts.take(cont_handle);
-            store.state.exn_active_ptr = exn_ptr;
-            return u64::from(INTERNAL_EXN_SIGNAL);
-        }
-
-        // Acquire fiber stack BEFORE consuming `cont_handle` when starting a fresh continuation, so
-        // `total_stacks` limit failures leave the Store cleanly consistent.
-        let fresh_fiber = match store.conts.get(cont_handle).map(|s| &s.body) {
-            Some(ContBody::Start {
-                func_ref,
-                rets_words,
-            }) => match acquire_cont_fiber(store, *func_ref, *rets_words) {
-                Ok(f) => Some(f),
-                Err(err) => return trap_with_error(store, err, caller_ret_rsp),
-            },
-            Some(ContBody::Suspended(_)) => None,
-            None => {
+        } else {
+            if !store.conts.is_live(cont_handle) {
                 return trap_with_trap(store, Trap::ContinuationAlreadyConsumed, caller_ret_rsp);
             }
-        };
+            let exn_ptr = match kind {
+                ResumeOpKind::ResumeThrow => {
+                    let global_exn_tag = (type_or_tag >> 32) as u32;
+                    let Some(tag_info) = find_tag_info(store, global_exn_tag).cloned() else {
+                        return u64::from(TRAP_UNREACHABLE);
+                    };
+                    let exn_ptr = store_exn_alloc_impl(
+                        std::ptr::addr_of_mut!(store.state),
+                        global_exn_tag,
+                        tag_info.rec_size,
+                    );
+                    if exn_ptr.is_null() {
+                        return u64::from(TRAP_ALLOC_FAILED);
+                    }
+                    let mut w = args_off;
+                    for &(ty_code, foff, _rk) in &tag_info.fields {
+                        let needed = if ty_code == TY_V128 { 2 } else { 1 };
+                        if w + needed > payload.len() {
+                            return u64::from(TRAP_UNREACHABLE);
+                        }
+                        unsafe {
+                            let dst = exn_ptr.offset(foff as isize);
+                            match ty_code {
+                                TY_I32 | TY_F32 => dst.cast::<u32>().write(payload[w] as u32),
+                                TY_I64 | TY_F64 => dst.cast::<u64>().write(payload[w]),
+                                TY_V128 => {
+                                    let val =
+                                        u128::from(payload[w]) | (u128::from(payload[w + 1]) << 64);
+                                    dst.cast::<u128>().write_unaligned(val);
+                                }
+                                _ => return u64::from(TRAP_UNREACHABLE),
+                            }
+                        }
+                        w += needed;
+                    }
+                    exn_ptr as u64
+                }
+                ResumeOpKind::ResumeThrowRef => {
+                    if payload.len() < args_off + 1 {
+                        return u64::from(TRAP_UNREACHABLE);
+                    }
+                    let exn_ptr = payload[args_off];
+                    if exn_ptr == 0 {
+                        return trap_with_trap(store, Trap::NullReference, caller_ret_rsp);
+                    }
+                    exn_ptr
+                }
+                ResumeOpKind::Resume => unreachable!(),
+            };
 
-        // Consume `cont_handle` (one-shot!).
-        let slot = store.conts.take(cont_handle).expect("checked live");
-        let active_child: Box<ContFiber> = match (slot.body, fresh_fiber) {
-            (ContBody::Start { .. }, Some(f)) => f,
-            (ContBody::Suspended(f), None) => f,
-            _ => unreachable!("cont body changed between check and take"),
-        };
+            // Per Wasm stack-switching spec, throwing into a freshly created (not yet started)
+            // continuation consumes it and immediately throws the exception back out without
+            // entering the continuation body.
+            let active_child = match store.conts.take_if_suspended(cont_handle) {
+                TakeResumeSlot::Suspended(f, _) => f,
+                TakeResumeSlot::Start { .. } => {
+                    let _ = store.conts.take(cont_handle);
+                    store.state.exn_active_ptr = exn_ptr;
+                    return u64::from(INTERNAL_EXN_SIGNAL);
+                }
+                TakeResumeSlot::Consumed => {
+                    return trap_with_trap(
+                        store,
+                        Trap::ContinuationAlreadyConsumed,
+                        caller_ret_rsp,
+                    );
+                }
+            };
 
-        let next_msg = if let Some(exn_ptr) = initial_throw_exn {
-            ResumeMsg::Throw(exn_ptr)
-        } else {
-            ResumeMsg::Values(WordBuf::from_two_slices(
-                &slot.bound_words,
-                &payload[args_off..args_off + resume_arg_words],
-            ))
-        };
-
-        (
-            resume_ret_words,
-            func_cid,
-            store.state.exn_active_ptr,
-            active_child,
-            next_msg,
-        )
+            (
+                resume_ret_words,
+                func_cid,
+                store.state.exn_active_ptr,
+                active_child,
+                ResumeTag::Throw(exn_ptr),
+            )
+        }
     };
 
     let mut prompt = ActivePrompt {
         parent: current_cont_fiber_for_store(store_ptr)
             .map(|f| unsafe { (*f).parent_prompt })
             .unwrap_or(std::ptr::null()),
-        handlers_ptr: handlers.as_ptr(),
-        handlers_len: handlers.len(),
+        handlers_ptr: unsafe { payload.as_ptr().add(3) },
+        handlers_len: n_handlers,
     };
 
     loop {
@@ -2201,7 +2456,7 @@ fn handle_cont_resume(
         let exit = match switch_into_child(
             store_ptr,
             active_child.as_mut(),
-            next_msg,
+            next_tag,
             prompt_ptr,
             caller_ret_rsp,
         ) {
@@ -2215,24 +2470,28 @@ fn handle_cont_resume(
         };
 
         match exit {
-            FiberExit::Returned(rets) => {
+            FiberExitTag::Returned => {
+                let rets = active_child.xfer_slice();
+                let copy_len = resume_ret_words.min(rets.len());
+                if payload.len() < 1 + copy_len {
+                    drop(active_child);
+                    return u64::from(TRAP_UNREACHABLE);
+                }
+                if copy_len > 0 {
+                    payload[1..1 + copy_len].copy_from_slice(&rets[..copy_len]);
+                }
                 drop(active_child);
                 let store = unsafe { &mut *store_ptr };
                 store.state.exn_active_ptr = prev_exn_active;
-                let copy_len = resume_ret_words.min(rets.len());
-                if payload.len() < 1 + copy_len {
-                    return u64::from(TRAP_UNREACHABLE);
-                }
-                payload[1..1 + copy_len].copy_from_slice(&rets[..copy_len]);
                 return 0;
             }
-            FiberExit::Exception(exn_ptr) => {
+            FiberExitTag::Exception(exn_ptr) => {
                 drop(active_child);
                 let store = unsafe { &mut *store_ptr };
                 store.state.exn_active_ptr = exn_ptr;
                 return u64::from(INTERNAL_EXN_SIGNAL);
             }
-            FiberExit::Trap { code, backtrace } => {
+            FiberExitTag::Trap { code, backtrace } => {
                 drop(active_child);
                 let store = unsafe { &mut *store_ptr };
                 if let Some(bt) = backtrace
@@ -2242,69 +2501,70 @@ fn handle_cont_resume(
                 }
                 return u64::from(code);
             }
-            FiberExit::Suspend {
-                global_tag_id,
-                payload_words,
-            } => {
+            FiberExitTag::Suspend { global_tag_id } => {
                 if let Some(hi) = prompt.find_suspend_handler(global_tag_id) {
+                    let n = active_child.xfer_len;
+                    if payload.len() < 1 + n + 1 {
+                        abort_cont_fiber(store_ptr, active_child.as_mut());
+                        drop(active_child);
+                        return u64::from(TRAP_UNREACHABLE);
+                    }
+                    if n > 0 {
+                        payload[1..1 + n].copy_from_slice(active_child.xfer_slice());
+                    }
                     let store = unsafe { &mut *store_ptr };
                     let suspended_cont_cid =
                         resolve_suspended_cont_cid(store, global_tag_id, resume_func_cid);
                     let new_cont_handle = store.conts.insert(ContSlot {
                         cont_cid: suspended_cont_cid,
-                        bound_words: WordBuf::new(),
+                        bound_words: Vec::new(),
                         bound_traced_indices: Vec::new(),
                         bound_cont_indices: Vec::new(),
                         bound_func_indices: Vec::new(),
                         bound_exn_indices: Vec::new(),
                         body: ContBody::Suspended(active_child),
                     });
-                    let n = payload_words.len();
-                    if payload.len() < 1 + n + 1 {
-                        return u64::from(TRAP_UNREACHABLE);
-                    }
-                    payload[1..1 + n].copy_from_slice(&payload_words);
                     payload[1 + n] = new_cont_handle;
                     store.state.exn_active_ptr = prev_exn_active;
                     return ((hi as u64) + 1) << 32;
                 }
 
                 // Not handled here: bubble up to enclosing prompt (or trap if outermost).
-                if current_cont_fiber_for_store(store_ptr).is_none() {
+                let Some(cur_f) = current_cont_fiber_for_store(store_ptr) else {
                     abort_cont_fiber(store_ptr, active_child.as_mut());
                     drop(active_child);
                     let store = unsafe { &mut *store_ptr };
                     return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
-                }
+                };
+                unsafe { (*cur_f).write_xfer_slice(active_child.xfer_slice()) };
                 let child_raw = active_child.as_mut() as *mut ContFiber;
                 let msg = suspend_current_cont_fiber(
                     store_ptr,
+                    cur_f,
                     caller_ret_rsp,
                     child_raw,
-                    FiberExit::Suspend {
-                        global_tag_id,
-                        payload_words,
-                    },
+                    FiberExitTag::Suspend { global_tag_id },
                 );
-                if let Some(cur_f) = current_cont_fiber_for_store(store_ptr) {
-                    prompt.parent = unsafe { (*cur_f).parent_prompt };
-                }
+                prompt.parent = unsafe { (*cur_f).parent_prompt };
                 match msg {
-                    ResumeMsg::Abort => {
+                    ResumeTag::Abort | ResumeTag::None => {
                         abort_cont_fiber(store_ptr, active_child.as_mut());
                         drop(active_child);
                         return u64::from(TRAP_CONT_ABORT);
                     }
-                    other => {
-                        next_msg = other;
+                    ResumeTag::Values => {
+                        active_child.write_xfer_slice(unsafe { (*cur_f).xfer_slice() });
+                        next_tag = ResumeTag::Values;
+                    }
+                    ResumeTag::Throw(exn_ptr) => {
+                        next_tag = ResumeTag::Throw(exn_ptr);
                     }
                 }
             }
-            FiberExit::Switch {
+            FiberExitTag::Switch {
                 global_tag_id,
                 target_handle,
                 out_cont_cid,
-                mut switch_args,
             } => {
                 if prompt.has_switch_handler(global_tag_id) {
                     let target_fresh = {
@@ -2336,68 +2596,73 @@ fn handle_cont_resume(
                         }
                     };
 
-                    let (target_fiber, combined) = {
+                    let target_fiber = {
                         let store = unsafe { &mut *store_ptr };
+                        let target_slot = store.conts.take(target_handle).expect("checked live");
+                        let mut target_fiber = match (target_slot.body, target_fresh) {
+                            (ContBody::Start { .. }, Some(f)) => f,
+                            (ContBody::Suspended(f), None) => f,
+                            _ => unreachable!("target cont body changed between check and take"),
+                        };
+                        target_fiber.write_xfer_two_slices(
+                            &target_slot.bound_words,
+                            active_child.xfer_slice(),
+                        );
                         let k_self = store.conts.insert(ContSlot {
                             cont_cid: out_cont_cid,
-                            bound_words: WordBuf::new(),
+                            bound_words: Vec::new(),
                             bound_traced_indices: Vec::new(),
                             bound_cont_indices: Vec::new(),
                             bound_func_indices: Vec::new(),
                             bound_exn_indices: Vec::new(),
                             body: ContBody::Suspended(active_child),
                         });
-                        switch_args.push(k_self);
-
-                        let target_slot = store.conts.take(target_handle).expect("checked live");
-                        let target_fiber = match (target_slot.body, target_fresh) {
-                            (ContBody::Start { .. }, Some(f)) => f,
-                            (ContBody::Suspended(f), None) => f,
-                            _ => unreachable!("target cont body changed between check and take"),
-                        };
-                        let combined =
-                            WordBuf::from_two_slices(&target_slot.bound_words, &switch_args);
-                        (target_fiber, combined)
+                        target_fiber.push_xfer(k_self);
+                        target_fiber
                     };
 
                     active_child = target_fiber;
-                    next_msg = ResumeMsg::Values(combined);
+                    next_tag = ResumeTag::Values;
                     continue;
                 }
 
                 // Not handled here: bubble `switch` up to enclosing prompt!
-                if current_cont_fiber_for_store(store_ptr).is_none() {
+                let Some(cur_f) = current_cont_fiber_for_store(store_ptr) else {
                     abort_cont_fiber(store_ptr, active_child.as_mut());
                     drop(active_child);
                     let store = unsafe { &mut *store_ptr };
                     return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
-                }
+                };
+                unsafe { (*cur_f).write_xfer_slice(active_child.xfer_slice()) };
                 let child_raw = active_child.as_mut() as *mut ContFiber;
                 let msg = suspend_current_cont_fiber(
                     store_ptr,
+                    cur_f,
                     caller_ret_rsp,
                     child_raw,
-                    FiberExit::Switch {
+                    FiberExitTag::Switch {
                         global_tag_id,
                         target_handle,
                         out_cont_cid,
-                        switch_args,
                     },
                 );
-                if let Some(cur_f) = current_cont_fiber_for_store(store_ptr) {
-                    prompt.parent = unsafe { (*cur_f).parent_prompt };
-                }
+                prompt.parent = unsafe { (*cur_f).parent_prompt };
                 match msg {
-                    ResumeMsg::Abort => {
+                    ResumeTag::Abort | ResumeTag::None => {
                         abort_cont_fiber(store_ptr, active_child.as_mut());
                         drop(active_child);
                         return u64::from(TRAP_CONT_ABORT);
                     }
-                    other => {
-                        next_msg = other;
+                    ResumeTag::Values => {
+                        active_child.write_xfer_slice(unsafe { (*cur_f).xfer_slice() });
+                        next_tag = ResumeTag::Values;
+                    }
+                    ResumeTag::Throw(exn_ptr) => {
+                        next_tag = ResumeTag::Throw(exn_ptr);
                     }
                 }
             }
+            FiberExitTag::None => unreachable!("continuation fiber must set exit_tag"),
         }
     }
 }
@@ -2408,7 +2673,7 @@ fn handle_cont_suspend(
     payload: &mut [u64],
     caller_ret_rsp: u64,
 ) -> u64 {
-    let (result_words, payload_words) = {
+    let (cur_fiber, result_words) = {
         let store = unsafe { &mut *store_ptr };
         let Some(cur_fiber) = current_cont_fiber_for_store(store_ptr) else {
             return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
@@ -2418,47 +2683,40 @@ fn handle_cont_suspend(
             return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
         }
 
-        let Some(tag_info) = find_tag_info(store, global_tag_id) else {
-            return u64::from(TRAP_UNREACHABLE);
-        };
-        let tag_fcid = tag_info.ty.ty().canon_id;
-        let Some((tag_params, tag_results)) = func_params_results(&store.types_snapshot, tag_fcid)
+        let Some((_, param_words, result_words)) = resolve_suspend_tag_words(store, global_tag_id)
         else {
             return u64::from(TRAP_UNREACHABLE);
         };
-        let param_words = val_types_words(tag_params);
-        let result_words = val_types_words(tag_results);
         if payload.len() < 1 + param_words || payload.len() < 1 + result_words {
             return u64::from(TRAP_UNREACHABLE);
         }
 
-        (
-            result_words,
-            WordBuf::from_slice(&payload[1..1 + param_words]),
-        )
+        unsafe { (*cur_fiber).write_xfer_slice(&payload[1..1 + param_words]) };
+        (cur_fiber, result_words)
     };
 
     let msg = suspend_current_cont_fiber(
         store_ptr,
+        cur_fiber,
         caller_ret_rsp,
         std::ptr::null_mut(),
-        FiberExit::Suspend {
-            global_tag_id,
-            payload_words,
-        },
+        FiberExitTag::Suspend { global_tag_id },
     );
     match msg {
-        ResumeMsg::Values(words) => {
+        ResumeTag::Values => {
+            let words = unsafe { (*cur_fiber).xfer_slice() };
             let copy_len = result_words.min(words.len());
-            payload[1..1 + copy_len].copy_from_slice(&words[..copy_len]);
+            if copy_len > 0 {
+                payload[1..1 + copy_len].copy_from_slice(&words[..copy_len]);
+            }
             0
         }
-        ResumeMsg::Throw(exn_ptr) => {
+        ResumeTag::Throw(exn_ptr) => {
             let store = unsafe { &mut *store_ptr };
             store.state.exn_active_ptr = exn_ptr;
             u64::from(INTERNAL_EXN_SIGNAL)
         }
-        ResumeMsg::Abort => u64::from(TRAP_CONT_ABORT),
+        ResumeTag::Abort | ResumeTag::None => u64::from(TRAP_CONT_ABORT),
     }
 }
 
@@ -2476,7 +2734,7 @@ fn handle_cont_switch(
     let global_tag_id = (type_or_tag >> 32) as u32;
     let target_handle = payload[1];
 
-    let (out_cont_cid, out_words, switch_args) = {
+    let (cur_fiber, out_cont_cid, out_words) = {
         let store = unsafe { &mut *store_ptr };
         if target_handle == 0 {
             return trap_with_trap(store, Trap::NullReference, caller_ret_rsp);
@@ -2523,34 +2781,36 @@ fn handle_cont_switch(
             return u64::from(TRAP_UNREACHABLE);
         }
 
-        let mut switch_args = WordBuf::with_capacity(arg_words + 1);
-        switch_args.extend_from_slice(&payload[2..2 + arg_words]);
-        (out_cont_cid, out_words, switch_args)
+        unsafe { (*cur_fiber).write_xfer_slice(&payload[2..2 + arg_words]) };
+        (cur_fiber, out_cont_cid, out_words)
     };
 
     let msg = suspend_current_cont_fiber(
         store_ptr,
+        cur_fiber,
         caller_ret_rsp,
         std::ptr::null_mut(),
-        FiberExit::Switch {
+        FiberExitTag::Switch {
             global_tag_id,
             target_handle,
             out_cont_cid,
-            switch_args,
         },
     );
     match msg {
-        ResumeMsg::Values(words) => {
+        ResumeTag::Values => {
+            let words = unsafe { (*cur_fiber).xfer_slice() };
             let copy_len = out_words.min(words.len());
-            payload[1..1 + copy_len].copy_from_slice(&words[..copy_len]);
+            if copy_len > 0 {
+                payload[1..1 + copy_len].copy_from_slice(&words[..copy_len]);
+            }
             0
         }
-        ResumeMsg::Throw(exn_ptr) => {
+        ResumeTag::Throw(exn_ptr) => {
             let store = unsafe { &mut *store_ptr };
             store.state.exn_active_ptr = exn_ptr;
             u64::from(INTERNAL_EXN_SIGNAL)
         }
-        ResumeMsg::Abort => u64::from(TRAP_CONT_ABORT),
+        ResumeTag::Abort | ResumeTag::None => u64::from(TRAP_CONT_ABORT),
     }
 }
 
@@ -2561,7 +2821,7 @@ mod tests {
     fn dummy_slot(cid: u32) -> ContSlot {
         ContSlot {
             cont_cid: cid,
-            bound_words: WordBuf::new(),
+            bound_words: Vec::new(),
             bound_traced_indices: Vec::new(),
             bound_cont_indices: Vec::new(),
             bound_func_indices: Vec::new(),

@@ -796,15 +796,27 @@ impl StoreInner {
 
     /// Stamps explicit `(lo, hi, floor)` stack bounds (used by managed guest fibers) onto every
     /// instantiated module `Ctx` and invalidates OS-stack fast-entry caching.
+    #[inline]
     pub(crate) fn stamp_exact_stack_bounds(&mut self, lo: usize, hi: usize, floor: u64) {
-        for inst in &mut self.instances {
+        if self.instances.len() == 1 {
             let ptr = unsafe {
-                inst.ctx_buf
+                self.instances[0]
+                    .ctx_buf
                     .as_mut_ptr()
                     .offset(wtime_aot::x64::OFF_STACK_FLOOR as isize)
                     .cast::<u64>()
             };
             unsafe { *ptr = floor };
+        } else {
+            for inst in &mut self.instances {
+                let ptr = unsafe {
+                    inst.ctx_buf
+                        .as_mut_ptr()
+                        .offset(wtime_aot::x64::OFF_STACK_FLOOR as isize)
+                        .cast::<u64>()
+                };
+                unsafe { *ptr = floor };
+            }
         }
         self.stamped_stack_lo = lo;
         self.stamped_stack_hi = hi;

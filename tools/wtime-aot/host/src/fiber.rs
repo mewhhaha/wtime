@@ -46,10 +46,19 @@ std::arch::global_asm!(
     "    sub rsp, 16",
     "    stmxcsr [rsp]",
     "    fnstcw [rsp + 4]",
+    "    mov eax, [rsp]",
+    "    mov r8w, [rsp + 4]",
     "    mov [rdi], rsp",
     "    mov rsp, rsi",
+    "    xor eax, [rsp]",
+    "    test eax, 0xffffffc0",
+    "    jz 2f",
     "    ldmxcsr [rsp]",
+    "2:",
+    "    cmp r8w, [rsp + 4]",
+    "    je 3f",
     "    fldcw [rsp + 4]",
+    "3:",
     "    add rsp, 16",
     "    pop r15",
     "    pop r14",
@@ -84,10 +93,19 @@ std::arch::global_asm!(
     "    sub rsp, 16",
     "    stmxcsr [rsp]",
     "    fnstcw [rsp + 4]",
+    "    mov eax, [rsp]",
+    "    mov r8w, [rsp + 4]",
     "    mov [rdi], rsp",
     "    mov rsp, rsi",
+    "    xor eax, [rsp]",
+    "    test eax, 0xffffffc0",
+    "    jz 2f",
     "    ldmxcsr [rsp]",
+    "2:",
+    "    cmp r8w, [rsp + 4]",
+    "    je 3f",
     "    fldcw [rsp + 4]",
+    "3:",
     "    add rsp, 16",
     "    pop r15",
     "    pop r14",
@@ -221,6 +239,8 @@ std::arch::global_asm!(
     "    movups [rsp + 0x90], xmm13",
     "    movups [rsp + 0xa0], xmm14",
     "    movups [rsp + 0xb0], xmm15",
+    "    mov eax, [rsp + 0x00]",
+    "    mov r8w, [rsp + 0x04]",
     "    mov [rcx], rsp",
     "    mov rsp, rdx",
     "    movups xmm6, [rsp + 0x20]",
@@ -233,14 +253,21 @@ std::arch::global_asm!(
     "    movups xmm13, [rsp + 0x90]",
     "    movups xmm14, [rsp + 0xa0]",
     "    movups xmm15, [rsp + 0xb0]",
-    "    mov rax, [rsp + 0x08]",
-    "    mov qword ptr gs:[0x08], rax",
-    "    mov rax, [rsp + 0x10]",
-    "    mov qword ptr gs:[0x10], rax",
-    "    mov rax, [rsp + 0x18]",
-    "    mov qword ptr gs:[0x1478], rax",
+    "    mov r9, [rsp + 0x08]",
+    "    mov qword ptr gs:[0x08], r9",
+    "    mov r9, [rsp + 0x10]",
+    "    mov qword ptr gs:[0x10], r9",
+    "    mov r9, [rsp + 0x18]",
+    "    mov qword ptr gs:[0x1478], r9",
+    "    xor eax, [rsp + 0x00]",
+    "    test eax, 0xffffffc0",
+    "    jz 2f",
     "    ldmxcsr [rsp + 0x00]",
+    "2:",
+    "    cmp r8w, [rsp + 0x04]",
+    "    je 3f",
     "    fldcw [rsp + 0x04]",
+    "3:",
     "    add rsp, 0xc8",
     "    pop r15",
     "    pop r14",
@@ -2089,6 +2116,82 @@ mod tests {
                 .unwrap()
                 .warm_stack_slots(),
             0
+        );
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn fiber_switch_preserves_modified_mxcsr_control_bits() {
+        struct MxcsrTestState {
+            host_sp: usize,
+            fiber_sp: usize,
+            observed_in_fiber: u32,
+        }
+
+        #[inline(never)]
+        unsafe fn read_mxcsr() -> u32 {
+            let mut val: u32 = 0;
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{ptr}]",
+                    ptr = in(reg) &mut val,
+                    options(nostack, preserves_flags),
+                );
+            }
+            val
+        }
+
+        #[inline(never)]
+        unsafe fn write_mxcsr(val: u32) {
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{ptr}]",
+                    ptr = in(reg) &val,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+
+        extern "C" fn fiber_entry(state_ptr: *mut MxcsrTestState) -> ! {
+            let state = unsafe { &mut *state_ptr };
+            state.observed_in_fiber = unsafe { read_mxcsr() };
+            // Change rounding mode inside fiber to round-up (bits 13..14 = 0b10 -> 0x5f80)
+            // before switching back to host; host MUST see its own saved MXCSR restored.
+            unsafe {
+                write_mxcsr(0x5f80);
+                wtime_fiber_switch(&mut state.fiber_sp, state.host_sp);
+            }
+            unreachable!("resumed completed mxcsr test fiber")
+        }
+
+        let mut stack = FiberStack::allocate(64 * 1024).unwrap();
+        let mut state = MxcsrTestState {
+            host_sp: 0,
+            fiber_sp: 0,
+            observed_in_fiber: 0,
+        };
+        state.fiber_sp = unsafe { stack.init_context(fiber_entry, &mut state) };
+
+        let saved_orig = unsafe { read_mxcsr() };
+        // Set host rounding mode to round-toward-zero (bits 13..14 = 0b11 -> 0x7f80).
+        let host_custom: u32 = (saved_orig & !0x6000) | 0x6000;
+        unsafe { write_mxcsr(host_custom) };
+        unsafe { wtime_fiber_switch(&mut state.host_sp, state.fiber_sp) };
+        let after_host = unsafe { read_mxcsr() };
+        unsafe { write_mxcsr(saved_orig) };
+
+        assert_eq!(
+            state.observed_in_fiber & 0xffffffc0,
+            0x1f80,
+            "fresh fiber must start with default MXCSR control bits"
+        );
+        assert_eq!(
+            after_host & 0xffffffc0,
+            host_custom & 0xffffffc0,
+            "host MXCSR control bits must be restored after switching back from fiber"
         );
     }
 }

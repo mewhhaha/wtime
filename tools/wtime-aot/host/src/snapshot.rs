@@ -3412,7 +3412,7 @@ where
                 None => start.cont_cid,
             };
             let dst_fr = *resolve_func_ref(store, start.func_target).unwrap();
-            let mut bound_words = crate::cont::WordBuf::from_slice(&start.bound_words);
+            let mut bound_words = start.bound_words.clone();
             if delta != 0 {
                 for &wi in &start.bound_gc_indices {
                     let slot_word = &mut bound_words[wi as usize];
