@@ -12,10 +12,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 
-use wtime_aot_host::{Config, Engine, Instance, Linker, Module, Store, Val};
+use wtime_aot_host::{
+    Config, Engine, EqRef, Instance, Linker, Module, OwnedRooted, PrecompiledBundle, Store,
+    StoreSnapshot, Val,
+};
 use wtime_component_host::{
-    NativeComponent, NativeComponentLinker, WasiP2Config, add_wasi_p2_with_config_to_linker,
-    run_wasi_p2_command,
+    AsyncComponentRuntime, NativeComponent, NativeComponentLinker, WasiNetPolicy, WasiP2Config,
+    add_wasi_p2_with_config_to_linker, add_wasi_p3_with_config_to_linker, run_wasi_p2_command,
+    run_wasi_p3_command_async,
 };
 use wtime_wasi_host::{
     DirPerms, FilePerms, WasiHostCtx, WasiHostCtxBuilder, add_to_linker as add_wasi_p1_to_linker,
@@ -55,6 +59,12 @@ pub struct wtime_component_t {
     inner: NativeComponent,
 }
 
+/// Opaque portable binary [`StoreSnapshot`] handle capturing a store's GC heap, globals, linear
+/// memories, tables, and weak/ephemeron entries.
+pub struct wtime_snapshot_t {
+    inner: StoreSnapshot,
+}
+
 /// Opaque error object returned by fallible `wtime_*` FFI functions.
 pub struct wtime_error_t {
     message: CString,
@@ -82,6 +92,8 @@ pub struct wtime_wasi_config_t {
     stdout: OutputMode,
     stderr: OutputMode,
     fuel: Option<u64>,
+    epoch_deadline: Option<u64>,
+    net_policy: WasiNetPolicy,
     preopens: Vec<(PathBuf, String, bool)>,
 }
 
@@ -94,6 +106,8 @@ impl Default for wtime_wasi_config_t {
             stdout: OutputMode::Capture,
             stderr: OutputMode::Capture,
             fuel: None,
+            epoch_deadline: None,
+            net_policy: WasiNetPolicy::DenyAll,
             preopens: Vec::new(),
         }
     }
@@ -192,7 +206,8 @@ pub struct wtime_bytes_t {
     pub len: usize,
 }
 
-/// Execution output from [`wtime_run_wasi_p1`] and [`wtime_run_wasi_p2_command`].
+/// Execution output from [`wtime_run_wasi_p1`], [`wtime_run_wasi_p2_command`], and
+/// [`wtime_run_wasi_p3_command`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct wtime_wasi_result_t {
@@ -504,6 +519,58 @@ pub unsafe extern "C" fn wtime_config_epoch_interruption(
     }));
 }
 
+/// Enables or disables the native AOT compiler on `config` (default `true`). No-op if `config` is
+/// `NULL`.
+///
+/// Disabling the compiler creates a load-only engine suitable for deserializing precompiled
+/// `.cwasm` modules and components via [`wtime_module_deserialize`] and
+/// [`wtime_component_deserialize`].
+///
+/// # Safety
+/// If non-null, `config` must be a live handle returned by [`wtime_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_config_enable_compiler(config: *mut wtime_config_t, enable: bool) {
+    if config.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `config` is a valid mutable handle.
+        unsafe { (*config).inner.enable_compiler(enable) };
+    }));
+}
+
+/// Configures the virtual stack size in bytes for WebAssembly `stack-switching` continuation
+/// fibers on `config`. No-op if `config` is `NULL`.
+///
+/// # Safety
+/// If non-null, `config` must be a live handle returned by [`wtime_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_config_cont_stack_size(config: *mut wtime_config_t, bytes: usize) {
+    if config.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `config` is a valid mutable handle.
+        unsafe { (*config).inner.cont_stack_size(bytes) };
+    }));
+}
+
+/// Configures the virtual stack size in bytes for managed async guest fibers on `config`. No-op
+/// if `config` is `NULL`.
+///
+/// # Safety
+/// If non-null, `config` must be a live handle returned by [`wtime_config_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_config_async_stack_size(config: *mut wtime_config_t, bytes: usize) {
+    if config.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `config` is a valid mutable handle.
+        unsafe { (*config).inner.async_stack_size(bytes) };
+    }));
+}
+
 /// Sets the on-disk precompiled artifact cache directory on `config`.
 ///
 /// # Safety
@@ -703,6 +770,72 @@ pub unsafe extern "C" fn wtime_module_new(
         // SAFETY: Checked non-null above.
         let eng = unsafe { &(*engine).inner };
         let module = Module::new(eng, bytes).map_err(|err| err.to_string())?;
+        Ok(wtime_module_t { inner: module })
+    })
+}
+
+/// Serializes a compiled [`wtime_module_t`] into a precompiled `.cwasm` binary artifact written
+/// into `bytes_out` (caller must free with [`wtime_bytes_delete`]).
+///
+/// # Safety
+/// `module` and `bytes_out` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_module_serialize(
+    module: *const wtime_module_t,
+    bytes_out: *mut wtime_bytes_t,
+) -> *mut wtime_error_t {
+    if !bytes_out.is_null() {
+        // SAFETY: Zero-initialize caller's buffer struct so cleanup is always safe on error.
+        unsafe {
+            ptr::write(
+                bytes_out,
+                wtime_bytes_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                },
+            );
+        }
+    }
+    ffi_err_boundary(|| {
+        if module.is_null() {
+            return Err("null wtime_module_t handle".to_owned());
+        }
+        if bytes_out.is_null() {
+            return Err("null bytes_out pointer".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let serialized = unsafe { (*module).inner.serialize() }.map_err(|err| err.to_string())?;
+        // SAFETY: Checked non-null above.
+        unsafe { ptr::write(bytes_out, vec_to_wtime_bytes(serialized)) };
+        Ok(())
+    })
+}
+
+/// Deserializes a precompiled `.cwasm` core WebAssembly module produced by
+/// [`wtime_module_serialize`] without invoking the AOT compiler.
+///
+/// # Safety
+/// `engine` must be a live handle; `cwasm_bytes` must point to `cwasm_len` readable bytes
+/// containing a trusted precompiled artifact produced by a compatible `wtime` build.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_module_deserialize(
+    engine: *const wtime_engine_t,
+    cwasm_bytes: *const u8,
+    cwasm_len: usize,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_module_t {
+    ffi_ptr_boundary(err_out, || {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        // SAFETY: Validated inside `read_byte_slice`.
+        let bytes = unsafe { read_byte_slice(cwasm_bytes, cwasm_len, "cwasm_bytes")? };
+        if bytes.is_empty() {
+            return Err("empty precompiled module buffer".to_owned());
+        }
+        // SAFETY: Checked non-null above; caller upholds native artifact trust contract.
+        let eng = unsafe { &(*engine).inner };
+        let module = unsafe { Module::deserialize(eng, bytes) }.map_err(|err| err.to_string())?;
         Ok(wtime_module_t { inner: module })
     })
 }
@@ -1003,7 +1136,148 @@ pub unsafe extern "C" fn wtime_instance_memory_write(
 }
 
 // -----------------------------------------------------------------------------
-// WASI Preview 1 & Component Model WASI Preview 2 API
+// StoreSnapshot capture, serialization, and restore API
+// -----------------------------------------------------------------------------
+
+/// Captures a portable binary [`wtime_snapshot_t`] of `store`'s compacted GC heap, globals,
+/// linear memories, tables, and weak/ephemeron entries.
+///
+/// # Safety
+/// `store` must be a live mutable handle; `err_out` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_store_capture_snapshot(
+    store: *mut wtime_store_t,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_snapshot_t {
+    ffi_ptr_boundary(err_out, || {
+        if store.is_null() {
+            return Err("null wtime_store_t handle".to_owned());
+        }
+        let empty_roots: &[OwnedRooted<EqRef>] = &[];
+        // SAFETY: Checked non-null above.
+        let snapshot = unsafe { (*store).inner.capture_snapshot(empty_roots) }
+            .map_err(|err| err.to_string())?;
+        Ok(wtime_snapshot_t { inner: snapshot })
+    })
+}
+
+/// Serializes `snapshot` into an owned byte buffer written to `bytes_out` (caller must free with
+/// [`wtime_bytes_delete`]).
+///
+/// # Safety
+/// `snapshot` and `bytes_out` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_snapshot_to_bytes(
+    snapshot: *const wtime_snapshot_t,
+    bytes_out: *mut wtime_bytes_t,
+) -> *mut wtime_error_t {
+    if !bytes_out.is_null() {
+        // SAFETY: Zero-initialize caller's buffer struct so cleanup is always safe on error.
+        unsafe {
+            ptr::write(
+                bytes_out,
+                wtime_bytes_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                },
+            );
+        }
+    }
+    ffi_err_boundary(|| {
+        if snapshot.is_null() {
+            return Err("null wtime_snapshot_t handle".to_owned());
+        }
+        if bytes_out.is_null() {
+            return Err("null bytes_out pointer".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let encoded = unsafe { (*snapshot).inner.to_bytes() };
+        // SAFETY: Checked non-null above.
+        unsafe { ptr::write(bytes_out, vec_to_wtime_bytes(encoded)) };
+        Ok(())
+    })
+}
+
+/// Deserializes a [`wtime_snapshot_t`] from bytes produced by [`wtime_snapshot_to_bytes`].
+///
+/// # Safety
+/// `bytes` must point to `len` readable bytes; `err_out` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_snapshot_from_bytes(
+    bytes: *const u8,
+    len: usize,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_snapshot_t {
+    ffi_ptr_boundary(err_out, || {
+        // SAFETY: Validated inside `read_byte_slice`.
+        let slice = unsafe { read_byte_slice(bytes, len, "bytes")? };
+        if slice.is_empty() {
+            return Err("empty store snapshot buffer".to_owned());
+        }
+        let snapshot = StoreSnapshot::from_bytes(slice).map_err(|err| err.to_string())?;
+        Ok(wtime_snapshot_t { inner: snapshot })
+    })
+}
+
+/// Restores `snapshot` into `store`, replacing its GC heap, globals, linear memories, and tables
+/// while rebasing all GC heap and funcref pointers.
+///
+/// # Safety
+/// `store` and `snapshot` must be valid live handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_store_restore_snapshot(
+    store: *mut wtime_store_t,
+    snapshot: *const wtime_snapshot_t,
+) -> *mut wtime_error_t {
+    ffi_err_boundary(|| {
+        if store.is_null() {
+            return Err("null wtime_store_t handle".to_owned());
+        }
+        if snapshot.is_null() {
+            return Err("null wtime_snapshot_t handle".to_owned());
+        }
+        // SAFETY: Both handles were checked non-null above.
+        let _roots = unsafe { (*store).inner.restore_snapshot(&(*snapshot).inner) }
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    })
+}
+
+/// Returns the compacted GC heap byte size recorded in `snapshot`, or `0` if `snapshot` is `NULL`.
+///
+/// # Safety
+/// If non-null, `snapshot` must be a live handle returned by [`wtime_store_capture_snapshot`] or
+/// [`wtime_snapshot_from_bytes`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_snapshot_heap_bytes(snapshot: *const wtime_snapshot_t) -> usize {
+    if snapshot.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `snapshot` is live.
+        unsafe { (*snapshot).inner.heap_bytes_len() }
+    }))
+    .unwrap_or_default()
+}
+
+/// Frees a [`wtime_snapshot_t`] handle. Safe to pass `NULL`.
+///
+/// # Safety
+/// If non-null, `snapshot` must be a live handle returned by [`wtime_store_capture_snapshot`] or
+/// [`wtime_snapshot_from_bytes`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_snapshot_delete(snapshot: *mut wtime_snapshot_t) {
+    if snapshot.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `snapshot` was allocated via `Box::into_raw`.
+        let _ = unsafe { Box::from_raw(snapshot) };
+    }));
+}
+
+// -----------------------------------------------------------------------------
+// WASI Preview 1 & Component Model WASI Preview 2 / Preview 3 API
 // -----------------------------------------------------------------------------
 
 /// Creates a new [`wtime_wasi_config_t`] with zero ambient capabilities and in-memory stdio capture.
@@ -1206,8 +1480,9 @@ pub unsafe extern "C" fn wtime_wasi_config_set_stdin(
     })
 }
 
-/// Sets the initial fuel budget applied to the execution store in [`wtime_run_wasi_p1`] and
-/// [`wtime_run_wasi_p2_command`] (requires [`wtime_config_consume_fuel`] enabled on the engine).
+/// Sets the initial fuel budget applied to the execution store in [`wtime_run_wasi_p1`],
+/// [`wtime_run_wasi_p2_command`], and [`wtime_run_wasi_p3_command`] (requires
+/// [`wtime_config_consume_fuel`] enabled on the engine).
 ///
 /// No-op if `cfg` is `NULL`.
 ///
@@ -1221,6 +1496,83 @@ pub unsafe extern "C" fn wtime_wasi_config_set_fuel(cfg: *mut wtime_wasi_config_
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Checked non-null above.
         unsafe { (*cfg).fuel = Some(fuel) };
+    }));
+}
+
+/// Sets the relative epoch deadline applied to the execution store in [`wtime_run_wasi_p1`],
+/// [`wtime_run_wasi_p2_command`], and [`wtime_run_wasi_p3_command`] (requires
+/// [`wtime_config_epoch_interruption`] enabled on the engine).
+///
+/// No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a valid mutable handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_wasi_config_set_epoch_deadline(
+    cfg: *mut wtime_wasi_config_t,
+    ticks_beyond_current: u64,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe { (*cfg).epoch_deadline = Some(ticks_beyond_current) };
+    }));
+}
+
+/// Configures outbound networking policy for WASI Preview 2 and Preview 3 commands on `cfg`:
+/// `allow == true` permits loopback connections only; `allow == false` restores default-deny.
+///
+/// No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a valid mutable handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_wasi_config_allow_loopback(
+    cfg: *mut wtime_wasi_config_t,
+    allow: bool,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe {
+            (*cfg).net_policy = if allow {
+                WasiNetPolicy::AllowLoopbackOnly
+            } else {
+                WasiNetPolicy::DenyAll
+            };
+        }
+    }));
+}
+
+/// Configures outbound networking policy for WASI Preview 2 and Preview 3 commands on `cfg`:
+/// `allow == true` permits outbound connections to all hosts; `allow == false` restores
+/// default-deny.
+///
+/// No-op if `cfg` is `NULL`.
+///
+/// # Safety
+/// If non-null, `cfg` must be a valid mutable handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_wasi_config_allow_all_hosts(
+    cfg: *mut wtime_wasi_config_t,
+    allow: bool,
+) {
+    if cfg.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null above.
+        unsafe {
+            (*cfg).net_policy = if allow {
+                WasiNetPolicy::AllowAllHosts
+            } else {
+                WasiNetPolicy::DenyAll
+            };
+        }
     }));
 }
 
@@ -1303,12 +1655,12 @@ pub unsafe extern "C" fn wtime_run_wasi_p1(
         let eng = unsafe { &(*engine).inner };
         // SAFETY: Checked non-null above.
         let modu = unsafe { &(*module).inner };
-        let (ctx, fuel) = if wasi_cfg.is_null() {
-            (wtime_wasi_config_t::default().build_ctx()?, None)
+        let (ctx, fuel, epoch_deadline) = if wasi_cfg.is_null() {
+            (wtime_wasi_config_t::default().build_ctx()?, None, None)
         } else {
             // SAFETY: Checked non-null above.
             let cfg_ref = unsafe { &*wasi_cfg };
-            (cfg_ref.build_ctx()?, cfg_ref.fuel)
+            (cfg_ref.build_ctx()?, cfg_ref.fuel, cfg_ref.epoch_deadline)
         };
 
         let mut linker = Linker::<WasiHostCtx>::new(eng);
@@ -1316,6 +1668,9 @@ pub unsafe extern "C" fn wtime_run_wasi_p1(
         let mut store = Store::new(eng, ctx);
         if let Some(budget) = fuel {
             store.set_fuel(budget).map_err(|err| err.to_string())?;
+        }
+        if let Some(ticks) = epoch_deadline {
+            store.set_epoch_deadline(ticks);
         }
         let instance = linker
             .instantiate(&mut store, modu)
@@ -1367,17 +1722,89 @@ pub unsafe extern "C" fn wtime_component_new(
     })
 }
 
+/// Serializes a compiled [`wtime_component_t`] and all of its embedded core modules into a
+/// self-contained precompiled `.cwasm` bundle (`WTCMP01\0`) written to `bytes_out` (caller must
+/// free with [`wtime_bytes_delete`]).
+///
+/// # Safety
+/// `component` and `bytes_out` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_component_serialize(
+    component: *const wtime_component_t,
+    bytes_out: *mut wtime_bytes_t,
+) -> *mut wtime_error_t {
+    if !bytes_out.is_null() {
+        // SAFETY: Zero-initialize caller's buffer struct so cleanup is always safe on error.
+        unsafe {
+            ptr::write(
+                bytes_out,
+                wtime_bytes_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                },
+            );
+        }
+    }
+    ffi_err_boundary(|| {
+        if component.is_null() {
+            return Err("null wtime_component_t handle".to_owned());
+        }
+        if bytes_out.is_null() {
+            return Err("null bytes_out pointer".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let serialized =
+            unsafe { (*component).inner.serialize() }.map_err(|err| err.to_string())?;
+        // SAFETY: Checked non-null above.
+        unsafe { ptr::write(bytes_out, vec_to_wtime_bytes(serialized)) };
+        Ok(())
+    })
+}
+
+/// Deserializes a precompiled `.cwasm` component bundle produced by [`wtime_component_serialize`]
+/// without invoking the AOT compiler.
+///
+/// # Safety
+/// `engine` must be a live handle; `cwasm_bytes` must point to `cwasm_len` readable bytes
+/// containing a trusted precompiled component bundle produced by a compatible `wtime` build.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_component_deserialize(
+    engine: *const wtime_engine_t,
+    cwasm_bytes: *const u8,
+    cwasm_len: usize,
+    err_out: *mut *mut wtime_error_t,
+) -> *mut wtime_component_t {
+    ffi_ptr_boundary(err_out, || {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        // SAFETY: Validated inside `read_byte_slice`.
+        let bytes = unsafe { read_byte_slice(cwasm_bytes, cwasm_len, "cwasm_bytes")? };
+        if bytes.is_empty() {
+            return Err("empty precompiled component buffer".to_owned());
+        }
+        // SAFETY: Checked non-null above; caller upholds native artifact trust contract.
+        let eng = unsafe { &(*engine).inner };
+        let bundle =
+            unsafe { PrecompiledBundle::deserialize(eng, bytes) }.map_err(|err| err.to_string())?;
+        let comp =
+            NativeComponent::from_precompiled_bundle(eng, bundle).map_err(|err| err.to_string())?;
+        Ok(wtime_component_t { inner: comp })
+    })
+}
+
 /// Frees a [`wtime_component_t`] handle. Safe to pass `NULL`.
 ///
 /// # Safety
-/// If non-null, `component` must be a live handle returned by [`wtime_component_new`].
+/// If non-null, `component` must be a live handle returned by [`wtime_component_new`] or
+/// [`wtime_component_deserialize`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wtime_component_delete(component: *mut wtime_component_t) {
     if component.is_null() {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `component` was allocated via `Box::into_raw` in `wtime_component_new`.
+        // SAFETY: `component` was allocated via `Box::into_raw`.
         let _ = unsafe { Box::from_raw(component) };
     }));
 }
@@ -1429,26 +1856,148 @@ pub unsafe extern "C" fn wtime_run_wasi_p2_command(
         let eng = unsafe { &(*engine).inner };
         // SAFETY: Checked non-null above.
         let comp = unsafe { &(*component).inner };
-        let (ctx, fuel) = if wasi_cfg.is_null() {
-            (wtime_wasi_config_t::default().build_ctx()?, None)
+        let (ctx, fuel, epoch_deadline, net_policy) = if wasi_cfg.is_null() {
+            (
+                wtime_wasi_config_t::default().build_ctx()?,
+                None,
+                None,
+                WasiNetPolicy::DenyAll,
+            )
         } else {
             // SAFETY: Checked non-null above.
             let cfg_ref = unsafe { &*wasi_cfg };
-            (cfg_ref.build_ctx()?, cfg_ref.fuel)
+            (
+                cfg_ref.build_ctx()?,
+                cfg_ref.fuel,
+                cfg_ref.epoch_deadline,
+                cfg_ref.net_policy.clone(),
+            )
         };
 
         let mut linker = NativeComponentLinker::<WasiHostCtx>::new(eng);
-        add_wasi_p2_with_config_to_linker(&mut linker, WasiP2Config::default(), |c| c)
-            .map_err(|err| err.to_string())?;
+        add_wasi_p2_with_config_to_linker(
+            &mut linker,
+            WasiP2Config::new().with_net_policy(net_policy),
+            |c| c,
+        )
+        .map_err(|err| err.to_string())?;
         let mut store = Store::new(eng, ctx);
         if let Some(budget) = fuel {
             store.set_fuel(budget).map_err(|err| err.to_string())?;
+        }
+        if let Some(ticks) = epoch_deadline {
+            store.set_epoch_deadline(ticks);
         }
         let instance = linker
             .instantiate(&mut store, comp)
             .map_err(|err| err.to_string())?;
         let exit_code =
             run_wasi_p2_command(&mut store, &instance, |c| c).map_err(|err| err.to_string())?;
+
+        let stdout_bytes = vec_to_wtime_bytes(store.data().stdout_bytes());
+        let stderr_bytes = vec_to_wtime_bytes(store.data().stderr_bytes());
+        // SAFETY: Checked non-null above.
+        unsafe {
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code,
+                    stdout_bytes,
+                    stderr_bytes,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Instantiates and runs a Component Model WASI Preview 3 async command (`wasi:cli/run@0.3.x`)
+/// on a managed [`AsyncComponentRuntime`], returning its exit code and captured stdout/stderr
+/// buffers in `result_out`.
+///
+/// # Safety
+/// `engine`, `component`, and `result_out` must be valid non-null pointers. `wasi_cfg` may be
+/// `NULL` (default zero-capability capturing WASI config).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_run_wasi_p3_command(
+    engine: *const wtime_engine_t,
+    component: *const wtime_component_t,
+    wasi_cfg: *const wtime_wasi_config_t,
+    result_out: *mut wtime_wasi_result_t,
+) -> *mut wtime_error_t {
+    if !result_out.is_null() {
+        // SAFETY: Zero-initialize caller's result struct (which may be uninitialized) so cleanup
+        // is always safe on error.
+        unsafe {
+            ptr::write(
+                result_out,
+                wtime_wasi_result_t {
+                    exit_code: 0,
+                    stdout_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
+                    stderr_bytes: wtime_bytes_t {
+                        data: ptr::null_mut(),
+                        len: 0,
+                    },
+                },
+            );
+        }
+    }
+    ffi_err_boundary(|| {
+        if engine.is_null() {
+            return Err("null wtime_engine_t handle".to_owned());
+        }
+        if component.is_null() {
+            return Err("null wtime_component_t handle".to_owned());
+        }
+        if result_out.is_null() {
+            return Err("null result_out pointer".to_owned());
+        }
+        // SAFETY: Checked non-null above.
+        let eng = unsafe { &(*engine).inner };
+        // SAFETY: Checked non-null above.
+        let comp = unsafe { &(*component).inner };
+        let (ctx, fuel, epoch_deadline, net_policy) = if wasi_cfg.is_null() {
+            (
+                wtime_wasi_config_t::default().build_ctx()?,
+                None,
+                None,
+                WasiNetPolicy::DenyAll,
+            )
+        } else {
+            // SAFETY: Checked non-null above.
+            let cfg_ref = unsafe { &*wasi_cfg };
+            (
+                cfg_ref.build_ctx()?,
+                cfg_ref.fuel,
+                cfg_ref.epoch_deadline,
+                cfg_ref.net_policy.clone(),
+            )
+        };
+
+        let mut linker = NativeComponentLinker::<WasiHostCtx>::new(eng);
+        add_wasi_p3_with_config_to_linker(
+            &mut linker,
+            WasiP2Config::new().with_net_policy(net_policy),
+            |c| c,
+        )
+        .map_err(|err| err.to_string())?;
+        let mut store = Store::new(eng, ctx);
+        if let Some(budget) = fuel {
+            store.set_fuel(budget).map_err(|err| err.to_string())?;
+        }
+        if let Some(ticks) = epoch_deadline {
+            store.set_epoch_deadline(ticks);
+        }
+        let instance = linker
+            .instantiate(&mut store, comp)
+            .map_err(|err| err.to_string())?;
+        let rt = AsyncComponentRuntime::new();
+        let exit_code = rt
+            .block_on(run_wasi_p3_command_async(&mut store, &instance, |c| c))
+            .map_err(|err| err.to_string())?;
 
         let stdout_bytes = vec_to_wtime_bytes(store.data().stdout_bytes());
         let stderr_bytes = vec_to_wtime_bytes(store.data().stderr_bytes());
@@ -1760,7 +2309,50 @@ mod tests {
             wtime_wasi_config_set_fuel(cfg, 50_000);
             assert_eq!((*cfg).fuel, Some(50_000));
 
+            // Epoch deadline and network policy setters update independently and ignore NULL.
+            wtime_wasi_config_set_epoch_deadline(ptr::null_mut(), 5);
+            wtime_wasi_config_set_epoch_deadline(cfg, 42);
+            assert_eq!((*cfg).epoch_deadline, Some(42));
+            assert_eq!((*cfg).net_policy, WasiNetPolicy::DenyAll);
+
+            wtime_wasi_config_allow_loopback(ptr::null_mut(), true);
+            wtime_wasi_config_allow_loopback(cfg, true);
+            assert_eq!((*cfg).net_policy, WasiNetPolicy::AllowLoopbackOnly);
+            wtime_wasi_config_allow_loopback(cfg, false);
+            assert_eq!((*cfg).net_policy, WasiNetPolicy::DenyAll);
+
+            wtime_wasi_config_allow_all_hosts(ptr::null_mut(), true);
+            wtime_wasi_config_allow_all_hosts(cfg, true);
+            assert_eq!((*cfg).net_policy, WasiNetPolicy::AllowAllHosts);
+            wtime_wasi_config_allow_all_hosts(cfg, false);
+            assert_eq!((*cfg).net_policy, WasiNetPolicy::DenyAll);
+
             wtime_wasi_config_delete(cfg);
+
+            // Snapshot & config NULL safety + impossible length rejection.
+            assert_eq!(wtime_snapshot_heap_bytes(ptr::null()), 0);
+            wtime_snapshot_delete(ptr::null_mut());
+            wtime_config_enable_compiler(ptr::null_mut(), false);
+            wtime_config_cont_stack_size(ptr::null_mut(), 256 * 1024);
+            wtime_config_async_stack_size(ptr::null_mut(), 1024 * 1024);
+
+            let dummy_byte: u8 = 0;
+            let too_big_bytes = (isize::MAX as usize) + 1;
+            let mut err: *mut wtime_error_t = ptr::null_mut();
+            let snap_ptr = wtime_snapshot_from_bytes(&dummy_byte, too_big_bytes, &mut err);
+            assert!(snap_ptr.is_null() && !err.is_null());
+            wtime_error_delete(err);
+
+            let engine = wtime_engine_new(ptr::null(), &mut err);
+            assert!(err.is_null() && !engine.is_null());
+            let mod_ptr = wtime_module_deserialize(engine, &dummy_byte, too_big_bytes, &mut err);
+            assert!(mod_ptr.is_null() && !err.is_null());
+            wtime_error_delete(err);
+            let comp_ptr =
+                wtime_component_deserialize(engine, &dummy_byte, too_big_bytes, &mut err);
+            assert!(comp_ptr.is_null() && !err.is_null());
+            wtime_error_delete(err);
+            wtime_engine_delete(engine);
         }
     }
 }

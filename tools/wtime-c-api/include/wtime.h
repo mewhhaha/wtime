@@ -1,9 +1,10 @@
 /*
  * wtime C99 Embedding API
  *
- * Exposes native AOT core WebAssembly execution (wtime-aot-host),
- * WASI Preview 1 command execution (wtime-wasi-host), and
- * Component Model WASI Preview 2 command execution (wtime-component-host).
+ * Exposes native AOT core WebAssembly execution and StoreSnapshot capture/restore
+ * (wtime-aot-host), precompiled `.cwasm` serialization/deserialization,
+ * WASI Preview 1 command execution (wtime-wasi-host), and Component Model
+ * WASI Preview 2 & Preview 3 command execution (wtime-component-host).
  *
  * SPDX-License-Identifier: MIT OR Apache-2.0
  */
@@ -29,6 +30,7 @@ typedef struct wtime_store wtime_store_t;
 typedef struct wtime_module wtime_module_t;
 typedef struct wtime_instance wtime_instance_t;
 typedef struct wtime_component wtime_component_t;
+typedef struct wtime_snapshot wtime_snapshot_t;
 typedef struct wtime_error wtime_error_t;
 typedef struct wtime_wasi_config wtime_wasi_config_t;
 
@@ -104,6 +106,25 @@ void wtime_config_consume_fuel(wtime_config_t *config, bool enable);
 /** Enables or disables epoch-based preemption interruption. */
 void wtime_config_epoch_interruption(wtime_config_t *config, bool enable);
 
+/**
+ * Enables or disables the native AOT compiler on `config` (default `true`).
+ * Setting `enable` to `false` creates a load-only engine that can deserialize precompiled
+ * `.cwasm` modules and components via `wtime_module_deserialize` / `wtime_component_deserialize`
+ * without compiling raw `.wasm` binaries.
+ */
+void wtime_config_enable_compiler(wtime_config_t *config, bool enable);
+
+/**
+ * Configures the virtual stack size in bytes for WebAssembly `stack-switching` continuation
+ * fibers (`cont.new` / `resume` / `suspend` / `switch`).
+ */
+void wtime_config_cont_stack_size(wtime_config_t *config, size_t bytes);
+
+/**
+ * Configures the virtual stack size in bytes for managed async guest fibers.
+ */
+void wtime_config_async_stack_size(wtime_config_t *config, size_t bytes);
+
 /** Configures an on-disk precompiled native artifact cache directory (UTF-8 path). */
 wtime_error_t *wtime_config_artifact_cache_dir(wtime_config_t *config, const char *dir_utf8);
 
@@ -146,6 +167,28 @@ wtime_module_t *wtime_module_new(
     const wtime_engine_t *engine,
     const uint8_t *wasm_bytes,
     size_t wasm_len,
+    wtime_error_t **err_out
+);
+
+/**
+ * Serializes a compiled core module into a self-contained precompiled `.cwasm` artifact.
+ * On success returns NULL and populates `bytes_out` (caller must free with `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_module_serialize(
+    const wtime_module_t *module,
+    wtime_bytes_t *bytes_out
+);
+
+/**
+ * Deserializes a precompiled `.cwasm` core module produced by `wtime_module_serialize` for a
+ * compatible `engine` without invoking the AOT compiler.
+ *
+ * Security: `cwasm_bytes` contains native machine code; callers MUST only pass trusted artifacts.
+ */
+wtime_module_t *wtime_module_deserialize(
+    const wtime_engine_t *engine,
+    const uint8_t *cwasm_bytes,
+    size_t cwasm_len,
     wtime_error_t **err_out
 );
 
@@ -207,8 +250,8 @@ wtime_error_t *wtime_instance_memory_read(
 );
 
 /**
- * Writes `len` bytes from `in_buf` into linear memory `memory_name` (or `"memory"` if NULL)
- * at `offset`.
+ * Writes `len` bytes from `in_buf` into linear memory `memory_name` (defaults to `"memory"` if
+ * `NULL`) at `offset`.
  */
 wtime_error_t *wtime_instance_memory_write(
     wtime_store_t *store,
@@ -220,7 +263,51 @@ wtime_error_t *wtime_instance_memory_write(
 );
 
 /* -------------------------------------------------------------------------
- * WASI Preview 1 & Component Model WASI Preview 2 execution
+ * StoreSnapshot capture, serialization, and restore
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Captures a portable binary snapshot of `store`'s compacted GC heap, globals, linear memories,
+ * tables, and weak/ephemeron entries.
+ */
+wtime_snapshot_t *wtime_store_capture_snapshot(
+    wtime_store_t *store,
+    wtime_error_t **err_out
+);
+
+/**
+ * Serializes `snapshot` into an owned byte buffer written to `bytes_out`
+ * (caller must free with `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_snapshot_to_bytes(
+    const wtime_snapshot_t *snapshot,
+    wtime_bytes_t *bytes_out
+);
+
+/** Deserializes a `wtime_snapshot_t` from bytes produced by `wtime_snapshot_to_bytes`. */
+wtime_snapshot_t *wtime_snapshot_from_bytes(
+    const uint8_t *bytes,
+    size_t len,
+    wtime_error_t **err_out
+);
+
+/**
+ * Restores `snapshot` into `store`, replacing its GC heap, globals, linear memories, and tables
+ * while rebasing all GC heap and funcref pointers.
+ */
+wtime_error_t *wtime_store_restore_snapshot(
+    wtime_store_t *store,
+    const wtime_snapshot_t *snapshot
+);
+
+/** Returns the compacted GC heap byte size recorded in `snapshot`, or `0` if `snapshot == NULL`. */
+size_t wtime_snapshot_heap_bytes(const wtime_snapshot_t *snapshot);
+
+/** Deletes a snapshot handle. Safe to pass NULL. */
+void wtime_snapshot_delete(wtime_snapshot_t *snapshot);
+
+/* -------------------------------------------------------------------------
+ * WASI Preview 1 & Component Model WASI Preview 2 / Preview 3 execution
  * ------------------------------------------------------------------------- */
 
 /**
@@ -278,10 +365,31 @@ wtime_error_t *wtime_wasi_config_set_stdin(
 
 /**
  * Sets the initial fuel budget applied to the command's execution store before instantiation
- * in `wtime_run_wasi_p1` and `wtime_run_wasi_p2_command` (requires
+ * in `wtime_run_wasi_p1`, `wtime_run_wasi_p2_command`, and `wtime_run_wasi_p3_command` (requires
  * `wtime_config_consume_fuel(cfg, true)` on the engine). Safe to pass NULL (no-op).
  */
 void wtime_wasi_config_set_fuel(wtime_wasi_config_t *cfg, uint64_t fuel);
+
+/**
+ * Sets the relative epoch deadline applied to the command's execution store before instantiation
+ * in `wtime_run_wasi_p1`, `wtime_run_wasi_p2_command`, and `wtime_run_wasi_p3_command` (requires
+ * `wtime_config_epoch_interruption(cfg, true)` on the engine). Safe to pass NULL (no-op).
+ */
+void wtime_wasi_config_set_epoch_deadline(wtime_wasi_config_t *cfg, uint64_t ticks_beyond_current);
+
+/**
+ * Configures outbound networking policy for WASI Preview 2 and Preview 3 commands:
+ * `allow == true` permits loopback (`127.0.0.1` / `::1` / `localhost`) connections only;
+ * `allow == false` restores default-deny (`DenyAll`). Safe to pass NULL (no-op).
+ */
+void wtime_wasi_config_allow_loopback(wtime_wasi_config_t *cfg, bool allow);
+
+/**
+ * Configures outbound networking policy for WASI Preview 2 and Preview 3 commands:
+ * `allow == true` permits outbound connections to all hosts; `allow == false` restores
+ * default-deny (`DenyAll`). Safe to pass NULL (no-op).
+ */
+void wtime_wasi_config_allow_all_hosts(wtime_wasi_config_t *cfg, bool allow);
 
 /** Grants sandboxed access to `host_path` mapped at `guest_path` (read-only or read-write). */
 wtime_error_t *wtime_wasi_config_preopen_dir(
@@ -311,6 +419,29 @@ wtime_component_t *wtime_component_new(
     wtime_error_t **err_out
 );
 
+/**
+ * Serializes a compiled WebAssembly Component and all of its embedded core modules into a
+ * self-contained precompiled `.cwasm` bundle (`WTCMP01\0`).
+ * On success returns NULL and populates `bytes_out` (caller must free with `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_component_serialize(
+    const wtime_component_t *component,
+    wtime_bytes_t *bytes_out
+);
+
+/**
+ * Deserializes a precompiled `.cwasm` component bundle produced by `wtime_component_serialize`
+ * for a compatible `engine` without invoking the AOT compiler.
+ *
+ * Security: `cwasm_bytes` contains native machine code; callers MUST only pass trusted artifacts.
+ */
+wtime_component_t *wtime_component_deserialize(
+    const wtime_engine_t *engine,
+    const uint8_t *cwasm_bytes,
+    size_t cwasm_len,
+    wtime_error_t **err_out
+);
+
 /** Deletes a compiled Component handle. Safe to pass NULL. */
 void wtime_component_delete(wtime_component_t *component);
 
@@ -320,6 +451,19 @@ void wtime_component_delete(wtime_component_t *component);
  * `wtime_wasi_result_delete` or `wtime_bytes_delete`).
  */
 wtime_error_t *wtime_run_wasi_p2_command(
+    const wtime_engine_t *engine,
+    const wtime_component_t *component,
+    const wtime_wasi_config_t *wasi_cfg,
+    wtime_wasi_result_t *result_out
+);
+
+/**
+ * Instantiates and runs a Component Model WASI Preview 3 async command (`wasi:cli/run@0.3.x`)
+ * on a managed async component runtime.
+ * On success returns NULL and populates `result_out` (caller must free with
+ * `wtime_wasi_result_delete` or `wtime_bytes_delete`).
+ */
+wtime_error_t *wtime_run_wasi_p3_command(
     const wtime_engine_t *engine,
     const wtime_component_t *component,
     const wtime_wasi_config_t *wasi_cfg,

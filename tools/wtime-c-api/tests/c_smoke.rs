@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use wtime_component_host::{
     COMPONENT_HEADER, CORE_WASM_HEADER, WASI_CLI_EXIT, WASI_CLI_RUN, WASI_CLI_STDOUT,
-    WASI_IO_STREAMS,
+    WASI_IO_STREAMS, WASI_P3_CLI_RUN, WASI_P3_CLI_STDOUT,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -498,6 +498,298 @@ fn build_wasi_p2_hello_component(msg: &str) -> Vec<u8> {
     comp
 }
 
+/// Minimal WebAssembly Component Model WASI Preview 3 (`0.3.0`) async command binary writing
+/// `msg` to `wasi:cli/stdout@0.3.0::write-via-stream` and returning `Ok(())` via `task.return`.
+fn build_wasi_p3_hello_component(msg: &str) -> Vec<u8> {
+    // Core module 0: memory (1 page) + bump cabi_realloc at 4096.
+    let mut m_mem = CORE_WASM_HEADER.to_vec();
+    push_sec(
+        &mut m_mem,
+        1,
+        &encode_vec(&[vec![0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]]),
+    );
+    push_sec(&mut m_mem, 3, &encode_vec(&[vec![0]]));
+    push_sec(&mut m_mem, 5, &encode_vec(&[vec![0x00, 0x01]]));
+    let mut g0 = vec![0x7f, 0x01, 0x41];
+    push_i32(&mut g0, 4096);
+    g0.push(0x0b);
+    push_sec(&mut m_mem, 6, &encode_vec(&[g0]));
+    let mut m0_exps = Vec::new();
+    for &(name, kind, idx) in &[("memory", 0x02u8, 0u32), ("cabi_realloc", 0x00, 0)] {
+        let mut e = Vec::new();
+        push_str(&mut e, name);
+        e.push(kind);
+        push_u32(&mut e, idx);
+        m0_exps.push(e);
+    }
+    push_sec(&mut m_mem, 7, &encode_vec(&m0_exps));
+    let mut b_realloc = vec![
+        0x01, 0x01, 0x7f, 0x23, 0x00, 0x20, 0x02, 0x41, 0x01, 0x6b, 0x6a, 0x20, 0x02, 0x41, 0x01,
+        0x6b, 0x41, 0x7f, 0x73, 0x71, 0x22, 0x04, 0x20, 0x03, 0x6a, 0x24, 0x00, 0x20, 0x04, 0x0b,
+    ];
+    let mut m0_code = Vec::new();
+    push_u32(&mut m0_code, 1);
+    push_u32(&mut m0_code, b_realloc.len() as u32);
+    m0_code.append(&mut b_realloc);
+    push_sec(&mut m_mem, 10, &m0_code);
+
+    // Core module 1: imports env.{memory, stdout_write, s_new, s_write, s_drop_w, f_read, f_drop_r, task_ret}
+    let mut m_app = CORE_WASM_HEADER.to_vec();
+    let app_types = encode_vec(&[
+        vec![0x60, 0, 0],                         // 0: () -> ()
+        vec![0x60, 0, 1, 0x7e],                   // 1: () -> i64
+        vec![0x60, 1, 0x7f, 0],                   // 2: (i32) -> ()
+        vec![0x60, 1, 0x7f, 1, 0x7f],             // 3: (i32) -> i32
+        vec![0x60, 2, 0x7f, 0x7f, 1, 0x7f],       // 4: (i32, i32) -> i32
+        vec![0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f], // 5: (i32, i32, i32) -> i32
+    ]);
+    push_sec(&mut m_app, 1, &app_types);
+
+    let mut imps = Vec::new();
+    {
+        let mut e = Vec::new();
+        push_str(&mut e, "env");
+        push_str(&mut e, "memory");
+        e.extend_from_slice(&[0x02, 0x00, 0x01]);
+        imps.push(e);
+    }
+    for &(name, ty) in &[
+        ("stdout_write", 3u32), // func 0
+        ("s_new", 1),           // func 1
+        ("s_write", 5),         // func 2
+        ("s_drop_w", 2),        // func 3
+        ("f_read", 4),          // func 4
+        ("f_drop_r", 2),        // func 5
+        ("task_ret", 2),        // func 6
+    ] {
+        let mut e = Vec::new();
+        push_str(&mut e, "env");
+        push_str(&mut e, name);
+        e.push(0x00);
+        push_u32(&mut e, ty);
+        imps.push(e);
+    }
+    push_sec(&mut m_app, 2, &encode_vec(&imps));
+    push_sec(&mut m_app, 3, &encode_vec(&[vec![0]])); // func 7 = run
+    let mut e_run = Vec::new();
+    push_str(&mut e_run, "run");
+    e_run.extend_from_slice(&[0x00, 0x07]);
+    push_sec(&mut m_app, 7, &encode_vec(&[e_run]));
+
+    // locals: 0=pair(i64), 1=sr(i32), 2=sw(i32), 3=fut_r(i32)
+    let mut b_run = vec![
+        0x02, 0x01, 0x7e, 0x03, 0x7f, // locals: 1x i64, 3x i32
+        0x10, 0x01, // call s_new -> i64
+        0x22, 0x00, // local.tee 0
+        0xa7, // i32.wrap_i64
+        0x21, 0x01, // local.set 1 (sr)
+        0x20, 0x00, // local.get 0
+        0x42, 0x20, // i64.const 32
+        0x88, // i64.shr_u
+        0xa7, // i32.wrap_i64
+        0x21, 0x02, // local.set 2 (sw)
+        0x20, 0x02, // local.get 2 (sw)
+        0x41, // i32.const 1024
+    ];
+    push_i32(&mut b_run, 1024);
+    b_run.push(0x41);
+    push_i32(&mut b_run, msg.len() as i32);
+    b_run.extend_from_slice(&[
+        0x10, 0x02, 0x1a, // call s_write; drop
+        0x20, 0x02, 0x10, 0x03, // call s_drop_w(sw)
+        0x20, 0x01, 0x10, 0x00, // call stdout_write(sr) -> fut_r
+        0x22, 0x03, // local.tee 3
+        0x41, // i32.const 64
+    ]);
+    push_i32(&mut b_run, 64);
+    b_run.extend_from_slice(&[
+        0x10, 0x04, 0x1a, // call f_read(fut_r, 64); drop
+        0x20, 0x03, 0x10, 0x05, // call f_drop_r(fut_r)
+        0x41, 0x00, 0x10, 0x06, // call task_ret(Ok(()))
+        0x0b,
+    ]);
+    let mut app_code = Vec::new();
+    push_u32(&mut app_code, 1);
+    push_u32(&mut app_code, b_run.len() as u32);
+    app_code.extend_from_slice(&b_run);
+    push_sec(&mut m_app, 10, &app_code);
+
+    let mut app_data = Vec::new();
+    push_u32(&mut app_data, 1);
+    app_data.push(0x00);
+    app_data.push(0x41);
+    push_i32(&mut app_data, 1024);
+    app_data.push(0x0b);
+    push_u32(&mut app_data, msg.len() as u32);
+    app_data.extend_from_slice(msg.as_bytes());
+    push_sec(&mut m_app, 11, &app_data);
+
+    // Component assembly:
+    // Types:
+    //  0: enum { "io", "illegal-byte-sequence", "pipe" }
+    //  1: stream<u8>
+    //  2: result<_, type 0>
+    //  3: future<type 2>
+    //  4: instance type for wasi:cli/stdout@0.3.0
+    //  5: result<_, _>
+    //  6: async func() -> type 5
+    let mut comp = COMPONENT_HEADER.to_vec();
+    let mut ty_enum = vec![0x6d];
+    ty_enum.extend_from_slice(&encode_vec(
+        &["io", "illegal-byte-sequence", "pipe"]
+            .iter()
+            .map(|s| {
+                let mut b = Vec::new();
+                push_str(&mut b, s);
+                b
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let ty_stream_u8 = vec![0x66, 0x01, 0x7d]; // stream<u8> (0x7d = u8)
+    let ty_res_cli = vec![0x6a, 0x00, 0x01, 0x00]; // result<_, ty 0>
+    let ty_fut_cli = vec![0x65, 0x01, 0x02]; // future<ty 2>
+    // Instance type decls for stdout@0.3.0:
+    //  local ty 0: alias outer 1 ty 1 (stream<u8>)
+    //  local ty 1: alias outer 1 ty 3 (future<result<_, error-code>>)
+    //  local ty 2: func(contents: ty 0) -> ty 1
+    //  export "write-via-stream" (func (type 2))
+    let mut inst_decls = Vec::new();
+    inst_decls.push(vec![0x02, 0x03, 0x02, 0x01, 0x01]); // alias outer 1 ty 1
+    inst_decls.push(vec![0x02, 0x03, 0x02, 0x01, 0x03]); // alias outer 1 ty 3
+    let mut d_fn = vec![0x01, 0x40, 0x01]; // Type(Func(sync, 1 param))
+    push_str(&mut d_fn, "contents");
+    d_fn.extend_from_slice(&[0x00, 0x00, 0x01]); // param ty 0, result ty 1
+    inst_decls.push(d_fn);
+    let mut d_exp = vec![0x04, 0x00]; // Export(plain name)
+    push_str(&mut d_exp, "write-via-stream");
+    d_exp.extend_from_slice(&[0x01, 0x02]); // Func(ty 2)
+    inst_decls.push(d_exp);
+    let mut ty_stdout_inst = vec![0x42];
+    ty_stdout_inst.extend_from_slice(&encode_vec(&inst_decls));
+    let ty_res_unit = vec![0x6a, 0x00, 0x00];
+    let ty_run_async = vec![0x43, 0x00, 0x00, 0x05]; // async func() -> ty 5
+    push_sec(
+        &mut comp,
+        7,
+        &encode_vec(&[
+            ty_enum,
+            ty_stream_u8,
+            ty_res_cli,
+            ty_fut_cli,
+            ty_stdout_inst,
+            ty_res_unit,
+            ty_run_async,
+        ]),
+    );
+
+    // Import inst 0: wasi:cli/stdout@0.3.0 (ty 4)
+    let mut imp_out = vec![0x00];
+    push_str(&mut imp_out, WASI_P3_CLI_STDOUT);
+    imp_out.extend_from_slice(&[0x05, 0x04]);
+    push_sec(&mut comp, 10, &encode_vec(&[imp_out]));
+
+    // Alias comp func 0 = inst 0 "write-via-stream"
+    let mut a_write = vec![0x01, 0x00, 0x00];
+    push_str(&mut a_write, "write-via-stream");
+    push_sec(&mut comp, 6, &encode_vec(&[a_write]));
+
+    // Core modules 0 = m_mem, 1 = m_app
+    push_sec(&mut comp, 1, &m_mem);
+    push_sec(&mut comp, 1, &m_app);
+
+    // Core instance 0 = instantiate mod 0 ()
+    push_sec(&mut comp, 2, &encode_vec(&[vec![0x00, 0x00, 0x00]]));
+
+    // Core aliases: mem 0 = "memory", core func 0 = "cabi_realloc"
+    let mut a_mem = vec![0x00, 0x02, 0x01, 0x00];
+    push_str(&mut a_mem, "memory");
+    let mut a_realloc = vec![0x00, 0x00, 0x01, 0x00];
+    push_str(&mut a_realloc, "cabi_realloc");
+    push_sec(&mut comp, 6, &encode_vec(&[a_mem, a_realloc]));
+
+    // Canons:
+    // core func 1: lower comp func 0 (write-via-stream)
+    // core func 2: stream.new ty 1
+    // core func 3: stream.write ty 1 (memory 0)
+    // core func 4: stream.drop-writable ty 1
+    // core func 5: future.read ty 3 (memory 0)
+    // core func 6: future.drop-readable ty 3
+    // core func 7: task.return ty 5
+    push_sec(
+        &mut comp,
+        8,
+        &encode_vec(&[
+            vec![0x01, 0x00, 0x00, 0x00],       // lower func 0
+            vec![0x0e, 0x01],                   // stream.new ty 1
+            vec![0x10, 0x01, 0x01, 0x03, 0x00], // stream.write ty 1 (mem 0)
+            vec![0x14, 0x01],                   // stream.drop-writable ty 1
+            vec![0x16, 0x03, 0x01, 0x03, 0x00], // future.read ty 3 (mem 0)
+            vec![0x1a, 0x03],                   // future.drop-readable ty 3
+            vec![0x09, 0x00, 0x05, 0x00],       // task.return ty 5 (0 opts)
+        ]),
+    );
+
+    // Core instance 1 = env bag, Core instance 2 = instantiate mod 1 (env => ci 1)
+    let mut bag_items = Vec::new();
+    {
+        let mut it = Vec::new();
+        push_str(&mut it, "memory");
+        it.extend_from_slice(&[0x02, 0x00]);
+        bag_items.push(it);
+    }
+    for &(name, idx) in &[
+        ("stdout_write", 1u32),
+        ("s_new", 2),
+        ("s_write", 3),
+        ("s_drop_w", 4),
+        ("f_read", 5),
+        ("f_drop_r", 6),
+        ("task_ret", 7),
+    ] {
+        let mut it = Vec::new();
+        push_str(&mut it, name);
+        it.push(0x00);
+        push_u32(&mut it, idx);
+        bag_items.push(it);
+    }
+    let mut ci1 = vec![0x01];
+    ci1.extend_from_slice(&encode_vec(&bag_items));
+    let mut ci2 = vec![0x00, 0x01, 0x01];
+    push_str(&mut ci2, "env");
+    ci2.extend_from_slice(&[0x12, 0x01]);
+    push_sec(&mut comp, 2, &encode_vec(&[ci1, ci2]));
+
+    // Core alias core func 8 = ci 2 "run"
+    let mut a_run = vec![0x00, 0x00, 0x01, 0x02];
+    push_str(&mut a_run, "run");
+    push_sec(&mut comp, 6, &encode_vec(&[a_run]));
+
+    // Lift core func 8 with [memory 0, realloc 0, async] as ty 6 -> comp func 1
+    push_sec(
+        &mut comp,
+        8,
+        &encode_vec(&[vec![
+            0x00, 0x00, 0x08, 0x03, 0x03, 0x00, 0x04, 0x00, 0x06, 0x06,
+        ]]),
+    );
+
+    // Component instance 1 = { run: comp func 1 }
+    let mut exp_item = vec![0x00];
+    push_str(&mut exp_item, "run");
+    exp_item.extend_from_slice(&[0x01, 0x01]);
+    let mut inst1 = vec![0x01];
+    inst1.extend_from_slice(&encode_vec(&[exp_item]));
+    push_sec(&mut comp, 5, &encode_vec(&[inst1]));
+
+    // Component export `wasi:cli/run@0.3.0` => inst 1
+    let mut ce = vec![0x00];
+    push_str(&mut ce, WASI_P3_CLI_RUN);
+    ce.extend_from_slice(&[0x05, 0x01, 0x00]);
+    push_sec(&mut comp, 11, &encode_vec(&[ce]));
+
+    comp
+}
+
 // -----------------------------------------------------------------------------
 // C Compiler & Library Location Helpers
 // -----------------------------------------------------------------------------
@@ -648,10 +940,11 @@ static uint8_t *read_file_all(const char *path, size_t *out_len) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 5);
     const char *core_path = argv[1];
     const char *p1_path = argv[2];
     const char *p2_path = argv[3];
+    const char *p3_path = argv[4];
 
     /* 0. Version & NULL safety checks */
     const char *ver = wtime_version();
@@ -664,6 +957,8 @@ int main(int argc, char **argv) {
     assert(cfg != NULL);
     wtime_config_consume_fuel(cfg, true);
     wtime_config_epoch_interruption(cfg, true);
+    wtime_config_cont_stack_size(cfg, 256 * 1024);
+    wtime_config_async_stack_size(cfg, 1024 * 1024);
 
     wtime_error_t *err = NULL;
     wtime_engine_t *engine = wtime_engine_new(cfg, &err);
@@ -747,6 +1042,84 @@ int main(int argc, char **argv) {
     assert(strstr(wtime_error_message(err), "no_such_export") != NULL);
     wtime_error_delete(err);
     err = NULL;
+
+    /* 1b. StoreSnapshot capture -> serialize -> deserialize -> restore into fresh store */
+    wtime_snapshot_t *snap = wtime_store_capture_snapshot(store, &err);
+    assert(err == NULL && snap != NULL);
+    (void)wtime_snapshot_heap_bytes(snap);
+
+    wtime_bytes_t snap_bytes = { NULL, 0 };
+    err = wtime_snapshot_to_bytes(snap, &snap_bytes);
+    assert(err == NULL && snap_bytes.data != NULL && snap_bytes.len > 0);
+    wtime_snapshot_delete(snap);
+
+    wtime_snapshot_t *snap2 = wtime_snapshot_from_bytes(snap_bytes.data, snap_bytes.len, &err);
+    assert(err == NULL && snap2 != NULL);
+    wtime_bytes_delete(&snap_bytes);
+
+    wtime_store_t *restored_store = wtime_store_new(engine, &err);
+    assert(err == NULL && restored_store != NULL);
+    err = wtime_store_set_fuel(restored_store, 10000);
+    assert(err == NULL);
+    wtime_instance_t *restored_inst = wtime_instance_new(restored_store, mod, &err);
+    assert(err == NULL && restored_inst != NULL);
+    err = wtime_store_restore_snapshot(restored_store, snap2);
+    assert(err == NULL);
+    wtime_snapshot_delete(snap2);
+
+    uint8_t restored_mem[6] = { 0 };
+    err = wtime_instance_memory_read(restored_store, restored_inst, "memory", 128, restored_mem, sizeof(restored_mem));
+    assert(err == NULL);
+    assert(memcmp(payload, restored_mem, sizeof(payload)) == 0);
+
+    int32_t restored_sum = 0;
+    err = wtime_instance_call_i32_i32_to_i32(restored_store, restored_inst, "add", 20, 22, &restored_sum);
+    assert(err == NULL && restored_sum == 42);
+
+    wtime_instance_delete(restored_inst);
+    wtime_store_delete(restored_store);
+
+    /* 1c. Core module .cwasm serialize -> deserialize into a compiler-disabled engine */
+    wtime_bytes_t mod_cwasm = { NULL, 0 };
+    err = wtime_module_serialize(mod, &mod_cwasm);
+    assert(err == NULL && mod_cwasm.data != NULL && mod_cwasm.len > 0);
+
+    wtime_config_t *load_cfg = wtime_config_new();
+    assert(load_cfg != NULL);
+    wtime_config_consume_fuel(load_cfg, true);
+    wtime_config_epoch_interruption(load_cfg, true);
+    wtime_config_enable_compiler(load_cfg, false);
+    wtime_engine_t *load_engine = wtime_engine_new(load_cfg, &err);
+    assert(err == NULL && load_engine != NULL);
+
+    /* Compiler-disabled engine must reject compiling raw .wasm */
+    size_t raw_core_len = 0;
+    uint8_t *raw_core_bytes = read_file_all(core_path, &raw_core_len);
+    wtime_module_t *rejected_mod = wtime_module_new(load_engine, raw_core_bytes, raw_core_len, &err);
+    assert(rejected_mod == NULL && err != NULL);
+    wtime_error_delete(err);
+    err = NULL;
+    free(raw_core_bytes);
+
+    wtime_module_t *deser_mod = wtime_module_deserialize(load_engine, mod_cwasm.data, mod_cwasm.len, &err);
+    assert(err == NULL && deser_mod != NULL);
+    wtime_bytes_delete(&mod_cwasm);
+
+    wtime_store_t *load_store = wtime_store_new(load_engine, &err);
+    assert(err == NULL && load_store != NULL);
+    err = wtime_store_set_fuel(load_store, 10000);
+    assert(err == NULL);
+    wtime_instance_t *load_inst = wtime_instance_new(load_store, deser_mod, &err);
+    assert(err == NULL && load_inst != NULL);
+    int32_t load_sum = 0;
+    err = wtime_instance_call_i32_i32_to_i32(load_store, load_inst, "add", 100, 23, &load_sum);
+    assert(err == NULL && load_sum == 123);
+
+    wtime_instance_delete(load_inst);
+    wtime_store_delete(load_store);
+    wtime_module_delete(deser_mod);
+    wtime_engine_delete(load_engine);
+    wtime_config_delete(load_cfg);
 
     wtime_instance_delete(inst);
     wtime_store_delete(store);
@@ -857,6 +1230,59 @@ int main(int argc, char **argv) {
     wtime_engine_delete(metered_engine);
     wtime_config_delete(metered_cfg);
 
+    /* 5. Component .cwasm serialize/deserialize + WASI Preview 3 async command + net/epoch config */
+    wtime_config_t *p3_eng_cfg = wtime_config_new();
+    assert(p3_eng_cfg != NULL);
+    wtime_config_epoch_interruption(p3_eng_cfg, true);
+    wtime_engine_t *p3_engine = wtime_engine_new(p3_eng_cfg, &err);
+    assert(err == NULL && p3_engine != NULL);
+
+    size_t p3_len = 0;
+    uint8_t *p3_bytes = read_file_all(p3_path, &p3_len);
+    wtime_component_t *p3_comp = wtime_component_new(p3_engine, p3_bytes, p3_len, &err);
+    assert(err == NULL && p3_comp != NULL);
+    free(p3_bytes);
+
+    wtime_bytes_t p3_cwasm = { NULL, 0 };
+    err = wtime_component_serialize(p3_comp, &p3_cwasm);
+    assert(err == NULL && p3_cwasm.data != NULL && p3_cwasm.len > 0);
+    wtime_component_delete(p3_comp);
+
+    wtime_config_t *p3_load_cfg = wtime_config_new();
+    assert(p3_load_cfg != NULL);
+    wtime_config_epoch_interruption(p3_load_cfg, true);
+    wtime_config_enable_compiler(p3_load_cfg, false);
+    wtime_engine_t *p3_load_engine = wtime_engine_new(p3_load_cfg, &err);
+    assert(err == NULL && p3_load_engine != NULL);
+
+    wtime_component_t *p3_deser = wtime_component_deserialize(p3_load_engine, p3_cwasm.data, p3_cwasm.len, &err);
+    assert(err == NULL && p3_deser != NULL);
+    wtime_bytes_delete(&p3_cwasm);
+
+    wtime_wasi_config_t *p3_wasi = wtime_wasi_config_new();
+    assert(p3_wasi != NULL);
+    wtime_wasi_config_allow_loopback(p3_wasi, true);
+    wtime_wasi_config_allow_all_hosts(p3_wasi, false);
+    wtime_wasi_config_set_epoch_deadline(p3_wasi, 100);
+
+    wtime_wasi_result_t p3_res;
+    err = wtime_run_wasi_p3_command(p3_load_engine, p3_deser, p3_wasi, &p3_res);
+    if (err != NULL) {
+        fprintf(stderr, "wtime_run_wasi_p3_command failed: %s\n", wtime_error_message(err));
+    }
+    assert(err == NULL);
+    assert(p3_res.exit_code == 0);
+    assert(p3_res.stdout_bytes.len == strlen("hello-from-wasi-p3\n"));
+    assert(memcmp(p3_res.stdout_bytes.data, "hello-from-wasi-p3\n", p3_res.stdout_bytes.len) == 0);
+    wtime_wasi_result_delete(&p3_res);
+
+    wtime_wasi_config_delete(p3_wasi);
+    wtime_component_delete(p3_deser);
+    wtime_engine_delete(p3_load_engine);
+    wtime_config_delete(p3_load_cfg);
+    wtime_engine_delete(p3_engine);
+    wtime_config_delete(p3_eng_cfg);
+
     printf("C_API_SMOKE_OK:%s\n", ver);
     return 0;
 }
@@ -880,6 +1306,7 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
     let core_wasm = tmp.path().join("core_math.wasm");
     let p1_wasm = tmp.path().join("wasi_p1_hello.wasm");
     let p2_wasm = tmp.path().join("wasi_p2_hello.wasm");
+    let p3_wasm = tmp.path().join("wasi_p3_hello.wasm");
     fs::write(&core_wasm, build_core_math_wasm()).expect("write core_math.wasm");
     fs::write(
         &p1_wasm,
@@ -891,6 +1318,11 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
         build_wasi_p2_hello_component("hello-from-wasi-p2\n"),
     )
     .expect("write wasi_p2_hello.wasm");
+    fs::write(
+        &p3_wasm,
+        build_wasi_p3_hello_component("hello-from-wasi-p3\n"),
+    )
+    .expect("write wasi_p3_hello.wasm");
 
     let c_src = tmp.path().join("smoke.c");
     let c_bin = tmp
@@ -955,7 +1387,10 @@ fn c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2() {
     }
 
     let mut run = Command::new(&c_bin);
-    run.arg(&core_wasm).arg(&p1_wasm).arg(&p2_wasm);
+    run.arg(&core_wasm)
+        .arg(&p1_wasm)
+        .arg(&p2_wasm)
+        .arg(&p3_wasm);
     #[cfg(target_os = "linux")]
     run.env("LD_LIBRARY_PATH", lib_dir);
     #[cfg(target_os = "macos")]
