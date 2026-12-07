@@ -1038,10 +1038,12 @@ pub struct RegisteredCodeRange {
 unsafe impl Send for RegisteredCodeRange {}
 unsafe impl Sync for RegisteredCodeRange {}
 
-/// Reusable `PROT_NONE`, zero-scrubbed anonymous linear memory virtual reservation.
+/// Reusable anonymous linear memory virtual reservation (with optional zeroed resident RW prefix).
 pub(crate) struct PooledMemoryReservation {
     pub(crate) base: *mut u8,
     pub(crate) reserve_bytes: usize,
+    /// Leading prefix `[0..resident_rw_bytes)` already mapped `PROT_READ | PROT_WRITE` and zeroed.
+    pub(crate) resident_rw_bytes: usize,
 }
 
 // SAFETY: Owns an exclusive, scrubbed `PROT_NONE` anonymous mapping with no live aliases.
@@ -1070,6 +1072,7 @@ pub(crate) struct EnginePool {
     pub(crate) max_tables: usize,
     pub(crate) max_stacks: usize,
     pub(crate) max_unused_warm_slots: usize,
+    pub(crate) memory_keep_resident: usize,
     pub(crate) async_stack_keep_resident: usize,
     pub(crate) active_stores: AtomicUsize,
     pub(crate) active_instances: AtomicUsize,
@@ -1094,6 +1097,7 @@ impl EnginePool {
             max_tables: p.total_tables as usize,
             max_stacks,
             max_unused_warm_slots: p.max_unused_warm_slots as usize,
+            memory_keep_resident: p.memory_keep_resident,
             async_stack_keep_resident: p.async_stack_keep_resident,
             active_stores: AtomicUsize::new(0),
             active_instances: AtomicUsize::new(0),
@@ -1217,7 +1221,11 @@ pub(crate) struct EngineInner {
     pub(crate) types: RwLock<CanonicalTypeRegistry>,
     /// Lock-free-to-read per-Store snapshot of `CanonicalTypeRegistry::infos` updated on type writes.
     pub(crate) types_snapshot: RwLock<Arc<[CanonTypeInfo]>>,
+    pub(crate) published_types_len: AtomicUsize,
     pub(crate) types_version: AtomicU64,
+    /// Lock-free cache of canonical type IDs for common all-`i32` signatures
+    /// (`n_params in 0..=4`, `n_results in 0..=1`, indexed by `n_params * 2 + n_results`).
+    pub(crate) common_i32_func_cids: [std::sync::OnceLock<u32>; 10],
     /// Cross-Store pooling state (`None` for OnDemand).
     pub(crate) pool: Option<Arc<EnginePool>>,
     /// Opt-in x86-64 Linux hardware Memory Protection Key pool (`None` when disabled/unsupported).
@@ -1238,16 +1246,22 @@ pub(crate) struct EngineInner {
 
 impl EngineInner {
     pub(crate) fn publish_types_snapshot(&self, reg: &CanonicalTypeRegistry) {
+        let len = reg.len();
+        if self.published_types_len.load(Ordering::Acquire) == len {
+            return;
+        }
         let mut published = self
             .types_snapshot
             .write()
             .unwrap_or_else(|e| e.into_inner());
         // Registry entries are append-only. Reusing an existing signature
         // does not invalidate Stores or require cloning their descriptors.
-        if published.len() == reg.len() {
+        if published.len() == len {
+            self.published_types_len.store(len, Ordering::Release);
             return;
         }
         *published = Arc::from(reg.infos.as_slice());
+        self.published_types_len.store(len, Ordering::Release);
         self.types_version.fetch_add(1, Ordering::Release);
     }
 }
@@ -1360,7 +1374,9 @@ impl Engine {
                 x64_fn_limits,
                 types: RwLock::new(CanonicalTypeRegistry::new()),
                 types_snapshot: RwLock::new(Arc::from([])),
+                published_types_len: AtomicUsize::new(0),
                 types_version: AtomicU64::new(0),
+                common_i32_func_cids: std::array::from_fn(|_| std::sync::OnceLock::new()),
                 pool,
                 mpk_pool,
                 epoch: AtomicU64::new(0),
@@ -1896,6 +1912,22 @@ impl PoolMemoryPermit {
 
     pub(crate) fn push_warm(&self, slot: PooledMemoryReservation) {
         self.pool.push_warm_memory(slot);
+    }
+
+    pub(crate) fn memory_keep_resident(&self) -> usize {
+        self.pool.memory_keep_resident
+    }
+
+    pub(crate) fn has_warm_room(&self) -> bool {
+        if self.pool.max_unused_warm_slots == 0 {
+            return false;
+        }
+        let free = self
+            .pool
+            .free_memories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        free.len() < self.pool.max_unused_warm_slots
     }
 }
 

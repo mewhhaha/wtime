@@ -24,7 +24,7 @@ use wtime_aot_host::{
     detect_precompiled_kind,
 };
 use wtime_component::linker::semver_interfaces_compatible;
-use wtime_component::{DecodedSection, Sort};
+use wtime_component::{ComponentComposer, DecodedSection, Sort};
 use wtime_component_host::{
     AsyncComponentRuntime, BinaryKind, ComponentError, DirPerms, FilePerms, HttpRequestMetrics,
     HttpRequestMetricsCallback, HttpServerConfig, NativeComponent, NativeComponentLinker,
@@ -51,9 +51,16 @@ struct DirMount {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct PlugSpec {
+    import_override: Option<String>,
+    path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
     mounts: Vec<DirMount>,
     envs: Vec<(String, String)>,
+    plugs: Vec<PlugSpec>,
     spectre: bool,
     fuel: Option<u64>,
     epoch_ms: Option<u64>,
@@ -74,6 +81,7 @@ struct ServeOptions {
     tls_key: Option<PathBuf>,
     mounts: Vec<DirMount>,
     envs: Vec<(String, String)>,
+    plugs: Vec<PlugSpec>,
     spectre: bool,
     pooling: bool,
     pooling_max_instances: Option<u32>,
@@ -91,6 +99,7 @@ struct ServeOptions {
 
 #[derive(Debug, PartialEq, Eq)]
 struct CompileOptions {
+    plugs: Vec<PlugSpec>,
     spectre: bool,
     fuel: bool,
     epoch: bool,
@@ -99,10 +108,18 @@ struct CompileOptions {
     output: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ComposeOptions {
+    plugs: Vec<PlugSpec>,
+    input: PathBuf,
+    output: PathBuf,
+}
+
 enum ParseAction {
     Run(CliOptions),
     Serve(ServeOptions),
     Compile(CompileOptions),
+    Compose(ComposeOptions),
     Help,
     Version,
 }
@@ -112,6 +129,7 @@ Usage:
   wtime-run [OPTIONS] <module.wasm|artifact.cwasm> [-- args...]
   wtime-run serve [SERVE OPTIONS] <component.wasm|component.cwasm>
   wtime-run compile [COMPILE OPTIONS] <input.wasm> -o <output.cwasm>
+  wtime-run compose [COMPOSE OPTIONS] <socket.wasm> -o <output.wasm>
 
 Run a WebAssembly binary natively via wtime-aot-host with an OS handle-relative
 confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS,
@@ -126,6 +144,7 @@ Options:
   --dir HOST[::GUEST]     Preopen HOST directory read/write at GUEST (default: HOST)
   --ro-dir HOST[::GUEST]  Preopen HOST directory read-only at GUEST (default: HOST)
   --env K=V               Expose environment variable K=V to the guest
+  --plug [IMPORT=]PATH    Plug a dependency component into a socket component (repeatable)
   --spectre               Enable Spectre v1 bounds-clamping and speculation barriers
   --fuel N                Enable Store fuel and supply N fuel units
   --epoch-ms N            Interrupt guest execution after N milliseconds via epoch deadline
@@ -141,6 +160,7 @@ Options:
 Serve Options (`wtime-run serve`):
   --addr HOST:PORT            Bind HTTP/HTTPS listener address (default: 127.0.0.1:8080)
   --workers N                 Number of worker threads (default: 1; 0 = auto-detect CPUs)
+  --plug [IMPORT=]PATH        Plug a dependency component into the handler component (repeatable)
   --pooling                   Enable warm virtual-memory pooling allocator on Engine
   --pooling-max-instances N   Enable pooling and cap pooled instances/memories/stacks to N
   --fuel N                    Per-request Wasm fuel budget
@@ -158,10 +178,15 @@ Serve Options (`wtime-run serve`):
 
 Compile Options (`wtime-run compile`):
   -o, --output PATH           Output path for the serialized `.cwasm` native artifact (required)
+  --plug [IMPORT=]PATH        Plug a dependency component before AOT compilation (repeatable)
   --fuel                      Compile with fuel metering enabled (`Config::consume_fuel(true)`)
   --epoch, --epoch-ms [N]     Compile with epoch interruption enabled (`Config::epoch_interruption`)
   --spectre                   Compile with Spectre v1 bounds-clamping and speculation barriers
   --cache-dir DIR             Hardened on-disk AOT artifact cache directory
+
+Compose Options (`wtime-run compose`):
+  -o, --output PATH           Output path for the composed Component Model `.wasm` (required)
+  --plug [IMPORT=]PATH        Plug a dependency component into `<socket.wasm>` (repeatable)
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -275,6 +300,89 @@ fn parse_env(spec: &str) -> Result<(String, String), String> {
     Ok((k.to_owned(), v.to_owned()))
 }
 
+fn parse_plug_os(spec: &OsStr) -> Result<PlugSpec, String> {
+    if spec.is_empty() {
+        return Err("empty value for --plug".to_owned());
+    }
+    if Path::new(spec).exists() {
+        return Ok(PlugSpec {
+            import_override: None,
+            path: PathBuf::from(spec),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = spec.as_bytes();
+        if let Some(pos) = bytes.iter().position(|&b| b == b'=') {
+            let imp_bytes = &bytes[..pos];
+            let path_bytes = &bytes[pos + 1..];
+            if imp_bytes.is_empty() {
+                return Err(format!(
+                    "empty import name in --plug `{}`",
+                    spec.to_string_lossy()
+                ));
+            }
+            if path_bytes.is_empty() {
+                return Err(format!(
+                    "empty component path in --plug `{}`",
+                    spec.to_string_lossy()
+                ));
+            }
+            let imp = std::str::from_utf8(imp_bytes).map_err(|_| {
+                format!(
+                    "import name in --plug `{}` must be valid UTF-8",
+                    spec.to_string_lossy()
+                )
+            })?;
+            return Ok(PlugSpec {
+                import_override: Some(imp.to_owned()),
+                path: PathBuf::from(OsStr::from_bytes(path_bytes)),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(s) = spec.to_str()
+            && let Some((imp, path)) = s.split_once('=')
+        {
+            if imp.is_empty() {
+                return Err(format!("empty import name in --plug `{s}`"));
+            }
+            if path.is_empty() {
+                return Err(format!("empty component path in --plug `{s}`"));
+            }
+            return Ok(PlugSpec {
+                import_override: Some(imp.to_owned()),
+                path: PathBuf::from(path),
+            });
+        }
+    }
+    Ok(PlugSpec {
+        import_override: None,
+        path: PathBuf::from(spec),
+    })
+}
+
+fn parse_separated_plug_flag<I>(iter: &mut I) -> Result<PlugSpec, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let val = iter
+        .next()
+        .ok_or_else(|| "missing value for --plug".to_owned())?;
+    if val.is_empty() {
+        return Err("empty value for --plug".to_owned());
+    }
+    if is_option_arg(&val) {
+        let shown = val.to_string_lossy();
+        return Err(format!(
+            "missing value for --plug (got option `{shown}`; use `--plug={shown}` for a dash-prefixed path)"
+        ));
+    }
+    parse_plug_os(&val)
+}
+
 fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
     raw.parse::<u64>()
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
@@ -341,6 +449,7 @@ where
     let mut tls_key: Option<PathBuf> = None;
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
+    let mut plugs = Vec::new();
     let mut spectre = false;
     let mut pooling = false;
     let mut pooling_max_instances: Option<u32> = None;
@@ -538,6 +647,14 @@ where
             envs.push(parse_env(&val_str)?);
             continue;
         }
+        if arg == OsStr::new("--plug") {
+            plugs.push(parse_separated_plug_flag(&mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--plug=") {
+            plugs.push(parse_plug_os(val)?);
+            continue;
+        }
         if arg == OsStr::new("--cache-dir") {
             cache_dir = Some(parse_separated_path_flag("--cache-dir", &mut iter)?);
             continue;
@@ -580,6 +697,7 @@ where
         tls_key,
         mounts,
         envs,
+        plugs,
         spectre,
         pooling,
         pooling_max_instances,
@@ -601,6 +719,7 @@ where
     I: Iterator<Item = OsString>,
 {
     let mut iter = iter.peekable();
+    let mut plugs = Vec::new();
     let mut spectre = false;
     let mut fuel = false;
     let mut epoch = false;
@@ -617,6 +736,14 @@ where
         }
         if arg == OsStr::new("--spectre") {
             spectre = true;
+            continue;
+        }
+        if arg == OsStr::new("--plug") {
+            plugs.push(parse_separated_plug_flag(&mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--plug=") {
+            plugs.push(parse_plug_os(val)?);
             continue;
         }
         if arg == OsStr::new("--fuel") {
@@ -713,10 +840,86 @@ where
     };
 
     Ok(ParseAction::Compile(CompileOptions {
+        plugs,
         spectre,
         fuel,
         epoch,
         cache_dir,
+        input,
+        output,
+    }))
+}
+
+fn parse_compose_args<I>(mut iter: I) -> Result<ParseAction, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut plugs = Vec::new();
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == OsStr::new("-h") || arg == OsStr::new("--help") {
+            return Ok(ParseAction::Help);
+        }
+        if arg == OsStr::new("-V") || arg == OsStr::new("--version") {
+            return Ok(ParseAction::Version);
+        }
+        if arg == OsStr::new("--plug") {
+            plugs.push(parse_separated_plug_flag(&mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--plug=") {
+            plugs.push(parse_plug_os(val)?);
+            continue;
+        }
+        if arg == OsStr::new("-o") || arg == OsStr::new("--output") {
+            let flag = if arg == OsStr::new("-o") {
+                "-o"
+            } else {
+                "--output"
+            };
+            output = Some(parse_separated_path_flag(flag, &mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "-o=") {
+            if val.is_empty() {
+                return Err("empty value for -o".to_owned());
+            }
+            output = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--output=") {
+            if val.is_empty() {
+                return Err("empty value for --output".to_owned());
+            }
+            output = Some(PathBuf::from(val));
+            continue;
+        }
+        if is_option_arg(&arg) {
+            return Err(format!(
+                "unknown compose option `{}`",
+                arg.to_string_lossy()
+            ));
+        }
+        if input.is_some() {
+            return Err(format!(
+                "unexpected extra argument `{}` for compose",
+                arg.to_string_lossy()
+            ));
+        }
+        input = Some(PathBuf::from(arg));
+    }
+
+    let Some(input) = input else {
+        return Err("missing <socket.wasm> argument for compose".to_owned());
+    };
+    let Some(output) = output else {
+        return Err("missing required `-o <output.wasm>` option for compose".to_owned());
+    };
+
+    Ok(ParseAction::Compose(ComposeOptions {
+        plugs,
         input,
         output,
     }))
@@ -736,9 +939,14 @@ where
         let _ = iter.next();
         return parse_compile_args(iter);
     }
+    if iter.peek().is_some_and(|a| a == OsStr::new("compose")) {
+        let _ = iter.next();
+        return parse_compose_args(iter);
+    }
 
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
+    let mut plugs = Vec::new();
     let mut spectre = false;
     let mut fuel = None;
     let mut epoch_ms = None;
@@ -836,6 +1044,14 @@ where
             envs.push(parse_env(&val_str)?);
             continue;
         }
+        if arg == OsStr::new("--plug") {
+            plugs.push(parse_separated_plug_flag(&mut iter)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--plug=") {
+            plugs.push(parse_plug_os(val)?);
+            continue;
+        }
         if arg == OsStr::new("--fuel") {
             let val = iter
                 .next()
@@ -903,6 +1119,7 @@ where
     Ok(ParseAction::Run(CliOptions {
         mounts,
         envs,
+        plugs,
         spectre,
         fuel,
         epoch_ms,
@@ -1333,6 +1550,105 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn compose_socket_with_plugs(
+    socket_path: &Path,
+    socket_bytes: Vec<u8>,
+    plugs: &[PlugSpec],
+) -> Result<Vec<u8>, String> {
+    if plugs.is_empty() {
+        return Ok(socket_bytes);
+    }
+    let mut composer = ComponentComposer::new();
+    composer
+        .add_component("socket", socket_bytes)
+        .map_err(|e| {
+            format!(
+                "failed to load socket `{}` for composition: {e}",
+                socket_path.display()
+            )
+        })?;
+    let mut consumers = vec!["socket".to_owned()];
+
+    for (idx, plug) in plugs.iter().enumerate() {
+        let plug_bytes = fs::read(&plug.path)
+            .map_err(|e| format!("failed to read --plug `{}`: {e}", plug.path.display()))?;
+        if detect_binary_kind(&plug_bytes) != Some(BinaryKind::Component) {
+            return Err(format!(
+                "--plug `{}` is not a WebAssembly Component Model binary",
+                plug.path.display()
+            ));
+        }
+        let plug_name = format!("plug-{idx}");
+        composer
+            .add_component(plug_name.clone(), plug_bytes)
+            .map_err(|e| format!("invalid --plug `{}`: {e}", plug.path.display()))?;
+
+        if let Some(ref imp_name) = plug.import_override {
+            let mut wired = false;
+            let mut last_err = None;
+            for consumer in &consumers {
+                match composer.wire(consumer, imp_name, &plug_name, imp_name) {
+                    Ok(_) => {
+                        wired = true;
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            if !wired {
+                let detail = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no consumer imports this interface".to_owned());
+                return Err(format!(
+                    "--plug `{imp_name}={}` could not be wired: {detail}",
+                    plug.path.display()
+                ));
+            }
+        } else {
+            let mut matched = 0usize;
+            for consumer in &consumers {
+                matched += composer
+                    .plug(consumer, &plug_name)
+                    .map_err(|e| format!("failed to plug `{}`: {e}", plug.path.display()))?;
+            }
+            if matched == 0 {
+                return Err(format!(
+                    "--plug `{}` did not match any unsatisfied import",
+                    plug.path.display()
+                ));
+            }
+        }
+        consumers.push(plug_name);
+    }
+
+    composer
+        .compose_bytes()
+        .map_err(|e| format!("component composition failed: {e}"))
+}
+
+fn compose_cli(opts: ComposeOptions) -> Result<(), String> {
+    let socket_bytes = fs::read(&opts.input)
+        .map_err(|e| format!("failed to read `{}`: {e}", opts.input.display()))?;
+    if detect_binary_kind(&socket_bytes) != Some(BinaryKind::Component) {
+        return Err(format!(
+            "`{}` is not a WebAssembly Component Model binary",
+            opts.input.display()
+        ));
+    }
+    let composed = if opts.plugs.is_empty() {
+        let mut composer = ComponentComposer::new();
+        composer
+            .add_component("socket", socket_bytes)
+            .map_err(|e| format!("failed to load `{}`: {e}", opts.input.display()))?;
+        composer
+            .compose_bytes()
+            .map_err(|e| format!("component composition failed: {e}"))?
+    } else {
+        compose_socket_with_plugs(&opts.input, socket_bytes, &opts.plugs)?
+    };
+    write_file_atomically(&opts.output, &composed)
+}
+
 fn compile_cli(opts: CompileOptions) -> Result<(), String> {
     let wasm_bytes = fs::read(&opts.input)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.input.display()))?;
@@ -1351,6 +1667,17 @@ fn compile_cli(opts: CompileOptions) -> Result<(), String> {
             opts.input.display()
         )
     })?;
+    if !opts.plugs.is_empty() && kind != BinaryKind::Component {
+        return Err(format!(
+            "--plug requires a WebAssembly Component Model binary, but `{}` is a Core WebAssembly module",
+            opts.input.display()
+        ));
+    }
+    let wasm_bytes = if kind == BinaryKind::Component && !opts.plugs.is_empty() {
+        compose_socket_with_plugs(&opts.input, wasm_bytes, &opts.plugs)?
+    } else {
+        wasm_bytes
+    };
 
     let mut config = Config::new();
     if opts.spectre {
@@ -1525,6 +1852,12 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
     let ctx = build_wasi_ctx(&opts)?;
 
     if let Some(kind) = precompiled_kind {
+        if !opts.plugs.is_empty() {
+            return Err(
+                "--plug cannot be combined with a precompiled `.cwasm` artifact; pass `--plug` to `wtime-run compile` or `wtime-run compose` first"
+                    .to_owned(),
+            );
+        }
         return match load_trusted_precompiled(&engine, kind, &wasm_bytes, &opts.module)? {
             LoadedPrecompiled::CoreModule(module) => {
                 execute_core_module(&engine, &module, ctx, &opts)
@@ -1537,11 +1870,22 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
 
     match binary_kind.expect("binary_kind present when not precompiled") {
         BinaryKind::CoreModule => {
+            if !opts.plugs.is_empty() {
+                return Err(format!(
+                    "--plug requires a WebAssembly Component Model binary, but `{}` is a Core WebAssembly module",
+                    opts.module.display()
+                ));
+            }
             let module = Module::new(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
             execute_core_module(&engine, &module, ctx, &opts)
         }
         BinaryKind::Component => {
+            let wasm_bytes = if !opts.plugs.is_empty() {
+                compose_socket_with_plugs(&opts.module, wasm_bytes, &opts.plugs)?
+            } else {
+                wasm_bytes
+            };
             let component = NativeComponent::from_binary(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
             execute_component_cli(&engine, &component, ctx, &opts)
@@ -1640,6 +1984,12 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
     let precompiled_kind = detect_precompiled_kind(&wasm_bytes);
     if let Some(kind) = precompiled_kind {
+        if !opts.plugs.is_empty() {
+            return Err(
+                "--plug cannot be combined with a precompiled `.cwasm` artifact; pass `--plug` to `wtime-run compile` or `wtime-run compose` first"
+                    .to_owned(),
+            );
+        }
         if kind != PrecompiledKind::Component {
             return Err(format!(
                 "`{}` is a precompiled Core WebAssembly module; `wtime-run serve` requires a WebAssembly Component Model binary or precompiled component",
@@ -1659,6 +2009,11 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
             opts.component.display()
         ));
     }
+    let wasm_bytes = if precompiled_kind.is_none() && !opts.plugs.is_empty() {
+        compose_socket_with_plugs(&opts.component, wasm_bytes, &opts.plugs)?
+    } else {
+        wasm_bytes
+    };
     let mut config = Config::new();
     if precompiled_kind.is_some() {
         config.enable_compiler(false);
@@ -1674,6 +2029,8 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     }
     if opts.pooling {
         let mut pool = PoolingAllocationConfig::new();
+        pool.async_stack_keep_resident(64 * 1024);
+        pool.linear_memory_keep_resident(256 * 1024);
         if let Some(max_inst) = opts.pooling_max_instances {
             pool.total_core_instances(max_inst);
             pool.total_memories(max_inst);
@@ -1682,6 +2039,7 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
             pool.total_gc_heaps(max_inst);
             pool.max_unused_warm_slots(max_inst.min(100));
         }
+        config.async_stack_size(2 * 1024 * 1024);
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     }
     if let Some(ref dir) = opts.cache_dir {
@@ -1829,6 +2187,13 @@ fn main() -> ExitCode {
             }
         },
         Ok(ParseAction::Compile(opts)) => match compile_cli(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("wtime-run: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(ParseAction::Compose(opts)) => match compose_cli(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("wtime-run: {msg}");
@@ -2130,6 +2495,48 @@ mod tests {
         assert_eq!(threads_opts.max_threads, Some(8));
         assert!(parse_args(s(&["--max-threads", "--spectre", "app.wasm"])).is_err());
         assert!(parse_args(s(&["--max-threads=", "app.wasm"])).is_err());
+
+        // --plug and `compose` subcommand parsing
+        let plug_run = parse_args(s(&[
+            "--plug",
+            "dep.wasm",
+            "--plug=demo:math/ops@0.1.0=math.wasm",
+            "app.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Run(plug_opts) = plug_run else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            plug_opts.plugs,
+            vec![
+                PlugSpec {
+                    import_override: None,
+                    path: PathBuf::from("dep.wasm"),
+                },
+                PlugSpec {
+                    import_override: Some("demo:math/ops@0.1.0".to_owned()),
+                    path: PathBuf::from("math.wasm"),
+                },
+            ]
+        );
+        let compose = parse_args(s(&[
+            "compose",
+            "--plug",
+            "backend.wasm",
+            "middleware.wasm",
+            "-o",
+            "out.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Compose(comp_opts) = compose else {
+            panic!("expected Compose");
+        };
+        assert_eq!(comp_opts.input, PathBuf::from("middleware.wasm"));
+        assert_eq!(comp_opts.output, PathBuf::from("out.wasm"));
+        assert_eq!(comp_opts.plugs.len(), 1);
+        assert!(parse_args(s(&["compose", "only-input.wasm"])).is_err());
+        assert!(parse_args(s(&["compose", "-o", "out.wasm"])).is_err());
     }
 
     #[test]
@@ -2261,6 +2668,7 @@ mod tests {
                 read_only: false,
             }],
             envs: Vec::new(),
+            plugs: Vec::new(),
             spectre: false,
             pooling: false,
             pooling_max_instances: None,
@@ -2292,6 +2700,7 @@ mod tests {
                 read_only: true,
             }],
             envs: Vec::new(),
+            plugs: Vec::new(),
             spectre: false,
             pooling: false,
             pooling_max_instances: None,
@@ -2320,6 +2729,7 @@ mod tests {
             component: PathBuf::from("unused.wasm"),
             mounts: Vec::new(),
             envs: Vec::new(),
+            plugs: Vec::new(),
             spectre: false,
             pooling: false,
             pooling_max_instances: None,
@@ -2357,6 +2767,7 @@ mod tests {
             component: missing.join("never_read.wasm"),
             mounts: Vec::new(),
             envs: Vec::new(),
+            plugs: Vec::new(),
             spectre: false,
             pooling: false,
             pooling_max_instances: None,

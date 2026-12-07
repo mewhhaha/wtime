@@ -196,6 +196,10 @@ pub(crate) struct ModuleInner {
     pub(crate) host_tramp_by_sig: HashMap<(Vec<u8>, Vec<u8>), usize>,
     /// Maps `(param_ty_codes, result_ty_codes)` -> index into `desc.export_tramp_table`.
     pub(crate) export_tramp_by_sig: HashMap<(Vec<u8>, Vec<u8>), usize>,
+    /// Cached `canon_id -> host_tramp_idx` lookup avoiding repeated signature vector allocations.
+    host_tramp_by_canon: std::sync::RwLock<HashMap<u32, Option<usize>>>,
+    /// Cached `canon_id -> export_tramp_idx` lookup avoiding repeated signature vector allocations.
+    export_tramp_by_canon: std::sync::RwLock<HashMap<u32, Option<usize>>>,
     /// Pre-materialized imports in exact Wasm declaration order.
     pub(crate) imports_cache: Vec<(String, String, ExternType)>,
 }
@@ -477,7 +481,9 @@ impl Module {
     /// }
     /// ```
     pub unsafe fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
-        unsafe { Self::from_so_bytes_with_source_sha_and_isa(engine, so_bytes, None, host_isa_mask()) }
+        unsafe {
+            Self::from_so_bytes_with_source_sha_and_isa(engine, so_bytes, None, host_isa_mask())
+        }
     }
 
     pub(crate) unsafe fn from_so_bytes_with_source_sha_and_isa(
@@ -672,6 +678,8 @@ impl Module {
             local_canon_table,
             host_tramp_by_sig,
             export_tramp_by_sig,
+            host_tramp_by_canon: std::sync::RwLock::new(HashMap::new()),
+            export_tramp_by_canon: std::sync::RwLock::new(HashMap::new()),
             imports_cache,
         });
         inner
@@ -1068,6 +1076,16 @@ impl Module {
 
     /// Finds the host trampoline code pointer matching a canonical `FuncType` in this module.
     pub(crate) fn host_tramp_for_func_type(&self, ft: &FuncType) -> Option<*const u8> {
+        let cid = ft.canon_id;
+        if let Some(&cached) = self
+            .inner
+            .host_tramp_by_canon
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cid)
+        {
+            return cached.map(|idx| self.host_tramp_ptr(idx));
+        }
         let (ps, rs) = ft.wasm_params_results();
         let ps_c: Vec<u8> = ps
             .iter()
@@ -1077,12 +1095,27 @@ impl Module {
             .iter()
             .map(|&v| ty_to_code(val_type_to_machine_ty(v)))
             .collect();
-        let &idx = self.inner.host_tramp_by_sig.get(&(ps_c, rs_c))?;
-        Some(self.host_tramp_ptr(idx))
+        let idx_opt = self.inner.host_tramp_by_sig.get(&(ps_c, rs_c)).copied();
+        self.inner
+            .host_tramp_by_canon
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cid, idx_opt);
+        idx_opt.map(|idx| self.host_tramp_ptr(idx))
     }
 
     /// Finds the export-entry trampoline matching a canonical `FuncType` in this module.
     pub(crate) fn export_tramp_for_func_type(&self, ft: &FuncType) -> Option<WtStoreExportTrampFn> {
+        let cid = ft.canon_id;
+        if let Some(&cached) = self
+            .inner
+            .export_tramp_by_canon
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cid)
+        {
+            return cached.map(|idx| self.export_tramp_fn(idx));
+        }
         let (ps, rs) = ft.wasm_params_results();
         let ps_c: Vec<u8> = ps
             .iter()
@@ -1092,8 +1125,13 @@ impl Module {
             .iter()
             .map(|&v| ty_to_code(val_type_to_machine_ty(v)))
             .collect();
-        let &idx = self.inner.export_tramp_by_sig.get(&(ps_c, rs_c))?;
-        Some(self.export_tramp_fn(idx))
+        let idx_opt = self.inner.export_tramp_by_sig.get(&(ps_c, rs_c)).copied();
+        self.inner
+            .export_tramp_by_canon
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cid, idx_opt);
+        idx_opt.map(|idx| self.export_tramp_fn(idx))
     }
 }
 
@@ -3262,9 +3300,8 @@ mod tests {
             .expect("native engine must load x86-64-v2 artifact");
         assert_eq!(loaded_v2.inner.required_isa, 0);
         let reserialized = loaded_v2.serialize().expect("re-serialize v2 module");
-        let (_, _, re_sha, re_isa) =
-            parse_serialized_envelope_slice(&engine_native, &reserialized)
-                .expect("parse re-serialized envelope");
+        let (_, _, re_sha, re_isa) = parse_serialized_envelope_slice(&engine_native, &reserialized)
+            .expect("parse re-serialized envelope");
         assert_eq!(re_sha, expected_sha);
         assert_eq!(re_isa, 0, "Module::serialize must preserve required_isa");
 

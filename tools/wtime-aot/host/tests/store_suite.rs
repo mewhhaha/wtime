@@ -1846,9 +1846,13 @@ fn generational_minor_gc_write_barriers_preserve_old_to_young_edges() {
                 (local.set $g (struct.new $node (ref.null $node) (i32.const 70)))
                 (local.set $h (struct.new $node (ref.null $node) (i32.const 80)))
                 (loop $lp
-                    (drop (struct.new $node (local.get $a) (local.get $i)))
+                    ;; Escape each transient node to `$churn_sink` so GC SROA/dead-alloc elimination
+                    ;; cannot fold the Minor GC pressure loop away, and link `$a..$h` so live GC
+                    ;; register roots stay allocated across safepoints.
+                    (global.set $churn_sink (struct.new $node (local.get $a) (local.get $i)))
                     (local.set $i (i32.add (local.get $i) (i32.const 1)))
                     (br_if $lp (i32.lt_u (local.get $i) (local.get $iters))))
+                (global.set $churn_sink (ref.null $node))
                 (i32.add
                     (i32.add
                         (i32.add (struct.get $node 1 (local.get $a)) (struct.get $node 1 (local.get $b)))
@@ -2281,6 +2285,7 @@ fn store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state() {
             (memory 1)
             (table $ftbl 2 funcref)
             (global $g_root (mut (ref null $closure)) (ref.null $closure))
+            (global $g_churn (mut (ref null $closure)) (ref.null $closure))
             (global $g_fn (mut (ref null $fn_i32)) (ref.null $fn_i32))
             (global $g_counter (mut i32) (i32.const 0))
 
@@ -2329,9 +2334,12 @@ fn store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state() {
                 ;; Write barrier on Old restored object -> Young fresh child!
                 (struct.set $closure 2 (local.get $head) (local.get $fresh))
                 (loop $lp
-                    (drop (struct.new $closure (ref.func $add_ten) (local.get $i) (ref.null $closure)))
+                    ;; Escape transient closure allocation to `$g_churn` so dead-alloc elimination
+                    ;; does not fold away the Minor GC pressure loop.
+                    (global.set $g_churn (struct.new $closure (ref.func $add_ten) (local.get $i) (ref.null $closure)))
                     (local.set $i (i32.add (local.get $i) (i32.const 1)))
                     (br_if $lp (i32.lt_u (local.get $i) (i32.const 12000))))
+                (global.set $g_churn (ref.null $closure))
                 (struct.get $closure 1 (ref.as_non_null (struct.get $closure 2 (local.get $head)))))
         )"#,
     )

@@ -237,12 +237,15 @@ impl Drop for GcHeap {
 }
 
 impl GcHeap {
-    pub(crate) fn new(
+    /// Constructs a lazy [`GcHeap`] without reserving or committing OS virtual memory.
+    /// The 16 GiB arena is materialized on demand via [`Self::initialize_arena`] on the first
+    /// GC module instantiation, GC allocation, or snapshot restore with GC heap bytes.
+    pub(crate) fn new_lazy(
         init_bytes: usize,
         heap_cap: usize,
         incremental_gc_marking: bool,
         interrupt: InterruptHandle,
-    ) -> Result<Self> {
+    ) -> Self {
         let max_allowed = SEMI_SPACE_RESERVE_BYTES - 4096;
         let heap_cap = heap_cap.clamp(64 * 1024, max_allowed);
         let init_cap = ((init_bytes.min(heap_cap) + 4095) & !4095).max(64 * 1024);
@@ -257,119 +260,27 @@ impl GcHeap {
             & !4095)
             .max(32 * 1024);
 
-        #[cfg(unix)]
-        let base = {
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    ARENA_TOTAL_BYTES,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            if p == libc::MAP_FAILED {
-                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
-            }
-            p
-        };
-        #[cfg(windows)]
-        let base = {
-            let p = unsafe { crate::os_windows::reserve_region(ARENA_TOTAL_BYTES) };
-            if p.is_null() {
-                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
-            }
-            p
-        };
-        let arena_base = base as usize;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            // Keep Young Nursery and Card Table on 4 KiB base pages so sparse young
-            // allocations and 512-byte card marks do not fault 2 MiB THPs per idle Store.
-            // OLD_A and OLD_B retain default THP for fast snapshot memcpy and dTLB hits.
-            let _ = libc::madvise(
-                (arena_base + NURSERY_OFFSET) as *mut libc::c_void,
-                NURSERY_RESERVE_BYTES + OLD_SPACE_CARDS_BYTES * 2,
-                libc::MADV_NOHUGEPAGE,
-            );
-        }
-
-        // Commit `OLD_A`, its 512-byte card table, and the Young Nursery.
-        let old_a_commit = page_extent(SPACE_START_PAD + init_cap);
-        let old_a_card_commit = page_extent(old_a_commit >> CARD_SHIFT);
-        let nursery_commit = page_extent(SPACE_START_PAD + nursery_init_cap);
-        let nursery_start = arena_base + NURSERY_OFFSET;
-        let card_a_start = arena_base + CARD_TABLE_OFFSET;
-
-        #[cfg(unix)]
-        let commit_ok = unsafe {
-            let rc1 = libc::mprotect(
-                arena_base as *mut libc::c_void,
-                old_a_commit,
-                libc::PROT_READ | libc::PROT_WRITE,
-            );
-            let rc2 = libc::mprotect(
-                card_a_start as *mut libc::c_void,
-                old_a_card_commit,
-                libc::PROT_READ | libc::PROT_WRITE,
-            );
-            let rc3 = libc::mprotect(
-                nursery_start as *mut libc::c_void,
-                nursery_commit,
-                libc::PROT_READ | libc::PROT_WRITE,
-            );
-            rc1 == 0 && rc2 == 0 && rc3 == 0
-        };
-        #[cfg(windows)]
-        let commit_ok = unsafe {
-            crate::os_windows::commit_rw_pages(arena_base as *mut std::ffi::c_void, old_a_commit)
-                && crate::os_windows::commit_rw_pages(
-                    card_a_start as *mut std::ffi::c_void,
-                    old_a_card_commit,
-                )
-                && crate::os_windows::commit_rw_pages(
-                    nursery_start as *mut std::ffi::c_void,
-                    nursery_commit,
-                )
-        };
-        if !commit_ok {
-            #[cfg(unix)]
-            unsafe {
-                let _ = libc::munmap(base, ARENA_TOTAL_BYTES);
-            }
-            #[cfg(windows)]
-            unsafe {
-                let _ = crate::os_windows::release_region(base);
-            }
-            return Err(Error::msg(
-                "failed to commit initial generational GC spaces",
-            ));
-        }
-        interrupt.set_region(arena_base, old_a_commit);
-        interrupt.set_region(nursery_start, nursery_commit);
-
-        Ok(Self {
-            arena_base,
+        Self {
+            arena_base: 0,
             old_active_is_b: false,
             init_cap,
             old_cap: init_cap,
-            old_alloc_ptr: (arena_base + OLD_A_OFFSET + SPACE_START_PAD) as u64,
+            old_alloc_ptr: 0,
             old_live_bytes: 0,
             heap_cap,
-            old_a_commit,
+            old_a_commit: 0,
             old_b_commit: 0,
             old_a_dirty: 0,
             old_b_dirty: 0,
             old_free_lists: OldFreeLists::new(),
             old_mark_bits: Vec::new(),
             gc_scan_worklist: Vec::new(),
-            old_a_card_commit,
+            old_a_card_commit: 0,
             old_b_card_commit: 0,
             old_card_first_obj: Vec::new(),
             nursery_init_cap,
             nursery_cap: nursery_init_cap,
-            nursery_commit,
+            nursery_commit: 0,
             nursery_dirty: 0,
             minor_gc_count: 0,
             major_gc_count: 0,
@@ -428,7 +339,117 @@ impl GcHeap {
             inc_objects_marked: 0,
             #[cfg(test)]
             fail_next_old_commit: false,
-        })
+        }
+    }
+
+    /// Reserves and commits the 16 GiB generational GC virtual arena on first use.
+    pub(crate) fn initialize_arena(&mut self) -> Result<()> {
+        if self.arena_base != 0 {
+            return Ok(());
+        }
+        let init_cap = self.old_cap.min(self.heap_cap).max(64 * 1024);
+        let nursery_cap = self.nursery_cap.min(self.heap_cap).max(32 * 1024);
+
+        #[cfg(unix)]
+        let base = {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ARENA_TOTAL_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+            }
+            p
+        };
+        #[cfg(windows)]
+        let base = {
+            let p = unsafe { crate::os_windows::reserve_region(ARENA_TOTAL_BYTES) };
+            if p.is_null() {
+                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+            }
+            p
+        };
+        let arena_base = base as usize;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Keep Young Nursery and Card Table on 4 KiB base pages so sparse young
+            // allocations and 512-byte card marks do not fault 2 MiB THPs per idle Store.
+            // OLD_A and OLD_B retain default THP for fast snapshot memcpy and dTLB hits.
+            let _ = libc::madvise(
+                (arena_base + NURSERY_OFFSET) as *mut libc::c_void,
+                NURSERY_RESERVE_BYTES + OLD_SPACE_CARDS_BYTES * 2,
+                libc::MADV_NOHUGEPAGE,
+            );
+        }
+
+        // Commit `OLD_A`, its 512-byte card table, and the Young Nursery.
+        let old_a_commit = page_extent(SPACE_START_PAD + init_cap);
+        let old_a_card_commit = page_extent(old_a_commit >> CARD_SHIFT);
+        let nursery_commit = page_extent(SPACE_START_PAD + nursery_cap);
+        let nursery_start = arena_base + NURSERY_OFFSET;
+        let card_a_start = arena_base + CARD_TABLE_OFFSET;
+
+        #[cfg(unix)]
+        let commit_ok = unsafe {
+            let rc1 = libc::mprotect(
+                arena_base as *mut libc::c_void,
+                old_a_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            let rc2 = libc::mprotect(
+                card_a_start as *mut libc::c_void,
+                old_a_card_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            let rc3 = libc::mprotect(
+                nursery_start as *mut libc::c_void,
+                nursery_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            rc1 == 0 && rc2 == 0 && rc3 == 0
+        };
+        #[cfg(windows)]
+        let commit_ok = unsafe {
+            crate::os_windows::commit_rw_pages(arena_base as *mut std::ffi::c_void, old_a_commit)
+                && crate::os_windows::commit_rw_pages(
+                    card_a_start as *mut std::ffi::c_void,
+                    old_a_card_commit,
+                )
+                && crate::os_windows::commit_rw_pages(
+                    nursery_start as *mut std::ffi::c_void,
+                    nursery_commit,
+                )
+        };
+        if !commit_ok {
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::munmap(base, ARENA_TOTAL_BYTES);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(base);
+            }
+            return Err(Error::msg(
+                "failed to commit initial generational GC spaces",
+            ));
+        }
+        self.interrupt.set_region(arena_base, old_a_commit);
+        self.interrupt.set_region(nursery_start, nursery_commit);
+
+        self.arena_base = arena_base;
+        self.old_cap = init_cap;
+        self.old_alloc_ptr = (arena_base + OLD_A_OFFSET + SPACE_START_PAD) as u64;
+        self.old_a_commit = old_a_commit;
+        self.old_a_card_commit = old_a_card_commit;
+        self.nursery_cap = nursery_cap;
+        self.nursery_commit = nursery_commit;
+        Ok(())
     }
 
     #[inline]

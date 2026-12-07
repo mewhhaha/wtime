@@ -369,6 +369,18 @@ pub(crate) unsafe fn collect_store_gc(
     // Free any `OwnedRooted<T>` handles dropped since the last GC before tracing roots.
     store.drain_dropped_owned_roots();
 
+    if store.gc.arena_base == 0 {
+        if req_bytes == 0 {
+            return Ok(());
+        }
+        store
+            .ensure_gc_initialized()
+            .map_err(|_| GcHeapOutOfMemory::new((), req_bytes))?;
+        if store.state.gc_alloc_ptr.saturating_add(req_bytes) <= store.state.gc_alloc_limit {
+            return Ok(());
+        }
+    }
+
     // Ensure GC arena pages are writable before copying (O(1) atomic fast-path when un-interrupted).
     store.interrupt.restore_all_rw();
 
@@ -537,6 +549,11 @@ pub(crate) unsafe fn gc_alloc_object(
     size_bytes: u64,
 ) -> std::result::Result<(u64, u64), GcHeapOutOfMemory<()>> {
     debug_assert!((size_bytes & 7) == 0 && size_bytes >= 8);
+    if store.gc.arena_base == 0 {
+        store
+            .ensure_gc_initialized()
+            .map_err(|_| GcHeapOutOfMemory::new((), size_bytes))?;
+    }
     if size_bytes >= LARGE_OBJECT_THRESHOLD as u64 {
         return unsafe { gc_alloc_old_direct(store, size_bytes) };
     }

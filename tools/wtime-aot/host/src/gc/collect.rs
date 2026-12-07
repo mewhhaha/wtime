@@ -1148,6 +1148,9 @@ pub(crate) unsafe fn compact_for_snapshot(
     store: &mut StoreInner,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     store.drain_dropped_owned_roots();
+    if store.gc.arena_base == 0 {
+        return Ok(());
+    }
     if store.gc.inc_phase == IncrementalPhase::Sweeping {
         unsafe { finish_incremental_sweep(store) };
     }

@@ -1313,6 +1313,12 @@ impl InterruptHandle {
         self.state.interrupt_code.store(code, Ordering::Release);
     }
 
+    /// Returns `true` if `interrupt()` ever transitioned any Store memory region's protection.
+    #[inline]
+    pub(crate) fn ever_protected(&self) -> bool {
+        self.state.prot_change_count.load(Ordering::Acquire) != 0
+    }
+
     /// Restores RW permissions on all regions after trapping or before host GC/memory operations
     /// (preserving any active incremental GC write-watch read-only protection).
     #[inline]

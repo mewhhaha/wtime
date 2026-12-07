@@ -43,6 +43,8 @@
 pub mod async_abi;
 pub mod binary;
 pub mod canon;
+pub mod compose;
+pub mod encode;
 pub mod instance;
 pub mod linker;
 pub mod resource;
@@ -67,6 +69,8 @@ pub use canon::{
     core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
     core_func_type_for_task_return, flat_types,
 };
+pub use compose::{ComponentComposer, ComposedComponentPlan, compose_plug};
+pub use encode::encode_component;
 pub use instance::{
     Component, ComponentExport, ComponentFunc, ComponentInstance, ComponentInstanceBag,
 };

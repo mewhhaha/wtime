@@ -1591,13 +1591,17 @@ where
     store.sync_type_descs();
     let types_snap = Arc::clone(&store.types_snapshot);
 
-    let old_base = store.gc.active_old_base();
-    let old_end = store.gc.old_alloc_ptr;
-    debug_assert_eq!(
-        store.state.gc_alloc_ptr,
-        store.gc.nursery_base(),
-        "Nursery must be empty immediately after Major GC"
-    );
+    let (old_base, old_end) = if store.gc.arena_base == 0 {
+        debug_assert_eq!(store.state.gc_alloc_ptr, 0);
+        (0u64, 0u64)
+    } else {
+        debug_assert_eq!(
+            store.state.gc_alloc_ptr,
+            store.gc.nursery_base(),
+            "Nursery must be empty immediately after Major GC"
+        );
+        (store.gc.active_old_base(), store.gc.old_alloc_ptr)
+    };
 
     let live_bytes = (old_end - old_base) as usize;
     if live_bytes > u32::MAX as usize {
@@ -3071,80 +3075,94 @@ where
     // 2. Prepare destination `OLD_A` and copy + rebase the compacted GC heap.
     let heap_cap = store.gc.heap_cap;
     let nursery_init = store.gc.nursery_init_cap.min(heap_cap);
-    let target_old_cap = ((live_bytes
-        .saturating_mul(2)
-        .max(live_bytes.saturating_add(nursery_init))
-        .max(store.gc.init_cap)
-        + 4095)
-        & !4095)
-        .min(heap_cap);
-    if !store.gc.ensure_old_committed(false, target_old_cap) {
-        return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
+    if live_bytes > 0 && store.gc.arena_base == 0 {
+        store.ensure_gc_initialized()?;
     }
-    // Past the last fallible allocation/commit step: now it is safe to abort any active
-    // incremental marking/sweeping state before overwriting `OLD_A`.
-    store.gc.abort_incremental_mark();
-    // Zero only the potentially dirty `OLD_A` cards and release `OLD_B` so restored Store starts clean.
-    if !pristine {
-        store.gc.clear_old_a_dirty_cards();
-    }
-    store.gc.invalidate_host_roots();
-    store.gc.shrink_old_space(true, 0);
-
-    let new_old_base = store.gc.old_base(false);
-    let delta = new_old_base.wrapping_sub(snap.source_old_base);
-
-    if live_bytes > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                snap.heap_bytes.as_ptr(),
-                new_old_base as *mut u8,
-                live_bytes,
-            );
+    let new_old_base = if store.gc.arena_base != 0 {
+        let target_old_cap = ((live_bytes
+            .saturating_mul(2)
+            .max(live_bytes.saturating_add(nursery_init))
+            .max(store.gc.init_cap)
+            + 4095)
+            & !4095)
+            .min(heap_cap);
+        if !store.gc.ensure_old_committed(false, target_old_cap) {
+            return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
         }
-        // Rebase all GC heap pointers with a tight linear pass (`*slot += delta`).
-        if delta != 0 {
-            for &off in &snap.gc_ref_offsets {
-                let slot = (new_old_base + u64::from(off)) as *mut u64;
-                unsafe {
-                    *slot = (*slot).wrapping_add(delta);
+        // Past the last fallible allocation/commit step: now it is safe to abort any active
+        // incremental marking/sweeping state before overwriting `OLD_A`.
+        store.gc.abort_incremental_mark();
+        // Zero only the potentially dirty `OLD_A` cards and release `OLD_B` so restored Store starts clean.
+        if !pristine {
+            store.gc.clear_old_a_dirty_cards();
+        }
+        store.gc.invalidate_host_roots();
+        store.gc.shrink_old_space(true, 0);
+
+        let new_old_base = store.gc.old_base(false);
+        let delta = new_old_base.wrapping_sub(snap.source_old_base);
+
+        if live_bytes > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    snap.heap_bytes.as_ptr(),
+                    new_old_base as *mut u8,
+                    live_bytes,
+                );
+            }
+            // Rebase all GC heap pointers with a tight linear pass (`*slot += delta`).
+            if delta != 0 {
+                for &off in &snap.gc_ref_offsets {
+                    let slot = (new_old_base + u64::from(off)) as *mut u64;
+                    unsafe {
+                        *slot = (*slot).wrapping_add(delta);
+                    }
                 }
             }
+            for &(off, target) in &snap.func_ref_patches {
+                let resolved =
+                    resolve_func_ref(store, target).unwrap() as *const StoreFuncRef as u64;
+                unsafe { *((new_old_base + u64::from(off)) as *mut u64) = resolved };
+            }
+            for (off, header) in header_patches {
+                unsafe { *((new_old_base + off as u64) as *mut u32) = header };
+            }
         }
-        for &(off, target) in &snap.func_ref_patches {
-            let resolved = resolve_func_ref(store, target).unwrap() as *const StoreFuncRef as u64;
-            unsafe { *((new_old_base + u64::from(off)) as *mut u64) = resolved };
-        }
-        for (off, header) in header_patches {
-            unsafe { *((new_old_base + off as u64) as *mut u32) = header };
-        }
-    }
 
-    // Track any nursery pages touched by `instantiate_module`'s `init_instance_fn`, then reset Nursery.
-    let nursery_base = store.gc.nursery_base();
-    if store.state.gc_alloc_ptr > nursery_base {
-        let used_pages = crate::gc::page_extent(
-            (store.state.gc_alloc_ptr - store.gc.nursery_start() as u64) as usize,
-        );
-        store.gc.nursery_dirty = store
+        // Track any nursery pages touched by `instantiate_module`'s `init_instance_fn`, then reset Nursery.
+        let nursery_base = store.gc.nursery_base();
+        if store.state.gc_alloc_ptr > nursery_base {
+            let used_pages = crate::gc::page_extent(
+                (store.state.gc_alloc_ptr - store.gc.nursery_start() as u64) as usize,
+            );
+            store.gc.nursery_dirty = store
+                .gc
+                .nursery_dirty
+                .max(used_pages)
+                .min(store.gc.nursery_commit);
+        }
+        store.gc.old_active_is_b = false;
+        store.gc.old_alloc_ptr = new_old_base + live_bytes as u64;
+        store.gc.old_live_bytes = live_bytes;
+        store.gc.old_free_lists.clear();
+        store.gc.old_a_dirty = crate::gc::page_extent(crate::gc::SPACE_START_PAD + live_bytes);
+        store.gc.old_b_dirty = 0;
+        store.gc.old_cap = target_old_cap;
+        store
             .gc
-            .nursery_dirty
-            .max(used_pages)
-            .min(store.gc.nursery_commit);
-    }
-    store.gc.old_active_is_b = false;
-    store.gc.old_alloc_ptr = new_old_base + live_bytes as u64;
-    store.gc.old_live_bytes = live_bytes;
-    store.gc.old_free_lists.clear();
-    store.gc.old_a_dirty = crate::gc::page_extent(crate::gc::SPACE_START_PAD + live_bytes);
-    store.gc.old_b_dirty = 0;
-    store.gc.old_cap = target_old_cap;
-    store
-        .gc
-        .old_card_first_obj
-        .clone_from(&snap.old_card_first_obj);
-    store.state.gc_alloc_ptr = nursery_base;
-    store.state.gc_alloc_limit = store.gc.nursery_limit();
+            .old_card_first_obj
+            .clone_from(&snap.old_card_first_obj);
+        store.state.gc_alloc_ptr = nursery_base;
+        store.state.gc_alloc_limit = store.gc.nursery_limit();
+        new_old_base
+    } else {
+        store.gc.invalidate_host_roots();
+        store.gc.old_live_bytes = 0;
+        store.gc.old_free_lists.clear();
+        store.gc.old_card_first_obj.clear();
+        0u64
+    };
+    let delta = new_old_base.wrapping_sub(snap.source_old_base);
 
     // 3. Restore per-instance `ctx_buf` tails (preserving imported-global pointers!) and `elem_buf`.
     let mut saved_imp_stack = [(0i32, 0u64); 16];

@@ -524,7 +524,7 @@ fn wasm_backtrace_captures_signal_traps_host_errors_and_cooperative_traps() {
                 (import "env" "arm_interrupt" (func $arm_interrupt (result i32)))
                 (import "env" "fail" (func $fail (result i32)))
                 (memory 1 1)
-                (table 4 funcref)
+                (table (export "tbl") 4 funcref)
                 (elem (i32.const 0) $inner_sig $mid_sig $mid_host)
                 (func $inner_sig (export "inner_sig") (type $fn0)
                     (local $b (ref $box))

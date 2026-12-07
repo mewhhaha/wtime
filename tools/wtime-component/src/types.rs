@@ -388,7 +388,7 @@ pub enum ExternDesc {
 }
 
 /// Core entity sort (`core:sort`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CoreSort {
     /// Core function (`0x00`).
     Func,
@@ -407,7 +407,7 @@ pub enum CoreSort {
 }
 
 /// Component entity sort (`sort`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Sort {
     /// Core entity sort (`0x00 core:sort`).
     Core(CoreSort),

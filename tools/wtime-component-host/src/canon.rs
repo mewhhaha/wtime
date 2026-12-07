@@ -388,12 +388,9 @@ fn collect_val_allocs(
 }
 
 /// Checks whether two [`wtime_aot_host::FuncType`]s have identical core parameter and result lists.
+#[inline]
 pub(crate) fn aot_func_type_matches(actual: &AotFuncType, expected: &AotFuncType) -> bool {
-    let actual_params: Vec<_> = actual.params().collect();
-    let expected_params: Vec<_> = expected.params().collect();
-    let actual_results: Vec<_> = actual.results().collect();
-    let expected_results: Vec<_> = expected.results().collect();
-    actual_params == expected_params && actual_results == expected_results
+    actual == expected
 }
 
 /// Validates that a `canon lift` core target function matches the Canonical ABI flattened signature.
@@ -1360,6 +1357,20 @@ impl<'a> FlatCursor<'a> {
         Ok(v)
     }
 
+    #[inline]
+    fn skip(&mut self, count: usize) -> Result<()> {
+        let end = self.pos.checked_add(count).ok_or_else(|| {
+            component_err(ComponentError::canon("flat core value cursor overflow"))
+        })?;
+        if end > self.slice.len() {
+            return Err(component_err(ComponentError::canon(
+                "unexpected end of flat core values",
+            )));
+        }
+        self.pos = end;
+        Ok(())
+    }
+
     /// Verifies that all core values were consumed.
     pub fn ensure_empty(&self) -> Result<()> {
         if self.pos != self.slice.len() {
@@ -1416,6 +1427,78 @@ pub(crate) fn lift_flat_journaled(
         ty,
         cursor,
     )
+}
+
+fn flat_type_count(ty: &ValType) -> usize {
+    match ty {
+        ValType::Bool
+        | ValType::S8
+        | ValType::U8
+        | ValType::S16
+        | ValType::U16
+        | ValType::S32
+        | ValType::U32
+        | ValType::S64
+        | ValType::U64
+        | ValType::F32
+        | ValType::F64
+        | ValType::Char
+        | ValType::Enum(_)
+        | ValType::Own(_)
+        | ValType::Borrow(_)
+        | ValType::Future(_)
+        | ValType::Stream(_)
+        | ValType::ErrorContext => 1,
+        ValType::String | ValType::List(_) => 2,
+        ValType::Flags(labels) => flags_u32_count(labels.len()),
+        ValType::Record(fields) => fields.iter().map(|(_, t)| flat_type_count(t)).sum(),
+        ValType::Tuple(elems) => elems.iter().map(flat_type_count).sum(),
+        ValType::Option(inner) => 1 + flat_type_count(inner),
+        ValType::Result { ok, err } => {
+            1 + ok
+                .as_deref()
+                .map_or(0, flat_type_count)
+                .max(err.as_deref().map_or(0, flat_type_count))
+        }
+        ValType::Variant(cases) => {
+            1 + cases
+                .iter()
+                .map(|c| c.ty.as_ref().map_or(0, flat_type_count))
+                .max()
+                .unwrap_or(0)
+        }
+    }
+}
+
+#[inline]
+fn is_single_i32_flat_type(ty: &ValType) -> bool {
+    matches!(
+        ty,
+        ValType::Bool
+            | ValType::S8
+            | ValType::U8
+            | ValType::S16
+            | ValType::U16
+            | ValType::S32
+            | ValType::U32
+            | ValType::Char
+            | ValType::Own(_)
+            | ValType::Borrow(_)
+            | ValType::Future(_)
+            | ValType::Stream(_)
+            | ValType::ErrorContext
+    )
+}
+
+#[inline]
+fn coerce_joined_i32_val(v: Val) -> Result<Val> {
+    match v {
+        Val::I32(x) => Ok(Val::I32(x)),
+        Val::I64(x) => Ok(Val::I32(x as i32)),
+        other => Err(component_err(ComponentError::canon(format!(
+            "expected i32-compatible joined flat value, got {other:?}"
+        )))),
+    }
 }
 
 fn lift_flat_inner<T>(
@@ -1571,25 +1654,22 @@ fn lift_flat_inner<T>(
         }
         ValType::Option(inner) => {
             let disc = expect_i32(cursor.next_val()?)? as u32;
-            let joined = flatten_variant_payload([None, Some(inner.as_ref())]);
-            let mut raw = Vec::with_capacity(joined.len());
-            for _ in 0..joined.len() {
-                raw.push(cursor.next_val()?);
-            }
             match disc {
-                0 => Ok(ComponentVal::Option(None)),
+                0 => {
+                    cursor.skip(flat_type_count(inner))?;
+                    Ok(ComponentVal::Option(None))
+                }
                 1 => {
-                    let payload = lift_variant_flat_payload(
+                    let v = lift_flat_inner(
                         ctx,
                         opts,
                         resources,
                         borrow_scope,
                         transfers,
-                        Some(inner.as_ref()),
-                        &joined,
-                        &raw,
+                        inner,
+                        cursor,
                     )?;
-                    Ok(ComponentVal::Option(payload.map(Box::new)))
+                    Ok(ComponentVal::Option(Some(Box::new(v))))
                 }
                 _ => Err(component_err(ComponentError::canon(format!(
                     "option discriminant {disc} out of bounds (expected 0 or 1)"
@@ -1598,26 +1678,58 @@ fn lift_flat_inner<T>(
         }
         ValType::Result { ok, err } => {
             let disc = expect_i32(cursor.next_val()?)? as u32;
-            let joined = flatten_variant_payload([ok.as_deref(), err.as_deref()]);
-            let mut raw = Vec::with_capacity(joined.len());
-            for _ in 0..joined.len() {
-                raw.push(cursor.next_val()?);
-            }
             match disc {
                 0 => {
-                    let payload = lift_variant_flat_payload(
-                        ctx,
-                        opts,
-                        resources,
-                        borrow_scope,
-                        transfers,
-                        ok.as_deref(),
-                        &joined,
-                        &raw,
-                    )?;
-                    Ok(ComponentVal::Result(Ok(payload.map(Box::new))))
+                    let ok_len = ok.as_deref().map_or(0, flat_type_count);
+                    let err_len = err.as_deref().map_or(0, flat_type_count);
+                    let total_len = ok_len.max(err_len);
+                    match ok.as_deref() {
+                        None => {
+                            cursor.skip(total_len)?;
+                            Ok(ComponentVal::Result(Ok(None)))
+                        }
+                        Some(ok_ty) if is_single_i32_flat_type(ok_ty) => {
+                            let raw0 = coerce_joined_i32_val(cursor.next_val()?)?;
+                            cursor.skip(total_len - 1)?;
+                            let one = [raw0];
+                            let mut sub = FlatCursor::new(&one);
+                            let v = lift_flat_inner(
+                                ctx,
+                                opts,
+                                resources,
+                                borrow_scope,
+                                transfers,
+                                ok_ty,
+                                &mut sub,
+                            )?;
+                            Ok(ComponentVal::Result(Ok(Some(Box::new(v)))))
+                        }
+                        Some(ok_ty) => {
+                            let joined = flatten_variant_payload([Some(ok_ty), err.as_deref()]);
+                            let mut raw = Vec::with_capacity(joined.len());
+                            for _ in 0..joined.len() {
+                                raw.push(cursor.next_val()?);
+                            }
+                            let payload = lift_variant_flat_payload(
+                                ctx,
+                                opts,
+                                resources,
+                                borrow_scope,
+                                transfers,
+                                Some(ok_ty),
+                                &joined,
+                                &raw,
+                            )?;
+                            Ok(ComponentVal::Result(Ok(payload.map(Box::new))))
+                        }
+                    }
                 }
                 1 => {
+                    let joined = flatten_variant_payload([ok.as_deref(), err.as_deref()]);
+                    let mut raw = Vec::with_capacity(joined.len());
+                    for _ in 0..joined.len() {
+                        raw.push(cursor.next_val()?);
+                    }
                     let payload = lift_variant_flat_payload(
                         ctx,
                         opts,

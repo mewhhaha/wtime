@@ -430,6 +430,73 @@ impl Func {
         Ok(register_host_func_in_store(inner, ty, cb))
     }
 
+    /// Creates a dynamically typed asynchronous host function directly inside `store` without
+    /// constructing a temporary [`Linker`].
+    pub fn try_new_async<T: 'static>(
+        mut store: impl AsContextMut<Data = T>,
+        ty: FuncType,
+        func: impl for<'a> Fn(
+            Caller<'a, T>,
+            &'a [Val],
+            &'a mut [Val],
+        ) -> Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self> {
+        let inner = store.as_store_inner_mut();
+        if ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
+        let cb = make_dynamic_async_host_callback::<T>(&ty, false, func);
+        Ok(register_host_func_in_store(inner, ty, cb))
+    }
+
+    /// Creates a dynamically typed cooperative host function for cross-component boundaries that
+    /// suspends cooperatively when invoked on an async guest fiber (`call_async`) and falls back
+    /// to synchronous immediate polling when invoked outside an async fiber (`call`).
+    pub fn try_new_reentrant_async<T: 'static>(
+        mut store: impl AsContextMut<Data = T>,
+        ty: FuncType,
+        func: impl for<'a> Fn(
+            Caller<'a, T>,
+            &'a [Val],
+            &'a mut [Val],
+        ) -> Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self> {
+        let inner = store.as_store_inner_mut();
+        if ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
+        let cb = make_dynamic_async_host_callback::<T>(&ty, true, func);
+        Ok(register_host_func_in_store(inner, ty, cb))
+    }
+
+    /// Creates a statically typed asynchronous host function directly inside `store` without
+    /// constructing a temporary [`Linker`].
+    pub fn wrap_async<T: 'static, Params, Results>(
+        mut store: impl AsContextMut<Data = T>,
+        func: impl for<'a> Fn(
+            Caller<'a, T>,
+            Params,
+        ) -> Box<dyn std::future::Future<Output = Results> + Send + 'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self
+    where
+        Params: WasmParams,
+        Results: WasmRet,
+    {
+        let engine = store.as_context().engine().clone();
+        let (ty, cb) = make_wrapped_async_host_callback::<T, Params, Results>(&engine, func);
+        let inner = store.as_store_inner_mut();
+        register_host_func_in_store(inner, ty, cb)
+    }
+
     /// # Safety
     /// The caller guarantees `func` reads/writes `ValRaw` elements matching `ty`.
     pub unsafe fn new_unchecked<T: 'static>(
@@ -1576,6 +1643,9 @@ impl Instance {
             return Err(Error::msg("instance count exceeds StoreLimits"));
         }
         let meta = &module.inner.meta;
+        if meta.uses_gc {
+            inner.ensure_gc_initialized()?;
+        }
         inner.check_table_count(meta.defined_tables.len())?;
         if inner._pool_guard.is_none() {
             inner._pool_guard = inner.engine.acquire_store_slot()?;
@@ -2468,41 +2538,7 @@ impl<T: 'static> Linker<T> {
         Params: WasmParams,
         Results: WasmRet,
     {
-        let ft = FuncType::new(
-            &self.engine,
-            Params::val_types(),
-            Results::Results::val_types(),
-        );
-        let n_param_words = Params::MAX_WORDS;
-        let n_result_words = Results::Results::MAX_WORDS;
-        let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
-            // Unconditionally open a callback root scope across fiber suspension points
-            // because `Caller<'_, T>` can allocate or inspect WasmGC roots across `.await`.
-            let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
-            let inner = unsafe { &mut *store_ptr };
-            let data = unsafe { &mut *(user_data as *mut T) };
-            let args_slice = if n_param_words == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(args_ptr, n_param_words) }
-            };
-            let mut ac = 0usize;
-            let params = Params::read_flat(inner, args_slice, &mut ac)?;
-            let caller = Caller { inner, data };
-            let fut = {
-                let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
-                Box::into_pin(func(caller, params))
-            };
-            let ret_val = crate::fiber::block_on_fiber(store_ptr, fut)?.into_results()?;
-            let inner = unsafe { &mut *store_ptr };
-            let rets_slice = if n_result_words == 0 {
-                &mut []
-            } else {
-                unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_result_words) }
-            };
-            let mut rc = 0usize;
-            ret_val.write_flat(inner, rets_slice, &mut rc)
-        });
+        let (ft, cb) = make_wrapped_async_host_callback::<T, Params, Results>(&self.engine, func);
         self.insert_def(module, name, LinkerDef::HostFunc { ty: ft, cb })
     }
 
@@ -2517,6 +2553,28 @@ impl<T: 'static> Linker<T> {
             return Err(Error::msg("FuncType belongs to another Engine"));
         }
         let cb = make_dynamic_host_callback::<T>(&ty, func);
+        self.insert_def(module, name, LinkerDef::HostFunc { ty, cb })
+    }
+
+    /// Defines a dynamically typed asynchronous host import on this [`Linker`].
+    pub fn func_new_async(
+        &mut self,
+        module: &str,
+        name: &str,
+        ty: FuncType,
+        func: impl for<'a> Fn(
+            Caller<'a, T>,
+            &'a [Val],
+            &'a mut [Val],
+        ) -> Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<&mut Self> {
+        if ty.engine.id != self.engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
+        let cb = make_dynamic_async_host_callback::<T>(&ty, false, func);
         self.insert_def(module, name, LinkerDef::HostFunc { ty, cb })
     }
 
@@ -2797,6 +2855,126 @@ impl Drop for CallbackRootScopeGuard {
     fn drop(&mut self) {
         unsafe { (*self.0).gc.pop_root_scope() };
     }
+}
+
+fn make_wrapped_async_host_callback<T: 'static, Params, Results>(
+    engine: &Engine,
+    func: impl for<'a> Fn(
+        Caller<'a, T>,
+        Params,
+    ) -> Box<dyn std::future::Future<Output = Results> + Send + 'a>
+    + Send
+    + Sync
+    + 'static,
+) -> (FuncType, ErasedHostCallback)
+where
+    Params: WasmParams,
+    Results: WasmRet,
+{
+    let ft = FuncType::new(engine, Params::val_types(), Results::Results::val_types());
+    let n_param_words = Params::MAX_WORDS;
+    let n_result_words = Results::Results::MAX_WORDS;
+    let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+        // Unconditionally open a callback root scope across fiber suspension points
+        // because `Caller<'_, T>` can allocate or inspect WasmGC roots across `.await`.
+        let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
+        let inner = unsafe { &mut *store_ptr };
+        let data = unsafe { &mut *(user_data as *mut T) };
+        let args_slice = if n_param_words == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args_ptr, n_param_words) }
+        };
+        let mut ac = 0usize;
+        let params = Params::read_flat(inner, args_slice, &mut ac)?;
+        let caller = Caller { inner, data };
+        let fut = {
+            let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
+            Box::into_pin(func(caller, params))
+        };
+        let ret_val = crate::fiber::block_on_fiber(store_ptr, fut)?.into_results()?;
+        let inner = unsafe { &mut *store_ptr };
+        let rets_slice = if n_result_words == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_result_words) }
+        };
+        let mut rc = 0usize;
+        ret_val.write_flat(inner, rets_slice, &mut rc)
+    });
+    (ft, cb)
+}
+
+fn make_dynamic_async_host_callback<T: 'static>(
+    ty: &FuncType,
+    allow_sync_ready: bool,
+    func: impl for<'a> Fn(
+        Caller<'a, T>,
+        &'a [Val],
+        &'a mut [Val],
+    ) -> Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>
+    + Send
+    + Sync
+    + 'static,
+) -> ErasedHostCallback {
+    let (wparams, wresults) = ty.wasm_params_results();
+    Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+        let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
+        let inner = unsafe { &mut *store_ptr };
+        let data = unsafe { &mut *(user_data as *mut T) };
+        let mut in_stack = [const { Val::I32(0) }; 16];
+        let mut in_heap;
+        let in_vals = match in_stack.get_mut(..wparams.len()) {
+            Some(values) => values,
+            None => {
+                in_heap = vec![Val::I32(0); wparams.len()];
+                in_heap.as_mut_slice()
+            }
+        };
+        let mut out_stack = [const { Val::I32(0) }; 4];
+        let mut out_heap;
+        let out_vals = match out_stack.get_mut(..wresults.len()) {
+            Some(values) => values,
+            None => {
+                out_heap = vec![Val::I32(0); wresults.len()];
+                out_heap.as_mut_slice()
+            }
+        };
+
+        let mut cursor = 0usize;
+        for (slot, &vt) in in_vals.iter_mut().zip(&wparams) {
+            let n = if vt == wtime_types::ValType::V128 {
+                2
+            } else {
+                1
+            };
+            let words = unsafe { std::slice::from_raw_parts(args_ptr.add(cursor), n) };
+            cursor += n;
+            *slot = Val::from_abi_words(inner, vt, words)?;
+        }
+        for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
+            *slot = default_val_for(inner, vt);
+        }
+        let fut = {
+            let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
+            Box::into_pin(func(Caller { inner, data }, in_vals, out_vals))
+        };
+        if allow_sync_ready {
+            crate::fiber::block_on_fiber_or_sync_ready(store_ptr, fut)??;
+        } else {
+            crate::fiber::block_on_fiber(store_ptr, fut)??;
+        }
+
+        let inner = unsafe { &mut *store_ptr };
+        let mut cursor = 0usize;
+        for (val, &vt) in out_vals.iter().zip(&wresults) {
+            append_flat_words(inner, val, vt, |word| {
+                unsafe { *rets_ptr.add(cursor) = word };
+                cursor += 1;
+            })?;
+        }
+        Ok(())
+    })
 }
 
 fn make_dynamic_host_callback<T: 'static>(

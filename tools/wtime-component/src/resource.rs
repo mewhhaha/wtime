@@ -156,6 +156,7 @@ impl PendingDtor {
     }
 }
 
+#[derive(Clone)]
 struct ResourceTypeMeta {
     name: Option<String>,
     locally_defined: bool,
@@ -173,7 +174,7 @@ struct HandleEntry {
 
 /// Per-component-instance handle table managing `own<R>` and `borrow<R>` lifecycles.
 pub struct ResourceTable {
-    types: BTreeMap<ResourceTypeId, ResourceTypeMeta>,
+    types: Arc<BTreeMap<ResourceTypeId, ResourceTypeMeta>>,
     handles: BTreeMap<u32, HandleEntry>,
     next_handle: u32,
     max_handles: usize,
@@ -190,7 +191,19 @@ impl ResourceTable {
     /// Creates an empty [`ResourceTable`] capped at `max_handles` simultaneous live entries.
     pub fn new(max_handles: usize) -> Self {
         Self {
-            types: BTreeMap::new(),
+            types: Arc::new(BTreeMap::new()),
+            handles: BTreeMap::new(),
+            next_handle: 1,
+            max_handles,
+            async_state: None,
+        }
+    }
+
+    /// Creates a fresh empty [`ResourceTable`] sharing this table's registered resource types via
+    /// copy-on-write [`Arc`] (O(1), zero heap allocations for pre-registered host resources).
+    pub fn clone_types_only(&self, max_handles: usize) -> Self {
+        Self {
+            types: Arc::clone(&self.types),
             handles: BTreeMap::new(),
             next_handle: 1,
             max_handles,
@@ -218,7 +231,7 @@ impl ResourceTable {
         locally_defined: bool,
         dtor: ResourceDestructor,
     ) {
-        self.types.insert(
+        Arc::make_mut(&mut self.types).insert(
             id,
             ResourceTypeMeta {
                 name,
@@ -226,6 +239,11 @@ impl ResourceTable {
                 dtor,
             },
         );
+    }
+
+    /// Returns whether `id` has already been registered in this table.
+    pub fn has_type(&self, id: ResourceTypeId) -> bool {
+        self.types.contains_key(&id)
     }
 
     /// Returns whether `id` is locally defined by the owning component (affecting `borrow<R>` lowering).

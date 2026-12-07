@@ -196,6 +196,68 @@ impl<T> NativePendingDtor<T> {
     }
 }
 
+/// Pre-registered host resource type template captured once in
+/// [`crate::NativeComponentInstancePre`] so per-request instantiation creates a fresh
+/// [`NativeResources`] with O(1) copy-on-write type sharing and zero mutex acquisitions.
+pub(crate) struct NativeResourcesTemplate<T> {
+    table: ResourceTable,
+    extra_dtors: BTreeMap<ResourceTypeId, ExtraDtor<T>>,
+    host_resources: Vec<crate::linker::NativeHostResource<T>>,
+}
+
+impl<T> NativeResourcesTemplate<T> {
+    pub(crate) fn from_host_resources(
+        host_resources: &[crate::linker::NativeHostResource<T>],
+        max_handles: usize,
+    ) -> Self {
+        let mut table = ResourceTable::new(max_handles);
+        let mut extra_dtors = BTreeMap::new();
+        for hr in host_resources {
+            let (table_dtor, extra) = match &hr.dtor {
+                NativeResourceDestructor::None => (ResourceDestructor::None, None),
+                NativeResourceDestructor::Host(cb) => (ResourceDestructor::Host(cb.clone()), None),
+                NativeResourceDestructor::Guest(func) => (
+                    ResourceDestructor::Host(sentinel_host_dtor()),
+                    Some(ExtraDtor::Guest(*func)),
+                ),
+                NativeResourceDestructor::HostWithStore(cb) => (
+                    ResourceDestructor::Host(sentinel_host_dtor()),
+                    Some(ExtraDtor::HostWithStore(Arc::clone(cb))),
+                ),
+            };
+            table.register_type(hr.type_id, Some(hr.name.clone()), false, table_dtor);
+            if let Some(ex) = extra {
+                extra_dtors.insert(hr.type_id, ex);
+            }
+        }
+        Self {
+            table,
+            extra_dtors,
+            host_resources: host_resources.to_vec(),
+        }
+    }
+
+    pub(crate) fn instantiate(&self, max_handles: usize) -> NativeResources<T> {
+        NativeResources {
+            table: Arc::new(Mutex::new(self.table.clone_types_only(max_handles))),
+            extra_dtors: Arc::new(Mutex::new(self.extra_dtors.clone())),
+            defining_instances: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(crate) fn merge_into(&self, target: &NativeResources<T>) -> Result<()> {
+        for hr in &self.host_resources {
+            target.register_type_if_absent(
+                hr.type_id,
+                Some(hr.name.clone()),
+                false,
+                hr.dtor.clone(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Shared per-component-instance resource table pairing [`wtime_component::ResourceTable`] with
 /// native AOT guest and store-aware host destructors.
 ///
@@ -236,6 +298,26 @@ impl<T> NativeResources<T> {
     /// defined guest resource type.
     pub fn defining_instances(&self) -> &Arc<Mutex<BTreeMap<ResourceTypeId, u64>>> {
         &self.defining_instances
+    }
+
+    /// Registers a nominal resource type and its native destructor without changing existing
+    /// registrations if `id` is already present in the shared resource table.
+    pub fn register_type_if_absent(
+        &self,
+        id: ResourceTypeId,
+        name: Option<String>,
+        locally_defined: bool,
+        dtor: NativeResourceDestructor<T>,
+    ) -> Result<()> {
+        let exists = self
+            .table
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("resource table lock poisoned")))?
+            .has_type(id);
+        if exists {
+            return Ok(());
+        }
+        self.register_type(id, name, locally_defined, dtor)
     }
 
     /// Registers a nominal resource type and its native destructor.

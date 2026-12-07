@@ -1424,6 +1424,33 @@ pub(crate) fn block_on_fiber<F: Future>(store_ptr: *mut StoreInner, fut: F) -> R
     }
 }
 
+/// Like [`block_on_fiber`], but when invoked outside an async guest fiber (or beneath a
+/// synchronous host callback) polls `fut` once synchronously with a no-op waker so non-suspending
+/// cross-component calls succeed under both `call` and `call_async`, while still cooperatively
+/// suspending whenever an async fiber is active.
+pub(crate) fn block_on_fiber_or_sync_ready<F: Future>(
+    store_ptr: *mut StoreInner,
+    fut: F,
+) -> Result<F::Output> {
+    let on_fiber = current_async_fiber()
+        .filter(|&ptr| unsafe {
+            std::ptr::eq((*ptr).store_ptr, store_ptr) && (*ptr).sync_host_callback_depth == 0
+        })
+        .is_some();
+    if on_fiber {
+        return block_on_fiber(store_ptr, fut);
+    }
+    let mut fut = std::pin::pin!(fut);
+    let noop = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(noop);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => Ok(out),
+        Poll::Pending => Err(Error::msg(
+            "async component function cannot suspend synchronously; use call_async",
+        )),
+    }
+}
+
 /// Native `StoreState::fuel_yield_fn` callback invoked by `HELPER_STORE_FUEL_YIELD` when
 /// `[store_ptr + STORE_OFF_FUEL]` drops below the required check cost while
 /// `fuel_async_yield_interval` is active on a guest fiber.

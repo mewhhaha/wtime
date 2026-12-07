@@ -637,11 +637,18 @@ async fn read_future_async(
 }
 
 fn alloc_completion_future(guard: &mut AsyncStateTable, elem_ty: ValType) -> Result<(u32, u32)> {
-    match guard.future_new_reserved(Some(elem_ty.clone())) {
+    alloc_completion_future_arc(guard, Arc::new(elem_ty))
+}
+
+fn alloc_completion_future_arc(
+    guard: &mut AsyncStateTable,
+    elem_ty: Arc<ValType>,
+) -> Result<(u32, u32)> {
+    match guard.future_new_reserved_arc_in(HOST_ASYNC_INSTANCE_ID, Some(Arc::clone(&elem_ty))) {
         Ok(pair) => Ok(pair),
-        Err(err) if err.kind == ComponentErrorKind::LimitExceeded => {
-            guard.future_new(Some(elem_ty)).map_err(component_err)
-        }
+        Err(err) if err.kind == ComponentErrorKind::LimitExceeded => guard
+            .future_new_arc_in(HOST_ASYNC_INSTANCE_ID, Some(elem_ty))
+            .map_err(component_err),
         Err(err) => Err(component_err(err)),
     }
 }
@@ -11488,7 +11495,7 @@ fn register_http<T: Send + 'static>(
 
         // --- `request` ---
         let req_done_ty = done_fut_ty.clone();
-        let req_err_ty = http_err_ty.clone();
+        let req_done_val_arc = Arc::new(ValType::result(None, Some(http_err_ty.clone())));
         inst.func(
             "[static]request.new",
             ComponentFuncType::new(
@@ -11565,10 +11572,7 @@ fn register_http<T: Send + 'static>(
                     let mut ag = async_state.lock().map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
-                    alloc_completion_future(
-                        &mut ag,
-                        ValType::result(None, Some(req_err_ty.clone())),
-                    )?
+                    alloc_completion_future_arc(&mut ag, Arc::clone(&req_done_val_arc))?
                 };
 
                 let req = P3HttpRequest {
@@ -11853,10 +11857,10 @@ fn register_http<T: Send + 'static>(
         // and preserves the real `trailers` future independently of whether `contents` is `none`.
         let req_consume_done_ty = done_fut_ty.clone();
         let req_consume_tr_ty = trailers_fut_ty.clone();
-        let req_consume_tr_val_ty = ValType::result(
+        let req_consume_tr_val_arc = Arc::new(ValType::result(
             Some(ValType::option(ValType::Own(types.http_fields))),
             Some(http_err_ty.clone()),
-        );
+        ));
         inst.func(
             "[static]request.consume-body",
             ComponentFuncType::new(
@@ -11902,7 +11906,10 @@ fn register_http<T: Send + 'static>(
                             let mut ag = async_state.lock().map_err(|_| {
                                 component_err(ComponentError::resource("async state lock poisoned"))
                             })?;
-                            alloc_completion_future(&mut ag, req_consume_tr_val_ty.clone())?
+                            alloc_completion_future_arc(
+                                &mut ag,
+                                Arc::clone(&req_consume_tr_val_arc),
+                            )?
                         };
                         write_future_reliably_sync(
                             &async_state,
@@ -11921,7 +11928,7 @@ fn register_http<T: Send + 'static>(
 
         // --- `response` ---
         let resp_done_ty = done_fut_ty.clone();
-        let resp_err_ty = http_err_ty.clone();
+        let resp_done_val_arc = Arc::new(ValType::result(None, Some(http_err_ty.clone())));
         inst.func(
             "[static]response.new",
             ComponentFuncType::new(
@@ -11969,10 +11976,7 @@ fn register_http<T: Send + 'static>(
                     let mut ag = async_state.lock().map_err(|_| {
                         component_err(ComponentError::resource("async state lock poisoned"))
                     })?;
-                    alloc_completion_future(
-                        &mut ag,
-                        ValType::result(None, Some(resp_err_ty.clone())),
-                    )?
+                    alloc_completion_future_arc(&mut ag, Arc::clone(&resp_done_val_arc))?
                 };
 
                 let (resp, _shared_state) = P3HttpResponse::new(
@@ -12072,10 +12076,10 @@ fn register_http<T: Send + 'static>(
         // `[static]response.consume-body`
         // Forwards caller's `res` future outcome to the producer's completion future AND preserves
         // the real `trailers_future` even when a guest-created response has `contents: none`.
-        let trailers_val_ty = ValType::result(
+        let trailers_val_arc = Arc::new(ValType::result(
             Some(ValType::option(ValType::Own(types.http_fields))),
             Some(http_err_ty.clone()),
-        );
+        ));
         inst.func(
             "[static]response.consume-body",
             ComponentFuncType::new(
@@ -12139,7 +12143,7 @@ fn register_http<T: Send + 'static>(
                                         "async state lock poisoned",
                                     ))
                                 })?;
-                                alloc_completion_future(&mut ag, trailers_val_ty.clone())?
+                                alloc_completion_future_arc(&mut ag, Arc::clone(&trailers_val_arc))?
                             };
                             write_future_reliably_sync(
                                 &async_state,
@@ -12175,7 +12179,7 @@ fn register_http<T: Send + 'static>(
 
                 let (sr, fr) = create_populated_byte_stream_and_future(
                     &async_state,
-                    trailers_val_ty.clone(),
+                    (*trailers_val_arc).clone(),
                     body_bytes.unwrap_or_default(),
                     trailers_completion,
                 )?;
@@ -12634,12 +12638,30 @@ fn resolve_p3_http_handler_func<T>(
     ))
 }
 
-fn trailers_future_val_type(fields_ty: Option<ResourceTypeId>) -> ValType {
+fn trailers_future_val_type(fields_ty: Option<ResourceTypeId>) -> Arc<ValType> {
+    static CACHE: OnceLock<
+        Mutex<std::collections::BTreeMap<Option<ResourceTypeId>, Arc<ValType>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&fields_ty)
+    {
+        return Arc::clone(cached);
+    }
     let inner = match fields_ty {
         Some(ty) => ValType::option(ValType::Own(ty)),
         None => ValType::option(ValType::U32),
     };
-    ValType::result(Some(inner), Some(http_error_code_type_ref().clone()))
+    let val = Arc::new(ValType::result(
+        Some(inner),
+        Some(http_error_code_type_ref().clone()),
+    ));
+    if let Ok(mut guard) = cache.lock()
+        && guard.len() < 64
+    {
+        guard.insert(fields_ty, Arc::clone(&val));
+    }
+    val
 }
 
 enum P3IncomingFeedStep {
@@ -13591,6 +13613,155 @@ impl P3OutgoingReader {
     fn try_drain_all_immediate(
         &mut self,
     ) -> Option<std::result::Result<P3DrainedResponse, String>> {
+        // Fast single-lock path when neither body nor trailers have an armed pending read:
+        // drains all buffered body chunks + trailers in ONE `async_state.lock()` acquisition.
+        if !self.pending_body_read && !self.pending_trailers_read {
+            let mut body = Vec::new();
+            if !self.prefetched_bytes.is_empty() {
+                body.extend(self.prefetched_bytes.drain(..));
+            }
+            if let Some(buf) = self.body_bytes.take() {
+                if self.total_body_read.saturating_add(buf.len()) > self.max_body_bytes {
+                    self.resolve_done_err(&HttpErrorCode::HttpResponseBodySize(Some(
+                        self.max_body_bytes as u64,
+                    )));
+                    return Some(Err(
+                        "HTTP response body exceeded max_http_body_bytes".to_owned()
+                    ));
+                }
+                self.total_body_read += buf.len();
+                body.extend(buf);
+            }
+            if self.body_stream.is_none() {
+                self.body_eof = true;
+            }
+            if self.body_stream.is_some() || self.trailers_future.is_some() {
+                let async_state = Arc::clone(&self.async_state);
+                let Ok(mut ag) = async_state.lock() else {
+                    return Some(Err("async state lock poisoned".to_owned()));
+                };
+                if let Some(br) = self.body_stream {
+                    loop {
+                        match ag.stream_read_bytes(br, STREAM_CHUNK_ITEMS) {
+                            Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                                self.pending_body_read = true;
+                                let producer_dead =
+                                    !ag.stream_writable_is_host(br).unwrap_or(false);
+                                if producer_dead {
+                                    self.cleanup_body(&mut ag);
+                                    return Some(Err(
+                                        "WASI 0.3 HTTP handler exited without closing response body stream"
+                                            .to_owned(),
+                                    ));
+                                }
+                                let _ = self.ensure_body_ws(&mut ag, br);
+                                if !body.is_empty() {
+                                    self.prefetched_bytes = VecDeque::from(body);
+                                    self.body_eof = false;
+                                }
+                                return None;
+                            }
+                            Ok((_, chunk)) if !chunk.is_empty() => {
+                                if self.total_body_read.saturating_add(chunk.len())
+                                    > self.max_body_bytes
+                                {
+                                    self.cleanup_body(&mut ag);
+                                    drop(ag);
+                                    self.resolve_done_err(&HttpErrorCode::HttpResponseBodySize(
+                                        Some(self.max_body_bytes as u64),
+                                    ));
+                                    return Some(Err(
+                                        "HTTP response body exceeded max_http_body_bytes"
+                                            .to_owned(),
+                                    ));
+                                }
+                                self.total_body_read += chunk.len();
+                                if body.is_empty() {
+                                    body = chunk;
+                                } else {
+                                    body.extend_from_slice(&chunk);
+                                }
+                            }
+                            Ok((code, _)) => {
+                                let status = AsyncResultCode::status(code);
+                                if status == AsyncResultCode::DROPPED
+                                    || status == AsyncResultCode::CANCELLED
+                                {
+                                    self.cleanup_body(&mut ag);
+                                    self.body_eof = true;
+                                    break;
+                                }
+                                if !body.is_empty() {
+                                    self.prefetched_bytes = VecDeque::from(body);
+                                    self.body_eof = false;
+                                }
+                                return None;
+                            }
+                            Err(e) => {
+                                self.cleanup_body(&mut ag);
+                                return Some(Err(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(tr_data) = self.trailers_data.take() {
+                    let tr = if tr_data.is_empty() {
+                        None
+                    } else {
+                        Some(tr_data)
+                    };
+                    return Some(Ok((body, tr)));
+                }
+                if let Some(tr_r) = self.trailers_future {
+                    let val_opt = match ag.future_read(tr_r) {
+                        Ok((code, _)) if AsyncResultCode::is_blocked(code) => {
+                            self.pending_trailers_read = true;
+                            let producer_dead = !ag.future_writable_is_host(tr_r).unwrap_or(false);
+                            if producer_dead {
+                                self.cleanup_trailers(&mut ag);
+                                return Some(Err(
+                                    "WASI 0.3 HTTP handler exited without resolving response trailers future"
+                                        .to_owned(),
+                                ));
+                            }
+                            let _ = self.ensure_trailers_ws(&mut ag, tr_r);
+                            if !body.is_empty() {
+                                self.prefetched_bytes = VecDeque::from(body);
+                                self.body_eof = false;
+                            }
+                            return None;
+                        }
+                        Ok((_, val)) => {
+                            self.cleanup_trailers(&mut ag);
+                            val
+                        }
+                        Err(e) => {
+                            self.cleanup_trailers(&mut ag);
+                            return Some(Err(e.to_string()));
+                        }
+                    };
+                    drop(ag);
+                    return match self.decode_trailers_val(val_opt) {
+                        P3TrailersPoll::Ready(tr) => Some(Ok((body, tr))),
+                        P3TrailersPoll::Pending => {
+                            if !body.is_empty() {
+                                self.prefetched_bytes = VecDeque::from(body);
+                                self.body_eof = false;
+                            }
+                            None
+                        }
+                        P3TrailersPoll::Aborted(msg) => Some(Err(msg)),
+                    };
+                }
+                return Some(Ok((body, None)));
+            }
+            let tr = self
+                .trailers_data
+                .take()
+                .filter(|tr_data| !tr_data.is_empty());
+            return Some(Ok((body, tr)));
+        }
+
         let mut body = Vec::new();
         let noop_waker = Waker::noop();
         let cx = Context::from_waker(noop_waker);
@@ -13713,7 +13884,7 @@ fn prepare_p3_incoming_request<T>(
         } else {
             (None, None)
         };
-        let (tr, tw) = match alloc_completion_future(&mut ag, trailers_ty) {
+        let (tr, tw) = match alloc_completion_future_arc(&mut ag, trailers_ty) {
             Ok(pair) => pair,
             Err(e) => {
                 if let Some(w) = bw {

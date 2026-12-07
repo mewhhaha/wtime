@@ -1542,7 +1542,11 @@ fn gen_indirect_cont_module(rng: &mut Rng) -> Vec<u8> {
     //   tag 2: $sw_tag    (type 13)
     let tags = vec![3, 0x00, 6, 0x00, 7, 0x00, 13];
 
-    let globals = vec![1, 0x7e, 1, 0x42, 0, 0x0b];
+    let globals = vec![
+        2, // 2 globals: 0 = exported i64 g_out, 1 = private GC churn sink (ref null $box)
+        0x7e, 1, 0x42, 0, 0x0b, // g0: (mut i64) = 0
+        0x63, 0, 1, 0xd0, 0, 0x0b, // g1: (mut (ref null 0)) = ref.null 0
+    ];
     let mut exps = vec![2];
     push_export(&mut exps, "run", 0, 7);
     push_export(&mut exps, "g_out", 3, 0);
@@ -1607,12 +1611,12 @@ fn gen_indirect_cont_module(rng: &mut Rng) -> Vec<u8> {
     emit_gc(&mut f4, 0x02);
     f4.extend_from_slice(&[0, 1, 0x20, 0, 0xac, 0x7c, 0x20, 1, 0xe2, 0, 0x21, 2]);
     // GC allocation churn INSIDE the continuation between suspend 1 and suspend 2!
-    // Allocate enough temporary `$box` structs (5500 * 24B = 132 KiB) to guarantee multiple Minor
+    // Allocate enough escaping `$box` structs (9000 * 24B = 216 KiB) to guarantee multiple Minor
     // GCs fire while suspended continuation roots are live, advancing incremental marking + sweep.
-    emit_i32(&mut f4, 5500);
+    emit_i32(&mut f4, 9000);
     f4.extend_from_slice(&[0x21, 4, 0x03, 0x40, 0x20, 4, 0x42, 9]);
     emit_gc(&mut f4, 0x00);
-    f4.extend_from_slice(&[0, 0x1a, 0x20, 4, 0x41, 1, 0x6b, 0x22, 4, 0x0d, 0, 0x0b]);
+    f4.extend_from_slice(&[0, 0x24, 1, 0x20, 4, 0x41, 1, 0x6b, 0x22, 4, 0x0d, 0, 0x0b]);
     // Second suspend inside try_table (catch $boom_tag -> block (result i32)):
     f4.extend_from_slice(&[
         0x02, 0x7f, // block (result i32)

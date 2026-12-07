@@ -498,13 +498,107 @@ struct AsyncTaskFrame {
     context_slots: [u32; 2],
 }
 
+const FAST_HANDLE_SLAB_CAP: usize = 128;
+
+/// Dense 2-tier `u32 -> V` table: O(1) flat `Vec<Option<V>>` indexing for low handle/channel IDs
+/// (`< 128`, covering virtually all per-request WASI P3 workloads with zero BTree node allocations)
+/// with bounded `BTreeMap<u32, V>` overflow for long-lived high-churn stores.
+#[derive(Clone, Debug)]
+struct FastHandleMap<V> {
+    slab: Vec<Option<V>>,
+    overflow: BTreeMap<u32, V>,
+    len: usize,
+}
+
+impl<V> Default for FastHandleMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> FastHandleMap<V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slab: Vec::new(),
+            overflow: BTreeMap::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, key: &u32) -> Option<&V> {
+        let k = *key as usize;
+        if k < FAST_HANDLE_SLAB_CAP {
+            self.slab.get(k).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(key)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &u32) -> Option<&mut V> {
+        let k = *key as usize;
+        if k < FAST_HANDLE_SLAB_CAP {
+            self.slab.get_mut(k).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(key)
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, val: V) -> Option<V> {
+        let k = key as usize;
+        if k < FAST_HANDLE_SLAB_CAP {
+            if k >= self.slab.len() {
+                self.slab.resize_with(k + 1, || None);
+            }
+            let prev = self.slab[k].replace(val);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        } else {
+            let prev = self.overflow.insert(key, val);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &u32) -> Option<V> {
+        let k = *key as usize;
+        let removed = if k < FAST_HANDLE_SLAB_CAP {
+            self.slab.get_mut(k).and_then(Option::take)
+        } else {
+            self.overflow.remove(key)
+        };
+        if removed.is_some() {
+            self.len -= 1;
+        }
+        removed
+    }
+}
+
 #[derive(Clone, Debug)]
 struct InstanceAsyncState {
     next_handle: u32,
-    handles: BTreeMap<u32, HandleEntry>,
-    waitables: BTreeMap<u32, WaitableMeta>,
-    waitable_sets: BTreeMap<u32, WaitableSetEntry>,
-    subtasks: BTreeMap<u32, SubtaskEntry>,
+    handles: FastHandleMap<HandleEntry>,
+    waitables: FastHandleMap<WaitableMeta>,
+    waitable_sets: FastHandleMap<WaitableSetEntry>,
+    subtasks: FastHandleMap<SubtaskEntry>,
     backpressure_count: u32,
     task_stack: Vec<AsyncTaskFrame>,
     sync_context_slots: [u32; 2],
@@ -514,10 +608,10 @@ impl Default for InstanceAsyncState {
     fn default() -> Self {
         Self {
             next_handle: 1,
-            handles: BTreeMap::new(),
-            waitables: BTreeMap::new(),
-            waitable_sets: BTreeMap::new(),
-            subtasks: BTreeMap::new(),
+            handles: FastHandleMap::new(),
+            waitables: FastHandleMap::new(),
+            waitable_sets: FastHandleMap::new(),
+            subtasks: FastHandleMap::new(),
             backpressure_count: 0,
             task_stack: Vec::new(),
             sync_context_slots: [0; 2],
@@ -542,9 +636,9 @@ pub struct AsyncStateTable {
     buffered_items: usize,
 
     instances: BTreeMap<u64, InstanceAsyncState>,
-    futures: BTreeMap<u32, FutureChannel>,
-    streams: BTreeMap<u32, StreamChannel>,
-    error_contexts: BTreeMap<u32, ErrorContextEntry>,
+    futures: FastHandleMap<FutureChannel>,
+    streams: FastHandleMap<StreamChannel>,
+    error_contexts: FastHandleMap<ErrorContextEntry>,
     buffer_wakers: Vec<(u64, Waker)>,
 
     legacy_task_return: Option<Option<ComponentVal>>,
@@ -573,9 +667,9 @@ impl AsyncStateTable {
             live_handles: 0,
             buffered_items: 0,
             instances,
-            futures: BTreeMap::new(),
-            streams: BTreeMap::new(),
-            error_contexts: BTreeMap::new(),
+            futures: FastHandleMap::new(),
+            streams: FastHandleMap::new(),
+            error_contexts: FastHandleMap::new(),
             buffer_wakers: Vec::new(),
             legacy_task_return: None,
         }

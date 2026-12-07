@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
-    AsContext, AsContextMut, Engine, Error, Extern, Func, Global, Linker as CoreLinker, Memory,
-    Module, Result, Store, StoreContext, StoreContextMut, Table, Val,
+    AsContext, AsContextMut, Engine, Error, Extern, Func, Global, Memory, Module, Result, Store,
+    StoreContext, StoreContextMut, Table, Val,
 };
 use wtime_component::{
     ActiveCallScope, Alias, AsyncStateTable, CanonFunc, Component, ComponentError,
@@ -24,8 +24,8 @@ use wtime_component::{
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
 use crate::async_canon::{
-    PendingNativeAsyncIo, WaitableWaitLowerer, eval_async_builtin, eval_async_lower,
-    invoke_async_lifted_async, invoke_async_lifted_with_native_resources,
+    CrossComponentLowerer, PendingNativeAsyncIo, WaitableWaitLowerer, eval_async_builtin,
+    eval_async_lower, invoke_async_lifted_async, invoke_async_lifted_with_native_resources,
     validate_async_callback_func, validate_async_lifted_core_func,
 };
 use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, invoke_lifted_async};
@@ -42,7 +42,8 @@ use crate::linker::{
     lookup_semver_compatible_by, val_types_compatible,
 };
 use crate::resource::{
-    NativeResourceDestructor, NativeResources, component_err, trap_uncaught_wasm_exception,
+    NativeResourceDestructor, NativeResources, NativeResourcesTemplate, component_err,
+    trap_uncaught_wasm_exception,
 };
 use crate::typed::{ComponentLift, ComponentLower, TypedComponentFunc};
 
@@ -651,6 +652,65 @@ impl<T> NativeComponentInstanceBag<T> {
     pub fn export_names(&self) -> Vec<&str> {
         self.exports.keys().map(String::as_str).collect()
     }
+
+    /// Iterates over all `(name, export)` pairs in lexicographical order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &NativeComponentExport<T>)> {
+        self.exports.iter().map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+/// Shared execution context (resource table, Component Model Async handle/waitable table, and
+/// pending async I/O registry) enabling multiple independently instantiated
+/// [`NativeComponentInstance`]s on the same [`wtime_aot_host::Store`] to share `own<R>` /
+/// `borrow<R>` resource handles, streams, futures, and cooperative async waitable sets.
+pub struct NativeComponentContext<T> {
+    pub(crate) resources: NativeResources<T>,
+    pub(crate) async_state: Arc<Mutex<AsyncStateTable>>,
+    pub(crate) pending_io: PendingNativeAsyncIo,
+}
+
+impl<T> Clone for NativeComponentContext<T> {
+    fn clone(&self) -> Self {
+        Self {
+            resources: self.resources.clone(),
+            async_state: Arc::clone(&self.async_state),
+            pending_io: self.pending_io.clone(),
+        }
+    }
+}
+
+impl<T> NativeComponentContext<T> {
+    /// Creates a new shared [`NativeComponentContext`] enforcing `limits`.
+    pub fn new(limits: ComponentLimits) -> Self {
+        let resources = NativeResources::new(limits.max_resource_handles);
+        let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
+            limits.max_resource_handles,
+            limits.max_list_elements.min(65_536),
+        )));
+        crate::canon::register_resource_async_state(resources.table(), &async_state);
+        let pending_io = PendingNativeAsyncIo::new();
+        Self {
+            resources,
+            async_state,
+            pending_io,
+        }
+    }
+
+    /// Returns the shared [`ResourceTable`] backing all components instantiated in this context.
+    pub fn resources(&self) -> &Arc<Mutex<ResourceTable>> {
+        self.resources.table()
+    }
+
+    /// Returns the native resource registry shared across this context.
+    pub fn native_resources(&self) -> &NativeResources<T> {
+        &self.resources
+    }
+
+    /// Returns the shared [`AsyncStateTable`] backing Component Model Async operations in this
+    /// context.
+    pub fn async_state(&self) -> &Arc<Mutex<AsyncStateTable>> {
+        &self.async_state
+    }
 }
 
 /// An instantiated native AOT WebAssembly Component bound to a [`wtime_aot_host::Store`] and
@@ -659,6 +719,7 @@ pub struct NativeComponentInstance<T> {
     exports: NativeComponentInstanceBag<T>,
     resources: NativeResources<T>,
     async_state: Arc<Mutex<AsyncStateTable>>,
+    pending_io: PendingNativeAsyncIo,
 }
 
 impl<T> Clone for NativeComponentInstance<T> {
@@ -667,6 +728,7 @@ impl<T> Clone for NativeComponentInstance<T> {
             exports: self.exports.clone(),
             resources: self.resources.clone(),
             async_state: Arc::clone(&self.async_state),
+            pending_io: self.pending_io.clone(),
         }
     }
 }
@@ -696,9 +758,33 @@ impl<T> NativeComponentInstance<T> {
         &self.async_state
     }
 
+    /// Returns a cloneable [`NativeComponentContext`] sharing this instance's resource table,
+    /// async state table, and pending async I/O registry so peer components instantiated via
+    /// [`NativeComponentLinker::instantiate_with_context`] share resource and async handle spaces.
+    pub fn context(&self) -> NativeComponentContext<T> {
+        NativeComponentContext {
+            resources: self.resources.clone(),
+            async_state: Arc::clone(&self.async_state),
+            pending_io: self.pending_io.clone(),
+        }
+    }
+
     /// Returns the top-level export bag of this component instance.
     pub fn exports(&self) -> &NativeComponentInstanceBag<T> {
         &self.exports
+    }
+
+    /// Clones a top-level export by name (using SemVer-compatible lookup for versioned names).
+    pub fn export(&self, name: &str) -> Result<NativeComponentExport<T>> {
+        self.exports
+            .get(name)
+            .cloned()
+            .ok_or_else(|| component_err(ComponentError::link(format!("unknown export '{name}'"))))
+    }
+
+    /// Clones a top-level exported interface/instance bag by name (using SemVer-compatible lookup).
+    pub fn export_instance(&self, name: &str) -> Result<NativeComponentInstanceBag<T>> {
+        self.get_instance(name).cloned()
     }
 
     /// Looks up a top-level exported component function by name.
@@ -939,8 +1025,9 @@ struct PreState<T> {
     limits: ComponentLimits,
     bindings: BTreeMap<String, ImportBinding<T>>,
     root_plan: PreRootPlan<T>,
-    resources: Vec<NativeHostResource<T>>,
+    resources_template: NativeResourcesTemplate<T>,
     waitable_wait_lowerer: Option<WaitableWaitLowerer<T>>,
+    cross_lowerer: Option<CrossComponentLowerer<T>>,
 }
 
 /// Pre-validated, cheaply cloneable instantiation template for a [`NativeComponent`].
@@ -998,8 +1085,34 @@ impl<T: 'static> NativeComponentInstancePre<T> {
         instantiate_from_snapshot(
             &self.inner.engine,
             self.inner.waitable_wait_lowerer.as_ref(),
+            self.inner.cross_lowerer.as_ref(),
             self.inner.limits,
-            &self.inner.resources,
+            None,
+            Some(&self.inner.resources_template),
+            None,
+            &self.inner.bindings,
+            Some(&self.inner.root_plan),
+            store,
+            &self.inner.component,
+            false,
+        )
+    }
+
+    /// Instantiates this pre-validated component into `store`, sharing `context`'s resource table,
+    /// async state table, and pending async I/O registry with peer components in the same context.
+    pub fn instantiate_with_context(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        context: &NativeComponentContext<T>,
+    ) -> Result<NativeComponentInstance<T>> {
+        instantiate_from_snapshot(
+            &self.inner.engine,
+            self.inner.waitable_wait_lowerer.as_ref(),
+            self.inner.cross_lowerer.as_ref(),
+            self.inner.limits,
+            None,
+            Some(&self.inner.resources_template),
+            Some(context),
             &self.inner.bindings,
             Some(&self.inner.root_plan),
             store,
@@ -1009,9 +1122,41 @@ impl<T: 'static> NativeComponentInstancePre<T> {
     }
 }
 
+fn export_contains_store_bound_guest<T>(exp: &NativeComponentExport<T>) -> bool {
+    match exp {
+        NativeComponentExport::Func(NativeComponentFunc::Lifted { .. }) => true,
+        NativeComponentExport::Instance(bag) => {
+            bag.exports.values().any(export_contains_store_bound_guest)
+        }
+        _ => false,
+    }
+}
+
+fn export_to_import_binding<T>(
+    engine: &Engine,
+    exp: &NativeComponentExport<T>,
+) -> Result<ImportBinding<T>> {
+    match exp {
+        NativeComponentExport::Func(f) => Ok(ImportBinding::Func(f.clone())),
+        NativeComponentExport::Instance(bag) => Ok(ImportBinding::Instance(bag.clone())),
+        NativeComponentExport::Value(v) => Ok(ImportBinding::Value(v.clone())),
+        NativeComponentExport::ResourceType(id) => Ok(ImportBinding::Resource(*id)),
+        NativeComponentExport::Type(ct) => {
+            let rt = component_type_to_resolved(ct).unwrap_or(ResolvedType::Instance(Vec::new()));
+            Ok(ImportBinding::Type(rt))
+        }
+        NativeComponentExport::Component(decoded) => {
+            let compiled =
+                compile_decoded_tree(engine, DecodedNodeRef::root(Arc::new(decoded.clone())))?;
+            Ok(ImportBinding::Component(compiled))
+        }
+        NativeComponentExport::CoreModule(m) => Ok(ImportBinding::CoreModule(m.clone())),
+    }
+}
+
 fn build_linker_bindings<T>(
     linker: &NativeComponentLinker<T>,
-) -> BTreeMap<String, ImportBinding<T>> {
+) -> Result<BTreeMap<String, ImportBinding<T>>> {
     let mut bindings = BTreeMap::new();
     for (name, hf) in &linker.funcs {
         bindings.insert(
@@ -1036,7 +1181,10 @@ fn build_linker_bindings<T>(
     for (name, m) in &linker.core_modules {
         bindings.insert(name.clone(), ImportBinding::CoreModule(m.clone()));
     }
-    bindings
+    for (name, exp) in &linker.component_exports {
+        bindings.insert(name.clone(), export_to_import_binding(&linker.engine, exp)?);
+    }
+    Ok(bindings)
 }
 
 fn effective_limits(
@@ -2046,10 +2194,19 @@ pub(crate) fn instantiate_pre_with_linker<T: 'static>(
             ))));
         }
     }
-    let bindings = build_linker_bindings(linker);
+    for (name, exp) in &linker.component_exports {
+        if export_contains_store_bound_guest(exp) {
+            return Err(component_err(ComponentError::link(format!(
+                "linker export '{name}' references a Store-bound guest component instance and cannot be captured in a cross-Store NativeComponentInstancePre; use NativeComponentComposer for static composition or instantiate_with_context on the same Store"
+            ))));
+        }
+    }
+    let bindings = build_linker_bindings(linker)?;
 
     let root_plan =
         pre_validate_component_imports(linker.engine(), &component.compiled, &bindings)?;
+    let resources_template =
+        NativeResourcesTemplate::from_host_resources(&resources, limits.max_resource_handles);
 
     Ok(NativeComponentInstancePre {
         inner: Arc::new(PreState {
@@ -2058,8 +2215,9 @@ pub(crate) fn instantiate_pre_with_linker<T: 'static>(
             limits,
             bindings,
             root_plan,
-            resources,
+            resources_template,
             waitable_wait_lowerer: linker.waitable_wait_lowerer.as_ref().map(Arc::clone),
+            cross_lowerer: linker.cross_lowerer.clone(),
         }),
     })
 }
@@ -2076,12 +2234,45 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
     }
     let limits = effective_limits(linker.limits, component.limits());
     let resources = linker.collect_all_resources();
-    let bindings = build_linker_bindings(linker);
+    let bindings = build_linker_bindings(linker)?;
     instantiate_from_snapshot(
         linker.engine(),
         linker.waitable_wait_lowerer.as_ref(),
+        linker.cross_lowerer.as_ref(),
         limits,
-        &resources,
+        Some(&resources),
+        None,
+        None,
+        &bindings,
+        None,
+        store,
+        component,
+        true,
+    )
+}
+
+pub(crate) fn instantiate_with_linker_and_context<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    store: impl AsContextMut<Data = T>,
+    component: &NativeComponent,
+    context: &NativeComponentContext<T>,
+) -> Result<NativeComponentInstance<T>> {
+    if !Engine::same(linker.engine(), component.engine()) {
+        return Err(component_err(ComponentError::link(
+            "NativeComponent was compiled with a different Engine than NativeComponentLinker",
+        )));
+    }
+    let limits = effective_limits(linker.limits, component.limits());
+    let resources = linker.collect_all_resources();
+    let bindings = build_linker_bindings(linker)?;
+    instantiate_from_snapshot(
+        linker.engine(),
+        linker.waitable_wait_lowerer.as_ref(),
+        linker.cross_lowerer.as_ref(),
+        limits,
+        Some(&resources),
+        None,
+        Some(context),
         &bindings,
         None,
         store,
@@ -2094,8 +2285,11 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
 fn instantiate_from_snapshot<T: 'static>(
     engine: &Engine,
     waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
+    cross_lowerer: Option<&CrossComponentLowerer<T>>,
     limits: ComponentLimits,
-    host_resources: &[NativeHostResource<T>],
+    host_resources: Option<&[NativeHostResource<T>]>,
+    resources_template: Option<&NativeResourcesTemplate<T>>,
+    shared_context: Option<&NativeComponentContext<T>>,
     bindings: &BTreeMap<String, ImportBinding<T>>,
     root_plan: Option<&PreRootPlan<T>>,
     mut store: impl AsContextMut<Data = T>,
@@ -2108,22 +2302,57 @@ fn instantiate_from_snapshot<T: 'static>(
         )));
     }
 
-    let resources = NativeResources::new(limits.max_resource_handles);
-    for hr in host_resources {
-        resources.register_type(hr.type_id, Some(hr.name.clone()), false, hr.dtor.clone())?;
-    }
-    let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
-        limits.max_resource_handles,
-        limits.max_list_elements.min(65_536),
-    )));
-    crate::canon::register_resource_async_state(resources.table(), &async_state);
-    let pending_io = PendingNativeAsyncIo::new();
+    let (resources, async_state, pending_io, is_root_async) = if let Some(shared) = shared_context {
+        if let Some(tmpl) = resources_template {
+            tmpl.merge_into(&shared.resources)?;
+        } else if let Some(hrs) = host_resources {
+            for hr in hrs {
+                shared.resources.register_type_if_absent(
+                    hr.type_id,
+                    Some(hr.name.clone()),
+                    false,
+                    hr.dtor.clone(),
+                )?;
+            }
+        }
+        (
+            shared.resources.clone(),
+            Arc::clone(&shared.async_state),
+            shared.pending_io.clone(),
+            false,
+        )
+    } else {
+        let resources = if let Some(tmpl) = resources_template {
+            tmpl.instantiate(limits.max_resource_handles)
+        } else {
+            let resources = NativeResources::new(limits.max_resource_handles);
+            if let Some(hrs) = host_resources {
+                for hr in hrs {
+                    resources.register_type(
+                        hr.type_id,
+                        Some(hr.name.clone()),
+                        false,
+                        hr.dtor.clone(),
+                    )?;
+                }
+            }
+            resources
+        };
+        let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
+            limits.max_resource_handles,
+            limits.max_list_elements.min(65_536),
+        )));
+        crate::canon::register_resource_async_state(resources.table(), &async_state);
+        let pending_io = PendingNativeAsyncIo::new();
+        (resources, async_state, pending_io, true)
+    };
 
     let mut ctx = store.as_context_mut();
     let mut outer = Vec::new();
     let exports = eval_component(
         engine,
         waitable_wait_lowerer,
+        cross_lowerer,
         &mut ctx,
         &component.compiled,
         bindings,
@@ -2131,7 +2360,7 @@ fn instantiate_from_snapshot<T: 'static>(
         &resources,
         &async_state,
         &pending_io,
-        true,
+        is_root_async,
         validate_root_imports,
         &mut outer,
         limits,
@@ -2141,6 +2370,7 @@ fn instantiate_from_snapshot<T: 'static>(
         exports,
         resources,
         async_state,
+        pending_io,
     })
 }
 
@@ -2211,6 +2441,7 @@ fn resolved_type_to_export<T>(rt: &ResolvedType) -> NativeComponentExport<T> {
 fn eval_component<T: 'static>(
     engine: &Engine,
     waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
+    cross_lowerer: Option<&CrossComponentLowerer<T>>,
     store: &mut StoreContextMut<'_, T>,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
@@ -2269,26 +2500,43 @@ fn eval_component<T: 'static>(
                                     )))
                                 })?
                                 .clone();
-                            let mut core_linker: CoreLinker<T> = CoreLinker::new(engine);
-                            for (mod_name, inst_idx) in args {
-                                let arg_bag = scope
-                                    .core_instances
-                                    .get(*inst_idx as usize)
-                                    .ok_or_else(|| {
-                                        component_err(ComponentError::link(format!(
-                                            "core instance index {inst_idx} out of bounds"
-                                        )))
-                                    })?;
-                                for (field_name, ext) in &arg_bag.exports {
-                                    core_linker.define(
-                                        &*store,
-                                        mod_name,
-                                        field_name,
-                                        ext.clone(),
-                                    )?;
+                            // Validate all core instance argument indices upfront and resolve
+                            // positional core imports directly into `Instance::new` without
+                            // allocating a throwaway `CoreLinker` / `HashMap` per instantiation.
+                            for (_, inst_idx) in args {
+                                if (*inst_idx as usize) >= scope.core_instances.len() {
+                                    return Err(component_err(ComponentError::link(format!(
+                                        "core instance index {inst_idx} out of bounds"
+                                    ))));
                                 }
                             }
-                            let inst = core_linker.instantiate(&mut *store, &core_mod)?;
+                            let mut resolved_externs = Vec::with_capacity(core_mod.imports().len());
+                            for imp in core_mod.imports() {
+                                let mut found = None;
+                                for (mod_name, inst_idx) in args.iter().rev() {
+                                    if mod_name == imp.module()
+                                        && let Some(ext) = scope.core_instances[*inst_idx as usize]
+                                            .exports
+                                            .get(imp.name())
+                                    {
+                                        found = Some(ext.clone());
+                                        break;
+                                    }
+                                }
+                                let ext = found.ok_or_else(|| {
+                                    component_err(ComponentError::link(format!(
+                                        "missing core import `{}::{}`",
+                                        imp.module(),
+                                        imp.name()
+                                    )))
+                                })?;
+                                resolved_externs.push(ext);
+                            }
+                            let inst = wtime_aot_host::Instance::new(
+                                &mut *store,
+                                &core_mod,
+                                &resolved_externs,
+                            )?;
                             let mut exports = BTreeMap::new();
                             for exp in core_mod.exports() {
                                 let name = exp.name().to_owned();
@@ -2391,6 +2639,7 @@ fn eval_component<T: 'static>(
                             let res = eval_component(
                                 engine,
                                 waitable_wait_lowerer,
+                                cross_lowerer,
                                 store,
                                 &nested,
                                 &nested_imports,
@@ -2459,6 +2708,7 @@ fn eval_component<T: 'static>(
                         async_state,
                         pending_io,
                         waitable_wait_lowerer,
+                        cross_lowerer,
                         limits,
                     )?;
                 }
@@ -3384,6 +3634,7 @@ fn eval_canon<T: 'static>(
     async_state: &Arc<Mutex<AsyncStateTable>>,
     pending_io: &PendingNativeAsyncIo,
     waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
+    cross_lowerer: Option<&CrossComponentLowerer<T>>,
     limits: ComponentLimits,
 ) -> Result<()> {
     match canon {
@@ -3553,6 +3804,21 @@ fn eval_canon<T: 'static>(
                     return Ok(());
                 }
                 let func_ty = target.ty().clone();
+                if matches!(target, NativeComponentFunc::Lifted { .. })
+                    && let Some(cl) = cross_lowerer
+                {
+                    let core_fn = cl.lower_func(
+                        engine,
+                        store,
+                        target,
+                        func_ty,
+                        runtime_opts,
+                        resources,
+                        true,
+                    )?;
+                    scope.core_funcs.push(core_fn);
+                    return Ok(());
+                }
                 let core_fn =
                     eval_async_lower(engine, store, target, func_ty, runtime_opts, resources)?;
                 scope.core_funcs.push(core_fn);
@@ -3657,20 +3923,30 @@ fn eval_canon<T: 'static>(
                         let core_sig =
                             core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
                         let may_leave_flag = Arc::clone(may_leave);
-                        let core_fn = Func::try_new(
-                            &mut *store,
-                            core_sig,
-                            move |mut caller, core_args, core_results| {
-                                ensure_may_leave(Some(&may_leave_flag))?;
-                                callee_core
-                                    .call(&mut caller, core_args, core_results)
-                                    .map_err(trap_uncaught_wasm_exception)
-                            },
-                        )?;
+                        let core_fn = if let Some(cl) = cross_lowerer {
+                            cl.lower_direct_scalar(
+                                engine,
+                                store,
+                                core_sig,
+                                callee_core,
+                                may_leave_flag,
+                            )?
+                        } else {
+                            Func::try_new(
+                                &mut *store,
+                                core_sig,
+                                move |mut caller, core_args, core_results| {
+                                    ensure_may_leave(Some(&may_leave_flag))?;
+                                    callee_core
+                                        .call(&mut caller, core_args, core_results)
+                                        .map_err(trap_uncaught_wasm_exception)
+                                },
+                            )?
+                        };
                         scope.core_funcs.push(core_fn);
                         return Ok(());
                     }
-                    FlatScalarBypass::UnboxedNormalized => {
+                    FlatScalarBypass::UnboxedNormalized if cross_lowerer.is_none() => {
                         // Sub-word / `bool` / float primitives: lightweight stack-only unboxed
                         // scalar trampoline (zero `Vec<ComponentVal>` allocation).
                         let core_sig =
@@ -3706,8 +3982,22 @@ fn eval_canon<T: 'static>(
                         scope.core_funcs.push(core_fn);
                         return Ok(());
                     }
-                    FlatScalarBypass::None => {}
+                    FlatScalarBypass::UnboxedNormalized | FlatScalarBypass::None => {}
                 }
+            }
+
+            if let Some(cl) = cross_lowerer {
+                let core_fn = cl.lower_func(
+                    engine,
+                    store,
+                    target,
+                    func_ty,
+                    runtime_opts,
+                    resources,
+                    false,
+                )?;
+                scope.core_funcs.push(core_fn);
+                return Ok(());
             }
 
             let core_sig = core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;

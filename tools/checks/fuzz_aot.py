@@ -702,7 +702,7 @@ def gen_indirect_cont_module(rng: random.Random) -> bytes:
     funcs = bytes([8, 1, 1, 1, 1, 2, 8, 11, 8])
     tables = bytes([2, 0x70, 0x01, 4, 8, 0x70, 0x05, 4, 8])
     tags = bytes([3, 0x00, 6, 0x00, 7, 0x00, 13])
-    globs = bytes([1, 0x7E, 1, 0x42, 0, 0x0B])
+    globs = bytes([2, 0x7E, 1, 0x42, 0, 0x0B, 0x63, 0, 1, 0xD0, 0, 0x0B])
     exps = bytes([2]) + export_entry("run", 0, 7) + export_entry("g_out", 3, 0)
     elems = bytes([
         3,
@@ -721,8 +721,8 @@ def gen_indirect_cont_module(rng: random.Random) -> bytes:
         b"\x20\x00\x41\x11\x6a\x20\x01" + gc_op(0x02) + b"\x00\x01" + i64_const(0x1234) + b"\x85"
         + gc_op(0x00) + b"\x00\x21\x03"
         + b"\x20\x01" + gc_op(0x02) + b"\x00\x01\x20\x00\xac\x7c\x20\x01\xe2\x00\x21\x02"
-        + i32_const(5500) + b"\x21\x04\x03\x40\x20\x04\x42\x09" + gc_op(0x00)
-        + b"\x00\x1a\x20\x04\x41\x01\x6b\x22\x04\x0d\x00\x0b"
+        + i32_const(9000) + b"\x21\x04\x03\x40\x20\x04\x42\x09" + gc_op(0x00)
+        + b"\x00\x24\x01\x20\x04\x41\x01\x6b\x22\x04\x0d\x00\x0b"
         + b"\x02\x7f\x1f\x40\x01\x00\x01\x00\x20\x02" + gc_op(0x02) + b"\x00\x01\x20\x03\xd4\xe2\x00"
         + gc_op(0x02) + b"\x00\x01\x20\x03" + gc_op(0x02) + b"\x00\x01\x7c\x0f\x0b\x00\x0b"
         + b"\xac\x20\x02" + gc_op(0x02) + b"\x00\x01\x85\x20\x03" + gc_op(0x02) + b"\x00\x01\x7c"

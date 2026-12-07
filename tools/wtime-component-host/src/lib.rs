@@ -54,6 +54,7 @@
 pub mod async_canon;
 pub mod async_rt;
 pub mod canon;
+pub mod compose;
 pub mod http2;
 pub mod instance;
 pub mod linker;
@@ -104,6 +105,7 @@ pub use canon::{
     byte_size, core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
     core_func_type_to_aot, ensure_memory32, flat_types,
 };
+pub use compose::NativeComponentComposer;
 pub use http2::{
     H2BodyChunk, H2BodySender, H2BodyStream, H2ClientConn, H2ClientPool, H2Config, H2Error,
     H2ErrorCode, H2ErrorScope, H2Header, H2PoolKey, H2RequestHead, H2ResponseFuture,
@@ -111,8 +113,8 @@ pub use http2::{
     HpackDecoder, HpackEncoder, alpn_protocols_with_h2, is_h2c_preface, is_h2c_preface_prefix,
 };
 pub use instance::{
-    NativeComponent, NativeComponentExport, NativeComponentFunc, NativeComponentInstance,
-    NativeComponentInstanceBag, NativeComponentInstancePre,
+    NativeComponent, NativeComponentContext, NativeComponentExport, NativeComponentFunc,
+    NativeComponentInstance, NativeComponentInstanceBag, NativeComponentInstancePre,
 };
 pub use linker::{
     NativeComponentLinker, NativeHostCallContext, NativeHostCallback, NativeHostFunc,
@@ -162,11 +164,12 @@ pub use wtime_aot_host::{
 };
 pub use wtime_component::{
     ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, COMPONENT_HEADER,
-    CallBorrowScope, Component, ComponentError, ComponentErrorKind, ComponentFuncType,
-    ComponentLimits, ComponentResult, ComponentType, ComponentVal, DecodedComponent,
-    DecodedSection, FutureWritePlan, HOST_ASYNC_INSTANCE_ID, HostDestructor, PendingDtor,
-    PendingHostDtor, ResourceHandle, ResourceTable, ResourceTypeId, StreamWritePlan,
-    StringEncoding, SubtaskState, ValType, VariantCase, WaitableEvent, WasiP2Types,
+    CallBorrowScope, Component, ComponentComposer, ComponentError, ComponentErrorKind,
+    ComponentFuncType, ComponentLimits, ComponentResult, ComponentType, ComponentVal,
+    ComposedComponentPlan, DecodedComponent, DecodedSection, FutureWritePlan,
+    HOST_ASYNC_INSTANCE_ID, HostDestructor, PendingDtor, PendingHostDtor, ResourceHandle,
+    ResourceTable, ResourceTypeId, Sort, StreamWritePlan, StringEncoding, SubtaskState, ValType,
+    VariantCase, WaitableEvent, WasiP2Types, compose_plug, encode_component,
     fresh_resource_type_id, pack_handle_pair, unpack_handle_pair, wit,
 };
 pub use wtime_wasi_host::{

@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use wtime_aot_host::{
-    AsContext, AsContextMut, Caller, Engine, Error, Extern, Func, Linker as CoreLinker, Memory,
-    Result, Store, StoreContextMut, Val, WasmParams,
+    AsContext, AsContextMut, Caller, Engine, Error, Func, Memory, Result, Store, StoreContextMut,
+    Val, WasmParams,
 };
 use wtime_component::{
     ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, CallBorrowScope, CanonFunc,
@@ -34,13 +34,15 @@ use crate::async_rt::{
 use crate::canon::{
     FlatCursor, MAX_FLAT_PARAMS, NativeCanonOptions, OwnTransferJournal, PreallocGuestGuard,
     alignment, aot_func_type_matches, byte_size, check_aligned_range, check_aligned_range_opts,
-    checked_ptr_add, collect_lifted_arg_allocs, core_func_type_to_aot, ensure_may_leave,
-    ensure_memory32, flat_types, lift_async_lowered_args_journaled, lift_flat_journaled,
+    checked_ptr_add, collect_lifted_arg_allocs, core_func_type_for_lower, core_func_type_to_aot,
+    ensure_may_leave, ensure_memory32, flat_types, invoke_lifted_with_native_resources,
+    lift_async_lowered_args_journaled, lift_flat_journaled, lift_lowered_args_journaled,
     load_from_memory_journaled, load_string, lower_async_lowered_result_with_native_resources,
-    prepare_lifted_args, store_to_memory, store_to_memory_journaled, validate_realloc_func,
-    write_bytes,
+    lower_lowered_result_with_native_resources, prepare_lifted_args, store_to_memory,
+    store_to_memory_journaled, validate_realloc_func, write_bytes,
 };
 use crate::instance::NativeComponentFunc;
+use crate::linker::NativeHostCallContext;
 use crate::resource::{NativeResources, component_err, trap_uncaught_wasm_exception};
 
 /// Shared per-component-tree registry tracking pending blocked `future.read` / `stream.read`
@@ -50,6 +52,8 @@ use crate::resource::{NativeResources, component_err, trap_uncaught_wasm_excepti
 pub struct PendingNativeAsyncIo {
     reads: Arc<Mutex<BTreeMap<(u64, u32), PendingReadTarget>>>,
     writes: Arc<Mutex<BTreeMap<(u64, u32), OwnTransferJournal>>>,
+    read_count: Arc<AtomicUsize>,
+    write_count: Arc<AtomicUsize>,
 }
 
 struct PendingReadTarget {
@@ -65,29 +69,479 @@ impl PendingNativeAsyncIo {
     }
 
     fn insert_read(&self, instance_id: u64, handle: u32, target: PendingReadTarget) {
-        if let Ok(mut guard) = self.reads.lock() {
-            guard.insert((instance_id, handle), target);
+        if let Ok(mut guard) = self.reads.lock()
+            && guard.insert((instance_id, handle), target).is_none()
+        {
+            self.read_count.fetch_add(1, Ordering::Release);
         }
     }
 
     fn remove_read(&self, instance_id: u64, handle: u32) -> Option<PendingReadTarget> {
-        self.reads
+        if self.read_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let removed = self
+            .reads
             .lock()
             .ok()
-            .and_then(|mut guard| guard.remove(&(instance_id, handle)))
+            .and_then(|mut guard| guard.remove(&(instance_id, handle)));
+        if removed.is_some() {
+            self.read_count.fetch_sub(1, Ordering::Release);
+        }
+        removed
     }
 
     fn insert_write(&self, instance_id: u64, handle: u32, journal: OwnTransferJournal) {
-        if let Ok(mut guard) = self.writes.lock() {
-            guard.insert((instance_id, handle), journal);
+        if let Ok(mut guard) = self.writes.lock()
+            && guard.insert((instance_id, handle), journal).is_none()
+        {
+            self.write_count.fetch_add(1, Ordering::Release);
         }
     }
 
     fn remove_write(&self, instance_id: u64, handle: u32) -> Option<OwnTransferJournal> {
-        self.writes
+        if self.write_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let removed = self
+            .writes
             .lock()
             .ok()
-            .and_then(|mut guard| guard.remove(&(instance_id, handle)))
+            .and_then(|mut guard| guard.remove(&(instance_id, handle)));
+        if removed.is_some() {
+            self.write_count.fetch_sub(1, Ordering::Release);
+        }
+        removed
+    }
+}
+
+type LowerComponentFuncFn<T> = Arc<
+    dyn Fn(
+            &Engine,
+            &mut StoreContextMut<'_, T>,
+            NativeComponentFunc<T>,
+            ComponentFuncType,
+            NativeCanonOptions,
+            &NativeResources<T>,
+            bool,
+        ) -> Result<Func>
+        + Send
+        + Sync,
+>;
+
+type LowerDirectScalarFn<T> = Arc<
+    dyn Fn(
+            &Engine,
+            &mut StoreContextMut<'_, T>,
+            wtime_aot_host::FuncType,
+            Func,
+            Arc<AtomicBool>,
+        ) -> Result<Func>
+        + Send
+        + Sync,
+>;
+
+/// Internal closure bundle capturing `T: Send + 'static` so cross-component `canon lower`
+/// boundaries execute via [`wtime_aot_host::Func::try_new_reentrant_async`], allowing downstream
+/// components (sync or async, stackful or callback-driven) to cooperatively suspend the active
+/// guest fiber while still completing synchronously under `call()` when non-suspending.
+pub(crate) struct CrossComponentLowerer<T> {
+    lower_component_func: LowerComponentFuncFn<T>,
+    lower_direct_scalar: LowerDirectScalarFn<T>,
+}
+
+impl<T> Clone for CrossComponentLowerer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            lower_component_func: Arc::clone(&self.lower_component_func),
+            lower_direct_scalar: Arc::clone(&self.lower_direct_scalar),
+        }
+    }
+}
+
+impl<T> CrossComponentLowerer<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_func(
+        &self,
+        engine: &Engine,
+        store: &mut StoreContextMut<'_, T>,
+        target: NativeComponentFunc<T>,
+        func_ty: ComponentFuncType,
+        runtime_opts: NativeCanonOptions,
+        resources: &NativeResources<T>,
+        is_async_lower: bool,
+    ) -> Result<Func> {
+        (self.lower_component_func)(
+            engine,
+            store,
+            target,
+            func_ty,
+            runtime_opts,
+            resources,
+            is_async_lower,
+        )
+    }
+
+    pub(crate) fn lower_direct_scalar(
+        &self,
+        engine: &Engine,
+        store: &mut StoreContextMut<'_, T>,
+        core_sig: wtime_aot_host::FuncType,
+        callee_core: Func,
+        may_leave: Arc<AtomicBool>,
+    ) -> Result<Func> {
+        (self.lower_direct_scalar)(engine, store, core_sig, callee_core, may_leave)
+    }
+}
+
+struct YieldIfAsyncFuture {
+    yielded: bool,
+}
+
+impl YieldIfAsyncFuture {
+    fn new() -> Self {
+        Self { yielded: false }
+    }
+}
+
+impl Future for YieldIfAsyncFuture {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.yielded || cx.waker().will_wake(std::task::Waker::noop()) {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+async fn invoke_component_func_on_caller<'a, T: Send + 'static>(
+    mut caller: Caller<'a, T>,
+    target: &NativeComponentFunc<T>,
+    resources: &NativeResources<T>,
+    args: &[ComponentVal],
+) -> std::result::Result<(Caller<'a, T>, Option<ComponentVal>), (Error, bool)> {
+    match target {
+        NativeComponentFunc::Host(h) => {
+            if let Some(ref async_cb) = h.async_callback {
+                let async_ctx =
+                    NativeAsyncHostCallContext::new(caller, Arc::clone(resources.table()));
+                let (returned_ctx, out) = async_cb(async_ctx, args.to_vec())
+                    .await
+                    .map_err(|err| (err, false))?;
+                let caller = returned_ctx.into_caller().map_err(|err| (err, false))?;
+                Ok((caller, out))
+            } else {
+                let res = {
+                    let mut ctx =
+                        NativeHostCallContext::new(caller.as_context_mut(), resources.table());
+                    (h.callback)(&mut ctx, args)
+                };
+                res.map(|v| (caller, v)).map_err(|err| (err, false))
+            }
+        }
+        NativeComponentFunc::Lifted {
+            core_func,
+            ty,
+            opts,
+            resources: res,
+            is_async: false,
+            ..
+        } => {
+            let out =
+                invoke_lifted_with_native_resources(&mut caller, *core_func, ty, opts, res, args)?;
+            Ok((caller, out))
+        }
+        NativeComponentFunc::Lifted {
+            core_func,
+            ty,
+            result_arc,
+            opts,
+            resources: res,
+            is_async: true,
+            callback,
+            async_state,
+            pending_io,
+        } => {
+            if args.len() != ty.params.len() {
+                return Err((
+                    component_err(ComponentError::canon(format!(
+                        "argument count mismatch: expected {}, got {}",
+                        ty.params.len(),
+                        args.len()
+                    ))),
+                    true,
+                ));
+            }
+            let async_instance_id = opts.async_instance_id;
+            let (core_args, borrow_guard, arg_transfers) = match prepare_lifted_args(
+                &mut caller.as_context_mut(),
+                ty,
+                opts,
+                res.table(),
+                args,
+            ) {
+                Ok(prepared) => prepared,
+                Err(err) => return Err((err, true)),
+            };
+            let mut arg_guard =
+                AsyncTransferRollbackGuard::new(res.clone(), borrow_guard, arg_transfers);
+            let expected_res = result_arc
+                .as_ref()
+                .map(Arc::clone)
+                .or_else(|| ty.result.clone().map(Arc::new));
+            let task_guard = match TaskFrameGuard::enter(
+                Arc::clone(async_state),
+                async_instance_id,
+                expected_res,
+            ) {
+                Ok(g) => g,
+                Err(err) => return Err((err, false)),
+            };
+
+            let mut out_buf = if callback.is_some() {
+                vec![Val::I32(0)]
+            } else {
+                Vec::new()
+            };
+            if let Err(err) = core_func
+                .call(&mut caller, &core_args, &mut out_buf)
+                .map_err(trap_uncaught_wasm_exception)
+            {
+                arg_guard.disarm_transfers();
+                arg_guard.release_borrows();
+                drop(task_guard);
+                return Err((err, false));
+            }
+            arg_guard.disarm_transfers();
+
+            if let Some(cb_func) = *callback {
+                let mut status = match out_buf.first().copied() {
+                    Some(Val::I32(v)) => v as u32,
+                    _ => 0,
+                };
+                let mut steps = 0usize;
+                const MAX_CALLBACK_STEPS: usize = 65_536;
+                while (status & 0xf) != 0 {
+                    steps += 1;
+                    if steps > MAX_CALLBACK_STEPS {
+                        arg_guard.release_borrows();
+                        drop(task_guard);
+                        return Err((
+                            component_err(ComponentError::limit(
+                                "async callback loop exceeded step limit",
+                            )),
+                            false,
+                        ));
+                    }
+                    let code = status & 0xf;
+                    let set = status >> 4;
+                    let (ev_code, waitable, payload) = match code {
+                        1 => {
+                            YieldIfAsyncFuture::new().await;
+                            (AsyncEventCode::None.as_u32(), 0u32, 0u32)
+                        }
+                        2 => {
+                            let ev = WaitableSetReadyFuture::new(
+                                Arc::clone(async_state),
+                                async_instance_id,
+                                set,
+                            )
+                            .await
+                            .map_err(|err| (err, false))?;
+                            commit_event_side_effects(
+                                &mut caller.as_context_mut(),
+                                async_instance_id,
+                                ev,
+                                async_state,
+                                pending_io,
+                                res.table(),
+                            )
+                            .map_err(|err| (err, false))?;
+                            (ev.code.as_u32(), ev.waitable, ev.payload)
+                        }
+                        other => {
+                            arg_guard.release_borrows();
+                            drop(task_guard);
+                            return Err((
+                                component_err(ComponentError::canon(format!(
+                                    "unknown async callback status code {other}"
+                                ))),
+                                false,
+                            ));
+                        }
+                    };
+                    let mut next_out = [Val::I32(0)];
+                    if let Err(err) = cb_func
+                        .call(
+                            &mut caller,
+                            &[
+                                Val::I32(ev_code as i32),
+                                Val::I32(waitable as i32),
+                                Val::I32(payload as i32),
+                            ],
+                            &mut next_out,
+                        )
+                        .map_err(trap_uncaught_wasm_exception)
+                    {
+                        arg_guard.release_borrows();
+                        drop(task_guard);
+                        return Err((err, false));
+                    }
+                    status = match next_out[0] {
+                        Val::I32(v) => v as u32,
+                        _ => 0,
+                    };
+                }
+            }
+
+            arg_guard.release_borrows();
+            let out = task_guard.finish().map_err(|err| (err, false))?;
+            Ok((caller, out))
+        }
+    }
+}
+
+/// Builds a [`CrossComponentLowerer`] using [`wtime_aot_host::Func::try_new_reentrant_async`]
+/// so cross-component boundaries cooperatively suspend on async fibers and still run synchronously
+/// when non-suspending.
+pub(crate) fn make_cross_component_lowerer<T: Send + 'static>() -> CrossComponentLowerer<T> {
+    let lower_component_func = Arc::new(
+        |engine: &Engine,
+         store: &mut StoreContextMut<'_, T>,
+         target: NativeComponentFunc<T>,
+         func_ty: ComponentFuncType,
+         runtime_opts: NativeCanonOptions,
+         resources: &NativeResources<T>,
+         is_async_lower: bool|
+         -> Result<Func> {
+            let core_sig = if is_async_lower {
+                core_func_type_to_aot(engine, &core_func_type_for_async_lower(&func_ty))?
+            } else {
+                core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?
+            };
+            let res_handle = resources.clone();
+            Func::try_new_reentrant_async(
+                &mut *store,
+                core_sig,
+                move |caller, core_args, core_results| {
+                    let target = target.clone();
+                    let func_ty = func_ty.clone();
+                    let runtime_opts = runtime_opts.clone();
+                    let res_handle = res_handle.clone();
+                    Box::new(async move {
+                        ensure_may_leave(runtime_opts.may_leave.as_ref())?;
+                        let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
+                        let (lifted_args, retptr, lift_transfers) = if is_async_lower {
+                            lift_async_lowered_args_journaled(
+                                &caller,
+                                &func_ty,
+                                &runtime_opts,
+                                res_handle.table(),
+                                borrow_guard.scope_mut(),
+                                core_args,
+                            )?
+                        } else {
+                            lift_lowered_args_journaled(
+                                &caller,
+                                &func_ty,
+                                &runtime_opts,
+                                res_handle.table(),
+                                borrow_guard.scope_mut(),
+                                core_args,
+                            )?
+                        };
+                        let mut guard = AsyncTransferRollbackGuard::new(
+                            res_handle.clone(),
+                            borrow_guard,
+                            lift_transfers,
+                        );
+                        let (mut caller, result) = match invoke_component_func_on_caller(
+                            caller,
+                            &target,
+                            &res_handle,
+                            &lifted_args,
+                        )
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err((err, pre_call_failed)) => {
+                                if !pre_call_failed {
+                                    guard.disarm_transfers();
+                                }
+                                guard.release_borrows();
+                                return Err(err);
+                            }
+                        };
+                        guard.disarm_transfers();
+                        guard.release_borrows();
+
+                        if is_async_lower {
+                            lower_async_lowered_result_with_native_resources(
+                                &mut caller,
+                                &func_ty,
+                                &runtime_opts,
+                                &res_handle,
+                                retptr,
+                                result,
+                            )?;
+                            if let Some(slot) = core_results.first_mut() {
+                                *slot = Val::I32(SubtaskState::Returned as i32);
+                            }
+                        } else {
+                            let lowered = lower_lowered_result_with_native_resources(
+                                &mut caller,
+                                &func_ty,
+                                &runtime_opts,
+                                &res_handle,
+                                retptr,
+                                result,
+                            )?;
+                            if lowered.len() != core_results.len() {
+                                return Err(component_err(ComponentError::canon(format!(
+                                    "canon lower result count mismatch: expected {}, got {}",
+                                    core_results.len(),
+                                    lowered.len()
+                                ))));
+                            }
+                            core_results.copy_from_slice(&lowered);
+                        }
+                        Ok(())
+                    })
+                },
+            )
+        },
+    );
+
+    let lower_direct_scalar = Arc::new(
+        |_engine: &Engine,
+         store: &mut StoreContextMut<'_, T>,
+         core_sig: wtime_aot_host::FuncType,
+         callee_core: Func,
+         may_leave: Arc<AtomicBool>|
+         -> Result<Func> {
+            Func::try_new_reentrant_async(
+                &mut *store,
+                core_sig,
+                move |mut caller, core_args, core_results| {
+                    let may_leave = Arc::clone(&may_leave);
+                    Box::new(async move {
+                        ensure_may_leave(Some(&may_leave))?;
+                        callee_core
+                            .call(&mut caller, core_args, core_results)
+                            .map_err(trap_uncaught_wasm_exception)
+                    })
+                },
+            )
+        },
+    );
+
+    CrossComponentLowerer {
+        lower_component_func,
+        lower_direct_scalar,
     }
 }
 
@@ -459,11 +913,9 @@ impl Drop for WaitableSetReadyFuture {
 /// pending operations cooperatively suspends the guest fiber until woken by a peer.
 pub(crate) fn make_waitable_wait_lowerer<T: Send + 'static>() -> WaitableWaitLowerer<T> {
     Arc::new(
-        |engine, store, async_instance_id, mem, may_leave, async_state, pending_io, resources| {
-            let mut core_linker: CoreLinker<T> = CoreLinker::new(engine);
-            core_linker.func_wrap_async(
-                "_",
-                "_",
+        |_engine, store, async_instance_id, mem, may_leave, async_state, pending_io, resources| {
+            Ok(Func::wrap_async(
+                &mut *store,
                 move |mut caller: Caller<'_, T>, (set, payload_ptr): (i32, i32)| {
                     let may_leave = Arc::clone(&may_leave);
                     let async_state = Arc::clone(&async_state);
@@ -496,13 +948,7 @@ pub(crate) fn make_waitable_wait_lowerer<T: Send + 'static>() -> WaitableWaitLow
                         Ok(event.code.as_u32() as i32)
                     })
                 },
-            )?;
-            match core_linker.get(&mut *store, "_", "_")? {
-                Extern::Func(f) => Ok(f),
-                _ => Err(component_err(ComponentError::link(
-                    "failed to extract async waitable-set.wait core function",
-                ))),
-            }
+            ))
         },
     )
 }
@@ -865,7 +1311,7 @@ async fn run_cm_async_lowered_call<'a, T: Send + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn wrap_cm_async_sig<T, P>(
-    engine: &Engine,
+    _engine: &Engine,
     store: &mut StoreContextMut<'_, T>,
     func_ty: ComponentFuncType,
     runtime_opts: NativeCanonOptions,
@@ -877,8 +1323,7 @@ where
     T: Send + 'static,
     P: WasmParams + Send + 'static,
 {
-    let mut core_linker: CoreLinker<T> = CoreLinker::new(engine);
-    core_linker.func_wrap_async("_", "_", move |caller, params: P| {
+    Ok(Func::wrap_async(&mut *store, move |caller, params: P| {
         let core_args = encode_args(params);
         let ft = func_ty.clone();
         let opts = runtime_opts.clone();
@@ -887,13 +1332,7 @@ where
         Box::new(
             async move { run_cm_async_lowered_call(caller, core_args, ft, opts, res, cb).await },
         )
-    })?;
-    match core_linker.get(&mut *store, "_", "_")? {
-        Extern::Func(f) => Ok(f),
-        _ => Err(component_err(ComponentError::link(
-            "failed to extract async canon lower host function",
-        ))),
-    }
+    }))
 }
 
 #[inline]

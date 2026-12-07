@@ -394,12 +394,12 @@ impl StoreInner {
             cfg.gc_heap_reservation
                 .min((crate::gc::SEMI_SPACE_RESERVE_BYTES - 4096) as u64) as usize;
         let init_gc = cfg.gc_heap_initial_size.min(heap_cap as u64) as usize;
-        let gc = GcHeap::new(
+        let gc = GcHeap::new_lazy(
             init_gc,
             heap_cap,
             cfg.incremental_gc_marking,
             interrupt.clone(),
-        )?;
+        );
 
         let (descs_ptr, descs_len, types_snapshot, synced_types_version) = {
             let reg = engine.inner.types.read().unwrap_or_else(|e| e.into_inner());
@@ -414,15 +414,13 @@ impl StoreInner {
             (reg.descs_ptr(), reg.len() as u64, snap, ver)
         };
 
-        let nursery_base = gc.nursery_base();
-
         let state = StoreState {
-            gc_alloc_ptr: nursery_base,
-            gc_alloc_limit: gc.nursery_limit(),
-            gc_from_base: gc.arena_base as u64,
-            gc_from_cap: crate::gc::GC_ADDR_RANGE_BYTES as u64,
-            gc_to_base: gc.card_table_base(),
-            gc_to_cap: nursery_base,
+            gc_alloc_ptr: 0,
+            gc_alloc_limit: 0,
+            gc_from_base: 0,
+            gc_from_cap: 0,
+            gc_to_base: 0,
+            gc_to_cap: 0,
             gc_heap_cap: gc.heap_cap as u64,
             gc_count: 0,
             gc_walk_stop_rsp: 0,
@@ -951,20 +949,47 @@ impl StoreInner {
         self.gc.init_cap = self.gc.init_cap.min(cap_aligned);
         self.gc.nursery_init_cap = self.gc.nursery_init_cap.min(cap_aligned);
         self.state.gc_heap_cap = cap_aligned as u64;
-        if self.gc.old_cap > cap_aligned {
-            let old_used = (self.gc.old_alloc_ptr - self.gc.active_old_base()) as usize;
-            if old_used <= cap_aligned {
-                self.gc.old_cap = cap_aligned;
+        if self.gc.arena_base != 0 {
+            if self.gc.old_cap > cap_aligned {
+                let old_used = (self.gc.old_alloc_ptr - self.gc.active_old_base()) as usize;
+                if old_used <= cap_aligned {
+                    self.gc.old_cap = cap_aligned;
+                }
             }
-        }
-        if self.gc.nursery_cap > cap_aligned {
-            let nursery_base = self.gc.nursery_base();
-            let nursery_used = (self.state.gc_alloc_ptr - nursery_base) as usize;
-            if nursery_used <= cap_aligned {
-                self.gc.nursery_cap = cap_aligned;
+            if self.gc.nursery_cap > cap_aligned {
+                let nursery_base = self.gc.nursery_base();
+                let nursery_used = (self.state.gc_alloc_ptr - nursery_base) as usize;
+                if nursery_used <= cap_aligned {
+                    self.gc.nursery_cap = cap_aligned;
+                }
             }
+            self.state.gc_alloc_limit = self.gc.nursery_limit();
+        } else {
+            self.gc.old_cap = self.gc.old_cap.min(cap_aligned);
+            self.gc.nursery_cap = self.gc.nursery_cap.min(cap_aligned);
         }
+    }
+
+    /// Materializes the Store's 16 GiB GC virtual arena on first GC use.
+    #[inline]
+    pub(crate) fn ensure_gc_initialized(&mut self) -> Result<()> {
+        if self.gc.arena_base != 0 {
+            return Ok(());
+        }
+        self.ensure_gc_initialized_cold()
+    }
+
+    #[cold]
+    fn ensure_gc_initialized_cold(&mut self) -> Result<()> {
+        self.gc.initialize_arena()?;
+        let nursery_base = self.gc.nursery_base();
+        self.state.gc_alloc_ptr = nursery_base;
         self.state.gc_alloc_limit = self.gc.nursery_limit();
+        self.state.gc_from_base = self.gc.arena_base as u64;
+        self.state.gc_from_cap = crate::gc::GC_ADDR_RANGE_BYTES as u64;
+        self.state.gc_to_base = self.gc.card_table_base();
+        self.state.gc_to_cap = nursery_base;
+        Ok(())
     }
 
     pub(crate) fn check_table_count(&self, additional: usize) -> Result<()> {
@@ -1343,11 +1368,15 @@ fn store_gc_collect_impl(store_ptr: *mut StoreState, req_bytes: u64, gc_call_ret
     let reserve = if req_bytes <= 64 { req_bytes } else { 0 };
     match unsafe { collect_store_gc(store, req_bytes + reserve, gc_call_ret_rsp, false) } {
         Ok(()) => {
-            store.state.gc_alloc_limit = store.gc.nursery_limit_with_reserve(reserve as usize);
+            if store.gc.arena_base != 0 {
+                store.state.gc_alloc_limit = store.gc.nursery_limit_with_reserve(reserve as usize);
+            }
             0
         }
         Err(_) => {
-            store.state.gc_alloc_limit = store.gc.nursery_limit();
+            if store.gc.arena_base != 0 {
+                store.state.gc_alloc_limit = store.gc.nursery_limit();
+            }
             let bt = store.capture_live_stack_backtrace(
                 gc_call_ret_rsp,
                 store.state.gc_walk_stop_rsp,
@@ -1787,6 +1816,9 @@ impl<T> Store<T> {
     /// Returns `Ok(true)` when marking finishes and the final STW remark + in-place sweep runs,
     /// or `Ok(false)` when additional slices remain before sweep.
     pub fn gc_incremental_step(&mut self, max_objects: usize) -> Result<bool> {
+        if self.inner.gc.arena_base == 0 {
+            return Ok(true);
+        }
         unsafe { incremental_mark_step(&mut self.inner, max_objects, 0, 0).map_err(Error::from) }
     }
 
@@ -1794,6 +1826,9 @@ impl<T> Store<T> {
     /// Useful when an isolate transitions to idle so active throughput keeps zero-syscall warm flips
     /// while idle isolates shed inactive semi-space RSS.
     pub fn reclaim_inactive_gc_space(&mut self) {
+        if self.inner.gc.arena_base == 0 {
+            return;
+        }
         let nursery_empty = self.inner.state.gc_alloc_ptr == self.inner.gc.nursery_base();
         self.inner.gc.reclaim_inactive_space(nursery_empty);
         if nursery_empty {

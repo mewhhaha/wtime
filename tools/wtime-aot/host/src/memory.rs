@@ -247,55 +247,58 @@ impl PrivateMemoryData {
             .saturating_add(32 << 20);
         let reserve_bytes = needed_reserve.max(PRIVATE_RESERVE_BYTES);
 
-        // Reuse a scrubbed `PROT_NONE` warm reservation from the Engine pool when eligible
+        // Reuse a scrubbed warm reservation from the Engine pool when eligible
         // (never recycle `MAP_SHARED` aliasable mappings, which may have external view aliases).
-        let (base, reused_from_pool): (*mut std::ffi::c_void, bool) = if !aliasable
-            && reserve_bytes == PRIVATE_RESERVE_BYTES
-            && let Some(ref permit) = pool_permit
-            && let Some(mut slot) = permit.pop_warm(reserve_bytes)
-        {
-            let ptr = slot.base.cast::<std::ffi::c_void>();
-            slot.base = std::ptr::null_mut();
-            slot.reserve_bytes = 0;
-            (ptr, true)
-        } else {
-            #[cfg(unix)]
-            let ptr = {
-                // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        reserve_bytes,
-                        libc::PROT_NONE,
-                        libc::MAP_ANONYMOUS
-                            | if aliasable {
-                                ALIAS_MAPPING_FLAGS
-                            } else {
-                                libc::MAP_PRIVATE
-                            },
-                        -1,
-                        0,
-                    )
+        let (base, reused_from_pool, prev_rw_bytes): (*mut std::ffi::c_void, bool, usize) =
+            if !aliasable
+                && reserve_bytes == PRIVATE_RESERVE_BYTES
+                && let Some(ref permit) = pool_permit
+                && let Some(mut slot) = permit.pop_warm(reserve_bytes)
+            {
+                let ptr = slot.base.cast::<std::ffi::c_void>();
+                let prev_rw = slot.resident_rw_bytes;
+                slot.base = std::ptr::null_mut();
+                slot.reserve_bytes = 0;
+                slot.resident_rw_bytes = 0;
+                (ptr, true, prev_rw)
+            } else {
+                #[cfg(unix)]
+                let ptr = {
+                    // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
+                    let p = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            reserve_bytes,
+                            libc::PROT_NONE,
+                            libc::MAP_ANONYMOUS
+                                | if aliasable {
+                                    ALIAS_MAPPING_FLAGS
+                                } else {
+                                    libc::MAP_PRIVATE
+                                },
+                            -1,
+                            0,
+                        )
+                    };
+                    if p == libc::MAP_FAILED {
+                        return Err(Error::msg(
+                            "failed to reserve virtual address space for linear memory",
+                        ));
+                    }
+                    p
                 };
-                if p == libc::MAP_FAILED {
-                    return Err(Error::msg(
-                        "failed to reserve virtual address space for linear memory",
-                    ));
-                }
-                p
+                #[cfg(windows)]
+                let ptr = {
+                    let p = unsafe { crate::os_windows::reserve_region(reserve_bytes) };
+                    if p.is_null() {
+                        return Err(Error::msg(
+                            "failed to reserve virtual address space for linear memory",
+                        ));
+                    }
+                    p
+                };
+                (ptr, false, 0)
             };
-            #[cfg(windows)]
-            let ptr = {
-                let p = unsafe { crate::os_windows::reserve_region(reserve_bytes) };
-                if p.is_null() {
-                    return Err(Error::msg(
-                        "failed to reserve virtual address space for linear memory",
-                    ));
-                }
-                p
-            };
-            (ptr, false)
-        };
         #[cfg(target_os = "linux")]
         if !reused_from_pool && init_bytes <= 1024 * 1024 {
             // Keep the first 1 MiB on 4 KiB base pages so small/sparse linear memories
@@ -307,23 +310,54 @@ impl PrivateMemoryData {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = reused_from_pool;
-        if init_commit > 0 {
+        if init_commit > 0 || prev_rw_bytes > 0 {
             crate::mpk::ensure_host_access(mpk_pkey);
             #[cfg(unix)]
             let commit_ok = unsafe {
                 if let Some(pkey) = mpk_pkey {
-                    crate::mpk::pkey_mprotect(
-                        base,
-                        init_commit,
+                    let rw_ok = if init_commit > 0 {
+                        crate::mpk::pkey_mprotect(
+                            base,
+                            init_commit,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            pkey,
+                        ) == 0
+                    } else {
+                        true
+                    };
+                    let trim_ok = if prev_rw_bytes > init_commit {
+                        libc::mprotect(
+                            base.cast::<u8>().add(init_commit).cast(),
+                            prev_rw_bytes - init_commit,
+                            libc::PROT_NONE,
+                        ) == 0
+                    } else {
+                        true
+                    };
+                    rw_ok && trim_ok
+                } else if init_commit == prev_rw_bytes {
+                    // Warm pooled reservation already has exact zeroed RW prefix `[0..init_commit)`.
+                    true
+                } else if init_commit > prev_rw_bytes {
+                    libc::mprotect(
+                        base.cast::<u8>().add(prev_rw_bytes).cast(),
+                        init_commit - prev_rw_bytes,
                         libc::PROT_READ | libc::PROT_WRITE,
-                        pkey,
-                    )
+                    ) == 0
                 } else {
-                    libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE)
+                    libc::mprotect(
+                        base.cast::<u8>().add(init_commit).cast(),
+                        prev_rw_bytes - init_commit,
+                        libc::PROT_NONE,
+                    ) == 0
                 }
-            } == 0;
+            };
             #[cfg(windows)]
-            let commit_ok = unsafe { crate::os_windows::commit_rw_pages(base, init_commit) };
+            let commit_ok = if init_commit > 0 {
+                unsafe { crate::os_windows::commit_rw_pages(base, init_commit) }
+            } else {
+                true
+            };
             if !commit_ok {
                 #[cfg(unix)]
                 unsafe {
@@ -539,53 +573,90 @@ impl Drop for PrivateMemoryData {
             if !is_aliasable
                 && self.reserve_bytes == PRIVATE_RESERVE_BYTES
                 && let Some(ref permit) = self.pool_permit
+                && permit.has_warm_room()
             {
                 #[cfg(unix)]
-                let clean_ok = if self.committed_bytes > 0 {
-                    // Ensure pages are RW in case an interrupt left them PROT_NONE, then
-                    // zero/discard them and restore strict PROT_NONE guard semantics.
-                    let rw_ok = unsafe {
-                        libc::mprotect(
-                            base.cast(),
-                            self.committed_bytes,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        )
-                    } == 0;
+                let (clean_ok, resident_rw_bytes) = if self.committed_bytes > 0 {
+                    let os_page = host_page_size();
+                    let keep = if self.mpk_pkey.is_none() {
+                        (permit.memory_keep_resident() & !(os_page - 1)).min(self.committed_bytes)
+                    } else {
+                        0
+                    };
+                    // Only re-enable RW via `mprotect` if an interrupt actually protected pages;
+                    // otherwise `[0..committed_bytes)` is already RW.
+                    let rw_ok = if self.interrupt.ever_protected() {
+                        unsafe {
+                            libc::mprotect(
+                                base.cast(),
+                                self.committed_bytes,
+                                libc::PROT_READ | libc::PROT_WRITE,
+                            ) == 0
+                        }
+                    } else {
+                        true
+                    };
                     if rw_ok {
                         crate::mpk::ensure_host_access(self.mpk_pkey);
-                        unsafe { reset_private_pages(base.cast(), self.committed_bytes) };
-                        let rc = unsafe {
-                            if self.mpk_pkey.is_some() {
-                                crate::mpk::pkey_mprotect(
-                                    base.cast(),
-                                    self.committed_bytes,
-                                    libc::PROT_NONE,
-                                    0,
-                                )
+                        if keep > 0 {
+                            // Zero the warm resident prefix in userspace (zero syscalls/TLB shootdowns).
+                            unsafe { std::ptr::write_bytes(base, 0, keep) };
+                            let tail = self.committed_bytes - keep;
+                            if tail > 0 {
+                                let tail_ptr = unsafe { base.add(keep) };
+                                unsafe { reset_private_pages(tail_ptr.cast(), tail) };
+                                let rc = unsafe {
+                                    libc::mprotect(tail_ptr.cast(), tail, libc::PROT_NONE)
+                                };
+                                (rc == 0, keep)
                             } else {
-                                libc::mprotect(base.cast(), self.committed_bytes, libc::PROT_NONE)
+                                (true, keep)
                             }
-                        };
-                        rc == 0
+                        } else {
+                            unsafe { reset_private_pages(base.cast(), self.committed_bytes) };
+                            let rc = unsafe {
+                                if self.mpk_pkey.is_some() {
+                                    crate::mpk::pkey_mprotect(
+                                        base.cast(),
+                                        self.committed_bytes,
+                                        libc::PROT_NONE,
+                                        0,
+                                    )
+                                } else {
+                                    libc::mprotect(
+                                        base.cast(),
+                                        self.committed_bytes,
+                                        libc::PROT_NONE,
+                                    )
+                                }
+                            };
+                            (rc == 0, 0)
+                        }
                     } else {
-                        false
+                        (false, 0)
                     }
                 } else {
-                    true
+                    (true, 0)
                 };
                 #[cfg(windows)]
-                let clean_ok = if self.committed_bytes > 0 {
+                let (clean_ok, resident_rw_bytes) = if self.committed_bytes > 0 {
                     // `MEM_DECOMMIT` works even on `PAGE_NOACCESS` pages, drops physical RAM +
                     // commit charge, restores inaccessible guard semantics, and guarantees zero
                     // pages on next `MEM_COMMIT`.
-                    unsafe { crate::os_windows::decommit_pages(base.cast(), self.committed_bytes) }
+                    (
+                        unsafe {
+                            crate::os_windows::decommit_pages(base.cast(), self.committed_bytes)
+                        },
+                        0,
+                    )
                 } else {
-                    true
+                    (true, 0)
                 };
                 if clean_ok {
                     permit.push_warm(PooledMemoryReservation {
                         base,
                         reserve_bytes: self.reserve_bytes,
+                        resident_rw_bytes,
                     });
                     return;
                 }

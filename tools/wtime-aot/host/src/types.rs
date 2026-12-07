@@ -504,6 +504,19 @@ impl CanonicalTypeRegistry {
         Ok(type_canon)
     }
 
+    /// Looks up an already-registered standalone final type under a shared read lock.
+    #[inline]
+    pub fn lookup_single_final(&self, composite: &CompositeType) -> Option<u32> {
+        let key = vec![SubType {
+            final_: true,
+            supertype: None,
+            composite: composite.clone(),
+            descriptor: None,
+            describes: None,
+        }];
+        self.group_to_canon.get(&key).map(|existing| existing[0])
+    }
+
     /// Registers a single standalone non-recursive type (used by `FuncType::new`, `StructType::new`, `ArrayType::new`).
     pub fn register_single_final(&mut self, composite: CompositeType) -> Result<u32> {
         // Standalone host types already reference global canonical IDs directly in `TypeIdx`.
@@ -921,18 +934,100 @@ impl FuncType {
         params: impl IntoIterator<Item = ValType>,
         results: impl IntoIterator<Item = ValType>,
     ) -> Self {
-        let wparams: Vec<WValType> = params.into_iter().map(|v| v.to_wasm()).collect();
-        let wresults: Vec<WValType> = results.into_iter().map(|v| v.to_wasm()).collect();
+        let mut p_iter = params.into_iter();
+        let mut r_iter = results.into_iter();
+        let mut wparams = Vec::new();
+        let mut wresults = Vec::new();
+        let mut all_i32 = true;
+        let mut np = 0usize;
+        for v in &mut p_iter {
+            let wv = v.to_wasm();
+            if wv != WValType::I32 || np >= 4 {
+                all_i32 = false;
+                wparams.reserve(np + 1);
+                wparams.resize(np, WValType::I32);
+                wparams.push(wv);
+                break;
+            }
+            np += 1;
+        }
+        if !all_i32 {
+            wparams.extend(p_iter.map(|v| v.to_wasm()));
+        }
+        let mut nr = 0usize;
+        if all_i32 {
+            for v in &mut r_iter {
+                let wv = v.to_wasm();
+                if wv != WValType::I32 || nr >= 1 {
+                    all_i32 = false;
+                    wresults.reserve(nr + 1);
+                    wresults.resize(nr, WValType::I32);
+                    wresults.push(wv);
+                    break;
+                }
+                nr += 1;
+            }
+        }
+        if all_i32 {
+            let slot = np * 2 + nr;
+            if let Some(&cid) = engine.inner.common_i32_func_cids[slot].get() {
+                return Self {
+                    engine: Arc::clone(&engine.inner),
+                    canon_id: cid,
+                };
+            }
+            wparams = vec![WValType::I32; np];
+            wresults = vec![WValType::I32; nr];
+            let composite = CompositeType::Func(WFuncType {
+                params: wparams,
+                results: wresults,
+            });
+            let cid = {
+                let reg = engine.inner.types.read().unwrap_or_else(|e| e.into_inner());
+                reg.lookup_single_final(&composite)
+            }
+            .unwrap_or_else(|| {
+                let mut reg = engine
+                    .inner
+                    .types
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cid = reg
+                    .register_single_final(composite)
+                    .expect("FuncType::new canonical registration");
+                engine.inner.publish_types_snapshot(&reg);
+                cid
+            });
+            let _ = engine.inner.common_i32_func_cids[slot].set(cid);
+            return Self {
+                engine: Arc::clone(&engine.inner),
+                canon_id: cid,
+            };
+        }
+        if wparams.is_empty() && np > 0 {
+            wparams = vec![WValType::I32; np];
+        }
+        wresults.extend(r_iter.map(|v| v.to_wasm()));
+        let composite = CompositeType::Func(WFuncType {
+            params: wparams,
+            results: wresults,
+        });
+        {
+            let reg = engine.inner.types.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cid) = reg.lookup_single_final(&composite) {
+                return Self {
+                    engine: Arc::clone(&engine.inner),
+                    canon_id: cid,
+                };
+            }
+        }
         let mut reg = engine
             .inner
             .types
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let cid = reg
-            .register_single_final(CompositeType::Func(WFuncType {
-                params: wparams,
-                results: wresults,
-            }))
+            .register_single_final(composite)
             .expect("FuncType::new canonical registration");
         engine.inner.publish_types_snapshot(&reg);
         Self {

@@ -20,15 +20,17 @@ use wtime_component::{
 use wtime_types::FuncType as CoreFuncType;
 
 use crate::async_canon::{
-    WaitableWaitLowerer, make_cm_async_core_lowerer, make_waitable_wait_lowerer,
+    CrossComponentLowerer, WaitableWaitLowerer, make_cm_async_core_lowerer,
+    make_cross_component_lowerer, make_waitable_wait_lowerer,
 };
 use crate::async_rt::{
     AsyncCoreLowerer, NativeAsyncHostCallContext, NativeAsyncHostCallback, make_async_core_lowerer,
 };
 use crate::canon::core_func_type_for_lower;
 use crate::instance::{
-    NativeComponent, NativeComponentInstance, NativeComponentInstancePre,
-    instantiate_pre_with_linker, instantiate_with_linker,
+    NativeComponent, NativeComponentContext, NativeComponentExport, NativeComponentInstance,
+    NativeComponentInstanceBag, NativeComponentInstancePre, instantiate_pre_with_linker,
+    instantiate_with_linker, instantiate_with_linker_and_context,
 };
 use crate::resource::{NativeResourceDestructor, component_err};
 
@@ -372,7 +374,9 @@ pub struct NativeComponentLinker<T> {
     pub(crate) resources: BTreeMap<String, NativeHostResource<T>>,
     pub(crate) types: BTreeMap<String, ComponentType>,
     pub(crate) core_modules: BTreeMap<String, Module>,
+    pub(crate) component_exports: BTreeMap<String, NativeComponentExport<T>>,
     pub(crate) waitable_wait_lowerer: Option<WaitableWaitLowerer<T>>,
+    pub(crate) cross_lowerer: Option<CrossComponentLowerer<T>>,
 }
 
 impl<T> Clone for NativeComponentLinker<T> {
@@ -385,7 +389,9 @@ impl<T> Clone for NativeComponentLinker<T> {
             resources: self.resources.clone(),
             types: self.types.clone(),
             core_modules: self.core_modules.clone(),
+            component_exports: self.component_exports.clone(),
             waitable_wait_lowerer: self.waitable_wait_lowerer.as_ref().map(Arc::clone),
+            cross_lowerer: self.cross_lowerer.clone(),
         }
     }
 }
@@ -401,7 +407,9 @@ impl<T: Send + 'static> NativeComponentLinker<T> {
             resources: BTreeMap::new(),
             types: BTreeMap::new(),
             core_modules: BTreeMap::new(),
+            component_exports: BTreeMap::new(),
             waitable_wait_lowerer: Some(make_waitable_wait_lowerer()),
+            cross_lowerer: Some(make_cross_component_lowerer()),
         }
     }
 }
@@ -558,6 +566,66 @@ impl<T: 'static> NativeComponentLinker<T> {
         instantiate_pre_with_linker(self, component)
     }
 
+    /// Binds a live component export (function, instance/interface, resource type, value, etc.)
+    /// from an already-instantiated [`NativeComponentInstance`] under `import_name` so downstream
+    /// components instantiated on the same [`wtime_aot_host::Store`] can import it directly.
+    ///
+    /// Replacing an existing binding for `import_name` is permitted so middleware chains can be
+    /// linked incrementally on a single linker.
+    pub fn define_export(
+        &mut self,
+        import_name: impl Into<String>,
+        export: NativeComponentExport<T>,
+    ) -> &mut Self {
+        self.component_exports.insert(import_name.into(), export);
+        self
+    }
+
+    /// Binds an exported component instance bag under `import_name`.
+    pub fn define_instance_bag(
+        &mut self,
+        import_name: impl Into<String>,
+        bag: NativeComponentInstanceBag<T>,
+    ) -> &mut Self {
+        self.component_exports
+            .insert(import_name.into(), NativeComponentExport::Instance(bag));
+        self
+    }
+
+    /// Looks up exported item `export_name` on `provider` (using SemVer-compatible matching) and
+    /// binds it under `import_name` on this linker.
+    pub fn define_export_from(
+        &mut self,
+        import_name: impl Into<String>,
+        provider: &NativeComponentInstance<T>,
+        export_name: &str,
+    ) -> Result<&mut Self> {
+        let export = provider.export(export_name)?;
+        self.define_export(import_name, export);
+        Ok(self)
+    }
+
+    /// Looks up exported interface/instance `export_name` on `provider` (using SemVer-compatible
+    /// matching) and binds it under `import_name` on this linker.
+    pub fn define_instance_from(
+        &mut self,
+        import_name: impl Into<String>,
+        provider: &NativeComponentInstance<T>,
+        export_name: &str,
+    ) -> Result<&mut Self> {
+        let bag = provider.export_instance(export_name)?;
+        self.define_instance_bag(import_name, bag);
+        Ok(self)
+    }
+
+    /// Binds every top-level export of `provider` onto this linker under its exported name.
+    pub fn define_all_exports_from(&mut self, provider: &NativeComponentInstance<T>) -> &mut Self {
+        for (name, exp) in provider.exports().iter() {
+            self.component_exports.insert(name.to_owned(), exp.clone());
+        }
+        self
+    }
+
     /// Instantiates a compiled [`NativeComponent`] into `store`, resolving all imports from this
     /// linker.
     pub fn instantiate(
@@ -566,6 +634,18 @@ impl<T: 'static> NativeComponentLinker<T> {
         component: &NativeComponent,
     ) -> Result<NativeComponentInstance<T>> {
         instantiate_with_linker(self, store, component)
+    }
+
+    /// Instantiates a compiled [`NativeComponent`] into `store` sharing `context`'s resource table,
+    /// async state table, and pending async I/O registry with peer components instantiated in the
+    /// same `context`.
+    pub fn instantiate_with_context(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        component: &NativeComponent,
+        context: &NativeComponentContext<T>,
+    ) -> Result<NativeComponentInstance<T>> {
+        instantiate_with_linker_and_context(self, store, component, context)
     }
 
     pub(crate) fn collect_all_resources(&self) -> Vec<NativeHostResource<T>> {

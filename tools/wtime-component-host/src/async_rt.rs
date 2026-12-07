@@ -24,8 +24,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
-    AsContext, AsContextMut, Caller, Engine, Extern, Func, Linker as CoreLinker, Result, Store,
-    StoreContext, StoreContextMut, TypedFunc, Val, ValType as AotValType, WasmParams, WasmResults,
+    AsContext, AsContextMut, Caller, Engine, Func, Result, Store, StoreContext, StoreContextMut,
+    TypedFunc, Val, ValType as AotValType, WasmParams, WasmResults,
 };
 use wtime_component::{
     ActiveCallScope, ComponentError, ComponentFuncType, ComponentResult, ComponentVal,
@@ -1498,7 +1498,7 @@ async fn run_async_lowered_call<'a, T: Send + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn wrap_async_sig<T, P, R>(
-    engine: &Engine,
+    _engine: &Engine,
     store: &mut StoreContextMut<'_, T>,
     func_ty: ComponentFuncType,
     runtime_opts: NativeCanonOptions,
@@ -1512,8 +1512,7 @@ where
     P: WasmParams + Send + 'static,
     R: WasmResults + Send + 'static,
 {
-    let mut core_linker: CoreLinker<T> = CoreLinker::new(engine);
-    core_linker.func_wrap_async("_", "_", move |caller, params: P| {
+    Ok(Func::wrap_async(&mut *store, move |caller, params: P| {
         let core_args = encode_args(params);
         let ft = func_ty.clone();
         let opts = runtime_opts.clone();
@@ -1523,13 +1522,7 @@ where
             let lowered = run_async_lowered_call(caller, core_args, ft, opts, res, cb).await?;
             decode_ret(&lowered)
         })
-    })?;
-    match core_linker.get(&mut *store, "_", "_")? {
-        Extern::Func(f) => Ok(f),
-        _ => Err(component_err(ComponentError::link(
-            "failed to extract async lowered core function",
-        ))),
-    }
+    }))
 }
 
 fn ret_unit(vals: &[Val]) -> Result<()> {
