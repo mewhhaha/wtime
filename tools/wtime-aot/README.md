@@ -177,11 +177,13 @@ with code `1`.
   cgroups + `--time-limit`).
 - **WasmGC, threads/atomics, `stack-switching` continuations, & custom page sizes**:
   all supported for multi-module `StoreCdylib` builds via `wtime-aot-host` on
-  both `--backend x64` and `--backend aarch64` (including sub-100 ns
-  continuation switches and direct `call_async` / `func_wrap_async` /
-  fuel-yield bridging through active continuations), and remain unsupported
-  only in standalone `ET_EXEC`, single-module `--cdylib`, `--backend c`, and
-  `--backend rust`.
+  both `--backend x64` and `--backend aarch64` (including ~31 ns/hop 1-hop
+  peer-to-peer `switch` and ~68 ns `resume`/`suspend` round-trips, contiguous
+  `FiberStackSlab` pooling, host-captured `call_resumable`, Linux CoW `memfd`
+  leaf-prefix `StoreSnapshot` sharing, and direct `call_async` /
+  `func_wrap_async` / fuel-yield bridging through active continuations), and
+  remain unsupported only in standalone `ET_EXEC`, single-module `--cdylib`,
+  `--backend c`, and `--backend rust`.
 
 ## Uploaded modules & Threat Model
 

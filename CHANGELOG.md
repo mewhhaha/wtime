@@ -2,6 +2,67 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.9.1] - 2026-12-07
+
+Targeted `wtime-aot-host` performance release delivering **3.24×–3.45×** faster
+peer-to-peer WebAssembly `switch` continuations (**31.3 ns/hop** median,
+**28.9 ns/hop** min), **1.32×–1.34×** faster `resume`/`suspend` round-trips
+(**67.9 ns/round-trip** median, **66.1 ns** min), faster 5,000-way pooled
+continuation fan-out, and zero-copy Linux CoW `memfd` sharing for leaf-object
+`StoreSnapshot` GC heaps. Core crates (`wtime-types`, `wtime-decode`,
+`wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies.
+
+### Stack-Switching Fast Paths & 1-Hop Direct `switch` (`tools/wtime-aot/host`)
+- **Direct GPR-only `cont_fiber_switch` & hot/cold handler splitting (`cont.rs`, `signal.rs`)**:
+  - Added a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub on
+    Linux/macOS x86-64 (15 instructions: 6 GPR pushes, `rsp` swap, 6 pops, `ret`)
+    eliminating `stmxcsr`/`fnstcw` reloads, branches, and GOT indirection on Wasm
+    continuation switches.
+  - Split `store_cont_op_cb` into lean dedicated handlers (`handle_cont_resume`,
+    `handle_cont_suspend`, `handle_cont_switch`, cold `handle_cont_resume_throw`),
+    outlined `trap_with_error`/`trap_with_trap`, `SharedMemoryReadGuards`,
+    `install_thread_altstack_cold`, and cold exit arms, replaced `memcpy` calls on
+    0–4 word transfers with inline `copy_words_fast`, made `FiberExitTag` a
+    16-byte `Copy` type (zero drop glue), ordered hot `ContFiber` fields first,
+    added single-scan `SuspendTarget` (`direct_handler_idx`), inline signature
+    caches (`last_resume_sig`, `last_suspend_tag`, `last_cont_new_sig`, 2-entry
+    `last_switch_sig`, `last_export_tramp`), and `#[inline(always)]`
+    `ContArena::take_if_suspended` / `insert`.
+- **1-hop direct peer-to-peer `switch` (`cont.rs`)**:
+  - Added `direct_switch_to_peer` via `ActivePrompt::active_child_slot` so
+    peer-to-peer `switch` hands prompt ownership and jumps directly
+    `Fiber A -> Fiber B` in a single context switch instead of bouncing through
+    `handle_cont_resume` (**101.3 ns -> 31.3 ns/hop** median, **28.9 ns/hop**
+    min across 200,000 hops — **3.24×–3.45×** faster).
+- **Zero-heap-alloc slab-embedded `ContFiberBox`, slim `ContSlot`, & O(1) slab lookup (`cont.rs`, `fiber.rs`, `config.rs`, `gc/collect.rs`, `snapshot.rs`)**:
+  - Embedded `ContFiber` directly at the top of each `FiberStack` usable region
+    (zero `Box<ContFiber>` allocation per continuation, `[MaybeUninit<u64>; 16]`
+    transfer buffer without zero-init) and boxed optional `ContBoundArgs` out of
+    `ContSlot` (`152 B -> 32 B`).
+  - Upgraded `StackSlabPool` to `RwLock` with lock-free atomic `available` and
+    `alloc_hint` counters and added a lock-free empty check in
+    `EnginePool::pop_warm_stack` (`N = 5,000` pooled fan-out Wave 1:
+    **27.60 -> 25.26 ms**, Wave 2: **13.26 -> 11.53 ms** median / **9.41 ms**
+    min).
+  - Added a 200,000-hop peer-to-peer `switch` ping-pong section to
+    `bench_cont_switch_and_pooled_fanout`.
+
+### Linux CoW `memfd` Leaf-Object GC Snapshot Restore (`tools/wtime-aot/host`)
+- **Zero-copy leaf-prefix GC snapshot sharing (`snapshot.rs`, `gc/heap.rs`, `gc/collect.rs`, `gc/mod.rs`)**:
+  - Partitioned relocation-free GC objects (primitive arrays, UTF-16 string
+    buffers, pointer-free structs) into a dense zero-hole prefix at the start of
+    `StoreSnapshot::heap_bytes` during capture while keeping the `WTSN0001` wire
+    format unchanged.
+  - Exposed `StoreSnapshot::cow_prefix_bytes()` and lazily backed eligible leaf
+    prefixes (`>= 64 KiB`, globally capped at 64 live fds) with a sealed Linux
+    `memfd` mapped `MAP_PRIVATE | MAP_FIXED` into `OLD_A` on restore, skipping
+    prefix `memcpy` and sharing physical pages across isolates with zero
+    relocation faults.
+  - Tracked `GcHeap::old_a_cow_bytes` and routed Old Space reclamation/shrink
+    through anonymous `MAP_FIXED` replacement (`discard_old_pages` /
+    `shrink_old_space`) so `MADV_DONTNEED` never resurrects stale snapshot bytes.
+
 ## [0.9.0] - 2026-12-07
 
 Contiguous guard-paged `FiberStackSlab` pooling (`4.27×` faster 5,000-way

@@ -97,4 +97,4 @@ tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot
 - **Using `wtime`** — [Embedding guide](docs/embedding.md) · [Native examples](examples/README.md) · [CLI, crates, & testing](docs/development.md)
 - **AOT Compiler** — [`wtime-aot` guide & threat model](tools/wtime-aot/README.md) · [x64 ABI & safety contract](docs/wtime-aot/x64-abi.md)
 - **Component Model, WASI, & SDKs** — [`wtime-run` & WASI P2/P3 host](tools/wtime-component-host/README.md) · [`wtime-bindgen` (WIT bindings)](tools/wtime-bindgen/README.md) · [`wtime-c-api` (C99 embedding SDK)](tools/wtime-c-api/README.md)
-- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.9.0`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.9.1`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

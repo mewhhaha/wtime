@@ -455,6 +455,23 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 ---
 
+## 3k. `v0.9.1` Benchmarks (Direct 1-Hop `switch` & Stack-Switching Fast Paths)
+
+Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.0`), **9 interleaved alternating rounds** (`v0.9.0` vs. `v0.9.1` compiled with the identical 3-part `bench_cont_switch_and_pooled_fanout` suite) pinned to an idle core (`taskset -c 14`).
+
+Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skipping `stmxcsr`/`fnstcw`, branches, and GOT indirection), 1-hop direct peer-to-peer `switch` (`direct_switch_to_peer` via `ActivePrompt::active_child_slot`), slab-embedded `ContFiberBox` (zero `Box<ContFiber>` allocation), slim `ContSlot` (`152 B -> 32 B`), `RwLock` + atomic free-hint `StackSlabPool`, lock-free `pop_warm_stack` empty check, inline 0–4 word transfer copies, 16-byte `Copy` `FiberExitTag`, and hot/cold handler splitting:
+
+| Workload | `v0.9.0` median *(min)* | `v0.9.1` median *(min)* | Speedup median *(min)* |
+| --- | ---: | ---: | ---: |
+| **Peer-to-peer `switch` ping-pong (`200,000` hops)** | 101.3 ns/hop *(99.8 ns)* | **31.3 ns/hop** *(28.9 ns)* | **3.24×** *(3.45×)* |
+| **Continuation `resume`/`suspend` round-trip (`200,000` yields)** | 89.7 ns/rt *(88.6 ns)* | **67.9 ns/rt** *(66.1 ns)* | **1.32×** *(1.34×)* |
+| `N = 5,000` pooled fan-out — Wave 1 (cold slab commit) | 27.60 ms *(26.70 ms)* | **25.26 ms** *(23.68 ms)* | **1.09×** *(1.13×)* |
+| `N = 5,000` pooled fan-out — Wave 2 (slab reuse, `warm=100`) | 13.26 ms *(11.83 ms)* | **11.53 ms** *(9.41 ms)* | **1.15×** *(1.26×)* |
+
+*Note on Wave 2*: 4,900 of the 5,000 stacks exceed `max_unused_warm_slots = 100` and are reset via `madvise(MADV_DONTNEED)` between waves, imposing a ~7.5 ms Linux kernel zero-page-fault floor (~1.5 µs/fault); userspace runtime overhead per full continuation spawn/park/resume/exit/recycle drops roughly in half above that floor.
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
