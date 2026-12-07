@@ -1792,7 +1792,10 @@ fn emit_a64_store_gc_array_init_elem(layout: &CtxLayout) -> Result<A64Asm, Strin
     a.cbz(false, Reg::X6, lbl_gc_copy_64);
     a.add_r_lsl(true, Reg::X0, Reg::X0, Reg::X1, 2);
     a.bind(lbl_gc_lp);
-    a.ldr_uimm(false, Reg::X5, Reg::X9, 0);
+    a.ldr_uimm(true, Reg::X5, Reg::X9, 0);
+    a.lsr_imm(true, Reg::X6, Reg::X5, 1);
+    a.tst_imm_low_bits(false, Reg::X5, 2);
+    a.csel(false, Reg::X5, Reg::X5, Reg::X6, Cond::Ne);
     a.str_uimm(false, Reg::X5, Reg::X0, 0);
     a.add_imm(true, Reg::X9, Reg::X9, 8);
     a.add_imm(true, Reg::X0, Reg::X0, 4);
@@ -2082,6 +2085,9 @@ impl<'a> InitExprCtxA64<'a> {
             }
             GcStorageKind::GcRef | GcStorageKind::ExternRef => {
                 emit_load_off(a, Ty::I64, Some(SGP1), None, Reg::SP, stack_off, SGP3);
+                a.lsr_imm(true, SGP3, SGP1, 1);
+                a.tst_imm_low_bits(false, SGP1, 2);
+                a.csel(false, SGP1, SGP1, SGP3, Cond::Ne);
                 emit_store_off(a, Ty::I32, Some(SGP1), None, obj_reg, field_off, SGP3);
             }
             GcStorageKind::I64 | GcStorageKind::F64 | GcStorageKind::OtherRef => {
@@ -2454,6 +2460,11 @@ impl<'a> InitExprCtxA64<'a> {
                     emit_load_off(a, Ty::V128, None, Some(SFP1), Reg::SP, init_slot, SGP3);
                 } else {
                     emit_load_off(a, Ty::I64, Some(Reg::X2), None, Reg::SP, init_slot, SGP3);
+                    if elem_storage.is_compressed_ref() {
+                        a.lsr_imm(true, SGP3, Reg::X2, 1);
+                        a.tst_imm_low_bits(false, Reg::X2, 2);
+                        a.csel(false, Reg::X2, Reg::X2, SGP3, Cond::Ne);
+                    }
                 }
                 a.mov_imm32(Reg::X3, elem_sz);
                 a.bl_reloc(A64RelocTarget::Helper(HELPER_GC_ARRAY_FILL_RAW));

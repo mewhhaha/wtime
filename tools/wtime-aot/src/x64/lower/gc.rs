@@ -276,7 +276,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Decompresses a zero-extended 32-bit compressed GC/Extern heap word in `d` into a full
-    /// 64-bit register value for `StoreCdylib`. Returns `true` if `SCRATCH_GP2` was clobbered.
+    /// 64-bit register value for `StoreCdylib` (8 GiB-aligned shift-by-1 cage: `ptr = base + (raw << 1)`).
+    /// Returns `true` if `SCRATCH_GP2` was clobbered.
     fn emit_store_gc_decompress(
         &mut self,
         d: Gp,
@@ -298,7 +299,8 @@ impl<'a> Lower<'a> {
                         self.asm
                             .mov_rm(true, tmp, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
                         self.asm
-                            .add_rm(true, d, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                            .mov_rm(true, tmp, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                        self.asm.lea(true, d, Mem::indexed(tmp, d, 2, 0));
                     } else {
                         let lbl_done = self.asm.new_label();
                         self.asm.test_rr(false, d, d);
@@ -306,7 +308,8 @@ impl<'a> Lower<'a> {
                         self.asm
                             .mov_rm(true, tmp, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
                         self.asm
-                            .add_rm(true, d, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                            .mov_rm(true, tmp, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                        self.asm.lea(true, d, Mem::indexed(tmp, d, 2, 0));
                         self.asm.bind(lbl_done);
                     }
                     tmp == SCRATCH_GP2
@@ -322,7 +325,8 @@ impl<'a> Lower<'a> {
                     self.asm
                         .mov_rm(true, tmp, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
                     self.asm
-                        .add_rm(true, d, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                        .mov_rm(true, tmp, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                    self.asm.lea(true, d, Mem::indexed(tmp, d, 2, 0));
                     self.asm.bind(lbl_done);
                     tmp == SCRATCH_GP2
                 }
@@ -342,7 +346,8 @@ impl<'a> Lower<'a> {
                 self.asm
                     .mov_rm(true, tmp, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
                 self.asm
-                    .add_rm(true, d, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                    .mov_rm(true, tmp, Mem::base_disp(tmp, gc_rt::GC_OFF_FROM_BASE));
+                self.asm.lea(true, d, Mem::indexed(tmp, d, 2, 0));
                 self.asm.jmp(lbl_done);
                 self.asm.bind(lbl_ext_i31);
                 self.asm.mov_ri64(tmp, GC_EXT_I31_TAG_HI);
@@ -355,6 +360,87 @@ impl<'a> Lower<'a> {
                 tmp == SCRATCH_GP2
             }
             _ => unreachable!("non-compressed storage in emit_store_gc_decompress"),
+        }
+    }
+
+    /// Compresses a 64-bit GC/Extern ABI word in `vr` into a 32-bit shift-by-1 cage slot and
+    /// stores it to `dst`. Preserves `vr` whenever `vr != SCRATCH_GP1` (required by subsequent
+    /// write barriers); `dst` must not address via `SCRATCH_GP1`. Returns `true` if `SCRATCH_GP1`
+    /// was modified.
+    fn emit_store_gc_compress_store(
+        &mut self,
+        dst: Mem,
+        vr: Gp,
+        storage: GcStorageKind,
+        shape: GcRefShape,
+    ) -> bool {
+        debug_assert!(self.layout.is_store && storage.is_compressed_ref());
+        match (storage, shape) {
+            (GcStorageKind::GcRef, GcRefShape::I31Only) => {
+                self.asm.mov_mr(false, dst, vr);
+                false
+            }
+            (GcStorageKind::GcRef, GcRefShape::HeapOnly) => {
+                if vr != SCRATCH_GP1 {
+                    self.asm.mov_rr(true, SCRATCH_GP1, vr);
+                }
+                self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                self.asm.mov_mr(false, dst, SCRATCH_GP1);
+                true
+            }
+            (GcStorageKind::GcRef, GcRefShape::Any) | (GcStorageKind::ExternRef, _) => {
+                let mask = if storage == GcStorageKind::ExternRef {
+                    3
+                } else {
+                    1
+                };
+                if vr != SCRATCH_GP1 {
+                    self.asm.mov_rr(true, SCRATCH_GP1, vr);
+                    self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                    self.asm.test_ri(false, vr, mask);
+                    self.asm.cmovcc(Cond::Ne, false, SCRATCH_GP1, vr);
+                    self.asm.mov_mr(false, dst, SCRATCH_GP1);
+                } else {
+                    let lbl_imm = self.asm.new_label();
+                    self.asm.test_ri(false, SCRATCH_GP1, mask);
+                    self.asm.jcc(Cond::Ne, lbl_imm);
+                    self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                    self.asm.bind(lbl_imm);
+                    self.asm.mov_mr(false, dst, SCRATCH_GP1);
+                }
+                true
+            }
+            _ => unreachable!("non-compressed storage in emit_store_gc_compress_store"),
+        }
+    }
+
+    /// Compresses a 64-bit GC/Extern ABI word in `reg` (`reg != SCRATCH_GP1`) in place so its low
+    /// 32 bits hold the shift-by-1 cage encoding for bulk `HELPER_GC_ARRAY_FILL[_RAW]` helpers.
+    fn emit_store_gc_compress_in_place(
+        &mut self,
+        reg: Gp,
+        storage: GcStorageKind,
+        shape: GcRefShape,
+    ) {
+        debug_assert!(self.layout.is_store && storage.is_compressed_ref());
+        debug_assert_ne!(reg, SCRATCH_GP1);
+        match (storage, shape) {
+            (GcStorageKind::GcRef, GcRefShape::I31Only) => {}
+            (GcStorageKind::GcRef, GcRefShape::HeapOnly) => {
+                self.asm.shr_imm(true, reg, 1);
+            }
+            (GcStorageKind::GcRef, GcRefShape::Any) | (GcStorageKind::ExternRef, _) => {
+                let mask = if storage == GcStorageKind::ExternRef {
+                    3
+                } else {
+                    1
+                };
+                self.asm.mov_rr(true, SCRATCH_GP1, reg);
+                self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                self.asm.test_ri(false, reg, mask);
+                self.asm.cmovcc(Cond::E, false, reg, SCRATCH_GP1);
+            }
+            _ => unreachable!("non-compressed storage in emit_store_gc_compress_in_place"),
         }
     }
 
@@ -1140,10 +1226,11 @@ impl<'a> Lower<'a> {
                         | GcStorageKind::GcRef
                         | GcStorageKind::ExternRef
                         | GcStorageKind::OtherRef => {
-                            let vr = if matches!(
+                            let is_zero = matches!(
                                 self.loc(fv),
                                 Loc::Remat(RematConst::I32(0) | RematConst::I64(0))
-                            ) {
+                            );
+                            let vr = if is_zero {
                                 if !zero_in_sgp1 {
                                     self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
                                     zero_in_sgp1 = true;
@@ -1163,7 +1250,16 @@ impl<'a> Lower<'a> {
                                 GcStorageKind::GcRef | GcStorageKind::ExternRef
                                     if self.layout.is_store =>
                                 {
-                                    self.asm.mov_mr(false, dst, vr)
+                                    if is_zero {
+                                        self.asm.mov_mr(false, dst, vr);
+                                    } else if self.emit_store_gc_compress_store(
+                                        dst,
+                                        vr,
+                                        fd.storage,
+                                        fd.ref_shape,
+                                    ) {
+                                        zero_in_sgp1 = false;
+                                    }
                                 }
                                 _ => self.asm.mov_mr(true, dst, vr),
                             }
@@ -1246,8 +1342,16 @@ impl<'a> Lower<'a> {
                 self.emit_gc_alloc_fixed(total_bytes)?;
                 self.emit_write_gc_header(SCRATCH_GP2, gt, true);
                 let dr = self.gp_read(desc, SCRATCH_GP1);
-                self.asm
-                    .mov_mr(!self.layout.is_store, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                if self.layout.is_store {
+                    self.emit_store_gc_compress_store(
+                        Mem::base_disp(SCRATCH_GP2, 8),
+                        dr,
+                        GcStorageKind::GcRef,
+                        GcRefShape::HeapOnly,
+                    );
+                } else {
+                    self.asm.mov_mr(true, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                }
                 let fvals = self.ir.pool_slice(fields).to_vec();
                 let mut zero_in_sgp1 = false;
                 for (&fv, fd) in fvals.iter().zip(field_defs.iter()) {
@@ -1260,10 +1364,11 @@ impl<'a> Lower<'a> {
                         | GcStorageKind::GcRef
                         | GcStorageKind::ExternRef
                         | GcStorageKind::OtherRef => {
-                            let vr = if matches!(
+                            let is_zero = matches!(
                                 self.loc(fv),
                                 Loc::Remat(RematConst::I32(0) | RematConst::I64(0))
-                            ) {
+                            );
+                            let vr = if is_zero {
                                 if !zero_in_sgp1 {
                                     self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
                                     zero_in_sgp1 = true;
@@ -1283,7 +1388,16 @@ impl<'a> Lower<'a> {
                                 GcStorageKind::GcRef | GcStorageKind::ExternRef
                                     if self.layout.is_store =>
                                 {
-                                    self.asm.mov_mr(false, dst, vr)
+                                    if is_zero {
+                                        self.asm.mov_mr(false, dst, vr);
+                                    } else if self.emit_store_gc_compress_store(
+                                        dst,
+                                        vr,
+                                        fd.storage,
+                                        fd.ref_shape,
+                                    ) {
+                                        zero_in_sgp1 = false;
+                                    }
                                 }
                                 _ => self.asm.mov_mr(true, dst, vr),
                             }
@@ -1336,8 +1450,16 @@ impl<'a> Lower<'a> {
                 self.emit_gc_alloc_fixed(total_bytes)?;
                 self.emit_write_gc_header(SCRATCH_GP2, gt, true);
                 let dr = self.gp_read(desc, SCRATCH_GP1);
-                self.asm
-                    .mov_mr(!self.layout.is_store, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                if self.layout.is_store {
+                    self.emit_store_gc_compress_store(
+                        Mem::base_disp(SCRATCH_GP2, 8),
+                        dr,
+                        GcStorageKind::GcRef,
+                        GcRefShape::HeapOnly,
+                    );
+                } else {
+                    self.asm.mov_mr(true, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                }
                 let zero_qwords = (total_bytes - 16) / 8;
                 if self.layout.is_store || zero_qwords > 0 {
                     self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
@@ -1508,11 +1630,11 @@ impl<'a> Lower<'a> {
                     | GcStorageKind::ExternRef
                     | GcStorageKind::OtherRef => {
                         let vr = self.gp_read(val, SCRATCH_GP1);
-                        self.asm.mov_mr(
-                            !(self.layout.is_store && fd.storage.is_compressed_ref()),
-                            mem,
-                            vr,
-                        );
+                        if self.layout.is_store && fd.storage.is_compressed_ref() {
+                            self.emit_store_gc_compress_store(mem, vr, fd.storage, fd.ref_shape);
+                        } else {
+                            self.asm.mov_mr(true, mem, vr);
+                        }
                         if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef)
                             && !self.is_known_young(obj)
                             && self.val_needs_write_barrier(val)
@@ -1540,8 +1662,12 @@ impl<'a> Lower<'a> {
             Op::ArrayNew { ty, init, len } => {
                 let r = res.unwrap();
                 let gt = self.module.gc_type(ty);
-                let elem = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem,
+                let (elem, elem_ref_shape) = match gt.composite {
+                    GcCompositeInfo::Array {
+                        elem,
+                        elem_ref_shape,
+                        ..
+                    } => (elem, elem_ref_shape),
                     _ => return Err("x64: ArrayNew on non-array type".into()),
                 };
                 let elem_sz = elem.byte_size_for(self.layout.is_store);
@@ -1584,6 +1710,9 @@ impl<'a> Lower<'a> {
                             ),
                         ];
                         emit_parallel_moves(&mut self.asm, &moves);
+                        if self.layout.is_store && elem.is_compressed_ref() {
+                            self.emit_store_gc_compress_in_place(Gp::Rdx, elem, elem_ref_shape);
+                        }
                     }
                 }
                 self.asm.movq_rx(Gp::Rdi, SCRATCH_FP2);
@@ -1633,8 +1762,12 @@ impl<'a> Lower<'a> {
             Op::ArrayNewFixed { ty, elems } => {
                 let r = res.unwrap();
                 let gt = self.module.gc_type(ty);
-                let elem = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem,
+                let (elem, elem_ref_shape) = match gt.composite {
+                    GcCompositeInfo::Array {
+                        elem,
+                        elem_ref_shape,
+                        ..
+                    } => (elem, elem_ref_shape),
                     _ => return Err("x64: ArrayNewFixed on non-array type".into()),
                 };
                 let elem_sz = elem.byte_size_for(self.layout.is_store);
@@ -1656,10 +1789,11 @@ impl<'a> Lower<'a> {
                         | GcStorageKind::GcRef
                         | GcStorageKind::ExternRef
                         | GcStorageKind::OtherRef => {
-                            let vr = if matches!(
+                            let is_zero = matches!(
                                 self.loc(ev),
                                 Loc::Remat(RematConst::I32(0) | RematConst::I64(0))
-                            ) {
+                            );
+                            let vr = if is_zero {
                                 if !zero_in_sgp1 {
                                     self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
                                     zero_in_sgp1 = true;
@@ -1679,7 +1813,16 @@ impl<'a> Lower<'a> {
                                 GcStorageKind::GcRef | GcStorageKind::ExternRef
                                     if self.layout.is_store =>
                                 {
-                                    self.asm.mov_mr(false, dst, vr)
+                                    if is_zero {
+                                        self.asm.mov_mr(false, dst, vr);
+                                    } else if self.emit_store_gc_compress_store(
+                                        dst,
+                                        vr,
+                                        elem,
+                                        elem_ref_shape,
+                                    ) {
+                                        zero_in_sgp1 = false;
+                                    }
                                 }
                                 _ => self.asm.mov_mr(true, dst, vr),
                             }
@@ -1964,8 +2107,12 @@ impl<'a> Lower<'a> {
                 checked,
             } => {
                 let gt = self.module.gc_type(ty);
-                let elem = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem,
+                let (elem, elem_ref_shape) = match gt.composite {
+                    GcCompositeInfo::Array {
+                        elem,
+                        elem_ref_shape,
+                        ..
+                    } => (elem, elem_ref_shape),
                     _ => return Err("x64: ArraySet on non-array type".into()),
                 };
                 let elem_sz = elem.byte_size_for(self.layout.is_store);
@@ -2014,11 +2161,11 @@ impl<'a> Lower<'a> {
                     | GcStorageKind::ExternRef
                     | GcStorageKind::OtherRef => {
                         let vr = self.gp_read(val, SCRATCH_GP1);
-                        self.asm.mov_mr(
-                            !(self.layout.is_store && elem.is_compressed_ref()),
-                            dst,
-                            vr,
-                        );
+                        if self.layout.is_store && elem.is_compressed_ref() {
+                            self.emit_store_gc_compress_store(dst, vr, elem, elem_ref_shape);
+                        } else {
+                            self.asm.mov_mr(true, dst, vr);
+                        }
                         if self.layout.is_store
                             && matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
                             && !self.is_known_young(arr)
@@ -2066,8 +2213,12 @@ impl<'a> Lower<'a> {
                 len,
             } => {
                 let gt = self.module.gc_type(ty);
-                let elem = match gt.composite {
-                    GcCompositeInfo::Array { elem, .. } => elem,
+                let (elem, elem_ref_shape) = match gt.composite {
+                    GcCompositeInfo::Array {
+                        elem,
+                        elem_ref_shape,
+                        ..
+                    } => (elem, elem_ref_shape),
                     _ => return Err("x64: ArrayFill on non-array type".into()),
                 };
                 let elem_sz = elem.byte_size_for(self.layout.is_store);
@@ -2110,6 +2261,9 @@ impl<'a> Lower<'a> {
                     && self.val_needs_write_barrier(val)
                 {
                     self.emit_store_gc_write_barrier(Gp::Rdi, Some(Gp::Rdx), true);
+                }
+                if self.layout.is_store && elem.is_compressed_ref() {
+                    self.emit_store_gc_compress_in_place(Gp::Rdx, elem, elem_ref_shape);
                 }
                 self.asm.mov_ri32(Gp::R8, elem_sz);
                 self.asm
@@ -2334,7 +2488,15 @@ impl<'a> Lower<'a> {
                 self.asm
                     .mov_rm(!self.layout.is_store, SCRATCH_GP2, Mem::base_disp(vr2, 8));
                 let dr2 = self.gp_read(desc, SCRATCH_GP1);
-                self.asm.cmp_rr(!self.layout.is_store, SCRATCH_GP2, dr2);
+                if self.layout.is_store {
+                    if dr2 != SCRATCH_GP1 {
+                        self.asm.mov_rr(true, SCRATCH_GP1, dr2);
+                    }
+                    self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                    self.asm.cmp_rr(false, SCRATCH_GP2, SCRATCH_GP1);
+                } else {
+                    self.asm.cmp_rr(true, SCRATCH_GP2, dr2);
+                }
                 self.asm.jcc(Cond::Ne, lbl_false);
                 self.asm.bind(lbl_true);
                 let d = self.gp_write_reg(r);
@@ -2371,7 +2533,15 @@ impl<'a> Lower<'a> {
                 self.asm
                     .mov_rm(!self.layout.is_store, SCRATCH_GP2, Mem::base_disp(vr2, 8));
                 let dr2 = self.gp_read(desc, SCRATCH_GP1);
-                self.asm.cmp_rr(!self.layout.is_store, SCRATCH_GP2, dr2);
+                if self.layout.is_store {
+                    if dr2 != SCRATCH_GP1 {
+                        self.asm.mov_rr(true, SCRATCH_GP1, dr2);
+                    }
+                    self.asm.shr_imm(true, SCRATCH_GP1, 1);
+                    self.asm.cmp_rr(false, SCRATCH_GP2, SCRATCH_GP1);
+                } else {
+                    self.asm.cmp_rr(true, SCRATCH_GP2, dr2);
+                }
                 self.asm.jcc(Cond::Ne, trap);
                 self.asm.bind(lbl_ok);
                 match (self.loc(val), self.loc(r)) {

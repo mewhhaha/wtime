@@ -1212,9 +1212,15 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
         assert_eq!(vm.read_u32(heap1 + 16 + 12).unwrap() as i32, 13);
         assert_eq!(vm.read_u32(heap1 + 16 + 16).unwrap() as i32, 14);
         assert_eq!(vm.read_u64(heap1 + 40 + 8).unwrap(), 0); // struct.new_default zeroed!
-        assert_eq!(vm.read_u32(heap1 + 56 + 8).unwrap(), heap1 as u32); // outer.0 == s0 (compressed)
-        assert_eq!(vm.read_u32(heap1 + 56 + 12).unwrap(), (heap1 + 16) as u32); // outer.1 == a0
-        assert_eq!(vm.read_u32(heap1 + 56 + 16).unwrap(), (heap1 + 40) as u32); // outer.2 == s1
+        assert_eq!(vm.read_u32(heap1 + 56 + 8).unwrap(), (heap1 >> 1) as u32); // outer.0 == s0 (compressed)
+        assert_eq!(
+            vm.read_u32(heap1 + 56 + 12).unwrap(),
+            ((heap1 + 16) >> 1) as u32
+        ); // outer.1 == a0
+        assert_eq!(
+            vm.read_u32(heap1 + 56 + 16).unwrap(),
+            ((heap1 + 40) >> 1) as u32
+        ); // outer.2 == s1
         assert_eq!(vm.read_u32(heap1 + 56 + 20).unwrap() as i32, 15); // outer.3 == x + 5
 
         // (b) Forced-GC slow path for `batched(20, prev)`:
@@ -2290,8 +2296,8 @@ fn aarch64_regalloc_parity_caller_saved_gc_roots_known_young_and_x25_x27_reclaim
         let canon = vm.alloc_seg(64);
         let gc_hook = vm.alloc_seg(8);
         let card_table = vm.alloc_seg(4096);
-        // Align the mock GC cage to 4 GiB so compressed 32-bit heap refs decompress cleanly.
-        vm.align_next_mmap(0x1_0000_0000);
+        // Align the mock GC cage to 8 GiB so shift-by-1 compressed 32-bit heap refs decompress cleanly.
+        vm.align_next_mmap(0x2_0000_0000);
         let old_heap = vm.alloc_seg(8192);
         let nursery = vm.alloc_seg(4096);
         let header_word = 2u32; // type_idx=0, GC_HDR_KIND_STRUCT=2

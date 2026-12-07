@@ -33,7 +33,7 @@ use super::{
 };
 
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
-pub const STORE_ABI_VERSION: u32 = 4;
+pub const STORE_ABI_VERSION: u32 = 5;
 
 pub use super::{
     STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME, STORE_CONT_OP_RESUME_THROW,
@@ -2609,11 +2609,16 @@ fn emit_store_gc_array_init_elem(_module: &X64Module, layout: &CtxLayout) -> Res
     a.add_rr(true, Gp::R8, Gp::Rax);
     a.test_rr(false, Gp::R10, Gp::R10);
     a.jcc(Cond::E, lbl_gc_copy_64);
-    // Compressed 4-byte GcRef/ExternRef array: dst = arr + 8 + dst * 4, store low 32 bits of each 64-bit elem_buf entry.
+    // Compressed 4-byte GcRef/ExternRef array: dst = arr + 8 + dst * 4, shift-by-1 compress each 64-bit elem_buf entry.
     a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rsi, 4, 8));
     a.lea(true, Gp::Rsi, Mem::indexed(Gp::R8, Gp::Rdx, 8, 0));
+    let lbl_gc_imm = a.new_label();
     a.bind(lbl_gc_lp);
-    a.mov_rm(false, Gp::Rax, Mem::base(Gp::Rsi));
+    a.mov_rm(true, Gp::Rax, Mem::base(Gp::Rsi));
+    a.test_ri(false, Gp::Rax, 3);
+    a.jcc(Cond::Ne, lbl_gc_imm);
+    a.shr_imm(true, Gp::Rax, 1);
+    a.bind(lbl_gc_imm);
     a.mov_mr(false, Mem::base(Gp::Rdi), Gp::Rax);
     a.add_ri(true, Gp::Rsi, 8);
     a.add_ri(true, Gp::Rdi, 4);

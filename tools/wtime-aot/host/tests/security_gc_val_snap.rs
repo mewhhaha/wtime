@@ -621,7 +621,7 @@ fn snapshot_rejects_resigned_forged_immediate_and_unaligned_relocation() {
     let reloc_count = u32::from_le_bytes(valid_bytes[reloc_pos..reloc_pos + 4].try_into().unwrap());
     assert_eq!(
         reloc_count, 0,
-        "compressed 4 GiB cage snapshots must emit zero GC heap relocations"
+        "compressed 8 GiB cage snapshots must emit zero GC heap relocations"
     );
 
     let mut forged_reloc = Vec::with_capacity(valid_bytes.len() + 4);
@@ -635,24 +635,35 @@ fn snapshot_rejects_resigned_forged_immediate_and_unaligned_relocation() {
         "re-signed snapshot with forged gc_ref_offsets entry must be rejected"
     );
 
-    let mut bad_ptr = valid_bytes;
+    let mut bad_mid_obj = valid_bytes.clone();
+    let mut bad_host_ext = valid_bytes;
     let mut patched = false;
     for off in (0..heap_len).step_by(16) {
         let field_pos = heap_start + off + 8;
-        let raw = u32::from_le_bytes(bad_ptr[field_pos..field_pos + 4].try_into().unwrap());
-        if raw != 0 && (raw & 7) == 0 {
-            bad_ptr[field_pos..field_pos + 4].copy_from_slice(&(raw | 4).to_le_bytes());
+        let raw = u32::from_le_bytes(bad_mid_obj[field_pos..field_pos + 4].try_into().unwrap());
+        if raw != 0 && (raw & 3) == 0 {
+            // +4 shifts the decoded heap offset by +8 bytes into the middle of a 16-byte struct.
+            bad_mid_obj[field_pos..field_pos + 4].copy_from_slice(&(raw + 4).to_le_bytes());
+            // |2 forges a host ExternRef low-bit tag inside a non-extern eqref slot.
+            bad_host_ext[field_pos..field_pos + 4].copy_from_slice(&(raw | 2).to_le_bytes());
             patched = true;
             break;
         }
     }
     assert!(patched, "expected at least one compressed heap pointer");
-    resign(&mut bad_ptr);
-    let bad_snap = StoreSnapshot::from_bytes(&bad_ptr).unwrap();
+    resign(&mut bad_mid_obj);
+    let bad_mid_snap = StoreSnapshot::from_bytes(&bad_mid_obj).unwrap();
     let mut dst_store = Store::new(&engine, ());
     assert!(
-        dst_store.restore_snapshot(&bad_snap).is_err(),
-        "re-signed snapshot with unaligned compressed heap pointer must be rejected on restore"
+        dst_store.restore_snapshot(&bad_mid_snap).is_err(),
+        "re-signed snapshot with mid-object compressed heap pointer must be rejected on restore"
+    );
+    resign(&mut bad_host_ext);
+    let bad_ext_snap = StoreSnapshot::from_bytes(&bad_host_ext).unwrap();
+    let mut dst_store2 = Store::new(&engine, ());
+    assert!(
+        dst_store2.restore_snapshot(&bad_ext_snap).is_err(),
+        "re-signed snapshot with forged host externref tag in eqref slot must be rejected on restore"
     );
 }
 

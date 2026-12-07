@@ -2553,6 +2553,9 @@ impl<'a> InitExprCtx<'a> {
                 self.emit_alloc_fixed(a, size);
                 self.emit_write_header(a, Gp::Rax, gt, true);
                 a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
+                if self.layout.is_store {
+                    a.shr_imm(true, Gp::Rcx, 1);
+                }
                 a.mov_mr(!self.layout.is_store, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
                 let zero_qwords = (size - 16) / 8;
                 if self.layout.is_store || zero_qwords > 0 {
@@ -2612,6 +2615,9 @@ impl<'a> InitExprCtx<'a> {
                 self.emit_alloc_fixed(a, size);
                 self.emit_write_header(a, Gp::Rax, gt, true);
                 a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
+                if self.layout.is_store {
+                    a.shr_imm(true, Gp::Rcx, 1);
+                }
                 a.mov_mr(!self.layout.is_store, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
                 for (&(src_off, st), fd) in saved_locs.iter().zip(field_defs.iter()) {
                     let dst = Mem::base_disp(Gp::Rax, fd.offset as i32);
@@ -2629,7 +2635,12 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
-                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            let lbl_imm = a.new_label();
+                            a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.test_ri(false, Gp::Rcx, 3);
+                            a.jcc(Cond::Ne, lbl_imm);
+                            a.shr_imm(true, Gp::Rcx, 1);
+                            a.bind(lbl_imm);
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::I64
@@ -2717,7 +2728,12 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
-                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            let lbl_imm = a.new_label();
+                            a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.test_ri(false, Gp::Rcx, 3);
+                            a.jcc(Cond::Ne, lbl_imm);
+                            a.shr_imm(true, Gp::Rcx, 1);
+                            a.bind(lbl_imm);
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::I64
@@ -2801,6 +2817,13 @@ impl<'a> InitExprCtx<'a> {
                     a.movdqu_xm(Xmm::Xmm15, Mem::base_disp(Gp::Rsp, init_slot));
                 } else {
                     a.mov_rm(true, Gp::Rdx, Mem::base_disp(Gp::Rsp, init_slot));
+                    if self.layout.is_store && elem_storage.is_compressed_ref() {
+                        let lbl_imm = a.new_label();
+                        a.test_ri(false, Gp::Rdx, 3);
+                        a.jcc(Cond::Ne, lbl_imm);
+                        a.shr_imm(true, Gp::Rdx, 1);
+                        a.bind(lbl_imm);
+                    }
                 }
                 a.mov_ri32(Gp::Rcx, elem_sz);
                 a.call_reloc(RelocTarget::Helper(HELPER_GC_ARRAY_FILL_RAW));
@@ -2864,7 +2887,12 @@ impl<'a> InitExprCtx<'a> {
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::GcRef | GcStorageKind::ExternRef if self.layout.is_store => {
-                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            let lbl_imm = a.new_label();
+                            a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.test_ri(false, Gp::Rcx, 3);
+                            a.jcc(Cond::Ne, lbl_imm);
+                            a.shr_imm(true, Gp::Rcx, 1);
+                            a.bind(lbl_imm);
                             a.mov_mr(false, dst, Gp::Rcx);
                         }
                         GcStorageKind::I64

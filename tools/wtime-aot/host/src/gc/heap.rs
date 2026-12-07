@@ -348,7 +348,7 @@ impl GcHeap {
         }
     }
 
-    /// Reserves and commits the 4 GiB-aligned 4 GiB generational GC virtual arena on first use.
+    /// Reserves and commits the 8 GiB-aligned 8 GiB generational GC virtual arena on first use.
     pub(crate) fn initialize_arena(&mut self) -> Result<()> {
         if self.arena_base != 0 {
             return Ok(());
@@ -371,7 +371,7 @@ impl GcHeap {
             };
             if p == libc::MAP_FAILED {
                 return Err(Error::msg(
-                    "failed to reserve 4 GiB-aligned GC virtual cage",
+                    "failed to reserve 8 GiB-aligned GC virtual cage",
                 ));
             }
             let raw_base = p as usize;
@@ -398,7 +398,7 @@ impl GcHeap {
             let p = unsafe { crate::os_windows::reserve_region(reserve_len) };
             if p.is_null() {
                 return Err(Error::msg(
-                    "failed to reserve 4 GiB-aligned GC virtual cage",
+                    "failed to reserve 8 GiB-aligned GC virtual cage",
                 ));
             }
             let raw_base = p as usize;
@@ -1131,7 +1131,7 @@ impl GcHeap {
     }
 
     /// Converts an active-heap 64-bit GC pointer / i31 / null into a compact 32-bit raw handle
-    /// (identical to the 4 GiB cage-relative compressed pointer encoding).
+    /// (identical to the 8 GiB shift-by-1 cage compressed pointer encoding).
     #[inline]
     pub(crate) fn abi_word_to_raw_u32(&self, word: u64) -> u32 {
         if word == 0 {
@@ -1145,8 +1145,8 @@ impl GcHeap {
                     && off < (GC_ADDR_RANGE_BYTES as u64)
                     && (off & 7) == 0
             );
-            let raw = off as u32;
-            debug_assert!(raw != 0 && (raw & 7) == 0);
+            let raw = (off >> 1) as u32;
+            debug_assert!(raw != 0 && (raw & 3) == 0);
             raw
         }
     }
@@ -1159,7 +1159,8 @@ impl GcHeap {
         } else if (raw & 1) != 0 {
             u64::from(raw)
         } else {
-            (self.arena_base as u64) | u64::from(raw)
+            debug_assert_eq!(raw & 3, 0);
+            (self.arena_base as u64) | (u64::from(raw) << 1)
         }
     }
 

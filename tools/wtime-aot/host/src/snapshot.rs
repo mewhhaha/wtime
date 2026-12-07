@@ -1738,18 +1738,18 @@ where
     } else {
         Vec::new()
     };
-    let old_cage_start = if live_bytes > 0 {
-        (old_base - store.gc.arena_base as u64) as u32
+    let old_cage_start_raw = if live_bytes > 0 {
+        ((old_base - store.gc.arena_base as u64) >> 1) as u32
     } else {
-        crate::gc::SPACE_START_PAD as u32
+        (crate::gc::SPACE_START_PAD >> 1) as u32
     };
-    let old_cage_end = old_cage_start + live_bytes as u32;
-    let old_a_pad = crate::gc::SPACE_START_PAD as u32;
+    let old_cage_end_raw = old_cage_start_raw + (live_bytes >> 1) as u32;
+    let old_a_pad_raw = (crate::gc::SPACE_START_PAD >> 1) as u32;
 
     let classifier = FuncRefClassifier::from_store(store);
 
-    // 2. Scan the compacted Old Space heap once to normalize compressed 32-bit cage offsets
-    //    to `OLD_A`-relative (`SPACE_START_PAD + off`) and precompute FuncRef patch lists.
+    // 2. Scan the compacted Old Space heap once to normalize compressed 32-bit shift-by-1 cage
+    //    offsets to `OLD_A`-relative (`(SPACE_START_PAD + off) >> 1`) and precompute FuncRef patches.
     struct CapturedObject {
         old_off: u32,
         size: u32,
@@ -1785,13 +1785,17 @@ where
                     let slot_addr = cur + 8;
                     let slot_off = (slot_addr - old_base) as u32;
                     let raw = unsafe { *(slot_addr as *const u32) };
-                    if raw == 0 || (raw & 7) != 0 || raw < old_cage_start || raw >= old_cage_end {
+                    if raw == 0
+                        || (raw & 3) != 0
+                        || raw < old_cage_start_raw
+                        || raw >= old_cage_end_raw
+                    {
                         return Err(Error::msg(format!(
                             "StoreSnapshot saw invalid struct custom descriptor ref {raw:#x}"
                         )));
                     }
-                    if old_cage_start != old_a_pad {
-                        let norm = old_a_pad + (raw - old_cage_start);
+                    if old_cage_start_raw != old_a_pad_raw {
+                        let norm = old_a_pad_raw + (raw - old_cage_start_raw);
                         heap_bytes[slot_off as usize..slot_off as usize + 4]
                             .copy_from_slice(&norm.to_le_bytes());
                     }
@@ -1810,12 +1814,12 @@ where
                                             "StoreSnapshot saw host externref encoding {raw:#x} in non-extern field"
                                         )));
                                     }
-                                } else if (raw & 7) == 0
-                                    && raw >= old_cage_start
-                                    && raw < old_cage_end
+                                } else if (raw & 3) == 0
+                                    && raw >= old_cage_start_raw
+                                    && raw < old_cage_end_raw
                                 {
-                                    if old_cage_start != old_a_pad {
-                                        let norm = old_a_pad + (raw - old_cage_start);
+                                    if old_cage_start_raw != old_a_pad_raw {
+                                        let norm = old_a_pad_raw + (raw - old_cage_start_raw);
                                         heap_bytes[slot_off as usize..slot_off as usize + 4]
                                             .copy_from_slice(&norm.to_le_bytes());
                                     }
@@ -1875,12 +1879,12 @@ where
                                             "StoreSnapshot saw host externref encoding {raw:#x} in non-extern array"
                                         )));
                                     }
-                                } else if (raw & 7) == 0
-                                    && raw >= old_cage_start
-                                    && raw < old_cage_end
+                                } else if (raw & 3) == 0
+                                    && raw >= old_cage_start_raw
+                                    && raw < old_cage_end_raw
                                 {
-                                    if old_cage_start != old_a_pad {
-                                        let norm = old_a_pad + (raw - old_cage_start);
+                                    if old_cage_start_raw != old_a_pad_raw {
+                                        let norm = old_a_pad_raw + (raw - old_cage_start_raw);
                                         heap_bytes[slot_off as usize..slot_off as usize + 4]
                                             .copy_from_slice(&norm.to_le_bytes());
                                     }
@@ -2457,8 +2461,8 @@ where
                 let rel = (old_slot_off - obj.old_off) as usize;
                 let new_slot_off = dst + rel;
                 let old_raw = read_u32(&new_heap, new_slot_off);
-                let old_target = u64::from(old_raw - old_a_pad);
-                let new_raw = old_a_pad + remap_off(old_target) as u32;
+                let old_target = u64::from(old_raw - old_a_pad_raw) << 1;
+                let new_raw = old_a_pad_raw + (remap_off(old_target) >> 1) as u32;
                 new_heap[new_slot_off..new_slot_off + 4].copy_from_slice(&new_raw.to_le_bytes());
             }
         }
@@ -2479,8 +2483,8 @@ where
                 let rel = (old_slot_off - obj.old_off) as usize;
                 let new_slot_off = dst + rel;
                 let old_raw = read_u32(&new_heap, new_slot_off);
-                let old_target = u64::from(old_raw - old_a_pad);
-                let new_raw = old_a_pad + remap_off(old_target) as u32;
+                let old_target = u64::from(old_raw - old_a_pad_raw) << 1;
+                let new_raw = old_a_pad_raw + (remap_off(old_target) >> 1) as u32;
                 new_heap[new_slot_off..new_slot_off + 4].copy_from_slice(&new_raw.to_le_bytes());
             }
             for &(old_slot_off, target) in
@@ -2803,17 +2807,15 @@ impl<'a> SnapshotValidator<'a> {
                 ));
             }
             (crate::abi::HOST_EXTERN_TAG_HI | u64::from(raw), false)
-        } else if (raw & 7) == 0 {
-            let off = u64::from(raw)
+        } else if (raw & 3) == 0 {
+            let off = (u64::from(raw) << 1)
                 .checked_sub(crate::gc::SPACE_START_PAD as u64)
                 .ok_or_else(|| {
                     Error::msg("StoreSnapshot compressed GC pointer precedes OLD_A start pad")
                 })?;
             (self.snap.source_old_base.wrapping_add(off), true)
         } else {
-            return Err(Error::msg(
-                "StoreSnapshot invalid compressed GC reference alignment",
-            ));
+            unreachable!("raw & 3 is exhaustively covered")
         };
         self.check_ref(word, gc_reloc, None, ty)
     }
