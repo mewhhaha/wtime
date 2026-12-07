@@ -424,7 +424,7 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 ---
 
-## 3j. `[Unreleased]` Benchmarks (Fiber Stack Slabs & WASI P2/P3 HTTP Fast Paths)
+## 3j. `v0.9.0` Benchmarks (Fiber Stack Slabs & WASI P2/P3 HTTP Fast Paths)
 
 Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.0`), pinned to **4 cores (`taskset -c 0-3`)**.
 
@@ -432,7 +432,7 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 `bench_cont_switch_and_pooled_fanout` (`200,000` `resume`/`suspend` yields across 5 rounds; `N = 5,000` concurrent pooled continuations with `64 KiB` continuation stacks, `keep_resident = 64 KiB`, `warm = 100`). Replacing per-fiber `mmap`/`munmap` churn with chunked guard-paged contiguous `FiberStackSlab` arenas (up to 256 slots / 64 MiB per slab, 1-syscall whole-slab `madvise(MADV_DONTNEED)` reset, Virgin/Warm/Cold lifecycle) plus lazy `GcHeap` arena initialization:
 
-| Workload | `v0.8.0` | `[Unreleased]` | Speedup vs. `v0.8.0` |
+| Workload | `v0.8.0` | `v0.9.0` | Speedup vs. `v0.8.0` |
 | --- | ---: | ---: | ---: |
 | Continuation `resume`/`suspend` round-trip (`200,000` yields) | 88.3 ns/rt *(17.66 ms)* | **90.5 ns/rt** *(18.11 ms)* | ~1.0× *(sub-100 ns preserved)* |
 | `N = 5,000` pooled fan-out — Wave 1 (cold slab commit) | 42.63 ms | **24.39 ms** | **1.75×** |
@@ -442,7 +442,7 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 `bench_p2_vs_p3_http_server_throughput` (exact same workload as Section 3i: pooled `NativeComponentInstancePre` + `PoolingAllocationConfig`, `8` Keep-Alive clients × `400` GET requests/round and `8` clients × `100` 4 KiB streaming `POST /echo` requests/round, median of 3 rounds, server + clients sharing 4 pinned cores). Lazy `GcHeap` arena initialization, lock-free common `FuncType` caching, `ModuleInner` trampoline caching, 2-tier `FastHandleMap` slabs, CoW `NativeResourcesTemplate`, zero-alloc flat-type skipping, cached `Arc<ValType>` + fused immediate body draining in `wasi_p3.rs`, and direct positional core instantiation lift both P2 and P3 throughput by another **1.61×–2.46×** over `v0.8.0`:
 
-| Benchmark | `v0.8.0` | `[Unreleased]` | Speedup vs. `v0.8.0` |
+| Benchmark | `v0.8.0` | `v0.9.0` | Speedup vs. `v0.8.0` |
 | --- | ---: | ---: | ---: |
 | Direct no-TCP phases: P2 (`instantiate` + `call`) | `29.1 + 45.5 = 74.7 µs` | **`13.0 + 26.4 = 39.4 µs`** | **1.90×** *(inst 2.24×, call 1.72×)* |
 | Direct no-TCP phases: P3 (`instantiate` + `call`) | `52.5 + 52.7 = 105.3 µs` | **`30.7 + 22.0 = 52.7 µs`** | **2.00×** *(P3 call < P2 call)* |

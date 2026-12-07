@@ -2,7 +2,20 @@
 
 All notable changes to `wtime` are documented in this file.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-07
+
+Contiguous guard-paged `FiberStackSlab` pooling (`4.27×` faster 5,000-way
+pooled continuation fan-out) and host-captured stack-switching suspend/resume
+APIs (`RunOutcome<R>` / `HostSuspension<R>`), AOT cyclic WasmGC SROA and direct
+`call_ref`/`call_indirect` devirtualization (`x64-inc` v51 / `a64-inc` v35),
+`1.61×–2.46×` higher pooled WASI Preview 2 & Preview 3 HTTP throughput, native
+zero-dependency multi-component composition (`ComponentComposer`,
+`NativeComponentComposer`, `NativeComponentContext`, `wtime-run --plug` /
+`compose`), C99 host callbacks & embedded WASI HTTP server APIs in
+`wtime-c-api`, and topological crates.io/Homebrew tap release automation. Core
+crates (`wtime-types`, `wtime-decode`, `wtime-validate`, `wtime-runtime`) and
+`wtime-cli` remain `#![forbid(unsafe_code)]` with zero external production
+dependencies.
 
 ### High-Concurrency Fiber Stack Slabs & Host Continuation API (`tools/wtime-aot/host`)
 - **Contiguous guard-paged `FiberStackSlab` pooling (`fiber.rs`, `config.rs`)**:
