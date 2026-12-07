@@ -101,6 +101,8 @@ pub struct X64CompileOptions {
     pub consume_fuel: bool,
     /// Opt-in cross-module pure leaf function bodies for imported functions (default empty).
     pub cross_module_inlines: Vec<CrossModuleInline>,
+    /// Per-function IR lowering and regalloc compilation caps.
+    pub fn_limits: module::X64FunctionLimits,
     pub hooks: RuntimeTestHooks,
 }
 
@@ -132,6 +134,7 @@ impl Default for X64CompileOptions {
             debug_info: false,
             consume_fuel: false,
             cross_module_inlines: Vec::new(),
+            fn_limits: module::X64FunctionLimits::default(),
             hooks: RuntimeTestHooks::default(),
         }
     }

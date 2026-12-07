@@ -2192,7 +2192,10 @@ pub fn allocate_with_config_pgo_and_scratch(
             let mut tmp_merge: Vec<u32> = Vec::new();
             let mut steps: usize = 0;
             let mut total_elems: usize = 0;
-            const MAX_SPARSE_ELEMS: usize = 64_000_000;
+            let max_sparse_elems = budget
+                .map_or(crate::x64::module::MAX_SPARSE_LIVENESS_ELEMS, |b| {
+                    b.fn_limits().max_sparse_liveness_elems
+                });
             while let Some(oi_u32) = wl.pop_front() {
                 steps += 1;
                 if let Some(bg) = budget
@@ -2297,9 +2300,9 @@ pub fn allocate_with_config_pgo_and_scratch(
                     total_elems = total_elems
                         .saturating_sub(s_live_in[oi].len())
                         .saturating_add(tmp_in.len());
-                    if total_elems > MAX_SPARSE_ELEMS {
+                    if total_elems > max_sparse_elems {
                         return Err(format!(
-                            "x64: function {} sparse liveness ({total_elems} elems) exceeds cap {MAX_SPARSE_ELEMS}",
+                            "x64: function {} sparse liveness ({total_elems} elems) exceeds cap {max_sparse_elems}",
                             ir.func_index
                         ));
                     }
@@ -2554,9 +2557,12 @@ pub fn allocate_with_config_pgo_and_scratch(
                         }
                         let soi = soi as usize;
                         work_units = work_units.saturating_add(words);
-                        if work_units > MAX_LIVENESS_WORK_UNITS {
+                        let max_liveness_work = budget.map_or(MAX_LIVENESS_WORK_UNITS, |b| {
+                            b.fn_limits().max_liveness_work_units
+                        });
+                        if work_units > max_liveness_work {
                             return Err(format!(
-                                "x64: function {} liveness work ({work_units}) exceeds cap {MAX_LIVENESS_WORK_UNITS}",
+                                "x64: function {} liveness work ({work_units}) exceeds cap {max_liveness_work}",
                                 ir.func_index
                             ));
                         }
@@ -2570,9 +2576,12 @@ pub fn allocate_with_config_pgo_and_scratch(
                         }
                     }
                     work_units = work_units.saturating_add(words);
-                    if work_units > MAX_LIVENESS_WORK_UNITS {
+                    let max_liveness_work = budget.map_or(MAX_LIVENESS_WORK_UNITS, |b| {
+                        b.fn_limits().max_liveness_work_units
+                    });
+                    if work_units > max_liveness_work {
                         return Err(format!(
-                            "x64: function {} liveness work ({work_units}) exceeds cap {MAX_LIVENESS_WORK_UNITS}",
+                            "x64: function {} liveness work ({work_units}) exceeds cap {max_liveness_work}",
                             ir.func_index
                         ));
                     }

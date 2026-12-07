@@ -23,7 +23,7 @@ pub(super) fn lower(
                 .len()
                 .checked_sub(n_fields)
                 .ok_or("struct.new underflow")?;
-            let fields = b.ir.push_pool(&stack[base..])?;
+            let fields = b.push_pool(&stack[base..])?;
             stack.truncate(base);
             let r = b.emit(Ty::I64, Op::StructNew { ty, fields });
             stack.push(r);
@@ -106,7 +106,7 @@ pub(super) fn lower(
                 .len()
                 .checked_sub(count)
                 .ok_or("array.new_fixed underflow")?;
-            let elems = b.ir.push_pool(&stack[base..])?;
+            let elems = b.push_pool(&stack[base..])?;
             stack.truncate(base);
             let r = b.emit(Ty::I64, Op::ArrayNewFixed { ty, elems });
             stack.push(r);
@@ -323,7 +323,7 @@ pub(super) fn lower(
                 .len()
                 .checked_sub(n_fields)
                 .ok_or("struct.new_desc underflow")?;
-            let fields = b.ir.push_pool(&stack[base..])?;
+            let fields = b.push_pool(&stack[base..])?;
             stack.truncate(base);
             let r = b.emit(Ty::I64, Op::StructNewDesc { ty, desc, fields });
             stack.push(r);

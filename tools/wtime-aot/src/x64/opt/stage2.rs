@@ -166,11 +166,16 @@ pub fn optimize_func_stage2_with_pgo(
         }
         saw_loop
     });
-    let expand_loops = !optimize_for_size && !all_loops_cold_by_edges;
+    // Giant functions (e.g. bundled JS module initializers / mega-dispatchers with >16k blocks)
+    // are cold/once-executed control flow where per-loop expansion, SLP packing, and live-range
+    // splitting add super-linear compile latency for negligible runtime gain.
+    const HUGE_FN_OPT_BLOCKS: usize = 16_384;
+    let huge_fn = ir.blocks.len() > HUGE_FN_OPT_BLOCKS;
+    let expand_loops = !optimize_for_size && !all_loops_cold_by_edges && !huge_fn;
     // When native fuel metering is enabled, preserve IR loop headers instead of collapsing loops
     // into opaque native loop super-ops so every backedge charges fuel deterministically.
     let allow_loop_superops = expand_loops && allow_bce && !consume_fuel;
-    let pack_slp = allow_bce && !optimize_for_size;
+    let pack_slp = allow_bce && !optimize_for_size && !huge_fn;
     // Keep CFG analysis separate from the GVN and instruction scratch borrows.
     let mut cfg = std::mem::take(&mut scratch.cfg);
 
@@ -643,7 +648,9 @@ pub fn optimize_func_stage2_with_pgo(
         if ir.uses_gc {
             ir.recompute_val_ref_kinds(module);
         }
-        let _ = split_live_ranges_for_regalloc(ir, cfg.analysis(ir, budget)?, budget)?;
+        if !huge_fn {
+            let _ = split_live_ranges_for_regalloc(ir, cfg.analysis(ir, budget)?, budget)?;
+        }
         Ok(())
     })();
 

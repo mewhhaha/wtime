@@ -1,5 +1,7 @@
-use super::super::{Block, BlockId, CmpOp, Inst, IntBinOp, IrFunc, Op, Res, Term, Ty, Val};
-use crate::x64::module::MAX_BLOCKS_PER_FN;
+use super::super::{
+    Block, BlockId, CmpOp, Inst, IntBinOp, IrFunc, Op, Res, Term, Ty, Val, ValRange,
+};
+use crate::x64::module::X64FunctionLimits;
 
 #[derive(Clone, Copy)]
 pub(super) enum KnownConst {
@@ -12,9 +14,11 @@ pub(super) struct Builder {
     pub(super) cur_bb: BlockId,
     pub(super) consts: Vec<Option<KnownConst>>,
     pub(super) const_fold: bool,
+    pub(super) fn_limits: X64FunctionLimits,
 }
 
 impl Builder {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         func_index: usize,
         memory64: bool,
@@ -23,6 +27,7 @@ impl Builder {
         needs_stack_check: bool,
         const_fold: bool,
         wasm_insns_hint: usize,
+        fn_limits: X64FunctionLimits,
     ) -> Self {
         let est_vals = wasm_insns_hint.clamp(16, 4096);
         let mut ir = IrFunc {
@@ -55,19 +60,26 @@ impl Builder {
             cur_bb: BlockId(0),
             consts: Vec::with_capacity(est_vals),
             const_fold,
+            fn_limits,
         }
     }
 
     pub(super) fn new_block(&mut self, is_loop_header: bool) -> Res<BlockId> {
-        if self.ir.blocks.len() >= MAX_BLOCKS_PER_FN {
+        let max_blocks = self.fn_limits.max_blocks_per_fn;
+        if self.ir.blocks.len() >= max_blocks {
             return Err(format!(
-                "x64: function {} basic blocks exceed cap {MAX_BLOCKS_PER_FN}",
+                "x64: function {} basic blocks exceed cap {max_blocks}",
                 self.ir.func_index
             ));
         }
         let id = BlockId(self.ir.blocks.len() as u32);
         self.ir.blocks.push(Block::new(is_loop_header));
         Ok(id)
+    }
+
+    pub(super) fn push_pool(&mut self, vals: &[Val]) -> Res<ValRange> {
+        self.ir
+            .push_pool_with_cap(vals, self.fn_limits.max_val_pool_per_fn)
     }
 
     pub(super) fn add_block_param(&mut self, bb: BlockId, ty: Ty) -> Val {

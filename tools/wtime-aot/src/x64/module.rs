@@ -101,6 +101,7 @@ pub const MAX_FRAME_BYTES: i32 = 4 << 20; // 4 MiB (well below 8 MiB dedicated g
 pub const MAX_LIVENESS_BYTES: usize = 16 << 20; // 16 MiB per function
 pub const MAX_CONCURRENT_LIVENESS_BYTES: usize = 256 << 20; // 256 MiB peak across all parallel workers
 pub const MAX_LIVENESS_WORK_UNITS: usize = 32_000_000;
+pub const MAX_SPARSE_LIVENESS_ELEMS: usize = 64_000_000;
 pub const MAX_FRAME_SCAN_WRITES: usize = 4_000_000;
 pub const MAX_IF_SNAPSHOT_ENTRIES: usize = 4_000_000;
 pub const MAX_IR_VALS_PER_FN: usize = 1_000_000;
@@ -110,11 +111,101 @@ pub const MAX_FN_LOCAL_RODATA_BYTES: usize = 16 << 20; // 16 MiB
 pub const MAX_TOTAL_CODE_BYTES: usize = 512 << 20; // 512 MiB aggregate across workers
 pub const MAX_TOTAL_RODATA_BYTES: usize = 128 << 20; // 128 MiB aggregate across workers
 
+/// Hard ceilings for configurable per-function compilation limits (preventing `u32` index overflow).
+pub const HARD_MAX_BLOCKS_PER_FN: usize = 16_777_216;
+pub const HARD_MAX_IR_VALS_PER_FN: usize = 64_000_000;
+pub const HARD_MAX_VAL_POOL_PER_FN: usize = 128_000_000;
+pub const HARD_MAX_LIVENESS_WORK_UNITS: usize = 1_024_000_000;
+pub const HARD_MAX_SPARSE_LIVENESS_ELEMS: usize = 512_000_000;
+
+/// Configurable per-function IR lowering and register-allocation caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X64FunctionLimits {
+    pub max_blocks_per_fn: usize,
+    pub max_ir_vals_per_fn: usize,
+    pub max_val_pool_per_fn: usize,
+    pub max_liveness_work_units: usize,
+    pub max_sparse_liveness_elems: usize,
+}
+
+impl Default for X64FunctionLimits {
+    fn default() -> Self {
+        Self {
+            max_blocks_per_fn: MAX_BLOCKS_PER_FN,
+            max_ir_vals_per_fn: MAX_IR_VALS_PER_FN,
+            max_val_pool_per_fn: MAX_VAL_POOL_PER_FN,
+            max_liveness_work_units: MAX_LIVENESS_WORK_UNITS,
+            max_sparse_liveness_elems: MAX_SPARSE_LIVENESS_ELEMS,
+        }
+    }
+}
+
+impl X64FunctionLimits {
+    /// Resolves optional overrides against defaults and hard ceilings.
+    /// When `max_blocks_per_fn` is raised above [`MAX_BLOCKS_PER_FN`], sibling per-function caps
+    /// (`max_ir_vals_per_fn`, `max_val_pool_per_fn`, `max_liveness_work_units`,
+    /// `max_sparse_liveness_elems`) scale proportionally unless explicitly overridden.
+    pub fn resolve(
+        max_blocks_per_fn: Option<usize>,
+        max_ir_vals_per_fn: Option<usize>,
+        max_val_pool_per_fn: Option<usize>,
+    ) -> Res<Self> {
+        let blocks = match max_blocks_per_fn {
+            Some(v) if v == 0 || v > HARD_MAX_BLOCKS_PER_FN => {
+                return Err(format!(
+                    "max_blocks_per_fn ({v}) must be in 1..={HARD_MAX_BLOCKS_PER_FN}"
+                ));
+            }
+            Some(v) => v,
+            None => MAX_BLOCKS_PER_FN,
+        };
+        let scale = |base: usize, hard: usize| -> usize {
+            if blocks <= MAX_BLOCKS_PER_FN {
+                base
+            } else {
+                let scaled = (base as u128)
+                    .saturating_mul(blocks as u128)
+                    .div_ceil(MAX_BLOCKS_PER_FN as u128);
+                usize::try_from(scaled).unwrap_or(hard).clamp(base, hard)
+            }
+        };
+        let ir_vals = match max_ir_vals_per_fn {
+            Some(v) if v == 0 || v > HARD_MAX_IR_VALS_PER_FN => {
+                return Err(format!(
+                    "max_ir_vals_per_fn ({v}) must be in 1..={HARD_MAX_IR_VALS_PER_FN}"
+                ));
+            }
+            Some(v) => v,
+            None => scale(MAX_IR_VALS_PER_FN, HARD_MAX_IR_VALS_PER_FN),
+        };
+        let val_pool = match max_val_pool_per_fn {
+            Some(v) if v == 0 || v > HARD_MAX_VAL_POOL_PER_FN => {
+                return Err(format!(
+                    "max_val_pool_per_fn ({v}) must be in 1..={HARD_MAX_VAL_POOL_PER_FN}"
+                ));
+            }
+            Some(v) => v,
+            None => scale(MAX_VAL_POOL_PER_FN, HARD_MAX_VAL_POOL_PER_FN),
+        };
+        Ok(Self {
+            max_blocks_per_fn: blocks,
+            max_ir_vals_per_fn: ir_vals,
+            max_val_pool_per_fn: val_pool,
+            max_liveness_work_units: scale(MAX_LIVENESS_WORK_UNITS, HARD_MAX_LIVENESS_WORK_UNITS),
+            max_sparse_liveness_elems: scale(
+                MAX_SPARSE_LIVENESS_ELEMS,
+                HARD_MAX_SPARSE_LIVENESS_ELEMS,
+            ),
+        })
+    }
+}
+
 /// Shared cross-worker compilation budget enforcing cooperative `--time-limit` checks,
 /// peak concurrent liveness scheduling (deterministic serial/parallel acceptance), and
 /// aggregate emitted code/rodata limits BEFORE growth.
 pub struct CompileBudget {
     deadline: Option<Instant>,
+    fn_limits: X64FunctionLimits,
     liveness_mu: Mutex<usize>,
     liveness_cv: Condvar,
     total_code_bytes: AtomicUsize,
@@ -141,13 +232,23 @@ impl Drop for LivenessBudgetGuard<'_> {
 
 impl CompileBudget {
     pub fn new(deadline: Option<Instant>) -> Self {
+        Self::with_limits(deadline, X64FunctionLimits::default())
+    }
+
+    pub fn with_limits(deadline: Option<Instant>, fn_limits: X64FunctionLimits) -> Self {
         Self {
             deadline,
+            fn_limits,
             liveness_mu: Mutex::new(0),
             liveness_cv: Condvar::new(),
             total_code_bytes: AtomicUsize::new(0),
             total_rodata_bytes: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub const fn fn_limits(&self) -> X64FunctionLimits {
+        self.fn_limits
     }
 
     /// Forks a fresh budget inheriting the current shared code and rodata charges so
@@ -156,6 +257,7 @@ impl CompileBudget {
     pub fn fork_snapshot(&self) -> Self {
         Self {
             deadline: self.deadline,
+            fn_limits: self.fn_limits,
             liveness_mu: Mutex::new(0),
             liveness_cv: Condvar::new(),
             total_code_bytes: AtomicUsize::new(self.total_code_bytes.load(Ordering::Acquire)),

@@ -66,8 +66,10 @@ const NATIVE_ELF64_PREFIX: [u8; 7] = [0x7f, b'E', b'L', b'F', 2, 1, 1];
 const MIN_ELF64_HEADER_LEN: usize = 64;
 /// Legacy `Module::serialize()` leading header magic (`"WTMS0001"`).
 const SERIALIZED_MODULE_MAGIC_V1: [u8; 8] = *b"WTMS0001";
-/// Current `Module::serialize()` trailing magic (`"WTMS0002"`).
+/// Legacy `Module::serialize()` trailing magic (`"WTMS0002"`).
 const SERIALIZED_MODULE_MAGIC_V2: [u8; 8] = *b"WTMS0002";
+/// Current `Module::serialize()` trailing magic (`"WTMS0003"`, carries `required_isa: u32`).
+const SERIALIZED_MODULE_MAGIC_V3: [u8; 8] = *b"WTMS0003";
 
 /// Format classification of a precompiled `wtime` native artifact (`.cwasm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,16 +101,35 @@ pub fn detect_precompiled_kind(bytes: &[u8]) -> Option<PrecompiledKind> {
     if bytes.starts_with(&SERIALIZED_MODULE_MAGIC_V1) {
         return Some(PrecompiledKind::CoreModule);
     }
-    if bytes.len() >= MIN_ELF64_HEADER_LEN + 20 && bytes.starts_with(&NATIVE_ELF64_PREFIX) {
-        let tail = &bytes[bytes.len() - 20..];
-        if tail[12..20] == SERIALIZED_MODULE_MAGIC_V2 {
-            let ver_len = u32::from_le_bytes(tail[0..4].try_into().ok()?) as usize;
-            let so_len = usize::try_from(u64::from_le_bytes(tail[4..12].try_into().ok()?)).ok()?;
-            if so_len >= MIN_ELF64_HEADER_LEN
-                && ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
-                && so_len.checked_add(ver_len).and_then(|v| v.checked_add(20)) == Some(bytes.len())
-            {
-                return Some(PrecompiledKind::CoreModule);
+    if bytes.starts_with(&NATIVE_ELF64_PREFIX) {
+        if bytes.len() >= MIN_ELF64_HEADER_LEN + 24 {
+            let tail24 = &bytes[bytes.len() - 24..];
+            if tail24[16..24] == SERIALIZED_MODULE_MAGIC_V3 {
+                let ver_len = u32::from_le_bytes(tail24[4..8].try_into().ok()?) as usize;
+                let so_len =
+                    usize::try_from(u64::from_le_bytes(tail24[8..16].try_into().ok()?)).ok()?;
+                if so_len >= MIN_ELF64_HEADER_LEN
+                    && ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
+                    && so_len.checked_add(ver_len).and_then(|v| v.checked_add(24))
+                        == Some(bytes.len())
+                {
+                    return Some(PrecompiledKind::CoreModule);
+                }
+            }
+        }
+        if bytes.len() >= MIN_ELF64_HEADER_LEN + 20 {
+            let tail = &bytes[bytes.len() - 20..];
+            if tail[12..20] == SERIALIZED_MODULE_MAGIC_V2 {
+                let ver_len = u32::from_le_bytes(tail[0..4].try_into().ok()?) as usize;
+                let so_len =
+                    usize::try_from(u64::from_le_bytes(tail[4..12].try_into().ok()?)).ok()?;
+                if so_len >= MIN_ELF64_HEADER_LEN
+                    && ver_len <= MAX_SERIALIZED_MODULE_VER_LEN
+                    && so_len.checked_add(ver_len).and_then(|v| v.checked_add(20))
+                        == Some(bytes.len())
+                {
+                    return Some(PrecompiledKind::CoreModule);
+                }
             }
         }
     }
@@ -520,9 +541,9 @@ mod tests {
             PrecompiledBundle::serialize(&engine, fake_component_bytes, &[(core_sha, &module)])
                 .unwrap();
 
-        // Component bundle ends with a `WTMS0002` core artifact trailer, yet must classify as
+        // Component bundle ends with a `WTMS0003` core artifact trailer, yet must classify as
         // `PrecompiledKind::Component`!
-        assert!(bundle_bytes.ends_with(&SERIALIZED_MODULE_MAGIC_V2));
+        assert!(bundle_bytes.ends_with(&SERIALIZED_MODULE_MAGIC_V3));
         assert_eq!(
             detect_precompiled_kind(&bundle_bytes),
             Some(PrecompiledKind::Component)

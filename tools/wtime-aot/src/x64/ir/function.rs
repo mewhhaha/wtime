@@ -853,10 +853,18 @@ impl IrFunc {
     }
 
     pub fn push_pool(&mut self, vals: &[Val]) -> Res<ValRange> {
+        self.push_pool_with_cap(vals, MAX_VAL_POOL_PER_FN)
+    }
+
+    pub fn push_pool_with_cap(
+        &mut self,
+        vals: &[Val],
+        max_val_pool_per_fn: usize,
+    ) -> Res<ValRange> {
         let new_len = self.val_pool.len().saturating_add(vals.len());
-        if new_len > MAX_VAL_POOL_PER_FN {
+        if new_len > max_val_pool_per_fn {
             return Err(format!(
-                "x64: function {} val_pool ({new_len}) exceeds cap {MAX_VAL_POOL_PER_FN}",
+                "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
                 self.func_index
             ));
         }

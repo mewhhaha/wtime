@@ -536,6 +536,10 @@ pub struct Config {
     pub(crate) epoch_interruption: bool,
     pub(crate) spectre_mitigations: bool,
     pub(crate) memory_protection_keys: Enabled,
+    pub(crate) target_cpu: Option<String>,
+    pub(crate) max_blocks_per_fn: Option<usize>,
+    pub(crate) max_ir_vals_per_fn: Option<usize>,
+    pub(crate) max_val_pool_per_fn: Option<usize>,
 }
 
 impl Default for Config {
@@ -595,7 +599,52 @@ impl Config {
             epoch_interruption: false,
             spectre_mitigations: false,
             memory_protection_keys: Enabled::No,
+            target_cpu: None,
+            max_blocks_per_fn: None,
+            max_ir_vals_per_fn: None,
+            max_val_pool_per_fn: None,
         }
+    }
+
+    /// Selects the target CPU ISA profile used when compiling native code on x86-64
+    /// (for example `"native"`, `"x86-64-v2"`, `"generic"`, `"x86-64-v3"`, or `"x86-64-v4"`).
+    ///
+    /// When unset, [`Engine::new`] falls back to the `WTIME_TARGET_CPU` environment variable
+    /// and otherwise compiles for the host CPU (`"native"`). Artifacts compiled for a baseline
+    /// ISA (such as `"x86-64-v3"`) can be deserialized on any x86-64 host that supports that
+    /// baseline or a superset (such as AVX-512 hosts).
+    pub fn target_cpu(&mut self, cpu: impl Into<String>) -> Result<&mut Self> {
+        let cpu = cpu.into();
+        crate::module::validate_target_cpu_syntax(&cpu)?;
+        self.target_cpu = Some(cpu);
+        Ok(self)
+    }
+
+    /// Configures the per-function basic-block limit enforced during x86-64 AOT compilation.
+    ///
+    /// Defaults to `262_144` (`WTIME_MAX_BLOCKS_PER_FN` env fallback when unset). Raising this
+    /// cap above the default proportionally scales sibling per-function IR caps unless those
+    /// are also overridden explicitly.
+    pub fn max_blocks_per_fn(&mut self, max_blocks: usize) -> Result<&mut Self> {
+        crate::module::validate_x64_fn_limits(Some(max_blocks), None, None)?;
+        self.max_blocks_per_fn = Some(max_blocks);
+        Ok(self)
+    }
+
+    /// Configures the per-function SSA IR value limit enforced during x86-64 AOT compilation
+    /// (`WTIME_MAX_IR_VALS_PER_FN` env fallback when unset).
+    pub fn max_ir_vals_per_fn(&mut self, max_vals: usize) -> Result<&mut Self> {
+        crate::module::validate_x64_fn_limits(None, Some(max_vals), None)?;
+        self.max_ir_vals_per_fn = Some(max_vals);
+        Ok(self)
+    }
+
+    /// Configures the per-function SSA value-pool limit enforced during x86-64 AOT compilation
+    /// (`WTIME_MAX_VAL_POOL_PER_FN` env fallback when unset).
+    pub fn max_val_pool_per_fn(&mut self, max_pool: usize) -> Result<&mut Self> {
+        crate::module::validate_x64_fn_limits(None, None, Some(max_pool))?;
+        self.max_val_pool_per_fn = Some(max_pool);
+        Ok(self)
     }
 
     /// Sets the native AOT optimization level (`OptLevel::None`, `OptLevel::Speed`, or
@@ -1154,6 +1203,12 @@ pub(crate) struct EpochStoreEntry {
 pub(crate) struct EngineInner {
     pub(crate) id: u64,
     pub(crate) config: Config,
+    /// Resolved compile-time optional ISA feature mask (from `Config::target_cpu`,
+    /// `WTIME_TARGET_CPU`, or native host feature detection).
+    pub(crate) compile_isa_mask: u32,
+    /// Resolved per-function x86-64 compilation limits (from `Config` or `WTIME_MAX_*` env).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) x64_fn_limits: wtime_aot::x64::module::X64FunctionLimits,
     pub(crate) types: RwLock<CanonicalTypeRegistry>,
     /// Lock-free-to-read per-Store snapshot of `CanonicalTypeRegistry::infos` updated on type writes.
     pub(crate) types_snapshot: RwLock<Arc<[CanonTypeInfo]>>,
@@ -1268,6 +1323,20 @@ impl Engine {
             Enabled::Yes => Some(crate::mpk::MpkPool::new(max_mpk_keys, true)?),
             Enabled::Auto => crate::mpk::MpkPool::new(max_mpk_keys, false).ok(),
         };
+        let compile_isa_mask =
+            crate::module::resolve_compile_isa_mask(config.target_cpu.as_deref())?;
+        #[cfg(target_arch = "x86_64")]
+        let x64_fn_limits = crate::module::resolve_x64_fn_limits(
+            config.max_blocks_per_fn,
+            config.max_ir_vals_per_fn,
+            config.max_val_pool_per_fn,
+        )?;
+        #[cfg(not(target_arch = "x86_64"))]
+        crate::module::validate_x64_fn_limits(
+            config.max_blocks_per_fn,
+            config.max_ir_vals_per_fn,
+            config.max_val_pool_per_fn,
+        )?;
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
         let aot_session = config
@@ -1281,6 +1350,9 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 id,
                 config,
+                compile_isa_mask,
+                #[cfg(target_arch = "x86_64")]
+                x64_fn_limits,
                 types: RwLock::new(CanonicalTypeRegistry::new()),
                 types_snapshot: RwLock::new(Arc::from([])),
                 types_version: AtomicU64::new(0),
@@ -1338,6 +1410,12 @@ impl Engine {
 
     pub fn get_spectre_mitigations(&self) -> bool {
         self.inner.config.spectre_mitigations
+    }
+
+    /// Returns the resolved compile-time optional ISA feature bitmask for this `Engine`
+    /// (so external native-module compilation caches can key by the exact target ISA profile).
+    pub fn compile_isa_mask(&self) -> u32 {
+        self.inner.compile_isa_mask
     }
 
     /// Returns the number of defined functions reused from the resident in-RAM incremental
@@ -1555,10 +1633,6 @@ impl Engine {
         #[cfg(not(target_os = "linux"))]
         std::env::consts::OS.as_bytes().hash(&mut h);
         std::env::consts::ARCH.as_bytes().hash(&mut h);
-        #[cfg(target_arch = "x86_64")]
-        if crate::module::host_has_avx512() {
-            b"x64-avx512-v1".hash(&mut h);
-        }
         wtime_aot::x64::store_rt::STORE_ABI_VERSION.hash(&mut h);
         let c = &self.inner.config;
         c.collector.map(|v| v as u8).hash(&mut h);
@@ -1636,6 +1710,7 @@ impl Engine {
             self,
             &so_bytes,
             Some(crate::bundle::sha256_digest(wasm)),
+            self.inner.compile_isa_mask,
         ))
     }
 

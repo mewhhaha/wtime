@@ -1486,9 +1486,9 @@ fn serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips() {
     assert_eq!(
         &serialized[..4],
         b"\x7fELF",
-        "WTMS0002 must place raw ELF64 .so at offset 0 for zero-copy page-aligned mmap"
+        "WTMS0003 must place raw ELF64 .so at offset 0 for zero-copy page-aligned mmap"
     );
-    assert_eq!(&serialized[serialized.len() - 8..], b"WTMS0002");
+    assert_eq!(&serialized[serialized.len() - 8..], b"WTMS0003");
 
     // Write serialized module at a 64 KiB-aligned file offset with non-zero prefix/suffix.
     let dir = std::env::temp_dir().join(format!(
@@ -1528,9 +1528,9 @@ fn serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips() {
     assert_eq!(reserialized, serialized);
 
     // Verify backwards compatibility with legacy WTMS0001 leading-header format.
-    let tail = &serialized[serialized.len() - 20..];
-    let ver_len = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
-    let so_len = u64::from_le_bytes(tail[4..12].try_into().unwrap()) as usize;
+    let tail = &serialized[serialized.len() - 24..];
+    let ver_len = u32::from_le_bytes(tail[4..8].try_into().unwrap()) as usize;
+    let so_len = u64::from_le_bytes(tail[8..16].try_into().unwrap()) as usize;
     let ver = &serialized[so_len..so_len + ver_len];
     let so = &serialized[..so_len];
     let mut v1 = Vec::with_capacity(serialized.len());
@@ -1540,7 +1540,7 @@ fn serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips() {
     v1.extend_from_slice(&(so_len as u64).to_le_bytes());
     v1.extend_from_slice(so);
     // Subrange ownership outlives the caller and strips either envelope on reserialization.
-    for artifact in [&serialized, &v1] {
+    for (is_v3, artifact) in [(true, &serialized), (false, &v1)] {
         let mut bundle = vec![0x44; 13];
         bundle.extend_from_slice(artifact);
         bundle.push(0x55);
@@ -1549,7 +1549,13 @@ fn serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips() {
         let shared = unsafe { Module::deserialize_shared(&engine, bytes, 13..13 + artifact.len()) }
             .expect("owned subrange");
         assert!(retained.upgrade().is_some());
-        assert_eq!(shared.serialize().unwrap(), serialized);
+        let re = shared.serialize().unwrap();
+        if is_v3 {
+            assert_eq!(re, serialized);
+        } else {
+            assert_eq!(&re[..so_len + ver_len], &serialized[..so_len + ver_len]);
+            assert_eq!(&re[re.len() - 8..], b"WTMS0003");
+        }
         assert_eq!(shared.fingerprint(), orig.fingerprint());
         drop(shared);
         assert!(retained.upgrade().is_none());

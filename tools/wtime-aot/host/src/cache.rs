@@ -85,16 +85,11 @@ fn hash_engine_codegen_config(h: &mut Sha256, engine: &Engine) {
     h.update(triple.as_bytes());
     h.update(engine.precompile_compatibility_hash().to_le_bytes());
 
-    // Host CPU ISA capabilities affecting emitted instructions.
+    // Target CPU ISA capabilities affecting emitted instructions.
     #[cfg(target_arch = "x86_64")]
     {
-        let isa_bits: u8 = u8::from(
-            std::is_x86_feature_detected!("lzcnt") && std::is_x86_feature_detected!("bmi1"),
-        ) | (u8::from(std::is_x86_feature_detected!("bmi2")) << 1)
-            | (u8::from(std::is_x86_feature_detected!("avx2")) << 2)
-            | (u8::from(crate::module::host_has_avx512()) << 3);
-        h.update(b"x64-isa");
-        h.update([isa_bits]);
+        h.update(b"x64-isa-v2");
+        h.update(engine.inner.compile_isa_mask.to_le_bytes());
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1035,9 +1030,17 @@ pub(crate) fn load_or_compile(
         defined_order,
         &crate::NativeOutlinePlan::default(),
     )?;
-    // SAFETY: the trusted compiler just produced this image for this Engine.
-    let module =
-        unsafe { Module::from_so_bytes_with_source_sha(engine, so_bytes, Some(wasm_sha))? };
+    crate::module::check_host_supports_isa(engine.inner.compile_isa_mask)?;
+    // SAFETY: the trusted compiler just produced this image for this Engine and host ISA
+    // compatibility was checked above.
+    let module = unsafe {
+        Module::from_so_bytes_with_source_sha_and_isa(
+            engine,
+            so_bytes,
+            Some(wasm_sha),
+            engine.inner.compile_isa_mask,
+        )?
+    };
     #[cfg(any(unix, windows))]
     if let Ok(serialized) = module.serialize() {
         let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &serialized);
