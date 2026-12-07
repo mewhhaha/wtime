@@ -33,6 +33,7 @@ pub use config::{
     InstanceAllocationStrategy, ModuleVersionStrategy, OptLevel, PoolingAllocationConfig,
     PoolingAllocatorMetrics, RegallocAlgorithm, WasmBacktraceDetails, WasmFeatures,
 };
+pub use cont::{HostSuspension, RunOutcome};
 pub use error::{
     Error, FrameInfo, GcHeapOutOfMemory, PoolConcurrencyLimitError, Result, Trap, WasmBacktrace,
 };

@@ -10,8 +10,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize};
+use std::sync::{Arc, Mutex};
 
 use wtime_aot::x64::store_rt::{TY_F32, TY_F64, TY_I32, TY_I64, TY_V128};
 use wtime_aot::x64::{
@@ -302,11 +302,17 @@ struct ActivePrompt {
     parent: *const ActivePrompt,
     handlers_ptr: *const u64,
     handlers_len: usize,
+    /// When `true`, catches any unhandled Wasm `suspend` tag (used by host-driven
+    /// `call_resumable`). `switch` is never caught by `catch_all_suspend`.
+    catch_all_suspend: bool,
 }
 
 impl ActivePrompt {
     #[inline]
     fn find_suspend_handler(&self, global_tag_id: u32) -> Option<usize> {
+        if self.catch_all_suspend {
+            return Some(0);
+        }
         let len = self.handlers_len;
         if len == 0 {
             return None;
@@ -518,12 +524,42 @@ pub(crate) struct ContSlotEntry {
     pub(crate) slot: Option<ContSlot>,
 }
 
+/// RAII guard pinning a `ContArena` handle from host Rust code (e.g. [`HostSuspension`]) so
+/// `Store::gc()` never reclaims it while alive, and enqueuing unpin on drop without `&mut Store`.
+pub(crate) struct HostContPinGuard {
+    handle: u64,
+    dropped_queue: Arc<Mutex<Vec<u64>>>,
+    disarmed: bool,
+}
+
+impl HostContPinGuard {
+    #[inline]
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HostContPinGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.dropped_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.handle);
+        }
+    }
+}
+
 /// Per-`Store` generational arena holding all live one-shot Wasm continuations.
 pub(crate) struct ContArena {
     slots: Vec<ContSlotEntry>,
     free_indices: Vec<usize>,
     live_count: usize,
     live_suspended_fibers: usize,
+    /// Host-pinned continuation handles (refcounted) protecting live [`HostSuspension`]s from GC.
+    host_pinned_conts: HashMap<u64, u32>,
+    /// Handles whose [`HostContPinGuard`] dropped without `&mut Store`; drained on GC/snapshot.
+    dropped_host_cont_pins: Arc<Mutex<Vec<u64>>>,
     /// 1-entry inline cache: `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
     last_suspend_cid: (u32, u32, u32),
     /// Per-Store overflow cache: `(tag_fcid, resume_func_cid) -> suspended_cont_cid`.
@@ -556,11 +592,60 @@ impl ContArena {
             free_indices: Vec::new(),
             live_count: 0,
             live_suspended_fibers: 0,
+            host_pinned_conts: HashMap::new(),
+            dropped_host_cont_pins: Arc::new(Mutex::new(Vec::new())),
             last_suspend_cid: (u32::MAX, u32::MAX, u32::MAX),
             suspend_cid_cache: HashMap::new(),
             last_resume_sig: (usize::MAX, u32::MAX, u32::MAX, 0, 0),
             last_suspend_tag: (u32::MAX, u32::MAX, 0, 0),
         }
+    }
+
+    pub(crate) fn pin_host_cont(&mut self, handle: u64) -> HostContPinGuard {
+        let count = self.host_pinned_conts.entry(handle).or_insert(0);
+        *count = count.saturating_add(1);
+        HostContPinGuard {
+            handle,
+            dropped_queue: Arc::clone(&self.dropped_host_cont_pins),
+            disarmed: false,
+        }
+    }
+
+    pub(crate) fn unpin_host_cont_now(&mut self, handle: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.host_pinned_conts.entry(handle)
+        {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn has_dropped_host_pins(&self) -> bool {
+        !self
+            .dropped_host_cont_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub(crate) fn drain_dropped_host_pins(&mut self) {
+        let dropped: Vec<u64> = {
+            let mut q = self
+                .dropped_host_cont_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for h in dropped {
+            self.unpin_host_cont_now(h);
+        }
+    }
+
+    pub(crate) fn pinned_host_handles(&self) -> Vec<u64> {
+        self.host_pinned_conts.keys().copied().collect()
     }
 
     #[inline]
@@ -607,6 +692,11 @@ impl ContArena {
         self.free_indices = free_indices;
         self.live_count = live_count;
         self.live_suspended_fibers = 0;
+        self.host_pinned_conts.clear();
+        self.dropped_host_cont_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.last_suspend_cid = (u32::MAX, u32::MAX, u32::MAX);
         self.suspend_cid_cache.clear();
         self.last_resume_sig = (usize::MAX, u32::MAX, u32::MAX, 0, 0);
@@ -1550,7 +1640,10 @@ fn switch_into_child(
     // When already executing inside `CallAsync` for this Store, `CallAsync::poll` acquires and
     // drops `SharedMemoryReadGuards` around each poll so read guards are never held across
     // `Poll::Pending` when a continuation suspends through an async host import or fuel yield.
-    let _shared_mem_guards = if !is_active_async_fiber_for(store_ptr) {
+    // Check `shared_memories.is_empty()` first so the common single-threaded path avoids a TLS read.
+    let _shared_mem_guards = if !unsafe { (*store_ptr).shared_memories.is_empty() }
+        && !is_active_async_fiber_for(store_ptr)
+    {
         let store = unsafe { &*store_ptr };
         Some(crate::memory::SharedMemoryReadGuards::acquire(
             &store.shared_memories,
@@ -2474,6 +2567,7 @@ fn handle_cont_resume(
             .unwrap_or(std::ptr::null()),
         handlers_ptr: unsafe { payload.as_ptr().add(3) },
         handlers_len: n_handlers,
+        catch_all_suspend: false,
     };
 
     loop {
@@ -2836,6 +2930,594 @@ fn handle_cont_switch(
             u64::from(INTERNAL_EXN_SIGNAL)
         }
         ResumeTag::Abort | ResumeTag::None => u64::from(TRAP_CONT_ABORT),
+    }
+}
+
+// =========================================================================
+// Host-Captured `suspend` / `resume` API (`RunOutcome` & `HostSuspension`)
+// =========================================================================
+
+/// Outcome of invoking a WebAssembly function with host-captured `stack-switching` support
+/// ([`crate::TypedFunc::call_resumable`], [`crate::TypedFunc::call_resumable_tags`],
+/// [`crate::Func::call_resumable`], [`crate::Func::call_resumable_tags`]).
+pub enum RunOutcome<R> {
+    /// Guest execution completed normally and returned `R`.
+    Returned(R),
+    /// Guest execution suspended via `suspend` on a host-handled tag, returning a one-shot
+    /// [`HostSuspension`] that can be inspected, resumed, aborted, or converted into a Wasm
+    /// [`crate::ContRef`].
+    Suspended(HostSuspension<R>),
+}
+
+impl<R> RunOutcome<R> {
+    /// Returns `true` if execution returned normally.
+    #[inline]
+    pub fn is_returned(&self) -> bool {
+        matches!(self, Self::Returned(_))
+    }
+
+    /// Returns `true` if execution suspended to the host.
+    #[inline]
+    pub fn is_suspended(&self) -> bool {
+        matches!(self, Self::Suspended(_))
+    }
+
+    /// Consumes the outcome and returns `Some(R)` if it completed normally.
+    #[inline]
+    pub fn into_returned(self) -> Option<R> {
+        match self {
+            Self::Returned(v) => Some(v),
+            Self::Suspended(_) => None,
+        }
+    }
+
+    /// Consumes the outcome and returns `Some(HostSuspension<R>)` if it suspended.
+    #[inline]
+    pub fn into_suspended(self) -> Option<HostSuspension<R>> {
+        match self {
+            Self::Suspended(s) => Some(s),
+            Self::Returned(_) => None,
+        }
+    }
+}
+
+impl<R: std::fmt::Debug> std::fmt::Debug for RunOutcome<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Returned(r) => f.debug_tuple("Returned").field(r).finish(),
+            Self::Suspended(s) => f.debug_tuple("Suspended").field(s).finish(),
+        }
+    }
+}
+
+/// One-shot host handle to a WebAssembly `stack-switching` fiber suspended via `suspend` onto a
+/// host root prompt.
+///
+/// Does not borrow `&mut Store`, allowing the host to run GC, mutate Store state, or park multiple
+/// concurrent suspensions on the same `Store` (cooperative host scheduling). While alive, the
+/// underlying continuation fiber is pinned against `Store::gc()` reclamation and all WasmGC roots
+/// on its suspended stack are traced and relocated automatically. Dropping a `HostSuspension`
+/// without resuming releases its GC pin so the fiber is reclaimed on the next `Store::gc()`,
+/// snapshot attempt, or `Store::drop` (or call [`HostSuspension::abort`] for immediate stack
+/// release).
+pub struct HostSuspension<R> {
+    store_id: u64,
+    cont_handle: u64,
+    cont_cid: u32,
+    root_func_cid: u32,
+    tag: crate::instance::Tag,
+    global_tag_id: u32,
+    payload: Vec<crate::gc::Val>,
+    prompt_tags: Option<Vec<u32>>,
+    decode_results: fn(&mut StoreInner, &[WValType], &[u64]) -> Result<R>,
+    result_types: Arc<[WValType]>,
+    main_pin: HostContPinGuard,
+    _payload_cont_pins: Vec<HostContPinGuard>,
+}
+
+impl<R> std::fmt::Debug for HostSuspension<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSuspension")
+            .field("store_id", &self.store_id)
+            .field("tag", &self.tag)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl<R> HostSuspension<R> {
+    /// Returns the WebAssembly [`crate::Tag`] on which guest execution suspended.
+    #[inline]
+    pub fn tag(&self) -> crate::instance::Tag {
+        self.tag
+    }
+
+    /// Returns the decoded payload values passed to `suspend`.
+    #[inline]
+    pub fn payload(&self) -> &[crate::gc::Val] {
+        &self.payload
+    }
+
+    /// Transfers one-shot ownership of the suspended fiber into a Wasm [`crate::ContRef`] handle
+    /// that can be passed back into guest code (e.g. to `resume` from Wasm).
+    pub fn into_cont_ref(
+        mut self,
+        mut store: impl crate::store::AsContextMut,
+    ) -> Result<crate::gc::ContRef> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(Error::msg(
+                "HostSuspension::into_cont_ref called on wrong Store",
+            ));
+        }
+        self.main_pin.disarm();
+        inner.conts.unpin_host_cont_now(self.cont_handle);
+        Ok(crate::gc::ContRef {
+            store_id: self.store_id,
+            handle: self.cont_handle,
+            cont_cid: self.cont_cid,
+        })
+    }
+
+    /// Immediately aborts and cooperatively unwinds the suspended continuation fiber, returning
+    /// its guarded stack to `EnginePool` right away.
+    pub fn abort(mut self, mut store: impl crate::store::AsContextMut) -> Result<()> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(Error::msg("HostSuspension::abort called on wrong Store"));
+        }
+        self.main_pin.disarm();
+        inner.conts.unpin_host_cont_now(self.cont_handle);
+        let store_ptr = inner as *mut StoreInner;
+        if let Some(slot) = inner.conts.take(self.cont_handle)
+            && let ContBody::Suspended(mut fiber) = slot.body
+        {
+            abort_cont_fiber(store_ptr, fiber.as_mut());
+            drop(fiber);
+        }
+        Ok(())
+    }
+
+    /// Resumes the suspended continuation with `values` matching the suspended tag's result types.
+    pub fn resume(
+        mut self,
+        mut store: impl crate::store::AsContextMut,
+        values: &[crate::gc::Val],
+    ) -> Result<RunOutcome<R>> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(Error::msg("HostSuspension::resume called on wrong Store"));
+        }
+        let encoded = match encode_tag_resume_values(inner, self.global_tag_id, values) {
+            Ok(words) => words,
+            Err(err) => {
+                // Consume and unwind the fiber deterministically since `self` was moved in.
+                self.disarm_and_abort_on_store(inner);
+                return Err(err);
+            }
+        };
+        let Some(mut fiber) = self.take_fiber_on_store(inner) else {
+            return Err(Error::from(Trap::ContinuationAlreadyConsumed));
+        };
+        fiber.write_xfer_slice(&encoded);
+        drive_host_resumable_fiber(
+            inner,
+            fiber,
+            ResumeTag::Values,
+            self.root_func_cid,
+            self.prompt_tags,
+            self.decode_results,
+            self.result_types,
+        )
+    }
+
+    /// Resumes the suspended continuation by throwing a newly allocated Wasm exception of `tag`
+    /// carrying `fields`.
+    pub fn resume_throw(
+        mut self,
+        mut store: impl crate::store::AsContextMut,
+        tag: &crate::instance::Tag,
+        fields: &[crate::gc::Val],
+    ) -> Result<RunOutcome<R>> {
+        let inner_id = store.as_store_inner().id;
+        if inner_id != self.store_id {
+            return Err(Error::msg(
+                "HostSuspension::resume_throw called on wrong Store",
+            ));
+        }
+        if tag.store_id != self.store_id {
+            self.disarm_and_abort_on_store(store.as_store_inner_mut());
+            return Err(Error::msg(
+                "HostSuspension::resume_throw tag belongs to another Store",
+            ));
+        }
+        let tag_ty = tag.ty(&store);
+        let exn_ty = match crate::types::ExnType::from_tag_type(&tag_ty) {
+            Ok(t) => t,
+            Err(err) => {
+                self.disarm_and_abort_on_store(store.as_store_inner_mut());
+                return Err(err);
+            }
+        };
+        let pre = crate::gc::ExnRefPre::new(&store, exn_ty);
+        let exn = match crate::gc::ExnRef::new(&mut store, &pre, tag, fields) {
+            Ok(e) => e,
+            Err(err) => {
+                self.disarm_and_abort_on_store(store.as_store_inner_mut());
+                return Err(err);
+            }
+        };
+        let inner = store.as_store_inner_mut();
+        let exn_ptr = match exn.read_abi_word(inner) {
+            Ok(p) if p != 0 => p,
+            Ok(_) => {
+                self.disarm_and_abort_on_store(inner);
+                return Err(Error::from(Trap::NullReference));
+            }
+            Err(err) => {
+                self.disarm_and_abort_on_store(inner);
+                return Err(err);
+            }
+        };
+        let Some(fiber) = self.take_fiber_on_store(inner) else {
+            return Err(Error::from(Trap::ContinuationAlreadyConsumed));
+        };
+        drive_host_resumable_fiber(
+            inner,
+            fiber,
+            ResumeTag::Throw(exn_ptr),
+            self.root_func_cid,
+            self.prompt_tags,
+            self.decode_results,
+            self.result_types,
+        )
+    }
+
+    /// Resumes the suspended continuation by throwing an existing Wasm exception reference.
+    pub fn resume_throw_ref<E: crate::gc::RootedRef<crate::gc::ExnRef>>(
+        mut self,
+        mut store: impl crate::store::AsContextMut,
+        exn: &E,
+    ) -> Result<RunOutcome<R>> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(Error::msg(
+                "HostSuspension::resume_throw_ref called on wrong Store",
+            ));
+        }
+        let (exn_store_id, slot, gen_id) = exn.root_handle();
+        if exn_store_id != inner.id {
+            self.disarm_and_abort_on_store(inner);
+            return Err(Error::msg(
+                "HostSuspension::resume_throw_ref exception belongs to another Store",
+            ));
+        }
+        let exn_ptr = match inner.gc.read_host_root(slot, gen_id) {
+            Ok(p) if p != 0 => p,
+            Ok(_) => {
+                self.disarm_and_abort_on_store(inner);
+                return Err(Error::from(Trap::NullReference));
+            }
+            Err(err) => {
+                self.disarm_and_abort_on_store(inner);
+                return Err(err);
+            }
+        };
+        let Some(fiber) = self.take_fiber_on_store(inner) else {
+            return Err(Error::from(Trap::ContinuationAlreadyConsumed));
+        };
+        drive_host_resumable_fiber(
+            inner,
+            fiber,
+            ResumeTag::Throw(exn_ptr),
+            self.root_func_cid,
+            self.prompt_tags,
+            self.decode_results,
+            self.result_types,
+        )
+    }
+
+    fn take_fiber_on_store(&mut self, inner: &mut StoreInner) -> Option<Box<ContFiber>> {
+        self.main_pin.disarm();
+        inner.conts.unpin_host_cont_now(self.cont_handle);
+        match inner.conts.take_if_suspended(self.cont_handle) {
+            TakeResumeSlot::Suspended(fiber, _bound) => Some(fiber),
+            TakeResumeSlot::Start { .. } | TakeResumeSlot::Consumed => None,
+        }
+    }
+
+    fn disarm_and_abort_on_store(&mut self, inner: &mut StoreInner) {
+        if let Some(mut fiber) = self.take_fiber_on_store(inner) {
+            let store_ptr = inner as *mut StoreInner;
+            abort_cont_fiber(store_ptr, fiber.as_mut());
+            drop(fiber);
+        }
+    }
+}
+
+fn encode_tag_resume_values(
+    store: &StoreInner,
+    global_tag_id: u32,
+    values: &[crate::gc::Val],
+) -> Result<WordBuf> {
+    let tag_info = find_tag_info(store, global_tag_id)
+        .ok_or_else(|| Error::msg("suspended tag no longer registered in Store"))?;
+    let tag_fcid = tag_info.ty.ty().canon_id;
+    let (_, tag_results) = func_params_results(&store.types_snapshot, tag_fcid)
+        .ok_or_else(|| Error::msg("suspended tag missing canonical function type"))?;
+    if values.len() != tag_results.len() {
+        return Err(Error::msg(format!(
+            "HostSuspension::resume arity mismatch: expected {} value(s), got {}",
+            tag_results.len(),
+            values.len()
+        )));
+    }
+    let mut words = WordBuf::zeroed(val_types_words(tag_results));
+    let mut cursor = 0usize;
+    for (val, &vt) in values.iter().zip(tag_results) {
+        let [lo, hi] = (*val).encode(store, vt)?;
+        words[cursor] = lo;
+        cursor += 1;
+        if vt == WValType::V128 {
+            words[cursor] = hi;
+            cursor += 1;
+        }
+    }
+    Ok(words)
+}
+
+/// Resolves an optional slice of host-caught [`crate::Tag`] handles into their `global_tag_id`s.
+pub(crate) fn resolve_host_prompt_tags(
+    store: &StoreInner,
+    tags: Option<&[crate::instance::Tag]>,
+) -> Result<Option<Vec<u32>>> {
+    let Some(tags) = tags else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if tag.store_id != store.id {
+            return Err(Error::msg(
+                "call_resumable_tags: Tag belongs to another Store",
+            ));
+        }
+        let info = store
+            .tags
+            .get(tag.index)
+            .ok_or_else(|| Error::msg("call_resumable_tags: invalid Tag handle"))?;
+        out.push(info.global_tag_id);
+    }
+    Ok(Some(out))
+}
+
+/// Entry point driving a Wasm function on a managed root `ContFiber` under a host `ActivePrompt`,
+/// returning either [`RunOutcome::Returned`] or [`RunOutcome::Suspended`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_resumable_host_call<R>(
+    inner: &mut StoreInner,
+    fr: StoreFuncRef,
+    args: &[u64],
+    rets_words: usize,
+    prompt_tags: Option<Vec<u32>>,
+    decode_results: fn(&mut StoreInner, &[WValType], &[u64]) -> Result<R>,
+    result_types: Arc<[WValType]>,
+) -> Result<RunOutcome<R>> {
+    // Direct Rust host functions cannot Wasm-suspend across `ContBoundaryGuard`; fast-path sync.
+    if fr.host_func_id != u32::MAX {
+        let mut rets = vec![0u64; rets_words];
+        crate::instance::invoke_store_func_sync(inner, fr, None, args, &mut rets)?;
+        let out = decode_results(inner, &result_types, &rets)?;
+        return Ok(RunOutcome::Returned(out));
+    }
+
+    let mut fiber = acquire_cont_fiber(inner, fr, rets_words)?;
+    fiber.write_xfer_slice(args);
+    drive_host_resumable_fiber(
+        inner,
+        fiber,
+        ResumeTag::Values,
+        fr.canon_type_id,
+        prompt_tags,
+        decode_results,
+        result_types,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_host_resumable_fiber<R>(
+    inner: &mut StoreInner,
+    mut active_child: Box<ContFiber>,
+    msg_tag: ResumeTag,
+    root_func_cid: u32,
+    prompt_tags: Option<Vec<u32>>,
+    decode_results: fn(&mut StoreInner, &[WValType], &[u64]) -> Result<R>,
+    result_types: Arc<[WValType]>,
+) -> Result<RunOutcome<R>> {
+    inner.check_entry_epoch()?;
+    inner.sync_type_descs();
+    inner.sync_pinned_code_ranges();
+    inner.state.last_trap_code = 0;
+    inner.pending_trap_backtrace = None;
+
+    let prev_fuel = inner.enter_guest_fuel();
+    let prev_exn = inner.state.exn_active_ptr;
+    inner.state.exn_active_ptr = 0;
+
+    // Preserve host PKRU across the fiber switch, and re-enter guest PKRU when resuming a
+    // previously suspended fiber whose `PkeyGuestGuard` is already live on its stack.
+    let saved_host_pkru = if crate::mpk::any_pool_created() {
+        let host_pkru = unsafe { crate::mpk::read_pkru() };
+        active_child.ctrl.host_pkru = host_pkru;
+        if active_child.is_suspended
+            && let Some(pkey) = inner.mpk_pkey()
+        {
+            unsafe { crate::mpk::write_pkru(crate::mpk::guest_pkru_for_pkey(pkey)) };
+        }
+        Some(host_pkru)
+    } else {
+        None
+    };
+
+    // Build `[global_tag_id, 0]` handler pairs when filtering to specific host-handled tags.
+    let handler_pairs: Vec<u64> = match &prompt_tags {
+        Some(tags) => {
+            let mut pairs = Vec::with_capacity(tags.len() * 2);
+            for &gid in tags {
+                pairs.push(u64::from(gid));
+                pairs.push(0);
+            }
+            pairs
+        }
+        None => Vec::new(),
+    };
+    let prompt = ActivePrompt {
+        parent: std::ptr::null(),
+        handlers_ptr: if handler_pairs.is_empty() {
+            std::ptr::null()
+        } else {
+            handler_pairs.as_ptr()
+        },
+        handlers_len: handler_pairs.len() / 2,
+        catch_all_suspend: prompt_tags.is_none(),
+    };
+
+    let store_ptr = inner as *mut StoreInner;
+    let prompt_ptr = std::ptr::addr_of!(prompt);
+    let switch_res = switch_into_child(store_ptr, active_child.as_mut(), msg_tag, prompt_ptr, 0);
+
+    if let Some(host_pkru) = saved_host_pkru {
+        unsafe { crate::mpk::write_pkru(host_pkru) };
+    }
+
+    let inner = unsafe { &mut *store_ptr };
+    inner.state.exn_active_ptr = prev_exn;
+    if inner.fast_entry_flags != 0 {
+        inner.exit_guest_fuel(prev_fuel);
+    }
+
+    let exit = match switch_res {
+        Ok(e) => e,
+        Err(err) => {
+            abort_cont_fiber(store_ptr, active_child.as_mut());
+            drop(active_child);
+            return Err(err);
+        }
+    };
+
+    match exit {
+        FiberExitTag::Returned => {
+            let rets_slice = active_child.xfer_slice();
+            let decoded = decode_results(inner, &result_types, rets_slice);
+            drop(active_child);
+            Ok(RunOutcome::Returned(decoded?))
+        }
+        FiberExitTag::Suspend { global_tag_id, .. } => {
+            let Some((tag_idx, tag_fcid)) = inner
+                .tags
+                .iter()
+                .enumerate()
+                .find(|(_, ti)| ti.global_tag_id == global_tag_id)
+                .map(|(i, ti)| (i, ti.ty.ty().canon_id))
+            else {
+                abort_cont_fiber(store_ptr, active_child.as_mut());
+                drop(active_child);
+                return Err(Error::from(Trap::UnhandledTag));
+            };
+            let param_types: Vec<WValType> = func_params_results(&inner.types_snapshot, tag_fcid)
+                .map(|(p, _)| p.to_vec())
+                .unwrap_or_default();
+            let raw_words: WordBuf = WordBuf::from_slice(active_child.xfer_slice());
+            let mut payload = Vec::with_capacity(param_types.len());
+            let mut cursor = 0usize;
+            for &vt in &param_types {
+                let n = val_type_words(vt);
+                match crate::gc::Val::from_abi_words(inner, vt, &raw_words[cursor..cursor + n]) {
+                    Ok(v) => payload.push(v),
+                    Err(err) => {
+                        abort_cont_fiber(store_ptr, active_child.as_mut());
+                        drop(active_child);
+                        return Err(err);
+                    }
+                }
+                cursor += n;
+            }
+            let cont_cid = resolve_suspended_cont_cid(inner, global_tag_id, root_func_cid);
+            let cont_handle = inner.conts.insert(ContSlot {
+                cont_cid,
+                body: ContBody::Suspended(active_child),
+                bound_words: Vec::new(),
+                bound_traced_indices: Vec::new(),
+                bound_cont_indices: Vec::new(),
+                bound_exn_indices: Vec::new(),
+                bound_func_indices: Vec::new(),
+            });
+            let main_pin = inner.conts.pin_host_cont(cont_handle);
+            let mut payload_cont_pins = Vec::new();
+            for val in &payload {
+                if let crate::gc::Val::ContRef(Some(cr)) = val {
+                    payload_cont_pins.push(inner.conts.pin_host_cont(cr.handle));
+                }
+            }
+            let tag = crate::instance::Tag {
+                store_id: inner.id,
+                index: tag_idx,
+            };
+            Ok(RunOutcome::Suspended(HostSuspension {
+                store_id: inner.id,
+                cont_handle,
+                cont_cid,
+                root_func_cid,
+                tag,
+                global_tag_id,
+                payload,
+                prompt_tags,
+                decode_results,
+                result_types,
+                main_pin,
+                _payload_cont_pins: payload_cont_pins,
+            }))
+        }
+        FiberExitTag::Switch { target_handle, .. } => {
+            abort_cont_fiber(store_ptr, active_child.as_mut());
+            drop(active_child);
+            if let Some(slot) = inner.conts.take(target_handle)
+                && let ContBody::Suspended(mut target_fiber) = slot.body
+            {
+                abort_cont_fiber(store_ptr, target_fiber.as_mut());
+                drop(target_fiber);
+            }
+            Err(Error::from(Trap::UnhandledTag))
+        }
+        FiberExitTag::Exception(exn_ptr) => {
+            drop(active_child);
+            inner.pending_exn_ptr = Some(exn_ptr);
+            Err(Error::new(ThrownExnSignal { exn_ptr }))
+        }
+        FiberExitTag::Trap { code, backtrace } => {
+            drop(active_child);
+            if code == TRAP_HOST_PANIC {
+                if let Some(payload) = inner.pending_host_panic.take() {
+                    std::panic::resume_unwind(payload);
+                }
+                panic!("host callback panicked across Wasm boundary");
+            }
+            if code == TRAP_HOST_STORED_ERROR {
+                return Err(inner
+                    .pending_host_error
+                    .take()
+                    .unwrap_or_else(|| Error::msg("host callback failed")));
+            }
+            let trap_err = Error::from(Trap::from_x64_code(code));
+            if let Some(bt) = backtrace {
+                Err(trap_err.with_wasm_backtrace(bt))
+            } else {
+                Err(trap_err)
+            }
+        }
+        FiberExitTag::None => {
+            drop(active_child);
+            Err(Error::msg("continuation fiber exited without outcome"))
+        }
     }
 }
 

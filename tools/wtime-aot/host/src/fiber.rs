@@ -13,8 +13,8 @@ use std::cell::Cell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::abi::{GcStackChainNode, StoreFuncRef, StoreState, WtStoreExportTrampFn};
@@ -473,12 +473,424 @@ impl Drop for WinThreadFiberGuard {
 // Guarded & Pooled `FiberStack`
 // =========================================================================
 
+/// Maximum contiguous virtual reservation per [`FiberStackSlab`] (64 MiB).
+const MAX_FIBER_SLAB_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of stack slots in a single [`FiberStackSlab`].
+const MAX_FIBER_SLAB_SLOTS: usize = 256;
+/// Upper bound on activated slots retained across idle cold slabs before collapsing idle slabs
+/// back to a single `PROT_NONE` VMA on Linux (`<= 16,384` VMAs, well below Linux's default
+/// `vm.max_map_count = 65530`).
+#[cfg(target_os = "linux")]
+const MAX_RETAINED_COLD_SLOTS: usize = 8_192;
+
+struct SlabState {
+    activated: u32,
+    leased: u32,
+    cold_clean: Vec<u32>,
+    cold_dirty: Vec<u32>,
+    resetting: bool,
+    counted_in_retained: bool,
+}
+
+enum ClaimAction {
+    Ready,
+    Activate,
+    Clean,
+}
+
+/// Contiguous virtual-memory reservation carved into guard-paged `[PROT_NONE | RW stack]` slots.
+///
+/// Eliminates per-fiber `mmap`/`munmap` churn during high-concurrency fan-out while preserving
+/// strict per-slot `PROT_NONE` (`PAGE_NOACCESS` on Windows) guard pages for every active fiber.
+pub(crate) struct FiberStackSlab {
+    base: *mut u8,
+    total_bytes: usize,
+    guard_bytes: usize,
+    usable_bytes: usize,
+    slot_stride: usize,
+    capacity: u32,
+    state: Mutex<SlabState>,
+    retained_cold: Arc<AtomicUsize>,
+}
+
+// SAFETY: Owns an exclusive anonymous mapping whose disjoint slots are synchronized via `state`.
+unsafe impl Send for FiberStackSlab {}
+unsafe impl Sync for FiberStackSlab {}
+
+impl FiberStackSlab {
+    fn allocate(
+        usable_bytes: usize,
+        capacity: u32,
+        retained_cold: Arc<AtomicUsize>,
+    ) -> Result<Arc<Self>> {
+        let page = host_page_size();
+        let guard_bytes = page;
+        let slot_stride = guard_bytes
+            .checked_add(usable_bytes)
+            .ok_or_else(|| Error::msg("fiber stack slab stride overflow"))?;
+        let total_bytes = slot_stride
+            .checked_mul(capacity as usize)
+            .ok_or_else(|| Error::msg("fiber stack slab size overflow"))?;
+
+        #[cfg(unix)]
+        let base = {
+            #[cfg(target_os = "linux")]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total_bytes,
+                    libc::PROT_NONE,
+                    flags,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(Error::msg("failed to reserve contiguous fiber stack slab"));
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::madvise(ptr, total_bytes, libc::MADV_NOHUGEPAGE);
+            }
+            ptr.cast::<u8>()
+        };
+        #[cfg(windows)]
+        let base = {
+            let ptr = unsafe { crate::os_windows::reserve_region(total_bytes) };
+            if ptr.is_null() {
+                return Err(Error::msg("failed to reserve contiguous fiber stack slab"));
+            }
+            ptr.cast::<u8>()
+        };
+
+        Ok(Arc::new(Self {
+            base,
+            total_bytes,
+            guard_bytes,
+            usable_bytes,
+            slot_stride,
+            capacity,
+            state: Mutex::new(SlabState {
+                activated: 1,
+                leased: 1,
+                cold_clean: Vec::new(),
+                cold_dirty: Vec::new(),
+                resetting: false,
+                counted_in_retained: false,
+            }),
+            retained_cold,
+        }))
+    }
+
+    #[inline]
+    fn slot_base(&self, slot_idx: u32) -> *mut u8 {
+        unsafe { self.base.add((slot_idx as usize) * self.slot_stride) }
+    }
+
+    #[inline]
+    fn slot_usable_ptr(&self, slot_idx: u32) -> *mut u8 {
+        unsafe { self.slot_base(slot_idx).add(self.guard_bytes) }
+    }
+
+    fn activate_slot(&self, slot_idx: u32) -> Result<()> {
+        let usable = self.slot_usable_ptr(slot_idx).cast::<std::ffi::c_void>();
+        #[cfg(unix)]
+        {
+            let rc = unsafe {
+                libc::mprotect(
+                    usable,
+                    self.usable_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::msg("failed to activate fiber stack slab slot"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !unsafe { crate::os_windows::commit_rw_pages(usable, self.usable_bytes) } {
+                return Err(Error::msg("failed to commit fiber stack slab slot"));
+            }
+        }
+        Ok(())
+    }
+
+    fn clean_slot(&self, slot_idx: u32) {
+        let usable = self.slot_usable_ptr(slot_idx);
+        #[cfg(unix)]
+        unsafe {
+            reset_private_pages(usable.cast(), self.usable_bytes);
+        }
+        #[cfg(windows)]
+        unsafe {
+            std::ptr::write_bytes(usable, 0, self.usable_bytes);
+        }
+    }
+
+    fn try_claim_slot(&self) -> Option<(u32, ClaimAction)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resetting {
+            return None;
+        }
+        if let Some(idx) = st.cold_clean.pop() {
+            if st.counted_in_retained {
+                self.retained_cold
+                    .fetch_sub(st.activated as usize, Ordering::AcqRel);
+                st.counted_in_retained = false;
+            }
+            st.leased += 1;
+            return Some((idx, ClaimAction::Ready));
+        }
+        if st.activated < self.capacity {
+            if st.counted_in_retained {
+                self.retained_cold
+                    .fetch_sub(st.activated as usize, Ordering::AcqRel);
+                st.counted_in_retained = false;
+            }
+            let idx = st.activated;
+            st.activated += 1;
+            st.leased += 1;
+            return Some((idx, ClaimAction::Activate));
+        }
+        if let Some(idx) = st.cold_dirty.pop() {
+            if st.counted_in_retained {
+                self.retained_cold
+                    .fetch_sub(st.activated as usize, Ordering::AcqRel);
+                st.counted_in_retained = false;
+            }
+            st.leased += 1;
+            return Some((idx, ClaimAction::Clean));
+        }
+        None
+    }
+
+    fn finish_claimed_slot(
+        self: &Arc<Self>,
+        slot_idx: u32,
+        action: ClaimAction,
+    ) -> Result<FiberStack> {
+        match action {
+            ClaimAction::Ready => {}
+            ClaimAction::Activate => {
+                if let Err(err) = self.activate_slot(slot_idx) {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.leased = st.leased.saturating_sub(1);
+                    if slot_idx + 1 == st.activated {
+                        st.activated -= 1;
+                    }
+                    return Err(err);
+                }
+            }
+            ClaimAction::Clean => {
+                self.clean_slot(slot_idx);
+            }
+        }
+        Ok(FiberStack {
+            base: self.slot_base(slot_idx),
+            total_bytes: self.slot_stride,
+            guard_bytes: self.guard_bytes,
+            usable_bytes: self.usable_bytes,
+            backing: FiberStackBacking::Slab {
+                slab: Arc::clone(self),
+                slot_idx,
+            },
+        })
+    }
+
+    fn release_cold_slot(&self, slot_idx: u32) {
+        let reset_info = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.leased = st.leased.saturating_sub(1);
+            st.cold_dirty.push(slot_idx);
+            if st.leased == 0 && !st.resetting && !st.cold_dirty.is_empty() {
+                st.resetting = true;
+                let act = st.activated as usize;
+                #[cfg(all(unix, not(target_os = "linux")))]
+                let dirty_slots = std::mem::take(&mut st.cold_dirty);
+                #[cfg(not(all(unix, not(target_os = "linux"))))]
+                let dirty_slots: Vec<u32> = Vec::new();
+                Some((act, dirty_slots))
+            } else {
+                None
+            }
+        };
+
+        let Some((act, dirty_slots)) = reset_info else {
+            return;
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = dirty_slots;
+            let span = act * self.slot_stride;
+            let rc = unsafe { libc::madvise(self.base.cast(), span, libc::MADV_DONTNEED) };
+            if rc != 0 {
+                for idx in 0..act as u32 {
+                    self.clean_slot(idx);
+                }
+            }
+            let over_budget = self
+                .retained_cold
+                .load(Ordering::Relaxed)
+                .saturating_add(act)
+                > MAX_RETAINED_COLD_SLOTS;
+            let collapsed = if over_budget && span > 0 {
+                unsafe { libc::mprotect(self.base.cast(), span, libc::PROT_NONE) == 0 }
+            } else {
+                false
+            };
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if collapsed {
+                st.cold_dirty.clear();
+                st.cold_clean.clear();
+                st.activated = 0;
+                st.counted_in_retained = false;
+            } else {
+                let mut drained = std::mem::take(&mut st.cold_dirty);
+                st.cold_clean.append(&mut drained);
+                if !st.counted_in_retained {
+                    self.retained_cold.fetch_add(act, Ordering::AcqRel);
+                    st.counted_in_retained = true;
+                }
+            }
+            st.resetting = false;
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let _ = act;
+            for idx in &dirty_slots {
+                self.clean_slot(*idx);
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cold_clean.extend_from_slice(&dirty_slots);
+            st.resetting = false;
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = dirty_slots;
+            let span = act * self.slot_stride;
+            if span > 0 {
+                let _ = unsafe { crate::os_windows::decommit_pages(self.base.cast(), span) };
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cold_dirty.clear();
+            st.cold_clean.clear();
+            st.activated = 0;
+            st.counted_in_retained = false;
+            st.resetting = false;
+        }
+    }
+}
+
+impl Drop for FiberStackSlab {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock()
+            && st.counted_in_retained
+        {
+            self.retained_cold
+                .fetch_sub(st.activated as usize, Ordering::AcqRel);
+            st.counted_in_retained = false;
+        }
+        if !self.base.is_null() && self.total_bytes > 0 {
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.total_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.base.cast());
+            }
+            self.base = std::ptr::null_mut();
+            self.total_bytes = 0;
+        }
+    }
+}
+
+/// Lazily-grown pool of contiguous guard-paged [`FiberStackSlab`] arenas for one stack kind.
+pub(crate) struct StackSlabPool {
+    max_stacks: usize,
+    slabs: Mutex<Vec<Arc<FiberStackSlab>>>,
+    retained_cold: Arc<AtomicUsize>,
+}
+
+impl StackSlabPool {
+    pub(crate) fn new(max_stacks: usize) -> Self {
+        Self {
+            max_stacks,
+            slabs: Mutex::new(Vec::new()),
+            retained_cold: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn acquire(&self, aligned_usable_bytes: usize) -> Result<FiberStack> {
+        let claimed = {
+            let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            let mut total_capacity = 0usize;
+            for slab in slabs.iter() {
+                if slab.usable_bytes == aligned_usable_bytes {
+                    total_capacity = total_capacity.saturating_add(slab.capacity as usize);
+                    if let Some((idx, action)) = slab.try_claim_slot() {
+                        found = Some((Arc::clone(slab), idx, action));
+                        break;
+                    }
+                }
+            }
+            (found, total_capacity)
+        };
+
+        if let Some((slab, idx, action)) = claimed.0 {
+            return slab.finish_claimed_slot(idx, action);
+        }
+
+        let page = host_page_size();
+        let slot_stride = page
+            .checked_add(aligned_usable_bytes)
+            .ok_or_else(|| Error::msg("fiber stack stride overflow"))?;
+        let max_by_bytes = (MAX_FIBER_SLAB_BYTES / slot_stride).clamp(1, MAX_FIBER_SLAB_SLOTS);
+        let remaining = self.max_stacks.saturating_sub(claimed.1).max(1);
+        let slab_slots = remaining.min(max_by_bytes) as u32;
+
+        let slab = FiberStackSlab::allocate(
+            aligned_usable_bytes,
+            slab_slots,
+            Arc::clone(&self.retained_cold),
+        )?;
+        let stack = slab.finish_claimed_slot(0, ClaimAction::Activate)?;
+        self.slabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(slab);
+        Ok(stack)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_count(&self) -> usize {
+        self.slabs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+enum FiberStackBacking {
+    Standalone,
+    Slab {
+        slab: Arc<FiberStackSlab>,
+        slot_idx: u32,
+    },
+}
+
 /// Guarded anonymous `mmap` stack owned by a single guest fiber (or resting scrubbed in `EnginePool`).
 pub(crate) struct FiberStack {
     base: *mut u8,
     total_bytes: usize,
     guard_bytes: usize,
     pub(crate) usable_bytes: usize,
+    backing: FiberStackBacking,
 }
 
 // SAFETY: Owns an exclusive anonymous mapping with no live aliases while idle or owned by one future.
@@ -546,6 +958,7 @@ impl FiberStack {
             total_bytes,
             guard_bytes,
             usable_bytes,
+            backing: FiberStackBacking::Standalone,
         })
     }
 
@@ -677,18 +1090,26 @@ thread_local! {
 
 impl Drop for FiberStack {
     fn drop(&mut self) {
-        if !self.base.is_null() && self.total_bytes > 0 {
-            #[cfg(unix)]
-            unsafe {
-                let _ = libc::munmap(self.base.cast(), self.total_bytes);
-            }
-            #[cfg(windows)]
-            unsafe {
-                let _ = crate::os_windows::release_region(self.base.cast());
-            }
-            self.base = std::ptr::null_mut();
-            self.total_bytes = 0;
+        if self.base.is_null() || self.total_bytes == 0 {
+            return;
         }
+        match std::mem::replace(&mut self.backing, FiberStackBacking::Standalone) {
+            FiberStackBacking::Standalone => {
+                #[cfg(unix)]
+                unsafe {
+                    let _ = libc::munmap(self.base.cast(), self.total_bytes);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    let _ = crate::os_windows::release_region(self.base.cast());
+                }
+            }
+            FiberStackBacking::Slab { slab, slot_idx } => {
+                slab.release_cold_slot(slot_idx);
+            }
+        }
+        self.base = std::ptr::null_mut();
+        self.total_bytes = 0;
     }
 }
 
@@ -2260,5 +2681,61 @@ mod tests {
             host_custom & 0xffffffc0,
             "host MXCSR control bits must be restored after switching back from fiber"
         );
+    }
+
+    #[test]
+    fn stack_slab_pool_reuses_slabs_and_zeroes_cold_slots_between_waves() {
+        let mut pool_cfg = crate::config::PoolingAllocationConfig::new();
+        pool_cfg
+            .total_stacks(300)
+            .max_unused_warm_slots(4)
+            .async_stack_keep_resident(0);
+        let mut cfg = crate::config::Config::new();
+        cfg.allocation_strategy(crate::config::InstanceAllocationStrategy::Pooling(pool_cfg))
+            .cont_stack_size(64 * 1024);
+        let engine = crate::config::Engine::new(&cfg).unwrap();
+
+        // Wave 1: allocate 280 stacks (spans 2 slabs: 256 + 44) and write a sentinel byte pattern.
+        let mut wave1 = Vec::with_capacity(280);
+        for _ in 0..280 {
+            let mut s = engine.acquire_cont_fiber_stack().unwrap();
+            unsafe {
+                let top = (s.stack_mut().usable_hi() - 64) as *mut u8;
+                std::ptr::write_bytes(top, 0xA5, 64);
+            }
+            wave1.push(s);
+        }
+        let slab_count_wave1 = engine.inner.pool.as_ref().unwrap().cont_slabs.slab_count();
+        assert_eq!(
+            slab_count_wave1, 2,
+            "280 slots should occupy exactly 2 slabs"
+        );
+        drop(wave1);
+
+        let metrics = engine.pooling_allocator_metrics().unwrap();
+        assert_eq!(metrics.stacks(), 0);
+        assert_eq!(metrics.warm_stack_slots(), 4);
+
+        // Wave 2: re-acquire 280 stacks; must reuse existing 2 slabs AND deliver strictly zeroed
+        // memory (no stale 0xA5 bytes from Wave 1 across either warm or cold slab resets).
+        let mut wave2 = Vec::with_capacity(280);
+        for _ in 0..280 {
+            let s = engine.acquire_cont_fiber_stack().unwrap();
+            let slice = unsafe {
+                std::slice::from_raw_parts((s.stack().usable_hi() - 64) as *const u8, 64)
+            };
+            assert!(
+                slice.iter().all(|&b| b == 0),
+                "reused slab fiber stack must be strictly zeroed for cross-Store isolation"
+            );
+            wave2.push(s);
+        }
+        assert_eq!(
+            engine.inner.pool.as_ref().unwrap().cont_slabs.slab_count(),
+            slab_count_wave1,
+            "Wave 2 must reuse existing slabs without reserving additional slabs"
+        );
+        drop(wave2);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
     }
 }

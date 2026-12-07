@@ -3972,6 +3972,11 @@ pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize
             }
         }
 
+        store.conts.drain_dropped_host_pins();
+        for pinned_handle in store.conts.pinned_host_handles() {
+            tracer.mark_cont_word(&store.conts, pinned_handle);
+        }
+
         for exn in &store.gc.exn_objects {
             for &(foff, _is_ext) in &exn.traced_fields {
                 let word = unsafe { *(exn.ptr.offset(foff as isize).cast::<u64>()) };

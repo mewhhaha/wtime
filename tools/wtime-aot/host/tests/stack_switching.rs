@@ -3247,10 +3247,14 @@ fn bench_cont_switch_and_pooled_fanout() {
         assert_eq!(fanout.call(&mut store, 100).unwrap(), 100);
         let t0 = Instant::now();
         assert_eq!(fanout.call(&mut store, 5_000).unwrap(), 5_000);
-        let dt = t0.elapsed();
+        let dt_w1 = t0.elapsed();
+        let t1 = Instant::now();
+        assert_eq!(fanout.call(&mut store, 5_000).unwrap(), 5_000);
+        let dt_w2 = t1.elapsed();
         eprintln!(
-            "[bench] N=5000 pooled cont fan-out (64 KiB cont_stack, keep_resident=64 KiB, warm=100): {:.2} ms",
-            dt.as_secs_f64() * 1e3
+            "[bench] N=5000 pooled cont fan-out (64 KiB cont_stack, keep_resident=64 KiB, warm=100): wave1={:.2} ms, wave2={:.2} ms",
+            dt_w1.as_secs_f64() * 1e3,
+            dt_w2.as_secs_f64() * 1e3
         );
         let metrics = engine.pooling_allocator_metrics().unwrap();
         assert_eq!(metrics.stacks(), 0);
@@ -3908,4 +3912,255 @@ fn call_async_switch_with_async_imports_and_sync_callback_boundary_guard() {
         .unwrap();
     let (res_a, _) = poll_until_ready_checking_tls(fn_a.call_async(&mut store_a, 7));
     assert_eq!(res_a.unwrap(), 107);
+}
+
+// =========================================================================
+// 14. Host-Captured `suspend` / `resume` API (`RunOutcome` & `HostSuspension`)
+// =========================================================================
+
+#[test]
+fn host_resumable_call_multi_yield_gc_relocation_and_fuel() {
+    use wtime_aot_host::{Collector, RunOutcome};
+
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (tag $ask (export "ask") (param i32 (ref $box)) (result i32))
+
+          (func (export "driver") (param $seed i32) (result i32)
+            (local $b (ref $box))
+            (local $r1 i32)
+            (local $r2 i32)
+            (local.set $b (struct.new $box (local.get $seed)))
+            (local.set $r1 (suspend $ask (local.get $seed) (local.get $b)))
+            (struct.set $box 0 (local.get $b)
+              (i32.add (struct.get $box 0 (local.get $b)) (local.get $r1)))
+            (local.set $r2 (suspend $ask (struct.get $box 0 (local.get $b)) (local.get $b)))
+            (i32.add (struct.get $box 0 (local.get $b)) (local.get $r2))
+          )
+        )
+        "#,
+    )
+    .expect("parse host resumable wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(4).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .collector(Collector::Copying)
+        .gc_heap_initial_size(64 * 1024)
+        .consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(10_000).unwrap();
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let ask_tag = inst.get_tag(&mut store, "ask").unwrap();
+    let driver = inst
+        .get_typed_func::<i32, i32>(&mut store, "driver")
+        .unwrap();
+
+    // Yield 1: receives (10, $box(10))
+    let s1 = driver
+        .call_resumable(&mut store, 10)
+        .unwrap()
+        .into_suspended()
+        .expect("first suspend");
+    assert_eq!(s1.tag(), ask_tag);
+    assert_eq!(s1.payload().len(), 2);
+    assert_eq!(s1.payload()[0].i32(), Some(10));
+    let fuel_after_s1 = store.get_fuel().unwrap();
+    assert!(
+        fuel_after_s1 < 10_000,
+        "fuel must be synced on host suspend"
+    );
+
+    // Force copying GC while HostSuspension is alive: MUST NOT reclaim the suspended fiber AND
+    // MUST relocate both the stack-held `$box` and the payload `$box`!
+    store.gc(None).unwrap();
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 1);
+    let box1 = s1.payload()[1]
+        .anyref()
+        .flatten()
+        .unwrap()
+        .as_struct(&store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(box1.field(&mut store, 0).unwrap().i32(), Some(10));
+
+    // Yield 2: resume with 5 -> $box becomes 15, suspends with (15, $box(15))
+    let s2 = s1
+        .resume(&mut store, &[Val::I32(5)])
+        .unwrap()
+        .into_suspended()
+        .expect("second suspend");
+    assert_eq!(s2.tag(), ask_tag);
+    assert_eq!(s2.payload()[0].i32(), Some(15));
+    store.gc(None).unwrap();
+
+    // Final resume with 27 -> returns 15 + 27 = 42
+    let out = s2.resume(&mut store, &[Val::I32(27)]).unwrap();
+    assert!(matches!(out, RunOutcome::Returned(42)));
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+}
+
+#[test]
+fn host_resumable_concurrent_tasks_bubbling_tags_throw_and_into_cont_ref() {
+    use wtime_aot_host::RunOutcome;
+
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_inner (func (param i32) (result i32)))
+          (type $c_inner (cont $f_inner))
+          (type $f_res (func (param i32) (result i32)))
+          (type $c_res (cont $f_res))
+
+          (tag $host_io (export "host_io") (param i32) (result i32))
+          (tag $inner_only (export "inner_only") (param i32) (result i32))
+          (tag $err_tag (export "err_tag") (param i32))
+
+          (elem declare func $leaf)
+
+          (func $leaf (type $f_inner) (param $x i32) (result i32)
+            (local $a i32)
+            (local $b i32)
+            (block $caught (result i32)
+              (try_table (result i32) (catch $err_tag $caught)
+                ;; Inner suspend handled by Wasm wrapper
+                (local.set $a (suspend $inner_only (local.get $x)))
+                ;; Outer suspend bubbles through Wasm `resume` straight to the Rust host!
+                (local.set $b (suspend $host_io (local.get $a)))
+                (i32.add (local.get $a) (local.get $b))
+              )
+              (return)
+            )
+            (i32.mul (i32.const 1000))
+          )
+
+          (func (export "task") (param $x i32) (result i32)
+            (local $k (ref null $c_res))
+            (local $v i32)
+            (block $on_inner (result i32 (ref $c_res))
+              (return
+                (resume $c_inner (on $inner_only $on_inner)
+                  (local.get $x)
+                  (cont.new $c_inner (ref.func $leaf))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c_res (i32.add (local.get $v) (i32.const 1)) (local.get $k))
+          )
+
+          (func (export "raw_suspend_inner") (param $x i32) (result i32)
+            (suspend $inner_only (local.get $x))
+          )
+
+          (func (export "resume_from_wasm") (param $k (ref $c_res)) (param $v i32) (result i32)
+            (resume $c_res (local.get $v) (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse host resumable advanced wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(8).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg));
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let host_io = inst.get_tag(&mut store, "host_io").unwrap();
+    let err_tag = inst.get_tag(&mut store, "err_tag").unwrap();
+    let task_fn = inst.get_typed_func::<i32, i32>(&mut store, "task").unwrap();
+    let raw_inner = inst
+        .get_typed_func::<i32, i32>(&mut store, "raw_suspend_inner")
+        .unwrap();
+    let resume_from_wasm = inst.get_func(&mut store, "resume_from_wasm").unwrap();
+
+    // 1. Tag-filtered `call_resumable_tags`: only `$host_io` suspends to host; `$inner_only`
+    //    without a Wasm handler traps with `Trap::UnhandledTag`!
+    let err_unhandled = raw_inner
+        .call_resumable_tags(&mut store, 7, &[host_io])
+        .expect_err("non-listed tag must trap");
+    assert_eq!(
+        err_unhandled.downcast_ref::<Trap>().copied(),
+        Some(Trap::UnhandledTag)
+    );
+
+    // 2. Multiplex TWO concurrent host-suspended tasks on the same Store (both bubbling through
+    //    inner Wasm `resume` prompts!):
+    let t1 = task_fn
+        .call_resumable_tags(&mut store, 10, &[host_io])
+        .unwrap()
+        .into_suspended()
+        .expect("task 1 suspended");
+    let t2 = task_fn
+        .call_resumable_tags(&mut store, 20, &[host_io])
+        .unwrap()
+        .into_suspended()
+        .expect("task 2 suspended");
+    assert_eq!(t1.payload()[0].i32(), Some(11));
+    assert_eq!(t2.payload()[0].i32(), Some(21));
+
+    // Interleave: resume t2 via `resume_throw` (caught by `$leaf`'s `try_table` -> 9 * 1000 = 9000)
+    let r2 = t2
+        .resume_throw(&mut store, &err_tag, &[Val::I32(9)])
+        .unwrap();
+    assert!(matches!(r2, RunOutcome::Returned(9000)));
+
+    // Resume t1 normally -> 11 + 31 = 42
+    let r1 = t1.resume(&mut store, &[Val::I32(31)]).unwrap();
+    assert!(matches!(r1, RunOutcome::Returned(42)));
+
+    // 3. Hand a host-captured suspension back to Wasm via `into_cont_ref` and resume in Wasm!
+    let t3 = task_fn
+        .call_resumable(&mut store, 5)
+        .unwrap()
+        .into_suspended()
+        .expect("task 3 suspended");
+    assert_eq!(t3.payload()[0].i32(), Some(6));
+    let cont_ref = t3.into_cont_ref(&mut store).unwrap();
+    let mut wasm_out = [Val::I32(0)];
+    resume_from_wasm
+        .call(
+            &mut store,
+            &[Val::ContRef(Some(cont_ref)), Val::I32(100)],
+            &mut wasm_out,
+        )
+        .unwrap();
+    assert_eq!(wasm_out[0].i32(), Some(106));
+
+    // 4. `abort()` and dropped `HostSuspension` cleanly unblock `StoreSnapshot` & reclaim stacks!
+    let t4 = task_fn
+        .call_resumable(&mut store, 1)
+        .unwrap()
+        .into_suspended()
+        .expect("task 4 suspended");
+    assert!(
+        store.capture_snapshot(&[] as &[Rooted<EqRef>]).is_err(),
+        "snapshot must fail while HostSuspension is alive"
+    );
+    t4.abort(&mut store).unwrap();
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+    assert!(store.capture_snapshot(&[] as &[Rooted<EqRef>]).is_ok());
+
+    let t5 = task_fn
+        .call_resumable(&mut store, 2)
+        .unwrap()
+        .into_suspended()
+        .expect("task 5 suspended");
+    drop(t5);
+    // Dropping without calling abort() enqueues unpin; `capture_snapshot` drains & reclaims it!
+    assert!(store.capture_snapshot(&[] as &[Rooted<EqRef>]).is_ok());
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
 }

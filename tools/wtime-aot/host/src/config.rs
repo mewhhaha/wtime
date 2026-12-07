@@ -1080,16 +1080,19 @@ pub(crate) struct EnginePool {
     pub(crate) free_memories: Mutex<Vec<PooledMemoryReservation>>,
     pub(crate) free_stacks: Mutex<Vec<crate::fiber::FiberStack>>,
     pub(crate) free_cont_stacks: Mutex<Vec<crate::fiber::FiberStack>>,
+    pub(crate) async_slabs: crate::fiber::StackSlabPool,
+    pub(crate) cont_slabs: crate::fiber::StackSlabPool,
 }
 
 impl EnginePool {
     fn new(p: &PoolingAllocationConfig) -> Self {
+        let max_stacks = p.total_stacks as usize;
         Self {
             max_stores: p.total_gc_heaps as usize,
             max_instances: p.total_core_instances as usize,
             max_memories: p.total_memories as usize,
             max_tables: p.total_tables as usize,
-            max_stacks: p.total_stacks as usize,
+            max_stacks,
             max_unused_warm_slots: p.max_unused_warm_slots as usize,
             async_stack_keep_resident: p.async_stack_keep_resident,
             active_stores: AtomicUsize::new(0),
@@ -1101,6 +1104,8 @@ impl EnginePool {
             free_memories: Mutex::new(Vec::new()),
             free_stacks: Mutex::new(Vec::new()),
             free_cont_stacks: Mutex::new(Vec::new()),
+            async_slabs: crate::fiber::StackSlabPool::new(max_stacks),
+            cont_slabs: crate::fiber::StackSlabPool::new(max_stacks),
         }
     }
 
@@ -1778,7 +1783,11 @@ impl Engine {
         let stack = if let Some(warm) = pool.pop_warm_stack(kind, aligned_req) {
             warm
         } else {
-            match crate::fiber::FiberStack::allocate(req_bytes) {
+            let slab_pool = match kind {
+                crate::fiber::FiberStackKind::Async => &pool.async_slabs,
+                crate::fiber::FiberStackKind::Cont => &pool.cont_slabs,
+            };
+            match slab_pool.acquire(aligned_req) {
                 Ok(s) => s,
                 Err(err) => {
                     pool.active_stacks.fetch_sub(1, Ordering::AcqRel);

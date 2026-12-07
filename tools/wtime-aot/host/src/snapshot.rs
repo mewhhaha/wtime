@@ -1550,6 +1550,9 @@ where
     R: RootedRef<EqRef>,
     F: FnMut(&dyn Any) -> Result<Vec<u8>>,
 {
+    if store.conts.has_suspended_fibers() && store.conts.has_dropped_host_pins() {
+        let _ = crate::gc::reclaim_unreachable_continuations(store);
+    }
     if store.conts.has_suspended_fibers() {
         return Err(Error::msg(
             "cannot capture StoreSnapshot while live suspended stack-switching continuation fibers exist",
@@ -2768,6 +2771,9 @@ where
         return Err(Error::msg(
             "cannot restore StoreSnapshot during Wasm execution",
         ));
+    }
+    if store.conts.has_suspended_fibers() && store.conts.has_dropped_host_pins() {
+        let _ = crate::gc::reclaim_unreachable_continuations(store);
     }
     if store.conts.has_suspended_fibers() {
         return Err(Error::msg(

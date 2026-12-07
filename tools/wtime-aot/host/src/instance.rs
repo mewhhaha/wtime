@@ -597,6 +597,89 @@ impl Func {
         )
     }
 
+    /// Invokes this function with host-captured WebAssembly `stack-switching` support, catching
+    /// any unhandled `suspend` tag and returning [`crate::RunOutcome::Suspended`] instead of
+    /// trapping.
+    pub fn call_resumable(
+        &self,
+        store: impl AsContextMut,
+        params: &[Val],
+    ) -> Result<crate::cont::RunOutcome<Vec<Val>>> {
+        self.call_resumable_inner(store, params, None)
+    }
+
+    /// Invokes this function with host-captured WebAssembly `stack-switching` support, catching
+    /// only `suspend` operations whose tag is in `tags` (other unhandled tags trap with
+    /// [`Trap::UnhandledTag`]).
+    pub fn call_resumable_tags(
+        &self,
+        store: impl AsContextMut,
+        params: &[Val],
+        tags: &[Tag],
+    ) -> Result<crate::cont::RunOutcome<Vec<Val>>> {
+        self.call_resumable_inner(store, params, Some(tags))
+    }
+
+    fn call_resumable_inner(
+        &self,
+        mut store: impl AsContextMut,
+        params: &[Val],
+        tags: Option<&[Tag]>,
+    ) -> Result<crate::cont::RunOutcome<Vec<Val>>> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(Error::msg("Func::call_resumable called on wrong Store"));
+        }
+        let prompt_tags = crate::cont::resolve_host_prompt_tags(inner, tags)?;
+        let fr = unsafe { *self.func_ref_ptr };
+        let ft = FuncType::from_canon(Arc::clone(&inner.engine.inner), fr.canon_type_id);
+        let (wparams, wresults) = ft.wasm_params_results();
+        if params.len() != wparams.len() {
+            return Err(Error::msg("Func::call_resumable argument arity mismatch"));
+        }
+        let mut args = Vec::with_capacity(wparams.len() * 2);
+        for (val, &vt) in params.iter().zip(&wparams) {
+            append_flat_words(inner, val, vt, |word| args.push(word))?;
+        }
+        let ret_words: usize = wresults
+            .iter()
+            .map(|&vt| {
+                if vt == wtime_types::ValType::V128 {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        fn decode_dynamic_vals(
+            inner: &mut StoreInner,
+            wresults: &[wtime_types::ValType],
+            words: &[u64],
+        ) -> Result<Vec<Val>> {
+            let mut out = Vec::with_capacity(wresults.len());
+            let mut cursor = 0usize;
+            for &vt in wresults {
+                let n = if vt == wtime_types::ValType::V128 {
+                    2
+                } else {
+                    1
+                };
+                out.push(Val::from_abi_words(inner, vt, &words[cursor..cursor + n])?);
+                cursor += n;
+            }
+            Ok(out)
+        }
+        crate::cont::run_resumable_host_call(
+            inner,
+            fr,
+            &args,
+            ret_words,
+            prompt_tags,
+            decode_dynamic_vals,
+            Arc::from(wresults),
+        )
+    }
+
     pub fn typed<Params: WasmParams, Results: WasmResults>(
         &self,
         store: impl AsContext,
@@ -778,6 +861,75 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
             pre_err,
         )
     }
+    /// Invokes this typed function with host-captured WebAssembly `stack-switching` support,
+    /// catching any unhandled `suspend` tag and returning [`crate::RunOutcome::Suspended`].
+    pub fn call_resumable(
+        &self,
+        store: impl AsContextMut,
+        params: Params,
+    ) -> Result<crate::cont::RunOutcome<Results>> {
+        self.call_resumable_inner(store, params, None)
+    }
+
+    /// Invokes this typed function with host-captured WebAssembly `stack-switching` support,
+    /// catching only `suspend` operations whose tag is in `tags`.
+    pub fn call_resumable_tags(
+        &self,
+        store: impl AsContextMut,
+        params: Params,
+        tags: &[Tag],
+    ) -> Result<crate::cont::RunOutcome<Results>> {
+        self.call_resumable_inner(store, params, Some(tags))
+    }
+
+    fn call_resumable_inner(
+        &self,
+        mut store: impl AsContextMut,
+        params: Params,
+        tags: Option<&[Tag]>,
+    ) -> Result<crate::cont::RunOutcome<Results>> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.func.store_id {
+            return Err(Error::msg(
+                "TypedFunc::call_resumable called on wrong Store",
+            ));
+        }
+        let prompt_tags = crate::cont::resolve_host_prompt_tags(inner, tags)?;
+        let fr = unsafe { *self.func.func_ref_ptr };
+        let mut args = vec![0u64; Params::MAX_WORDS];
+        let mut argc = 0usize;
+        if Params::MAX_WORDS > 0 {
+            params.write_flat(inner, &mut args, &mut argc)?;
+            args.truncate(argc);
+        }
+        fn decode_typed<R: WasmResults>(
+            inner: &mut StoreInner,
+            _types: &[wtime_types::ValType],
+            words: &[u64],
+        ) -> Result<R> {
+            let mut cursor = 0usize;
+            R::read_flat(inner, words, &mut cursor)
+        }
+        crate::cont::run_resumable_host_call(
+            inner,
+            fr,
+            &args,
+            Results::MAX_WORDS,
+            prompt_tags,
+            decode_typed::<Results>,
+            Arc::from([]),
+        )
+    }
+}
+
+pub(crate) fn invoke_store_func_sync(
+    inner: &mut StoreInner,
+    fr: StoreFuncRef,
+    cached_tramp: Option<WtStoreExportTrampFn>,
+    args_buf: &[u64],
+    rets_buf: &mut [u64],
+) -> Result<()> {
+    invoke_store_func_raw(inner, fr, cached_tramp, args_buf, rets_buf)
 }
 
 /// Executes a Wasm function inside a managed guest fiber with explicit fiber stack bounds
