@@ -8,7 +8,7 @@ mod state;
 pub use state::Stage2Scratch;
 pub(super) use state::{
     OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT,
-    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM,
+    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
 };
 
 use super::cfg::{rewrite_op_uses, rewrite_term_uses};

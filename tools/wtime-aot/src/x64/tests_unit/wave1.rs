@@ -1053,3 +1053,212 @@ fn x64_resident_session_256fn_cold_vs_warm_1fn_in_ram_parity() {
         d_cold.as_secs_f64() / d_warm.as_secs_f64().max(1e-6),
     );
 }
+
+#[test]
+fn x64_midend_loop_gc_sroa_dead_alloc_reftest_refeq_and_call_ref_devirt() {
+    // Types:
+    //   0: (struct (field (mut i32)) (field (mut i8)))
+    //   1: (func (param i32 i32) (result i32))
+    //   2: (struct (field (ref 1)) (field i32))
+    //   3: (func (param i32 (ref null 0)) (result i32))
+    //   4: (func (param i32) (result i32))
+    let mut tsec = Vec::new();
+    leb_u32(&mut tsec, 5);
+    tsec.extend_from_slice(&[0x5f, 2, 0x7f, 1, 0x78, 1]); // type 0
+    tsec.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]); // type 1
+    tsec.extend_from_slice(&[0x5f, 2, 0x64, 1, 0, 0x7f, 0]); // type 2
+    tsec.extend_from_slice(&[0x60, 2, 0x7f, 0x63, 0, 1, 0x7f]); // type 3
+    tsec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // type 4
+
+    // Table 0: 2 funcref initialized with [f0, f1] (also makes f0, f1 valid for ref.func).
+    let tbl_sec = section(4, &[1, 0x70, 0x00, 2]);
+    let elem_sec = section(9, &[1, 0x00, 0x41, 0, 0x0b, 2, 0, 1]);
+
+    // f0: (a, b) -> a + b
+    let b0 = enc_body(&[], &[0x20, 0, 0x20, 1, 0x6a]);
+    // f1: (a, b) -> a * b + 3
+    let b1 = enc_body(&[], &[0x20, 0, 0x20, 1, 0x6c, 0x41, 3, 0x6a]);
+
+    // f2 (loop_struct_sroa):
+    //   locals: (local 2: (ref null 0)) (local 3: i32)
+    //   s = struct.new 0 (0, 0);
+    //   i = 0; loop { s.0 += i; s.1 += 7; i += 1; br_if 0 (i < n); }
+    //   return s.0 + struct.get_s 0 1 s + ref.test (ref 0) s + ref.eq(s, s) - ref.eq(s, param1)
+    let mut b2_raw = vec![2, 1, 0x63, 0, 1, 0x7f];
+    b2_raw.extend_from_slice(&[
+        0x41, 0, 0x41, 0, 0xfb, 0x00, 0, 0x21, 2, // s = struct.new 0 (0, 0)
+        0x41, 0, 0x21, 3, // i = 0
+        0x03, 0x40, // loop
+        0x20, 2, 0x20, 2, 0xfb, 0x02, 0, 0, 0x20, 3, 0x6a, 0xfb, 0x05, 0, 0, // s.0 += i
+        0x20, 2, 0x20, 2, 0xfb, 0x03, 0, 1, 0x41, 7, 0x6a, 0xfb, 0x05, 0, 1, // s.1 += 7
+        0x20, 3, 0x41, 1, 0x6a, 0x22, 3, 0x20, 0, 0x48, 0x0d, 0,    // br_if 0 (++i <s n)
+        0x0b, // end loop
+        0x20, 2, 0xfb, 0x02, 0, 0, // s.0
+        0x20, 2, 0xfb, 0x03, 0, 1,    // struct.get_s s.1
+        0x6a, // +
+        0x20, 2, 0xfb, 0x14, 0,    // ref.test (ref 0) s
+        0x6a, // +
+        0x20, 2, 0x20, 2, 0xd3, // ref.eq(s, s)
+        0x6a, // +
+        0x20, 2, 0x20, 1, 0xd3, // ref.eq(s, param1)
+        0x6b, // -
+        0x0b,
+    ]);
+    let mut b2 = Vec::new();
+    leb_u32(&mut b2, b2_raw.len() as u32);
+    b2.extend_from_slice(&b2_raw);
+
+    // f3 (dead_write_only_alloc): s = struct.new_default 0; s.0 = p0 + 9; return p0 + 1
+    let mut b3_raw = vec![1, 1, 0x63, 0];
+    b3_raw.extend_from_slice(&[
+        0xfb, 0x01, 0, 0x21, 1, // s = struct.new_default 0
+        0x20, 1, 0x20, 0, 0x41, 9, 0x6a, 0xfb, 0x05, 0, 0, // s.0 = p0 + 9
+        0x20, 0, 0x41, 1, 0x6a, // return p0 + 1
+        0x0b,
+    ]);
+    let mut b3 = Vec::new();
+    leb_u32(&mut b3, b3_raw.len() as u32);
+    b3.extend_from_slice(&b3_raw);
+
+    // f4 (closure_call_ref_loop):
+    //   c = struct.new 2 (ref.func 0, 5)
+    //   acc = 0; i = 0; loop { acc = call_ref 1 (acc, c.1 + i, c.0); i += 1; br_if 0 (i < n); }
+    let mut b4_raw = vec![2, 1, 0x63, 2, 2, 0x7f]; // local 1: (ref null 2), local 2: acc, local 3: i
+    b4_raw.extend_from_slice(&[
+        0xd2, 0, 0x41, 5, 0xfb, 0x00, 2, 0x21, 1, // c = struct.new 2 (ref.func 0, 5)
+        0x03, 0x40, // loop
+        0x20, 2, // acc
+        0x20, 1, 0xfb, 0x02, 2, 1, 0x20, 3, 0x6a, // c.1 + i
+        0x20, 1, 0xfb, 0x02, 2, 0, // c.0 (ref 1)
+        0x14, 1, // call_ref 1
+        0x21, 2, // acc = ...
+        0x20, 3, 0x41, 1, 0x6a, 0x22, 3, 0x20, 0, 0x48, 0x0d, 0, // br_if 0 (++i <s n)
+        0x0b, 0x20, 2, 0x0b,
+    ]);
+    let mut b4 = Vec::new();
+    leb_u32(&mut b4, b4_raw.len() as u32);
+    b4.extend_from_slice(&b4_raw);
+
+    // f5 (const_call_indirect): call_indirect type 1 table 0 (p0, 7, idx=1)
+    let b5 = enc_body(&[], &[0x20, 0, 0x41, 7, 0x41, 1, 0x11, 1, 0]);
+
+    // f6 (return_call_ref_devirt): return_call_ref 1 (p0, p1, ref.func 1)
+    let b6 = enc_body(&[], &[0x20, 0, 0x20, 1, 0xd2, 1, 0x15, 1]);
+
+    let wasm = wasm_module(&[
+        section(1, &tsec),
+        func_sec(&[1, 1, 3, 4, 4, 4, 1]),
+        tbl_sec,
+        export_sec(&[
+            ("loop_struct_sroa", 0, 2),
+            ("dead_write_only", 0, 3),
+            ("closure_call_ref_loop", 0, 4),
+            ("const_call_indirect", 0, 5),
+            ("return_call_ref_devirt", 0, 6),
+        ]),
+        elem_sec,
+        code_sec(&[b0, b1, b2, b3, b4, b5, b6]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    for target in [X64Target::Cdylib, X64Target::StoreCdylib] {
+        let module =
+            crate::x64::module::admit_x64_module_for_target(val.decoded(), target, None).unwrap();
+        let mut irs: Vec<IrFunc> = (0..7)
+            .map(|i| {
+                let mut ir = lower_wasm_to_ir(val.decoded(), &module, i).unwrap();
+                opt::prune_early_block_params(&mut ir, None).unwrap();
+                let _ =
+                    opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, &module)
+                        .unwrap();
+                ir
+            })
+            .collect();
+        opt::inline_small_helpers(&mut irs, &module, None).unwrap();
+        let effects = opt::compute_module_effects(&irs, &module, None).unwrap();
+        for ir in &mut irs {
+            opt::optimize_func_stage2(ir, &module, &effects, None).unwrap();
+            verify_ir(ir, &module).unwrap();
+        }
+
+        // f2: cyclic loop-carried GC SROA + RefTest/RefEq folding must eliminate every GC op!
+        let f2_gc_ops: usize = irs[2]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    Op::StructNew { .. }
+                        | Op::StructNewDefault(_)
+                        | Op::StructGet { .. }
+                        | Op::StructSet { .. }
+                        | Op::RefTest { .. }
+                        | Op::RefEq(_, _)
+                )
+            })
+            .count();
+        assert_eq!(
+            f2_gc_ops, 0,
+            "{target:?}: loop GC SROA must eliminate StructNew/Get/Set/RefTest/RefEq"
+        );
+
+        // f3: dead/write-only GC allocation must be completely eliminated!
+        let f3_gc_ops: usize = irs[3]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    Op::StructNew { .. } | Op::StructNewDefault(_) | Op::StructSet { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            f3_gc_ops, 0,
+            "{target:?}: dead write-only GC allocation must be eliminated"
+        );
+
+        // f4: closure struct + call_ref must be completely devirtualized and scalar-replaced!
+        let f4_bad: usize = irs[4]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    Op::StructNew { .. } | Op::StructGet { .. } | Op::CallIndirect { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            f4_bad, 0,
+            "{target:?}: closure StructNew + call_ref must eliminate StructNew/StructGet/CallIndirect"
+        );
+
+        // f5: constant-index call_indirect on static table must devirtualize directly!
+        let f5_indirect: usize = irs[5]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, Op::CallIndirect { .. }))
+            .count();
+        assert_eq!(
+            f5_indirect, 0,
+            "{target:?}: constant-index call_indirect must devirtualize without CallIndirect"
+        );
+
+        // f6: return_call_ref of ref.func must eliminate ReturnCallIndirect!
+        let f6_indirect_tail: usize = irs[6]
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, crate::x64::ir::Term::ReturnCallIndirect { .. }))
+            .count();
+        assert_eq!(
+            f6_indirect_tail, 0,
+            "{target:?}: return_call_ref(ref.func) must eliminate ReturnCallIndirect"
+        );
+    }
+}

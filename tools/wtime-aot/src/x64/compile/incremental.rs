@@ -1083,7 +1083,10 @@ pub(super) fn try_compile_defs_incremental(
                     allocs_gc,
                     direct_callees,
                 ) = if let Some(b) = own_effects_dirty[bi].take() {
-                    let e = *b;
+                    let mut e = *b;
+                    if let Some(ir) = opt_irs[bi].as_deref() {
+                        opt::append_post_stage2_direct_callees(ir, &mut e.direct_callees);
+                    }
                     (
                         e.writes_mem,
                         e.grows_mem,
@@ -1096,6 +1099,21 @@ pub(super) fn try_compile_defs_incremental(
                         inc_cache::CachedSlice::Owned(e.direct_callees),
                     )
                 } else {
+                    let dc = if let Some(ir) = opt_irs[bi].as_deref() {
+                        let base = prev_cached
+                            .direct_callees
+                            .as_slice(&prev_pools.direct_callees);
+                        let mut merged = base.to_vec();
+                        let orig_len = merged.len();
+                        opt::append_post_stage2_direct_callees(ir, &mut merged);
+                        if merged.len() > orig_len {
+                            inc_cache::CachedSlice::Owned(merged)
+                        } else {
+                            prev_cached.direct_callees
+                        }
+                    } else {
+                        prev_cached.direct_callees
+                    };
                     (
                         prev_cached.writes_mem,
                         prev_cached.grows_mem,
@@ -1105,7 +1123,7 @@ pub(super) fn try_compile_defs_incremental(
                         prev_cached.written_tables,
                         prev_cached.writes_gc,
                         prev_cached.allocs_gc,
-                        prev_cached.direct_callees,
+                        dc,
                     )
                 };
                 let (

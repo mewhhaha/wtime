@@ -3454,28 +3454,225 @@ pub fn devirtualize_hot_indirect_calls(
             }
         }
     }
+    for ir in irs.iter_mut() {
+        devirt_count += devirtualize_direct_indirect_calls_in_func(ir, module)?;
+    }
     Ok(devirt_count)
 }
 
-/// Statically devirtualizes `Op::CallIndirect` sites targeting immutable private funcref tables
-/// where strictly one slot holds a defined function matching the call signature.
+/// Directly (without runtime guard branches) devirtualizes `call_ref`, `return_call_ref`,
+/// `call_indirect`, `return_call_indirect`, and catching variants (`CallIndirectCatch`) whenever
+/// the callee operand resolves through SSA copies/casts to:
+/// - a known function reference (`Op::FuncRef(f)` on `StoreCdylib`, `Op::ConstI64(f + 1)` on
+///   `Cdylib`/`StandaloneExec`) matching `ci.canon_sig`, OR
+/// - a constant in-bounds slot index in a static non-dynamic funcref table (`!ci.is_dynamic`).
 ///
-/// Emits a guarded direct call (`idx == slot_idx -> Call(target_func)` on the fast arm, exact
-/// `CallIndirect` trap/fallback on the slow arm) BEFORE call-graph collection and inlining so
-/// `inline_small_helpers` can inline the direct callee while preserving exact Wasm OOB/null/
-/// signature-mismatch trap semantics on all other indices.
+/// Null, OOB, and signature-mismatch sites are intentionally left untouched so exact Wasm trap
+/// codes remain bit-identical.
+pub fn devirtualize_direct_indirect_calls_in_func(
+    ir: &mut IrFunc,
+    module: &X64Module,
+) -> Res<usize> {
+    if module.ci_sigs.is_empty() {
+        return Ok(0);
+    }
+    // Quick bail when function has no indirect/ref call instructions or terminators.
+    let mut has_ci = false;
+    'scan: for bb in &ir.blocks {
+        if matches!(
+            bb.term,
+            Term::ReturnCallIndirect { .. } | Term::CallIndirectCatch { .. }
+        ) {
+            has_ci = true;
+            break;
+        }
+        for inst in &bb.insts {
+            if matches!(inst.op, Op::CallIndirect { .. }) {
+                has_ci = true;
+                break 'scan;
+            }
+        }
+    }
+    if !has_ci {
+        return Ok(0);
+    }
+
+    // Build single-pass `val -> defining Op` map (`O(N)` with zero hashing).
+    let n_vals = ir.val_tys.len();
+    let mut def_op: Vec<Option<Op>> = vec![None; n_vals];
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let Some(r) = inst.res {
+                def_op[r.0 as usize] = Some(inst.op);
+            }
+        }
+    }
+
+    let is_store = module.target == crate::x64::module::X64Target::StoreCdylib;
+    let val_pool = &ir.val_pool;
+
+    // Resolve `val` through copies and non-changing `RefCast` / immutable `StructGet(StructNew)`
+    // (bounded depth 8) to a known direct function index if valid for `ci`.
+    let resolve_direct_target = |mut v: Val, ci_id: u32| -> Option<u32> {
+        let ci = module.ci_sigs.get(ci_id as usize)?;
+        for _ in 0..8 {
+            let op = *def_op.get(v.0 as usize)?;
+            match op? {
+                Op::Copy(src) => {
+                    v = src;
+                    continue;
+                }
+                Op::RefCast { val, .. } => {
+                    // If `val` resolves to a valid direct function matching `ci.canon_sig`, then
+                    // either `RefCast` already succeeded (valid cast) or trapped before the call;
+                    // in both cases the surviving callee value equals `val`.
+                    v = val;
+                    continue;
+                }
+                Op::StructGet { ty, field, obj, .. } if ci.is_call_ref => {
+                    // Forward immutable closure function fields directly from `StructNew` even
+                    // before Stage 2 SRA runs (enabling Phase 5b inlining of closure bodies!).
+                    let crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } =
+                        module.gc_type(ty).composite
+                    else {
+                        return None;
+                    };
+                    let sf = fields.get(field as usize)?;
+                    if sf.mutable {
+                        return None;
+                    }
+                    if let Some(Op::StructNew {
+                        ty: def_ty,
+                        fields: fvals,
+                    }) = def_op.get(obj.0 as usize).copied().flatten()
+                        && module.type_canon[def_ty as usize] == module.type_canon[ty as usize]
+                        && (field as usize) < (fvals.len as usize)
+                    {
+                        v = val_pool[fvals.start as usize + field as usize];
+                        continue;
+                    }
+                    return None;
+                }
+                Op::FuncRef(f) if ci.is_call_ref && is_store => {
+                    if module.func_canon_sig.get(f as usize).copied() == Some(ci.canon_sig) {
+                        return Some(f);
+                    }
+                    return None;
+                }
+                Op::ConstI64(tag) if ci.is_call_ref && !is_store && tag >= 1 => {
+                    let f = (tag - 1) as u32;
+                    if module.func_canon_sig.get(f as usize).copied() == Some(ci.canon_sig) {
+                        return Some(f);
+                    }
+                    return None;
+                }
+                Op::ConstI32(k) if !ci.is_call_ref && !ci.table_is64 => {
+                    return ci.immutable_slot_target(k as u32);
+                }
+                Op::ConstI64(k) if !ci.is_call_ref && ci.table_is64 => {
+                    let slot = u32::try_from(k as u64).ok()?;
+                    return ci.immutable_slot_target(slot);
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut count = 0usize;
+    for bb in &mut ir.blocks {
+        for inst in &mut bb.insts {
+            if let Op::CallIndirect {
+                ci_id,
+                idx,
+                args,
+                rets,
+            } = inst.op
+                && let Some(func) = resolve_direct_target(idx, ci_id)
+            {
+                inst.op = Op::Call { func, args, rets };
+                count += 1;
+            }
+        }
+        match bb.term {
+            Term::ReturnCallIndirect { ci_id, idx, args } => {
+                if let Some(func) = resolve_direct_target(idx, ci_id) {
+                    bb.term = Term::ReturnCall { func, args };
+                    count += 1;
+                }
+            }
+            Term::CallIndirectCatch {
+                ci_id,
+                idx,
+                args,
+                ok_bb,
+                catch_bb,
+                catch_args,
+            } => {
+                if let Some(func) = resolve_direct_target(idx, ci_id) {
+                    bb.term = Term::CallCatch {
+                        func,
+                        args,
+                        ok_bb,
+                        catch_bb,
+                        catch_args,
+                    };
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+/// Scans `ir` after Stage 2 optimization for all direct call targets (`Op::Call`, `Term::ReturnCall`,
+/// `Term::CallCatch`) and unions any newly exposed callees (e.g. from Stage 2 post-SRA `call_ref`
+/// devirtualization) into sorted, deduplicated `direct_callees` for incremental cache soundness.
+pub fn append_post_stage2_direct_callees(ir: &IrFunc, direct_callees: &mut Vec<u32>) {
+    let orig_len = direct_callees.len();
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let Op::Call { func, .. } = inst.op
+                && direct_callees[..orig_len].binary_search(&func).is_err()
+            {
+                direct_callees.push(func);
+            }
+        }
+        match bb.term {
+            Term::ReturnCall { func, .. } | Term::CallCatch { func, .. }
+                if direct_callees[..orig_len].binary_search(&func).is_err() =>
+            {
+                direct_callees.push(func);
+            }
+            _ => {}
+        }
+    }
+    if direct_callees.len() > orig_len {
+        crate::x64::sort::sort_u32(direct_callees);
+        direct_callees.dedup();
+    }
+}
+
+/// Statically devirtualizes direct `call_ref`/constant-index `call_indirect` sites AND guarded
+/// `Op::CallIndirect` sites targeting immutable private funcref tables where strictly one slot
+/// holds a defined function matching the call signature.
+///
+/// Runs BEFORE call-graph collection and inlining so `inline_small_helpers` can inline the direct
+/// callee while preserving exact Wasm OOB/null/signature-mismatch trap semantics on all other
+/// indices.
 pub fn devirtualize_static_single_target_indirect_calls_in_func(
     ir: &mut IrFunc,
     module: &X64Module,
 ) -> Res<usize> {
+    let mut devirt_count: usize = devirtualize_direct_indirect_calls_in_func(ir, module)?;
     if !module
         .ci_sigs
         .iter()
         .any(|ci| ci.static_single_target.is_some())
     {
-        return Ok(0);
+        return Ok(devirt_count);
     }
-    let mut devirt_count: usize = 0;
     let orig_blocks = ir.blocks.len();
     for orig_bi in 0..orig_blocks {
         let mut cur_bi = orig_bi;

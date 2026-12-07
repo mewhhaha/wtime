@@ -593,11 +593,42 @@ pub struct X64CiSig {
     pub span: u32,
     /// Sorted `(table_slot, func_index)` entries whose function signature equals `module_types[type_idx]`.
     pub targets: Vec<(u32, u32)>,
+    /// `true` iff this `call_indirect` targets a private immutable funcref table (non-imported,
+    /// non-exported, never written by `table.set`/`fill`/`copy`/`init`/`grow`, static active
+    /// element initializers only), so constant-index slots can be directly devirtualized.
+    pub targets_immutable: bool,
+    /// For `StoreCdylib` (`is_dynamic == true`) private immutable funcref tables, sorted
+    /// `(table_slot, func_index)` entries matching `canon_sig`. Empty when `!is_dynamic`
+    /// (which uses `targets`) or when the table is mutable/imported/exported.
+    pub static_targets: Vec<(u32, u32)>,
     /// `Some((slot_idx, func_idx))` when this `call_indirect` targets a private immutable
     /// funcref table (non-imported, non-exported, never written by `table.set`/`fill`/`copy`/
     /// `init`/`grow`, static active element initializers only) where strictly one slot holds
     /// a defined function matching `canon_sig`.
     pub static_single_target: Option<(u32, u32)>,
+}
+
+impl X64CiSig {
+    /// Returns the statically proven callee function index at constant `slot` when this
+    /// `call_indirect` targets a private immutable funcref table (`targets_immutable`).
+    #[inline]
+    pub fn immutable_slot_target(&self, slot: u32) -> Option<u32> {
+        if !self.targets_immutable || self.is_call_ref {
+            return None;
+        }
+        let table = if self.is_dynamic {
+            &self.static_targets
+        } else {
+            if slot >= self.table_len {
+                return None;
+            }
+            &self.targets
+        };
+        table
+            .binary_search_by_key(&slot, |&(s, _)| s)
+            .ok()
+            .map(|pos| table[pos].1)
+    }
 }
 
 /// Metadata for a dynamically mutable/growable table stored via a 24-byte `Ctx` descriptor
@@ -4250,6 +4281,8 @@ fn admit_x64_module_for_target_inner(
                 min_slot: 0,
                 span: 0,
                 targets: Vec::new(),
+                targets_immutable: false,
+                static_targets: Vec::new(),
                 static_single_target: None,
             });
             ci_canon.insert((u32::MAX, csig), id);
@@ -4257,13 +4290,12 @@ fn admit_x64_module_for_target_inner(
         } else if dyn_tables.get(&tbl).is_some_and(|m| m.is_funcref) {
             uses_dyn_ci = true;
             let t64 = table_is64.get(tbl as usize).copied().unwrap_or(false);
-            let static_single_target =
-                store_static_by_sig
-                    .remove(&(tbl, csig))
-                    .and_then(|ts| match ts.as_slice() {
-                        &[(slot, fi)] if fi >= n_imports_u32 => Some((slot, fi)),
-                        _ => None,
-                    });
+            let static_targets = store_static_by_sig.remove(&(tbl, csig)).unwrap_or_default();
+            let targets_immutable = !static_targets.is_empty();
+            let static_single_target = match static_targets.as_slice() {
+                &[(slot, fi)] if fi >= n_imports_u32 => Some((slot, fi)),
+                _ => None,
+            };
             let id = ci_sigs.len();
             ci_sigs.push(X64CiSig {
                 table: tbl,
@@ -4276,6 +4308,8 @@ fn admit_x64_module_for_target_inner(
                 min_slot: 0,
                 span: 0,
                 targets: Vec::new(),
+                targets_immutable,
+                static_targets,
                 static_single_target,
             });
             ci_canon.insert((tbl, csig), id);
@@ -4286,10 +4320,10 @@ fn admit_x64_module_for_target_inner(
                 .ok_or_else(|| format!("x64: call_indirect on unsupported table {tbl}"))?;
             let t64 = table_is64.get(tbl as usize).copied().unwrap_or(false);
             let targets = funcref_by_sig.remove(&(tbl, csig)).unwrap_or_default();
-            let static_single_target = if !static_table_disqualified.contains(&tbl)
+            let targets_immutable = !static_table_disqualified.contains(&tbl)
                 && (tbl as usize) >= imported_tables.len()
-                && !exported_tables.iter().any(|&(_, et)| et == tbl)
-            {
+                && !exported_tables.iter().any(|&(_, et)| et == tbl);
+            let static_single_target = if targets_immutable {
                 match targets.as_slice() {
                     &[(slot, fi)] if fi >= n_imports_u32 => Some((slot, fi)),
                     _ => None,
@@ -4322,6 +4356,8 @@ fn admit_x64_module_for_target_inner(
                 min_slot,
                 span,
                 targets,
+                targets_immutable,
+                static_targets: Vec::new(),
                 static_single_target,
             });
             ci_canon.insert((tbl, csig), id);

@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 50;
+const FORMAT_VERSION: u32 = 51;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -978,8 +978,14 @@ pub fn compute_abi_hash(
             }
         }
         hash_u32(&mut h, ci_lay.canon_sig);
+        h.update(&[u8::from(ci_sig.targets_immutable)]);
         hash_u32(&mut h, ci_sig.targets.len() as u32);
         for &(slot, fi) in &ci_sig.targets {
+            hash_u32(&mut h, slot);
+            hash_u32(&mut h, fi);
+        }
+        hash_u32(&mut h, ci_sig.static_targets.len() as u32);
+        for &(slot, fi) in &ci_sig.static_targets {
             hash_u32(&mut h, slot);
             hash_u32(&mut h, fi);
         }

@@ -498,9 +498,13 @@ fn aarch64_store_cdylib_gc_structs_arrays_casts_safepoints() {
             i32::from_le_bytes(img.rodata[ro_off + 8..ro_off + 12].try_into().unwrap());
         let slots_rel =
             i32::from_le_bytes(img.rodata[ro_off + 12..ro_off + 16].try_into().unwrap());
+        // Under `opt = true`, dead/non-escaping `struct.new`/`struct.new_default`/`array.new_fixed`
+        // allocations (including those tested only by `ref.test`/`ref.eq`) are scalar-replaced,
+        // leaving 3 live allocations (`any.convert_extern`, `array.new_data`, `array.new_elem`).
+        let min_safepoints = if opt { 3 } else { 4 };
         assert!(
-            num_entries >= 4,
-            "{label}: expected multiple GC allocation safepoints, got {num_entries}"
+            num_entries >= min_safepoints,
+            "{label}: expected at least {min_safepoints} GC allocation safepoints, got {num_entries}"
         );
         assert_eq!(entries_rel, 16);
         assert_eq!(slots_rel, 16 + (num_entries as i32) * 16);

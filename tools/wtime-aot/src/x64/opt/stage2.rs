@@ -6,8 +6,10 @@ use super::cfg::{
 };
 use super::gvn::{
     OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT,
-    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, run_dom_gvn_and_bce_with_scratch,
+    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
+    run_dom_gvn_and_bce_with_scratch,
 };
+use super::inline::devirtualize_direct_indirect_calls_in_func;
 use super::loop_control::{
     narrow_equality_filtered_loops, peel_boundary_clamped_loops, rotate_counted_loops,
     unroll_counted_loops_4x, unroll_small_constant_loops,
@@ -196,16 +198,13 @@ pub fn optimize_func_stage2_with_pgo(
             let pre_arr = lower_small_const_array_news(ir, module)?;
             let pre_sra =
                 scalar_replace_non_escaping_gc(ir, module, budget, &mut cfg, &mut scratch.opt_ir)?;
+            let pre_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
             let gvn = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
             let arr_fixed_changed = pre_arr || lower_small_const_array_news(ir, module)?;
-            let sra_changed = pre_sra
-                || scalar_replace_non_escaping_gc(
-                    ir,
-                    module,
-                    budget,
-                    &mut cfg,
-                    &mut scratch.opt_ir,
-                )?;
+            let post_sra =
+                scalar_replace_non_escaping_gc(ir, module, budget, &mut cfg, &mut scratch.opt_ir)?;
+            let post_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
+            let sra_changed = pre_sra || pre_devirt || post_sra || post_devirt;
             let op_flags = scratch.op_flags;
             if euclid_changed
                 || gvn.changed_ir
@@ -253,15 +252,22 @@ pub fn optimize_func_stage2_with_pgo(
             if ir.blocks.len() == 1 {
                 let _ = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
                 let _ = lower_small_const_array_news(ir, module)?;
-                let _ = scalar_replace_non_escaping_gc(
+                let d_sra = scalar_replace_non_escaping_gc(
                     ir,
                     module,
                     budget,
                     &mut cfg,
                     &mut scratch.opt_ir,
                 )?;
+                let d_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
                 let op_flags = scratch.op_flags;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                if d_sra || d_devirt {
+                    let gvn2 = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
+                    if gvn2.changed_ir {
+                        cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                    }
+                }
                 if pack_slp {
                     let packed = pack_slp_loads(ir, &mut cfg, op_flags, module, budget)?;
                     if packed {
@@ -303,10 +309,13 @@ pub fn optimize_func_stage2_with_pgo(
         let pre_arr = lower_small_const_array_news(ir, module)?;
         let pre_sra =
             scalar_replace_non_escaping_gc(ir, module, budget, &mut cfg, &mut scratch.opt_ir)?;
+        let pre_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
         let gvn = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
         let arr_fixed_changed = pre_arr || lower_small_const_array_news(ir, module)?;
-        let sra_changed = pre_sra
-            || scalar_replace_non_escaping_gc(ir, module, budget, &mut cfg, &mut scratch.opt_ir)?;
+        let post_sra =
+            scalar_replace_non_escaping_gc(ir, module, budget, &mut cfg, &mut scratch.opt_ir)?;
+        let post_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
+        let sra_changed = pre_sra || pre_devirt || post_sra || post_devirt;
         let mut op_flags = scratch.op_flags;
         let split_sc = split_short_circuit_branches(ir);
         if split_sc {
@@ -428,7 +437,30 @@ pub fn optimize_func_stage2_with_pgo(
                 cfg.prune_nonempty_params(ir, budget)?;
                 let gvn = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
-                if gvn.changed_ir {
+                let mut u_mut = gvn.changed_ir;
+                if ir.uses_gc {
+                    let u_sra = scalar_replace_non_escaping_gc(
+                        ir,
+                        module,
+                        budget,
+                        &mut cfg,
+                        &mut scratch.opt_ir,
+                    )?;
+                    let u_devirt = devirtualize_direct_indirect_calls_in_func(ir, module)? > 0;
+                    if u_sra || u_devirt {
+                        cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                        let gvn_u =
+                            run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
+                        if gvn_u.changed_ir {
+                            cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                        }
+                        u_mut = true;
+                    }
+                } else if devirtualize_direct_indirect_calls_in_func(ir, module)? > 0 {
+                    cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                    u_mut = true;
+                }
+                if u_mut {
                     cfg.prune(ir, budget)?;
                     cfg.prune_nonempty_params(ir, budget)?;
                 }
@@ -850,7 +882,6 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
         ty: u32,
         init_fields: Option<ValRange>,
         escaped: bool,
-        has_get: bool,
         has_set: bool,
         has_cross_block_use: bool,
     }
@@ -870,7 +901,6 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
                             ty,
                             init_fields: Some(fields),
                             escaped: false,
-                            has_get: false,
                             has_set: false,
                             has_cross_block_use: false,
                         },
@@ -884,7 +914,6 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
                             ty,
                             init_fields: None,
                             escaped: false,
-                            has_get: false,
                             has_set: false,
                             has_cross_block_use: false,
                         },
@@ -902,11 +931,10 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
         for inst in &bb.insts {
             match inst.op {
                 Op::StructGet { obj, .. } => {
-                    if let Some(c) = cands.get_mut(&obj) {
-                        c.has_get = true;
-                        if bi != c.def_bb {
-                            c.has_cross_block_use = true;
-                        }
+                    if let Some(c) = cands.get_mut(&obj)
+                        && bi != c.def_bb
+                    {
+                        c.has_cross_block_use = true;
                     }
                 }
                 Op::StructSet { obj, val, .. } => {
@@ -921,7 +949,7 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
                         vc.escaped = true;
                     }
                 }
-                Op::I64Eqz(_) => {}
+                Op::I64Eqz(_) | Op::RefTest { .. } | Op::RefEq(_, _) => {}
                 _ => {
                     inst.op.for_each_use(&ir.val_pool, |u| {
                         if let Some(c) = cands.get_mut(&u) {
@@ -938,7 +966,7 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
         });
     }
 
-    cands.retain(|_, c| c.has_get && !c.escaped && !(c.has_set && c.has_cross_block_use));
+    cands.retain(|_, c| !c.escaped && !(c.has_set && c.has_cross_block_use));
     if cands.is_empty() {
         return false;
     }
@@ -1058,6 +1086,18 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
                     changed = true;
                     new_insts.push(inst);
                 }
+                Op::RefTest { val, heap, .. } if cur_fields.contains_key(&val) => {
+                    let cid = module.type_canon[cands[&val].ty as usize];
+                    let matched = eval_gc_concrete_ref_test(module, cid, heap);
+                    inst.op = Op::ConstI32(i32::from(matched));
+                    changed = true;
+                    new_insts.push(inst);
+                }
+                Op::RefEq(a, b) if cur_fields.contains_key(&a) || cur_fields.contains_key(&b) => {
+                    inst.op = Op::ConstI32(i32::from(a == b));
+                    changed = true;
+                    new_insts.push(inst);
+                }
                 _ => new_insts.push(inst),
             }
         }
@@ -1068,8 +1108,9 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
 
 /// Scalar Replacement of Aggregates (SRA) for strictly non-escaping constant-indexed
 /// `Op::ArrayNewFixed` allocations (`len <= 8`): replaces in-bounds constant `ArrayGet` /
-/// `ArrayLen` / `ArraySet` / `ref.is_null` uses with SSA values and removes the heap allocation.
-fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
+/// `ArrayLen` / `ArraySet` / `ref.is_null` / `ref.test` / `ref.eq` uses with SSA values and
+/// removes the heap allocation.
+fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc, module: &X64Module) -> bool {
     if !ir.uses_gc {
         return false;
     }
@@ -1078,9 +1119,9 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
 
     struct ArrayCand {
         def_bb: usize,
+        ty: u32,
         elems: ValRange,
         escaped: bool,
-        has_read: bool,
         has_set: bool,
         has_cross_block_use: bool,
     }
@@ -1094,7 +1135,7 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
                 Op::ConstI32(c) => {
                     const_i32.insert(r, c);
                 }
-                Op::ArrayNewFixed { elems, .. }
+                Op::ArrayNewFixed { ty, elems }
                     if (elems.len as usize) <= MAX_ARRAY_SRA_LEN
                         && cands.len() < MAX_SRA_CANDIDATES =>
                 {
@@ -1102,9 +1143,9 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
                         r,
                         ArrayCand {
                             def_bb: bi,
+                            ty,
                             elems,
                             escaped: false,
-                            has_read: false,
                             has_set: false,
                             has_cross_block_use: false,
                         },
@@ -1122,11 +1163,10 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
         for inst in &bb.insts {
             match inst.op {
                 Op::ArrayLen(arr) => {
-                    if let Some(c) = cands.get_mut(&arr) {
-                        c.has_read = true;
-                        if bi != c.def_bb {
-                            c.has_cross_block_use = true;
-                        }
+                    if let Some(c) = cands.get_mut(&arr)
+                        && bi != c.def_bb
+                    {
+                        c.has_cross_block_use = true;
                     }
                 }
                 Op::ArrayGet { arr, idx, .. } => {
@@ -1136,11 +1176,8 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
                             .is_some_and(|&k| k >= 0 && (k as usize) < c.elems.len as usize);
                         if !valid_idx {
                             c.escaped = true;
-                        } else {
-                            c.has_read = true;
-                            if bi != c.def_bb {
-                                c.has_cross_block_use = true;
-                            }
+                        } else if bi != c.def_bb {
+                            c.has_cross_block_use = true;
                         }
                     }
                     if let Some(ic) = cands.get_mut(&idx) {
@@ -1165,7 +1202,7 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
                         vc.escaped = true;
                     }
                 }
-                Op::I64Eqz(_) => {}
+                Op::I64Eqz(_) | Op::RefTest { .. } | Op::RefEq(_, _) => {}
                 _ => {
                     inst.op.for_each_use(&ir.val_pool, |u| {
                         if let Some(c) = cands.get_mut(&u) {
@@ -1182,7 +1219,7 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
         });
     }
 
-    cands.retain(|_, c| c.has_read && !c.escaped && !(c.has_set && c.has_cross_block_use));
+    cands.retain(|_, c| !c.escaped && !(c.has_set && c.has_cross_block_use));
     if cands.is_empty() {
         return false;
     }
@@ -1245,6 +1282,18 @@ fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
                     changed = true;
                     new_insts.push(inst);
                 }
+                Op::RefTest { val, heap, .. } if cur_elems.contains_key(&val) => {
+                    let cid = module.type_canon[cands[&val].ty as usize];
+                    let matched = eval_gc_concrete_ref_test(module, cid, heap);
+                    inst.op = Op::ConstI32(i32::from(matched));
+                    changed = true;
+                    new_insts.push(inst);
+                }
+                Op::RefEq(a, b) if cur_elems.contains_key(&a) || cur_elems.contains_key(&b) => {
+                    inst.op = Op::ConstI32(i32::from(a == b));
+                    changed = true;
+                    new_insts.push(inst);
+                }
                 _ => new_insts.push(inst),
             }
         }
@@ -1293,8 +1342,9 @@ fn propagate_trivial_copies(ir: &mut IrFunc) {
 }
 
 /// Runs non-escaping `ArrayNewFixed` and `StructNew`/`StructNewDefault` scalar replacement
-/// (single-block AND acyclic multi-block with SSA field phis) plus partial-escape allocation
-/// sinking into cold escaping branches, up to two rounds so nested allocations collapse cleanly.
+/// (single-block AND general cyclic/acyclic multi-block with SSA field phis) plus partial-escape
+/// allocation sinking into cold escaping branches, iterating up to 6 fixpoint rounds so deeply
+/// nested aggregates collapse cleanly.
 fn scalar_replace_non_escaping_gc(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -1306,8 +1356,8 @@ fn scalar_replace_non_escaping_gc(
         return Ok(false);
     }
     let mut any = false;
-    for _ in 0..2 {
-        let a = scalar_replace_non_escaping_arrays(ir);
+    for _ in 0..6 {
+        let a = scalar_replace_non_escaping_arrays(ir, module);
         if a {
             any = true;
             propagate_trivial_copies(ir);
@@ -1460,6 +1510,40 @@ fn append_edge_arg(ir: &mut IrFunc, pred_bb: usize, target_bb: BlockId, val: Val
                 else_args,
             };
         }
+        Term::BrTable { table_idx, .. } => {
+            let ti = table_idx as usize;
+            let mut remapped: Vec<(ValRange, ValRange)> = Vec::new();
+            let unique_len = ir.br_tables[ti].unique_edges.len();
+            for ui in 0..unique_len {
+                let (b, r) = ir.br_tables[ti].unique_edges[ui];
+                if b == target_bb {
+                    let nr = if let Some(&(_, cached)) = remapped.iter().find(|&&(old, _)| old == r)
+                    {
+                        cached
+                    } else {
+                        let pushed = push_one(r, ir)?;
+                        remapped.push((r, pushed));
+                        pushed
+                    };
+                    ir.br_tables[ti].unique_edges[ui].1 = nr;
+                }
+            }
+            if !remapped.is_empty() {
+                let td = &mut ir.br_tables[ti];
+                for (b, r) in &mut td.targets {
+                    if *b == target_bb
+                        && let Some(&(_, nr)) = remapped.iter().find(|&&(old, _)| old == *r)
+                    {
+                        *r = nr;
+                    }
+                }
+                if td.default.0 == target_bb
+                    && let Some(&(_, nr)) = remapped.iter().find(|&&(old, _)| old == td.default.1)
+                {
+                    td.default.1 = nr;
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1477,11 +1561,11 @@ enum GcAllocKind {
     },
 }
 
-/// Multi-block acyclic Scalar Replacement of Aggregates (SRA) for strictly non-escaping
-/// `StructNew` / `StructNewDefault` / `ArrayNewFixed` allocations whose fields are read and/or
-/// mutated across acyclic multi-block control flow (such as `if`/`else` diamonds), promoting
-/// fields into SSA values with block-parameter phis at merge points and eliminating the GC
-/// allocation completely.
+/// Multi-block (acyclic and cyclic/loop-carried) Scalar Replacement of Aggregates (SRA) for
+/// strictly non-escaping `StructNew` / `StructNewDefault` / `ArrayNewFixed` allocations whose
+/// fields are read and/or mutated across multi-block control flow (diamonds, `br_table`s, and
+/// loops), promoting mutated fields into SSA block-parameter phis via 3-pass SSA construction
+/// and eliminating the GC allocation completely.
 fn scalar_replace_non_escaping_gc_multiblock(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -1491,6 +1575,7 @@ fn scalar_replace_non_escaping_gc_multiblock(
     const MAX_ARRAY_SRA_LEN: usize = 8;
     const MAX_FIELDS: usize = 32;
     const MAX_MB_CANDIDATES: usize = 64;
+    const MAX_MUT_PHIS_PER_CAND: usize = 128;
 
     // Ensure every block in `ir.blocks` is reachable so block-param edits cannot leave stale
     // unreachable predecessors with mismatched edge argument counts.
@@ -1504,7 +1589,7 @@ fn scalar_replace_non_escaping_gc_multiblock(
         def_bb: u32,
         kind: GcAllocKind,
         escaped: bool,
-        has_use: bool,
+        mutated_mask: u32,
         use_bbs: Vec<u32>,
     }
 
@@ -1530,7 +1615,7 @@ fn scalar_replace_non_escaping_gc_multiblock(
                                 init_fields: Some(fields),
                             },
                             escaped: false,
-                            has_use: false,
+                            mutated_mask: 0,
                             use_bbs: Vec::new(),
                         });
                     }
@@ -1549,7 +1634,7 @@ fn scalar_replace_non_escaping_gc_multiblock(
                                 init_fields: None,
                             },
                             escaped: false,
-                            has_use: false,
+                            mutated_mask: 0,
                             use_bbs: Vec::new(),
                         });
                     }
@@ -1564,7 +1649,7 @@ fn scalar_replace_non_escaping_gc_multiblock(
                         def_bb: bi as u32,
                         kind: GcAllocKind::Array { ty, elems },
                         escaped: false,
-                        has_use: false,
+                        mutated_mask: 0,
                         use_bbs: Vec::new(),
                     });
                 }
@@ -1577,7 +1662,6 @@ fn scalar_replace_non_escaping_gc_multiblock(
     }
 
     let mark_use = |c: &mut MbCand, bi: u32| {
-        c.has_use = true;
         if c.use_bbs.last() != Some(&bi) {
             c.use_bbs.push(bi);
         }
@@ -1596,9 +1680,15 @@ fn scalar_replace_non_escaping_gc_multiblock(
                         }
                     }
                 }
-                Op::StructSet { obj, val, .. } => {
+                Op::StructSet {
+                    field, obj, val, ..
+                } => {
                     if let Some(&ci) = cand_map.get(&obj) {
-                        if matches!(cands[ci].kind, GcAllocKind::Struct { .. }) && val != obj {
+                        if matches!(cands[ci].kind, GcAllocKind::Struct { .. })
+                            && val != obj
+                            && (field as usize) < MAX_FIELDS
+                        {
+                            cands[ci].mutated_mask |= 1u32 << field;
                             mark_use(&mut cands[ci], bu);
                         } else {
                             cands[ci].escaped = true;
@@ -1637,16 +1727,15 @@ fn scalar_replace_non_escaping_gc_multiblock(
                 }
                 Op::ArraySet { arr, idx, val, .. } => {
                     if let Some(&ci) = cand_map.get(&arr) {
-                        let ok = match cands[ci].kind {
-                            GcAllocKind::Array { elems, .. } => {
-                                val != arr
-                                    && const_i32.get(&idx).is_some_and(|&k| {
-                                        k >= 0 && (k as usize) < elems.len as usize
-                                    })
-                            }
-                            _ => false,
+                        let k_opt = match cands[ci].kind {
+                            GcAllocKind::Array { elems, .. } if val != arr => const_i32
+                                .get(&idx)
+                                .copied()
+                                .filter(|&k| k >= 0 && (k as usize) < elems.len as usize),
+                            _ => None,
                         };
-                        if ok {
+                        if let Some(k) = k_opt {
+                            cands[ci].mutated_mask |= 1u32 << (k as u32);
                             mark_use(&mut cands[ci], bu);
                         } else {
                             cands[ci].escaped = true;
@@ -1659,8 +1748,18 @@ fn scalar_replace_non_escaping_gc_multiblock(
                         cands[vi].escaped = true;
                     }
                 }
-                Op::I64Eqz(v) => {
+                Op::I64Eqz(v) | Op::RefTest { val: v, .. } => {
                     if let Some(&ci) = cand_map.get(&v) {
+                        mark_use(&mut cands[ci], bu);
+                    }
+                }
+                Op::RefEq(a, b) => {
+                    if let Some(&ci) = cand_map.get(&a) {
+                        mark_use(&mut cands[ci], bu);
+                    }
+                    if b != a
+                        && let Some(&ci) = cand_map.get(&b)
+                    {
                         mark_use(&mut cands[ci], bu);
                     }
                 }
@@ -1682,14 +1781,17 @@ fn scalar_replace_non_escaping_gc_multiblock(
 
     let mut changed = false;
     for cand in cands {
-        if cand.escaped || !cand.has_use {
+        if cand.escaped {
             continue;
         }
         let def_bb = cand.def_bb;
+        let mutated_mask = cand.mutated_mask;
 
-        // Collect all blocks dominated by `def_bb` on any path from `def_bb` to a use of `obj`,
-        // verifying that the region (excluding backedges to `def_bb` itself, which re-allocates)
-        // is strictly acyclic and every merge block's predecessors support edge-argument appends.
+        // Collect all blocks dominated by `def_bb` on any path from `def_bb` to a use of `obj`
+        // (supporting both acyclic diamonds and cyclic loops dominated by `def_bb`, while backedges
+        // to `def_bb` itself re-allocate a fresh object). When fields are mutated, verify every
+        // merge block's predecessors support edge-argument appends (`Jump`, `BranchIf`, `CmpBranch`,
+        // `BrTable`).
         let (active_rpo, preds_by_block) = {
             let dom = cfg.analysis(ir, budget)?;
             let mut active: HashSet<u32> = fx_set();
@@ -1727,21 +1829,6 @@ fn scalar_replace_non_escaping_gc_multiblock(
             if active.is_empty() {
                 continue;
             }
-            let mut acyclic = true;
-            'check: for &u in &active {
-                for &v in dom.succs(u) {
-                    if v != def_bb
-                        && active.contains(&v)
-                        && dom.rpo_pos[u as usize] >= dom.rpo_pos[v as usize]
-                    {
-                        acyclic = false;
-                        break 'check;
-                    }
-                }
-            }
-            if !acyclic {
-                continue;
-            }
             let mut ordered: Vec<u32> = dom
                 .rpo
                 .iter()
@@ -1764,11 +1851,14 @@ fn scalar_replace_non_escaping_gc_multiblock(
                         uniq_preds.push(p);
                     }
                 }
-                if uniq_preds.len() >= 2 {
+                if mutated_mask != 0 && uniq_preds.len() >= 2 {
                     for &p in &uniq_preds {
                         if !matches!(
                             ir.blocks[p as usize].term,
-                            Term::Jump { .. } | Term::BranchIf { .. } | Term::CmpBranch { .. }
+                            Term::Jump { .. }
+                                | Term::BranchIf { .. }
+                                | Term::CmpBranch { .. }
+                                | Term::BrTable { .. }
                         ) {
                             terminators_ok = false;
                             break;
@@ -1788,29 +1878,59 @@ fn scalar_replace_non_escaping_gc_multiblock(
         };
 
         // Determine per-field types & storage kinds, and validate value/pool headroom up front.
-        let field_storages: Vec<crate::x64::module::GcStorageKind> = match cand.kind {
-            GcAllocKind::Struct { ty, .. } => match module.gc_type(ty).composite {
-                crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } => {
-                    fields.iter().map(|f| f.storage).collect()
-                }
-                _ => continue,
-            },
-            GcAllocKind::Array { ty, elems } => match module.gc_type(ty).composite {
-                crate::x64::module::GcCompositeInfo::Array { elem, .. } => {
-                    vec![elem; elems.len as usize]
-                }
-                _ => continue,
-            },
-        };
+        let (cand_ty, field_storages): (u32, Vec<crate::x64::module::GcStorageKind>) =
+            match cand.kind {
+                GcAllocKind::Struct { ty, .. } => match module.gc_type(ty).composite {
+                    crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } => {
+                        (ty, fields.iter().map(|f| f.storage).collect())
+                    }
+                    _ => continue,
+                },
+                GcAllocKind::Array { ty, elems } => match module.gc_type(ty).composite {
+                    crate::x64::module::GcCompositeInfo::Array { elem, .. } => {
+                        (ty, vec![elem; elems.len as usize])
+                    }
+                    _ => continue,
+                },
+            };
         let n_fields = field_storages.len();
+        let mut_fields = mutated_mask.count_ones() as usize;
         let merge_blocks = preds_by_block.iter().filter(|ps| ps.len() >= 2).count();
-        let merge_edges: usize = preds_by_block
-            .iter()
-            .filter(|ps| ps.len() >= 2)
-            .map(|ps| ps.len() * 2)
-            .sum();
-        let max_new_vals = n_fields.saturating_mul(merge_blocks.saturating_add(1));
-        let max_new_pool = n_fields.saturating_mul(merge_edges.saturating_mul(8).max(16));
+        if mut_fields.saturating_mul(merge_blocks) > MAX_MUT_PHIS_PER_CAND {
+            continue;
+        }
+        let mut max_new_pool: usize = 0;
+        if mut_fields > 0 {
+            for (i, ps) in preds_by_block.iter().enumerate() {
+                if ps.len() < 2 {
+                    continue;
+                }
+                let b = active_rpo[i];
+                let max_arity = ir.blocks[b as usize]
+                    .params
+                    .len()
+                    .saturating_add(mut_fields);
+                for &p in ps {
+                    let edge_mult = match ir.blocks[p as usize].term {
+                        Term::BrTable { table_idx, .. } => ir.br_tables[table_idx as usize]
+                            .unique_edges
+                            .iter()
+                            .filter(|&&(t, _)| t.0 == b)
+                            .count()
+                            .max(1),
+                        _ => 2,
+                    };
+                    max_new_pool = max_new_pool.saturating_add(
+                        mut_fields
+                            .saturating_mul(edge_mult)
+                            .saturating_mul(max_arity.max(1)),
+                    );
+                }
+            }
+        }
+        let max_new_vals = mut_fields
+            .saturating_mul(merge_blocks)
+            .saturating_add(n_fields);
         if ir.val_tys.len().saturating_add(max_new_vals) > MAX_IR_VALS_PER_FN
             || ir.val_pool.len().saturating_add(max_new_pool) > MAX_VAL_POOL_PER_FN
         {
@@ -1847,20 +1967,19 @@ fn scalar_replace_non_escaping_gc_multiblock(
         }
 
         let obj = cand.obj;
-        let mut exit_state: HashMap<u32, Vec<Val>> = fx_map_cap(active_rpo.len());
+        let obj_cid = module.type_canon[cand_ty as usize];
 
-        for (idx_in_rpo, &b) in active_rpo.iter().enumerate() {
-            let mut cur: Vec<Val> = if b == def_bb {
-                init_vals.clone()
-            } else {
-                let preds = &preds_by_block[idx_in_rpo];
-                let mut in_state = Vec::with_capacity(n_fields);
-                for f in 0..n_fields {
-                    let first = exit_state[&preds[0]][f];
-                    let all_same = preds.iter().skip(1).all(|p| exit_state[p][f] == first);
-                    if all_same {
-                        in_state.push(first);
-                    } else {
+        // Pass 1: Pre-allocate block-parameter phis at every merge block (`preds.len() >= 2`) for
+        // mutated fields only. Immutable fields reuse `init_vals[f]` everywhere with zero phis.
+        let mut merge_entry: Vec<Option<Vec<Val>>> = vec![None; active_rpo.len()];
+        if mutated_mask != 0 {
+            for (idx_in_rpo, &b) in active_rpo.iter().enumerate() {
+                if preds_by_block[idx_in_rpo].len() < 2 {
+                    continue;
+                }
+                let mut entry = init_vals.clone();
+                for (f, slot) in entry.iter_mut().enumerate() {
+                    if (mutated_mask & (1u32 << f)) != 0 {
                         let f_ty = gc_storage_ty(field_storages[f]);
                         let rk = X64Module::storage_ref_kind(field_storages[f]);
                         let phi_v = ir.push_val(f_ty);
@@ -1868,14 +1987,28 @@ fn scalar_replace_non_escaping_gc_multiblock(
                             ir.val_ref_kinds[phi_v.0 as usize] = rk;
                         }
                         ir.blocks[b as usize].params.push(phi_v);
-                        for &p in preds {
-                            let incoming = exit_state[&p][f];
-                            append_edge_arg(ir, p as usize, BlockId(b), incoming)?;
-                        }
-                        in_state.push(phi_v);
+                        *slot = phi_v;
                     }
                 }
-                in_state
+                merge_entry[idx_in_rpo] = Some(entry);
+            }
+        }
+
+        // Pass 2: Walk `active_rpo` in RPO order, rewriting all candidate operations and recording
+        // each block's exit field state. Single-predecessor blocks are strictly dominated by their
+        // sole predecessor so `exit_state[&preds[0]]` is always populated; merge blocks read the
+        // Pass-1 pre-allocated phis (and `init_vals` for immutable fields).
+        let mut exit_state: HashMap<u32, Vec<Val>> = fx_map_cap(active_rpo.len());
+        for (idx_in_rpo, &b) in active_rpo.iter().enumerate() {
+            let mut cur: Vec<Val> = if b == def_bb {
+                init_vals.clone()
+            } else if let Some(ref entry) = merge_entry[idx_in_rpo] {
+                entry.clone()
+            } else if preds_by_block[idx_in_rpo].len() == 1 {
+                exit_state[&preds_by_block[idx_in_rpo][0]].clone()
+            } else {
+                // Merge block with `mutated_mask == 0`: every field retains `init_vals`.
+                init_vals.clone()
             };
 
             let old_insts = std::mem::take(&mut ir.blocks[b as usize].insts);
@@ -1933,11 +2066,43 @@ fn scalar_replace_non_escaping_gc_multiblock(
                         inst.op = Op::ConstI32(0);
                         new_insts.push(inst);
                     }
+                    Op::RefTest { val, heap, .. } if val == obj => {
+                        let matched = eval_gc_concrete_ref_test(module, obj_cid, heap);
+                        inst.op = Op::ConstI32(i32::from(matched));
+                        new_insts.push(inst);
+                    }
+                    Op::RefEq(a, b) if a == obj || b == obj => {
+                        inst.op = Op::ConstI32(i32::from(a == b));
+                        new_insts.push(inst);
+                    }
                     _ => new_insts.push(inst),
                 }
             }
             ir.blocks[b as usize].insts = new_insts;
             exit_state.insert(b, cur);
+        }
+
+        // Pass 3: Wire outgoing edge arguments from every predecessor (including loop backedges)
+        // into the Pass-1 merge-block phis in exact mutated-field order.
+        if mutated_mask != 0 {
+            for (idx_in_rpo, &b) in active_rpo.iter().enumerate() {
+                if merge_entry[idx_in_rpo].is_none() {
+                    continue;
+                }
+                let preds = &preds_by_block[idx_in_rpo];
+                let mut mask = mutated_mask;
+                while mask != 0 {
+                    let f = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if f >= n_fields {
+                        break;
+                    }
+                    for &p in preds {
+                        let incoming = exit_state[&p][f];
+                        append_edge_arg(ir, p as usize, BlockId(b), incoming)?;
+                    }
+                }
+            }
         }
         changed = true;
     }

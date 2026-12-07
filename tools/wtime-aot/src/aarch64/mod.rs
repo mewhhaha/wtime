@@ -1147,6 +1147,15 @@ fn try_compile_a64_incremental(
                     &mut scratch,
                 )
                 .map_err(X64CompileError::Failed)?;
+                let orig_dc = own_effects[bi].direct_callees.len();
+                opt::append_post_stage2_direct_callees(&ir, &mut own_effects[bi].direct_callees);
+                if own_effects[bi].direct_callees.len() > orig_dc {
+                    new_callee_eff_hashes[bi] = hash_a64_callee_deps(
+                        &own_effects[bi].direct_callees,
+                        &effects,
+                        ctx_switch_flags.as_deref(),
+                    );
+                }
                 if opts.verify {
                     verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
                 }
@@ -1168,13 +1177,14 @@ fn try_compile_a64_incremental(
                     .cmp(&b_ir.val_tys.len())
                     .then_with(|| Reverse(*a_bi).cmp(&Reverse(*b_bi)))
             });
+            type A64WorkerBatch = Vec<(usize, A64Asm, Vec<u32>)>;
             let work_queue: Mutex<Vec<(usize, IrFunc)>> = Mutex::new(queue_vec);
-            let worker_asms: Mutex<Vec<Vec<(usize, A64Asm)>>> =
-                Mutex::new(Vec::with_capacity(workers));
+            let worker_asms: Mutex<Vec<A64WorkerBatch>> = Mutex::new(Vec::with_capacity(workers));
             let failed = AtomicBool::new(false);
             let first_err: Mutex<Option<(usize, X64CompileError)>> = Mutex::new(None);
+            let own_effs_ref = own_effects.as_slice();
             let run_w = || {
-                let mut local_out: Vec<(usize, A64Asm)> = Vec::new();
+                let mut local_out: Vec<(usize, A64Asm, Vec<u32>)> = Vec::new();
                 let mut local_batch: Vec<(usize, IrFunc)> = Vec::with_capacity(16);
                 let mut scratch = Stage2Scratch::default();
                 let mut ra_scratch = A64RegAllocScratch::default();
@@ -1199,7 +1209,7 @@ fn try_compile_a64_incremental(
                         if failed.load(Ordering::Acquire) {
                             break 'outer;
                         }
-                        let res = (|| -> Result<A64Asm, X64CompileError> {
+                        let res = (|| -> Result<(A64Asm, Vec<u32>), X64CompileError> {
                             optimize_func_stage2_with_fuel(
                                 &mut ir,
                                 module,
@@ -1211,6 +1221,10 @@ fn try_compile_a64_incremental(
                                 &mut scratch,
                             )
                             .map_err(X64CompileError::Failed)?;
+                            let mut extra_dc = Vec::new();
+                            let existing = &own_effs_ref[bi].direct_callees;
+                            opt::append_post_stage2_direct_callees(&ir, &mut extra_dc);
+                            extra_dc.retain(|f| existing.binary_search(f).is_err());
                             if opts.verify {
                                 verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
                             }
@@ -1221,17 +1235,18 @@ fn try_compile_a64_incremental(
                                 &mut ra_scratch,
                             )
                             .map_err(X64CompileError::AdmissionRejected)?;
-                            lower_ir_to_aarch64_with_budget(
+                            let fa = lower_ir_to_aarch64_with_budget(
                                 &ir,
                                 &alloc,
                                 layout,
                                 module,
                                 Some(budget),
                             )
-                            .map_err(X64CompileError::AdmissionRejected)
+                            .map_err(X64CompileError::AdmissionRejected)?;
+                            Ok((fa, extra_dc))
                         })();
                         match res {
-                            Ok(fa) => local_out.push((bi, fa)),
+                            Ok((fa, extra_dc)) => local_out.push((bi, fa, extra_dc)),
                             Err(err) => {
                                 failed.store(true, Ordering::Release);
                                 let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
@@ -1258,7 +1273,17 @@ fn try_compile_a64_incremental(
                 return Err(err);
             }
             for batch in worker_asms.into_inner().unwrap_or_else(|g| g.into_inner()) {
-                for (bi, fa) in batch {
+                for (bi, fa, extra_dc) in batch {
+                    if !extra_dc.is_empty() {
+                        own_effects[bi].direct_callees.extend(extra_dc);
+                        crate::x64::sort::sort_u32(&mut own_effects[bi].direct_callees);
+                        own_effects[bi].direct_callees.dedup();
+                        new_callee_eff_hashes[bi] = hash_a64_callee_deps(
+                            &own_effects[bi].direct_callees,
+                            &effects,
+                            ctx_switch_flags.as_deref(),
+                        );
+                    }
                     dirty_asms[bi] = Some(fa);
                 }
             }
@@ -2301,7 +2326,7 @@ fn compile_wasm_to_aarch64_detailed(
             }
         }
 
-        let (effects, own_effs_save) = if opts.optimize && n_defs > 0 {
+        let (effects, mut own_effs_save) = if opts.optimize && n_defs > 0 {
             if layout.pgo_gen.is_some() {
                 // Keep exact un-inlined call-entry counts during `--pgo-gen`.
             } else {
@@ -2619,6 +2644,12 @@ fn compile_wasm_to_aarch64_detailed(
                         &mut scratch,
                     )
                     .map_err(X64CompileError::Failed)?;
+                    if let Some(ref mut own_effs) = own_effs_save {
+                        opt::append_post_stage2_direct_callees(
+                            &ir,
+                            &mut own_effs[di].direct_callees,
+                        );
+                    }
                 }
                 if opts.verify {
                     verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
@@ -2644,14 +2675,16 @@ fn compile_wasm_to_aarch64_detailed(
                     .cmp(&b_ir.val_tys.len())
                     .then_with(|| Reverse(*a_di).cmp(&Reverse(*b_di)))
             });
+            type A64WorkerBatch = Vec<(usize, A64Asm, Vec<u32>)>;
             let work_queue: Mutex<Vec<(usize, IrFunc)>> = Mutex::new(queue_vec);
-            let worker_asms: Mutex<Vec<Vec<(usize, A64Asm)>>> =
-                Mutex::new(Vec::with_capacity(n_workers));
+            let worker_asms: Mutex<Vec<A64WorkerBatch>> = Mutex::new(Vec::with_capacity(n_workers));
             let failed = AtomicBool::new(false);
             let first_err: Mutex<Option<(usize, X64CompileError)>> = Mutex::new(None);
             let eff_ref = effects.as_ref();
+            let own_effs_ref = own_effs_save.as_deref();
+            let capture_post_dc = inc_enabled && tracking_ok && own_effs_ref.is_some();
             let run_compile = || {
-                let mut local_out: Vec<(usize, A64Asm)> = Vec::new();
+                let mut local_out: Vec<(usize, A64Asm, Vec<u32>)> = Vec::new();
                 let mut local_batch: Vec<(usize, IrFunc)> = Vec::with_capacity(16);
                 let mut scratch = Stage2Scratch::default();
                 let mut ra_scratch = A64RegAllocScratch::default();
@@ -2676,7 +2709,8 @@ fn compile_wasm_to_aarch64_detailed(
                         if failed.load(Ordering::Acquire) {
                             break 'outer;
                         }
-                        let res = (|| -> Result<A64Asm, X64CompileError> {
+                        let res = (|| -> Result<(A64Asm, Vec<u32>), X64CompileError> {
+                            let mut extra_dc = Vec::new();
                             if layout.pgo_gen.is_none()
                                 && let Some(eff) = eff_ref
                             {
@@ -2693,6 +2727,11 @@ fn compile_wasm_to_aarch64_detailed(
                                     &mut scratch,
                                 )
                                 .map_err(X64CompileError::Failed)?;
+                                if capture_post_dc && let Some(own_effs) = own_effs_ref {
+                                    let existing = &own_effs[di].direct_callees;
+                                    opt::append_post_stage2_direct_callees(&ir, &mut extra_dc);
+                                    extra_dc.retain(|f| existing.binary_search(f).is_err());
+                                }
                             }
                             if opts.verify {
                                 verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
@@ -2705,10 +2744,10 @@ fn compile_wasm_to_aarch64_detailed(
                                 &mut ra_scratch,
                             )
                             .map_err(X64CompileError::AdmissionRejected)?;
-                            lower_function(&ir, &alloc)
+                            Ok((lower_function(&ir, &alloc)?, extra_dc))
                         })();
                         match res {
-                            Ok(fa) => local_out.push((di, fa)),
+                            Ok((fa, extra_dc)) => local_out.push((di, fa, extra_dc)),
                             Err(err) => {
                                 failed.store(true, Ordering::Release);
                                 let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
@@ -2736,7 +2775,14 @@ fn compile_wasm_to_aarch64_detailed(
             }
             let mut asm_slots: Vec<Option<A64Asm>> = (0..n_defs).map(|_| None).collect();
             for batch in worker_asms.into_inner().unwrap_or_else(|g| g.into_inner()) {
-                for (di, fa) in batch {
+                for (di, fa, extra_dc) in batch {
+                    if !extra_dc.is_empty()
+                        && let Some(ref mut own_effs) = own_effs_save
+                    {
+                        own_effs[di].direct_callees.extend(extra_dc);
+                        crate::x64::sort::sort_u32(&mut own_effs[di].direct_callees);
+                        own_effs[di].direct_callees.dedup();
+                    }
                     asm_slots[di] = Some(fa);
                 }
             }

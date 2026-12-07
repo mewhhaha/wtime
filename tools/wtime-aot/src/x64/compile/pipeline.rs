@@ -1321,6 +1321,11 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 o.ok_or_else(|| X64CompileError::Failed(format!("x64: missing opt IR {bi}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if !own_effects_vec.is_empty() {
+            for (bi, own_eff) in own_effects_vec.iter_mut().enumerate() {
+                opt::append_post_stage2_direct_callees(&irs[bi], &mut own_eff.direct_callees);
+            }
+        }
         let allocs: Vec<AllocResult> = alloc_slots
             .into_iter()
             .enumerate()

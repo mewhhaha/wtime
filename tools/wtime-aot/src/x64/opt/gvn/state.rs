@@ -76,6 +76,7 @@ pub(super) enum GvnKey {
     ImmStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val),
     MutStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val, u64, u32),
     RefGetDesc(Val, u32),
+    FuncRef(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,6 +280,39 @@ fn gc_heap_disjoint(
     }
 }
 
+pub(in crate::x64::opt) fn eval_gc_concrete_ref_test(
+    module: &X64Module,
+    cid: u32,
+    req_heap: crate::x64::ir::GcHeapTarget,
+) -> bool {
+    use crate::x64::ir::GcHeapTarget;
+    use crate::x64::module::GcCompositeInfo;
+    match req_heap {
+        GcHeapTarget::Any | GcHeapTarget::Eq => true,
+        GcHeapTarget::None | GcHeapTarget::I31 => false,
+        GcHeapTarget::Struct => matches!(
+            module.gc_canon_types[cid as usize].composite,
+            GcCompositeInfo::Struct { .. }
+        ),
+        GcHeapTarget::Array => matches!(
+            module.gc_canon_types[cid as usize].composite,
+            GcCompositeInfo::Array { .. }
+        ),
+        GcHeapTarget::Concrete {
+            canon_id: target_cid,
+            exact: target_exact,
+            ..
+        } => {
+            if target_exact {
+                cid == target_cid
+            } else {
+                gc_canon_is_subtype_of(module, cid, target_cid)
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn canonical_gvn_key(op: Op) -> Option<GvnKey> {
     let comm_int = |bop: IntBinOp, a: Val, b: Val| -> (Val, Val) {
         if matches!(
@@ -401,6 +435,7 @@ pub(super) fn canonical_gvn_key(op: Op) -> Option<GvnKey> {
         Op::I31GetS(a) => GvnKey::I31GetS(a),
         Op::I31GetU(a) => GvnKey::I31GetU(a),
         Op::ArrayLen(a) => GvnKey::ArrayLen(a),
+        Op::FuncRef(f) => GvnKey::FuncRef(f),
         _ => return None,
     })
 }
@@ -738,7 +773,6 @@ impl<'a> GvnState<'a> {
         req_heap: crate::x64::ir::GcHeapTarget,
     ) -> Option<bool> {
         use crate::x64::ir::GcHeapTarget;
-        use crate::x64::module::GcCompositeInfo;
         let known_nn = self.non_zero[val.0 as usize];
         if let Some(exact) = self.gc_exact_types[val.0 as usize] {
             return Some(match exact {
@@ -749,30 +783,7 @@ impl<'a> GvnState<'a> {
                         GcHeapTarget::Any | GcHeapTarget::Eq | GcHeapTarget::I31
                     )
                 }
-                GcExactType::Concrete(cid) => match req_heap {
-                    GcHeapTarget::Any | GcHeapTarget::Eq => true,
-                    GcHeapTarget::None | GcHeapTarget::I31 => false,
-                    GcHeapTarget::Struct => matches!(
-                        self.module.gc_canon_types[cid as usize].composite,
-                        GcCompositeInfo::Struct { .. }
-                    ),
-                    GcHeapTarget::Array => matches!(
-                        self.module.gc_canon_types[cid as usize].composite,
-                        GcCompositeInfo::Array { .. }
-                    ),
-                    GcHeapTarget::Concrete {
-                        canon_id: target_cid,
-                        exact: target_exact,
-                        ..
-                    } => {
-                        if target_exact {
-                            cid == target_cid
-                        } else {
-                            gc_canon_is_subtype_of(self.module, cid, target_cid)
-                        }
-                    }
-                    _ => false,
-                },
+                GcExactType::Concrete(cid) => eval_gc_concrete_ref_test(self.module, cid, req_heap),
             });
         }
         if known_nn

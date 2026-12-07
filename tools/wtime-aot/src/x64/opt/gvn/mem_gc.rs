@@ -1229,6 +1229,11 @@ pub(super) fn process_mem_gc_inst(
                 *ir_mutated = true;
             }
         }
+        Op::FuncRef(_) => {
+            if let Some(res) = inst.res {
+                st.mark_non_zero(res);
+            }
+        }
         Op::MemGrow(_) | Op::MemGrowIdx { .. } => {
             st.clear_mem_facts();
             if st.module.fixed32.is_none() || !st.module.extra_memories.is_empty() {

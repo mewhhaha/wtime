@@ -387,3 +387,181 @@ fn oracle_x64_midend_multiblock_gc_pea_and_sinking_parity() {
     ];
     assert_oracle_matrix("midend_gc_pea_and_sinking", &wasm, &calls, &[], &[]);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_loop_gc_sroa_br_table_and_call_ref_devirt_parity() {
+    // Verifies native x64 execution parity against the Wasm interpreter oracle for:
+    //   - loop-carried mutable struct with packed i8 field + ref.test + ref.eq (self & other)
+    //   - br_table merge over mutable struct
+    //   - dead/write-only struct elimination
+    //   - closure struct + call_ref + return_call_ref + constant-index call_indirect devirt
+    //   - null call_ref trap preservation
+    //   - cold vs warm incremental `.so` byte-exact parity when editing a devirtualized callee
+    let build_module = |callee_touches_mem: bool| -> Vec<u8> {
+        let mut tsec = Vec::new();
+        leb_u32(&mut tsec, 4);
+        tsec.extend_from_slice(&[0x5f, 2, 0x7f, 1, 0x78, 1]); // type 0: struct (mut i32, mut i8)
+        tsec.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]); // type 1: (i32, i32) -> i32
+        tsec.extend_from_slice(&[0x5f, 2, 0x64, 1, 0, 0x7f, 0]); // type 2: closure (ref 1, i32)
+        tsec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // type 3: (i32) -> i32
+
+        let tbl_sec = section(4, &[1, 0x70, 0x00, 2]);
+        let mem_sec = section(5, &[1, 0x00, 1]);
+        let elem_sec = section(9, &[1, 0x00, 0x41, 0, 0x0b, 2, 0, 1]);
+
+        // f0: (a, b) -> a + b (optionally writes mem[0] so its MemoryEffects change between v1/v2!)
+        let b0 = if callee_touches_mem {
+            enc_body(&[], &[0x41, 0, 0x20, 0, 0x36, 2, 0, 0x20, 0, 0x20, 1, 0x6a])
+        } else {
+            enc_body(&[], &[0x20, 0, 0x20, 1, 0x6a])
+        };
+        // f1: (a, b) -> a * b + 3
+        let b1 = enc_body(&[], &[0x20, 0, 0x20, 1, 0x6c, 0x41, 3, 0x6a]);
+
+        // f2 (loop_sroa): n -> loop updating s.0 (i32) and s.1 (packed i8!) + ref.test + ref.eq
+        let mut b2_raw = vec![2, 2, 0x63, 0, 1, 0x7f]; // local 1: s, local 2: other, local 3: i
+        b2_raw.extend_from_slice(&[
+            0x41, 0, 0x41, 0, 0xfb, 0x00, 0, 0x21, 1, // s = struct.new 0 (0, 0)
+            0x41, 1, 0x41, 2, 0xfb, 0x00, 0, 0x21, 2, // other = struct.new 0 (1, 2)
+            0x41, 0, 0x21, 3, // i = 0
+            0x03, 0x40, // loop
+            0x20, 1, 0x20, 1, 0xfb, 0x02, 0, 0, 0x20, 3, 0x6a, 0xfb, 0x05, 0, 0, // s.0 += i
+            0x20, 1, 0x20, 1, 0xfb, 0x03, 0, 1, 0x41, 17, 0x6a, 0xfb, 0x05, 0, 1, // s.1 += 17
+            0x20, 3, 0x41, 1, 0x6a, 0x22, 3, 0x20, 0, 0x48, 0x0d, 0,    // br_if 0 (++i <s n)
+            0x0b, // end loop
+            0x20, 1, 0xfb, 0x02, 0, 0, // s.0
+            0x20, 1, 0xfb, 0x03, 0, 1, // struct.get_s s.1 (tests signed i8 wrap!)
+            0x6a, 0x20, 1, 0xfb, 0x14, 0, // ref.test (ref 0) s -> 1
+            0x6a, 0x20, 1, 0x20, 1, 0xd3, // ref.eq(s, s) -> 1
+            0x6a, 0x20, 1, 0x20, 2, 0xd3, // ref.eq(s, other) -> 0
+            0x6b, 0x20, 2, 0xfb, 0x02, 0, 0, // other.0 -> 1
+            0x6a, 0x0b,
+        ]);
+        let mut b2 = Vec::new();
+        leb_u32(&mut b2, b2_raw.len() as u32);
+        b2.extend_from_slice(&b2_raw);
+
+        // f3 (br_table_sroa): mutates s.0 across a 3-way br_table + default, returns s.0 * 10 + s.1
+        let mut b3_raw = vec![1, 1, 0x63, 0];
+        b3_raw.extend_from_slice(&[
+            0x41, 1, 0x41, 5, 0xfb, 0x00, 0, 0x21, 1, // s = struct.new 0 (1, 5)
+            0x02, 0x40, // block $done
+            0x02, 0x40, // block $c2
+            0x02, 0x40, // block $c1
+            0x02, 0x40, // block $c0
+            0x20, 0, 0x0e, 3, 0, 1, 2, 2,    // br_table 0 1 2 (default 2)
+            0x0b, // end $c0
+            0x20, 1, 0x41, 11, 0xfb, 0x05, 0, 0, 0x0c, 2,    // s.0 = 11; br $done
+            0x0b, // end $c1
+            0x20, 1, 0x41, 22, 0xfb, 0x05, 0, 0, 0x0c, 1,    // s.0 = 22; br $done
+            0x0b, // end $c2
+            0x20, 1, 0x41, 33, 0xfb, 0x05, 0, 0,    // s.0 = 33
+            0x0b, // end $done
+            0x20, 1, 0xfb, 0x02, 0, 0, 0x41, 10, 0x6c, 0x20, 1, 0xfb, 0x03, 0, 1, 0x6a, 0x0b,
+        ]);
+        let mut b3 = Vec::new();
+        leb_u32(&mut b3, b3_raw.len() as u32);
+        b3.extend_from_slice(&b3_raw);
+
+        // f4 (closure_call_ref): reads mem[4], runs closure call_ref loop, re-reads mem[4]
+        let mut b4_raw = vec![2, 1, 0x63, 2, 2, 0x7f];
+        b4_raw.extend_from_slice(&[
+            0x41, 4, 0x20, 0, 0x36, 2, 0, // mem[4] = n
+            0xd2, 0, 0x41, 5, 0xfb, 0x00, 2, 0x21, 1, // c = struct.new 2 (ref.func 0, 5)
+            0x03, 0x40, // loop
+            0x20, 2, 0x20, 1, 0xfb, 0x02, 2, 1, 0x20, 3, 0x6a, 0x20, 1, 0xfb, 0x02, 2, 0, 0x14, 1,
+            0x21, 2, // acc = call_ref 1 (acc, c.1 + i, c.0)
+            0x20, 3, 0x41, 1, 0x6a, 0x22, 3, 0x20, 0, 0x48, 0x0d, 0, 0x0b, 0x20, 2, 0x41, 4, 0x28,
+            2, 0, 0x6a, // acc + mem[4]
+            0x0b,
+        ]);
+        let mut b4 = Vec::new();
+        leb_u32(&mut b4, b4_raw.len() as u32);
+        b4.extend_from_slice(&b4_raw);
+
+        // f5 (const_ci_and_tail_ref): if p0 >= 0 { call_indirect idx=1 } else { return_call_ref ref.func 1 }
+        let b5 = enc_body(
+            &[],
+            &[
+                0x20, 0, 0x41, 0, 0x4e, 0x04, 0x7f, // if p0 >= 0
+                0x20, 0, 0x41, 7, 0x41, 1, 0x11, 1, 0, // call_indirect idx=1 -> f1(p0, 7)
+                0x05, 0x20, 0, 0x41, 9, 0xd2, 1, 0x15, 1, // return_call_ref -> f1(p0, 9)
+                0x0b,
+            ],
+        );
+
+        // f6 (null_call_ref_trap): if p0 == 0 traps via call_ref(ref.null 1), else returns f0(p0, 2)
+        let b6 = enc_body(
+            &[],
+            &[
+                0x20, 0, 0x45, 0x04, 0x7f, 0x20, 0, 0x41, 2, 0xd0, 1, 0x14,
+                1, // null call_ref!
+                0x05, 0x20, 0, 0x41, 2, 0xd2, 0, 0x14, 1, // non-null call_ref -> f0!
+                0x0b,
+            ],
+        );
+
+        wasm_module(&[
+            section(1, &tsec),
+            func_sec(&[1, 1, 3, 3, 3, 3, 3]),
+            tbl_sec,
+            mem_sec,
+            export_sec(&[
+                ("loop_sroa", 0, 2),
+                ("br_table_sroa", 0, 3),
+                ("closure_call_ref", 0, 4),
+                ("const_ci_and_tail_ref", 0, 5),
+                ("null_call_ref_trap", 0, 6),
+            ]),
+            elem_sec,
+            code_sec(&[b0, b1, b2, b3, b4, b5, b6]),
+        ])
+    };
+
+    let wasm_v1 = build_module(false);
+    let wasm_v2 = build_module(true);
+
+    let calls: Vec<OracleCall> = vec![
+        c("loop_sroa", ArgSpec::I32(0)),
+        c("loop_sroa", ArgSpec::I32(1)),
+        c("loop_sroa", ArgSpec::I32(5)),
+        c("loop_sroa", ArgSpec::I32(40)), // exercises signed i8 wraparound!
+        c("br_table_sroa", ArgSpec::I32(0)),
+        c("br_table_sroa", ArgSpec::I32(1)),
+        c("br_table_sroa", ArgSpec::I32(2)),
+        c("br_table_sroa", ArgSpec::I32(99)),
+        c("closure_call_ref", ArgSpec::I32(0)),
+        c("closure_call_ref", ArgSpec::I32(6)),
+        c("const_ci_and_tail_ref", ArgSpec::I32(4)),
+        c("const_ci_and_tail_ref", ArgSpec::I32(-3)),
+        c("null_call_ref_trap", ArgSpec::I32(5)),
+        c("null_call_ref_trap", ArgSpec::I32(0)), // must trap identically!
+    ];
+    assert_oracle_matrix(
+        "loop_gc_sroa_and_call_ref_devirt",
+        &wasm_v1,
+        &calls,
+        &[],
+        &[],
+    );
+
+    // Verify cold vs warm incremental `.so` byte-for-byte parity when editing `f0` (a devirtualized
+    // `call_ref` target) to flip its memory-write effect on both Cdylib and StoreCdylib!
+    for target in [X64Target::Cdylib, X64Target::StoreCdylib] {
+        let opts = X64CompileOptions {
+            target,
+            inc_cache_dir: None,
+            cache_key_salt: None,
+            ..Default::default()
+        };
+        let session = crate::WtimeAotSession::new();
+        let _cold_v1 = session.compile_x64(&wasm_v1, &opts).unwrap();
+        let warm_v2 = session.compile_x64(&wasm_v2, &opts).unwrap();
+        let fresh_cold_v2 = compile_wasm_to_x64_so(&wasm_v2, &opts).unwrap();
+        assert_eq!(
+            warm_v2, fresh_cold_v2,
+            "{target:?}: warm incremental rebuild after editing devirtualized call_ref callee must match cold ELF byte-for-byte"
+        );
+    }
+}
