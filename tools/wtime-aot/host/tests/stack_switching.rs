@@ -3260,6 +3260,90 @@ fn bench_cont_switch_and_pooled_fanout() {
         assert_eq!(metrics.stacks(), 0);
         assert_eq!(metrics.warm_stack_slots(), 100);
     }
+
+    // 3. Measure steady-state peer-to-peer `switch` ping-pong latency (200,000 hops).
+    {
+        let switch_wasm = wat::parse_str(
+            r#"
+            (module
+              (rec
+                (type $f_ping (func (param i32 (ref null $c_pong)) (result i32)))
+                (type $c_ping (cont $f_ping))
+                (type $f_pong (func (param i32 (ref null $c_ping)) (result i32)))
+                (type $c_pong (cont $f_pong))
+              )
+              (tag $sw (result i32))
+              (elem declare func $ping $pong)
+
+              (func $ping (type $f_ping) (param $n i32) (param $peer (ref null $c_pong)) (result i32)
+                (loop $lp
+                  (if (i32.le_s (local.get $n) (i32.const 0))
+                    (then (return (local.get $n)))
+                  )
+                  (i32.sub (local.get $n) (i32.const 1))
+                  (local.get $peer)
+                  (switch $c_pong $sw)
+                  (local.set $peer)
+                  (local.set $n)
+                  (br $lp)
+                )
+                (unreachable)
+              )
+
+              (func $pong (type $f_pong) (param $n i32) (param $peer (ref null $c_ping)) (result i32)
+                (loop $lp
+                  (if (i32.le_s (local.get $n) (i32.const 0))
+                    (then (return (local.get $n)))
+                  )
+                  (i32.sub (local.get $n) (i32.const 1))
+                  (local.get $peer)
+                  (switch $c_ping $sw)
+                  (local.set $peer)
+                  (local.set $n)
+                  (br $lp)
+                )
+                (unreachable)
+              )
+
+              (func (export "ping_pong") (param $hops i32) (result i32)
+                (local $kp (ref $c_ping))
+                (local $kq (ref $c_pong))
+                (local.set $kp (cont.new $c_ping (ref.func $ping)))
+                (local.set $kq (cont.new $c_pong (ref.func $pong)))
+                (resume $c_ping (on $sw switch)
+                  (local.get $hops)
+                  (local.get $kq)
+                  (local.get $kp))
+              )
+            )
+            "#,
+        )
+        .expect("parse switch ping-pong wat");
+        let module = Module::new(&engine, &switch_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let ping_pong = inst
+            .get_typed_func::<i32, i32>(&mut store, "ping_pong")
+            .unwrap();
+        assert_eq!(ping_pong.call(&mut store, 1_000).unwrap(), 0);
+        // Clean up the abandoned peer continuation from warmup before timing.
+        store.gc(None).unwrap();
+
+        let hops = 200_000i32;
+        let t0 = Instant::now();
+        assert_eq!(ping_pong.call(&mut store, hops).unwrap(), 0);
+        let dt = t0.elapsed();
+        let ns_per_hop = dt.as_nanos() as f64 / f64::from(hops);
+        eprintln!(
+            "[bench] switch ping-pong ({hops} hops): {:.2} ms ({:.1} ns/hop)",
+            dt.as_secs_f64() * 1e3,
+            ns_per_hop
+        );
+        store.gc(None).unwrap();
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+    }
 }
 
 // =========================================================================

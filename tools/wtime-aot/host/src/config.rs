@@ -1154,6 +1154,9 @@ impl EnginePool {
         kind: crate::fiber::FiberStackKind,
         usable_bytes: usize,
     ) -> Option<crate::fiber::FiberStack> {
+        if self.warm_stacks_reserved.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let bucket = match kind {
             crate::fiber::FiberStackKind::Async => &self.free_stacks,
             crate::fiber::FiberStackKind::Cont => &self.free_cont_stacks,

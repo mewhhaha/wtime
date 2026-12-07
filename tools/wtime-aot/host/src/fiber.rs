@@ -14,7 +14,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::abi::{GcStackChainNode, StoreFuncRef, StoreState, WtStoreExportTrampFn};
@@ -509,6 +509,8 @@ pub(crate) struct FiberStackSlab {
     usable_bytes: usize,
     slot_stride: usize,
     capacity: u32,
+    /// Lock-free count of currently claimable slots (`0` while full or resetting).
+    available: AtomicUsize,
     state: Mutex<SlabState>,
     retained_cold: Arc<AtomicUsize>,
 }
@@ -573,6 +575,7 @@ impl FiberStackSlab {
             usable_bytes,
             slot_stride,
             capacity,
+            available: AtomicUsize::new((capacity as usize).saturating_sub(1)),
             state: Mutex::new(SlabState {
                 activated: 1,
                 leased: 1,
@@ -583,6 +586,16 @@ impl FiberStackSlab {
             }),
             retained_cold,
         }))
+    }
+
+    #[inline]
+    fn sync_available(&self, st: &SlabState) {
+        let avail = if st.resetting {
+            0
+        } else {
+            (self.capacity as usize).saturating_sub(st.leased as usize)
+        };
+        self.available.store(avail, Ordering::Release);
     }
 
     #[inline]
@@ -632,8 +645,12 @@ impl FiberStackSlab {
     }
 
     fn try_claim_slot(&self) -> Option<(u32, ClaimAction)> {
+        if self.available.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.resetting {
+            self.available.store(0, Ordering::Release);
             return None;
         }
         if let Some(idx) = st.cold_clean.pop() {
@@ -643,6 +660,7 @@ impl FiberStackSlab {
                 st.counted_in_retained = false;
             }
             st.leased += 1;
+            self.sync_available(&st);
             return Some((idx, ClaimAction::Ready));
         }
         if st.activated < self.capacity {
@@ -654,6 +672,7 @@ impl FiberStackSlab {
             let idx = st.activated;
             st.activated += 1;
             st.leased += 1;
+            self.sync_available(&st);
             return Some((idx, ClaimAction::Activate));
         }
         if let Some(idx) = st.cold_dirty.pop() {
@@ -663,8 +682,10 @@ impl FiberStackSlab {
                 st.counted_in_retained = false;
             }
             st.leased += 1;
+            self.sync_available(&st);
             return Some((idx, ClaimAction::Clean));
         }
+        self.sync_available(&st);
         None
     }
 
@@ -682,6 +703,7 @@ impl FiberStackSlab {
                     if slot_idx + 1 == st.activated {
                         st.activated -= 1;
                     }
+                    self.sync_available(&st);
                     return Err(err);
                 }
             }
@@ -708,6 +730,7 @@ impl FiberStackSlab {
             st.cold_dirty.push(slot_idx);
             if st.leased == 0 && !st.resetting && !st.cold_dirty.is_empty() {
                 st.resetting = true;
+                self.available.store(0, Ordering::Release);
                 let act = st.activated as usize;
                 #[cfg(all(unix, not(target_os = "linux")))]
                 let dirty_slots = std::mem::take(&mut st.cold_dirty);
@@ -715,6 +738,7 @@ impl FiberStackSlab {
                 let dirty_slots: Vec<u32> = Vec::new();
                 Some((act, dirty_slots))
             } else {
+                self.sync_available(&st);
                 None
             }
         };
@@ -758,6 +782,7 @@ impl FiberStackSlab {
                 }
             }
             st.resetting = false;
+            self.sync_available(&st);
         }
 
         #[cfg(all(unix, not(target_os = "linux")))]
@@ -769,6 +794,7 @@ impl FiberStackSlab {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cold_clean.extend_from_slice(&dirty_slots);
             st.resetting = false;
+            self.sync_available(&st);
         }
 
         #[cfg(windows)]
@@ -784,6 +810,7 @@ impl FiberStackSlab {
             st.activated = 0;
             st.counted_in_retained = false;
             st.resetting = false;
+            self.sync_available(&st);
         }
     }
 }
@@ -815,7 +842,8 @@ impl Drop for FiberStackSlab {
 /// Lazily-grown pool of contiguous guard-paged [`FiberStackSlab`] arenas for one stack kind.
 pub(crate) struct StackSlabPool {
     max_stacks: usize,
-    slabs: Mutex<Vec<Arc<FiberStackSlab>>>,
+    slabs: RwLock<Vec<Arc<FiberStackSlab>>>,
+    alloc_hint: AtomicUsize,
     retained_cold: Arc<AtomicUsize>,
 }
 
@@ -823,22 +851,32 @@ impl StackSlabPool {
     pub(crate) fn new(max_stacks: usize) -> Self {
         Self {
             max_stacks,
-            slabs: Mutex::new(Vec::new()),
+            slabs: RwLock::new(Vec::new()),
+            alloc_hint: AtomicUsize::new(0),
             retained_cold: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub(crate) fn acquire(&self, aligned_usable_bytes: usize) -> Result<FiberStack> {
         let claimed = {
-            let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let slabs = self.slabs.read().unwrap_or_else(|e| e.into_inner());
+            let len = slabs.len();
             let mut found = None;
             let mut total_capacity = 0usize;
-            for slab in slabs.iter() {
-                if slab.usable_bytes == aligned_usable_bytes {
-                    total_capacity = total_capacity.saturating_add(slab.capacity as usize);
-                    if let Some((idx, action)) = slab.try_claim_slot() {
-                        found = Some((Arc::clone(slab), idx, action));
-                        break;
+            if len > 0 {
+                let start = self.alloc_hint.load(Ordering::Relaxed) % len;
+                for off in 0..len {
+                    let i = (start + off) % len;
+                    let slab = &slabs[i];
+                    if slab.usable_bytes == aligned_usable_bytes {
+                        total_capacity = total_capacity.saturating_add(slab.capacity as usize);
+                        if let Some((idx, action)) = slab.try_claim_slot() {
+                            if i != start {
+                                self.alloc_hint.store(i, Ordering::Relaxed);
+                            }
+                            found = Some((Arc::clone(slab), idx, action));
+                            break;
+                        }
                     }
                 }
             }
@@ -863,16 +901,16 @@ impl StackSlabPool {
             Arc::clone(&self.retained_cold),
         )?;
         let stack = slab.finish_claimed_slot(0, ClaimAction::Activate)?;
-        self.slabs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(slab);
+        let mut slabs = self.slabs.write().unwrap_or_else(|e| e.into_inner());
+        let new_idx = slabs.len();
+        slabs.push(slab);
+        self.alloc_hint.store(new_idx, Ordering::Relaxed);
         Ok(stack)
     }
 
     #[cfg(test)]
     pub(crate) fn slab_count(&self) -> usize {
-        self.slabs.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.slabs.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -1081,6 +1119,76 @@ impl FiberStack {
         }
         init_sp
     }
+
+    /// Initializes a continuation fiber context strictly below `top_hi` (allowing `ContFiber`
+    /// metadata to be embedded in `[top_hi .. usable_hi)` with zero heap allocation) matching
+    /// `cont::cont_fiber_switch` (6 callee-saved GPRs + return address, 56 bytes total).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+    pub(crate) unsafe fn init_context_cont_at<T>(
+        &mut self,
+        top_hi: usize,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
+    ) -> usize {
+        debug_assert_eq!(top_hi & 15, 0);
+        debug_assert!(top_hi <= self.usable_hi() && top_hi >= self.usable_lo() + 56);
+        let init_sp = top_hi - 56;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 56);
+            // `[top_hi - 8]`  = return address popped by `wtime_cont_switch` (`wtime_fiber_trampoline`)
+            // `[top_hi - 32]` = r12 = entry
+            // `[top_hi - 40]` = r13 = arg
+            *((top_hi - 8) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+            *((top_hi - 32) as *mut usize) = entry as usize;
+            *((top_hi - 40) as *mut usize) = arg as usize;
+        }
+        init_sp
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(crate) unsafe fn init_context_cont_at<T>(
+        &mut self,
+        top_hi: usize,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
+    ) -> usize {
+        let lo = self.usable_lo();
+        let dealloc = self.base as usize;
+        debug_assert_eq!(top_hi & 15, 0);
+        debug_assert!(top_hi <= self.usable_hi() && top_hi >= lo + 0x110);
+        let init_sp = top_hi - 0x110;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 0x110);
+            *(init_sp as *mut u32) = 0x1f80;
+            *((init_sp + 0x04) as *mut u16) = 0x037f;
+            *((init_sp + 0x08) as *mut usize) = top_hi;
+            *((init_sp + 0x10) as *mut usize) = lo;
+            *((init_sp + 0x18) as *mut usize) = dealloc;
+            *((init_sp + 0xd8) as *mut usize) = arg as usize;
+            *((init_sp + 0xe0) as *mut usize) = entry as usize;
+            *((init_sp + 0x108) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+        }
+        init_sp
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
+    pub(crate) unsafe fn init_context_cont_at<T>(
+        &mut self,
+        top_hi: usize,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
+    ) -> usize {
+        debug_assert_eq!(top_hi & 15, 0);
+        debug_assert!(top_hi <= self.usable_hi() && top_hi >= self.usable_lo() + 160);
+        let init_sp = top_hi - 160;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 160);
+            *(init_sp as *mut usize) = entry as usize;
+            *((init_sp + 8) as *mut usize) = arg as usize;
+            *((init_sp + 88) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+        }
+        init_sp
+    }
 }
 
 #[cfg(test)]
@@ -1216,12 +1324,12 @@ pub(crate) fn current_fiber_control() -> Option<*mut FiberControl> {
     if ptr.is_null() { None } else { Some(ptr) }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn replace_active_fiber(ctrl: *mut FiberControl) -> *mut FiberControl {
     ACTIVE_FIBER.with(|slot| slot.replace(ctrl))
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn set_active_fiber(ctrl: *mut FiberControl) {
     ACTIVE_FIBER.with(|slot| slot.set(ctrl));
 }
@@ -1232,7 +1340,7 @@ pub(crate) fn current_async_fiber() -> Option<*mut FiberControl> {
     if ptr.is_null() { None } else { Some(ptr) }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn is_active_async_fiber_for(store_ptr: *const StoreInner) -> bool {
     let ptr = ACTIVE_ASYNC_FIBER.with(Cell::get);
     !ptr.is_null() && unsafe { std::ptr::eq((*ptr).store_ptr, store_ptr) }

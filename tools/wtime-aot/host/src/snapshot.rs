@@ -2250,60 +2250,65 @@ where
                         ));
                     };
                     let func_target = classifier.classify_by_value(store, func_ref)?;
-                    let mut bound_words = slot.bound_words.as_slice().to_vec();
+                    let mut bound_words = slot
+                        .bound
+                        .as_deref()
+                        .map_or_else(Vec::new, |b| b.words.clone());
                     let mut bound_gc_indices = Vec::new();
-                    for &wi in &slot.bound_traced_indices {
-                        let Some(&w) = bound_words.get(wi) else {
-                            return Err(Error::msg(
-                                "StoreSnapshot bound_traced_indices out of bounds",
-                            ));
-                        };
-                        if !is_immediate_traced_word(w) {
-                            if w < old_base || w >= old_end {
+                    let mut bound_func_patches = Vec::new();
+                    if let Some(ref bound) = slot.bound {
+                        for &wi in &bound.traced_indices {
+                            let Some(&w) = bound_words.get(wi) else {
+                                return Err(Error::msg(
+                                    "StoreSnapshot bound_traced_indices out of bounds",
+                                ));
+                            };
+                            if !is_immediate_traced_word(w) {
+                                if w < old_base || w >= old_end {
+                                    return Err(Error::msg(format!(
+                                        "StoreSnapshot saw out-of-heap bound continuation ref {w:#x}"
+                                    )));
+                                }
+                                bound_gc_indices.push(wi as u32);
+                            }
+                        }
+                        bound_gc_indices.sort_unstable();
+                        for &wi in &bound.func_indices {
+                            let Some(&w) = bound_words.get(wi) else {
+                                return Err(Error::msg(
+                                    "StoreSnapshot bound_func_indices out of bounds",
+                                ));
+                            };
+                            if w != 0 {
+                                let target = classifier.classify(w)?;
+                                bound_words[wi] = 0;
+                                bound_func_patches.push((wi as u32, target));
+                            }
+                        }
+                        bound_func_patches.sort_unstable_by_key(|&(wi, _)| wi);
+                        for &wi in &bound.cont_indices {
+                            let Some(&w) = bound_words.get(wi) else {
+                                return Err(Error::msg(
+                                    "StoreSnapshot bound_cont_indices out of bounds",
+                                ));
+                            };
+                            if w != 0 && !store.conts.is_valid_handle_including_recycled(w) {
                                 return Err(Error::msg(format!(
-                                    "StoreSnapshot saw out-of-heap bound continuation ref {w:#x}"
+                                    "StoreSnapshot saw invalid bound ContRef {w:#x}"
                                 )));
                             }
-                            bound_gc_indices.push(wi as u32);
                         }
-                    }
-                    bound_gc_indices.sort_unstable();
-                    let mut bound_func_patches = Vec::new();
-                    for &wi in &slot.bound_func_indices {
-                        let Some(&w) = bound_words.get(wi) else {
-                            return Err(Error::msg(
-                                "StoreSnapshot bound_func_indices out of bounds",
-                            ));
-                        };
-                        if w != 0 {
-                            let target = classifier.classify(w)?;
-                            bound_words[wi] = 0;
-                            bound_func_patches.push((wi as u32, target));
-                        }
-                    }
-                    bound_func_patches.sort_unstable_by_key(|&(wi, _)| wi);
-                    for &wi in &slot.bound_cont_indices {
-                        let Some(&w) = bound_words.get(wi) else {
-                            return Err(Error::msg(
-                                "StoreSnapshot bound_cont_indices out of bounds",
-                            ));
-                        };
-                        if w != 0 && !store.conts.is_valid_handle_including_recycled(w) {
-                            return Err(Error::msg(format!(
-                                "StoreSnapshot saw invalid bound ContRef {w:#x}"
-                            )));
-                        }
-                    }
-                    for &wi in &slot.bound_exn_indices {
-                        let Some(&w) = bound_words.get(wi) else {
-                            return Err(Error::msg(
-                                "StoreSnapshot bound_exn_indices out of bounds",
-                            ));
-                        };
-                        if w != 0 {
-                            return Err(Error::msg(
-                                "StoreSnapshot does not support live bound ExnRef values in continuations",
-                            ));
+                        for &wi in &bound.exn_indices {
+                            let Some(&w) = bound_words.get(wi) else {
+                                return Err(Error::msg(
+                                    "StoreSnapshot bound_exn_indices out of bounds",
+                                ));
+                            };
+                            if w != 0 {
+                                return Err(Error::msg(
+                                    "StoreSnapshot does not support live bound ExnRef values in continuations",
+                                ));
+                            }
                         }
                     }
                     Some(SnapshotContStart {
@@ -3822,13 +3827,20 @@ where
                 }
                 rel_word += crate::cont::val_type_words(vt);
             }
+            let bound = if bound_words.is_empty() {
+                None
+            } else {
+                Some(Box::new(crate::cont::ContBoundArgs {
+                    words: bound_words,
+                    traced_indices: bound_traced_indices,
+                    cont_indices: bound_cont_indices,
+                    func_indices: bound_func_indices,
+                    exn_indices: bound_exn_indices,
+                }))
+            };
             crate::cont::ContSlot {
                 cont_cid: mapped_cont_cid,
-                bound_words,
-                bound_traced_indices,
-                bound_cont_indices,
-                bound_func_indices,
-                bound_exn_indices,
+                bound,
                 body: crate::cont::ContBody::Start {
                     func_ref: dst_fr,
                     rets_words: start.rets_words as usize,

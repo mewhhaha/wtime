@@ -4030,20 +4030,22 @@ pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize
                 let Some(slot) = store.conts.get(handle) else {
                     continue;
                 };
-                for &wi in &slot.bound_traced_indices {
-                    if let Some(&w) = slot.bound_words.get(wi) {
-                        tracer.mark_gc_word(w);
+                if let Some(ref bound) = slot.bound {
+                    for &wi in &bound.traced_indices {
+                        if let Some(&w) = bound.words.get(wi) {
+                            tracer.mark_gc_word(w);
+                        }
                     }
-                }
-                for &wi in &slot.bound_cont_indices {
-                    if let Some(&w) = slot.bound_words.get(wi) {
-                        tracer.mark_cont_word(&store.conts, w);
+                    for &wi in &bound.cont_indices {
+                        if let Some(&w) = bound.words.get(wi) {
+                            tracer.mark_cont_word(&store.conts, w);
+                        }
                     }
                 }
                 if let crate::cont::ContBody::Suspended(ref fiber) = slot.body {
                     unsafe {
                         crate::cont::visit_suspended_fiber_segments(
-                            fiber.as_ref() as *const crate::cont::ContFiber,
+                            fiber.as_ptr(),
                             |paused_ret_rsp, stop_rsp, stack_lo, stack_hi| {
                                 tracer.walk_stack_segment(
                                     &store.pinned_code_ranges,

@@ -393,15 +393,29 @@ pub(crate) fn current_thread_altstack_token() -> u64 {
     THREAD_ALTSTACK_TOKEN.with(|&tok| tok)
 }
 
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn install_thread_altstack_cold() {
+    THREAD_ALTSTACK.with(|_| {});
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn install_win_stack_guarantee_cold() {
+    crate::os_windows::ensure_thread_stack_guarantee(64 * 1024);
+}
+
 /// Ensures the current OS thread has an alternate signal stack (or Windows stack guarantee)
 /// installed before entering guest code.
-#[inline]
+#[inline(always)]
 pub(crate) fn ensure_thread_altstack() {
     #[cfg(unix)]
     {
         ALTSTACK_READY.with(|ready| {
             if !ready.get() {
-                THREAD_ALTSTACK.with(|_| {});
+                install_thread_altstack_cold();
                 ready.set(true);
             }
         });
@@ -410,7 +424,7 @@ pub(crate) fn ensure_thread_altstack() {
     {
         WIN_STACK_GUARANTEE_READY.with(|ready| {
             if !ready.get() {
-                crate::os_windows::ensure_thread_stack_guarantee(64 * 1024);
+                install_win_stack_guarantee_cold();
                 ready.set(true);
             }
         });
@@ -460,7 +474,7 @@ pub(crate) unsafe fn pop_active_frame(frame: *mut ActiveWasmFrame) {
 
 /// Temporarily detaches the active-frame chain segment `[ACTIVE_FRAME ..= base_frame]` belonging
 /// to a suspending guest fiber, restoring the enclosing host thread's `ACTIVE_FRAME` pointer.
-#[inline]
+#[inline(always)]
 pub(crate) unsafe fn suspend_active_frame_to(
     base_frame: *mut ActiveWasmFrame,
 ) -> *mut ActiveWasmFrame {
@@ -475,7 +489,7 @@ pub(crate) unsafe fn suspend_active_frame_to(
 
 /// Re-attaches a suspended guest fiber's detached active-frame segment `[head ..= base_frame]`
 /// onto the current OS thread's `ACTIVE_FRAME` chain on fiber resume.
-#[inline]
+#[inline(always)]
 pub(crate) unsafe fn resume_active_frame_chain(
     head: *mut ActiveWasmFrame,
     base_frame: *mut ActiveWasmFrame,
