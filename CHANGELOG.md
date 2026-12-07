@@ -2,6 +2,88 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [Unreleased]
+
+### High-Concurrency Fiber Stack Slabs & Host Continuation API (`tools/wtime-aot/host`)
+- **Contiguous guard-paged `FiberStackSlab` pooling (`fiber.rs`, `config.rs`)**:
+  - Replaced per-fiber pooled `mmap`/`munmap` churn with chunked guard-paged
+    `FiberStackSlab` arenas (up to 256 slots / 64 MiB per slab) using a 3-state
+    `Virgin`/`Warm`/`Cold` lifecycle, 1-syscall whole-slab `madvise(MADV_DONTNEED)`
+    reset on Linux (`MEM_DECOMMIT` on Windows), and idle cold-slot VMA budget
+    collapsing while preserving per-slot `PROT_NONE` guard pages and zeroed
+    cross-`Store` isolation.
+  - Speeds up `N = 5,000` pooled continuation fan-out (`keep_resident = 64 KiB`)
+    from **42.63 ms** (`v0.8.0`) to **24.39 ms** (Wave 1, **1.75×**) and
+    **9.98 ms** (Wave 2, **4.27×**), while maintaining sub-100 ns steady-state
+    continuation switches (**90.5 ns/round-trip**).
+- **Host-captured continuation suspend/resume API (`cont.rs`, `instance.rs`, `gc/collect.rs`, `snapshot.rs`)**:
+  - Added `RunOutcome<R>`, `HostSuspension<R>`, `TypedFunc::{call_resumable, call_resumable_tags}`,
+    and `Func::{call_resumable, call_resumable_tags}` supporting catch-all or
+    tag-filtered host prompts, `resume` / `resume_throw` / `resume_throw_ref`,
+    `into_cont_ref`, `abort`, `HostContPinGuard` GC rooting across `Store::gc()`,
+    fuel/MPK preservation, and automatic abandoned-suspension cleanup before
+    `StoreSnapshot` capture/restore.
+
+### AOT WasmGC Escape Analysis (SROA) & Direct Devirtualization (`tools/wtime-aot`)
+- **Cyclic GC SROA, dead-alloc elimination, & `ref.test`/`ref.eq` folding (`x64/opt/stage2.rs`, `x64/opt/gvn/`)**:
+  - Extended multi-block GC scalar replacement to cyclic loops and `br_table`
+    merges using 3-pass SSA construction over mutated fields only, eliminated
+    dead/write-only non-escaping GC allocations, folded `ref.test` and `ref.eq`
+    on non-escaping aggregates, and iterated GC SRA up to 6 fixpoint rounds
+    (plus post-unroll GC SRA).
+- **Direct unguarded `call_ref` & `call_indirect` devirtualization (`x64/opt/inline.rs`, `x64/module.rs`, `aarch64/`)**:
+  - Added direct devirtualization for `call_ref`/`return_call_ref` (via
+    `FuncRef`, `ConstI64`, `RefCast`, and immutable `StructGet(StructNew)`
+    closure fields) and constant-index `call_indirect` on private immutable
+    tables across both `Cdylib` and `StoreCdylib` (`X64CiSig::static_targets`),
+    plus `FuncRef` GVN CSE and non-zero tracking.
+  - Recorded post-Stage-2 devirtualized callees in incremental cache effect
+    summaries (`x64-inc` v51, `a64-inc` v35) for byte-exact cold-vs-incremental
+    determinism.
+
+### WASI Preview 3 HTTP Fast Paths & Native Multi-Component Composition (`tools/wtime-aot/host`, `tools/wtime-component`, `tools/wtime-component-host`)
+- **1.61×–2.46× faster pooled WASI P2 & P3 HTTP serving (`gc/heap.rs`, `store.rs`, `module.rs`, `async_abi.rs`, `canon.rs`, `wasi_p3.rs`, `instance.rs`)**:
+  - Added lazy `GcHeap` arena initialization (`GcHeap::new_lazy`), lock-free
+    common `FuncType` caching, `RwLock` read-lock canonical type lookups,
+    `ModuleInner` trampoline caches, `PrivateMemoryData` `linear_memory_keep_resident`,
+    2-tier `FastHandleMap` slabs, CoW `NativeResourcesTemplate`, zero-alloc
+    flat-type skipping, cached `Arc<ValType>` + fused immediate outgoing body
+    drain in `wasi_p3.rs`, direct positional core instantiation, and
+    `wtime-run serve --pooling` resident defaults (`64 KiB` async stacks /
+    `256 KiB` linear memories).
+  - Measured on 4 pinned cores (`bench_p2_vs_p3_http_server_throughput`):
+    direct no-TCP P2 **39.4 µs** (**1.90×** vs `v0.8.0`), P3 **52.7 µs**
+    (**2.00×**; P3 call `22.0 µs` < P2 call `26.4 µs`); `workers=1` P2 GET
+    **17,286 req/s** (**1.79×**), P3 GET **13,253 req/s** (**1.83×**, 76.7% of
+    P2), P3 POST-4KiB **9,635 req/s** (**1.71×**); `workers=4` P2 GET
+    **31,663 req/s** (**2.46×**), P3 GET **17,260 req/s** (**1.98×**),
+    P3 POST-4KiB **15,133 req/s** (**1.61×**).
+- **Native multi-component composition (`wtime-component::{encode, compose}`, `wtime-component-host::{compose, linker, async_canon, main.rs}`)**:
+  - Added zero-dep `#![forbid(unsafe_code)]` Component Model binary encoder
+    (`encode_component`) and static `ComponentComposer` / `compose_plug` with
+    Kahn topological ordering, exact + SemVer interface resolution, diamond
+    host-import deduplication, type lifting, and self-validation.
+  - Added Layer A zero-recompilation `NativeComponentComposer` (`.cwasm`-serializable),
+    Layer B imperative `NativeComponentContext` + `NativeComponentLinker::define_*`
+    with shared guest resources and destructors, cooperative single-fiber
+    `CrossComponentLowerer` across sync and Component Model Async `0.3` chains,
+    repeatable `--plug [IMPORT=]PATH` on `wtime-run run|serve|compile`, and
+    the `wtime-run compose` subcommand.
+
+### C99 Embedding SDK & Release Automation (`tools/wtime-c-api`, `.github/workflows/release.yml`, `tools/checks/`)
+- **Host callbacks, pooling, & embedded WASI HTTP server in `wtime-c-api` (`wtime.h`, `src/lib.rs`, `tests/c_smoke.rs`, `README.md`)**:
+  - Added `wtime_error_new`, `wtime_config_pooling`, `wtime_linker_t`
+    (`wtime_linker_new`, `wtime_linker_delete`, `wtime_linker_define_func` with
+    RAII `user_data` finalizer, `wtime_linker_instantiate`), and WASI HTTP
+    server APIs (`wtime_http_config_*`, non-blocking `wtime_http_server_start` /
+    `port` / `shutdown` / `delete` with automatic P2/P3 dispatch, and blocking
+    `wtime_serve_wasi_http`).
+- **Release automation helpers (`.github/workflows/release.yml`, `tools/checks/release_crates.py`)**:
+  - Added `tools/checks/release_crates.py` (with unit tests) to compute and
+    verify the topological publish order of the 5 zero-dep core crates.
+  - Added `wtime-run compose --help` smoke checks and an optional
+    `HOMEBREW_TAP_TOKEN`-gated Homebrew tap push step to `.github/workflows/release.yml`.
+
 ## [0.8.0] - 2026-12-07
 
 Sub-100 ns continuation switches and direct `call_async` / `func_wrap_async` /

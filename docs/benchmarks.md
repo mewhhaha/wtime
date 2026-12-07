@@ -424,6 +424,37 @@ Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.
 
 ---
 
+## 3j. `[Unreleased]` Benchmarks (Fiber Stack Slabs & WASI P2/P3 HTTP Fast Paths)
+
+Measured `2026-12-07` in `--release` on `x86_64-unknown-linux-gnu` (`rustc 1.99.0`), pinned to **4 cores (`taskset -c 0-3`)**.
+
+### `wtime-aot-host`: Contiguous `FiberStackSlab` Pooled Fan-Out
+
+`bench_cont_switch_and_pooled_fanout` (`200,000` `resume`/`suspend` yields across 5 rounds; `N = 5,000` concurrent pooled continuations with `64 KiB` continuation stacks, `keep_resident = 64 KiB`, `warm = 100`). Replacing per-fiber `mmap`/`munmap` churn with chunked guard-paged contiguous `FiberStackSlab` arenas (up to 256 slots / 64 MiB per slab, 1-syscall whole-slab `madvise(MADV_DONTNEED)` reset, Virgin/Warm/Cold lifecycle) plus lazy `GcHeap` arena initialization:
+
+| Workload | `v0.8.0` | `[Unreleased]` | Speedup vs. `v0.8.0` |
+| --- | ---: | ---: | ---: |
+| Continuation `resume`/`suspend` round-trip (`200,000` yields) | 88.3 ns/rt *(17.66 ms)* | **90.5 ns/rt** *(18.11 ms)* | ~1.0× *(sub-100 ns preserved)* |
+| `N = 5,000` pooled fan-out — Wave 1 (cold slab commit) | 42.63 ms | **24.39 ms** | **1.75×** |
+| **`N = 5,000` pooled fan-out — Wave 2 (slab reuse)** | 42.63 ms | **9.98 ms** | **4.27×** *(4.60× vs. v0.7.1)* |
+
+### `wtime-component-host`: WASI Preview 2 vs. WASI Preview 3 Pooled HTTP/1.1 Server Throughput
+
+`bench_p2_vs_p3_http_server_throughput` (exact same workload as Section 3i: pooled `NativeComponentInstancePre` + `PoolingAllocationConfig`, `8` Keep-Alive clients × `400` GET requests/round and `8` clients × `100` 4 KiB streaming `POST /echo` requests/round, median of 3 rounds, server + clients sharing 4 pinned cores). Lazy `GcHeap` arena initialization, lock-free common `FuncType` caching, `ModuleInner` trampoline caching, 2-tier `FastHandleMap` slabs, CoW `NativeResourcesTemplate`, zero-alloc flat-type skipping, cached `Arc<ValType>` + fused immediate body draining in `wasi_p3.rs`, and direct positional core instantiation lift both P2 and P3 throughput by another **1.61×–2.46×** over `v0.8.0`:
+
+| Benchmark | `v0.8.0` | `[Unreleased]` | Speedup vs. `v0.8.0` |
+| --- | ---: | ---: | ---: |
+| Direct no-TCP phases: P2 (`instantiate` + `call`) | `29.1 + 45.5 = 74.7 µs` | **`13.0 + 26.4 = 39.4 µs`** | **1.90×** *(inst 2.24×, call 1.72×)* |
+| Direct no-TCP phases: P3 (`instantiate` + `call`) | `52.5 + 52.7 = 105.3 µs` | **`30.7 + 22.0 = 52.7 µs`** | **2.00×** *(P3 call < P2 call)* |
+| `workers=1` P2 `GET /fast` | 9,651.5 req/s | **17,285.9 req/s** | **1.79×** |
+| `workers=1` P3 `GET /hello` | 7,228.3 req/s | **13,252.9 req/s** *(76.7% of new P2)* | **1.83×** *(1.37× vs. v0.8.0 P2)* |
+| `workers=1` P3 `POST /echo` (4 KiB streaming + trailers) | 5,641.3 req/s | **9,635.3 req/s** | **1.71×** |
+| `workers=4` P2 `GET /fast` | 12,889.3 req/s | **31,662.6 req/s** | **2.46×** |
+| `workers=4` P3 `GET /hello` | 8,735.6 req/s | **17,259.7 req/s** | **1.98×** *(1.34× vs. v0.8.0 P2)* |
+| `workers=4` P3 `POST /echo` (4 KiB streaming + trailers) | 9,375.6 req/s | **15,132.6 req/s** | **1.61×** |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
