@@ -2341,7 +2341,7 @@ impl<T: 'static> Linker<T> {
                 let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
                 Box::into_pin(func(caller, params))
             };
-            let ret_val = crate::fiber::block_on_fiber(fut)?.into_results()?;
+            let ret_val = crate::fiber::block_on_fiber(store_ptr, fut)?.into_results()?;
             let inner = unsafe { &mut *store_ptr };
             let rets_slice = if n_result_words == 0 {
                 &mut []

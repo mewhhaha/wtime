@@ -35,7 +35,10 @@ use crate::error::{Error, Result, Trap, WasmBacktrace};
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 use crate::fiber::wtime_fiber_switch;
-use crate::fiber::{FiberControl, PooledFiberStack, replace_active_fiber, set_active_fiber};
+use crate::fiber::{
+    FiberControl, PooledFiberStack, is_active_async_fiber_for, replace_active_async_fiber,
+    replace_active_fiber, set_active_async_fiber, set_active_fiber,
+};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use crate::fiber::{WinOsFiber, WinThreadFiberGuard, compute_fiber_stack_floor};
 #[cfg(unix)]
@@ -1327,6 +1330,7 @@ fn acquire_cont_fiber(
             ctrl: FiberControl {
                 host_sp: 0,
                 fiber_sp: 0,
+                store_ptr,
                 poll_cx: std::ptr::null_mut(),
                 aborting: false,
                 finished: false,
@@ -1334,11 +1338,12 @@ fn acquire_cont_fiber(
                 stack_hi: 0,
                 stack_floor: 0,
                 root_frame: std::ptr::null_mut(),
-                sync_host_callback_depth: 1,
+                sync_host_callback_depth: 0,
                 host_pkru: 0,
                 win_os_fiber_mode: true,
                 win_host_fiber: std::ptr::null_mut(),
                 win_guest_fiber: std::ptr::null_mut(),
+                win_resume_fiber: std::ptr::null_mut(),
             },
             stack: None,
             win_os_fiber: None,
@@ -1407,6 +1412,7 @@ fn acquire_cont_fiber(
             ctrl: FiberControl {
                 host_sp: 0,
                 fiber_sp: 0,
+                store_ptr,
                 poll_cx: std::ptr::null_mut(),
                 aborting: false,
                 finished: false,
@@ -1414,7 +1420,7 @@ fn acquire_cont_fiber(
                 stack_hi,
                 stack_floor,
                 root_frame: std::ptr::null_mut(),
-                sync_host_callback_depth: 1,
+                sync_host_callback_depth: 0,
                 host_pkru: 0,
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                 win_os_fiber_mode: false,
@@ -1422,6 +1428,8 @@ fn acquire_cont_fiber(
                 win_host_fiber: std::ptr::null_mut(),
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                 win_guest_fiber: std::ptr::null_mut(),
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                win_resume_fiber: std::ptr::null_mut(),
             },
             stack: None,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1539,9 +1547,16 @@ fn switch_into_child(
         }
     }
 
-    let _shared_mem_guards = {
+    // When already executing inside `CallAsync` for this Store, `CallAsync::poll` acquires and
+    // drops `SharedMemoryReadGuards` around each poll so read guards are never held across
+    // `Poll::Pending` when a continuation suspends through an async host import or fuel yield.
+    let _shared_mem_guards = if !is_active_async_fiber_for(store_ptr) {
         let store = unsafe { &*store_ptr };
-        crate::memory::SharedMemoryReadGuards::acquire(&store.shared_memories)
+        Some(crate::memory::SharedMemoryReadGuards::acquire(
+            &store.shared_memories,
+        ))
+    } else {
+        None
     };
     let child_ptr = child as *mut ContFiber;
     let child_ctrl_ptr = std::ptr::addr_of_mut!(child.ctrl);
@@ -1578,7 +1593,15 @@ fn perform_switch_to_child(child: &mut ContFiber) -> Result<()> {
     {
         if child.ctrl.win_os_fiber_mode {
             let guard = WinThreadFiberGuard::ensure()?;
-            child.ctrl.win_host_fiber = guard.host_fiber;
+            // Return to the caller's ACTUAL Win32 fiber (`get_current_fiber()`), which may be an
+            // enclosing `CallAsync` fiber or outer `ContFiber`, rather than `guard.host_fiber`
+            // (the outermost thread fiber).
+            let cur_fiber = unsafe { crate::os_windows::get_current_fiber() };
+            child.ctrl.win_host_fiber = if cur_fiber.is_null() {
+                guard.host_fiber
+            } else {
+                cur_fiber
+            };
             unsafe {
                 crate::os_windows::SwitchToFiber(child.ctrl.win_guest_fiber);
             }
@@ -1776,6 +1799,7 @@ pub(crate) fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber
     let fiber_ptr = fiber as *mut ContFiber;
     let fiber_ctrl_ptr = std::ptr::addr_of_mut!(fiber.ctrl);
     let prev_active_fiber = replace_active_fiber(fiber_ctrl_ptr);
+    let prev_async_fiber = replace_active_async_fiber(std::ptr::null_mut());
     let prev_active_cont = ACTIVE_CONT_FIBER.with(|slot| slot.replace(fiber_ptr));
 
     let mut spins = 0usize;
@@ -1811,6 +1835,7 @@ pub(crate) fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber
     }
 
     ACTIVE_CONT_FIBER.with(|slot| slot.set(prev_active_cont));
+    set_active_async_fiber(prev_async_fiber);
     set_active_fiber(prev_active_fiber);
     if let Some(pkru) = saved_host_pkru {
         unsafe { crate::mpk::write_pkru(pkru) };

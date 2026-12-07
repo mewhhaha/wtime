@@ -755,6 +755,7 @@ impl Drop for PooledFiberStack {
 pub(crate) struct FiberControl {
     pub(crate) host_sp: usize,
     pub(crate) fiber_sp: usize,
+    pub(crate) store_ptr: *mut StoreInner,
     pub(crate) poll_cx: *mut Context<'static>,
     pub(crate) aborting: bool,
     pub(crate) finished: bool,
@@ -762,7 +763,8 @@ pub(crate) struct FiberControl {
     pub(crate) stack_hi: usize,
     pub(crate) stack_floor: u64,
     pub(crate) root_frame: *mut ActiveWasmFrame,
-    /// Nesting depth of active synchronous host callbacks on this fiber (`> 0` forbids suspension).
+    /// Nesting depth of active synchronous host callbacks on the enclosing async fiber
+    /// (`> 0` forbids async suspension).
     pub(crate) sync_host_callback_depth: usize,
     /// Host thread's `PKRU` captured at the start of the current `CallAsync::poll` or `Drop`.
     pub(crate) host_pkru: u32,
@@ -775,10 +777,16 @@ pub(crate) struct FiberControl {
     /// Guest Win32 fiber pointer created via `CreateFiberEx` when `win_os_fiber_mode == true`.
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(crate) win_guest_fiber: *mut std::ffi::c_void,
+    /// Active guest Win32 fiber to resume on the next `CallAsync::poll` or `Drop` (equals
+    /// `win_guest_fiber` normally, or the suspended nested `ContFiber`'s `win_guest_fiber` when
+    /// an async host import or fuel yield suspended from inside a Wasm continuation).
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(crate) win_resume_fiber: *mut std::ffi::c_void,
 }
 
 thread_local! {
     static ACTIVE_FIBER: Cell<*mut FiberControl> = const { Cell::new(std::ptr::null_mut()) };
+    static ACTIVE_ASYNC_FIBER: Cell<*mut FiberControl> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 #[inline]
@@ -795,6 +803,28 @@ pub(crate) fn replace_active_fiber(ctrl: *mut FiberControl) -> *mut FiberControl
 #[inline]
 pub(crate) fn set_active_fiber(ctrl: *mut FiberControl) {
     ACTIVE_FIBER.with(|slot| slot.set(ctrl));
+}
+
+#[inline]
+pub(crate) fn current_async_fiber() -> Option<*mut FiberControl> {
+    let ptr = ACTIVE_ASYNC_FIBER.with(Cell::get);
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+#[inline]
+pub(crate) fn is_active_async_fiber_for(store_ptr: *const StoreInner) -> bool {
+    let ptr = ACTIVE_ASYNC_FIBER.with(Cell::get);
+    !ptr.is_null() && unsafe { std::ptr::eq((*ptr).store_ptr, store_ptr) }
+}
+
+#[inline]
+pub(crate) fn replace_active_async_fiber(ctrl: *mut FiberControl) -> *mut FiberControl {
+    ACTIVE_ASYNC_FIBER.with(|slot| slot.replace(ctrl))
+}
+
+#[inline]
+pub(crate) fn set_active_async_fiber(ctrl: *mut FiberControl) {
+    ACTIVE_ASYNC_FIBER.with(|slot| slot.set(ctrl));
 }
 
 /// Returns `(stack_lo, stack_hi, stack_floor)` when executing on a managed guest fiber.
@@ -830,28 +860,29 @@ pub(crate) fn on_pop_active_frame(frame: *mut ActiveWasmFrame) {
     }
 }
 
-/// RAII guard tracking execution inside a synchronous Rust host callback on the active fiber.
-/// While `sync_host_callback_depth > 0`, fiber suspension is strictly forbidden so synchronous
-/// host stack frames (which may hold `!Send` guards or assume non-suspending Rust semantics)
-/// can never be suspended or unwound mid-call. Also delimits Wasm stack-switching continuations
-/// by saving and clearing `ACTIVE_CONT_FIBER` across the Rust callback boundary.
+/// RAII guard tracking execution inside a synchronous Rust host callback on the active async fiber.
+/// While `sync_host_callback_depth > 0`, async fiber suspension is strictly forbidden (even across
+/// nested Wasm continuation fibers) so synchronous host stack frames (which may hold `!Send` guards
+/// or assume non-suspending Rust semantics) can never be suspended or unwound mid-call. Also
+/// delimits Wasm stack-switching continuations by saving and clearing `ACTIVE_CONT_FIBER` across
+/// the Rust callback boundary.
 pub(crate) struct SyncHostCallbackGuard {
-    fiber_ctrl: Option<*mut FiberControl>,
+    async_ctrl: Option<*mut FiberControl>,
     prev_cont_fiber: *mut crate::cont::ContFiber,
 }
 
 impl SyncHostCallbackGuard {
     #[inline]
     pub(crate) fn enter() -> Self {
-        let fiber_ctrl = current_fiber_control();
-        if let Some(ptr) = fiber_ctrl {
+        let async_ctrl = current_async_fiber();
+        if let Some(ptr) = async_ctrl {
             unsafe {
                 (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_add(1);
             }
         }
         let prev_cont_fiber = crate::cont::replace_active_cont_fiber(std::ptr::null_mut());
         Self {
-            fiber_ctrl,
+            async_ctrl,
             prev_cont_fiber,
         }
     }
@@ -861,7 +892,7 @@ impl Drop for SyncHostCallbackGuard {
     #[inline]
     fn drop(&mut self) {
         crate::cont::set_active_cont_fiber(self.prev_cont_fiber);
-        if let Some(ptr) = self.fiber_ctrl {
+        if let Some(ptr) = self.async_ctrl {
             unsafe {
                 (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_sub(1);
             }
@@ -869,37 +900,48 @@ impl Drop for SyncHostCallbackGuard {
     }
 }
 
-/// Suspends the currently running guest fiber back to its host `CallAsync::poll` caller.
+/// Suspends the currently running guest fiber (either the root `CallAsync` fiber or a nested Wasm
+/// `ContFiber` executing beneath `CallAsync`) directly back to the host `CallAsync::poll` caller.
 ///
-/// Unlinks this fiber's `ActiveWasmFrame` chain from the OS thread before switching to the host
-/// stack, and re-links it (installing `sigaltstack` if needed) on resume.
+/// Unlinks the entire `[ACTIVE_FRAME ..= async_ctrl.root_frame]` chain from the OS thread before
+/// switching to the host stack, saves the active inner fiber and continuation TLS pointers, and
+/// restores them (re-installing `sigaltstack` if needed) on resume.
 pub(crate) fn suspend_current_fiber() -> Result<()> {
-    let ctrl_ptr = current_fiber_control()
-        .ok_or_else(|| Error::msg("cannot suspend outside of a guest fiber"))?;
-    let ctrl = unsafe { &mut *ctrl_ptr };
-    if ctrl.sync_host_callback_depth > 0 {
+    let async_ptr = current_async_fiber()
+        .ok_or_else(|| Error::msg("cannot suspend outside of an async guest fiber"))?;
+    let async_ctrl = unsafe { &mut *async_ptr };
+    if async_ctrl.sync_host_callback_depth > 0 {
         return Err(Error::msg(
             "cannot suspend guest fiber while inside a synchronous host callback",
         ));
     }
-    if ctrl.aborting {
+    if async_ctrl.aborting {
         return Err(Error::msg("async Wasm call cancelled before completion"));
     }
-    let root_frame = ctrl.root_frame;
+    let root_frame = async_ctrl.root_frame;
     let saved_chain_head = if !root_frame.is_null() {
         unsafe { suspend_active_frame_to(root_frame) }
     } else {
         std::ptr::null_mut()
     };
 
+    let saved_active_fiber = ACTIVE_FIBER.with(Cell::get);
+    let saved_active_cont = crate::cont::replace_active_cont_fiber(std::ptr::null_mut());
+
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    if ctrl.win_os_fiber_mode {
+    if async_ctrl.win_os_fiber_mode {
+        let cur_win_fiber = if !saved_active_fiber.is_null() {
+            unsafe { (*saved_active_fiber).win_guest_fiber }
+        } else {
+            async_ctrl.win_guest_fiber
+        };
+        async_ctrl.win_resume_fiber = cur_win_fiber;
         unsafe {
-            crate::os_windows::SwitchToFiber(ctrl.win_host_fiber);
+            crate::os_windows::SwitchToFiber(async_ctrl.win_host_fiber);
         }
     } else {
         unsafe {
-            wtime_fiber_switch(&mut ctrl.fiber_sp, ctrl.host_sp);
+            wtime_fiber_switch(&mut async_ctrl.fiber_sp, async_ctrl.host_sp);
         }
     }
 
@@ -908,40 +950,46 @@ pub(crate) fn suspend_current_fiber() -> Result<()> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     unsafe {
-        wtime_fiber_switch(&mut ctrl.fiber_sp, ctrl.host_sp);
+        wtime_fiber_switch(&mut async_ctrl.fiber_sp, async_ctrl.host_sp);
     }
+
+    set_active_fiber(saved_active_fiber);
+    crate::cont::set_active_cont_fiber(saved_active_cont);
 
     ensure_thread_altstack();
     if !root_frame.is_null() {
         unsafe { resume_active_frame_chain(saved_chain_head, root_frame) };
     }
-    let ctrl = unsafe { &mut *ctrl_ptr };
-    if ctrl.aborting {
+    let async_ctrl = unsafe { &mut *async_ptr };
+    if async_ctrl.aborting {
         return Err(Error::msg("async Wasm call cancelled before completion"));
     }
     Ok(())
 }
 
-/// Drives an inner Rust `Future` to completion from inside an async host callback running on a
-/// managed guest fiber, cooperatively yielding `Poll::Pending` back to the host executor.
-pub(crate) fn block_on_fiber<F: Future>(fut: F) -> Result<F::Output> {
+/// Drives an inner Rust `Future` to completion from inside an async host callback running under
+/// `CallAsync` (including inside nested Wasm `stack-switching` continuations), cooperatively
+/// yielding `Poll::Pending` back to the host executor.
+pub(crate) fn block_on_fiber<F: Future>(store_ptr: *mut StoreInner, fut: F) -> Result<F::Output> {
     let mut fut = std::pin::pin!(fut);
     loop {
-        let ctrl_ptr = current_fiber_control().ok_or_else(|| {
-            Error::msg(
-                "async host import cannot be invoked synchronously; use TypedFunc::call_async",
-            )
-        })?;
-        let ctrl = unsafe { &mut *ctrl_ptr };
-        if ctrl.sync_host_callback_depth > 0 {
+        let async_ptr = current_async_fiber()
+            .filter(|&ptr| unsafe { std::ptr::eq((*ptr).store_ptr, store_ptr) })
+            .ok_or_else(|| {
+                Error::msg(
+                    "async host import cannot be invoked synchronously; use TypedFunc::call_async",
+                )
+            })?;
+        let async_ctrl = unsafe { &mut *async_ptr };
+        if async_ctrl.sync_host_callback_depth > 0 {
             return Err(Error::msg(
                 "async host import cannot be invoked beneath a synchronous host callback",
             ));
         }
-        if ctrl.aborting {
+        if async_ctrl.aborting {
             return Err(Error::msg("async Wasm call cancelled before completion"));
         }
-        let cx_ptr = ctrl.poll_cx;
+        let cx_ptr = async_ctrl.poll_cx;
         if cx_ptr.is_null() {
             return Err(Error::msg("missing async poll Context on guest fiber"));
         }
@@ -1004,11 +1052,20 @@ fn store_fuel_yield_impl(
         return wtime_aot::x64::TRAP_OUT_OF_FUEL;
     }
 
-    // Check if we are running on a managed guest fiber outside synchronous host callbacks.
-    let ctrl_ptr = match current_fiber_control() {
-        Some(ptr) if unsafe { (*ptr).sync_host_callback_depth == 0 } => ptr,
+    // Check if we are running under an active `CallAsync` fiber for this Store outside synchronous
+    // host callbacks (including inside nested Wasm `ContFiber`s).
+    let async_ptr = match current_async_fiber() {
+        Some(ptr)
+            if unsafe {
+                std::ptr::eq((*ptr).store_ptr, store_ptr as *mut StoreInner)
+                    && (*ptr).sync_host_callback_depth == 0
+                    && !(*ptr).poll_cx.is_null()
+            } =>
+        {
+            ptr
+        }
         _ => {
-            // Outside a fiber OR inside a synchronous host callback: never suspend; refill
+            // Outside an async fiber OR inside a synchronous host callback: never suspend; refill
             // remaining Store fuel directly so execution completes or hits genuine `OutOfFuel`.
             let reloaded = avail.min(i64::MAX as u64) as i64;
             store.state.fuel = reloaded;
@@ -1017,8 +1074,8 @@ fn store_fuel_yield_impl(
         }
     };
 
-    let ctrl = unsafe { &mut *ctrl_ptr };
-    if ctrl.aborting {
+    let async_ctrl = unsafe { &mut *async_ptr };
+    if async_ctrl.aborting {
         return crate::abi::TRAP_INTERRUPT_CODE;
     }
 
@@ -1036,9 +1093,9 @@ fn store_fuel_yield_impl(
 
     // Restore host PKRU before invoking arbitrary `Waker` code or suspending back to the host.
     let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(store.mpk_pkey());
-    if !ctrl.poll_cx.is_null() {
+    if !async_ctrl.poll_cx.is_null() {
         // Schedule immediate re-poll on the host async executor after yielding this fuel slice.
-        let cx = unsafe { &mut *ctrl.poll_cx };
+        let cx = unsafe { &mut *async_ctrl.poll_cx };
         cx.waker().wake_by_ref();
     }
     let suspend_res = suspend_current_fiber();
@@ -1389,6 +1446,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 ctrl: FiberControl {
                     host_sp: 0,
                     fiber_sp: 0,
+                    store_ptr,
                     poll_cx: std::ptr::null_mut(),
                     aborting: false,
                     finished: false,
@@ -1401,6 +1459,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                     win_os_fiber_mode: true,
                     win_host_fiber: std::ptr::null_mut(),
                     win_guest_fiber: std::ptr::null_mut(),
+                    win_resume_fiber: std::ptr::null_mut(),
                 },
                 store_ptr,
                 fr,
@@ -1432,6 +1491,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 );
             }
             run_state.ctrl.win_guest_fiber = guest_fiber;
+            run_state.ctrl.win_resume_fiber = guest_fiber;
             return Self {
                 store,
                 init_err: None,
@@ -1469,6 +1529,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
             ctrl: FiberControl {
                 host_sp: 0,
                 fiber_sp: 0,
+                store_ptr,
                 poll_cx: std::ptr::null_mut(),
                 aborting: false,
                 finished: false,
@@ -1484,6 +1545,8 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 win_host_fiber: std::ptr::null_mut(),
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                 win_guest_fiber: std::ptr::null_mut(),
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                win_resume_fiber: std::ptr::null_mut(),
             },
             store_ptr,
             fr,
@@ -1664,6 +1727,7 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
                 crate::memory::SharedMemoryReadGuards::acquire(&this.store.shared_memories);
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let prev_async_fiber = replace_active_async_fiber(ctrl_ptr);
             let _cont_boundary = crate::cont::ContBoundaryGuard::enter();
             let saved_host_pkru = if crate::mpk::any_pool_created() {
                 let cur = unsafe { crate::mpk::read_pkru() };
@@ -1675,7 +1739,7 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             if run_state.ctrl.win_os_fiber_mode {
                 unsafe {
-                    crate::os_windows::SwitchToFiber(run_state.ctrl.win_guest_fiber);
+                    crate::os_windows::SwitchToFiber(run_state.ctrl.win_resume_fiber);
                 }
             } else {
                 unsafe {
@@ -1694,6 +1758,7 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             }
             drop(_cont_boundary);
             drop(_shared_mem_guards);
+            set_active_async_fiber(prev_async_fiber);
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
             run_state.ctrl.poll_cx = std::ptr::null_mut();
 
@@ -1782,6 +1847,7 @@ impl<Results> Drop for CallAsync<'_, Results> {
                 crate::memory::SharedMemoryReadGuards::acquire(&self.store.shared_memories);
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let prev_async_fiber = replace_active_async_fiber(ctrl_ptr);
             let _cont_boundary = crate::cont::ContBoundaryGuard::enter();
             let saved_host_pkru = if crate::mpk::any_pool_created() {
                 let cur = unsafe { crate::mpk::read_pkru() };
@@ -1808,7 +1874,7 @@ impl<Results> Drop for CallAsync<'_, Results> {
                         break;
                     }
                     unsafe {
-                        crate::os_windows::SwitchToFiber(run_state.ctrl.win_guest_fiber);
+                        crate::os_windows::SwitchToFiber(run_state.ctrl.win_resume_fiber);
                     }
                 } else {
                     unsafe {
@@ -1830,6 +1896,7 @@ impl<Results> Drop for CallAsync<'_, Results> {
             }
             drop(_cont_boundary);
             drop(_shared_mem_guards);
+            set_active_async_fiber(prev_async_fiber);
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
         }
         self.release_rooted_args();

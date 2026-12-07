@@ -3257,3 +3257,655 @@ fn bench_cont_switch_and_pooled_fanout() {
         assert_eq!(metrics.warm_stack_slots(), 100);
     }
 }
+
+// =========================================================================
+// 13. Cooperative Async (`call_async` / `func_wrap_async` / `fuel_async_yield_interval`)
+//     Bridged Directly Through Active Wasm Continuation Fibers
+// =========================================================================
+
+fn test_noop_waker() -> std::task::Waker {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+struct YieldN<T> {
+    remaining: usize,
+    value: Option<T>,
+}
+
+impl<T: Unpin> std::future::Future for YieldN<T> {
+    type Output = T;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(self.value.take().expect("YieldN polled after Ready"))
+        }
+    }
+}
+
+fn poll_until_ready_checking_tls<F: std::future::Future>(fut: F) -> (F::Output, usize) {
+    let mut fut = std::pin::pin!(fut);
+    let waker = test_noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut pending_count = 0usize;
+    loop {
+        assert!(
+            !wtime_aot_host::signal::has_active_wasm_frame(),
+            "TLS ACTIVE_FRAME must be detached before every CallAsync::poll"
+        );
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => {
+                assert!(
+                    !wtime_aot_host::signal::has_active_wasm_frame(),
+                    "TLS ACTIVE_FRAME must be detached after CallAsync completion"
+                );
+                return (out, pending_count);
+            }
+            std::task::Poll::Pending => {
+                assert!(
+                    !wtime_aot_host::signal::has_active_wasm_frame(),
+                    "TLS ACTIVE_FRAME must be detached on Poll::Pending"
+                );
+                pending_count += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn call_async_func_wrap_async_inside_nested_continuations_with_gc_and_tls_frame_detach() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (type $f_c2 (func (param i32) (result i32)))
+          (type $c2   (cont $f_c2))
+          (type $f_c2_res (func (param i32) (result i32)))
+          (type $c2_res   (cont $f_c2_res))
+          (type $f_c1 (func (param i32) (result i32)))
+          (type $c1   (cont $f_c1))
+
+          (import "env" "async_add" (func $async_add (param i32) (result i32)))
+          (import "env" "async_gc_add" (func $async_gc_add (param i32) (result i32)))
+
+          (tag $yield (param i32) (result i32))
+
+          (elem declare func $inner_worker $mid_worker)
+
+          (func $inner_worker (type $f_c2) (param $x i32) (result i32)
+            (local $b (ref $box))
+            (local $a i32)
+            (local $r i32)
+            ;; Live GC struct on C2 stack across async host import + copying GC + Wasm suspend
+            (local.set $b (struct.new $box (local.get $x)))
+            (local.set $a (call $async_gc_add (struct.get $box 0 (local.get $b))))
+            (local.set $r (suspend $yield (local.get $a)))
+            (i32.add
+              (call $async_add (i32.add (local.get $r) (struct.get $box 0 (local.get $b))))
+              (i32.const 1))
+          )
+
+          (func $mid_worker (type $f_c1) (param $x i32) (result i32)
+            (local $b (ref $box))
+            (local $k (ref null $c2_res))
+            (local $yielded i32)
+            (local $host_reply i32)
+            (local.set $b (struct.new $box (i32.mul (local.get $x) (i32.const 10))))
+            (block $on_yield (result i32 (ref $c2_res))
+              (return
+                (resume $c2 (on $yield $on_yield)
+                  (local.get $x)
+                  (cont.new $c2 (ref.func $inner_worker))))
+            )
+            (local.set $k)
+            (local.set $yielded)
+            ;; Call another async host import directly from C1 while C2 is suspended!
+            (local.set $host_reply (call $async_gc_add (local.get $yielded)))
+            (i32.add
+              (struct.get $box 0 (local.get $b))
+              (resume $c2_res (local.get $host_reply) (local.get $k)))
+          )
+
+          (func (export "run") (param $x i32) (result i32)
+            (local $b (ref $box))
+            (local.set $b (struct.new $box (i32.mul (local.get $x) (i32.const 100))))
+            (i32.add
+              (struct.get $box 0 (local.get $b))
+              (resume $c1 (local.get $x) (cont.new $c1 (ref.func $mid_worker))))
+          )
+        )
+        "#,
+    )
+    .expect("parse nested async cont wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(8).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .collector(wtime_aot_host::Collector::Copying)
+        .gc_heap_initial_size(64 * 1024)
+        .cont_stack_size(128 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    let mut linker = Linker::<()>::new(&engine);
+    linker
+        .func_wrap_async("env", "async_add", |_caller, v: i32| {
+            Box::new(YieldN {
+                remaining: 2,
+                value: Some(Ok(v + 7)),
+            })
+        })
+        .unwrap();
+    linker
+        .func_wrap_async("env", "async_gc_add", |mut caller, v: i32| {
+            Box::new(async move {
+                // Trigger moving GC both before AND after awaiting to verify live GC root
+                // relocation across C2 -> C1 -> F0 stacks.
+                caller.gc(None)?;
+                let mid = YieldN {
+                    remaining: 2,
+                    value: Some(v + 3),
+                }
+                .await;
+                caller.gc(None)?;
+                Ok(mid)
+            })
+        })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+
+    // Trace for x = 5:
+    //  F0 box = 500
+    //  C1 box = 50
+    //  C2 box = 5
+    //  a = async_gc_add(5) = 8 -> suspend $yield(8)
+    //  C1 receives 8 -> host_reply = async_gc_add(8) = 11 -> resume C2 with 11
+    //  C2: async_add(11 + 5) + 1 = (16 + 7) + 1 = 24
+    //  C1: 50 + 24 = 74
+    //  F0: 500 + 74 = 574
+    let (res, yields) = poll_until_ready_checking_tls(run.call_async(&mut store, 5));
+    assert_eq!(res.unwrap(), 574);
+    assert_eq!(yields, 6, "expected 2 yields per async import x 3 calls");
+
+    let metrics = engine.pooling_allocator_metrics().unwrap();
+    assert_eq!(
+        metrics.stacks(),
+        0,
+        "all async and cont stacks must be reclaimed"
+    );
+}
+
+#[test]
+fn call_async_continuation_persists_across_call_async_invocations_and_host_func_in_cont_new() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_w (func (param i32) (result i32)))
+          (type $c_w (cont $f_w))
+          (type $f_host (func (param i32) (result i32)))
+          (type $c_host (cont $f_host))
+
+          (import "env" "async_step" (func $async_step (param i32) (result i32)))
+          (tag $pause (param i32) (result i32))
+
+          (global $parked (mut (ref null $c_w)) (ref.null $c_w))
+          (elem declare func $worker $async_step)
+
+          (func $worker (type $f_w) (param $x i32) (result i32)
+            (local $s1 i32)
+            (local $in2 i32)
+            (local $s2 i32)
+            ;; Async import inside CallAsync #1
+            (local.set $s1 (call $async_step (local.get $x)))
+            ;; Park across CallAsync #1 -> CallAsync #2 boundary
+            (local.set $in2 (suspend $pause (local.get $s1)))
+            ;; Async import inside CallAsync #2 (different outer CallAsync fiber!)
+            (local.set $s2 (call $async_step (i32.add (local.get $s1) (local.get $in2))))
+            (local.get $s2)
+          )
+
+          (func (export "phase1") (param $x i32) (result i32)
+            (local $k (ref null $c_w))
+            (local $v i32)
+            (block $on_pause (result i32 (ref $c_w))
+              (return
+                (resume $c_w (on $pause $on_pause)
+                  (local.get $x)
+                  (cont.new $c_w (ref.func $worker))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (global.set $parked (local.get $k))
+            (local.get $v)
+          )
+
+          (func (export "phase2") (param $y i32) (result i32)
+            (local $k (ref null $c_w))
+            (local.set $k (global.get $parked))
+            (global.set $parked (ref.null $c_w))
+            (resume $c_w (local.get $y) (local.get $k))
+          )
+
+          ;; Wrap an async host import directly in `cont.new` and resume it under `call_async`.
+          (func (export "host_in_cont") (param $x i32) (result i32)
+            (resume $c_host (local.get $x) (cont.new $c_host (ref.func $async_step)))
+          )
+        )
+        "#,
+    )
+    .expect("parse cross-call-async wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(4).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .cont_stack_size(128 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    let mut linker = Linker::<()>::new(&engine);
+    linker
+        .func_wrap_async("env", "async_step", |_caller, v: i32| {
+            Box::new(YieldN {
+                remaining: 2,
+                value: Some(Ok(v * 2 + 1)),
+            })
+        })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let phase1 = inst
+        .get_typed_func::<i32, i32>(&mut store, "phase1")
+        .unwrap();
+    let phase2 = inst
+        .get_typed_func::<i32, i32>(&mut store, "phase2")
+        .unwrap();
+    let host_in_cont = inst
+        .get_typed_func::<i32, i32>(&mut store, "host_in_cont")
+        .unwrap();
+
+    // CallAsync #1 starts the continuation, awaits async_step(10) = 21, and parks the cont.
+    let (r1, y1) = poll_until_ready_checking_tls(phase1.call_async(&mut store, 10));
+    assert_eq!(r1.unwrap(), 21);
+    assert_eq!(y1, 2);
+    // 1 parked continuation stack remains active in global $parked.
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 1);
+
+    // CallAsync #2 resumes the parked continuation on a completely different CallAsync fiber,
+    // which awaits async_step(21 + 4) = 51 and completes!
+    let (r2, y2) = poll_until_ready_checking_tls(phase2.call_async(&mut store, 4));
+    assert_eq!(r2.unwrap(), 51);
+    assert_eq!(y2, 2);
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+
+    // Direct `cont.new` wrapping an async host import!
+    let (r3, y3) = poll_until_ready_checking_tls(host_in_cont.call_async(&mut store, 15));
+    assert_eq!(r3.unwrap(), 31);
+    assert_eq!(y3, 2);
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+}
+
+#[test]
+fn call_async_fuel_async_yield_interval_inside_continuation_and_cancellation_drop() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (type $f_spin (func (param i32) (result i32)))
+          (type $c_spin (cont $f_spin))
+          (type $f_wait (func (result i32)))
+          (type $c_wait (cont $f_wait))
+
+          (import "env" "wait_forever" (func $wait_forever (result i32)))
+          (elem declare func $spin_worker $inner_wait $outer_wait)
+
+          (func $spin_worker (type $f_spin) (param $n i32) (result i32)
+            (local $i i32)
+            (local $b (ref $box))
+            (local.set $b (struct.new $box (i32.const 0)))
+            (loop $lp
+              (if (i32.lt_s (local.get $i) (local.get $n))
+                (then
+                  (struct.set $box 0 (local.get $b)
+                    (i32.add (struct.get $box 0 (local.get $b)) (i32.const 1)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp)
+                )
+              )
+            )
+            (struct.get $box 0 (local.get $b))
+          )
+
+          (func (export "run_spin") (param $n i32) (result i32)
+            (resume $c_spin (local.get $n) (cont.new $c_spin (ref.func $spin_worker)))
+          )
+
+          (func $inner_wait (type $f_wait) (result i32)
+            (call $wait_forever)
+          )
+
+          (func $outer_wait (type $f_wait) (result i32)
+            (resume $c_wait (cont.new $c_wait (ref.func $inner_wait)))
+          )
+
+          (func (export "nested_wait") (result i32)
+            (resume $c_wait (cont.new $c_wait (ref.func $outer_wait)))
+          )
+        )
+        "#,
+    )
+    .expect("parse fuel + cancel wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(4).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .consume_fuel(true)
+        .cont_stack_size(128 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    struct PendingWithDrop(Option<DropFlag>);
+    impl std::future::Future for PendingWithDrop {
+        type Output = wtime_aot_host::Result<i32>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let _ = &self.0;
+            std::task::Poll::Pending
+        }
+    }
+
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&dropped_flag);
+    let mut linker = Linker::<()>::new(&engine);
+    linker
+        .func_wrap_async("env", "wait_forever", move |_caller, ()| {
+            let flag = Arc::clone(&flag_clone);
+            Box::new(PendingWithDrop(Some(DropFlag(flag))))
+        })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(1_000_000).unwrap();
+    store.fuel_async_yield_interval(Some(200)).unwrap();
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let run_spin = inst
+        .get_typed_func::<i32, i32>(&mut store, "run_spin")
+        .unwrap();
+    let nested_wait = inst
+        .get_typed_func::<(), i32>(&mut store, "nested_wait")
+        .unwrap();
+
+    // 1. Fuel async yield slices directly inside a Wasm continuation fiber.
+    let (res, yields) = poll_until_ready_checking_tls(run_spin.call_async(&mut store, 2_000));
+    assert_eq!(res.unwrap(), 2_000);
+    assert!(
+        yields >= 5,
+        "expected cooperative fuel yields inside ContFiber, got {yields}"
+    );
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+
+    // 2. Dropping a CallAsync while paused inside 2 nested ContFibers at an async import
+    //    must cooperatively unwind C2 -> C1 -> F0, drop the inner Rust future, and reclaim all 3 stacks.
+    {
+        let mut fut = std::pin::pin!(nested_wait.call_async(&mut store, ()));
+        let waker = test_noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+        assert!(!dropped_flag.load(Ordering::SeqCst));
+        // F0 + C1 + C2 = 3 active stacks while suspended!
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 3);
+    }
+    assert!(
+        dropped_flag.load(Ordering::SeqCst),
+        "dropping CallAsync must drop the suspended async future inside nested ContFibers"
+    );
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+    assert_eq!(
+        engine.pooling_allocator_metrics().unwrap().stacks(),
+        0,
+        "all 3 stacks (F0 + C1 + C2) must be reclaimed on CallAsync::drop"
+    );
+
+    // 3. Dropping a CallAsync while paused mid-loop on a fuel_async_yield_interval inside a ContFiber.
+    store.set_fuel(1_000_000).unwrap();
+    {
+        let mut fut = std::pin::pin!(run_spin.call_async(&mut store, 100_000));
+        let waker = test_noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 2);
+    }
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+
+    // 4. Store remains healthy after both cancellations.
+    store.set_fuel(1_000_000).unwrap();
+    let (res_after, _) = poll_until_ready_checking_tls(run_spin.call_async(&mut store, 500));
+    assert_eq!(res_after.unwrap(), 500);
+    assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+}
+
+#[test]
+fn call_async_switch_with_async_imports_and_sync_callback_boundary_guard() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (rec
+            (type $f_ping (func (param i32 (ref null $c_pong)) (result i32)))
+            (type $c_ping (cont $f_ping))
+            (type $f_pong (func (param i32 (ref null $c_ping)) (result i32)))
+            (type $c_pong (cont $f_pong))
+          )
+          (type $f_peer (func (param i32) (result i32)))
+          (type $c_peer (cont $f_peer))
+
+          (import "env" "async_inc" (func $async_inc (param i32) (result i32)))
+          (import "env" "sync_reenter" (func $sync_reenter (param i32) (result i32)))
+
+          (tag $sw (result i32))
+          (elem declare func $ping $pong $call_async_worker $call_sync_then_cont)
+
+          (func $ping (type $f_ping) (param $v i32) (param $other (ref null $c_pong)) (result i32)
+            (local $x i32)
+            (local.set $x (call $async_inc (local.get $v)))
+            ;; Switch to $pong, passing $x + 10 and receiving $pong's switched-back reply
+            (i32.add (local.get $x) (i32.const 10))
+            (local.get $other)
+            (switch $c_pong $sw)
+            (local.set $other)
+            (local.set $x)
+            (call $async_inc (local.get $x))
+          )
+
+          (func $pong (type $f_pong) (param $v i32) (param $other (ref null $c_ping)) (result i32)
+            (local $x i32)
+            (local.set $x (call $async_inc (local.get $v)))
+            ;; Switch back to $ping with $x * 2
+            (i32.mul (local.get $x) (i32.const 2))
+            (local.get $other)
+            (switch $c_ping $sw)
+            (drop)
+            (drop)
+            (unreachable)
+          )
+
+          (func (export "run_switch") (param $start i32) (result i32)
+            (local $kp (ref $c_ping))
+            (local $kq (ref $c_pong))
+            (local.set $kp (cont.new $c_ping (ref.func $ping)))
+            (local.set $kq (cont.new $c_pong (ref.func $pong)))
+            (resume $c_ping (on $sw switch) (local.get $start) (local.get $kq) (local.get $kp))
+          )
+
+          (func $call_async_worker (type $f_peer) (param $v i32) (result i32)
+            (call $async_inc (local.get $v))
+          )
+
+          (func (export "call_async_in_cont") (param $v i32) (result i32)
+            (resume $c_peer (local.get $v) (cont.new $c_peer (ref.func $call_async_worker)))
+          )
+
+          (func $call_sync_then_cont (type $f_peer) (param $v i32) (result i32)
+            (call $sync_reenter (local.get $v))
+          )
+
+          (func (export "cont_sync_cont_async") (param $v i32) (result i32)
+            (resume $c_peer (local.get $v) (cont.new $c_peer (ref.func $call_sync_then_cont)))
+          )
+        )
+        "#,
+    )
+    .expect("parse switch + sync guard wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).unwrap();
+
+    #[derive(Default)]
+    struct State {
+        call_async_in_cont: Option<wtime_aot_host::Func>,
+    }
+
+    let mut linker = Linker::<State>::new(&engine);
+    linker
+        .func_wrap_async("env", "async_inc", |_caller, v: i32| {
+            Box::new(YieldN {
+                remaining: 1,
+                value: Some(Ok(v + 1)),
+            })
+        })
+        .unwrap();
+    linker
+        .func_wrap(
+            "env",
+            "sync_reenter",
+            |mut caller: wtime_aot_host::Caller<'_, State>, v: i32| {
+                let f = caller
+                    .data()
+                    .call_async_in_cont
+                    .unwrap()
+                    .typed::<i32, i32>(&caller)?;
+                f.call(&mut caller, v)
+            },
+        )
+        .unwrap();
+
+    let mut store = Store::new(&engine, State::default());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let call_async_in_cont_dyn = inst.get_func(&mut store, "call_async_in_cont").unwrap();
+    store.data_mut().call_async_in_cont = Some(call_async_in_cont_dyn);
+
+    let run_switch = inst
+        .get_typed_func::<i32, i32>(&mut store, "run_switch")
+        .unwrap();
+    let call_async_in_cont = inst
+        .get_typed_func::<i32, i32>(&mut store, "call_async_in_cont")
+        .unwrap();
+    let cont_sync_cont_async = inst
+        .get_typed_func::<i32, i32>(&mut store, "cont_sync_cont_async")
+        .unwrap();
+
+    // 1. Cooperative ping-pong `switch` between peer continuations both calling `func_wrap_async`:
+    //    ping(5): async_inc(5)=6 -> switch to pong(16) -> pong: async_inc(16)=17 -> switch back
+    //    to ping(34) -> ping: async_inc(34)=35 (3 async yields total across both continuations!).
+    let (res, yields) = poll_until_ready_checking_tls(run_switch.call_async(&mut store, 5));
+    assert_eq!(res.unwrap(), 35);
+    assert_eq!(yields, 3);
+
+    // 2. Calling `func_wrap_async` inside a ContFiber from synchronous `.call()` MUST fail cleanly.
+    let err_sync = call_async_in_cont
+        .call(&mut store, 1)
+        .expect_err("sync call into async import inside ContFiber must fail");
+    assert!(
+        err_sync
+            .to_string()
+            .contains("cannot be invoked synchronously"),
+        "unexpected error: {err_sync:#}"
+    );
+
+    // 3. Calling `func_wrap_async` inside a nested ContFiber launched beneath a synchronous host
+    //    callback (`F0 -> Cont C1 -> sync_reenter -> Cont C2 -> async_inc`) MUST fail cleanly.
+    let (res_guard, _) =
+        poll_until_ready_checking_tls(cont_sync_cont_async.call_async(&mut store, 1));
+    let err_guard = res_guard.expect_err("async import beneath sync host callback must fail");
+    assert!(
+        err_guard
+            .to_string()
+            .contains("beneath a synchronous host callback"),
+        "unexpected error: {err_guard:#}"
+    );
+
+    // 4. Cross-Store isolation: a synchronous `.call()` on Store B inside Store A's async callback
+    //    MUST NOT hijack Store A's active async fiber.
+    let mut store_b = Store::new(&engine, State::default());
+    let inst_b = linker.instantiate(&mut store_b, &module).unwrap();
+    let fn_b = inst_b
+        .get_typed_func::<i32, i32>(&mut store_b, "call_async_in_cont")
+        .unwrap();
+
+    let mut linker_a =
+        Linker::<Option<(Store<State>, wtime_aot_host::TypedFunc<i32, i32>)>>::new(&engine);
+    linker_a
+        .func_wrap_async("env", "async_inc", |mut caller, v: i32| {
+            Box::new(async move {
+                let (sb, fb) = caller.data_mut().as_mut().unwrap();
+                let err = fb
+                    .call(sb, v)
+                    .expect_err("Store B sync call must not hijack Store A's async fiber");
+                assert!(
+                    err.to_string().contains("cannot be invoked synchronously"),
+                    "unexpected cross-store error: {err:#}"
+                );
+                Ok(v + 100)
+            })
+        })
+        .unwrap();
+    linker_a
+        .func_wrap("env", "sync_reenter", |v: i32| v)
+        .unwrap();
+
+    let mut store_a = Store::new(&engine, Some((store_b, fn_b)));
+    let inst_a = linker_a.instantiate(&mut store_a, &module).unwrap();
+    let fn_a = inst_a
+        .get_typed_func::<i32, i32>(&mut store_a, "call_async_in_cont")
+        .unwrap();
+    let (res_a, _) = poll_until_ready_checking_tls(fn_a.call_async(&mut store_a, 7));
+    assert_eq!(res_a.unwrap(), 107);
+}
