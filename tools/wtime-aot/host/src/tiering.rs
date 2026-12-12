@@ -103,7 +103,7 @@ impl Session {
         }
         // SAFETY: this exact baseline owns the zero-initialized aligned
         // arrays at these offsets. No references survive the next invocation.
-        let selected: Vec<_> = unsafe {
+        let (selected, installed) = unsafe {
             let ctx = self.ctx.as_ptr();
             let pending = ctx.byte_add(slots.pending).cast::<u64>();
             if pending.read() == 0 {
@@ -114,13 +114,16 @@ impl Session {
                 std::slice::from_raw_parts(ctx.byte_add(slots.counts).cast::<u64>(), slots.len);
             let targets =
                 std::slice::from_raw_parts(ctx.byte_add(slots.targets).cast::<usize>(), slots.len);
-            (0..slots.len)
+            let selected: Vec<_> = (0..slots.len)
                 .filter(|&i| counts[i] >= TierSlots::THRESHOLD && targets[i] == 0)
-                .collect()
+                .collect();
+            if selected.is_empty() {
+                return Ok(None);
+            }
+            // Only published, permanent entries reach the worker. Never
+            // borrow live guest state while linking on another thread.
+            (selected, targets.to_vec())
         };
-        if selected.is_empty() {
-            return Ok(None);
-        }
         let plan = Arc::clone(plan);
         let call = self.call;
         self.worker = Some(
@@ -132,7 +135,7 @@ impl Session {
                     let compile = start.elapsed();
                     let start = Instant::now();
                     let bytes = patch.mapped_bytes();
-                    let (mapping, entries) = Mapping::load(patch, call)?;
+                    let (mapping, entries) = Mapping::load(patch, &installed, call)?;
                     let stats = Promotion {
                         compile,
                         load: start.elapsed(),

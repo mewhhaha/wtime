@@ -562,12 +562,15 @@ fn oracle_baseline_local_snapshots_and_conditional_writes() {
         0x41, 9, 0x21, 2, 0x0b, // conditional = 9
         0x20, 1, 0x20, 2, 0x6a, 0x21, 3, // temp = saved + conditional
         0x20, 3, 0x20, 0, 0x6a, // temp + x
+        0x21, 4, 0x20, 1, 0x20, 4, 0x6b, // saved - (temp + x), order matters
+        0x20, 0, 0x41, 3, 0x6c, 0x21, 5, // keep that result below another write
+        0x20, 0, 0x20, 5, 0x6a, 0x73, // xor with x + 3*x
     ];
     let wasm = wasm_module(&[
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
         export_sec(&[("snapshot", 0, 0)]),
-        code_sec(&[enc_body(&[(3, 0x7f)], &body)]),
+        code_sec(&[enc_body(&[(5, 0x7f)], &body)]),
     ]);
     assert_oracle_matrix(
         "baseline_snapshots",
@@ -594,15 +597,37 @@ fn oracle_baseline_memory_ranges_across_writes_and_joins() {
         0x20, 0, 0x45, 0x04, 0x40, 0x20, 0, 0x28, 2, 4, 0x1a, 0x0b, 0x20, 0, 0x28, 2, 0,
     ];
     let larger = [0x20, 0, 0x28, 2, 0, 0x1a, 0x20, 0, 0x28, 2, 4];
+    // Reading the last word replaces the address with zero. Checking the
+    // second field against the old address would spuriously trap.
+    let rebase = [0x20, 0, 0x28, 2, 0, 0x21, 0, 0x20, 0, 0x28, 2, 4];
+    // The store must remain visible even if the following field traps.
+    let partial = [0x20, 0, 0x41, 42, 0x36, 2, 0, 0x20, 0, 0x28, 2, 4];
+    // A computed address stays live across the deferred value of a store.
+    // The following two loads have different widths and share the new base.
+    let fields = [
+        0x20, 0, 0x41, 4, 0x6a, 0x41, 17, 0x36, 2, 0, 0x20, 0, 0x2d, 0, 0, 0x21, 1, 0x20, 0, 0x28,
+        2, 4, 0x20, 1, 0x6a,
+    ];
     let wasm = wasm_module(&[
         type_sec(&[(&[0x7f], &[0x7f])]),
-        func_sec(&[0, 0, 0]),
+        func_sec(&[0, 0, 0, 0, 0, 0]),
         section(5, &[1, 1, 1, 2]),
-        export_sec(&[("write", 0, 0), ("join", 0, 1), ("larger", 0, 2)]),
+        export_sec(&[
+            ("write", 0, 0),
+            ("join", 0, 1),
+            ("larger", 0, 2),
+            ("rebase", 0, 3),
+            ("partial", 0, 4),
+            ("fields", 0, 5),
+            ("wtime:memory", 2, 0),
+        ]),
         code_sec(&[
             enc_body(&[], &write),
             enc_body(&[], &join),
             enc_body(&[], &larger),
+            enc_body(&[], &rebase),
+            enc_body(&[], &partial),
+            enc_body(&[(1, 0x7f)], &fields),
         ]),
     ]);
     for guard_pages in [false, true] {
@@ -615,9 +640,12 @@ fn oracle_baseline_memory_ranges_across_writes_and_joins() {
                 c("join", ArgSpec::I32(0)),
                 c("join", ArgSpec::I32(65533)),
                 c("larger", ArgSpec::I32(65532)),
+                c("rebase", ArgSpec::I32(65532)),
+                c("partial", ArgSpec::I32(65532)),
+                c("fields", ArgSpec::I32(65524)),
             ],
             &[],
-            &[],
+            &[(65524, 12)],
             crate::x64::X64CompileOptions {
                 guard_pages,
                 ..Default::default()

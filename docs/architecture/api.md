@@ -56,6 +56,13 @@ module-wide analysis needs only a subset of instructions. The predicate runs
 on worker threads after each body passes validation. Keep it free of side
 effects because another body can still fail.
 
+Use `try_validate_projected_with` to collect compiler data in the same pass.
+A worker initializes one state per validated function using the original
+instruction count. The visitor sees each instruction in source order, updates
+the state, and chooses whether to retain the instruction in the projection.
+The function returns states in definition order only after all module checks
+succeed. Keep provisional data inside the state until then.
+
 The decoder counts expanded locals before allocating them. It uses the bytes
 remaining in each body as upper bounds for instruction and immediate element
 counts. Validation checks every full body against the module environment and

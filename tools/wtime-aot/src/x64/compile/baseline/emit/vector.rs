@@ -45,7 +45,7 @@ impl Emitter<'_> {
                 if op == 0xfd0b {
                     self.pop_vector(Xmm0)?;
                 }
-                let addr = self.memory_address(*offset, 16)?;
+                let addr = self.memory_address(*offset, 16, &[])?;
                 if op == 0xfd0b {
                     self.a.movdqu_mx(addr, Xmm0);
                     return Some(());

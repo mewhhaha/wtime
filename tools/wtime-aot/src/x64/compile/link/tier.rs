@@ -86,6 +86,19 @@ impl<'a> TierPatch<'a> {
     /// Returns (definition ordinal, entry address) pairs to publish only after
     /// code permissions have been finalized. The mapping must never move.
     pub fn link_into(self, call: usize, mapping: &mut [u8]) -> Result<Vec<(usize, usize)>, String> {
+        self.link_with_targets(call, mapping, &[])
+    }
+
+    /// As in [Self::link_into], but calls to previously installed definitions
+    /// can go directly to their permanent entry. Supply a snapshot indexed by
+    /// definition ordinal with zero for unpromoted functions. The caller must
+    /// keep those mappings alive for the lifetime of the linked batch.
+    pub fn link_with_targets(
+        self,
+        call: usize,
+        mapping: &mut [u8],
+        installed: &[usize],
+    ) -> Result<Vec<(usize, usize)>, String> {
         let base = mapping.as_ptr() as usize;
         if !base.is_multiple_of(PAGE) || mapping.len() != self.bytes {
             return Err("invalid tier mapping".into());
@@ -105,8 +118,16 @@ impl<'a> TierPatch<'a> {
         let mut functions = addresses(&self.baseline.functions)?;
         let helpers = addresses(&self.baseline.helpers)?;
         let mut entries = Vec::with_capacity(self.bodies.len());
-        // Direct calls within this batch can skip dispatch. All other calls
-        // use stable baseline entries so future promotions stay visible.
+        // Two batches can be farther apart than either is from the baseline.
+        // Keep dispatch for distant entries and for functions still warming up.
+        for (addr, &entry) in functions[self.imports..].iter_mut().zip(installed) {
+            if entry != 0
+                && entry.abs_diff(base) <= i32::MAX as usize
+                && entry.abs_diff(base + self.text) <= i32::MAX as usize
+            {
+                *addr = entry as u64;
+            }
+        }
         for b in &self.bodies {
             functions[self.imports + b.definition] = (base + b.entry) as u64;
             entries.push((b.definition, base + b.entry));

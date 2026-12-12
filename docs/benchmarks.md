@@ -474,6 +474,73 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### Register reuse and projected lowering
+
+This comparison starts from the updated emitter in the v0.11.0 comparison
+below. It measures the additional effect of forwarding single-use locals,
+reading register and stack operands directly, and lowering instructions on
+the validation workers. Both builds used Rust 1.99.0 release mode, the native
+ISA and the same Ryzen 7 7800X3D.
+
+On the [Gdev tutorial](../tools/wtime-aot/host/examples/auto_tier/README.md#comparison-with-v0110),
+3,594 of 3,597 functions used direct emission. The other three went through
+SSA. The baseline image matched byte for byte with one worker, eight workers,
+and eight workers with a 5 MiB custom section added to trigger the sparse
+path above 12 MiB.
+
+The in-memory timings cover compilation through ELF generation in a fresh
+process with eight jobs. The table gives medians of 32 interleaved pairs
+after a warmup pair. CPU and peak RSS cover the whole process.
+
+| Mode | Wall (ms) | CPU (ms) | Peak RSS (MiB) | Initial ELF (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 68.26 → 59.19 | 358.45 → 315.28 | 84.8 → 84.3 | 15,868,568 → 15,557,272 |
+| Automatic | 61.43 → 58.30 | 352.83 → 313.87 | 93.3 → 92.5 | 16,052,888 → 15,737,496 |
+
+Baseline validation now includes initial lowering and rose from 25.30 to
+30.38 ms. Median function compilation fell from 36.14 to 24.53 ms. Worker
+scheduling affected wall times on this shared machine. In a separate,
+busier 15-pair trial, baseline wall time fell from 118 to 112 ms and automatic
+wall time rose from 106 to 118 ms. CPU time fell in both modes.
+
+The CLI measurements below include process startup, cache lookup, hashing
+and writing the library. Each cell compares medians over 13 fresh-cache pairs
+using the command below with `--jobs 0`. These ran separately from the
+eight-worker in-memory tests.
+
+| Input | Wall (ms) | CPU (ms) | Library (bytes) |
+| --- | ---: | ---: | ---: |
+| Gdev routes | 63.46 → 59.00 | 370.37 → 328.07 | 15,913,624 → 15,602,328 |
+| Gdev routes with `--guard-pages` | 56.89 → 52.11 | 355.31 → 312.50 | 13,898,472 → 13,583,080 |
+| Citadel | 13.21 → 13.15 | 51.83 → 46.17 | 1,876,632 → 1,827,480 |
+| Gdev tutorial | 58.78 → 55.77 | 363.93 → 325.40 | 15,868,568 → 15,557,272 |
+
+### Baseline comparison with v0.11.0
+
+The table compares the published v0.11.0 Linux x64 CLI with the updated
+release-mode emitter on a shared Ryzen 7 7800X3D. Each pair shows the
+reference followed by the updated compiler. The measurements use the
+fresh-cache baseline command below with 13 interleaved rounds per build,
+alternating the order each round. Each value is a median. CPU time sums
+user and system time across compiler threads. Wall time includes file I/O
+and scheduling. Machine load varied substantially, so compare only within
+each pair. Library sizes are decimal MB.
+
+| Input | Wall time (ms) | CPU time (ms) | Library (MB) |
+| --- | ---: | ---: | ---: |
+| Gdev routes | 86.64 → 80.26 | 384.29 → 378.47 | 17.94 → 15.91 |
+| Gdev routes with `--guard-pages` | 119.23 → 110.91 | 369.38 → 372.42 | 14.88 → 13.90 |
+| Citadel | 21.57 → 20.35 | 56.80 → 55.04 | 2.09 → 1.88 |
+| Gdev tutorial | 118.15 → 105.95 | 386.55 → 379.38 | 17.89 → 15.87 |
+
+The emitter avoids unnecessary operand spills and shares bounds checks
+across adjacent scalar field reads. Guarded builds already omit those
+checks, so their size reduction is smaller. See the [tutorial and route
+measurements](../tools/wtime-aot/host/examples/auto_tier/README.md#comparison-with-v0110)
+for runtime costs, image sizes after promotion and input identification.
+
+### Earlier compiler comparison
+
 Measured on 2026-12-12 with Rust 1.99.0 release builds on Linux x86-64
 (Ryzen 7 7800X3D, 16 logical CPUs). Each cell is the median of 13 fresh-cache
 builds, reversing compiler order each round. Wall time includes process

@@ -121,9 +121,10 @@ next batch.
 
 A background worker compiles the selected functions from the validated module.
 Large batches can use up to four threads within the configured job count.
-It links them against the resident helpers and constants. Calls within a batch
-can go directly to optimized code. Other calls keep using the stable baseline
-entries, including calls through Wasm tables. Later batches can therefore
+It links them against the resident helpers and constants. Direct calls can
+target optimized code in the same batch or in a previously installed batch
+within reach. Calls through Wasm tables and calls to unpromoted or distant
+functions still use stable baseline entries. Later batches can therefore
 promote new callees without changing running code.
 
 Each batch gets a fresh writable mapping within reach of x64 relative calls.
@@ -144,8 +145,10 @@ library owns the handle, memory, globals and destruction throughout.
 - Each function is promoted at most once. A loop inside a single long call
   without callbacks cannot trigger a switch. Promotions only affect subsequent entries.
 - The host retains validation and link metadata, plus two 8-byte slots per
-  definition and a pending flag. Optimized code adds to the resident baseline.
-  The original compiler budget applies across batches.
+  definition and a pending flag. During a promotion the worker also holds
+  a snapshot of installed addresses (8 bytes per definition). Optimized code
+  adds to the resident baseline. The original compiler budget applies across
+  batches.
 - Mapping or linking errors fail the benchmark before publication. Shutdown
   joins any outstanding worker. Timing excludes that join.
 - The layout and relocation metadata are private to the paired compiler and
@@ -154,7 +157,56 @@ library owns the handle, memory, globals and destruction throughout.
 Run the live-state, trap, callback reentry, shutdown and repeated promotion tests with
 `cargo test --locked --manifest-path tools/wtime-aot/host/Cargo.toml --example auto_tier`.
 
-## Pen tutorial results, December 12, 2026
+## Register reuse and projected lowering
+
+The [compiler comparison](../../../../../docs/benchmarks.md#register-reuse-and-projected-lowering)
+uses the updated emitter from the previous v0.11.0 comparison as its starting
+point. The same 1,200-frame tutorial ran with eight compiler jobs. The
+diagnostic adapter measured guest-thread CPU across three interleaved pairs
+for baseline and seven for automatic tiering. Image size includes patches.
+
+| Mode | Guest CPU before, ms (range) | Guest CPU after, ms (range) | Image, MiB |
+| --- | ---: | ---: | ---: |
+| Baseline | 486 (368–545) | 479 (468–540) | 15.13 → 14.84 |
+| Automatic | 273 (228–344) | 261 (217–349) | 19.00 → 18.70 |
+
+All 20 traces matched. The actual plugin also matched the fully optimized
+v0.11.0 compiler on every frame. Median guest CPU decreased slightly, but
+variation between runs was larger than the difference. On the route workload,
+nine interleaved pairs per mode produced the same checksum
+(`fd144fdb3d3718e0`). Median CPU per batch over the last 1,200 of 2,400
+batches went from 256.5 to 252.3 µs in baseline mode and from 104.0 to
+104.2 µs in automatic mode.
+
+## Comparison with v0.11.0
+
+The smaller baseline and direct calls between batches were measured on
+the original 1,200-frame Gdev tutorial identified below. Each row is the
+median of three interleaved runs on a loaded Linux x64 host with eight
+compiler jobs. The diagnostic adapter measured guest-thread CPU between
+callbacks, excluding host work, rendering and background compilation. Image
+size includes the initial ELF and installed page-rounded patches.
+
+| Mode | Guest CPU, ms (range) | Image, MiB |
+| --- | ---: | ---: |
+| v0.11.0 baseline | 606 (580–641) | 17.06 |
+| Updated baseline | 554 (508–663) | 15.13 |
+| v0.11.0 automatic | 327 (324–370) | 20.92 |
+| Updated automatic | 325 (294–446) | 19.00 |
+
+All twelve traces matched. A separate run with the actual plugin also
+matched the v0.11.0 fully optimized compiler on every frame. Image savings
+were consistent. The CPU ranges overlap, so these runs do not establish an
+improvement in tiered gameplay throughput.
+
+On the route module identified below, seven interleaved runs per mode
+used `routes 2400 8` with the native ISA. All returned checksum
+`fd144fdb3d3718e0`. Median guest-thread CPU per batch over the last
+1,200 batches fell from 288.6 to 260.5 µs for baseline execution.
+Automatic mode stayed close to 103 µs (103.4 to 103.6 µs). Most of the
+runtime savings apply before hot code takes over.
+
+## Earlier Pen tutorial results, December 12, 2026
 
 On Linux x64, three interleaved runs per mode replayed the same 1,200-frame
 Gdev tutorial at 1920×1080 with a fixed 60 Hz simulation. All nine input

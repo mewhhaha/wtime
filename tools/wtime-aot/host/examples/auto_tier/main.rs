@@ -98,6 +98,8 @@ mod tests {
                 (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (call $inc)))
                 (if (local.get 0) (then unreachable))
                 (i32.load (i32.const 0)))
+            (func (export "late") (param i32) (result i32)
+                (call $run (local.get 0)))
             (func (export "cold") (param i32) (result i32)
                 (call_indirect (type $step) (local.get 0) (i32.const 0)))
         )"#,
@@ -125,6 +127,15 @@ mod tests {
         assert_eq!(guest.invoke(b"cold", 0).unwrap(), 78);
         assert_eq!(guest.invoke(b"cold", 1).unwrap_err(), trap);
         assert_eq!(guest.counts(), counts);
+
+        // A later batch links a direct call back to the first mapping.
+        // Both normal and trapping calls must still update the same instance.
+        for n in 14..=17 {
+            assert_eq!(guest.invoke(b"late", 0).unwrap(), n * (n + 1) / 2);
+        }
+        assert_eq!(wait_for_batch(&mut guest).hot, 1);
+        assert_eq!(guest.invoke(b"late", 1).unwrap_err(), trap);
+        assert_eq!(guest.invoke(b"late", 0).unwrap(), 190);
     }
 
     fn wait_for_batch(guest: &mut Guest) -> super::native::Promotion {

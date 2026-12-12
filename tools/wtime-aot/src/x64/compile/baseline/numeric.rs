@@ -13,19 +13,22 @@ impl Emitter<'_> {
         match op {
             0x45 | 0x50 => {
                 let wide = op == 0x50;
-                self.pop(Rax, wide);
+                self.pop_alu(wide);
                 self.a.test_rr(wide, Rax, Rax);
                 self.compare(Cond::E);
             }
             0x46..=0x4f | 0x51..=0x5a => {
                 let wide = op >= 0x51;
                 if let Some(imm) = self.take_imm(wide) {
-                    self.pop(Rax, wide);
+                    self.pop_alu(wide);
                     self.a.cmp_ri(wide, Rax, imm);
+                } else if let Some(mem) = self.take_mem() {
+                    self.pop_alu(wide);
+                    self.a.cmp_rm(wide, Rax, mem);
                 } else {
-                    self.pop(Rcx, wide);
-                    self.pop(Rax, wide);
-                    self.a.cmp_rr(wide, Rax, Rcx);
+                    let rhs = self.pop_rhs(wide);
+                    self.pop_alu(wide);
+                    self.a.cmp_rr(wide, Rax, rhs);
                 }
                 let idx = op - if wide { 0x51 } else { 0x46 };
                 self.compare(
@@ -46,20 +49,16 @@ impl Emitter<'_> {
             0x5b..=0x66 => {
                 let double = op >= 0x61;
                 let kind = op - if double { 0x61 } else { 0x5b };
-                self.pop(Rcx, double);
-                self.pop(Rax, double);
+                self.pop_float(Xmm1, double);
+                self.pop_float(Xmm0, double);
                 let (lhs, rhs) = if matches!(kind, 2 | 4) {
                     (Xmm1, Xmm0)
                 } else {
                     (Xmm0, Xmm1)
                 };
                 if double {
-                    self.a.movq_xr(Xmm0, Rax);
-                    self.a.movq_xr(Xmm1, Rcx);
                     self.a.ucomisd(lhs, rhs);
                 } else {
-                    self.a.movd_xr(Xmm0, Rax);
-                    self.a.movd_xr(Xmm1, Rcx);
                     self.a.ucomiss(lhs, rhs);
                 }
                 // Unordered sets ZF, CF and PF. Use ordered above/above-equal
@@ -79,10 +78,14 @@ impl Emitter<'_> {
             0x67..=0x8a => {
                 let wide = op >= 0x79;
                 let kind = op - if wide { 0x79 } else { 0x67 };
+                let commutative = matches!(kind, 3 | 5 | 10..=12);
+                if commutative {
+                    self.commute_rhs();
+                }
                 if matches!(kind,3..=5|10..=17)
                     && let Some(imm) = self.take_imm(wide)
                 {
-                    self.pop(Rax, wide);
+                    self.pop_alu(wide);
                     match kind {
                         3 => self.a.add_ri(wide, Rax, imm),
                         4 => self.a.sub_ri(wide, Rax, imm),
@@ -100,10 +103,30 @@ impl Emitter<'_> {
                     self.result();
                     return Some(());
                 }
-                if kind >= 3 {
-                    self.pop(Rcx, wide);
+                if (commutative || kind == 4)
+                    && let Some(mem) = self.pop_alu_mem(wide, commutative)
+                {
+                    match kind {
+                        3 => self.a.add_rm(wide, Rax, mem),
+                        4 => self.a.sub_rm(wide, Rax, mem),
+                        5 => self.a.imul_rm(wide, Rax, mem),
+                        10 => self.a.and_rm(wide, Rax, mem),
+                        11 => self.a.or_rm(wide, Rax, mem),
+                        12 => self.a.xor_rm(wide, Rax, mem),
+                        _ => unreachable!(),
+                    }
+                    self.result();
+                    return Some(());
                 }
-                self.pop(Rax, wide);
+                let rhs = if matches!(kind, 3..=5 | 10..=12) {
+                    self.pop_rhs(wide)
+                } else {
+                    if kind >= 3 {
+                        self.pop(Rcx, wide);
+                    }
+                    Rcx
+                };
+                self.pop_alu(wide);
                 match kind {
                     0 | 1 => {
                         let bits = if wide { 64 } else { 32 };
@@ -119,13 +142,13 @@ impl Emitter<'_> {
                         }
                     }
                     2 => self.a.popcnt(wide, Rax, Rax),
-                    3 => self.a.add_rr(wide, Rax, Rcx),
-                    4 => self.a.sub_rr(wide, Rax, Rcx),
-                    5 => self.a.imul_rr(wide, Rax, Rcx),
+                    3 => self.a.add_rr(wide, Rax, rhs),
+                    4 => self.a.sub_rr(wide, Rax, rhs),
+                    5 => self.a.imul_rr(wide, Rax, rhs),
                     6..=9 => self.div(wide, kind == 6 || kind == 8, kind >= 8),
-                    10 => self.a.and_rr(wide, Rax, Rcx),
-                    11 => self.a.or_rr(wide, Rax, Rcx),
-                    12 => self.a.xor_rr(wide, Rax, Rcx),
+                    10 => self.a.and_rr(wide, Rax, rhs),
+                    11 => self.a.or_rr(wide, Rax, rhs),
+                    12 => self.a.xor_rr(wide, Rax, rhs),
                     13 => self.a.shl_cl(wide, Rax),
                     14 => self.a.sar_cl(wide, Rax),
                     15 => self.a.shr_cl(wide, Rax),
@@ -140,11 +163,8 @@ impl Emitter<'_> {
                 if matches!(kind, 11..=13) {
                     return None;
                 }
-                if kind >= 7 {
-                    self.pop(Rcx, double);
-                }
-                self.pop(Rax, double);
                 if kind < 2 {
+                    self.pop(Rax, double);
                     let sign = if double { 1 << 63 } else { 1 << 31 };
                     if kind == 0 {
                         self.a.mov_ri64(Rcx, !sign);
@@ -153,11 +173,14 @@ impl Emitter<'_> {
                         self.a.mov_ri64(Rcx, sign);
                         self.a.xor_rr(double, Rax, Rcx);
                     }
-                } else if double {
-                    self.a.movq_xr(Xmm0, Rax);
-                    if kind >= 7 {
-                        self.a.movq_xr(Xmm1, Rcx);
-                    }
+                    self.result();
+                    return Some(());
+                }
+                if kind >= 7 {
+                    self.pop_float(Xmm1, double);
+                }
+                self.pop_float(Xmm0, double);
+                if double {
                     match kind {
                         2..=5 => self
                             .a
@@ -171,10 +194,6 @@ impl Emitter<'_> {
                     }
                     self.a.movq_rx(Rax, Xmm0);
                 } else {
-                    self.a.movd_xr(Xmm0, Rax);
-                    if kind >= 7 {
-                        self.a.movd_xr(Xmm1, Rcx);
-                    }
                     match kind {
                         2..=5 => self
                             .a

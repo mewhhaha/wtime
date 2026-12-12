@@ -273,17 +273,36 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     // Retain admission facts instead of the full instruction array for large
     // baseline builds. Online tiering retains this projection for later
     // batches even with a single initial worker. Offline PGO keeps full bodies.
+    let mut programs = Vec::new();
     let projected = if baseline
         && (vlimits.compile_threads > 1 || (tiering.is_some() && wasm.len() >= 256 * 1024))
         && super::baseline::eligible_options(opts)
         && opts.effective_pgo_profile().is_none()
     {
-        wtime_validate::try_validate_projected(
-            wasm,
-            &x64_validate_features(),
-            &vlimits,
-            module::needs_admission,
-        )
+        // Bound the temporary operation array to 72 MiB (at most one
+        // six-byte operation per input byte). Larger modules, including
+        // large data sections, use the sparse projection alone.
+        if wasm.len() <= 12 * 1024 * 1024 {
+            use super::baseline::Program;
+            wtime_validate::try_validate_projected_with(
+                wasm,
+                &x64_validate_features(),
+                &vlimits,
+                Program::new,
+                Program::visit,
+            )
+            .map(|(projection, ops)| {
+                programs = ops;
+                projection
+            })
+        } else {
+            wtime_validate::try_validate_projected(
+                wasm,
+                &x64_validate_features(),
+                &vlimits,
+                module::needs_admission,
+            )
+        }
     } else {
         None
     };
@@ -729,7 +748,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             config: alloc_cfg,
             budget: &budget,
         }
-        .compile(n_workers)
+        .compile(n_workers, programs)
         .map_err(map_worker_err)?;
         baseline_compile = t.elapsed();
     } else if n_defs > 0 && !used_incremental {

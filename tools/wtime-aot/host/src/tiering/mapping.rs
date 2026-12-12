@@ -58,6 +58,7 @@ impl Mapping {
 
     pub(super) fn load(
         patch: TierPatch<'_>,
+        installed: &[usize],
         call: usize,
     ) -> Result<(Self, Vec<(usize, usize)>), String> {
         let text = patch.text_bytes();
@@ -65,7 +66,7 @@ impl Mapping {
         let ptr = mapping.ptr.as_ptr();
         // SAFETY: freshly allocated, exclusive, zero-initialized memory.
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, mapping.len) };
-        let entries = patch.link_into(call, bytes)?;
+        let entries = patch.link_with_targets(call, bytes, installed)?;
         // SAFETY: the compiler splits the mapping on a page boundary. Set
         // data read-only first, then mark the text prefix read-execute.
         unsafe {

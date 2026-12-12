@@ -3,6 +3,8 @@
 
 mod emit;
 mod numeric;
+mod ops;
+pub(super) use ops::Program;
 
 use super::{RodataConsts, ValidatedBacking, X64CompileOptions};
 use crate::x64::asm::Asm;
@@ -11,8 +13,8 @@ use crate::x64::lower::lower_ir_to_x64_with_outline;
 use crate::x64::module::{CompileBudget, X64FunctionLimits, X64Module};
 use crate::x64::regalloc::{AllocConfig, RegallocScratch, allocate_with_config_and_scratch};
 use crate::x64::{CtxLayout, opt, verify_alloc_with_config, verify_ir};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) fn eligible(m: &X64Module, opts: &X64CompileOptions) -> bool {
     eligible_options(opts)
@@ -38,6 +40,7 @@ pub(super) fn eligible_options(opts: &X64CompileOptions) -> bool {
 
 #[derive(Default)]
 struct Scratch {
+    program: Program,
     lowering: OptIrScratch,
     opt: opt::Stage2Scratch,
     alloc: RegallocScratch,
@@ -92,6 +95,7 @@ type BodySlot = OnceLock<Result<(Asm, Tier), String>>;
 /// Optimization state shared by full baseline builds and smaller batches.
 #[derive(Default)]
 struct Plan {
+    programs: Vec<Mutex<Program>>,
     // Calls can enter direct code without SSA summaries. Conservatively
     // invalidate memory, table and global facts across every call.
     effects: OnceLock<Result<Option<opt::ModuleEffects>, String>>,
@@ -171,10 +175,28 @@ impl Plan {
         let bi = i as u32;
         let fi = module.imports.len() + i;
         let optimize_hot = self.hot.get(i).copied().unwrap_or(false);
-        let body = compiler.body(i)?;
-        if !optimize_hot && let Some(asm) = emit::compile(&body, module, layout, ro, fi, budget)? {
-            return Ok((asm, Tier::Direct));
-        }
+        let body = if !optimize_hot && let Some(program) = self.programs.get(i) {
+            // Each index is scheduled once. Release its compact operations
+            // as soon as the worker has produced native code.
+            let program = std::mem::take(&mut *program.lock().unwrap());
+            let projection = &compiler.validated.decoded().code[i];
+            if let Some(asm) = emit::compile(projection, &program, module, layout, ro, fi, budget)?
+            {
+                return Ok((asm, Tier::Direct));
+            }
+            compiler.body(i)?
+        } else {
+            let body = compiler.body(i)?;
+            if !optimize_hot {
+                scratch.program.lower_body(&body.instructions);
+                if let Some(asm) =
+                    emit::compile(&body, &scratch.program, module, layout, ro, fi, budget)?
+                {
+                    return Ok((asm, Tier::Direct));
+                }
+            }
+            body
+        };
         let mut ir = if let Some(leaf) = self.leaves.get(&(fi as u32)) {
             leaf.clone()
         } else {
@@ -337,9 +359,16 @@ impl Compiler<'_> {
         Ok(bodies)
     }
 
-    pub(super) fn compile(&self, workers: usize) -> Result<Vec<Option<Asm>>, String> {
+    pub(super) fn compile(
+        &self,
+        workers: usize,
+        programs: Vec<Program>,
+    ) -> Result<Vec<Option<Asm>>, String> {
         let decoded = self.validated.decoded();
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            programs: programs.into_iter().map(Mutex::new).collect(),
+            ..Plan::default()
+        };
         if self.opts.effective_pgo_profile().is_some() {
             plan.prepare_profile(self, None)?;
         }

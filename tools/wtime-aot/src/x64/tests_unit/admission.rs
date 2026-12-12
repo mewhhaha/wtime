@@ -809,7 +809,14 @@ fn baseline_preserves_validation_errors_and_mixed_tier_output_across_worker_coun
             },
         )
     };
-    let valid = build(&[0x20, 0]);
+    // Mix a retained call and br_table with inline and wide constants.
+    // The full and projected paths index the retained operands differently.
+    let valid = build(&[
+        0x20, 0, 0x10, 0, // call
+        0x42, 0x7f, 0xa7, 0x6a, // add low bits of i64.const -1
+        0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0xbd, 0xa7, 0x73, // xor f64 bits
+        0x02, 0x40, 0x20, 0, 0x0e, 1, 0, 0, 0xb, // br_table inside a block
+    ]);
     assert_eq!(compile(&valid, 1).unwrap(), compile(&valid, 3).unwrap());
     // An invalid local index in the last function must never reach codegen.
     let invalid = build(&[0x20, 1]);
