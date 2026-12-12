@@ -2,6 +2,22 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.12.0] - 2026-12-12
+
+### Faster x64 baseline builds and smaller libraries
+
+- The x64 baseline compiler keeps more operands in registers, reuses local
+  stack space and shares bounds checks across eligible scalar loads.
+- Validation workers prepare compact operations for eligible inputs up to
+  12 MiB. The new `wtime_validate::try_validate_projected_with` API collects
+  per-function compiler data while preserving aggregate validation checks.
+- Functions promoted in later batches can call previously optimized code
+  directly. Fully optimized builds remain the default and cdylib ABI 8 is unchanged.
+- The Gdev tutorial baseline library shrank from 17.89 MB in v0.11.0 to
+  15.56 MB. See the [paired compiler measurements](docs/benchmarks.md#register-reuse-and-projected-lowering)
+  and [runtime results](tools/wtime-aot/host/examples/auto_tier/README.md#register-reuse-and-projected-lowering).
+- Isolated the AOT host interrupt-slot exhaustion test from concurrent stores.
+
 ## [0.11.0] - 2026-12-12
 
 ### Optional online tiering for Linux x86-64
