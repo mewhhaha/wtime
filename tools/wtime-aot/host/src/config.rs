@@ -1072,6 +1072,7 @@ pub(crate) struct EnginePool {
     pub(crate) max_tables: usize,
     pub(crate) max_stacks: usize,
     pub(crate) max_unused_warm_slots: usize,
+    #[cfg(unix)]
     pub(crate) memory_keep_resident: usize,
     pub(crate) async_stack_keep_resident: usize,
     pub(crate) active_stores: AtomicUsize,
@@ -1097,6 +1098,7 @@ impl EnginePool {
             max_tables: p.total_tables as usize,
             max_stacks,
             max_unused_warm_slots: p.max_unused_warm_slots as usize,
+            #[cfg(unix)]
             memory_keep_resident: p.memory_keep_resident,
             async_stack_keep_resident: p.async_stack_keep_resident,
             active_stores: AtomicUsize::new(0),
@@ -1917,6 +1919,7 @@ impl PoolMemoryPermit {
         self.pool.push_warm_memory(slot);
     }
 
+    #[cfg(unix)]
     pub(crate) fn memory_keep_resident(&self) -> usize {
         self.pool.memory_keep_resident
     }

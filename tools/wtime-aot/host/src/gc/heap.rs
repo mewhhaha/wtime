@@ -794,9 +794,10 @@ impl GcHeap {
             } else {
                 self.interrupt.set_region(space_start, keep_commit);
             }
-            let mut anon_tail_start = keep_commit;
+            #[cfg(not(target_os = "linux"))]
+            let anon_tail_start = keep_commit;
             #[cfg(target_os = "linux")]
-            if !is_b && self.old_a_cow_bytes > keep_commit {
+            let anon_tail_start = if !is_b && self.old_a_cow_bytes > keep_commit {
                 let cow_drop_end = self.old_a_cow_bytes.min(cur_commit);
                 let cow_drop_len = cow_drop_end - keep_commit;
                 let cow_ptr = (space_start + keep_commit) as *mut libc::c_void;
@@ -815,9 +816,13 @@ impl GcHeap {
                 };
                 if replaced != libc::MAP_FAILED {
                     self.old_a_cow_bytes = keep_commit;
-                    anon_tail_start = cow_drop_end;
+                    cow_drop_end
+                } else {
+                    keep_commit
                 }
-            }
+            } else {
+                keep_commit
+            };
             if cur_commit > anon_tail_start {
                 let tail_ptr = (space_start + anon_tail_start) as *mut std::ffi::c_void;
                 let tail_len = cur_commit - anon_tail_start;

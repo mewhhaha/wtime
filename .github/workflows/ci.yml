@@ -50,7 +50,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Clang, LLD, and LLVM tools for native AOT backend tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm
+        run: |
+          # These packages come from Ubuntu. Unrelated third-party feeds on
+          # hosted runners can fail independently of the Ubuntu mirror.
+          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$ubuntu" ]]; then ubuntu=/etc/apt/sources.list; fi
+          sources=(-o "Dir::Etc::sourcelist=$ubuntu" -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${sources[@]}" update
+          sudo apt-get "${sources[@]}" install -y --no-install-recommends clang lld llvm
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.0

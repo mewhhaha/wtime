@@ -618,7 +618,7 @@ impl ContFiberBox {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[inline]
     fn from_heap(boxed: Box<ContFiber>) -> Self {
-        let ptr = unsafe { std::ptr::NonNull::new_unchecked(Box::into_raw(boxed)) };
+        let ptr = Box::into_non_null(boxed);
         Self {
             ptr,
             heap_owned: true,

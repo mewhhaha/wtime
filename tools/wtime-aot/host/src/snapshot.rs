@@ -3523,9 +3523,10 @@ where
         let delta = new_old_base.wrapping_sub(snap.source_old_base);
 
         if live_bytes > 0 {
-            let mut copied_prefix = 0usize;
+            #[cfg(not(target_os = "linux"))]
+            let copied_prefix = 0;
             #[cfg(target_os = "linux")]
-            if let Some(cow) = snap.cow_backing() {
+            let copied_prefix = snap.cow_backing().map_or(0, |cow| {
                 use std::os::fd::AsRawFd;
                 let cow_vma_bytes = cow.vma_bytes;
                 let cow_heap_bytes = cow_vma_bytes - crate::gc::SPACE_START_PAD;
@@ -3538,9 +3539,11 @@ where
                             .map_old_a_cow_prefix(cow.fd.as_raw_fd(), cow_vma_bytes)
                     }
                 {
-                    copied_prefix = cow_heap_bytes;
+                    cow_heap_bytes
+                } else {
+                    0
                 }
-            }
+            });
             if copied_prefix == 0 {
                 unsafe { store.gc.detach_old_a_cow_prefix() };
             }

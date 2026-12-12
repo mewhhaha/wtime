@@ -1329,6 +1329,7 @@ impl InterruptHandle {
 
     /// Returns `true` if `interrupt()` ever transitioned any Store memory region's protection.
     #[inline]
+    #[cfg(unix)]
     pub(crate) fn ever_protected(&self) -> bool {
         self.state.prot_change_count.load(Ordering::Acquire) != 0
     }

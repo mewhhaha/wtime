@@ -3267,15 +3267,17 @@ mod tests {
     #[test]
     fn portable_isa_envelope_roundtrip_and_subset_check() {
         let engine_native = Engine::default();
-        let mut cfg_v2 = crate::Config::new();
-        cfg_v2.target_cpu("x86-64-v2").expect("valid x86-64-v2");
-        let engine_v2 = Engine::new(&cfg_v2).expect("v2 engine");
+        let mut cfg_portable = crate::Config::new();
+        cfg_portable
+            .target_cpu("portable")
+            .expect("valid portable target");
+        let engine_portable = Engine::new(&cfg_portable).expect("portable engine");
         assert_eq!(
-            engine_v2.precompile_compatibility_hash(),
+            engine_portable.precompile_compatibility_hash(),
             engine_native.precompile_compatibility_hash(),
             "target_cpu must not diverge precompile_compatibility_hash"
         );
-        assert_eq!(engine_v2.inner.compile_isa_mask, 0);
+        assert_eq!(engine_portable.inner.compile_isa_mask, 0);
 
         let mut bad_cfg = crate::Config::new();
         assert!(bad_cfg.target_cpu("not-a-real-cpu").is_err());
@@ -3287,19 +3289,22 @@ mod tests {
             0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
         ];
 
-        // Precompile for x86-64-v2 and load on the default (potentially AVX-512) native Engine.
-        let v2_bytes = engine_v2
+        // Load the portable artifact on a native engine, including hosts with a wider ISA.
+        let portable_bytes = engine_portable
             .precompile_module(wasm)
-            .expect("precompile x86-64-v2");
+            .expect("precompile portable");
         let expected_sha = Some(crate::bundle::sha256_digest(wasm));
-        let (_, _, parsed_v2_sha, parsed_v2_isa) =
-            parse_serialized_envelope_slice(&engine_native, &v2_bytes).expect("parse v2 envelope");
-        assert_eq!(parsed_v2_sha, expected_sha);
-        assert_eq!(parsed_v2_isa, 0);
-        let loaded_v2 = unsafe { Module::deserialize(&engine_native, &v2_bytes) }
-            .expect("native engine must load x86-64-v2 artifact");
-        assert_eq!(loaded_v2.inner.required_isa, 0);
-        let reserialized = loaded_v2.serialize().expect("re-serialize v2 module");
+        let (_, _, parsed_portable_sha, parsed_portable_isa) =
+            parse_serialized_envelope_slice(&engine_native, &portable_bytes)
+                .expect("parse portable envelope");
+        assert_eq!(parsed_portable_sha, expected_sha);
+        assert_eq!(parsed_portable_isa, 0);
+        let loaded_portable = unsafe { Module::deserialize(&engine_native, &portable_bytes) }
+            .expect("native engine must load portable artifact");
+        assert_eq!(loaded_portable.inner.required_isa, 0);
+        let reserialized = loaded_portable
+            .serialize()
+            .expect("re-serialize portable module");
         let (_, _, re_sha, re_isa) = parse_serialized_envelope_slice(&engine_native, &reserialized)
             .expect("parse re-serialized envelope");
         assert_eq!(re_sha, expected_sha);
@@ -3329,7 +3334,7 @@ mod tests {
         }
 
         // Patching required_isa to an unsupported feature bit must fail cleanly on both slice and file paths.
-        let mut unsupported = v2_bytes.clone();
+        let mut unsupported = portable_bytes.clone();
         let isa_off = unsupported.len() - 24;
         unsupported[isa_off..isa_off + 4].copy_from_slice(&(1u32 << 31).to_le_bytes());
         let err = unsafe { Module::deserialize(&engine_native, &unsupported) }
