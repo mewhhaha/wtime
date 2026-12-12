@@ -2,6 +2,24 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.13.0] - 2026-12-12
+
+### Streaming validation and smaller x64 baseline builds
+
+- New Rust APIs `DecodedModule::stream_body`, `BodyStream` and
+  `wtime_validate::try_validate_streaming_with` let consumers process function
+  bodies incrementally. The validator returns results after module-wide checks.
+- The x64 baseline compiler streams eligible bodies through validation and
+  lowering, keeps locals in registers across loops and calls, and avoids
+  redundant copies and bounds checks. The Gdev tutorial baseline library
+  shrank from 15.56 MB in v0.12.0 to 14.08 MB.
+- The optional Linux x86-64 tiering plugin can inline small helpers that
+  read memory within the same module. It preserves bounds checks. Gdev routes
+  used less guest CPU after promotion, while gameplay results were mixed.
+  See the [compiler and runtime measurements](docs/benchmarks.md#scalar-decoding-and-promotion-of-memory-helpers).
+- Added `OptLevel::ShortRun` for eligible uncached x64 Store modules (#1).
+  Fully optimized builds remain the default and cdylib ABI 8 is unchanged.
+
 ## [0.12.0] - 2026-12-12
 
 ### Faster x64 baseline builds and smaller libraries
