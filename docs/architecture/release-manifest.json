@@ -53,50 +53,50 @@
   "evidence": {
     "core3": {
       "path": "docs/verification/core3.json",
-      "sha256": "f6d4663974e41b6aa9ad651ebac3850b113b9c1cb1b71a0b90ec8edd4e68e8fb"
+      "sha256": "259a78220538a002ae9ad95b0d580caecb5277b53881381337abfc88e01b4453"
     },
     "phase3": {
       "path": "docs/verification/phase3.json",
-      "sha256": "95bb1332bebb6238f0f6a3f02e23986059facdbff39c88301d1df6d6f7c71424"
+      "sha256": "ea582a58250b270e87e2fe6e874ac70dd9771a6316ddef7f91c03f30c6b5c587"
     },
     "feature_profiles": {
       "path": "docs/verification/feature-profiles.json",
-      "sha256": "1ead3cbd543d00c8c2737819f689fa4e89db57c409ad8d6690138dd9fa5c4493"
+      "sha256": "4a80b29b87dfa5de544a5ac92bb009e1be39ad4c453956abcb4ca75bdd229909"
     },
     "interactions": {
       "path": "docs/verification/interactions.json",
-      "sha256": "a1ed90f6b40a8a05797fe7a7769940b8b64c615d74b056ce4b9698db31cf2bc4",
+      "sha256": "211ef42b57491843e13e513e865a10d3622e61456c18e98dad3f8eb465a61c21",
       "corpus_report": "docs/verification/interaction-corpus.json",
-      "corpus_sha256": "c5a961d3da307844dafb2b7ee771e34975a4178e53537cd4e1bbdf2fe17dd6ca"
+      "corpus_sha256": "84c59de0fce9d9fef1d1fd3a058d03403dc42afe612f37ff025be92769251d34"
     },
     "fuzz": {
       "path": "docs/verification/fuzz.json",
-      "sha256": "714ab61fea949994746524f820f5c42c451eb759415f8f41f59bf1bb712675ac"
+      "sha256": "1e9a8bff60a1fe837f7c80b62d82da001df9e02b411797f0bf3da0f683c3af3b"
     },
     "differential": {
       "path": "docs/verification/differential.json",
-      "sha256": "adbc1ca594f357a80d74e7a740e198c93fcd2f2ac5b2cf1b19409adb5b764e76"
+      "sha256": "248608100a97bac31d0e2d8c8c97d55162ec1449147295e2cf38f80e20359227"
     },
     "hardening": {
       "path": "docs/verification/native-x86_64.json",
-      "sha256": "7855ad775da669445a96f995063138dcf09f36a78f4774a9724746f120f22ee0"
+      "sha256": "cec7291797aef2df8aef1de4f1689b545f2bd6eab158f33ead7f7d7adf893d4e"
     },
     "build_final": {
       "path": "docs/verification/build-final.json",
-      "sha256": "6bca9c8e1a823e130c690326e4cf08bf0e9c8ba35c166dab129a9f5d7b59231c"
+      "sha256": "1e387a75d655cf2507f3adcb3d09a22a5a5831fbf16a59b508e7ebb0e81bf59d"
     },
     "api_docs": {
       "path": "docs/verification/api-docs.json",
-      "sha256": "e225473553da12fca33e0ebbc31e7d747dcdb15a24d2c71a55ea0982d38c62b1"
+      "sha256": "87a3a95ab396f7e7353b50e39fa0b0299f71448b6be8cf6fb41e5f17bc1394e4"
     },
     "native_x86_64": {
       "path": "docs/verification/native-x86_64.json",
-      "sha256": "7855ad775da669445a96f995063138dcf09f36a78f4774a9724746f120f22ee0"
+      "sha256": "cec7291797aef2df8aef1de4f1689b545f2bd6eab158f33ead7f7d7adf893d4e"
     },
     "allocation_failure": {
       "path": "docs/verification/allocation-failure.json",
-      "sha256": "921ada619f8e04d9fce17d320679c7c5e96a5a336c74574a2c0ea44eac405e52"
+      "sha256": "2d12dd0133631fe695467fdd95453914e3ffc4715ed1c1e4087911750c7b9646"
     }
   },
-  "source_sha256": "72267b0bc607e02dac2aa81d72ac48bb6a1b8e1171dd7f5999403c01fd0da756"
+  "source_sha256": "4d93e42a4d83aab674c47353bc4a6a4e4ee2514b3a3b2ea4187809af3c3a84cd"
 }
