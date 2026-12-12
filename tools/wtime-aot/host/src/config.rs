@@ -26,6 +26,10 @@ pub enum OptLevel {
     /// Reduce x64 compilation work for short-lived modules. Retain normal
     /// optimization for cached builds, profiles and custom layouts.
     ShortRun,
+    /// Compile eligible uncached x64 Store modules with one independent SSA
+    /// pass per function. Reduces compilation work at the cost of slower
+    /// guest execution. Unsupported configurations retain normal optimization.
+    FastCompile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -651,7 +655,7 @@ impl Config {
     }
 
     /// Sets the native AOT optimization level (`OptLevel::None`, `OptLevel::Speed`,
-    /// `OptLevel::SpeedAndSize`, or `OptLevel::ShortRun`). Native alias for [`Self::cranelift_opt_level`].
+    /// `OptLevel::SpeedAndSize`, `OptLevel::ShortRun`, or `OptLevel::FastCompile`). Native alias for [`Self::cranelift_opt_level`].
     pub fn opt_level(&mut self, level: OptLevel) -> &mut Self {
         self.opt_level = level;
         self

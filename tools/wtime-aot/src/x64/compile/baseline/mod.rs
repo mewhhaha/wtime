@@ -18,18 +18,34 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) fn eligible(m: &X64Module, opts: &X64CompileOptions) -> bool {
-    eligible_options(opts)
+    let store = opts.target == crate::x64::module::X64Target::StoreCdylib;
+    // The Store path uses full decoded bodies and SSA throughout. Keep
+    // sessions, profiles and special layouts on the optimizing pipeline.
+    let supported = if store {
+        standard_options(opts)
+            && opts.effective_pgo_profile().is_none()
+            && opts.inc_cache_dir.is_none()
+            && opts.cache_key_salt.is_none()
+            && m.extra_memories.is_empty()
+            && m.imported_globals.is_empty()
+            && !m.uses_call_ref
+    } else {
+        eligible_options(opts) && !m.memory64
+    };
+    supported
         && !m.uses_gc
         && !m.uses_exceptions
         && !m.uses_continuations
         && !m.uses_threads
-        && !m.memory64
         && !m.memory_shared
 }
 
 pub(super) fn eligible_options(opts: &X64CompileOptions) -> bool {
-    opts.target != crate::x64::module::X64Target::StoreCdylib
-        && !opts.debug_info
+    opts.target != crate::x64::module::X64Target::StoreCdylib && standard_options(opts)
+}
+
+fn standard_options(opts: &X64CompileOptions) -> bool {
+    !opts.debug_info
         && !opts.consume_fuel
         && !opts.spectre_mitigations
         && opts.pgo_gen_path.is_none()
@@ -185,7 +201,10 @@ impl Plan {
             compiler.body(i)?
         } else {
             let body = compiler.body(i)?;
-            if !optimize_hot {
+            // The direct emitter assumes memory32 and a standalone context.
+            // Store modules keep the common checked SSA lowering, including
+            // memory64 addressing, host imports and runtime traps.
+            if !optimize_hot && opts.target != crate::x64::module::X64Target::StoreCdylib {
                 scratch.program.lower_body(&body.instructions);
                 if let Some(asm) =
                     emit::compile(&body, &scratch.program, module, layout, ro, fi, budget)?

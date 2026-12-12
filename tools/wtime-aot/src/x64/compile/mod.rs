@@ -563,7 +563,9 @@ pub fn compile_wasm_to_x64_short_run(
 }
 
 /// Compiles eligible scalar and SIMD functions directly after a local lifetime scan.
-/// Large parallel builds use projected validation to bound retained instruction storage.
+/// Eligible Store modules use full validation and per-function SSA lowering,
+/// including for memory64. They never enter the direct memory32 emitter.
+/// Large standalone builds use projected validation to bound instruction storage.
 /// A matching PGO profile selects hot functions for SSA optimization. Unsupported
 /// bodies use SSA too. Modules needing GC, special instrumentation or custom IR
 /// limits use the regular pipeline. This entry point skips incremental IR caching.
