@@ -26,9 +26,10 @@ pub enum OptLevel {
     /// Reduce x64 compilation work for short-lived modules. Retain normal
     /// optimization for cached builds, profiles and custom layouts.
     ShortRun,
-    /// Compile eligible uncached x64 Store modules with one independent SSA
-    /// pass per function. Reduces compilation work at the cost of slower
-    /// guest execution. Unsupported configurations retain normal optimization.
+    /// Reduce compilation work for eligible uncached x64 Store modules.
+    /// Optimize selected nested loops and small helpers within a bounded
+    /// search. Other functions may run more slowly. Unsupported configurations
+    /// retain normal optimization.
     FastCompile,
 }
 

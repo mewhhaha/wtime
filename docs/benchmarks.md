@@ -474,6 +474,45 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### FastCompile for x64 Store modules
+
+These local measurements compare the default `OptLevel::Speed`, the
+[initial FastCompile implementation](https://github.com/mewhhaha/wtime/pull/4)
+at `0251abd`, and [FastCompile with selective optimization](../tools/wtime-aot/README.md#short-lived-x64-store-modules).
+The last version also reuses memory checks across dominated blocks.
+All builds used Rust 1.99.0 in release mode on a shared Linux x64 Ryzen 7
+7800X3D. No compiler cache, profile or runtime promotion was used.
+
+| Workload and metric | Speed | Initial FastCompile | Revised FastCompile |
+| --- | ---: | ---: | ---: |
+| Gdev routes, compile and load (ms) | 316.72 | 153.92 | 159.36 |
+| Gdev routes, 2,400 batches (ms of thread CPU) | 156.50 | 207.74 | 156.42 |
+| Gdev routes, serialized bytes | 12,374,773 | 13,247,221 | 13,136,629 |
+| Goose Memory64, compile and load (ms) | 598.67 | 326.41 | 323.56 |
+| Goose Memory64, guest execution (ms) | 1,376 | 1,478 | 1,434 |
+| Goose Memory64, serialized bytes | 20,865,781 | 27,652,853 | 25,985,781 |
+
+Compile and load times are median `Module::new` wall times over nine
+interleaved fresh processes after warmup, with parallel compilation enabled.
+Serialization took place after the timer stopped. Execution used a
+separate series. The [route workload](../tools/wtime-aot/host/examples/auto_tier/routes.rs)
+ran on one pinned logical CPU for nine measured rounds after warmup. Every
+round produced `fd144fdb3d3718e0`. Differences below a millisecond on this
+workload are within run-to-run variation.
+
+The [Goose self-build](https://github.com/mewhhaha/goose-to-wasm/tree/b73d56f13b59cc43b89b72ad4aadf0acf4e1346e/bench/results/2026-12-12/cold-tiers)
+used two compiler jobs and the frozen tree at `aeb051c`. Six runs per mode
+produced identical 9,892,635-byte Wasm files. The large entry functions
+exceeded the search budget. Guest execution remained about 4% slower
+than Speed, while median elapsed process time fell from 2.06 s to 1.78 s.
+
+Across the same benchmark's eight examples at both address widths, the
+sums of per-example medians over seven runs were 88.8 / 49.1 / 62.4 ms
+for compilation and 143.9 / 250.7 / 147.5 ms for execution, in table order.
+Sorting accounts for most of the execution time. All outputs matched the
+reference. On Memory64 Life alone, selective optimization raised compilation
+from 3.66 to 6.62 ms and reduced execution from 7.64 to 2.30 ms.
+
 ### Compact SSA input, baseline edits and cached promotion
 
 Measured on 2026-12-12 against the v0.13.0 Linux x64 release on a shared

@@ -95,3 +95,50 @@ fn fast_compile_preserves_checks_on_sibling_paths_and_wider_accesses() {
         }
     }
 }
+
+#[test]
+fn fast_compile_nested_loops_keep_helper_traps_and_store_effects() {
+    // The exported wrapper reaches the kernel through a direct call. A
+    // trapping load in the inner loop must leave all prior stores visible.
+    let wasm = wat::parse_str(
+        r#"(module
+        (memory i64 1 2)
+        (func $read (param i64) (result i32) (i32.load8_u (local.get 0)))
+        (func $rows (param $addr i64)
+            (local $row i32) (local $col i32)
+            (loop $outer
+                (local.set $col (i32.const 0))
+                (block
+                    (loop $inner
+                        (i32.store (i64.const 0)
+                            (i32.add (i32.load (i64.const 0))
+                                (i32.add (call $read (local.get $addr)) (i32.const 1))))
+                        (local.set $addr (i64.add (local.get $addr) (i64.const 1)))
+                        (local.set $col (i32.add (local.get $col) (i32.const 1)))
+                        (br_if $inner (i32.lt_u (local.get $col) (i32.const 3)))))
+                (local.set $row (i32.add (local.get $row) (i32.const 1)))
+                (br_if $outer (i32.lt_u (local.get $row) (i32.const 2)))))
+        (func (export "run") (param i64) (call $rows (local.get 0)))
+        (func (export "count") (result i32) (i32.load (i64.const 0))))"#,
+    )
+    .unwrap();
+    let mut config = Config::new();
+    config.opt_level(OptLevel::FastCompile);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(&engine, wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let run = instance
+        .get_typed_func::<i64, ()>(&mut store, "run")
+        .unwrap();
+    let count = instance
+        .get_typed_func::<(), i32>(&mut store, "count")
+        .unwrap();
+    run.call(&mut store, 65530).unwrap();
+    assert_eq!(count.call(&mut store, ()).unwrap(), 6);
+    let err = run.call(&mut store, 65532).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+    assert_eq!(count.call(&mut store, ()).unwrap(), 10);
+}

@@ -235,7 +235,7 @@ level based on how often you expect to run the compiled code.
 | --- | --- | --- |
 | `OptLevel::Speed` (default) | Repeated calls or compute-heavy loops | Full optimization |
 | `OptLevel::ShortRun` | Short runs with meaningful guest computation | Keeps inlining, control-flow cleanup and global value numbering, skips expensive loop and vector passes |
-| `OptLevel::FastCompile` | One-off runs dominated by compilation | Compiles each function independently with SSA and register allocation, skipping whole-module optimization |
+| `OptLevel::FastCompile` | One-off runs dominated by compilation | Uses per-function SSA and selectively optimizes nested loops and small helpers |
 
 ```rust
 use wtime_aot_host::{Config, Engine, Module, OptLevel};
@@ -248,8 +248,14 @@ let module = Module::new(&engine, wasm_bytes)?;
 
 All three modes validate the entire module and compile every function up
 front. Measure `Module::new`, execution time and serialized size separately.
-`FastCompile` can produce larger images and slower guest code. The Store
-does not promote hot functions at runtime.
+`FastCompile` follows direct calls from exports and the start function
+within a fixed search budget. It applies the optimizing pipeline to selected
+nested loops and small helpers before execution. This can spend more compile
+time on small programs dominated by one loop nest. Code reached through
+indirect calls or large dispatch functions can still run more slowly, and
+images can be larger than with `Speed`. The Store does not promote functions
+at runtime. See the [Store benchmarks](../../docs/benchmarks.md#fastcompile-for-x64-store-modules)
+for compile time, execution time and image size.
 
 Both short-lived modes use the regular pipeline with configured caches,
 profiles, custom function ordering or outlining, or a different engine

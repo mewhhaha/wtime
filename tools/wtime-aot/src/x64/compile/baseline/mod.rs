@@ -119,8 +119,10 @@ struct Plan {
     hot: Vec<bool>,
 }
 
+const MAX_LEAF_INSTRUCTIONS: usize = 64;
+
 impl Plan {
-    fn prepare_profile(
+    fn prepare_optimization(
         &mut self,
         compiler: &Compiler<'_>,
         entries: Option<Vec<bool>>,
@@ -135,12 +137,12 @@ impl Plan {
                 .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
                 .collect(),
         };
-        // Keep only small, read-only, frequently called helpers for inlining.
+        // Only inline small, read-only helpers from the selected set.
         // An online sample may use projected validation, so request full
         // instructions only for the selected bodies.
         let mut scratch = OptIrScratch::default();
-        for (i, &frequent) in hot.iter().enumerate() {
-            if !frequent || compiler.instruction_count(i) > 64 {
+        for (i, &selected) in hot.iter().enumerate() {
+            if !selected || compiler.instruction_count(i) > MAX_LEAF_INSTRUCTIONS {
                 continue;
             }
             budget.check_deadline()?;
@@ -258,7 +260,7 @@ impl Plan {
                 .map_err(Clone::clone)?
                 .as_ref()
                 .ok_or("x64: cannot allocate baseline effect summary")?;
-            // Profile counts choose the tier. Do not feed edge IDs from a
+            // Selection is per function. Do not feed edge IDs from a
             // different inlining plan into loop expansion or block placement.
             opt::optimize_func_stage2_with_pgo(
                 &mut ir,
@@ -362,7 +364,7 @@ impl Compiler<'_> {
             }
         }
         let mut plan = Plan::default();
-        plan.prepare_profile(self, Some(hot))?;
+        plan.prepare_optimization(self, Some(hot))?;
         // A scene change can make hundreds of functions hot together.
         // Leave cores for the guest and renderer. Small batches stay serial.
         let workers = super::resolve_jobs(self.opts.jobs)
@@ -393,7 +395,11 @@ impl Compiler<'_> {
             ..Plan::default()
         };
         if self.opts.effective_pgo_profile().is_some() {
-            plan.prepare_profile(self, None)?;
+            plan.prepare_optimization(self, None)?;
+        } else if self.opts.target == crate::x64::module::X64Target::StoreCdylib
+            && let Some(entries) = store::select_kernels(&decoded.code, self.module, self.budget)?
+        {
+            plan.prepare_optimization(self, Some(entries))?;
         }
         let selected: Vec<_> = (0..decoded.code.len()).collect();
         self.finish(self.compile_batch(&plan, &selected, workers))
