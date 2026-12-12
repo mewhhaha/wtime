@@ -187,9 +187,15 @@ lists eligibility rules and profile options.
 - `module::needs_admission` controls both the projection and the admission
   scan. Keep operations that contribute target checks, resource charges,
   memory effects, global access counts, or indirect call metadata.
-- Workers use complete bodies for emission. If direct emission cannot handle a
-  function, discard its private assembly and lower the whole function through
-  SSA. Calls across tiers conservatively invalidate memory and global facts.
+- Workers can record compact operations as each instruction passes validation.
+  Emission waits for successful validation and admission of the entire module.
+  If direct emission cannot handle a function, discard its private assembly
+  and lower the complete body through SSA.
+- A baseline function can save one frequently used scalar local across calls
+  in `Rbx` when it is free, or in `R12` when no global occupies it. Restore the
+  incoming register on both normal and trap exits. Spill pending arguments
+  before earlier argument moves can overwrite them. Consume consecutive
+  result assignments in Wasm stack order, including repeated destinations.
 - A load or store can reuse a previous bounds check on the same local for a
   smaller or equal end offset. A local write invalidates that proof. Loop
   headers, else arms and block ends invalidate all such proofs. Guarded

@@ -474,6 +474,66 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### Streaming validation and x64 calls
+
+This comparison covers the changes from `7576887` to `ffd4f97` on a shared
+Ryzen 7 7800X3D running Linux x64, with Rust 1.99.0 release builds and the
+native ISA. Both builds include the [earlier baseline changes](#x64-baseline-changes-since-v0120).
+The new compiler streams validation into compact operations, keeps a busy
+local in a free callee-saved register across calls, and avoids stack copies
+when passing arguments or assigning results.
+
+On the Gdev tutorial, **single-worker peak memory fell 60%**. The baseline
+library shrank by 348,160 bytes (2.4%). The new compiler produced identical
+library bytes with one worker, eight workers and the sparse validation path
+triggered by adding a 5 MiB custom section. Streaming alone also produced the
+same library as the checkpoint.
+
+These are median in-memory builds in fresh processes after warmup, with
+nine alternating pairs for one worker and 24 for eight workers. CPU and
+peak RSS cover the whole process. Parallel wall times varied substantially
+under load. The middle half of eight-worker baseline times spanned 76–100 ms
+before and 80–102 ms after. A lighter-load trial of the same emission changes
+before reorganizing the call code measured 51.0 → 50.7 ms over ten rounds.
+
+| Mode | Wall (ms) | CPU (ms) | Peak RSS (MiB) | Initial ELF (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline, one worker | 374.84 → 323.66 | 368.19 → 293.83 | 190.8 → 76.7 | 14,430,872 → 14,082,712 |
+| Baseline, eight workers | 86.62 → 88.00 | 330.84 → 326.59 | 82.5 → 81.6 | 14,430,872 → 14,082,712 |
+| Automatic, eight workers | 111.10 → 116.95 | 332.72 → 328.76 | 91.8 → 90.6 | 14,611,096 → 14,267,032 |
+
+The [fresh-cache CLI command](#earlier-compiler-comparison) used `--baseline`
+and `--jobs 0` for 13 alternating pairs after warmup. CPU fell on every input.
+Guard pages remain [opt-in](../tools/wtime-aot/README.md#fast-x64-cold-builds)
+because each instance reserves just over 8 GiB of virtual address space and
+the host must accommodate a SIGSEGV handler.
+
+| Input | Wall (ms) | CPU (ms) | Library (bytes) |
+| --- | ---: | ---: | ---: |
+| Gdev routes | 123.91 → 134.89 | 347.14 → 325.10 | 14,475,928 → 14,131,864 |
+| Gdev routes with `--guard-pages` | 122.30 → 112.42 | 333.12 → 310.54 | 12,804,840 → 12,460,776 |
+| Citadel | 32.60 → 30.56 | 50.61 → 47.05 | 1,692,312 → 1,630,872 |
+| Gdev tutorial | 141.37 → 132.39 | 349.68 → 327.59 | 14,430,872 → 14,082,712 |
+
+The Gdev route benchmark ran 11 interleaved pairs with eight compiler jobs
+and 2,400 batches per process. Median guest-thread CPU per batch over the
+last 1,200 batches rose from 257.9 to 265.0 µs in baseline mode and from
+103.2 to 103.7 µs in automatic mode. All runs returned `fd144fdb3d3718e0`.
+The smaller library and lower compiler CPU did not translate into a
+measurable route speedup.
+
+To reduce the effect of changing machine load, seven more pairs ran both
+versions concurrently on the same logical CPU, rotating CPUs between pairs
+and using one compiler worker. The median change in guest CPU per pair was
+−0.19% for baseline and +0.19% for automatic mode.
+
+The [Pen tutorial](../tools/wtime-aot/host/examples/auto_tier/README.md#reproduce-a-gameplay-check)
+matched the full compiler's trace on all 1,200 frames. Across three
+interleaved pairs the diagnostic adapter measured median guest CPU of
+529 → 610 ms for baseline and 317 → 322 ms for automatic mode. Baseline
+times ranged from 471–665 ms before and 470–650 ms after. The direction of
+the change varied between pairs in both modes.
+
 ### X64 baseline changes since v0.12.0
 
 The baseline emitter groups adjacent, disjoint local copies, reuses short

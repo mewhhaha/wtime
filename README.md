@@ -48,7 +48,8 @@ Across 18 real workloads, `--backend rust` runs **1.3–13× faster than Wasmtim
 For fast x86-64 cold builds, use [`--baseline`](tools/wtime-aot/README.md#fast-x64-cold-builds).
 On two game modules, v0.10.0 baseline builds took **46.5 ms** and **11.6 ms**
 versus **250.2 ms** and **59.3 ms** with the same release’s default optimizer.
-Large parallel builds retain only the instructions needed for module analysis.
+Large baseline builds can stream validation into the compiler with one or
+more workers, reducing [peak memory](docs/benchmarks.md#streaming-validation-and-x64-calls).
 The [cold-build measurements](docs/benchmarks.md#x64-cold-builds) cover compile
 time, compiler memory, and output size. The default optimizer generally produces
 smaller, faster code and supports incremental function reuse.

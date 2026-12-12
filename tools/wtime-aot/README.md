@@ -148,26 +148,26 @@ WTIME_AOT_TIMINGS=1 "$aot" game.wasm --backend x64 --baseline --cdylib -o game.s
 "$aot" prog.wasm --backend x64 --baseline --pgo-use prog.wtpgo -o prog
 ```
 
-For inputs of at least 256 KiB with multiple workers and no active profile,
-baseline tries [projected validation](../../docs/architecture/api.md#projected-validation).
-Workers validate complete bodies and retain the instructions needed by x64
-admission. For inputs up to 12 MiB, they also lower each validated body to
-six-byte operations plus a separate array of 64-bit literals. This avoids
-decoding the body again for direct emission. Workers release those arrays as
-each function finishes. The limit caps the operation array at 72 MiB across
-the module, excluding literals and admission metadata.
+For eligible inputs of at least 256 KiB without an active profile, baseline
+and automatic tiering try [streaming validation](../../docs/architecture/api.md#projected-validation),
+including with `--jobs 1`. Each worker checks one instruction at a time and
+retains the instructions needed for x64 admission. For inputs up to 12 MiB,
+it also records six-byte operations and a separate array of 64-bit literals.
+Direct emission consumes these arrays after validation and releases them as
+each function finishes. If a conservative resource check fails, the compiler
+uses full validation for exact accounting and diagnostics.
 
 Larger inputs use only the admission projection and decode bodies again
 on demand. Functions that require SSA or later promotion also get a complete
-body with original offsets. Plain baseline builds with `--jobs 1` keep
-complete bodies. Automatic tiering can use projection with one worker.
-All paths share the same ABI.
+body with original offsets. All paths share the same ABI.
 
 After Wasm validation and x64 admission, workers compile the largest functions
 first. The linker receives the results in module order. The compiler scans
 local lifetimes, places frequently used locals near the frame pointer, and
-keeps short-lived values in registers. A single-use temporary can stay on
-the operand stack across a neighboring local read. Integer arithmetic can
+keeps short-lived values in registers. When a callee-saved register is free,
+it can hold a frequently accessed local across calls. Arguments and results
+can move directly between registers and local slots. A single-use temporary
+can stay on the operand stack across a neighboring local read. Integer arithmetic can
 consume register locals directly and fold an operand into a commutative
 operation even when the computed result is on the right. Adjacent scalar
 loads from the same address local can share one range check when only drops or

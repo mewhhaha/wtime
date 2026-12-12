@@ -63,6 +63,13 @@ the state, and chooses whether to retain the instruction in the projection.
 The function returns states in definition order only after all module checks
 succeed. Keep provisional data inside the state until then.
 
+Use `try_validate_streaming_with` to avoid building an instruction array for
+each body. The initializer receives the body size in bytes, including local
+declarations. The visitor runs as each instruction passes validation. A later
+instruction in the same body can still fail, so keep all work private to the
+state until the call succeeds. The result has the same projection and state
+ordering as `try_validate_projected_with`.
+
 The decoder counts expanded locals before allocating them. It uses the bytes
 remaining in each body as upper bounds for instruction and immediate element
 counts. Validation checks every full body against the module environment and
