@@ -685,3 +685,102 @@ fn oracle_baseline_large_frame_reuse_across_loops_and_copies() {
         &[],
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_adjacent_local_copies() {
+    fn copy(first: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        // Distinct values and a block boundary give the fields stable homes.
+        for i in 1..=8 {
+            body.extend([0x20, 0, 0x41, i, 0x6a, 0x21, i]);
+        }
+        body.extend([0x02, 0x40, 0x0b, 0x20, first]); // snapshot before assignment
+        for i in 0..4 {
+            body.extend([0x20, 1 + i, 0x21, first + i]);
+        }
+        // Hash in order. With overlap, every read after the first must
+        // observe the preceding write, while the snapshot stays unchanged.
+        for i in first..first + 4 {
+            body.extend([0x41, 13, 0x6c, 0x20, i, 0x6a]);
+        }
+        enc_body(&[(8, 0x7f)], &body)
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0]),
+        export_sec(&[("disjoint", 0, 0), ("cascade", 0, 1), ("pairs", 0, 2)]),
+        code_sec(&[copy(5), copy(2), copy(3)]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_adjacent_copies",
+        &wasm,
+        &[
+            c("disjoint", ArgSpec::I32(-7)),
+            c("cascade", ArgSpec::I32(33)),
+            c("pairs", ArgSpec::I32(i32::MAX)),
+        ],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_loop_locals_across_backedges_and_helpers() {
+    fn sum(helper: bool) -> Vec<u8> {
+        let mut body = vec![
+            0x03, 0x40, // loop at instruction zero
+            0x20, 1, 0x20, 0, 0x6a, 0x21, 1, // sum += n
+        ];
+        if helper {
+            body.extend([0x41, 0, 0x40, 0, 0x1a]); // memory.grow 0
+        }
+        body.extend([
+            0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b, // repeat while --n
+            0x20, 1, 0x20, 0, 0x6a, 0x20, 1, 0x6a, // sum + n + sum
+        ]);
+        enc_body(&[(12, 0x7f)], &body)
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0]),
+        section(5, &[1, 1, 1, 2]),
+        export_sec(&[("leaf", 0, 0), ("helper", 0, 1)]),
+        code_sec(&[sum(false), sum(true)]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_loop_locals",
+        &wasm,
+        &[c("leaf", ArgSpec::I32(17)), c("helper", ArgSpec::I32(17))],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_select_preserves_ordered_and_unordered_flags() {
+    // All-ones is a NaN as f32. Zero in either arm must not change the
+    // comparison flags, including through an intervening i32.eqz.
+    let mut body = Vec::new();
+    for (a, b, cmp) in [(0, 7, 0x5b), (11, 0, 0x5c)] {
+        body.extend([
+            0x41, a, 0x41, b, 0x20, 0, 0xbe, 0x20, 0, 0xbe, cmp, 0x45, 0x1b,
+        ]);
+    }
+    body.push(0x6a);
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        export_sec(&[("pick", 0, 0)]),
+        code_sec(&[enc_body(&[], &body)]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_select_flags",
+        &wasm,
+        &[c("pick", ArgSpec::I32(-1)), c("pick", ArgSpec::I32(1))],
+        &[],
+        &[],
+    );
+}

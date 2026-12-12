@@ -198,7 +198,10 @@ impl Asm {
     /// A taken Jcc preserves EFLAGS. A short jump to the same Jcc predicate
     /// at a nearby site therefore reaches the original cold trap without
     /// affecting registers, the stack, or the fallthrough fast path.
-    pub(in crate::x64) fn share_trap_branches(&mut self, traps: &[Option<Label>]) {
+    pub(in crate::x64) fn share_trap_branches<const N: usize>(
+        &mut self,
+        traps: &[Option<Label>; N],
+    ) {
         if self.fixups.len() < 2 || traps.iter().all(Option::is_none) {
             return;
         }
@@ -206,15 +209,15 @@ impl Asm {
         let crosses_cut = |a: u32, b: u32| split.is_some_and(|cut| (a < cut) != (b < cut));
         // Keep the last unmodified guard for each (trap, condition). Anchors
         // stay in the same fragment and are never themselves redirected.
-        let mut anchors = HashMap::<(u32, u8), (u32, Option<Label>)>::new();
+        let mut anchors = [[None; 16]; N];
         for i in (0..self.fixups.len()).rev() {
             let fix = self.fixups[i];
             let FixupKind::Jcc(condition) = fix.kind else {
                 continue;
             };
-            if !traps.contains(&Some(fix.label)) {
+            let Some(trap) = traps.iter().position(|&t| t == Some(fix.label)) else {
                 continue;
-            }
+            };
             let Some(target) = self.labels[fix.label.0 as usize] else {
                 continue;
             };
@@ -222,9 +225,8 @@ impl Asm {
             if !crosses_cut(fix.inst_off, target) && fix.inst_off.abs_diff(target) < 176 {
                 continue;
             }
-            let (pos, label) = anchors
-                .entry((target, condition))
-                .or_insert((fix.inst_off, None));
+            let (pos, label) =
+                anchors[trap][condition as usize].get_or_insert((fix.inst_off, None));
             if *pos == fix.inst_off {
                 continue;
             }

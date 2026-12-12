@@ -9,7 +9,7 @@ use crate::x64::asm::{
 };
 
 impl Emitter<'_> {
-    pub(super) fn numeric(&mut self, op: u16) -> Option<()> {
+    pub(super) fn numeric(&mut self, op: u16, flags_used: bool) -> Option<()> {
         match op {
             0x45 | 0x50 => {
                 let wide = op == 0x50;
@@ -66,9 +66,11 @@ impl Emitter<'_> {
                 if kind <= 1 {
                     self.a.setcc(Cond::E, Rax);
                     self.a.setcc(Cond::Np, Rcx);
-                    self.a.and_rr(false, Rax, Rcx);
                     self.a.movzx_rr8(Rax, Rax);
-                    if kind == 1 {
+                    self.a.and_rr(false, Rax, Rcx);
+                    if flags_used {
+                        self.compare(if kind == 0 { Cond::Ne } else { Cond::E });
+                    } else if kind == 1 {
                         self.a.xor_ri(false, Rax, 1);
                     }
                 } else {

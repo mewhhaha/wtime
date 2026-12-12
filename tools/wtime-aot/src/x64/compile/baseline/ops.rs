@@ -57,21 +57,32 @@ impl Program {
 
     fn push(&mut self, ins: &Instruction, position: u32) {
         let opcode = ins.opcode;
-        let arg = match (opcode, &ins.immediate) {
-            (2..=4, Immediate::Block(b)) => i32::try_from(*b).unwrap_or(i32::MIN) as u32,
-            (2..=4, _) => i32::MIN as u32, // reference block: request SSA
-            (
-                0x28..=0x3e,
-                Immediate::MemArg {
-                    memory: 0, offset, ..
-                },
-            ) => u32::try_from(*offset).unwrap_or(u32::MAX),
-            (0x28..=0x3e, _) => u32::MAX, // not encodable as disp32
-            (0x41, Immediate::I32(n)) => *n as u32,
-            (0x42, Immediate::I64(n)) => self.literal(*n as u64),
-            (0x43, Immediate::F32(bits)) => *bits,
-            (0x44, Immediate::F64(bits)) => self.literal(*bits),
-            (0xc | 0xd | 0x10 | 0x20..=0x24 | 0x3f | 0x40 | 0xfc0b, Immediate::Index(i)) => *i,
+        // A validated immediate already identifies the operand format.
+        // Only scalar memory32 offsets fit the direct addressing mode.
+        let arg = match &ins.immediate {
+            Immediate::Index(i)
+                if matches!(
+                    opcode,
+                    0xc | 0xd | 0x10 | 0x20..=0x24 | 0x3f | 0x40 | 0xfc0b
+                ) =>
+            {
+                *i
+            }
+            Immediate::Block(b) if matches!(opcode, 2..=4) => {
+                i32::try_from(*b).unwrap_or(i32::MIN) as u32
+            }
+            Immediate::BlockType(_) if matches!(opcode, 2..=4) => i32::MIN as u32,
+            Immediate::MemArg { memory, offset, .. } if matches!(opcode, 0x28..=0x3e) => {
+                if *memory == 0 {
+                    u32::try_from(*offset).unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                }
+            }
+            Immediate::I32(n) => *n as u32,
+            Immediate::I64(n) => self.literal(*n as u64),
+            Immediate::F32(bits) => *bits,
+            Immediate::F64(bits) => self.literal(*bits),
             _ => position,
         };
         self.ops.push(Op { opcode, arg });

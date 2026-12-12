@@ -39,9 +39,9 @@ enum Top {
     Constant(u64),
 }
 
-// All four volatile registers are free between calls. Keep the interval
-// analysis deliberately local: a temporary must start with a write, and all
-// its accesses must be inside one straight-line region without a call.
+// Leaf loops may reserve these registers for the whole function. The rest
+// are available for temporaries that start with a write and stay within
+// one straight-line region without a call.
 const TEMPS: [Gp; 4] = [Rsi, Rdi, R8, R9];
 const BIAS: i32 = 128;
 
@@ -65,11 +65,19 @@ struct Local {
 }
 
 impl Local {
-    fn addr(self) -> Mem {
+    fn frame_word(&self) -> bool {
+        !self.wide && !self.vector && self.reg.is_none() && self.constant.is_none()
+    }
+
+    fn immutable_home(&self, pc: u32) -> bool {
+        !self.recycled && self.reg.is_none() && self.last_write < pc
+    }
+
+    fn addr(&self) -> Mem {
         Mem::base_disp(Rbp, self.disp)
     }
 
-    fn load(self, a: &mut Asm, reg: Gp, wide: bool) {
+    fn load(&self, a: &mut Asm, reg: Gp, wide: bool) {
         let wide = wide && self.wide;
         if let Some(src) = self.reg {
             a.mov_rr(wide, reg, src);
@@ -84,7 +92,7 @@ fn local_plan(
     locals: &[ValType],
     instructions: &[Op],
     budget: &CompileBudget,
-) -> Result<(Vec<Local>, usize), String> {
+) -> Result<(Vec<Local>, usize, bool), String> {
     let mut bytes = 0;
     let mut plan: Vec<_> = params
         .iter()
@@ -122,8 +130,9 @@ fn local_plan(
     // block or if-arm. Remember when each currently active arm began.
     let mut scopes = vec![0];
     let mut start = 0;
-    let mut loop_header = 0;
+    let mut loop_header = None;
     let mut writes = Vec::new();
+    let mut leaf = true;
     for (i, ins) in instructions.iter().enumerate() {
         if i.is_multiple_of(4096) {
             budget.check_deadline()?;
@@ -158,7 +167,7 @@ fn local_plan(
                 if op == 0x20 {
                     // A read reached again through a loop backedge can outlive
                     // its lexical last use. Keep a permanent slot in that case.
-                    if l.last_write < loop_header {
+                    if loop_header.is_some_and(|header| l.last_write < header) {
                         l.recycled = false;
                     }
                     l.read = true;
@@ -168,11 +177,16 @@ fn local_plan(
                 l.last = pc;
             }
             0..=5 | 0xb..=0x11 | 0x40 | 0xa8..=0xab | 0xae..=0xb1 | 0xfc00..=0xfc0b => {
-                if ins.opcode == 3 {
-                    loop_header = pc;
-                }
                 match ins.opcode {
-                    2..=4 => scopes.push(pc),
+                    2..=4 => {
+                        if ins.opcode == 3 {
+                            loop_header = Some(pc);
+                        }
+                        scopes.push(pc);
+                    }
+                    0x10 | 0x11 | 0x40 | 0xa8..=0xab | 0xae..=0xb1 | 0xfc00..=0xfc0b => {
+                        leaf = false
+                    }
                     5 => *scopes.last_mut().unwrap() = pc,
                     0xb => {
                         scopes.pop();
@@ -235,7 +249,11 @@ fn local_plan(
             l.disp = *pos;
         }
     }
-    Ok((plan, (bytes as usize).div_ceil(8)))
+    Ok((
+        plan,
+        (bytes as usize).div_ceil(8),
+        leaf && loop_header.is_some(),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +354,7 @@ pub(super) fn compile(
 
     // Nested calls can overwrite the context field. Save our caller's
     // return pointer in a private slot between locals and stack operands.
-    let (local_plan, saved) = local_plan(&sig.params, &body.locals, ops, budget)?;
+    let (local_plan, saved, leaf_loop) = local_plan(&sig.params, &body.locals, ops, budget)?;
     let spills = layout_rets_stack_bytes(sig.results.iter().copied().map(Ty::from_val))? > 0;
     // Beyond 32 words the operands no longer fit disp8 relative to RBP.
     // Use callee-saved RBX as a second base and restore it on every exit.
@@ -413,6 +431,9 @@ pub(super) fn compile(
             e.a.mov_mi32(true, slot(i), 0);
         }
     }
+    if leaf_loop {
+        e.pin_loop_locals(sig.params.len());
+    }
     for (pc, ins) in ops.iter().enumerate() {
         if pc.is_multiple_of(1024) {
             budget.check_deadline()?;
@@ -485,6 +506,7 @@ pub(super) fn compile(
     }
     budget.charge_code(a.code.len())?;
     budget.charge_rodata(a.local_rodata.len())?;
+    a.share_trap_branches(&[e.oob, Some(exit)]);
     a.finish_baseline_labels()?;
     Ok(Some(e.a))
 }
@@ -511,6 +533,38 @@ fn save_abi(a: &mut Asm, t: ValType, dst: Mem, loc: AbiSlot) {
 }
 
 impl Emitter<'_> {
+    // A leaf keeps its scratch registers across backedges. Reserve the
+    // busiest long-lived locals for the whole function, after argument
+    // marshaling and rep stosq have finished using those registers.
+    fn pin_loop_locals(&mut self, params: usize) {
+        let mut hot = [(0, 0); TEMPS.len()];
+        for (i, l) in self.local_plan.iter().enumerate() {
+            if l.accesses < 4 || l.temporary || l.vector || !l.read || l.def_depth != u32::MAX {
+                continue;
+            }
+            let mut candidate = (l.accesses, i);
+            for slot in &mut hot {
+                if candidate.0 > slot.0 {
+                    std::mem::swap(slot, &mut candidate);
+                }
+            }
+        }
+        for (j, (uses, i)) in hot.into_iter().enumerate() {
+            if uses == 0 {
+                break;
+            }
+            let reg = TEMPS[j];
+            let local = &mut self.local_plan[i];
+            if i < params {
+                local.load(&mut self.a, reg, true);
+            } else {
+                self.a.xor_rr(false, reg, reg);
+            }
+            local.reg = Some(reg);
+            self.busy_until[j] = u32::MAX;
+        }
+    }
+
     fn incoming(&mut self, params: &[ValType]) -> Result<(), String> {
         for_each_arg_slot(params.iter().copied().map(Ty::from_val), |i, loc| {
             if let AbiSlot::Stack(off) = loc {
@@ -541,7 +595,7 @@ impl Emitter<'_> {
                 Top::Home => {}
                 Top::Register => self.a.mov_mr(true, dst, Rax),
                 Top::Local(index) => {
-                    let local = self.local_plan[index];
+                    let local = &self.local_plan[index];
                     if let Some(reg) = local.reg {
                         self.a.mov_mr(local.wide, dst, reg);
                     } else {
@@ -569,6 +623,7 @@ impl Emitter<'_> {
         Some(imm)
     }
 
+    #[inline]
     pub(super) fn pop(&mut self, reg: Gp, wide: bool) {
         self.height -= 1;
         match self.pending.pop().unwrap_or(Top::Home) {
@@ -681,6 +736,7 @@ impl Emitter<'_> {
         }
     }
 
+    #[inline]
     fn push(&mut self, value: Top, rest: &[Op]) {
         // These binary operators consume the deferred right operand in
         // RCX, RDX, XMM1 or an immediate before touching the left operand.
@@ -853,13 +909,27 @@ impl Emitter<'_> {
         if let Some(cc) = self.comparison.take() {
             self.pending.pop();
             self.height -= 1;
-            self.flush();
-            cc
+            return cc;
+        }
+        let reg = if matches!(self.pending.last(), Some(Top::Register)) {
+            self.pop_alu(false);
+            Rax
         } else {
-            self.pop(Rax, false);
-            self.flush();
-            self.a.test_rr(false, Rax, Rax);
-            Cond::Ne
+            self.pop_rhs(false)
+        };
+        self.a.test_rr(false, reg, reg);
+        Cond::Ne
+    }
+
+    // Select can use the comparison flags directly. Loading zero with XOR
+    // would overwrite them before CMOV.
+    fn pop_select_arm(&mut self, reg: Gp) {
+        if let Some(&Top::Constant(c)) = self.pending.last() {
+            self.pending.pop();
+            self.height -= 1;
+            self.a.mov_ri64_preserve_flags(reg, c);
+        } else {
+            self.pop(reg, true);
         }
     }
 
@@ -898,6 +968,65 @@ impl Emitter<'_> {
         true
     }
 
+    // Consecutive scalar assignments often move the fields of a record.
+    // Batch only adjacent frame homes with disjoint byte ranges. Overlap
+    // must keep Wasm's read-after-write order, even for recycled slots.
+    fn copy_locals(&mut self, pc: u32, dst: Local, rest: &[Op]) -> bool {
+        let Some(&Top::Local(src)) = self.pending.last() else {
+            return false;
+        };
+        let src = self.local_plan[src];
+        if !src.frame_word() || !dst.frame_word() {
+            return false;
+        }
+        let mut count = 1;
+        for [get, set] in rest.as_chunks::<2>().0.iter().take(3) {
+            if get.opcode != 0x20 || set.opcode != 0x21 {
+                break;
+            }
+            let from = &self.local_plan[get.arg as usize];
+            let to = &self.local_plan[set.arg as usize];
+            if from.disp != src.disp - 4 * count
+                || to.disp != dst.disp - 4 * count
+                || !from.frame_word()
+                || !to.frame_word()
+                // Leave dead writes, register assignment and aliases to
+                // the ordinary local.set path.
+                || to.temporary
+                || !to.read
+                || (to.def_depth != u32::MAX && from.immutable_home(pc + 2 * count as u32))
+            {
+                break;
+            }
+            count += 1;
+        }
+        let count = match count {
+            4 => 4,
+            2 | 3 => 2,
+            _ => return false,
+        };
+        if src.disp.abs_diff(dst.disp) < count * 4 {
+            return false;
+        }
+        self.pending.pop();
+        self.height -= 1;
+        self.flush();
+        // The frame grows down, so the final word is at the lowest address.
+        let base = |l: Local| Mem::base_disp(Rbp, l.disp - 4 * (count as i32 - 1));
+        if count == 4 {
+            self.a.movdqu_xm(Xmm0, base(src));
+            self.a.movdqu_mx(base(dst), Xmm0);
+        } else {
+            self.a.mov_rm(true, Rax, base(src));
+            self.a.mov_mr(true, base(dst), Rax);
+        }
+        for [_, set] in rest.as_chunks::<2>().0.iter().take(count as usize - 1) {
+            self.local_plan[set.arg as usize].checked_end = 0;
+        }
+        self.resume_at = pc + 2 * count - 1;
+        true
+    }
+
     fn instruction(
         &mut self,
         pc: u32,
@@ -907,11 +1036,19 @@ impl Emitter<'_> {
     ) -> Option<()> {
         use Immediate::*;
         let op = ins.opcode;
-        if !matches!(op, 4 | 0xd)
-            && let Some(cc) = self.comparison.take()
-        {
-            self.a.setcc(cc, Rax);
-            self.a.movzx_rr8(Rax, Rax);
+        if let Some(cc) = self.comparison {
+            match op {
+                4 | 0xd | 0x1b | 0x1c => {}
+                0x45 => {
+                    self.comparison = Some(cc.invert());
+                    return Some(());
+                }
+                _ => {
+                    self.comparison = Option::None;
+                    self.a.setcc(cc, Rax);
+                    self.a.movzx_rr8(Rax, Rax);
+                }
+            }
         }
         if self.dead != 0 {
             match op {
@@ -960,6 +1097,7 @@ impl Emitter<'_> {
                 let target = self.a.new_label();
                 let otherwise = if op == 4 {
                     let cc = self.condition();
+                    self.flush();
                     let l = self.a.new_label();
                     self.a.jcc(cc.invert(), l);
                     Some(l)
@@ -1003,6 +1141,7 @@ impl Emitter<'_> {
             0xc | 0xd => {
                 if op == 0xd {
                     let cc = self.condition();
+                    self.flush();
                     self.branch(arg, Some(cc))?;
                 } else {
                     self.flush();
@@ -1047,14 +1186,13 @@ impl Emitter<'_> {
                 self.pending.pop();
             }
             0x1b | 0x1c => {
-                self.pop(Rcx, false);
+                let cc = self.condition();
                 if self.vectors.last() == Some(&self.height) {
                     return Option::None;
                 }
-                self.pop(Rdx, true);
-                self.pop(Rax, true);
-                self.a.test_rr(false, Rcx, Rcx);
-                self.a.cmovcc(Cond::E, true, Rax, Rdx);
+                self.pop_select_arm(Rdx);
+                self.pop_select_arm(Rax);
+                self.a.cmovcc(cc.invert(), true, Rax, Rdx);
                 self.result();
             }
             0x20..=0x22 if self.local_plan[arg as usize].vector => {
@@ -1094,11 +1232,7 @@ impl Emitter<'_> {
                             self.local_plan[i].constant = Some(c);
                             true
                         }
-                        Some(Top::Local(src))
-                            if !self.local_plan[src].recycled
-                                && self.local_plan[src].reg.is_none()
-                                && self.local_plan[src].last_write < pc =>
-                        {
+                        Some(Top::Local(src)) if self.local_plan[src].immutable_home(pc) => {
                             self.local_plan[i].disp = self.local_plan[src].disp;
                             true
                         }
@@ -1123,6 +1257,12 @@ impl Emitter<'_> {
                     }
                 }
                 let dst = *local;
+                if op == 0x21
+                    && rest.first().is_some_and(|op| op.opcode == 0x20)
+                    && self.copy_locals(pc, dst, rest)
+                {
+                    return Some(());
+                }
                 if let Some(reg) = dst.reg
                     // Older reads may still refer to the previous owner of
                     // this register. Bound the scan on deep operand stacks.
@@ -1184,10 +1324,14 @@ impl Emitter<'_> {
             }
             0xa8..=0xab | 0xae..=0xb1 | 0xfc00..=0xfc07 => {
                 self.flush();
-                self.numeric(op)?;
+                self.numeric(op, false)?;
             }
             0xfd00..=0xfdff => self.vector(op, extra())?,
-            _ => self.numeric(op)?,
+            _ => self.numeric(
+                op,
+                rest.first()
+                    .is_some_and(|i| matches!(i.opcode, 4 | 0xd | 0x1b | 0x1c | 0x45)),
+            )?,
         }
         Some(())
     }

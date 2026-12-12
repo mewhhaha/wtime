@@ -126,15 +126,16 @@ fn x64_store_probe_scriptw_real_r_and_p() {
             verify: true,
             ..Default::default()
         };
-        let so = crate::x64::compile_wasm_to_x64_so(&bytes, &opts)
-            .unwrap_or_else(|e| panic!("{fname} StoreCdylib compile failed: {e}"));
+        let (so, layout) = crate::x64::compile_wasm_to_x64_so_with_startup_layout(
+            &bytes,
+            &opts,
+            &[],
+            &Default::default(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{fname} StoreCdylib compile failed: {e}"));
         assert!(so.starts_with(b"\x7fELF"), "{fname}: expected ELF magic");
-        let meta_magic = &crate::x64::store_rt::STORE_META_MAGIC;
-        let meta_pos = so
-            .windows(meta_magic.len())
-            .position(|w| w == meta_magic)
-            .unwrap_or_else(|| panic!("{fname}: missing WTST0001 metadata magic"));
-        let meta = crate::x64::store_rt::decode_store_metadata(&so[meta_pos..])
+        let meta = crate::x64::store_rt::decode_store_metadata(&so[layout.store_metadata])
             .unwrap_or_else(|e| panic!("{fname}: decode_store_metadata failed: {e}"));
         eprintln!(
             "[{fname}] StoreCdylib ELF64 .so compiled + verified in {:?}: wasm={}B -> so={}B | defs={} imp_fn={} imp_g={} imp_m={} exp_fn={} exp_g={} host_tramps={} exp_tramps={} canon={} gc={} threads={} exn={}",

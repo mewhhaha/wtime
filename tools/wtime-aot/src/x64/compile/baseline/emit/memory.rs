@@ -49,9 +49,28 @@ impl Emitter<'_> {
     pub(super) fn memory(&mut self, op: u16, offset: u64, rest: &[Op]) -> Option<()> {
         let size = access_size(op);
         if op >= 0x36 {
-            self.pop(Rdx, true);
+            // MOV to memory accepts a byte or a sign-extended imm32.
+            if size != 2
+                && let Some(imm) = self.take_imm(size == 8)
+            {
+                let mem = self.memory_address(offset, size, &[])?;
+                if size == 1 {
+                    self.a.mov_mi8(mem, imm as u8);
+                } else {
+                    self.a.mov_mi32(size == 8, mem, imm);
+                }
+            } else {
+                let src = self.pop_rhs(size == 8);
+                let mem = self.memory_address(offset, size, &[])?;
+                match size {
+                    1 => self.a.mov_mr8(mem, src),
+                    2 => self.a.mov_mr16(mem, src),
+                    _ => self.a.mov_mr(size == 8, mem, src),
+                }
+            }
+            return Some(());
         }
-        let mem = self.memory_address(offset, size, if op < 0x36 { rest } else { &[] })?;
+        let mem = self.memory_address(offset, size, rest)?;
         match op {
             0x28..=0x2b | 0x35 => self.a.mov_rm(size == 8, Rax, mem),
             0x2c | 0x30 => self.a.movsx_rm8(op == 0x30, Rax, mem),
@@ -59,13 +78,9 @@ impl Emitter<'_> {
             0x2e | 0x32 => self.a.movsx_rm16(op == 0x32, Rax, mem),
             0x2f | 0x33 => self.a.movzx_rm16(false, Rax, mem),
             0x34 => self.a.movsxd_rm(Rax, mem),
-            0x3a | 0x3c => self.a.mov_mr8(mem, Rdx),
-            0x3b | 0x3d => self.a.mov_mr16(mem, Rdx),
-            _ => self.a.mov_mr(size == 8, mem, Rdx),
+            _ => return None,
         }
-        if op < 0x36 {
-            self.result();
-        }
+        self.result();
         Some(())
     }
 

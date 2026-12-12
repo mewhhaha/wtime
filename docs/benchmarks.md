@@ -474,6 +474,66 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### X64 baseline changes since v0.12.0
+
+The baseline emitter groups adjacent, disjoint local copies, reuses short
+branches to the same trap, and keeps frequently accessed locals in registers
+across loops that make no calls. It can also use comparison flags directly
+for `select` and encode constant stores without an intermediate register.
+The default optimizing compiler and the opt-in Store short-run mode are
+outside this comparison.
+
+On a shared Ryzen 7 7800X3D running Linux x64, the Gdev tutorial library
+shrank by 1,126,400 bytes (7.2%). Builds with one worker, eight workers,
+and the sparse validation path produced identical libraries. The table
+compares v0.12.0 with the updated emitter, using Rust 1.99.0 release builds
+and the native ISA. The in-memory figures are medians of 24 interleaved
+pairs after warmup, with eight jobs and a fresh process for each build.
+CPU and peak RSS cover the whole process.
+
+| Mode | Wall (ms) | CPU (ms) | Peak RSS (MiB) | Initial ELF (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 50.58 → 50.64 | 307.84 → 307.92 | 84.0 → 82.4 | 15,557,272 → 14,430,872 |
+| Automatic | 57.23 → 55.87 | 313.10 → 309.21 | 92.6 → 91.1 | 15,737,496 → 14,611,096 |
+
+The fresh-cache CLI test used the published v0.12.0 Linux binary and the
+same [baseline command](#earlier-compiler-comparison) with `--jobs 0`.
+Each row shows medians of 13 alternating pairs after warmup. File sizes
+fell on every input. Compilation time varied with load and showed no
+consistent improvement. On the tutorial, validation and initial lowering
+still accounted for about half of the in-memory baseline build.
+
+| Input | Wall (ms) | CPU (ms) | Library (bytes) |
+| --- | ---: | ---: | ---: |
+| Gdev routes | 60.50 → 62.22 | 326.37 → 331.35 | 15,602,328 → 14,475,928 |
+| Gdev routes with `--guard-pages` | 56.33 → 55.81 | 313.20 → 313.14 | 13,583,080 → 12,804,840 |
+| Citadel | 11.29 → 12.07 | 44.25 → 45.26 | 1,827,480 → 1,692,312 |
+| Gdev tutorial | 58.44 → 60.37 | 328.18 → 331.40 | 15,557,272 → 14,430,872 |
+
+The Gdev route benchmark ran 2,400 batches per process with eight compiler
+jobs. The median guest-thread CPU time per batch over the last 1,200 batches
+fell from 239.1 to 221.4 µs for baseline execution and from 100.6 to 96.6 µs
+for automatic tiering across nine interleaved pairs. All runs returned
+`fd144fdb3d3718e0`. Shorter trials varied in both directions.
+
+The [Pen tutorial](../tools/wtime-aot/host/examples/auto_tier/README.md#reproduce-a-gameplay-check)
+matched the full compiler's trace on all 1,200 frames. The diagnostic adapter
+measured guest-thread CPU across three interleaved pairs. Median baseline CPU
+rose from 477 to 487 ms and automatic CPU fell from 246 to 235 ms. The ranges
+overlapped in both modes. These results leave the gameplay speedup uncertain.
+
+For comparison, 11 interleaved pairs of single-core baseline runs gave the
+following medians over the second half of each run. Each pair returned the
+same result hash.
+
+| Kernel | v0.12.0 (µs/call) | Updated (µs/call) |
+| --- | ---: | ---: |
+| Image filter | 12.41 | 8.94 |
+| Heapsort i32 | 75.22 | 63.98 |
+| Parser hash | 4.16 | 3.69 |
+| ECS | 69.74 | 63.42 |
+| Matrix multiply f64 | 449.08 | 443.29 |
+
 ### Register reuse and projected lowering
 
 This comparison starts from the updated emitter in the v0.11.0 comparison
