@@ -882,6 +882,14 @@ impl Asm {
         });
     }
 
+    pub fn dec(&mut self, is64: bool, r: Gp) {
+        self.outline_gp(r != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, r.hi(), false);
+            asm.emit_u8(0xff);
+            asm.modrm_reg(1, r.lo());
+        });
+    }
+
     pub fn neg(&mut self, is64: bool, r: Gp) {
         self.outline_gp(r != Gp::Rsp, |asm| {
             asm.rex(is64, 0, 0, r.hi(), false);

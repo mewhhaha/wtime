@@ -2015,25 +2015,27 @@ fn emit_store_extra_mem_grow(has_avx512: bool) -> Result<Asm, String> {
     Ok(a)
 }
 
-// Rdi and Rsi are resolved destination and source addresses. The caller
-// checked both ranges and handled a zero length. Keep disjoint copies on
-// forward REP MOVSB even when the destination follows the source.
+// Rdi and Rsi are the resolved, checked end addresses. Their distance
+// equals that of the start addresses. Reuse the ends from the bounds
+// checks so the overlap test fits in the existing helper space.
 fn emit_store_copy_bytes(a: &mut Asm) {
     let lbl_bwd = a.new_label();
     let lbl_done = a.new_label();
     a.mov_rr(true, Gp::Rcx, Gp::Rdx);
-    // Unsigned dst - src < len means the destination starts inside the
-    // source. A lower address wraps to a large distance.
     a.mov_rr(true, Gp::Rax, Gp::Rdi);
     a.sub_rr(true, Gp::Rax, Gp::Rsi);
     a.jcc(Cond::E, lbl_done);
+    // Only 0 < dst - src < len (unsigned) needs a backward copy.
+    // A zero length always takes the no-access REP path or exits above.
     a.cmp_rr(true, Gp::Rax, Gp::Rcx);
     a.jcc(Cond::B, lbl_bwd);
+    a.sub_rr(true, Gp::Rdi, Gp::Rcx);
+    a.sub_rr(true, Gp::Rsi, Gp::Rcx);
     a.rep_movsb();
     a.jmp(lbl_done);
     a.bind(lbl_bwd);
-    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -1));
-    a.lea(true, Gp::Rsi, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -1));
+    a.dec(true, Gp::Rdi);
+    a.dec(true, Gp::Rsi);
     a.std_dir();
     a.rep_movsb();
     a.cld();
@@ -2044,7 +2046,6 @@ fn emit_store_copy_bytes(a: &mut Asm) {
 fn emit_store_mem_copy(memory64: bool, spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(160);
     let lbl_oob = a.new_label();
-    let lbl_done = a.new_label();
     if !memory64 {
         a.mov_rr(false, Gp::Rdi, Gp::Rdi);
         a.mov_rr(false, Gp::Rsi, Gp::Rsi);
@@ -2056,25 +2057,20 @@ fn emit_store_mem_copy(memory64: bool, spectre: bool) -> Result<Asm, String> {
         Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
     );
     a.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R10, 8));
-    a.mov_rr(true, Gp::Rax, Gp::Rdi);
-    a.add_rr(true, Gp::Rax, Gp::Rdx);
+    a.add_rr(true, Gp::Rdi, Gp::Rdx);
     a.jcc(Cond::B, lbl_oob);
-    a.cmp_rr(true, Gp::Rax, Gp::R13);
+    a.cmp_rr(true, Gp::Rdi, Gp::R13);
     a.jcc(Cond::A, lbl_oob);
-    a.mov_rr(true, Gp::Rax, Gp::Rsi);
-    a.add_rr(true, Gp::Rax, Gp::Rdx);
+    a.add_rr(true, Gp::Rsi, Gp::Rdx);
     a.jcc(Cond::B, lbl_oob);
-    a.cmp_rr(true, Gp::Rax, Gp::R13);
+    a.cmp_rr(true, Gp::Rsi, Gp::R13);
     a.jcc(Cond::A, lbl_oob);
     if spectre {
         a.lfence();
     }
-    a.test_rr(true, Gp::Rdx, Gp::Rdx);
-    a.jcc(Cond::E, lbl_done);
     a.add_rr(true, Gp::Rdi, Gp::R14);
     a.add_rr(true, Gp::Rsi, Gp::R14);
     emit_store_copy_bytes(&mut a);
-    a.bind(lbl_done);
     a.xor_rr(false, Gp::R11, Gp::R11);
     a.ret();
     a.bind(lbl_oob);
@@ -2127,31 +2123,25 @@ fn emit_store_mem_fill(memory64: bool, spectre: bool) -> Result<Asm, String> {
 fn emit_store_extra_mem_copy(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(200);
     let lbl_oob = a.new_label();
-    let lbl_done = a.new_label();
     a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_STORE_MEM_DESCS));
     a.mov_rr(false, Gp::Rcx, Gp::Rcx);
     a.mov_rr(false, Gp::R8, Gp::R8);
     a.mov_rm(true, Gp::R9, Mem::indexed(Gp::R10, Gp::Rcx, 8, 0)); // dst_desc
     a.mov_rm(true, Gp::R10, Mem::indexed(Gp::R10, Gp::R8, 8, 0)); // src_desc
-    a.mov_rr(true, Gp::Rax, Gp::Rdi);
-    a.add_rr(true, Gp::Rax, Gp::Rdx);
+    a.add_rr(true, Gp::Rdi, Gp::Rdx);
     a.jcc(Cond::B, lbl_oob);
-    a.cmp_rm(true, Gp::Rax, Mem::base_disp(Gp::R9, 8));
+    a.cmp_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 8));
     a.jcc(Cond::A, lbl_oob);
-    a.mov_rr(true, Gp::Rax, Gp::Rsi);
-    a.add_rr(true, Gp::Rax, Gp::Rdx);
+    a.add_rr(true, Gp::Rsi, Gp::Rdx);
     a.jcc(Cond::B, lbl_oob);
-    a.cmp_rm(true, Gp::Rax, Mem::base_disp(Gp::R10, 8));
+    a.cmp_rm(true, Gp::Rsi, Mem::base_disp(Gp::R10, 8));
     a.jcc(Cond::A, lbl_oob);
     if spectre {
         a.lfence();
     }
-    a.test_rr(true, Gp::Rdx, Gp::Rdx);
-    a.jcc(Cond::E, lbl_done);
     a.add_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 0));
     a.add_rm(true, Gp::Rsi, Mem::base_disp(Gp::R10, 0));
     emit_store_copy_bytes(&mut a);
-    a.bind(lbl_done);
     a.xor_rr(false, Gp::R11, Gp::R11);
     a.ret();
     a.bind(lbl_oob);
