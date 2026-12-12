@@ -603,6 +603,7 @@ pub(super) fn prepare_module(
     plan: Option<&NativeStartupPlan>,
     budget: &CompileBudget,
     optimize_for_size: bool,
+    tiering: bool,
 ) -> Result<PreparedModule, X64CompileError> {
     if opts.pgo_use.is_some() && opts.pgo_profile.is_some() {
         return Err(X64CompileError::Failed(
@@ -732,6 +733,10 @@ pub(super) fn prepare_module(
                 pgo_path_ro_off,
             )
             .map_err(X64CompileError::AdmissionRejected)?;
+    }
+
+    if tiering {
+        super::tiering::reserve_slots(module, opts, &mut layout, decoded.code.len())?;
     }
 
     // 4. Emit shared runtime helpers, import trampolines, and target entry points / exports.

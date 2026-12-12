@@ -53,6 +53,7 @@ struct Local {
     checked_end: i32,
     read: bool,
     temporary: bool,
+    recycled: bool,
     last: u32,
     last_write: u32,
     // Depth of the sole definition, or MAX if a read can bypass it.
@@ -106,6 +107,7 @@ fn local_plan(
                 checked_end: 0,
                 read: false,
                 temporary: false,
+                recycled: false,
                 last: u32::MAX,
                 last_write: 0,
                 def_depth: u32::MAX,
@@ -118,6 +120,8 @@ fn local_plan(
     // block or if-arm. Remember when each currently active arm began.
     let mut scopes = vec![0];
     let mut start = 0;
+    let mut loop_header = 0;
+    let mut writes = Vec::new();
     for (i, ins) in instructions.iter().enumerate() {
         if i.is_multiple_of(4096) {
             budget.check_deadline()?;
@@ -131,6 +135,10 @@ fn local_plan(
                     l.temporary = op != 0x20;
                     if l.temporary {
                         l.def_depth = (scopes.len() - 1) as u32;
+                        if bytes > 512 && *j as usize >= params.len() && !l.wide && !l.vector {
+                            writes.push(*j as usize);
+                            l.recycled = true;
+                        }
                     }
                 } else {
                     if l.last < start {
@@ -145,6 +153,11 @@ fn local_plan(
                     }
                 }
                 if op == 0x20 {
+                    // A read reached again through a loop backedge can outlive
+                    // its lexical last use. Keep a permanent slot in that case.
+                    if l.last_write < loop_header {
+                        l.recycled = false;
+                    }
                     l.read = true;
                 } else {
                     l.last_write = pc;
@@ -152,6 +165,9 @@ fn local_plan(
                 l.last = pc;
             }
             (0..=5 | 0xb..=0x11 | 0x40 | 0xa8..=0xab | 0xae..=0xb1 | 0xfc00..=0xfc0b, _) => {
+                if ins.opcode == 3 {
+                    loop_header = pc;
+                }
                 match ins.opcode {
                     2..=4 => scopes.push(pc),
                     5 => *scopes.last_mut().unwrap() = pc,
@@ -168,6 +184,27 @@ fn local_plan(
     // Arrange frequent locals near RBP so that most accesses need just
     // a signed byte displacement. Parameters keep their ABI entry slots.
     if bytes > 256 {
+        // Split the short-displacement window between common long-lived
+        // locals and non-overlapping scalar intervals. Only reuse slots for
+        // single definitions dominating every read. A write always commits
+        // pending operands before overwriting their homes.
+        let mut next = BIAS - params.len() as i32 * 8;
+        let mut ends = [0u32; 32];
+        let mut used = 0;
+        for i in writes {
+            let l = &mut plan[i];
+            l.recycled &= l.read && l.def_depth != u32::MAX;
+            if l.recycled {
+                if let Some(slot) = ends.iter().position(|&end| end <= l.last_write) {
+                    ends[slot] = l.last + 1;
+                    used = used.max(slot + 1);
+                    l.disp = next - 4 * (slot as i32 + 1);
+                } else {
+                    l.recycled = false;
+                }
+            }
+        }
+        next -= 4 * used as i32;
         let locals = &mut plan[params.len()..];
         let mut offsets = [0i32; 16];
         let width = |l: &Local| {
@@ -180,16 +217,16 @@ fn local_plan(
             }
         };
         let bucket = |l: &Local| usize::from(l.accesses.min(15));
-        for l in locals.iter() {
+        for l in locals.iter().filter(|l| !l.recycled) {
             offsets[bucket(l)] += width(l);
         }
-        let mut next = BIAS - params.len() as i32 * 8;
         for pos in offsets.iter_mut().rev() {
             let end = next - *pos;
             *pos = next;
             next = end;
         }
-        for l in locals {
+        bytes = BIAS - next;
+        for l in locals.iter_mut().filter(|l| !l.recycled) {
             let pos = &mut offsets[bucket(l)];
             *pos -= width(l);
             l.disp = *pos;
@@ -274,6 +311,7 @@ pub(super) fn compile(
         return Ok(None);
     }
     let mut a = Asm::with_capacity(body.instructions.len().saturating_mul(9).min(1 << 20));
+    layout.emit_tier_entry(&mut a, fi - m.imports.len());
     let early = a.new_label();
     let done = a.new_label();
     let exit = a.new_label();
@@ -864,7 +902,8 @@ impl Emitter<'_> {
                             true
                         }
                         Some(Top::Local(src))
-                            if self.local_plan[src].reg.is_none()
+                            if !self.local_plan[src].recycled
+                                && self.local_plan[src].reg.is_none()
                                 && self.local_plan[src].last_write < pc =>
                         {
                             self.local_plan[i].disp = self.local_plan[src].disp;

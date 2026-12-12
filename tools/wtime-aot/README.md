@@ -187,6 +187,13 @@ instructions compiled directly, profile-selected hot functions, and fallback
 functions. The Rust entry point is `x64::compile_wasm_to_x64_baseline` with
 the same input and options as `x64::compile_wasm_to_x64_so`.
 
+Linux x64 also has an opt-in [tiering host and Pen integration](host/examples/auto_tier/README.md).
+It starts with counting baseline code and optimizes frequently entered functions
+in the background. The guest thread installs completed batches between calls or
+while suspended in a synchronous host callback. The compiler CLI and Store keep
+their existing defaults. Use the fully optimized compiler for smaller images
+and predictable steady-state performance.
+
 ## Supported Features by Target
 
 - **Goose standalone (`--backend rust`)**:

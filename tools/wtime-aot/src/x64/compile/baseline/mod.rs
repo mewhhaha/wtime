@@ -6,14 +6,13 @@ mod numeric;
 
 use super::{RodataConsts, ValidatedBacking, X64CompileOptions};
 use crate::x64::asm::Asm;
-use crate::x64::ir::{OptIrScratch, lower_wasm_to_ir_with_budget_and_scratch};
+use crate::x64::ir::OptIrScratch;
 use crate::x64::lower::lower_ir_to_x64_with_outline;
 use crate::x64::module::{CompileBudget, X64FunctionLimits, X64Module};
 use crate::x64::regalloc::{AllocConfig, RegallocScratch, allocate_with_config_and_scratch};
 use crate::x64::{CtxLayout, opt, verify_alloc_with_config, verify_ir};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use wtime_validate::DecodedModule;
 
 pub(super) fn eligible(m: &X64Module, opts: &X64CompileOptions) -> bool {
     eligible_options(opts)
@@ -88,77 +87,68 @@ impl Compiler<'_> {
     }
 }
 
-/// Workers claim the largest remaining body and publish in module order.
+type BodySlot = OnceLock<Result<(Asm, Tier), String>>;
+
+/// Optimization state shared by full baseline builds and smaller batches.
+#[derive(Default)]
 struct Plan {
-    slots: Vec<OnceLock<Result<(Asm, Tier), String>>>,
-    failed: AtomicBool,
     // Calls can enter direct code without SSA summaries. Conservatively
     // invalidate memory, table and global facts across every call.
     effects: OnceLock<Result<Option<opt::ModuleEffects>, String>>,
     leaves: std::collections::BTreeMap<u32, crate::x64::ir::IrFunc>,
-    hot_loops: Vec<bool>,
+    hot: Vec<bool>,
 }
 
 impl Plan {
-    fn new(n: usize) -> Self {
-        Self {
-            slots: (0..n).map(|_| OnceLock::new()).collect(),
-            failed: AtomicBool::new(false),
-            effects: OnceLock::new(),
-            leaves: Default::default(),
-            hot_loops: Vec::new(),
-        }
-    }
-
     fn prepare_profile(
         &mut self,
-        decoded: &DecodedModule,
-        module: &X64Module,
-        opts: &X64CompileOptions,
-        budget: &CompileBudget,
+        compiler: &Compiler<'_>,
+        entries: Option<Vec<bool>>,
     ) -> Result<(), String> {
-        let n = decoded.code.len();
-        let profile = opts.effective_pgo_profile();
-        // Entry counts alone miss long-running loops that call hot helpers.
-        // Reuse the profile's threshold for edges, without requiring IR block
-        // numbers to survive inlining.
-        let mut hot_loops = vec![false; n];
-        let mut leaves = std::collections::BTreeMap::new();
+        let n = compiler.validated.decoded().code.len();
+        let budget = compiler.budget;
+        let module = compiler.module;
+        let profile = compiler.opts.effective_pgo_profile();
+        let mut hot = match entries {
+            Some(entries) => entries,
+            None => (0..n)
+                .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
+                .collect(),
+        };
+        // Keep only small, pure, frequently called helpers for inlining.
+        // An online sample may use projected validation, so request full
+        // instructions only for the selected bodies.
+        let mut scratch = OptIrScratch::default();
+        for (i, &frequent) in hot.iter().enumerate() {
+            if !frequent || compiler.instruction_count(i) > 64 {
+                continue;
+            }
+            budget.check_deadline()?;
+            let body = compiler.body(i)?;
+            if body.locals.len() > 64 {
+                continue;
+            }
+            let fi = module.imports.len() + i;
+            let ir =
+                crate::x64::ir::lower_body(&body, module, fi, true, Some(budget), &mut scratch)?;
+            if opt::verify_pure_cross_module_leaf_ir(&ir).is_ok() {
+                self.leaves.insert(fi as u32, ir);
+            }
+        }
+        // Offline profiles also record hot loops with few function entries.
         if let Some(p) = profile {
             for (i, (&(bi, _, _), &count)) in p.edge_counts.iter().enumerate() {
                 if i.is_multiple_of(1024) {
                     budget.check_deadline()?;
                 }
                 if count >= p.hot_threshold
-                    && let Some(hot) = hot_loops.get_mut(bi as usize)
+                    && let Some(slot) = hot.get_mut(bi as usize)
                 {
-                    *hot = true;
-                }
-            }
-            // Keep only small, pure, frequently called helpers for inlining.
-            // This avoids building or retaining the whole module's call graph.
-            let mut scratch = OptIrScratch::default();
-            for (i, body) in decoded.code.iter().enumerate() {
-                if !p.is_hot_func(i) || body.instructions.len() > 64 || body.locals.len() > 64 {
-                    continue;
-                }
-                let fi = module.imports.len() + i;
-                let ir = lower_wasm_to_ir_with_budget_and_scratch(
-                    decoded,
-                    module,
-                    fi,
-                    true,
-                    Some(budget),
-                    &mut scratch,
-                )?;
-                if opt::verify_pure_cross_module_leaf_ir(&ir).is_ok() {
-                    leaves.insert(fi as u32, ir);
+                    *slot = true;
                 }
             }
         }
-
-        self.hot_loops = hot_loops;
-        self.leaves = leaves;
+        self.hot = hot;
         Ok(())
     }
 
@@ -180,9 +170,7 @@ impl Plan {
         budget.check_deadline()?;
         let bi = i as u32;
         let fi = module.imports.len() + i;
-        let optimize_hot = opts
-            .effective_pgo_profile()
-            .is_some_and(|p| self.hot_loops[i] || p.is_hot_func(i));
+        let optimize_hot = self.hot.get(i).copied().unwrap_or(false);
         let body = compiler.body(i)?;
         if !optimize_hot && let Some(asm) = emit::compile(&body, module, layout, ro, fi, budget)? {
             return Ok((asm, Tier::Direct));
@@ -208,7 +196,7 @@ impl Plan {
                 .effects
                 .get_or_init(|| {
                     opt::try_compute_module_effects_from_lookup(
-                        self.slots.len(),
+                        compiler.validated.decoded().code.len(),
                         |_| opt::FnOwnEffectsRef {
                             writes_mem: true,
                             grows_mem: true,
@@ -283,12 +271,14 @@ impl Plan {
             },
         ))
     }
+}
 
-    fn finish(self, compiler: &Compiler<'_>) -> Result<Vec<Option<Asm>>, String> {
-        let n = self.slots.len();
+impl Compiler<'_> {
+    fn finish(&self, slots: Vec<BodySlot>) -> Result<Vec<Option<Asm>>, String> {
+        let n = slots.len();
         let mut compiled = Vec::with_capacity(n);
         let (mut direct, mut ops, mut hot) = (0, 0, 0);
-        for (i, slot) in self.slots.into_iter().enumerate() {
+        for (i, slot) in slots.into_iter().enumerate() {
             // Cancellation can leave holes before the error in module order.
             let Some(result) = slot.into_inner() else {
                 continue;
@@ -297,7 +287,7 @@ impl Plan {
             match tier {
                 Tier::Direct => {
                     direct += 1;
-                    ops += compiler.instruction_count(i);
+                    ops += self.instruction_count(i);
                 }
                 Tier::Hot => hot += 1,
                 Tier::Fallback => {}
@@ -308,7 +298,7 @@ impl Plan {
             return Err("x64: missing validated body".into());
         }
         if std::env::var_os("WTIME_AOT_TIMINGS").is_some_and(|v| v == "1") {
-            let total: usize = (0..n).map(|i| compiler.instruction_count(i)).sum();
+            let total: usize = (0..n).map(|i| self.instruction_count(i)).sum();
             eprintln!(
                 "wtime-aot x64 baseline: direct={direct}/{n} ops={ops}/{total} hot={hot} fallback={}",
                 n - direct - hot
@@ -316,32 +306,71 @@ impl Plan {
         }
         Ok(compiled)
     }
-}
 
-impl Compiler<'_> {
+    pub(super) fn promote(&self, selected: &[usize]) -> Result<Vec<(usize, Asm)>, String> {
+        let n = self.validated.decoded().code.len();
+        let mut hot = vec![false; n];
+        for &i in selected {
+            let slot = hot.get_mut(i).ok_or("invalid promotion index")?;
+            if std::mem::replace(slot, true) {
+                return Err("duplicate promotion index".into());
+            }
+        }
+        let mut plan = Plan::default();
+        plan.prepare_profile(self, Some(hot))?;
+        // A scene change can make hundreds of functions hot together.
+        // Leave cores for the guest and renderer. Small batches stay serial.
+        let workers = super::resolve_jobs(self.opts.jobs)
+            .min(4)
+            .min(selected.len().div_ceil(32));
+        let slots = self.compile_batch(&plan, selected, workers);
+        let mut bodies = Vec::with_capacity(selected.len());
+        for (&i, slot) in selected.iter().zip(slots) {
+            if let Some(result) = slot.into_inner() {
+                let (asm, _) = result?;
+                bodies.push((i, asm));
+            }
+        }
+        if bodies.len() != selected.len() {
+            return Err("x64: missing promoted body".into());
+        }
+        Ok(bodies)
+    }
+
     pub(super) fn compile(&self, workers: usize) -> Result<Vec<Option<Asm>>, String> {
         let decoded = self.validated.decoded();
-        let mut plan = Plan::new(decoded.code.len());
+        let mut plan = Plan::default();
         if self.opts.effective_pgo_profile().is_some() {
-            plan.prepare_profile(decoded, self.module, self.opts, self.budget)?;
+            plan.prepare_profile(self, None)?;
         }
-        let mut order: Vec<_> = (0..decoded.code.len())
-            .map(|i| (u32::MAX - self.instruction_count(i) as u32, i as u32))
+        let selected: Vec<_> = (0..decoded.code.len()).collect();
+        self.finish(self.compile_batch(&plan, &selected, workers))
+    }
+
+    // Schedule the largest functions first while keeping result slots in the
+    // requested order. A promotion batch only needs slots for selected bodies.
+    fn compile_batch(&self, plan: &Plan, selected: &[usize], workers: usize) -> Vec<BodySlot> {
+        let mut order: Vec<_> = selected
+            .iter()
+            .enumerate()
+            .map(|(slot, &i)| (u32::MAX - self.instruction_count(i) as u32, slot as u32))
             .collect();
         crate::x64::sort::sort_u32_pairs(&mut order);
+        let slots: Vec<BodySlot> = (0..order.len()).map(|_| OnceLock::new()).collect();
+        let failed = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
         let worker = || {
             let mut scratch = Scratch::default();
             while let Some(&(_, bi)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if plan.failed.load(Ordering::Relaxed) {
+                if failed.load(Ordering::Relaxed) {
                     break;
                 }
                 let i = bi as usize;
-                let result = plan.compile_one(self, i, &mut scratch);
+                let result = plan.compile_one(self, selected[i], &mut scratch);
                 if result.is_err() {
-                    plan.failed.store(true, Ordering::Relaxed);
+                    failed.store(true, Ordering::Relaxed);
                 }
-                let _ = plan.slots[i].set(result);
+                let _ = slots[i].set(result);
             }
         };
         std::thread::scope(|scope| {
@@ -351,6 +380,6 @@ impl Compiler<'_> {
             }
             worker();
         });
-        plan.finish(self)
+        slots
     }
 }

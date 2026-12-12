@@ -115,6 +115,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         .saturating_add(128)
         .min(MAX_FN_CODE_BYTES);
     let mut asm = Asm::with_capacity(init_cap);
+    layout.emit_tier_entry(&mut asm, ir.func_index - module.imports.len());
     asm.suppress_loop_alignment = optimize_for_size;
     asm.use_vex = isa.has_avx2;
     asm.guard_legacy_sse_vzeroupper = isa.has_avx2

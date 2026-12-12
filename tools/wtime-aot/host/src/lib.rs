@@ -23,6 +23,8 @@ mod os_windows;
 pub mod signal;
 pub mod snapshot;
 pub mod store;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod tiering;
 pub mod types;
 
 pub use bundle::{

@@ -16,6 +16,9 @@ mod incremental;
 mod link;
 mod pipeline;
 mod prepare;
+mod tiering;
+pub use link::TierPatch;
+pub use tiering::{TierSlots, TieringPlan};
 
 use pipeline::compile_wasm_to_x64_so_inner;
 pub use prepare::RodataConsts;
@@ -530,6 +533,7 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
 enum Mode<'a> {
     Optimizing(Option<&'a WtimeAotSession>),
     Baseline,
+    Tiering(&'a mut Option<TieringPlan>),
 }
 
 /// Compiles eligible scalar and SIMD functions directly after a local lifetime scan.

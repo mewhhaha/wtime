@@ -33,9 +33,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     mut precomputed: Option<inc_cache::PrecomputedWasmScan>,
     mode: Mode<'_>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
-    let (baseline, session) = match mode {
-        Mode::Baseline => (true, None),
-        Mode::Optimizing(session) => (false, session),
+    let (baseline, session, tiering) = match mode {
+        Mode::Baseline => (true, None, None),
+        Mode::Tiering(pass) => (true, None, Some(pass)),
+        Mode::Optimizing(session) => (false, session, None),
     };
     let capture_blocks = startup.is_some();
     let optimize_for_size = opts.opt && opts.optimize_for_size;
@@ -270,10 +271,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     };
 
     // Retain admission facts instead of the full instruction array for large
-    // baseline builds. Re-decode locally on each compiler worker. Profile-guided
-    // inlining needs random access to complete bodies, so keep those in memory.
+    // baseline builds. Online tiering retains this projection for later
+    // batches even with a single initial worker. Offline PGO keeps full bodies.
     let projected = if baseline
-        && vlimits.compile_threads > 1
+        && (vlimits.compile_threads > 1 || (tiering.is_some() && wasm.len() >= 256 * 1024))
         && super::baseline::eligible_options(opts)
         && opts.effective_pgo_profile().is_none()
     {
@@ -364,6 +365,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         plan,
         &budget,
         optimize_for_size,
+        tiering.is_some(),
     )?;
     let n_defs = image.data_order.len();
     let n_imports = module.imports.len();
@@ -1748,6 +1750,11 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             sess.put_vidx(sh, std::sync::Arc::new(vidx));
         }
     }
+    let (retained, validated) = if tiering.is_some() {
+        (Some(validated), None)
+    } else {
+        (None, Some(validated))
+    };
     let save_done: Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>> =
         if let (Some(dir), Some(data_arc)) = (opts.inc_cache_dir.as_deref(), link_cache.as_ref()) {
             let dir_buf = dir.to_path_buf();
@@ -1818,6 +1825,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             None
         };
 
+    let mut targets = None;
     let (img, text_len, guest_text_len, rodata_len) = image.link(
         compiled,
         link_cache,
@@ -1831,6 +1839,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         &budget,
         n_workers,
         optimize_for_size,
+        tiering.is_some().then_some(&mut targets),
     )?;
     let d_link = t_link.elapsed();
 
@@ -1878,5 +1887,21 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
     }
 
+    if let (Some(slot), Some(validated)) = (tiering, retained) {
+        // Preserve the exact layout and shared constants used by the baseline.
+        // Optimized bodies omit the dispatch prologue.
+        let slots = layout.tier_slots.take().expect("counting baseline");
+        *slot = Some(super::TieringPlan {
+            validated,
+            module,
+            layout,
+            slots,
+            targets: targets.expect("baseline link targets"),
+            ro,
+            budget,
+            config: alloc_cfg,
+            opts: opts.clone(),
+        });
+    }
     Ok((img, save_done))
 }

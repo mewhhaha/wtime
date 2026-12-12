@@ -231,6 +231,10 @@ impl Drop for LivenessBudgetGuard<'_> {
 }
 
 impl CompileBudget {
+    pub(super) fn clear_deadline(&mut self) {
+        self.deadline = None;
+    }
+
     pub fn new(deadline: Option<Instant>) -> Self {
         Self::with_limits(deadline, X64FunctionLimits::default())
     }

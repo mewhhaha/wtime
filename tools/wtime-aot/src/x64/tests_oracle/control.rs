@@ -626,3 +626,34 @@ fn oracle_baseline_memory_ranges_across_writes_and_joins() {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_large_frame_reuse_across_loops_and_copies() {
+    // A value defined before a loop stays live across backedges even if
+    // its last lexical read precedes a new local's definition. An aliased
+    // copy must also survive reuse of the source's physical slot.
+    let body = [
+        0x20, 0, 0x41, 7, 0x6a, 0x21, 1, // saved = x + 7
+        0x03, 0x40, // loop
+        0x20, 1, 0x20, 2, 0x6a, 0x21, 2, // sum += saved
+        0x20, 0, 0x41, 1, 0x6b, 0x21, 3, // temp = x - 1
+        0x02, 0x40, 0x0b, // force a memory home
+        0x20, 3, 0x22, 0, 0x0d, 0, 0x0b, // x = temp, repeat while x != 0
+        0x20, 2, 0x41, 3, 0x6a, 0x21, 4, 0x02, 0x40, 0x0b, 0x20, 4, 0x21, 5, // copy
+        0x20, 2, 0x41, 4, 0x6a, 0x21, 6, 0x02, 0x40, 0x0b, 0x20, 5, 0x20, 6, 0x6a,
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        export_sec(&[("reuse", 0, 0)]),
+        code_sec(&[enc_body(&[(160, 0x7f)], &body)]),
+    ]);
+    assert_oracle_matrix(
+        "large_local_reuse",
+        &wasm,
+        &[c("reuse", ArgSpec::I32(3)), c("reuse", ArgSpec::I32(11))],
+        &[],
+        &[],
+    );
+}

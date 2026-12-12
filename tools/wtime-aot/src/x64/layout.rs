@@ -323,6 +323,8 @@ pub struct CtxLayout {
     pub store_context_restore: StoreContextRestore,
     /// Number of imported globals (`0..imported_global_count` hold `*mut u8` pointers in `Ctx`).
     pub imported_global_count: u32,
+    /// Entry counters and function dispatch for the experimental tiering host.
+    pub tier_slots: Option<super::TierSlots>,
     pub total_bytes: usize,
 }
 
@@ -674,6 +676,7 @@ impl CtxLayout {
             exn_state_off,
             tag_layouts,
             ci_tables,
+            tier_slots: None,
             pgo_gen: None,
             gc,
             is_store,

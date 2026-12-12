@@ -14,9 +14,14 @@ use crate::x64::{NativeOutlinePlan, NativeStartupFunctionRange, asm, gc_rt, inc_
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod tier;
+pub use tier::TierPatch;
+pub(super) use tier::TierTargets;
+
 struct LinkContext<'a> {
     tx_vaddr: u64,
     ro_vaddr: u64,
+    local_ro_vaddr: u64,
     guest_code_start_vaddr: u64,
     guest_code_end_vaddr: u64,
     guard_state_vaddr: Option<u64>,
@@ -68,7 +73,7 @@ fn patch_relocs_in_slice(
             RelocTarget::LocalRodata(off) => {
                 let base =
                     local_rodata_off.ok_or("x64: LocalRodata reloc without local rodata base")?;
-                ctx.ro_vaddr
+                ctx.local_ro_vaddr
                     .checked_add(base)
                     .and_then(|v| v.checked_add(u64::from(off)))
                     .ok_or("x64: LocalRodata target vaddr overflow")?
@@ -132,6 +137,7 @@ impl ImageSections {
         budget: &CompileBudget,
         n_workers: usize,
         optimize_for_size: bool,
+        retain: Option<&mut Option<TierTargets>>,
     ) -> Result<(Vec<u8>, usize, usize, usize), X64CompileError> {
         let Self {
             mut rodata,
@@ -834,6 +840,7 @@ impl ImageSections {
         let link_ctx = LinkContext {
             tx_vaddr,
             ro_vaddr,
+            local_ro_vaddr: ro_vaddr,
             guest_code_start_vaddr,
             guest_code_end_vaddr,
             guard_state_vaddr,
@@ -1213,6 +1220,18 @@ impl ImageSections {
                     blocks,
                 });
             }
+        }
+        if let Some(slot) = retain {
+            let call = EXPORT_NAMES
+                .iter()
+                .position(|&s| s == "wtime_aot_call_export")
+                .expect("ABI 8 call entry");
+            *slot = Some(TierTargets {
+                call: export_text_offs[call],
+                ro_distance: tx_vaddr - ro_vaddr,
+                functions: func_text_offs,
+                helpers: helper_text_offs,
+            });
         }
         Ok((img, text_len, text_len - defs_start_off, rodata_len))
     }
