@@ -131,6 +131,62 @@ guests that touch a small part of their reservation on hosts with transparent
 huge pages enabled. The advice is best effort. The Wasm memory limits and
 wtime-aot cdylib ABI stay the same.
 
+## Fast x64 cold builds
+
+Use `--backend x64 --baseline` for shorter compile times when developing
+standalone executables or ABI 8 shared libraries. The default x64 compiler
+remains the better choice for execution speed and smaller binaries.
+
+```sh
+aot=tools/wtime-aot/target/release/wtime-aot
+WTIME_AOT_TIMINGS=1 "$aot" game.wasm --backend x64 --baseline --cdylib -o game.so
+"$aot" build game.wasm --backend x64 --baseline --cdylib --cache /tmp/my-aot-cache
+
+# Train a standalone program and optimize its frequently executed functions.
+"$aot" prog.wasm --backend x64 --pgo-gen prog.wtpgo -o train
+./train
+"$aot" prog.wasm --backend x64 --baseline --pgo-use prog.wtpgo -o prog
+```
+
+For inputs of at least 256 KiB with multiple workers and no active profile,
+baseline tries [projected validation](../../docs/architecture/api.md#projected-validation).
+It validates every instruction, keeps only the instructions needed by x64
+admission, and decodes each complete body again on its compilation worker.
+This trades a second decode for lower peak memory. Use `--jobs 1` to keep
+complete bodies. Both paths use the same emitter and ABI.
+
+After Wasm validation and x64 admission, workers compile the largest functions
+first. The linker receives the results in module order. The compiler scans
+local lifetimes, places frequently used locals near the frame pointer, and
+keeps short-lived values in registers. It emits scalar operations and common
+SIMD operations directly, with stack and memory checks. Functions
+with vector arguments or results, dynamic indirect calls, or instructions
+outside the direct emitter's subset use SSA with a reduced set of passes.
+
+For smaller shared libraries, `--baseline --guard-pages` uses the existing
+[guard-page trap handler](../../docs/wtime-aot/x64-abi.md) for eligible memory32
+accesses. This reserves just over 8 GiB of virtual address space per instance,
+installs a SIGSEGV handler and keeps the library mapped after `dlclose`.
+The default shared library uses explicit checks. Both modes can fold constant
+addresses inside the declared memory minimum.
+
+With a matching profile, either a hot entry count or a hot branch count selects
+the full per-function optimizer. Hot callers can inline small, pure, frequently
+called helpers. Selection happens at build time. Execution never triggers
+recompilation.
+
+Store targets, GC, exceptions, continuations, threads, shared memory, memory64,
+profile generation, debug info, fuel metering, size optimization, Spectre mitigations, and
+custom IR limits use the regular pipeline. IR and register allocation
+verification apply to functions that use SSA. The baseline uses a distinct
+whole-artifact cache key and skips incremental function caching, so repeated
+small edits may be faster with the default compiler.
+
+Set `WTIME_AOT_TIMINGS=1` on a cache miss to see the number of functions and
+instructions compiled directly, profile-selected hot functions, and fallback
+functions. The Rust entry point is `x64::compile_wasm_to_x64_baseline` with
+the same input and options as `x64::compile_wasm_to_x64_so`.
+
 ## Supported Features by Target
 
 - **Goose standalone (`--backend rust`)**:

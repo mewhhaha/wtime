@@ -65,13 +65,10 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 
 ## 2. Admission Contract & Compiler Caps
 
-All inputs pass bounded file acquisition (`<= 64 MiB` for `--backend x64`,
-deadline-checked in direct 1 MiB chunks) and `wtime-validate` under the `--backend x64`
-feature profile (MVP + `mutable_globals`, `saturating_float_to_int`,
-`sign_extension`, `multi_value`, `reference_types`, `function_references`,
-`bulk_memory`, `simd`, `relaxed_simd`, `tail_call`, `memory64`, `multi_memory`,
-`wide_arithmetic`, `exception_handling`, `extended_const`) with
-`ResourceLimits::default()`.
+The CLI bounds x64 input files at 64 MiB and checks the deadline while
+reading in 1 MiB chunks. The compiler validates Wasm before target admission
+using [`x64_validate_features` and `x64_validate_limits`](../../tools/wtime-aot/src/x64/module.rs).
+The validator accepts a broader set of modules than a given target can compile.
 
 Admitted constructs:
 - Plain final function types (no GC subtypes or descriptors), including typed
@@ -179,6 +176,24 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
   companion `.vidx` incremental validation index (plus `<cache>/a64-inc/` for
   `--backend aarch64`) that preserves bit-for-bit ELF parity with cold builds,
   plus parallel 256 KiB Merkle payload digests for artifact sidecars.
+
+### Baseline compilation
+
+`--baseline` selects a build-time tier. It preserves ABI 8, including stack
+limits, trap propagation, and the calling convention between functions in
+different tiers. The [baseline guide](../../tools/wtime-aot/README.md#fast-x64-cold-builds)
+lists eligibility rules and profile options.
+
+- `module::needs_admission` controls both the projection and the admission
+  scan. Keep operations that contribute target checks, resource charges,
+  memory effects, global access counts, or indirect call metadata.
+- Workers use complete bodies for emission. If direct emission cannot handle a
+  function, discard its private assembly and lower the whole function through
+  SSA. Calls across tiers conservatively invalidate memory and global facts.
+- A load or store can reuse a previous bounds check on the same local for a
+  smaller or equal end offset. A local write invalidates that proof. Loop
+  headers, else arms and block ends invalidate all such proofs. Guarded
+  memory32 accesses follow the same trap contract as optimized code.
 
 ## 3. Runtime Stack, Memory & wtime-aot cdylib ABI 8 Contract
 
@@ -344,6 +359,11 @@ Rust host retains the word across calls and preserves the pointer when it restor
 instance from a snapshot.
 
 ### Restoring a Store instance
+
+Starting with v0.10.0, Store metadata uses version 5. Rebuild Store artifacts
+and snapshots with the matching host. Compressed GC pointers use an 8 GiB
+aligned cage and a one-bit shift. This internal change leaves the public
+cdylib ABI at version 8.
 
 Descriptor flag `STORE_FLAG_SKIP_START` means the native initializer honors the
 32-bit field at instance header offset 224. Normal instantiation leaves it zero.

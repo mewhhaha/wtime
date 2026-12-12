@@ -45,6 +45,14 @@ Across 18 real workloads, `--backend rust` runs **1.3–13× faster than Wasmtim
 
 ### Compile Time, Incremental Rebuilds, & Warm Load
 
+For fast x86-64 cold builds, use [`--baseline`](tools/wtime-aot/README.md#fast-x64-cold-builds).
+On two game modules, v0.10.0 baseline builds took **46.5 ms** and **11.6 ms**
+versus **250.2 ms** and **59.3 ms** with the same release’s default optimizer.
+Large parallel builds retain only the instructions needed for module analysis.
+The [cold-build measurements](docs/benchmarks.md#x64-cold-builds) cover compile
+time, compiler memory, and output size. The default optimizer generally produces
+smaller, faster code and supports incremental function reuse.
+
 On a 4,572-function (`6.39 MiB`) Wasm app, pure-Rust `--backend x64` compiles **2.44× faster cold** (`178 ms`), rebuilds 1-function edits **18.0× faster** (`24 ms`), and loads **60× faster** (`0.033 ms`) than Wasmtime.
 
 ![Cold compilation time comparing wtime-aot backends and Wasmtime](tools/wtime-aot/charts/compile-cold.svg)
@@ -60,6 +68,7 @@ On a 4,572-function (`6.39 MiB`) Wasm app, pure-Rust `--backend x64` compiles **
 | Mode | Best for | External tools | Highlights |
 | --- | --- | --- | --- |
 | **`wtime-runtime`** *(core)* | Untrusted plugins, full spec coverage | None | `#![forbid(unsafe_code)]`, fuel, cancellation, optional `register-executor` |
+| **`wtime-aot --backend x64 --baseline`** | Short cold builds | None | Direct scalar and SIMD emission, optional profile-guided optimization |
 | **`wtime-aot --backend x64`** / **`aarch64`** | Fast edit-compile-run & zero-LLVM AOT | None | `.so` & static binaries, incremental rebuilds, optional `--guard-pages` |
 | **`wtime-aot --backend c`** | C toolchain integration & CET hardening | Clang + `ld.lld` | Sharded `-O2` `.so` builds with shadow-stack support |
 | **`wtime-aot --backend rust`** | Peak LLVM `-O3` standalone binaries | `rustc` | `#![forbid(unsafe_code)]` guest codegen, sandboxed executables |
@@ -85,6 +94,9 @@ cargo build --locked --release --manifest-path tools/wtime-aot/Cargo.toml
 # Pure-Rust x86-64 shared library (no LLVM/Clang)
 tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot --cdylib --backend x64
 
+# Fast x86-64 development build
+tools/wtime-aot/target/release/wtime-aot module.wasm --backend x64 --baseline --cdylib -o module.so
+
 # Standalone sandboxed binary via safe-Rust codegen
 tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot
 ```
@@ -97,4 +109,4 @@ tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot
 - **Using `wtime`** — [Embedding guide](docs/embedding.md) · [Native examples](examples/README.md) · [CLI, crates, & testing](docs/development.md)
 - **AOT Compiler** — [`wtime-aot` guide & threat model](tools/wtime-aot/README.md) · [x64 ABI & safety contract](docs/wtime-aot/x64-abi.md)
 - **Component Model, WASI, & SDKs** — [`wtime-run` & WASI P2/P3 host](tools/wtime-component-host/README.md) · [`wtime-bindgen` (WIT bindings)](tools/wtime-bindgen/README.md) · [`wtime-c-api` (C99 embedding SDK)](tools/wtime-c-api/README.md)
-- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.9.1`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.10.0`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

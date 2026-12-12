@@ -2,6 +2,30 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.10.0] - 2026-12-12
+
+### Faster x86-64 cold builds
+
+- Use `wtime-aot module.wasm --backend x64 --baseline --cdylib -o module.so`
+  for a development build. The new tier emits common scalar and SIMD operations
+  directly and falls back to SSA per function. A matching `--pgo-use` profile
+  selects frequently executed functions for optimization.
+- Large parallel baseline builds validate every function and retain only the
+  instructions needed for x64 admission. Workers decode the full bodies again
+  under the original policy. The new `wtime_validate::try_validate_projected`
+  API makes this strategy available to other compilers.
+- Baseline code generally runs slower and occupies more space than optimized
+  code. The default compiler remains available for production builds and
+  incremental edits. See the [measurements](docs/benchmarks.md#x64-cold-builds)
+  and [guard-page tradeoffs](tools/wtime-aot/README.md#fast-x64-cold-builds).
+
+### Store compatibility
+
+- Rebuild Store artifacts and snapshots with the matching host. The compressed
+  GC pointer cage now spans 8 GiB with two 3 GiB semispaces and a 2 GiB
+  nursery. Store metadata advances from version 3 to 5. The public cdylib
+  ABI remains at version 8.
+
 ## [0.9.1] - 2026-12-07
 
 Targeted `wtime-aot-host` performance release delivering **3.24×–3.45×** faster

@@ -87,7 +87,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wtime-aot"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "sha2",
  "wtime-runtime",
@@ -97,14 +97,14 @@ dependencies = [
 
 [[package]]
 name = "wtime-decode"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "wtime-types",
 ]
 
 [[package]]
 name = "wtime-runtime"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "wtime-types",
  "wtime-validate",
@@ -112,11 +112,11 @@ dependencies = [
 
 [[package]]
 name = "wtime-types"
-version = "0.9.1"
+version = "0.10.0"
 
 [[package]]
 name = "wtime-validate"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "wtime-decode",
  "wtime-types",

@@ -1,6 +1,6 @@
 # Benchmarks & Methodology
 
-All numbers in this document and the root [README](../README.md) come from real runs with **byte-exact output parity** verified across every compared engine.
+The runtime benchmarks check output parity across engines. The [x64 cold builds](#x64-cold-builds) measure compiler processes and compare generated libraries separately.
 
 ---
 
@@ -469,6 +469,46 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 | `N = 5,000` pooled fan-out — Wave 2 (slab reuse, `warm=100`) | 13.26 ms *(11.83 ms)* | **11.53 ms** *(9.41 ms)* | **1.15×** *(1.26×)* |
 
 *Note on Wave 2*: 4,900 of the 5,000 stacks exceed `max_unused_warm_slots = 100` and are reset via `madvise(MADV_DONTNEED)` between waves, imposing a ~7.5 ms Linux kernel zero-page-fault floor (~1.5 µs/fault); userspace runtime overhead per full continuation spawn/park/resume/exit/recycle drops roughly in half above that floor.
+
+---
+
+## X64 cold builds
+
+Measured on 2026-12-12 with Rust 1.99.0 release builds on Linux x86-64
+(Ryzen 7 7800X3D, 16 logical CPUs). Each cell is the median of 13 fresh-cache
+builds, reversing compiler order each round. Wall time includes process
+startup, input, validation, compilation, linking and file output. Peak RSS
+is the compiler process high-water mark from `wait4`. File sizes are in
+decimal MB. Load and worker scheduling can materially affect these times.
+
+| Compiler | Gdev time | Peak RSS | Library | Citadel time | Peak RSS | Library |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Optimizer before this work | 372.40 ms | 416 MiB | 11.49 MB | 61.29 ms | 87 MiB | 1.20 MB |
+| v0.10.0 default | 250.16 ms | 418 MiB | 11.49 MB | 59.31 ms | 89 MiB | 1.20 MB |
+| Development baseline with full validation buffers | 60.89 ms | 203 MiB | 18.61 MB | 12.03 ms | 31 MiB | 2.17 MB |
+| v0.10.0 `--baseline` | 46.54 ms | 99 MiB | 18.61 MB | 11.58 ms | 25 MiB | 2.17 MB |
+| v0.10.0 `--baseline --guard-pages` | 41.85 ms | 90 MiB | 15.55 MB | 10.95 ms | 24 MiB | 1.88 MB |
+
+Gdev contains 3,707 functions in 8,541,042 bytes. Citadel contains 578 in
+991,402 bytes. The two game inputs and intermediate compiler builds are
+external to this repository. For a comparable measurement on your own module,
+use a new cache directory for each invocation and alternate the options.
+
+```sh
+aot=tools/wtime-aot/target/release/wtime-aot
+"$aot" build game.wasm --backend x64 --cdylib --target-cpu native --jobs 0 --cache "$(mktemp -d)"
+"$aot" build game.wasm --backend x64 --cdylib --target-cpu native --jobs 0 --cache "$(mktemp -d)" --baseline
+```
+
+Projected validation reduced peak Gdev compiler memory by 51% relative to
+the development baseline. The baseline libraries were byte-identical with
+full and projected validation, including a separate comparison with guard
+pages enabled. Guest reset and allocation calls agreed with the optimizer.
+Full gameplay requires the game hosts and was outside this measurement.
+Six standalone kernels returned matching results under the default, baseline
+and profile-guided tiers. Baseline execution could be substantially slower,
+especially for vector and loop kernels. Choose the default optimizer for
+runtime throughput or use [a matching profile](../tools/wtime-aot/README.md#fast-x64-cold-builds).
 
 ---
 

@@ -48,3 +48,22 @@ object descriptor identity remains a separate runtime relation.
 The detailed semantic invariants are in [implementation_contracts.md](implementation_contracts.md)
 and [hard_task_contracts.md](hard_task_contracts.md). Release verification evidence is indexed in
 [release-manifest.json](release-manifest.json).
+
+## Projected validation
+
+Ahead-of-time compilers can use `wtime_validate::try_validate_projected` when
+module-wide analysis needs only a subset of instructions. The predicate runs
+on worker threads after each body passes validation. Keep it free of side
+effects because another body can still fail.
+
+The decoder counts expanded locals before allocating them. It uses the bytes
+remaining in each body as upper bounds for instruction and immediate element
+counts. Validation checks every full body against the module environment and
+charges type work in definition order. A failure or an inconclusive budget
+check returns `None`. Call `validate` for exact accounting and diagnostics.
+
+A `ProjectedModule` owns the original bytes and policy. Use `projection()`
+for analysis only. Its instruction lists omit unselected operations and its
+offset tables are empty. `instruction_counts()` gives the original counts.
+`decode_body(i)` restores a complete body and offsets by definition index.
+Only `ValidatedModule` can enter the interpreter.
