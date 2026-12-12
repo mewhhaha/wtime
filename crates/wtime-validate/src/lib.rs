@@ -6,7 +6,7 @@ mod continuations;
 mod exceptions;
 mod gc;
 mod projected;
-pub use projected::{ProjectedModule, try_validate_projected};
+pub use projected::{ProjectedModule, try_validate_projected, try_validate_projected_with};
 mod types;
 use std::borrow::Cow;
 use std::rc::Rc;

@@ -42,6 +42,26 @@ pub fn try_validate_projected(
     limits: &ResourceLimits,
     keep: impl Fn(&Instruction) -> bool + Sync,
 ) -> Option<ProjectedModule> {
+    try_validate_projected_with(bytes, features, limits, |_| (), |_, ins| keep(ins)).map(|(m, _)| m)
+}
+
+/// Validate and collect per-function compiler data in the projection pass.
+///
+/// After each body passes validation, a worker calls `init` with its instruction
+/// count. In source order, `visit` updates that body's state and returns whether
+/// to retain the original instruction. For example, a compiler can encode a
+/// compact operation and retain only complex operands in the projection.
+///
+/// The returned states are in definition order. As with [`try_validate_projected`],
+/// callbacks must keep results private until the entire module passes validation
+/// and aggregate resource checks. Any failure discards all states and returns `None`.
+pub fn try_validate_projected_with<T: Send>(
+    bytes: &[u8],
+    features: &FeatureSet,
+    limits: &ResourceLimits,
+    init: impl Fn(usize) -> T + Sync,
+    visit: impl Fn(&mut T, &Instruction) -> bool + Sync,
+) -> Option<(ProjectedModule, Vec<T>)> {
     // The shell checks aggregate limits before workers expand locals. Its
     // body placeholders are private until every worker has validated its span.
     let mut shell = validate_incremental(bytes, features, limits, |_, raw| {
@@ -64,22 +84,25 @@ pub fn try_validate_projected(
                 return None;
             }
             let count = body.instructions.len();
+            let mut state = init(count);
             // Collect explicitly so a sparse projection releases the original capacity.
             let mut selected = Vec::new();
             for ins in body.instructions {
-                if keep(&ins) {
+                if visit(&mut state, &ins) {
                     selected.push(ins);
                 }
             }
             body.instructions = selected;
             body.offsets = Vec::new();
-            Some((ctx.types.work() - before, count, body))
+            Some((ctx.types.work() - before, count, body, state))
         },
     );
     let mut work = shell.type_work_used;
     let mut counts = Vec::with_capacity(results.len());
+    let mut states = Vec::with_capacity(results.len());
     for (slot, result) in shell.decoded.code.iter_mut().zip(results) {
-        let (cost, count, body) = result?;
+        let (cost, count, body, state) = result?;
+        states.push(state);
         work = work.checked_add(cost)?;
         if work > limits.max_type_work {
             return None;
@@ -87,10 +110,13 @@ pub fn try_validate_projected(
         counts.push(count);
         *slot = body;
     }
-    Some(ProjectedModule {
-        module: shell.decoded,
-        counts,
-        features: *features,
-        limits: limits.clone(),
-    })
+    Some((
+        ProjectedModule {
+            module: shell.decoded,
+            counts,
+            features: *features,
+            limits: limits.clone(),
+        },
+        states,
+    ))
 }

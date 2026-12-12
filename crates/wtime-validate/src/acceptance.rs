@@ -557,7 +557,10 @@ fn projected_validation_checks_discarded_ops_and_aggregate_limits() {
     let features = FeatureSet::all_phase3_core();
     let limits = ResourceLimits::default();
     let project = |bytes: &[u8], policy: &ResourceLimits| {
-        try_validate_projected(bytes, &features, policy, |_| false)
+        try_validate_projected_with(bytes, &features, policy, Vec::with_capacity, |ops, ins| {
+            ops.push(ins.opcode);
+            false
+        })
     };
     let mut m = b"\0asm\x01\0\0\0".to_vec();
     section(&mut m, 1, &[1, 0x60, 1, 0x7f, 0]);
@@ -568,7 +571,8 @@ fn projected_validation_checks_discarded_ops_and_aggregate_limits() {
         10,
         &[2, 4, 1, 2, 0x7f, 11, 7, 1, 2, 0x7f, 0x20, 2, 0x1a, 11],
     );
-    let projected = project(&m, &limits).unwrap();
+    let (projected, states) = project(&m, &limits).unwrap();
+    assert_eq!(states, [vec![0xb], vec![0x20, 0x1a, 0xb]]);
     let module = projected.projection();
     assert_eq!(projected.instruction_counts(), [1, 3]);
     let restored = projected.decode_body(1).unwrap();
