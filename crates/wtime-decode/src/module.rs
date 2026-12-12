@@ -422,6 +422,43 @@ impl CachedBodyMetrics {
 }
 
 impl DecodedModule {
+    /// Decode the locals of a defined body and stream its instructions.
+    ///
+    /// For compilers using [`CachedBodyMetrics::conservative`]. The remaining
+    /// byte length must fit the instruction budget, even if the exact count
+    /// would be smaller. Use [`Self::decode_body`] for exact accounting.
+    pub fn stream_body(
+        &self,
+        index: usize,
+        features: &FeatureSet,
+        policy: &ResourceLimits,
+    ) -> Result<(Vec<ValType>, crate::BodyStream<'_>)> {
+        let span = self
+            .code
+            .get(index)
+            .ok_or_else(|| Error::new(ErrorKind::Decode, "function body index out of bounds"))?
+            .span;
+        let slice = self
+            .bytes
+            .get(span.start..span.end)
+            .ok_or_else(|| Error::new(ErrorKind::Decode, "function body span out of bounds"))?;
+        let mut reader = Reader::slice_with_offset(slice, span.start).with_features(*features);
+        let (locals, _, dropped) = parse_body_locals(&mut reader, policy, None, true)?;
+        if dropped || reader.remaining() > policy.max_instructions || span.end > u32::MAX as usize {
+            return Err(Error::new(
+                ErrorKind::ResourceLimit,
+                "function body streaming limit",
+            ));
+        }
+        Ok((
+            locals,
+            crate::BodyStream {
+                reader,
+                has_data_count: self.data_count.is_some(),
+            },
+        ))
+    }
+
     /// Decode one defined body from its original bytes, checking the module's
     /// data count dependency as well as the per-body resource limits.
     pub fn decode_body(
@@ -1320,14 +1357,13 @@ struct ParsedBody {
 /// One function body of the code section, expanding bounded `locals` in parallel
 /// once reserved against `worker_budget` so aggregate retained memory never
 /// exceeds `policy` caps while full syntax checking still runs.
-fn parse_function_body(
-    mut b: Reader,
+fn parse_body_locals(
+    b: &mut Reader,
     policy: &ResourceLimits,
     mut worker_budget: Option<&mut DecodeWorkerBudget<'_>>,
     keep: bool,
-) -> Result<ParsedBody> {
-    let start = b.offset();
-    let groups = count(&mut b)?;
+) -> Result<(Vec<ValType>, u32, bool)> {
+    let groups = count(b)?;
     let mut locals = Vec::new();
     let mut total = 0u32;
     let mut reserved_locals = 0usize;
@@ -1335,7 +1371,7 @@ fn parse_function_body(
     let mut dropped_locals = !keep;
     for _ in 0..groups {
         let n = b.u32()?;
-        let ty = val(&mut b)?;
+        let ty = val(b)?;
         total = total
             .checked_add(n)
             .ok_or_else(|| b.error("local count overflow"))?;
@@ -1375,6 +1411,19 @@ fn parse_function_body(
             }
         }
     }
+    Ok((locals, total, dropped_locals))
+}
+
+fn parse_function_body(
+    mut b: Reader,
+    policy: &ResourceLimits,
+    mut worker_budget: Option<&mut DecodeWorkerBudget<'_>>,
+    keep: bool,
+) -> Result<ParsedBody> {
+    let start = b.offset();
+    let (mut locals, total, dropped_locals) =
+        parse_body_locals(&mut b, policy, worker_budget.as_deref_mut(), keep)?;
+    let reserved_locals = locals.len();
     let keep_body = keep && (total as usize) <= policy.max_locals;
     let parsed_body = body_expression_bounded(
         &mut b,

@@ -5,7 +5,8 @@ mod instructions;
 mod module;
 mod reader;
 pub use instructions::{
-    Catch, Immediate, Instruction, ResumeImmediate, TryTableImmediate, decode_instruction,
+    BodyStream, Catch, Immediate, Instruction, ResumeImmediate, TryTableImmediate,
+    decode_instruction,
 };
 pub use module::*;
 pub use reader::Reader;

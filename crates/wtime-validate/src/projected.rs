@@ -62,6 +62,85 @@ pub fn try_validate_projected_with<T: Send>(
     init: impl Fn(usize) -> T + Sync,
     visit: impl Fn(&mut T, &Instruction) -> bool + Sync,
 ) -> Option<(ProjectedModule, Vec<T>)> {
+    project(bytes, features, limits, |m, ctx, scratch, i| {
+        let mut body = m.decode_body(i, features, limits).ok()?;
+        ctx.body_with_scratch(m.functions[i].0 as usize, &body, scratch)
+            .ok()?;
+        let count = body.instructions.len();
+        let mut state = init(count);
+        // Collect explicitly so a sparse projection releases the original capacity.
+        let mut selected = Vec::new();
+        for ins in body.instructions {
+            if visit(&mut state, &ins) {
+                selected.push(ins);
+            }
+        }
+        body.instructions = selected;
+        body.offsets = Vec::new();
+        Some((count, body, state))
+    })
+}
+
+/// Decode, validate and project one instruction at a time without retaining
+/// whole function bodies. The initializer receives the body size in bytes,
+/// including its locals. The visitor runs after each instruction passes its
+/// checks, before the remainder of the function has been decoded. Return
+/// true to retain the instruction in the projection.
+///
+/// Keep all state private until success. A malformed tail, a failed check
+/// or an aggregate limit discards the entire result. Use [`validate`] for
+/// precise diagnostics when this conservative path returns `None`.
+pub fn try_validate_streaming_with<T: Send>(
+    bytes: &[u8],
+    features: &FeatureSet,
+    limits: &ResourceLimits,
+    init: impl Fn(usize) -> T + Sync,
+    visit: impl Fn(&mut T, &Instruction) -> bool + Sync,
+) -> Option<(ProjectedModule, Vec<T>)> {
+    project(bytes, features, limits, |m, ctx, scratch, i| {
+        let (locals, stream) = m.stream_body(i, features, limits).ok()?;
+        ctx.begin_body(m.functions[i].0 as usize, &locals, scratch)
+            .ok()?;
+        let span = m.code[i].span;
+        let mut state = init(span.end - span.start);
+        let mut instructions = Vec::new();
+        let count = stream
+            .visit(|ins| {
+                ctx.check_body_op(scratch, None, &ins, std::convert::identity)?;
+                if visit(&mut state, &ins) {
+                    instructions.push(ins);
+                }
+                Ok(())
+            })
+            .ok()?;
+        if !scratch.stack.controls.is_empty() {
+            return None;
+        }
+        Some((
+            count,
+            FunctionBody {
+                locals,
+                instructions,
+                offsets: Vec::new(),
+                span,
+            },
+            state,
+        ))
+    })
+}
+
+fn project<T: Send>(
+    bytes: &[u8],
+    features: &FeatureSet,
+    limits: &ResourceLimits,
+    body: impl Fn(
+        &DecodedModule,
+        &Context<'_>,
+        &mut BodyScratch,
+        usize,
+    ) -> Option<(usize, FunctionBody, T)>
+    + Sync,
+) -> Option<(ProjectedModule, Vec<T>)> {
     // The shell checks aggregate limits before workers expand locals. Its
     // body placeholders are private until every worker has validated its span.
     let mut shell = validate_incremental(bytes, features, limits, |_, raw| {
@@ -76,24 +155,11 @@ pub fn try_validate_projected_with<T: Send>(
         threads,
         || shell.body_worker(limits.max_type_work),
         |(ctx, scratch), &i| {
-            let mut body = m.decode_body(i, features, limits).ok()?;
             let before = ctx.types.work();
-            ctx.body_with_scratch(m.functions[i].0 as usize, &body, scratch)
-                .ok()?;
+            let (count, body, state) = body(m, ctx, scratch, i)?;
             if ctx.types.exhausted() {
                 return None;
             }
-            let count = body.instructions.len();
-            let mut state = init(count);
-            // Collect explicitly so a sparse projection releases the original capacity.
-            let mut selected = Vec::new();
-            for ins in body.instructions {
-                if visit(&mut state, &ins) {
-                    selected.push(ins);
-                }
-            }
-            body.instructions = selected;
-            body.offsets = Vec::new();
             Some((ctx.types.work() - before, count, body, state))
         },
     );

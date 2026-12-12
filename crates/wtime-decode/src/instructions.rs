@@ -592,6 +592,37 @@ fn expression_with_capacity(r: &mut Reader, capacity: usize) -> Result<Vec<Instr
     }
     Ok(out)
 }
+/// A function body with its locals decoded and its instructions still in
+/// the original module. Construct with [`crate::DecodedModule::stream_body`].
+pub struct BodyStream<'a> {
+    pub(crate) reader: Reader<'a>,
+    pub(crate) has_data_count: bool,
+}
+
+impl BodyStream<'_> {
+    /// Decode instructions in source order, including the final end.
+    /// Returns the exact instruction count. A consumer must discard its
+    /// observations if this fails, including on trailing bytes.
+    pub fn visit(mut self, mut visit: impl FnMut(Instruction) -> Result<()>) -> Result<usize> {
+        let r = &mut self.reader;
+        let mut depth = 1;
+        let mut count = 0;
+        // The entire expression was charged up front. Each instruction
+        // and each element of a variable-length immediate consumes at
+        // least one byte. Vector lengths are checked by count().
+        while depth > 0 {
+            let ins = read_instruction(r, &mut depth, true, None, &mut 0, &mut false)?;
+            if matches!(ins.opcode, 0xfc08 | 0xfc09) && !self.has_data_count {
+                return Err(Error::new(ErrorKind::Decode, "data count section required"));
+            }
+            visit(ins)?;
+            count += 1;
+        }
+        r.finish()?;
+        Ok(count)
+    }
+}
+
 /// Decode one instruction and its immediates, without validating control nesting.
 pub fn decode_instruction(r: &mut Reader) -> Result<Instruction> {
     let mut imm_over = false;

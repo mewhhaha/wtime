@@ -6,7 +6,10 @@ mod continuations;
 mod exceptions;
 mod gc;
 mod projected;
-pub use projected::{ProjectedModule, try_validate_projected, try_validate_projected_with};
+pub use projected::{
+    ProjectedModule, try_validate_projected, try_validate_projected_with,
+    try_validate_streaming_with,
+};
 mod types;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -1414,28 +1417,27 @@ impl BodyScratch {
 }
 
 impl Context<'_> {
-    fn body_with_scratch(
+    fn begin_body(
         &self,
         ti: usize,
-        b: &FunctionBody,
+        body_locals: &[ValType],
         scratch: &mut BodyScratch,
     ) -> Result<FunctionBounds> {
         let t = self.ty(ti)?;
-        let n_locals = t.params.len().saturating_add(b.locals.len());
+        let n_locals = t.params.len().saturating_add(body_locals.len());
         budget(n_locals <= self.limits.max_locals, "too many locals")?;
         scratch.reset(ti);
         scratch.locals.reserve(n_locals);
         scratch.locals.extend_from_slice(&t.params);
-        scratch.locals.extend_from_slice(&b.locals);
+        scratch.locals.extend_from_slice(body_locals);
         // `t.params` were already validated when checking `m.types` before body validation.
-        for v in &b.locals {
+        for v in body_locals {
             self.valtype(*v)?
         }
         let s = &mut scratch.stack;
-        let locals = &scratch.locals;
         s.initialized.reserve(n_locals);
         s.initialized.resize(t.params.len(), true);
-        for v in &b.locals {
+        for v in body_locals {
             s.initialized.push(!matches!(
                 v,
                 ValType::Ref(RefType {
@@ -1444,43 +1446,65 @@ impl Context<'_> {
                 })
             ));
         }
-        let mut bounds = FunctionBounds {
+        Ok(FunctionBounds {
             stack_peak: 0,
             maximum_nesting: 1,
-        };
-        let max_stack = self.limits.max_stack_height;
-        let sign_ext = self.features.sign_extension;
-        let funcs = &self.funcs;
-        let func_types = &self.m.types;
-        let globals = &self.globals;
-        let memories = &self.memories;
-        for (n, i) in b.instructions.iter().enumerate() {
-            if !fast_instruction(s, locals, funcs, func_types, globals, memories, sign_ext, i) {
-                self.instruction(s, locals, i).map_err(|e| {
-                    let at = b
-                        .offsets
-                        .get(n)
-                        .map_or(b.span.start, |&offset| offset as usize);
-                    e.at(at)
-                })?;
-            }
-            let vlen = s.values.len();
-            if vlen > bounds.stack_peak {
-                bounds.stack_peak = vlen;
-                budget(vlen <= max_stack, "validation stack limit exceeded")?;
-            }
-            let clen = s.controls.len();
-            if clen > bounds.maximum_nesting {
-                bounds.maximum_nesting = clen;
-                budget(clen <= max_stack, "validation stack limit exceeded")?;
-            } else if max_stack == 0 && clen > 0 {
-                return Err(Error::new(
-                    ErrorKind::ResourceLimit,
-                    "validation stack limit exceeded",
-                ));
-            }
+        })
+    }
+
+    #[inline]
+    fn check_body_op(
+        &self,
+        scratch: &mut BodyScratch,
+        bounds: Option<&mut FunctionBounds>,
+        i: &Instruction,
+        diagnostic: impl FnOnce(Error) -> Error,
+    ) -> Result<()> {
+        let s = &mut scratch.stack;
+        let locals = &scratch.locals;
+        if !fast_instruction(
+            s,
+            locals,
+            &self.funcs,
+            &self.m.types,
+            &self.globals,
+            &self.memories,
+            self.features.sign_extension,
+            i,
+        ) {
+            self.instruction(s, locals, i).map_err(diagnostic)?;
         }
-        check(s.controls.is_empty(), "unterminated function")?;
+        let max_stack = self.limits.max_stack_height;
+        let vlen = s.values.len();
+        let clen = s.controls.len();
+        budget(
+            vlen <= max_stack && clen <= max_stack,
+            "validation stack limit exceeded",
+        )?;
+        if let Some(bounds) = bounds {
+            bounds.stack_peak = bounds.stack_peak.max(vlen);
+            bounds.maximum_nesting = bounds.maximum_nesting.max(clen);
+        }
+        Ok(())
+    }
+
+    fn body_with_scratch(
+        &self,
+        ti: usize,
+        b: &FunctionBody,
+        scratch: &mut BodyScratch,
+    ) -> Result<FunctionBounds> {
+        let mut bounds = self.begin_body(ti, &b.locals, scratch)?;
+        for (n, i) in b.instructions.iter().enumerate() {
+            self.check_body_op(scratch, Some(&mut bounds), i, |e| {
+                let at = b
+                    .offsets
+                    .get(n)
+                    .map_or(b.span.start, |&offset| offset as usize);
+                e.at(at)
+            })?;
+        }
+        check(scratch.stack.controls.is_empty(), "unterminated function")?;
         Ok(bounds)
     }
 }

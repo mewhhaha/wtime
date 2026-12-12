@@ -547,6 +547,11 @@ fn parallel_bodies_spend_the_type_work_budget_in_body_order() {
             one.starts_with("Ok"),
             "projection disagrees at type-work budget {budget}"
         );
+        assert_eq!(
+            try_validate_streaming_with(&m, &features, &parallel, |_| (), |_, _| false).is_some(),
+            one.starts_with("Ok"),
+            "streaming validation disagrees at type-work budget {budget}"
+        );
         exhausted += usize::from(one.contains("budget"));
     }
     assert!(exhausted > 0);
@@ -609,4 +614,51 @@ fn projected_validation_checks_discarded_ops_and_aggregate_limits() {
             .kind,
         ErrorKind::Decode
     );
+}
+
+#[test]
+fn streaming_projection_rejects_bad_tails_and_preserves_complex_operands() {
+    let features = FeatureSet::all_phase3_core();
+    let limits = ResourceLimits::default();
+    let stream = |bytes: &[u8], limits: &ResourceLimits| {
+        try_validate_streaming_with(
+            bytes,
+            &features,
+            limits,
+            |_| Vec::new(),
+            |ops, ins| {
+                ops.push(ins.opcode);
+                ins.opcode == 0x0e
+            },
+        )
+    };
+    let valid = function(&[], &[], &[2, 0x40, 0x41, 0, 0x0e, 2, 0, 0, 0, 0x0b]);
+    let (projection, states) = stream(&valid, &limits).unwrap();
+    let full = validate(&valid, &features, &limits).unwrap();
+    let body = &full.decoded().code[0];
+    assert_eq!(states[0], [2, 0x41, 0xe, 0xb, 0xb]);
+    assert_eq!(projection.instruction_counts(), [body.instructions.len()]);
+    assert_eq!(
+        projection.projection().code[0].instructions,
+        body.instructions[2..3]
+    );
+    assert_eq!(projection.decode_body(0).unwrap().offsets, body.offsets);
+    let shallow = ResourceLimits {
+        max_stack_height: 1,
+        ..limits.clone()
+    };
+    assert!(stream(&valid, &shallow).is_none());
+    let mut missing_count = function(&[], &[], &[0xfc, 9, 0]);
+    section(&mut missing_count, 11, &[1, 1, 0]);
+    for bad in [
+        function(&[], &[], &[1, 0x41, 0]),    // excess result
+        function(&[], &[], &[1, 0x20, 0]),    // undeclared local
+        function(&[], &[], &[1, 0x0b]),       // extra end
+        function(&[], &[], &[1, 0x0e, 5, 0]), // truncated table
+        function(&[], &[], &[1, 0xff]),       // unknown opcode
+        missing_count,
+    ] {
+        assert!(stream(&bad, &limits).is_none());
+        assert!(validate(&bad, &features, &limits).is_err());
+    }
 }
