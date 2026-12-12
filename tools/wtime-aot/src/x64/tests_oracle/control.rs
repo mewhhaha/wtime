@@ -483,3 +483,146 @@ fn oracle_try_table_call_catch_gvn_and_licm() {
         &[],
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_nested_overflow_arguments_and_results() {
+    // Both internal calls spill both args and results. The middle function must
+    // save its own return pointer across a call that publishes another one.
+    // Force the innermost function through SSA via i8x16.splat.
+    let mut inner = vec![0x41, 0, 0xfd, 0x0f, 0x1a];
+    let mut middle = Vec::new();
+    let mut outer = Vec::new();
+    for i in 0..9 {
+        inner.extend([0x20, 8 - i]);
+        middle.extend([0x20, i]);
+        outer.extend([0x20, 0, 0x41, i, 0x6a]);
+    }
+    middle.extend([0x10, 0, 0x41, 5, 0x6c]);
+    outer.extend([0x10, 1]);
+    for _ in 1..9 {
+        outer.extend([0x41, 3, 0x6c, 0x6a]);
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f; 9], &[0x7f; 9]), (&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 1]),
+        export_sec(&[("nested", 0, 2)]),
+        code_sec(&[
+            enc_body(&[], &inner),
+            enc_body(&[], &middle),
+            enc_body(&[], &outer),
+        ]),
+    ]);
+    assert_oracle_matrix(
+        "nested_spills",
+        &wasm,
+        &[c("nested", ArgSpec::I32(-9)), c("nested", ArgSpec::I32(42))],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_deferred_local_write_and_overlapping_branch_results() {
+    // The local read below local.tee must keep its old value. The taken
+    // branch moves [old, new] down one slot. Fallthrough keeps the prefix.
+    let body = [
+        0x02, 1, // block (result i32 i32)
+        0x41, 12, 0x20, 0, // prefix, old
+        0x41, 7, 0x22, 0, // new
+        0x20, 0, 0x41, 7, 0x47, 0x04, 0x40, 0, 0x0b, // trap if local != 7
+        0x21, 1, 0x22, 2, 0x20, 1, 0x20, 2, // old, new, old
+        0x0d, 0, 0x6a, 0x0b, 0x6b, // br_if 0, add, end, sub
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[], &[0x7f; 2])]),
+        func_sec(&[0]),
+        export_sec(&[("join", 0, 0)]),
+        code_sec(&[enc_body(&[(2, 0x7f)], &body)]),
+    ]);
+    assert_oracle_matrix(
+        "deferred_local",
+        &wasm,
+        &[c("join", ArgSpec::I32(0)), c("join", ArgSpec::I32(-13))],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_local_snapshots_and_conditional_writes() {
+    // A copy must survive a later write to its source. A definition in
+    // just one arm does not dominate the read after the join.
+    let body = [
+        0x20, 0, 0x21, 1, // saved = x
+        0x41, 5, 0x21, 0, // x = 5
+        0x20, 1, 0x41, 0, 0x4a, 0x04, 0x40, // if saved > 0
+        0x41, 9, 0x21, 2, 0x0b, // conditional = 9
+        0x20, 1, 0x20, 2, 0x6a, 0x21, 3, // temp = saved + conditional
+        0x20, 3, 0x20, 0, 0x6a, // temp + x
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        export_sec(&[("snapshot", 0, 0)]),
+        code_sec(&[enc_body(&[(3, 0x7f)], &body)]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_snapshots",
+        &wasm,
+        &[
+            c("snapshot", ArgSpec::I32(-4)),
+            c("snapshot", ArgSpec::I32(12)),
+        ],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_memory_ranges_across_writes_and_joins() {
+    // An earlier successful check may cover a smaller offset, but cannot
+    // cover a larger offset, a different local value or a bypassed arm.
+    let write = [
+        0x20, 0, 0x28, 2, 4, 0x1a, 0x20, 0, 0x28, 2, 0, 0x1a, 0x20, 0, 0x41, 8, 0x6a, 0x21, 0,
+        0x20, 0, 0x28, 2, 0,
+    ];
+    let join = [
+        0x20, 0, 0x45, 0x04, 0x40, 0x20, 0, 0x28, 2, 4, 0x1a, 0x0b, 0x20, 0, 0x28, 2, 0,
+    ];
+    let larger = [0x20, 0, 0x28, 2, 0, 0x1a, 0x20, 0, 0x28, 2, 4];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0]),
+        section(5, &[1, 1, 1, 2]),
+        export_sec(&[("write", 0, 0), ("join", 0, 1), ("larger", 0, 2)]),
+        code_sec(&[
+            enc_body(&[], &write),
+            enc_body(&[], &join),
+            enc_body(&[], &larger),
+        ]),
+    ]);
+    for guard_pages in [false, true] {
+        super::helpers::assert_oracle_matrix_with_options(
+            "baseline_ranges",
+            &wasm,
+            &[
+                c("write", ArgSpec::I32(65524)),
+                c("write", ArgSpec::I32(65528)),
+                c("join", ArgSpec::I32(0)),
+                c("join", ArgSpec::I32(65533)),
+                c("larger", ArgSpec::I32(65532)),
+            ],
+            &[],
+            &[],
+            crate::x64::X64CompileOptions {
+                guard_pages,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+}

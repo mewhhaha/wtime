@@ -8,6 +8,50 @@ use crate::x64::{X64CompileOptions, compile_wasm_to_x64_so};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn oracle_vector_stack_across_call_branch_and_unaligned_store() {
+    let mut body = vec![
+        0x20, 0, // address
+        0x41, 7, 0xfd, 0x11, 0x22, 1, // save a splat in a v128 local
+        0x02, 0x40, 0x20, 1, 0x0c, 0, 0x0b, // discard only the second vector
+        0x20, 0, 0x10, 0, 0xfd, 0x1c, 2, // replace lane 2 with call result
+        0x20, 1, 0xfd, 0xae, 1, // i32x4.add
+        0xfd, 0x0b, 0, 0, // v128.store
+        0x20, 0, 0xfd, 0, 0, 0, 0xfd, 0x1b, 2, // reload and extract
+    ];
+    // Both frames have enough locals to use the second stack base. Keep
+    // the outer vector live while the inner function borrows that register.
+    let mut inner = Vec::new();
+    for i in 1..=40 {
+        inner.extend([0x20, 0, 0x21, i]);
+        body.extend([0x20, 0, 0x21, i + 1]);
+    }
+    inner.extend([0x20, 40, 0x41, 3, 0x6a]);
+    body.extend([0x20, 41, 0x6a]);
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[("wtime:memory", 2, 0), ("run", 0, 1)]),
+        code_sec(&[
+            enc_body(&[(72, 0x7f)], &inner),
+            enc_body(&[(1, 0x7b), (72, 0x7f)], &body),
+        ]),
+    ]);
+    assert_oracle_matrix(
+        "vector_stack",
+        &wasm,
+        &[
+            c("run", ArgSpec::I32(1)),
+            c("run", ArgSpec::I32(65520)),
+            c("run", ArgSpec::I32(65521)),
+        ],
+        &[],
+        &[(1, 16), (65520, 16)],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn oracle_adjacent_f32_loads_keep_lane_bits_and_trap_before_store() {
     let mut body = Vec::new();
     for lane in 0..4 {

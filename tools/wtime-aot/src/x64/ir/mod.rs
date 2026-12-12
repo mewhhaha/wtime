@@ -13,6 +13,7 @@ pub use function::{
     CmpBranchKind, Inst, IrFunc, MAX_OUTER_SIMD_VREGS, OuterSimdLoopDesc, OuterSimdStep, Term,
     WideChainDesc, WideStep, WideStepOp,
 };
+pub(in crate::x64) use lowering::lower_body;
 pub use lowering::{
     lower_wasm_to_ir, lower_wasm_to_ir_unopt, lower_wasm_to_ir_with_budget,
     lower_wasm_to_ir_with_budget_and_scratch,

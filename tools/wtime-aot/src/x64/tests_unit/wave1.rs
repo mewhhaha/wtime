@@ -659,28 +659,36 @@ fn x64_midend_general_integer_slp_i32x4_and_i64x2_ir_reduction() {
         b1_non_interleaved.extend_from_slice(&[0x42, 3, 0x86]);
         b1_non_interleaved.extend_from_slice(&[0x21, (2 + k) as u8]);
     }
-    for k in 0..2u32 {
-        let off = k * 8;
-        b1_non_interleaved.extend_from_slice(&[0x20, 0, 0x20, (2 + k) as u8, 0x37, 3]);
-        leb_u32(&mut b1_non_interleaved, off);
+    // Repeat the i64 pack at the same offsets, with the high lane first in
+    // both groups. The second pack must skip the already claimed high lane.
+    let mut repeated = b1_non_interleaved.clone();
+    for (body, order) in [(&mut b1_non_interleaved, [0, 1]), (&mut repeated, [1, 0])] {
+        for k in order {
+            body.extend_from_slice(&[0x20, 0, 0x20, 2 + k, 0x37, 3, 8 * k]);
+        }
     }
+    // Copy q to p so load forwarding cannot turn the first pack into a multi-use tree.
+    let group_len = repeated.len();
+    repeated.extend_from_slice(&[0x20, 0, 0x20, 1, 0x41, 16, 0xfc, 10, 0, 0]);
+    repeated.extend_from_within(..group_len);
 
     let _ = (b0, b1);
     let wasm = wasm_module(&[
         type_sec(&[(&[0x7f, 0x7f], &[])]),
-        func_sec(&[0, 0]),
+        func_sec(&[0, 0, 0]),
         section(5, &[1, 0, 1]), // memory min=1
         export_sec(&[("slp_i32x4", 0, 0), ("slp_i64x2", 0, 1)]),
         code_sec(&[
             enc_body(&[(4, 0x7f)], &b0_non_interleaved),
             enc_body(&[(2, 0x7e)], &b1_non_interleaved),
+            enc_body(&[(2, 0x7e)], &repeated),
         ]),
     ]);
 
     let val =
         wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
     let module = admit_x64_module(val.decoded()).unwrap();
-    let mut irs: Vec<IrFunc> = (0..2)
+    let mut irs: Vec<IrFunc> = (0..3)
         .map(|i| lower_wasm_to_ir(val.decoded(), &module, i).unwrap())
         .collect();
     let before_ops: Vec<usize> = irs
@@ -782,6 +790,20 @@ fn x64_midend_general_integer_slp_i32x4_and_i64x2_ir_reduction() {
         "i64x2 SLP must pack in-place 2-lane i64 store"
     );
     assert_eq!(f1_v128_shifts, 1, "i64x2 SLP must emit i64x2.shl");
+    let packed = irs[2].blocks[0]
+        .insts
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.op,
+                Op::Store {
+                    kind: StoreKind::V128,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(packed, 2, "both reordered i64x2 groups must be packed");
 }
 
 #[test]

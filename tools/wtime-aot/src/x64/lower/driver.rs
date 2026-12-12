@@ -137,12 +137,11 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     let mut used_callee_gp = alloc.used_callee_gp.clone();
     let mut frame_size = alloc.frame_size;
     let mut hoisted_callee_int_reg: Option<Gp> = None;
+    let mut loop_constants = None;
     let has_polled_loop_hdr = layout.is_store
-        && ir
-            .blocks
-            .iter()
-            .enumerate()
-            .any(|(bi, bb)| bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bi as u32));
+        && ir.blocks.iter().enumerate().any(|(bi, bb)| {
+            bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bi as u32, &mut loop_constants)
+        });
     let has_clobbering_call_or_helper = has_polled_loop_hdr && fn_has_clobbering_call_or_helper(ir);
     if has_polled_loop_hdr && ir.needs_stack_check {
         // Prefer the zero-push caller-saved fast path (`R9`/`R8`) when the function has no
@@ -743,7 +742,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             l.asm.mark_align16(l.bb_labels[bid as usize]);
         }
         l.asm.bind(l.bb_labels[bid as usize]);
-        if layout.is_store && bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bid) {
+        if layout.is_store
+            && bb.is_loop_header
+            && !is_small_bounded_leaf_loop(ir, bid, &mut loop_constants)
+        {
             let trap_int = l.trap_interrupt_lbl();
             if let Some(reg) = hoisted_int_reg {
                 l.asm.cmp_mi8(false, Mem::base(reg), 0);
@@ -1804,7 +1806,11 @@ fn pick_hoisted_callee_interrupt_ptr_reg(
 /// Returns `true` iff loop header `bid` is a provably terminating, call/atomic-free 1-block or
 /// 2-block counted leaf loop whose exact worst-case trip count is `<= 256` (so per-iteration
 /// cancellation polling can be elided without weakening hang preemption).
-fn is_small_bounded_leaf_loop(ir: &IrFunc, bid: u32) -> bool {
+fn is_small_bounded_leaf_loop(
+    ir: &IrFunc,
+    bid: u32,
+    loop_constants: &mut Option<Vec<Option<i32>>>,
+) -> bool {
     const MAX_ELIDED_TRIPS: i64 = 256;
     let hdr = &ir.blocks[bid as usize];
     if !hdr.is_loop_header || hdr.params.is_empty() {
@@ -1875,23 +1881,27 @@ fn is_small_bounded_leaf_loop(ir: &IrFunc, bid: u32) -> bool {
         return false;
     };
 
-    // Collect constant i32 defs across the function and check external predecessors of `hdr`.
-    let mut const_i32: HashMap<Val, i32> = HashMap::new();
-    for bb in &ir.blocks {
-        for inst in &bb.insts {
-            if let (Some(r), Op::ConstI32(c)) = (inst.res, inst.op) {
-                const_i32.insert(r, c);
+    // Lowering only reads the IR. Share this index across all loop headers
+    // and both the prologue and block emission, building it only on demand.
+    let const_i32 = loop_constants.get_or_insert_with(|| {
+        let mut constants = vec![None; ir.val_tys.len()];
+        for bb in &ir.blocks {
+            for inst in &bb.insts {
+                if let (Some(r), Op::ConstI32(c)) = (inst.res, inst.op) {
+                    constants[r.0 as usize] = Some(c);
+                }
             }
         }
-    }
+        constants
+    });
 
     // Extract normalized `(cmp_val, backedge_cmp_op, lim)` for the condition that stays in the loop.
     let (cmp_val, raw_op, lim) = match kind {
         CmpBranchKind::I32Imm(op, imm) => (a, op, imm),
         CmpBranchKind::I32(op) => {
-            if let Some(&c) = const_i32.get(&b) {
+            if let Some(c) = const_i32[b.0 as usize] {
                 (a, op, c)
-            } else if let Some(&c) = const_i32.get(&a) {
+            } else if let Some(c) = const_i32[a.0 as usize] {
                 let swapped = match op {
                     CmpOp::Eq => CmpOp::Eq,
                     CmpOp::Ne => CmpOp::Ne,
@@ -2011,7 +2021,7 @@ fn is_small_bounded_leaf_loop(ir: &IrFunc, bid: u32) -> bool {
             let Some(&arg_v) = s.get(iv_param_idx) else {
                 return false;
             };
-            let Some(&c) = const_i32.get(&arg_v) else {
+            let Some(c) = const_i32[arg_v.0 as usize] else {
                 return false;
             };
             ext_min = ext_min.min(c);

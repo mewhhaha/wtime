@@ -396,6 +396,55 @@ pub struct CachedBodyMetrics {
     pub saw_data_count_op: bool,
 }
 
+impl CachedBodyMetrics {
+    /// Precharge a body before decoding its instructions. Local declarations
+    /// are counted exactly. Each instruction and variable-length immediate
+    /// element consumes at least one byte, so body length bounds both counts.
+    ///
+    /// The caller must still decode and validate the body with
+    /// [`DecodedModule::decode_body`] to check the data count dependency.
+    pub fn conservative(bytes: &[u8], features: &FeatureSet) -> Result<Self> {
+        let mut r = Reader::new(bytes).with_features(*features);
+        let mut total_locals = 0u32;
+        for _ in 0..count(&mut r)? {
+            total_locals = total_locals
+                .checked_add(r.u32()?)
+                .ok_or_else(|| r.error("local count overflow"))?;
+            val(&mut r)?;
+        }
+        Ok(Self {
+            total_locals,
+            insn_count: r.remaining(),
+            imm_elems: r.remaining(),
+            saw_data_count_op: false,
+        })
+    }
+}
+
+impl DecodedModule {
+    /// Decode one defined body from its original bytes, checking the module's
+    /// data count dependency as well as the per-body resource limits.
+    pub fn decode_body(
+        &self,
+        index: usize,
+        features: &FeatureSet,
+        policy: &ResourceLimits,
+    ) -> Result<FunctionBody> {
+        let span = self
+            .code
+            .get(index)
+            .ok_or_else(|| Error::new(ErrorKind::Decode, "function body index out of bounds"))?
+            .span;
+        decode_body_span(
+            &self.bytes,
+            span,
+            features,
+            policy,
+            self.data_count.is_some(),
+        )
+    }
+}
+
 /// Decodes a single function body from `bytes[span.start..span.end]` under `features` and `policy`.
 pub fn decode_single_function_body(
     bytes: &[u8],
@@ -403,11 +452,25 @@ pub fn decode_single_function_body(
     features: &FeatureSet,
     policy: &ResourceLimits,
 ) -> Result<FunctionBody> {
+    // A standalone span has no module context for data count validation.
+    decode_body_span(bytes, span, features, policy, true)
+}
+
+fn decode_body_span(
+    bytes: &[u8],
+    span: Span,
+    features: &FeatureSet,
+    policy: &ResourceLimits,
+    has_data_count: bool,
+) -> Result<FunctionBody> {
     let slice = bytes
         .get(span.start..span.end)
         .ok_or_else(|| Error::new(ErrorKind::Decode, "function body span out of bounds"))?;
     let reader = Reader::slice_with_offset(slice, span.start).with_features(*features);
     let parsed = parse_function_body(reader, policy, None, true)?;
+    if !has_data_count && parsed.saw_data_count_op {
+        return Err(Error::new(ErrorKind::Decode, "data count section required"));
+    }
     if parsed.total_locals as usize > policy.max_locals {
         return Err(Error::new(ErrorKind::ResourceLimit, "local limit"));
     }
@@ -418,6 +481,12 @@ pub fn decode_single_function_body(
         return Err(Error::new(
             ErrorKind::ResourceLimit,
             "module instruction limit",
+        ));
+    }
+    if parsed.dropped {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "function body retention limit",
         ));
     }
     Ok(FunctionBody {

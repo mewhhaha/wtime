@@ -51,7 +51,7 @@ static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MAX_WASM_BYTES_C_RUST: usize = 256 << 20;
 
-const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub(crate) const SPECTRE_RUST_ERROR: &str = "--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c";
 
@@ -95,6 +95,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
     let mut target_cpu = String::from("native");
     let mut target = crate::codegen::Target::GooseBin;
     let mut backend = Backend::Rust;
+    let mut baseline = false;
     let mut guard_pages = false;
     let mut spectre_mitigations = false;
     let mut pgo_gen: Option<PathBuf> = None;
@@ -148,6 +149,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
                     other => return Err(format!("{USAGE}\ninvalid --backend {other:?}").into()),
                 };
             }
+            "--baseline" => baseline = true,
             "--guard-pages" => guard_pages = true,
             "--spectre-mitigations" => spectre_mitigations = true,
             "--pgo-gen" => pgo_gen = Some(PathBuf::from(value()?)),
@@ -168,6 +170,11 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
     }
     if spectre_mitigations && backend == Backend::Rust {
         return Err(BuildError::Usage(SPECTRE_RUST_ERROR.into()));
+    }
+    if baseline && backend != Backend::X64 {
+        return Err(BuildError::Usage(
+            "--baseline requires --backend x64".into(),
+        ));
     }
     if guard_pages && !matches!(backend, Backend::X64 | Backend::Aarch64) {
         return Err(BuildError::Usage(
@@ -236,6 +243,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
             spectre_mitigations,
             pgo_gen.as_deref(),
             loaded_pgo_use.as_ref(),
+            baseline,
         )?,
         Some(train) => build_trained(
             &module,
@@ -292,6 +300,7 @@ pub fn build(
         false,
         None,
         None,
+        false,
     )
     .map_err(|e| match e {
         BuildError::AdmissionRejected(s) | BuildError::Usage(s) | BuildError::Failed(s) => s,
@@ -309,6 +318,7 @@ fn build_classified(
     spectre_mitigations: bool,
     pgo_gen: Option<&Path>,
     pgo_use: Option<&crate::pgo::PgoProfile>,
+    baseline: bool,
 ) -> Result<PathBuf, BuildError> {
     let deadline = std::time::Instant::now() + options.time_limit;
     if options.backend == Backend::C {
@@ -330,6 +340,7 @@ fn build_classified(
             pgo_gen,
             pgo_use,
             deadline,
+            baseline,
         );
     }
     if options.backend == Backend::Aarch64 {
@@ -1693,6 +1704,7 @@ fn build_x64(
     pgo_gen: Option<&Path>,
     pgo_use: Option<&crate::pgo::PgoProfile>,
     deadline: std::time::Instant,
+    baseline: bool,
 ) -> Result<PathBuf, BuildError> {
     use std::io::Write as _;
     let timings = std::env::var_os("WTIME_AOT_TIMINGS").is_some_and(|v| v == "1");
@@ -1706,7 +1718,7 @@ fn build_x64(
     check_deadline(deadline, options.time_limit)?;
     let cache = ensure_private_dir(cache)?;
     let gen_sha = generator_fingerprint::GENERATOR_BUILD_SHA256;
-    let (wasm_sha, precomputed_scan) = if pgo_gen.is_none() && pgo_use.is_none() {
+    let (wasm_sha, precomputed_scan) = if !baseline && pgo_gen.is_none() && pgo_use.is_none() {
         match crate::x64::inc_cache::scan_wasm_for_x64_build(
             &wasm,
             options.jobs.unwrap_or(0) as usize,
@@ -1758,6 +1770,9 @@ fn build_x64(
     // unverified cache hit can never bypass IR/regalloc verification when verification is requested.
     let mut key = Sha256::new();
     field(&mut key, "wtime-aot build x64 6", &[]);
+    if baseline {
+        field(&mut key, "baseline", &[1]);
+    }
     field(&mut key, "guard pages", &[u8::from(guard_pages)]);
     field(
         &mut key,
@@ -1831,11 +1846,11 @@ fn build_x64(
         pgo_use: pgo_use.cloned(),
         ..Default::default()
     };
-    let (so_bytes, pending_inc_save) = crate::x64::compile_wasm_to_x64_so_with_pending_save(
-        &wasm,
-        &compile_opts,
-        precomputed_scan,
-    )
+    let (so_bytes, pending_inc_save) = if baseline {
+        crate::x64::compile_wasm_to_x64_baseline(&wasm, &compile_opts).map(|img| (img, None))
+    } else {
+        crate::x64::compile_wasm_to_x64_so_with_pending_save(&wasm, &compile_opts, precomputed_scan)
+    }
     .map_err(|e| match e {
         crate::x64::X64CompileError::AdmissionRejected(s) => BuildError::AdmissionRejected(s),
         crate::x64::X64CompileError::Failed(s) => BuildError::Failed(s),

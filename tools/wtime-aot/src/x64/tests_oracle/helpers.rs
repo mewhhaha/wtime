@@ -677,6 +677,7 @@ pub(super) fn assert_oracle_matrix_with_options(
     );
     let root = crate::build::create_fresh_test_root("wtime-aot-x64-oracle");
     let cells = [
+        ("baseline", true, false, false),
         ("unopt-v2", false, false, false),
         ("unopt-v3", false, false, true),
         ("speed-v2", true, false, false),
@@ -694,7 +695,12 @@ pub(super) fn assert_oracle_matrix_with_options(
         {
             continue;
         }
-        let so_bytes = compile_wasm_to_x64_so(
+        let compile = if tag == "baseline" {
+            crate::x64::compile_wasm_to_x64_baseline
+        } else {
+            compile_wasm_to_x64_so
+        };
+        let so_bytes = compile(
             wasm,
             &X64CompileOptions {
                 isa: TargetIsa {
@@ -719,7 +725,7 @@ pub(super) fn assert_oracle_matrix_with_options(
         let so_path = root.0.join(format!("{name}_{tag}.so"));
         crate::build::assert_inside_test_root(&root.0, &so_path);
         fs::write(&so_path, &so_bytes).unwrap();
-        if opt {
+        if opt && tag != "baseline" {
             sizes[usize::from(v3)][usize::from(optimize_for_size)] =
                 super::tests_unit::x64_elf_text(&so_bytes).len();
         }

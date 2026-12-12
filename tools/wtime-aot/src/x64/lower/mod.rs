@@ -31,6 +31,7 @@ mod wide_mask;
 
 pub(super) use arith::magic_s;
 pub(crate) use arith::magic_u;
+pub(super) use control::emit_static_dispatch;
 pub(super) use driver::lower_ir_to_x64_with_outline;
 pub use driver::{TargetIsa, lower_ir_to_x64, lower_ir_to_x64_with_budget};
 pub(crate) use mem::bounds_check_covered_by_subsequent_mem_op;

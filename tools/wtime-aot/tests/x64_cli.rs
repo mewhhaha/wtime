@@ -1591,6 +1591,7 @@ fn cli_pgo_gen_and_pgo_use_end_to_end_and_cache_keys() {
     let f0 = vec![0x20, 0, 0x41, 11, 0x6c, 0x41, 3, 0x6a];
     let f1 = vec![0x20, 0, 0x41, 5, 0x6c, 0x41, 1, 0x6a];
     let start = vec![
+        0x41, 1, 0x10, 0, 0x41, 14, 0x47, 0x04, 0x40, 0, 0x0b, // trap if f0(1) != 14
         0x41, 1, 0x21, 0, // acc = 1
         0x41, 0, 0x21, 1, // i = 0
         0x02, 0x40, 0x03, 0x40, // block, loop
@@ -1710,6 +1711,28 @@ fn cli_pgo_gen_and_pgo_use_end_to_end_and_cache_keys() {
 
     let run_use = Command::new(&use_exe).output().unwrap();
     assert!(run_use.status.success());
+
+    // f1 was called 200 times. The dispatcher ran once, but its loop
+    // also ran 200 times. Only f0 stays in the direct tier.
+    let mixed = Command::new(bin)
+        .env("WTIME_AOT_TIMINGS", "1")
+        .arg("build")
+        .arg(&wasm_path)
+        .arg("--cache")
+        .arg(&cache)
+        .args(["--backend", "x64", "--baseline", "--pgo-use"])
+        .arg(&prof_path)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&mixed.stderr);
+    assert!(mixed.status.success(), "{log}");
+    assert!(
+        log.contains("direct=1/3") && log.contains("hot=2 fallback=0"),
+        "{log}"
+    );
+    let mixed_exe = PathBuf::from(String::from_utf8_lossy(&mixed.stdout).trim());
+    assert_ne!(mixed_exe, use_exe);
+    assert!(Command::new(mixed_exe).status().unwrap().success());
 }
 
 #[test]

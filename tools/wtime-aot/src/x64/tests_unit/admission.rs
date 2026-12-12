@@ -781,3 +781,43 @@ fn verify_ir_and_alloc_pass_on_unopt_and_opt_for_gdev_if_present() {
         "x64 parallel compilation must produce 100% deterministic ELF bytes"
     );
 }
+
+#[test]
+fn baseline_preserves_validation_errors_and_mixed_tier_output_across_worker_counts() {
+    // Force the large-module path with an inert custom section. The callee
+    // uses SIMD so direct and fallback code must agree across both schedules.
+    let callee = [0x41, 0, 0xfd, 0x0f, 0x1a, 0x20, 0]; // i8x16.splat
+    let build = |last: &[u8]| {
+        wasm_module(&[
+            section(0, &vec![0; 256 * 1024]),
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&[0, 0, 0]),
+            export_sec(&[("run", 0, 1)]),
+            code_sec(&[
+                enc_body(&[], &callee),
+                enc_body(&[], &[0x20, 0, 0x10, 0]),
+                enc_body(&[], last),
+            ]),
+        ])
+    };
+    let compile = |bytes: &[u8], jobs| {
+        crate::x64::compile_wasm_to_x64_baseline(
+            bytes,
+            &X64CompileOptions {
+                jobs,
+                ..Default::default()
+            },
+        )
+    };
+    let valid = build(&[0x20, 0]);
+    assert_eq!(compile(&valid, 1).unwrap(), compile(&valid, 3).unwrap());
+    // An invalid local index in the last function must never reach codegen.
+    let invalid = build(&[0x20, 1]);
+    let expected = compile_wasm_to_x64_so(&invalid, &Default::default()).unwrap_err();
+    for jobs in [1, 3] {
+        assert_eq!(
+            compile(&invalid, jobs).unwrap_err().to_string(),
+            expected.to_string()
+        );
+    }
+}

@@ -720,39 +720,14 @@ impl<'a> Lower<'a> {
             }
             return true;
         }
-        if ci.table_is64 {
-            self.asm.mov_ri32(SCRATCH_GP1, ci.table_len);
-            self.asm.cmp_rr(true, SCRATCH_GP2, SCRATCH_GP1);
-        } else {
-            // Unsigned 32-bit comparisons avoid sign-extending lengths >= 2^31 in 64-bit `cmp_ri`.
-            self.asm.cmp_ri(false, SCRATCH_GP2, ci.table_len as i32);
-        }
-        self.asm.jcc(Cond::Ae, toob);
-        self.emit_speculation_barrier();
-        if ci.span == 0 {
-            self.asm.jmp(bad);
-            return false;
-        }
-        if ci.min_slot > 0 {
-            self.asm.sub_ri(false, SCRATCH_GP2, ci.min_slot as i32);
-        }
-        self.asm.cmp_ri(false, SCRATCH_GP2, ci.span as i32);
-        self.asm.jcc(Cond::Ae, bad);
-        self.emit_speculation_barrier();
-        self.asm
-            .lea_rip(SCRATCH_GP1, RelocTarget::Rodata(ci.rodata_off));
-        self.asm
-            .movsxd_rm(SCRATCH_GP2, Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 4, 0));
-        self.asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
-        self.asm.jcc(Cond::E, bad);
-        self.emit_speculation_barrier();
-        self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-        if is_tail_jump {
-            self.asm.mov_rr(true, Gp::Rax, SCRATCH_GP1);
-        } else {
-            self.asm.call_reg(SCRATCH_GP1);
-        }
-        true
+        emit_static_dispatch(
+            &mut self.asm,
+            ci,
+            toob,
+            bad,
+            self.layout.spectre_mitigations,
+            is_tail_jump,
+        )
     }
 
     fn emit_call_abi(
@@ -2496,4 +2471,54 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// Static tables store signature-checked relative targets. R10 holds the
+/// zero-extended table index and R11 is scratch. No argument register is used.
+pub(in crate::x64) fn emit_static_dispatch(
+    asm: &mut crate::x64::asm::Asm,
+    ci: crate::x64::CiTableLayout,
+    toob: Label,
+    bad: Label,
+    spectre: bool,
+    is_tail_jump: bool,
+) -> bool {
+    debug_assert!(!ci.is_call_ref && ci.dyn_table_desc_off < 0);
+    if ci.table_is64 {
+        asm.mov_ri32(SCRATCH_GP1, ci.table_len);
+        asm.cmp_rr(true, SCRATCH_GP2, SCRATCH_GP1);
+    } else {
+        // Unsigned 32-bit comparisons avoid sign-extending lengths >= 2^31 in 64-bit `cmp_ri`.
+        asm.cmp_ri(false, SCRATCH_GP2, ci.table_len as i32);
+    }
+    asm.jcc(Cond::Ae, toob);
+    if spectre {
+        asm.lfence();
+    }
+    if ci.span == 0 {
+        asm.jmp(bad);
+        return false;
+    }
+    if ci.min_slot > 0 {
+        asm.sub_ri(false, SCRATCH_GP2, ci.min_slot as i32);
+    }
+    asm.cmp_ri(false, SCRATCH_GP2, ci.span as i32);
+    asm.jcc(Cond::Ae, bad);
+    if spectre {
+        asm.lfence();
+    }
+    asm.lea_rip(SCRATCH_GP1, RelocTarget::Rodata(ci.rodata_off));
+    asm.movsxd_rm(SCRATCH_GP2, Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 4, 0));
+    asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
+    asm.jcc(Cond::E, bad);
+    if spectre {
+        asm.lfence();
+    }
+    asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
+    if is_tail_jump {
+        asm.mov_rr(true, Gp::Rax, SCRATCH_GP1);
+    } else {
+        asm.call_reg(SCRATCH_GP1);
+    }
+    true
 }

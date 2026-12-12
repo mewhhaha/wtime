@@ -3899,14 +3899,6 @@ pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Modu
                 continue;
             }
 
-            // Map SSA values defined in `bi` to their instruction index.
-            let mut def_in_bb: HashMap<Val, usize> = fx_map_cap(n_insts);
-            for (idx, inst) in insts.iter().enumerate() {
-                if let Some(r) = inst.res {
-                    def_in_bb.insert(r, idx);
-                }
-            }
-
             // Collect candidate stores of `st_kind` in `bi`.
             struct StoreRec {
                 idx: usize,
@@ -3914,6 +3906,7 @@ pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Modu
                 off: u64,
                 val: Val,
                 checked: bool,
+                next: usize,
             }
             let mut stores: Vec<StoreRec> = Vec::new();
             for (idx, inst) in insts.iter().enumerate() {
@@ -3932,11 +3925,28 @@ pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Modu
                         off: offset,
                         val,
                         checked,
+                        next: usize::MAX,
                     });
                 }
             }
             if stores.len() < lanes {
                 continue;
+            }
+
+            // Chain duplicate addresses in program order. Each lane needs the first
+            // unclaimed store, even if it precedes the seed. Claims are permanent,
+            // so each chain advances at most once per store across all seeds.
+            let mut first = fx_map_cap(stores.len());
+            for (i, store) in stores.iter_mut().enumerate().rev() {
+                if let Some(next) = first.insert((store.addr, store.off), i) {
+                    store.next = next;
+                }
+            }
+            let mut def_in_bb: HashMap<Val, usize> = fx_map_cap(n_insts);
+            for (idx, inst) in insts.iter().enumerate() {
+                if let Some(r) = inst.res {
+                    def_in_bb.insert(r, idx);
+                }
             }
 
             // Helper: checks if an earlier access in `bi` BEFORE `limit_idx` (with no intervening
@@ -4004,38 +4014,31 @@ pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Modu
             let base_val_len = ir.val_tys.len();
             let base_const_len = ir.v128_consts.len();
 
-            for si in 0..stores.len() {
+            'seed: for si in 0..stores.len() {
                 let s0 = &stores[si];
                 if claimed[s0.idx] || s0.off.checked_add(16).is_none() {
                     continue;
                 }
                 // Match contiguous lanes `s0.off + lane * lane_bytes` on the same `addr`.
-                let mut lane_s: [Option<usize>; 4] = [None; 4];
-                lane_s[0] = Some(si);
-                for (sj, cand) in stores.iter().enumerate() {
-                    if sj == si || claimed[cand.idx] || cand.addr != s0.addr {
-                        continue;
-                    }
-                    let Some(delta) = cand.off.checked_sub(s0.off) else {
-                        continue;
-                    };
-                    if delta % lane_bytes != 0 {
-                        continue;
-                    }
-                    let lane = (delta / lane_bytes) as usize;
-                    if lane >= 1 && lane < lanes && lane_s[lane].is_none() {
-                        // Prefer nearest store in program order.
-                        lane_s[lane] = Some(sj);
-                    }
-                }
-                if lane_s[..lanes].iter().any(Option::is_none) {
-                    continue;
-                }
                 let mut s_idxs = [0usize; 4];
                 let mut s_vals = [Val(0); 4];
                 let mut s_checked = [false; 4];
                 for lane in 0..lanes {
-                    let rec = &stores[lane_s[lane].unwrap()];
+                    let rec = if lane == 0 {
+                        s0
+                    } else {
+                        let off = s0.off + lane as u64 * lane_bytes;
+                        let Some(head) = first.get_mut(&(s0.addr, off)) else {
+                            continue 'seed;
+                        };
+                        while *head != usize::MAX && claimed[stores[*head].idx] {
+                            *head = stores[*head].next;
+                        }
+                        if *head == usize::MAX {
+                            continue 'seed;
+                        }
+                        &stores[*head]
+                    };
                     s_idxs[lane] = rec.idx;
                     s_vals[lane] = rec.val;
                     s_checked[lane] = rec.checked;

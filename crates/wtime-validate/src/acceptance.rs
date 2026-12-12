@@ -538,7 +538,71 @@ fn parallel_bodies_spend_the_type_work_budget_in_body_order() {
         };
         let [one, four] = on_threads(&m, &features, &limits);
         assert_eq!(one, four, "budget {budget}");
+        let parallel = ResourceLimits {
+            compile_threads: 4,
+            ..limits
+        };
+        assert_eq!(
+            try_validate_projected(&m, &features, &parallel, |_| false).is_some(),
+            one.starts_with("Ok"),
+            "projection disagrees at type-work budget {budget}"
+        );
         exhausted += usize::from(one.contains("budget"));
     }
     assert!(exhausted > 0);
+}
+
+#[test]
+fn projected_validation_checks_discarded_ops_and_aggregate_limits() {
+    let features = FeatureSet::all_phase3_core();
+    let limits = ResourceLimits::default();
+    let project = |bytes: &[u8], policy: &ResourceLimits| {
+        try_validate_projected(bytes, &features, policy, |_| false)
+    };
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(&mut m, 1, &[1, 0x60, 1, 0x7f, 0]);
+    section(&mut m, 3, &[2, 0, 0]);
+    // Each body has one parameter and two declared locals.
+    section(
+        &mut m,
+        10,
+        &[2, 4, 1, 2, 0x7f, 11, 7, 1, 2, 0x7f, 0x20, 2, 0x1a, 11],
+    );
+    let projected = project(&m, &limits).unwrap();
+    let module = projected.projection();
+    assert_eq!(projected.instruction_counts(), [1, 3]);
+    let restored = projected.decode_body(1).unwrap();
+    let full = validate(&m, &features, &limits).unwrap();
+    assert_eq!(restored.instructions, full.decoded().code[1].instructions);
+    assert_eq!(restored.offsets, full.decoded().code[1].offsets);
+    assert!(projected.decode_body(2).is_err());
+    assert_eq!(module.code[1].locals.len(), 2);
+    assert!(module.code[1].instructions.is_empty());
+    let tight = ResourceLimits {
+        max_total_locals: 5,
+        ..limits.clone()
+    };
+    assert!(project(&m, &tight).is_none());
+    assert!(validate(&m, &features, &tight).is_err());
+    // The local index adds an extra byte to the conservative estimate
+    // even though the exact instruction count fits.
+    let exact = ResourceLimits {
+        max_instructions: 4,
+        ..limits.clone()
+    };
+    assert!(project(&m, &exact).is_none());
+    assert!(validate(&m, &features, &exact).is_ok());
+    let index = m.len() - 3;
+    m[index] = 3;
+    assert!(project(&m, &limits).is_none());
+    assert!(validate(&m, &features, &limits).is_err());
+    let mut missing_count = function(&[], &[], &[0xfc, 9, 0]);
+    section(&mut missing_count, 11, &[1, 1, 0]);
+    assert!(project(&missing_count, &limits).is_none());
+    assert_eq!(
+        validate(&missing_count, &features, &limits)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Decode
+    );
 }

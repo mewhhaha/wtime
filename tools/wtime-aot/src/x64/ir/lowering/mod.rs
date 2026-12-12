@@ -278,7 +278,24 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
         bg.check_deadline()?;
     }
     let body_idx = func_index - module.imports.len();
-    let body = &decoded.code[body_idx];
+    lower_body(
+        &decoded.code[body_idx],
+        module,
+        func_index,
+        opt,
+        budget,
+        opt_scratch,
+    )
+}
+/// SSA fallback for a complete function decoded on the current worker.
+pub(in crate::x64) fn lower_body(
+    body: &wtime_validate::FunctionBody,
+    module: &X64Module,
+    func_index: usize,
+    opt: bool,
+    budget: Option<&CompileBudget>,
+    opt_scratch: &mut OptIrScratch,
+) -> Res<IrFunc> {
     let ty = module
         .func_type(func_index)
         .ok_or("function type index out of range")?;

@@ -247,6 +247,16 @@ impl Asm {
     /// headers) to 16-byte boundaries using canonical multi-byte NOPs whenever all crossing
     /// `rel8` branches remain safely within `i8` range. Must be called before linking.
     pub fn finish_labels(&mut self) -> Result<(), String> {
+        self.finish_labels_with_passes(4)
+    }
+
+    /// Shorten branches that already fit. Baseline code skips the additional
+    /// passes that find branches brought into range by earlier savings.
+    pub(in crate::x64) fn finish_baseline_labels(&mut self) -> Result<(), String> {
+        self.finish_labels_with_passes(1)
+    }
+
+    fn finish_labels_with_passes(&mut self, passes: usize) -> Result<(), String> {
         if self.code.len() > i32::MAX as usize {
             return Err(format!(
                 "function machine code ({} B) exceeds rel32 range",
@@ -332,7 +342,7 @@ impl Asm {
                 _ => 0,
             }
         };
-        for _pass in 0..4 {
+        for pass in 0..passes {
             let mut changed = false;
             let shift_of = |orig_off: u32, fixups: &[LocalFixup], prefix: &[u32]| -> u32 {
                 let idx = fixups.partition_point(|fx| fx.next_ip_off <= orig_off);
@@ -344,8 +354,12 @@ impl Asm {
                 }
                 let cur_m = mode[i];
                 let cur_save = save_for(f.kind, cur_m);
-                let t_cur = i64::from(target_orig[i])
-                    - i64::from(shift_of(target_orig[i], &self.fixups, &saved_prefix));
+                // No offsets have moved yet on the first pass. Avoid a
+                // binary search per branch through an all-zero prefix.
+                let mut t_cur = i64::from(target_orig[i]);
+                if pass != 0 {
+                    t_cur -= i64::from(shift_of(target_orig[i], &self.fixups, &saved_prefix));
+                }
                 // Check if a forward `Jmp` lands directly on the byte immediately after itself
                 // (0-byte fallthrough). Backward/self jumps (`target_orig[i] < f.next_ip_off`)
                 // MUST never be elided or infinite loops (`L: jmp L`) and empty cycles vanish.

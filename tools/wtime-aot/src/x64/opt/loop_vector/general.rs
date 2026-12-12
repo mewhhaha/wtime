@@ -118,7 +118,7 @@ pub(in crate::x64::opt) fn vectorize_general_counted_loops(
             continue;
         };
 
-        // Collect values defined inside `bi` and reject any block whose internal defs escape directly.
+        // Collect values defined inside `bi` for matching the loop body.
         let bb = &ir.blocks[bi];
         let mut bi_defs: Vec<Val> = Vec::with_capacity(bb.params.len() + bb.insts.len());
         bi_defs.extend_from_slice(&bb.params);
@@ -128,30 +128,6 @@ pub(in crate::x64::opt) fn vectorize_general_counted_loops(
             }
         }
         let is_bi_def = |v: Val| bi_defs.contains(&v);
-        let mut escapes = false;
-        for (oi, obb) in ir.blocks.iter().enumerate() {
-            if oi == bi {
-                continue;
-            }
-            for inst in &obb.insts {
-                inst.op.for_each_use(&ir.val_pool, |v| {
-                    if is_bi_def(v) {
-                        escapes = true;
-                    }
-                });
-            }
-            obb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                if is_bi_def(v) {
-                    escapes = true;
-                }
-            });
-            if escapes {
-                break;
-            }
-        }
-        if escapes {
-            continue;
-        }
 
         // Inspect side-effecting ops in `bi`: allow only 0 or 1 `Store`/`StoreScaled`, NO calls/traps/globals!
         // Also track every `Load`/`LoadScaled` and every `BoundsCheck` so we can prove NO unmatched
@@ -1024,6 +1000,33 @@ pub(in crate::x64::opt) fn vectorize_general_counted_loops(
             }
         }
         if !exit_ok {
+            continue;
+        }
+
+        // Checking for direct uses outside the loop scans the entire function.
+        // Do this only for viable plans, before changing any blocks.
+        let mut escapes = false;
+        for (oi, obb) in ir.blocks.iter().enumerate() {
+            if oi == bi {
+                continue;
+            }
+            for inst in &obb.insts {
+                inst.op.for_each_use(&ir.val_pool, |v| {
+                    if is_bi_def(v) {
+                        escapes = true;
+                    }
+                });
+            }
+            obb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+                if is_bi_def(v) {
+                    escapes = true;
+                }
+            });
+            if escapes {
+                break;
+            }
+        }
+        if escapes {
             continue;
         }
 

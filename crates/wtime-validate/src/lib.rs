@@ -5,6 +5,8 @@ mod atomics;
 mod continuations;
 mod exceptions;
 mod gc;
+mod projected;
+pub use projected::{ProjectedModule, try_validate_projected};
 mod types;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -603,6 +605,30 @@ impl IncrementalModule {
             .unwrap_or(false)
     }
 
+    fn body_worker(&self, remaining_work: usize) -> (Context<'_>, BodyScratch) {
+        let types_env = Rc::new(types::TypeEnvironment::from_shared(
+            std::sync::Arc::clone(&self.type_data),
+            remaining_work,
+        ));
+        let scratch = BodyScratch::new(types_env.clone(), self.limits.max_stack_height);
+        let ctx = Context {
+            tags: Cow::Borrowed(&self.tags),
+            types: types_env,
+            m: &self.decoded,
+            funcs: Cow::Borrowed(&self.funcs),
+            imported_funcs: self.imported_funcs,
+            exact_func_imports: std::sync::Arc::clone(&self.exact_func_imports),
+            declared_funcs: std::sync::Arc::clone(&self.declared_funcs),
+            globals: Cow::Borrowed(&self.globals),
+            tables: Cow::Borrowed(&self.tables),
+            memories: Cow::Borrowed(&self.memories),
+            imported_globals: self.imported_globals,
+            features: &self.features,
+            limits: &self.limits,
+        };
+        (ctx, scratch)
+    }
+
     /// Ensures defined function body `body_index` is decoded from its original byte span and
     /// validated under this module's exact feature and resource policy.
     pub fn ensure_body_validated(&mut self, body_index: usize) -> Result<()> {
@@ -620,30 +646,12 @@ impl IncrementalModule {
             .limits
             .max_type_work
             .saturating_sub(self.type_work_used);
-        let types_env = Rc::new(types::TypeEnvironment::from_shared(
-            std::sync::Arc::clone(&self.type_data),
-            remaining_work,
-        ));
-        let mut scratch = BodyScratch::new(types_env.clone(), self.limits.max_stack_height);
-        let ctx = Context {
-            tags: Cow::Borrowed(&self.tags),
-            types: types_env,
-            m: &self.decoded,
-            funcs: Cow::Borrowed(&self.funcs),
-            imported_funcs: self.imported_funcs,
-            exact_func_imports: std::sync::Arc::clone(&self.exact_func_imports),
-            declared_funcs: std::sync::Arc::clone(&self.declared_funcs),
-            globals: Cow::Borrowed(&self.globals),
-            tables: Cow::Borrowed(&self.tables),
-            memories: Cow::Borrowed(&self.memories),
-            imported_globals: self.imported_globals,
-            features: &self.features,
-            limits: &self.limits,
-        };
+        let (ctx, mut scratch) = self.body_worker(remaining_work);
         ctx.ty(ti)?;
         ctx.body_with_scratch(ti, &body, &mut scratch)?;
+        let exhausted = ctx.types.exhausted();
         self.type_work_used = self.type_work_used.saturating_add(ctx.types.work());
-        if ctx.types.exhausted() {
+        if exhausted {
             return Err(Error::new(
                 ErrorKind::ResourceLimit,
                 "type validation work budget exhausted",

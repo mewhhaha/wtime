@@ -2369,6 +2369,19 @@ pub fn admit_x64_module_for_target_with_summaries(
     )
 }
 
+/// After Wasm validation these operations require no target checks and
+/// contribute no admission facts. Keep this predicate shared with the
+/// projection so both paths see exactly the same instruction stream.
+#[inline]
+pub(super) fn needs_admission(insn: &Instruction) -> bool {
+    !matches!(insn.opcode, 0 | 1 | 5 | 0xb..=0xd | 0xf | 0x1a | 0x1b | 0x20..=0x22 | 0x41..=0xc4)
+        && !matches!(
+            (insn.opcode, &insn.immediate),
+            (2..=4, Immediate::Block(-64 | -4..=-1))
+                | (0x28..=0x3e, Immediate::MemArg { memory: 0, .. })
+        )
+}
+
 fn admit_x64_module_for_target_inner(
     decoded: &DecodedModule,
     target: X64Target,
@@ -3725,6 +3738,11 @@ fn admit_x64_module_for_target_inner(
                     && (ii & 4095) == 4095
                 {
                     b.check_deadline()?;
+                }
+                // These opcodes require no x64-specific checks or summary
+                // updates after Wasm validation. Avoid inspecting large immediates.
+                if !needs_admission(insn) {
+                    continue;
                 }
                 let fixed_host_op = match (insn.opcode, &insn.immediate) {
                     (0x40, Immediate::Index(m)) | (0xfc08, Immediate::Pair(_, m)) => *m,

@@ -3,8 +3,8 @@
 use super::incremental::try_compile_defs_incremental;
 use super::prepare::{PreparedModule, prepare_module};
 use super::{
-    PendingIncCacheSave, StartupBuild, ValidatedBacking, WtimeAotSession, X64CompileError,
-    X64CompileOptions, hash_raw_spans_parallel, parallel_try_map, resolve_jobs,
+    Mode, PendingIncCacheSave, StartupBuild, ValidatedBacking, X64CompileError, X64CompileOptions,
+    hash_raw_spans_parallel, parallel_try_map, resolve_jobs,
 };
 use crate::x64::asm::Asm;
 use crate::x64::ir::{IrFunc, OptIrScratch, lower_wasm_to_ir_with_budget_and_scratch};
@@ -31,8 +31,12 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
     mut precomputed: Option<inc_cache::PrecomputedWasmScan>,
-    session: Option<&WtimeAotSession>,
+    mode: Mode<'_>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
+    let (baseline, session) = match mode {
+        Mode::Baseline => (true, None),
+        Mode::Optimizing(session) => (false, session),
+    };
     let capture_blocks = startup.is_some();
     let optimize_for_size = opts.opt && opts.optimize_for_size;
     let raw_salt = opts
@@ -55,6 +59,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         && matches!(opts.hooks.syscall_fault, runtime::SyscallFault::None);
     let inc_enabled = ((opts.inc_cache_dir.is_some() && opts.cache_key_salt.is_some())
         || session.is_some())
+        && !baseline
         && opts.opt
         && default_hooks
         && opts.pgo_gen_path.is_none();
@@ -264,6 +269,23 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         _ => X64CompileError::Failed(format!("invalid wasm: {e}")),
     };
 
+    // Retain admission facts instead of the full instruction array for large
+    // baseline builds. Re-decode locally on each compiler worker. Profile-guided
+    // inlining needs random access to complete bodies, so keep those in memory.
+    let projected = if baseline
+        && vlimits.compile_threads > 1
+        && super::baseline::eligible_options(opts)
+        && opts.effective_pgo_profile().is_none()
+    {
+        wtime_validate::try_validate_projected(
+            wasm,
+            &x64_validate_features(),
+            &vlimits,
+            module::needs_admission,
+        )
+    } else {
+        None
+    };
     let mut validated: ValidatedBacking =
         if let (Some(vidx), Some(bhs)) = (pre_vidx.as_ref(), pre_body_hashes.as_ref()) {
             let bhs_slice = bhs.as_slice();
@@ -291,6 +313,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 .map(|idx| !inc_mod.is_body_validated(idx))
                 .collect();
             ValidatedBacking::Incremental(inc_mod)
+        } else if let Some(projection) = projected {
+            ValidatedBacking::Projected(projection)
         } else {
             ValidatedBacking::Full(
                 wtime_validate::validate(wasm, &x64_validate_features(), &vlimits)
@@ -690,11 +714,27 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
     }
 
-    if n_defs > 0 && !used_incremental {
+    let use_direct = baseline && n_defs > 0 && super::baseline::eligible(&module, opts);
+    let mut baseline_compile = std::time::Duration::ZERO;
+    if use_direct {
+        let t = Instant::now();
+        compiled = super::baseline::Compiler {
+            validated: &validated,
+            module: &module,
+            layout: &layout,
+            ro: &ro,
+            opts,
+            config: alloc_cfg,
+            budget: &budget,
+        }
+        .compile(n_workers)
+        .map_err(map_worker_err)?;
+        baseline_compile = t.elapsed();
+    } else if n_defs > 0 && !used_incremental {
         compiled.resize_with(n_defs, || None);
-        // If incremental validation skipped bodies and the warm path fell back, perform full
+        // If the chosen pipeline needs complete bodies and we retained only a subset, repeat
         // validation + admission cleanly before cold compilation so every body is decoded.
-        if validated.is_incremental() {
+        if !matches!(validated, ValidatedBacking::Full(_)) {
             validated = ValidatedBacking::Full(
                 wtime_validate::validate(wasm, &x64_validate_features(), &vlimits)
                     .map_err(map_val_err)?,
@@ -1796,31 +1836,46 @@ pub(super) fn compile_wasm_to_x64_so_inner(
 
     if std::env::var_os("WTIME_AOT_TIMINGS").is_some_and(|v| v == "1") {
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let l5a_ms = (ns_lower5a.load(Ordering::Relaxed) as f64) / 1e6;
-        let o5c_ms = (ns_opt5c.load(Ordering::Relaxed) as f64) / 1e6;
-        let ssa_ms = l5a_ms + o5c_ms;
-        let ra_ms = (ns_regalloc.load(Ordering::Relaxed) as f64) / 1e6;
-        let em_ms = (ns_emit.load(Ordering::Relaxed) as f64) / 1e6;
-        eprintln!(
-            "wtime-aot x64 timings: validate={:.2}ms admit={:.2}ms ssa_opt={:.2}ms(cpu) [l5a={:.2}+o5c={:.2}] inline_eff={:.2}ms regalloc={:.2}ms(cpu) elide={:.2}ms emit={:.2}ms(cpu) link={:.2}ms total={:.2}ms (fns={} reused={} workers={} text={}B guest_text={}B rodata={}B)",
-            d_validate.as_secs_f64() * 1000.0,
-            d_admit.as_secs_f64() * 1000.0,
-            ssa_ms,
-            l5a_ms,
-            o5c_ms,
-            d_inline_effects.as_secs_f64() * 1000.0,
-            ra_ms,
-            d_elide.as_secs_f64() * 1000.0,
-            em_ms,
-            d_link.as_secs_f64() * 1000.0,
-            total_ms,
-            n_defs,
-            inc_reused_count,
-            n_workers,
-            text_len,
-            guest_text_len,
-            rodata_len,
-        );
+        if use_direct {
+            eprintln!(
+                "wtime-aot x64 timings: validate={:.2}ms admit={:.2}ms compile={:.2}ms link={:.2}ms total={total_ms:.2}ms (fns={n_defs} workers={n_workers} text={text_len}B guest_text={guest_text_len}B rodata={rodata_len}B)",
+                d_validate.as_secs_f64() * 1000.0,
+                d_admit.as_secs_f64() * 1000.0,
+                baseline_compile.as_secs_f64() * 1000.0,
+                d_link.as_secs_f64() * 1000.0,
+            );
+        } else {
+            if baseline {
+                eprintln!(
+                    "wtime-aot x64 baseline: using regular pipeline for this module or configuration"
+                );
+            }
+            let l5a_ms = (ns_lower5a.load(Ordering::Relaxed) as f64) / 1e6;
+            let o5c_ms = (ns_opt5c.load(Ordering::Relaxed) as f64) / 1e6;
+            let ssa_ms = l5a_ms + o5c_ms;
+            let ra_ms = (ns_regalloc.load(Ordering::Relaxed) as f64) / 1e6;
+            let em_ms = (ns_emit.load(Ordering::Relaxed) as f64) / 1e6;
+            eprintln!(
+                "wtime-aot x64 timings: validate={:.2}ms admit={:.2}ms ssa_opt={:.2}ms(cpu) [l5a={:.2}+o5c={:.2}] inline_eff={:.2}ms regalloc={:.2}ms(cpu) elide={:.2}ms emit={:.2}ms(cpu) link={:.2}ms total={:.2}ms (fns={} reused={} workers={} text={}B guest_text={}B rodata={}B)",
+                d_validate.as_secs_f64() * 1000.0,
+                d_admit.as_secs_f64() * 1000.0,
+                ssa_ms,
+                l5a_ms,
+                o5c_ms,
+                d_inline_effects.as_secs_f64() * 1000.0,
+                ra_ms,
+                d_elide.as_secs_f64() * 1000.0,
+                em_ms,
+                d_link.as_secs_f64() * 1000.0,
+                total_ms,
+                n_defs,
+                inc_reused_count,
+                n_workers,
+                text_len,
+                guest_text_len,
+                rodata_len,
+            );
+        }
     }
 
     Ok((img, save_done))

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use wtime_validate::DecodedModule;
 
+mod baseline;
 mod incremental;
 mod link;
 mod pipeline;
@@ -79,7 +80,7 @@ pub struct X64CompileOptions {
     pub opt: bool,
     /// Favor smaller machine code when SSA optimization is enabled.
     pub optimize_for_size: bool,
-    /// Run `verify_ir` and `verify_alloc` on every defined function during compilation.
+    /// Run `verify_ir` and `verify_alloc` for every function compiled through SSA.
     pub verify: bool,
     /// Optional private cache directory enabling content-addressed per-function incremental reuse.
     pub inc_cache_dir: Option<PathBuf>,
@@ -318,7 +319,7 @@ impl WtimeAotSession {
             &NativeOutlinePlan::default(),
             None,
             None,
-            Some(self),
+            Mode::Optimizing(Some(self)),
         )?;
         if let Some(done) = pending {
             wait_pending_inc_cache_save(done, opts.deadline);
@@ -492,8 +493,15 @@ fn compile_native_store_layout(
     } else {
         opts
     };
-    let (img, pending) =
-        compile_with_pending_layout(wasm, opts, defined_order, outline, startup, None, None)?;
+    let (img, pending) = compile_with_pending_layout(
+        wasm,
+        opts,
+        defined_order,
+        outline,
+        startup,
+        None,
+        Mode::Optimizing(None),
+    )?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -515,8 +523,35 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
         &NativeOutlinePlan::default(),
         None,
         precomputed,
-        None,
+        Mode::Optimizing(None),
     )
+}
+
+enum Mode<'a> {
+    Optimizing(Option<&'a WtimeAotSession>),
+    Baseline,
+}
+
+/// Compiles eligible scalar and SIMD functions directly after a local lifetime scan.
+/// Large parallel builds use projected validation to bound retained instruction storage.
+/// A matching PGO profile selects hot functions for SSA optimization. Unsupported
+/// bodies use SSA too. Modules needing GC, special instrumentation or custom IR
+/// limits use the regular pipeline. This entry point skips incremental IR caching.
+/// `verify` applies to functions compiled through SSA and register allocation.
+pub fn compile_wasm_to_x64_baseline(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+) -> Result<Vec<u8>, X64CompileError> {
+    let (image, _) = compile_with_pending_layout(
+        wasm,
+        opts,
+        &[],
+        &NativeOutlinePlan::default(),
+        None,
+        None,
+        Mode::Baseline,
+    )?;
+    Ok(image)
 }
 
 fn compile_with_pending_layout(
@@ -526,7 +561,7 @@ fn compile_with_pending_layout(
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
     precomputed: Option<inc_cache::PrecomputedWasmScan>,
-    session: Option<&WtimeAotSession>,
+    mode: Mode<'_>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compile_wasm_to_x64_so_inner(
@@ -536,7 +571,7 @@ fn compile_with_pending_layout(
             outline,
             startup,
             precomputed,
-            session,
+            mode,
         )
     })) {
         Ok(res) => res,
@@ -627,6 +662,7 @@ fn parallel_try_map<T: Send, F: Fn(usize) -> Option<T> + Sync>(
 }
 
 enum ValidatedBacking {
+    Projected(wtime_validate::ProjectedModule),
     Full(wtime_validate::ValidatedModule),
     Incremental(wtime_validate::IncrementalModule),
 }
@@ -636,18 +672,17 @@ impl ValidatedBacking {
     fn decoded(&self) -> &DecodedModule {
         match self {
             ValidatedBacking::Full(v) => v.decoded(),
+            ValidatedBacking::Projected(v) => v.projection(),
             ValidatedBacking::Incremental(v) => v.decoded(),
         }
-    }
-
-    #[inline]
-    fn is_incremental(&self) -> bool {
-        matches!(self, ValidatedBacking::Incremental(_))
     }
 
     fn ensure_body_validated(&mut self, bi: usize) -> Result<(), wtime_types::Error> {
         match self {
             ValidatedBacking::Full(_) => Ok(()),
+            ValidatedBacking::Projected(..) => {
+                unreachable!("incremental cache disabled for baseline")
+            }
             ValidatedBacking::Incremental(v) => v.ensure_body_validated(bi),
         }
     }

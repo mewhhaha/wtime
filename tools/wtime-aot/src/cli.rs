@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 static NEXT_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +48,7 @@ pub fn main() {
     let mut backend = build::Backend::Rust;
     let mut guard_pages = false;
     let mut spectre_mitigations = false;
+    let mut baseline = false;
     let mut optimize_for_size = false;
     let mut debug_info = false;
     let mut pgo_gen: Option<PathBuf> = None;
@@ -75,6 +76,7 @@ pub fn main() {
                     exit(2);
                 }
             },
+            "--baseline" => baseline = true,
             "--opt-size" => optimize_for_size = true,
             "--debug-info" => debug_info = true,
             "--guard-pages" => guard_pages = true,
@@ -200,6 +202,10 @@ pub fn main() {
         eprintln!("{USAGE}");
         exit(2)
     };
+    if baseline && backend != build::Backend::X64 {
+        eprintln!("wtime-aot: --baseline requires --backend x64");
+        exit(2);
+    }
     if optimize_for_size && !matches!(backend, build::Backend::X64 | build::Backend::Aarch64) {
         eprintln!(
             "wtime-aot: --opt-size is only supported with --backend x64 or --backend aarch64"
@@ -262,7 +268,12 @@ pub fn main() {
             pgo_use: loaded_pgo_use,
             ..Default::default()
         };
-        let elf_bytes = match x64::compile_wasm_to_x64_so(&bytes, &opts) {
+        let compile = if baseline {
+            x64::compile_wasm_to_x64_baseline
+        } else {
+            x64::compile_wasm_to_x64_so
+        };
+        let elf_bytes = match compile(&bytes, &opts) {
             Ok(img) => img,
             Err(x64::X64CompileError::AdmissionRejected(error)) => {
                 eprintln!("wtime-aot: {error}");
