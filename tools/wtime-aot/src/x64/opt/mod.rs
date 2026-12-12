@@ -146,6 +146,7 @@ pub use inline::{
     is_pure_cross_module_leaf_op, prepare_cross_module_inlines, try_collect_pre_inline_callees,
     try_collect_pre_inline_summary, verify_pure_cross_module_leaf_ir,
 };
+pub(in crate::x64) use inline::{inline_verified_leaves, same_module_leaf};
 pub use interprocedural::{
     ElideOutput, FnElideInput, FnElideInputRef, FnOwnEffects, FnOwnEffectsRef, ModuleEffects,
     call_graph_sccs_from_edges, compute_module_effects, compute_module_effects_from_summaries,

@@ -3923,6 +3923,23 @@ pub fn is_pure_cross_module_leaf_op(op: &Op) -> bool {
 /// Strictly verifies that `ir` is a pure, side-effect-free, bounded cross-module leaf
 /// (`<= 48` IR ops, scalar/SIMD arithmetic & control only, no memory/table/global/GC/call/EH/atomic).
 pub fn verify_pure_cross_module_leaf_ir(ir: &IrFunc) -> Result<(), String> {
+    verify_leaf(ir, is_pure_cross_module_leaf_op)
+}
+
+// A promoted caller and callee use the same instance and linear memory.
+// Inline checked loads in place, preserving the original control edges.
+pub(in crate::x64) fn same_module_leaf(ir: &IrFunc) -> bool {
+    verify_leaf(ir, |op| {
+        is_pure_cross_module_leaf_op(op)
+            || matches!(
+                op,
+                Op::Load { .. } | Op::LoadScaled { .. } | Op::BoundsCheck { .. }
+            )
+    })
+    .is_ok()
+}
+
+fn verify_leaf(ir: &IrFunc, allowed: impl Fn(&Op) -> bool) -> Result<(), String> {
     if ir.uses_gc {
         return Err("x64: cross-module inline body must not use GC references".into());
     }
@@ -3963,7 +3980,7 @@ pub fn verify_pure_cross_module_leaf_ir(ir: &IrFunc) -> Result<(), String> {
             }
         }
         for inst in &bb.insts {
-            if !is_pure_cross_module_leaf_op(&inst.op) {
+            if !allowed(&inst.op) {
                 return Err(format!(
                     "x64: cross-module inline body block {bi} contains impure op {:?}",
                     inst.op
@@ -4085,7 +4102,17 @@ pub fn inline_cross_module_leaves_in_func(
     cross_inlines: &std::collections::BTreeMap<u32, IrFunc>,
     budget: Option<&CompileBudget>,
 ) -> Res<usize> {
-    if cross_inlines.is_empty() {
+    inline_verified_leaves(caller, cross_inlines, budget)
+}
+
+// The producer of this map verifies the leaves for the calling context.
+// Only callers within one module may provide bodies containing loads.
+pub(in crate::x64) fn inline_verified_leaves(
+    caller: &mut IrFunc,
+    leaves: &std::collections::BTreeMap<u32, IrFunc>,
+    budget: Option<&CompileBudget>,
+) -> Res<usize> {
+    if leaves.is_empty() {
         return Ok(0);
     }
     let mut inlined = 0usize;
@@ -4106,7 +4133,7 @@ pub fn inline_cross_module_leaves_in_func(
                 ii += 1;
                 continue;
             };
-            let Some(callee) = cross_inlines.get(&func) else {
+            let Some(callee) = leaves.get(&func) else {
                 ii += 1;
                 continue;
             };
@@ -4134,7 +4161,7 @@ pub fn inline_cross_module_leaves_in_func(
         }
         if !split_block
             && let Term::ReturnCall { func, args } = caller.blocks[bi].term
-            && let Some(callee) = cross_inlines.get(&func)
+            && let Some(callee) = leaves.get(&func)
         {
             let c_insts = count_insts(callee).max(1);
             if added + c_insts <= INLINE_MAX_CONST_DIV_ADDED_PER_CALLER

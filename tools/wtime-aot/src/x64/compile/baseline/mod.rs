@@ -119,7 +119,7 @@ impl Plan {
                 .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
                 .collect(),
         };
-        // Keep only small, pure, frequently called helpers for inlining.
+        // Keep only small, read-only, frequently called helpers for inlining.
         // An online sample may use projected validation, so request full
         // instructions only for the selected bodies.
         let mut scratch = OptIrScratch::default();
@@ -135,7 +135,7 @@ impl Plan {
             let fi = module.imports.len() + i;
             let ir =
                 crate::x64::ir::lower_body(&body, module, fi, true, Some(budget), &mut scratch)?;
-            if opt::verify_pure_cross_module_leaf_ir(&ir).is_ok() {
+            if opt::same_module_leaf(&ir) {
                 self.leaves.insert(fi as u32, ir);
             }
         }
@@ -209,7 +209,7 @@ impl Plan {
                 &mut scratch.lowering,
             )?;
             if optimize_hot {
-                opt::inline_cross_module_leaves_in_func(&mut ir, &self.leaves, Some(budget))?;
+                opt::inline_verified_leaves(&mut ir, &self.leaves, Some(budget))?;
             }
             ir
         };

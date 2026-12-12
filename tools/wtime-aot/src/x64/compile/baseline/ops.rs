@@ -32,6 +32,7 @@ impl Program {
         }
     }
 
+    #[inline(always)]
     pub fn visit(&mut self, ins: &Instruction) -> bool {
         let keep = module::needs_admission(ins);
         self.push(ins, self.retained);
@@ -55,6 +56,7 @@ impl Program {
         index
     }
 
+    #[inline(always)]
     fn push(&mut self, ins: &Instruction, position: u32) {
         let opcode = ins.opcode;
         // A validated immediate already identifies the operand format.

@@ -138,6 +138,35 @@ mod tests {
         assert_eq!(guest.invoke(b"late", 0).unwrap(), 190);
     }
 
+    #[test]
+    fn promoted_loads_preserve_bounds_and_observe_writes_and_growth() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 1 2)
+                (func $pair (param i32) (result i32)
+                    (i32.add (i32.load (local.get 0)) (i32.load offset=4 (local.get 0))))
+                (func (export "run") (param i32) (result i32)
+                    (i32.store (i32.const 0) (local.get 0))
+                    (call $pair (local.get 0)))
+                (func (export "grow") (param i32) (result i32)
+                    (memory.grow (local.get 0))))"#,
+        )
+        .unwrap();
+        let mut guest = Guest::new(wasm.into(), "auto", 1).unwrap();
+        for _ in 0..4 {
+            assert_eq!(guest.invoke(b"run", 65528).unwrap(), 0);
+        }
+        let trap = guest.invoke(b"run", 65532).unwrap_err();
+        assert_eq!(wait_for_batch(&mut guest).hot, 2);
+        // The first word fits. The second crosses the original page boundary.
+        assert_eq!(guest.invoke(b"run", 65532).unwrap_err(), trap);
+        assert_eq!(&guest.memory().unwrap()[..4], &65532u32.to_le_bytes());
+        assert_eq!(guest.invoke(b"grow", 1).unwrap(), 1);
+        guest.memory().unwrap()[65536..65540].copy_from_slice(&17u32.to_le_bytes());
+        assert_eq!(guest.invoke(b"run", 65532).unwrap(), 17);
+        assert_eq!(guest.invoke(b"run", u32::MAX as u64).unwrap_err(), trap);
+    }
+
     fn wait_for_batch(guest: &mut Guest) -> super::native::Promotion {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
