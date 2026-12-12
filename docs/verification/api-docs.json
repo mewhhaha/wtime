@@ -1,5 +1,5 @@
 {
-  "source_sha256": "1f96a7faa5e294d652daef365418c9cfb21d7be765258f08d1955e20daa9eb39",
+  "source_sha256": "d6de6b6262088b221a514fde3f66a327b3247fde3b856528617dff0e103e6875",
   "source_stable": true,
   "executed": 4,
   "passed": true,
@@ -17,7 +17,7 @@
       "exit_code": 0,
       "passed": true,
       "stdout": "20 + 22 = 42\n",
-      "stderr": "   Compiling wtime-runtime v0.10.0 (crates/wtime-runtime)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s\n     Running `target/evidence/debug/examples/embedding`\n"
+      "stderr": "   Compiling wtime-runtime v0.11.0 (crates/wtime-runtime)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.34s\n     Running `target/evidence/debug/examples/embedding`\n"
     },
     {
       "command": [
@@ -32,7 +32,7 @@
       "exit_code": 0,
       "passed": true,
       "stdout": "suspended with 7; resumed with 9\n",
-      "stderr": "   Compiling wtime-runtime v0.10.0 (crates/wtime-runtime)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s\n     Running `target/evidence/debug/examples/suspension`\n"
+      "stderr": "   Compiling wtime-runtime v0.11.0 (crates/wtime-runtime)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.34s\n     Running `target/evidence/debug/examples/suspension`\n"
     },
     {
       "command": [
@@ -66,7 +66,7 @@
   "documents": {
     "docs/embedding.md": "a60faaa7162e27f75f03d397aaab58d37c82d2e5d403024d27bfeb73e656e596",
     "examples/README.md": "64926d38d7bb32bf80a51cc13a8a92e0f2c3dbb0cba6b274a8cb6511d5d74862",
-    "README.md": "6d4e4b8382891a0be50895d4a4ffa8f0acd136c334b440031c757c89e7f4f987",
+    "README.md": "2be922b4f8112b2c485f87b3e42a4f680dc2443fde4fab3c84c7df79dd1ce93a",
     "examples/memory64-table64.wat": "666790be61e72bfa60bbe77486d9584fabfc3ab78bed2a057b3339cb4fdccbd6",
     "examples/memory64-table64.wasm": "3920201aeccfd378c6e88a8882392bbcb3cbf1b040ba604c1064b158708d5990",
     "docs/architecture/api.md": "f041b45560fd7e50e8dd848ad65d5b8fdc085382019d29030d87775fc39bf0f7",

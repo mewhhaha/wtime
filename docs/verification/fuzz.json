@@ -51,5 +51,5 @@
     "crates/wtime-runtime/tests/fixtures/feature_profiles/wide_arithmetic.wasm": "5f8b0ed57d7e495b1fa805fd68976051f2bd1cb08f45be6f5e4220479bfe9b4a"
   },
   "core_spec_commit": "7e9fb78c63d65018cc111422f657947b3df80d7b",
-  "target_sha256": "e94ff25824e859b574eb7bbbffdb8d9a86472ff7a0cd67ea890cc47f0a162059"
+  "target_sha256": "7d386c25d2571ea797b2759764fe1f6602e71f723a22f3f3db461dce0408092d"
 }
