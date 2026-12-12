@@ -41,6 +41,40 @@ use crate::x64::ir::{
 };
 use crate::x64::module::{CompileBudget, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module};
 
+/// Keep the post-inlining cleanup and value numbering that also reduce
+/// register allocation work. Skip loop expansion and vectorization.
+pub(in crate::x64) fn optimize_short_run(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    effects: &ModuleEffects,
+    spectre_mitigations: bool,
+    budget: &CompileBudget,
+    scratch: &mut Stage2Scratch,
+) -> Res<()> {
+    budget.check_deadline()?;
+    let mut cfg = std::mem::take(&mut scratch.cfg);
+    let early = ir.early_pruned;
+    cfg.reset(early == 0);
+    cfg.prune(ir, Some(budget))?;
+    if early == 0 {
+        cfg.prune_params(ir, Some(budget))?;
+    }
+    let gvn = run_gvn(
+        ir,
+        &mut cfg,
+        module,
+        effects,
+        !spectre_mitigations,
+        Some(budget),
+        scratch,
+    )?;
+    if early != 2 || gvn.changed_ir || gvn.changed_cfg {
+        cfg.optimize_ir(ir, Some(budget), &mut scratch.opt_ir)?;
+    }
+    scratch.cfg = cfg;
+    Ok(())
+}
+
 /// Complete per-function Stage 2 IR optimization sequence (runs in parallel after inlining & effect analysis).
 #[cfg(test)]
 pub fn optimize_func_stage2(

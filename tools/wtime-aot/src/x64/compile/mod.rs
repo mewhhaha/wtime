@@ -533,7 +533,26 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
 enum Mode<'a> {
     Optimizing(Option<&'a WtimeAotSession>),
     Baseline,
+    ShortRun,
     Tiering(&'a mut Option<TieringPlan>),
+}
+
+/// Compile a short-lived module with SSA cleanup and value numbering.
+/// Full validation still runs. This path does not use incremental caches.
+pub fn compile_wasm_to_x64_short_run(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+) -> Result<Vec<u8>, X64CompileError> {
+    let (image, _) = compile_with_pending_layout(
+        wasm,
+        opts,
+        &[],
+        &NativeOutlinePlan::default(),
+        None,
+        None,
+        Mode::ShortRun,
+    )?;
+    Ok(image)
 }
 
 /// Compiles eligible scalar and SIMD functions directly after a local lifetime scan.
