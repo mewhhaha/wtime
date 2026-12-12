@@ -2076,12 +2076,31 @@ mod tests {
 
     #[test]
     fn interrupt_skips_regions_without_a_recovery_slot() {
+        // The slot table is process-wide. Other Store tests can free a slot
+        // between filling the table and trying the extra region below.
+        const CHILD: &str = "WTIME_INTERRUPT_SLOTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let test = thread.name().expect("named libtest thread");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{test}: {status}");
+            return;
+        }
+
         let handle = InterruptHandle::new();
         // Empty committed prefixes occupy recovery slots without revoking any
         // access. The last region must stay out of the list used by mprotect.
         for base in 1..=MAX_INTERRUPT_RANGES {
             handle.set_region(base, 0);
         }
+        assert_eq!(
+            handle.state.mu.lock().unwrap().regions.len(),
+            MAX_INTERRUPT_RANGES
+        );
         let last = MAX_INTERRUPT_RANGES + 1;
         handle.set_region(last, 1);
         assert!(
