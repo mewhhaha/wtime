@@ -662,3 +662,39 @@ fn streaming_projection_rejects_bad_tails_and_preserves_complex_operands() {
         assert!(validate(&bad, &features, &limits).is_err());
     }
 }
+
+#[test]
+fn streamed_scalar_operands_match_full_decoding() {
+    // Multi-byte local indices and signed constants straddle the inline
+    // operand cases. Keep every operation so a lost immediate is visible.
+    let params = [0x7f; 129];
+    let wasm = function(
+        &params,
+        &[0x7f],
+        &[
+            0x20, 0x80, 1, // local.get 128
+            0x41, 0xbf, 0x7f, 0x6a, // i32.const -65, i32.add
+            0x22, 0x80, 1, 0x21, 0, 0x20, 0, // tee 128, set 0, get 0
+        ],
+    );
+    let features = FeatureSet::all_phase3_core();
+    let limits = ResourceLimits::default();
+    let project =
+        |bytes: &[u8]| try_validate_streaming_with(bytes, &features, &limits, |_| (), |_, _| true);
+    let (stream, _) = project(&wasm).unwrap();
+    let full = validate(&wasm, &features, &limits).unwrap();
+    assert_eq!(
+        stream.projection().code[0].instructions,
+        full.decoded().code[0].instructions
+    );
+    for code in [
+        &[0x20, 0x81, 1][..],                  // out of range
+        &[0x20, 0x80, 0x80, 0x80, 0x80, 0x10], // index overflow
+        &[0x41, 0x80, 0x80, 0x80, 0x80, 0x08], // signed overflow
+        &[0x20, 0, 0x20, 0, 0x7c],             // i64.add on i32 operands
+    ] {
+        let bad = function(&params, &[0x7f], code);
+        assert!(project(&bad).is_none());
+        assert!(validate(&bad, &features, &limits).is_err());
+    }
+}

@@ -106,7 +106,7 @@ fn index(i: &Instruction) -> Result<usize> {
 /// The most frequent instructions in reachable code whose operands have
 /// exactly the expected types. Returns false, changing nothing, for anything
 /// else, which then takes the general path with all its checks and errors.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fast_instruction(
     s: &mut Stack,
@@ -1452,7 +1452,7 @@ impl Context<'_> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn check_body_op(
         &self,
         scratch: &mut BodyScratch,

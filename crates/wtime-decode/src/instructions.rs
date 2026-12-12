@@ -611,11 +611,21 @@ impl BodyStream<'_> {
         // and each element of a variable-length immediate consumes at
         // least one byte. Vector lengths are checked by count().
         while depth > 0 {
-            let ins = read_instruction(r, &mut depth, true, None, &mut 0, &mut false)?;
-            if matches!(ins.opcode, 0xfc08 | 0xfc09) && !self.has_data_count {
-                return Err(Error::new(ErrorKind::Decode, "data count section required"));
-            }
-            visit(ins)?;
+            read_and_visit(
+                r,
+                &mut depth,
+                true,
+                None,
+                &mut 0,
+                &mut false,
+                #[inline(always)]
+                |ins| {
+                    if matches!(ins.opcode, 0xfc08 | 0xfc09) && !self.has_data_count {
+                        return Err(Error::new(ErrorKind::Decode, "data count section required"));
+                    }
+                    visit(ins)
+                },
+            )?;
             count += 1;
         }
         r.finish()?;
@@ -638,10 +648,44 @@ fn read_instruction(
     step_imm: &mut usize,
     imm_over: &mut bool,
 ) -> Result<Instruction> {
+    read_and_visit(r, depth, keep, imm_budget, step_imm, imm_over, Ok)
+}
+
+// Give common scalar operands their own call sites. In a streaming build
+// the consumer can check types and lower the operand before it escapes
+// into the general Instruction representation. The ordinary decoder uses
+// the same grammar with an identity consumer.
+#[inline(always)]
+fn read_and_visit<T>(
+    r: &mut Reader,
+    depth: &mut usize,
+    keep: bool,
+    imm_budget: Option<&mut ImmBudget<'_>>,
+    step_imm: &mut usize,
+    imm_over: &mut bool,
+    visit: impl FnOnce(Instruction) -> Result<T>,
+) -> Result<T> {
     let first = r.byte()?;
+    let opcode = u16::from(first);
     let immediate = match first {
-        0x00 | 0x01 | 0x05 | 0x0a | 0x0f | 0x1a | 0x1b | 0x45..=0xc4 | 0xd1 | 0xd3 | 0xd4 => {
-            Immediate::None
+        0x00 | 0x01 | 0x05 | 0x0a | 0x0f | 0x1a | 0x1b | 0xd1 | 0xd3 | 0xd4 => Immediate::None,
+        0x20..=0x22 => {
+            return visit(Instruction {
+                opcode,
+                immediate: Immediate::Index(r.u32()?),
+            });
+        }
+        0x41 => {
+            return visit(Instruction {
+                opcode,
+                immediate: Immediate::I32(r.signed(32)? as i32),
+            });
+        }
+        0x45..=0xc4 => {
+            return visit(Instruction {
+                opcode,
+                immediate: Immediate::None,
+            });
         }
         0x0b => {
             *depth -= 1;
@@ -653,7 +697,7 @@ fn read_instruction(
         | 0x12
         | 0x14
         | 0x15
-        | 0x20..=0x26
+        | 0x23..=0x26
         | 0x3f
         | 0x40
         | 0xd2
@@ -662,7 +706,6 @@ fn read_instruction(
         | 0x08
         | 0xe0
         | 0xe2 => Immediate::Index(r.u32()?),
-        0x41 => Immediate::I32(r.signed(32)? as i32),
         0x42 => Immediate::I64(r.signed(64)?),
         0x28..=0x3e => memarg(r)?,
         0x02..=0x04 => {
@@ -677,12 +720,13 @@ fn read_instruction(
         0x43 => Immediate::F32(u32::from_le_bytes(r.take(4)?.try_into().unwrap())),
         0x44 => Immediate::F64(u64::from_le_bytes(r.take(8)?.try_into().unwrap())),
         0xd0 => Immediate::Heap(heap(r)?),
-        _ => return read_instruction_cold(first, r, depth, keep, imm_budget, step_imm, imm_over),
+        _ => {
+            return visit(read_instruction_cold(
+                first, r, depth, keep, imm_budget, step_imm, imm_over,
+            )?);
+        }
     };
-    Ok(Instruction {
-        opcode: first as u16,
-        immediate,
-    })
+    visit(Instruction { opcode, immediate })
 }
 
 #[cold]

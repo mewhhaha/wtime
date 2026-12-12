@@ -105,13 +105,16 @@ pub fn try_validate_streaming_with<T: Send>(
         let mut state = init(span.end - span.start);
         let mut instructions = Vec::new();
         let count = stream
-            .visit(|ins| {
-                ctx.check_body_op(scratch, None, &ins, std::convert::identity)?;
-                if visit(&mut state, &ins) {
-                    instructions.push(ins);
-                }
-                Ok(())
-            })
+            .visit(
+                #[inline(always)]
+                |ins| {
+                    ctx.check_body_op(scratch, None, &ins, std::convert::identity)?;
+                    if visit(&mut state, &ins) {
+                        instructions.push(ins);
+                    }
+                    Ok(())
+                },
+            )
             .ok()?;
         if !scratch.stack.controls.is_empty() {
             return None;
