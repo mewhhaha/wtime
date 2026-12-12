@@ -21,6 +21,7 @@
 //! delegates directly to [`wtime_wasi_host::WasiHostCtx`] stored inside the caller's
 //! [`wtime_aot_host::Store`].
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::IsTerminal;
@@ -223,6 +224,50 @@ pub(crate) enum WasiPollable {
     },
     ResolveStream(Arc<ResolveStreamState>),
     HttpFuture(Arc<HttpFutureState>),
+}
+
+/// Sample each socket interest once per scan. A byte may arrive between
+/// duplicate subscriptions, even though the reactor registers them together.
+/// The specs keep the Arc allocations alive for the lifetime of the map.
+fn ready_indices(
+    specs: &[WasiPollable],
+    mut probe: impl FnMut(&WasiPollable) -> Result<bool>,
+) -> Result<Vec<u32>> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Interest {
+        Socket(*const Mutex<TcpSocketState>),
+        Read(*const SharedTcpStream),
+        Write(*const SharedTcpStream),
+        Incoming(*const Mutex<UdpSocketState>, u64),
+    }
+
+    let mut ready = Vec::new();
+    let mut sampled = HashMap::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        let interest = match spec {
+            WasiPollable::TcpSocket(s) => Some(Interest::Socket(Arc::as_ptr(s))),
+            WasiPollable::TcpRead(s) => Some(Interest::Read(Arc::as_ptr(s))),
+            WasiPollable::TcpWrite(s) => Some(Interest::Write(Arc::as_ptr(s))),
+            WasiPollable::UdpIncoming { socket, generation } => {
+                Some(Interest::Incoming(Arc::as_ptr(socket), *generation))
+            }
+            _ => None,
+        };
+        let is_ready = if specs.len() > 1
+            && let Some(key) = interest
+        {
+            match sampled.entry(key) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => *e.insert(probe(spec)?),
+            }
+        } else {
+            probe(spec)?
+        };
+        if is_ready {
+            ready.push(idx as u32);
+        }
+    }
+    Ok(ready)
 }
 
 pub(crate) enum WasiInputStream {
@@ -1836,12 +1881,8 @@ impl BridgeHandles {
             let mut events = Vec::with_capacity(specs.len().clamp(4, 64));
             let mut monotonic_probe: Option<(u64, Instant)> = None;
             loop {
-                let mut ready = Vec::new();
-                for (idx, spec) in specs.iter().enumerate() {
-                    if self.pollable_is_ready(store, get_ctx, spec)? {
-                        ready.push(idx as u32);
-                    }
-                }
+                let ready =
+                    ready_indices(specs, |spec| self.pollable_is_ready(store, get_ctx, spec))?;
                 if !ready.is_empty() {
                     return Ok(ready);
                 }
@@ -2032,12 +2073,8 @@ impl BridgeHandles {
                     for (tok, _) in registered_tokens.drain(..) {
                         let _ = reactor.deregister_token(tok);
                     }
-                    let mut rechecked = Vec::new();
-                    for (idx, spec) in specs.iter().enumerate() {
-                        if self.pollable_is_ready(store, get_ctx, spec)? {
-                            rechecked.push(idx as u32);
-                        }
-                    }
+                    let rechecked =
+                        ready_indices(specs, |spec| self.pollable_is_ready(store, get_ctx, spec))?;
                     if !rechecked.is_empty() {
                         return Ok(rechecked);
                     }
@@ -2100,12 +2137,8 @@ impl BridgeHandles {
                     let _ = reactor.deregister_token(*tok);
                 }
                 if let Err(err) = poll_res {
-                    let mut rechecked = Vec::new();
-                    for (idx, spec) in specs.iter().enumerate() {
-                        if self.pollable_is_ready(store, get_ctx, spec)? {
-                            rechecked.push(idx as u32);
-                        }
-                    }
+                    let rechecked =
+                        ready_indices(specs, |spec| self.pollable_is_ready(store, get_ctx, spec))?;
                     if !rechecked.is_empty() {
                         return Ok(rechecked);
                     }
@@ -2128,11 +2161,9 @@ impl BridgeHandles {
                         }
                     }
                     if !ready_from_err.is_empty() {
-                        for (idx, spec) in specs.iter().enumerate() {
-                            if self.pollable_is_ready(store, get_ctx, spec)? {
-                                ready_from_err.push(idx as u32);
-                            }
-                        }
+                        ready_from_err.extend(ready_indices(specs, |spec| {
+                            self.pollable_is_ready(store, get_ctx, spec)
+                        })?);
                         ready_from_err.sort_unstable();
                         ready_from_err.dedup();
                         return Ok(ready_from_err);
@@ -2840,20 +2871,18 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
             }
         };
 
-        let mut ready = Vec::new();
-        {
+        let ready = {
             let (mut store, _) = ctx.split();
-            for (idx, spec) in self.specs.iter().enumerate() {
-                match handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec) {
-                    Ok(true) => ready.push(idx as u32),
-                    Ok(false) => {}
-                    Err(e) => {
-                        self.timer.cancel();
-                        return Poll::Ready(Err(e));
-                    }
+            match ready_indices(&self.specs, |spec| {
+                handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec)
+            }) {
+                Ok(indices) => indices,
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
                 }
             }
-        }
+        };
         if !ready.is_empty() {
             self.timer.cancel();
             return Poll::Ready(Ok((ctx, ready)));
@@ -2877,15 +2906,13 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                     .unwrap_or(0)
             };
             if current_ns >= target_ns {
-                let mut rechecked = Vec::new();
                 let (mut store, _) = ctx.split();
-                for (idx, spec) in self.specs.iter().enumerate() {
-                    if let Ok(true) = handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec)
-                    {
-                        rechecked.push(idx as u32);
-                    }
-                }
-                if !rechecked.is_empty() {
+                if let Ok(rechecked) = ready_indices(&self.specs, |spec| {
+                    Ok(handles
+                        .pollable_is_ready(&mut store, &self.fac.get_ctx, spec)
+                        .unwrap_or(false))
+                }) && !rechecked.is_empty()
+                {
                     self.timer.cancel();
                     return Poll::Ready(Ok((ctx, rechecked)));
                 }
@@ -2912,17 +2939,15 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                             &self.fac.get_ctx,
                             &WasiPollable::MonotonicDeadline { when_ns: target_ns },
                         );
-                        let mut rechecked = Vec::new();
-                        for (idx, spec) in self.specs.iter().enumerate() {
-                            match handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec) {
-                                Ok(true) => rechecked.push(idx as u32),
-                                Ok(false) => {}
-                                Err(e) => {
-                                    self.timer.cancel();
-                                    return Poll::Ready(Err(e));
-                                }
+                        let rechecked = match ready_indices(&self.specs, |spec| {
+                            handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec)
+                        }) {
+                            Ok(indices) => indices,
+                            Err(e) => {
+                                self.timer.cancel();
+                                return Poll::Ready(Err(e));
                             }
-                        }
+                        };
                         if !rechecked.is_empty() {
                             self.timer.cancel();
                             return Poll::Ready(Ok((ctx, rechecked)));
@@ -7037,6 +7062,81 @@ mod tests {
         assert_eq!(collected, expected);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn check_mid_scan_arrival(use_async: bool) {
+        use super::{AsyncPollWaitFuture, BridgeFactory, SharedTcpStream, WasiPollable};
+        use crate::async_rt::{NativeAsyncHostCallContext, TimerRegistration, block_on};
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use wtime_component::ResourceTable;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let stream = SharedTcpStream::new(server, None);
+        let specs = [
+            WasiPollable::TcpRead(Arc::clone(&stream)),
+            WasiPollable::TcpWrite(Arc::clone(&stream)),
+            WasiPollable::MonotonicDeadline { when_ns: 0 },
+            WasiPollable::TcpRead(Arc::clone(&stream)),
+        ];
+
+        let engine = Engine::new(&Config::new()).unwrap();
+        let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
+        let mut linker = CoreLinker::new(&engine);
+        add_wasi_p1_to_linker(&mut linker, |ctx| ctx).unwrap();
+        // The clock lookup sits between the two read subscriptions. Deliver
+        // a byte here so the transition doesn't depend on thread scheduling.
+        let get_ctx: GetWasiCtx<WasiHostCtx> = Arc::new(move |ctx| {
+            if !stream.is_read_ready() {
+                (&peer).write_all(b"x").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !stream.is_read_ready() {
+                    assert!(Instant::now() < deadline, "loopback byte did not arrive");
+                    std::thread::yield_now();
+                }
+            }
+            ctx
+        });
+        let fac = Arc::new(BridgeFactory::new(linker, get_ctx));
+        let resources = Arc::new(Mutex::new(ResourceTable::new(8)));
+        let mut poll = || {
+            let mut ctx = store.as_context_mut();
+            if use_async {
+                block_on(AsyncPollWaitFuture {
+                    ctx: Some(NativeAsyncHostCallContext::from_store(
+                        ctx,
+                        Arc::clone(&resources),
+                    )),
+                    fac: Arc::clone(&fac),
+                    specs: specs.to_vec(),
+                    monotonic_probe: None,
+                    io_guards: Vec::new(),
+                    timer: TimerRegistration::new(),
+                })
+                .unwrap()
+                .1
+            } else {
+                let handles = fac.handles_for(&mut ctx, &resources).unwrap();
+                handles.poll_many(&mut ctx, &fac.get_ctx, &specs).unwrap()
+            }
+        };
+        assert_eq!(poll(), [1, 2]);
+        assert_eq!(poll(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn duplicate_reads_agree_when_data_arrives_mid_scan() {
+        check_mid_scan_arrival(false);
+    }
+
+    #[test]
+    fn async_duplicate_reads_agree_when_data_arrives_mid_scan() {
+        check_mid_scan_arrival(true);
     }
 
     #[test]
