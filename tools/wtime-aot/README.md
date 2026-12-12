@@ -150,9 +150,11 @@ WTIME_AOT_TIMINGS=1 "$aot" game.wasm --backend x64 --baseline --cdylib -o game.s
 
 For eligible inputs of at least 256 KiB without an active profile, baseline
 and automatic tiering try [streaming validation](../../docs/architecture/api.md#projected-validation),
-including with `--jobs 1`. Each worker checks one instruction at a time and
-retains the instructions needed for x64 admission. For inputs up to 12 MiB,
-it also records six-byte operations and a separate array of 64-bit literals.
+including with `--jobs 1`. The decoder passes local accesses, `i32.const`
+and scalar numeric instructions directly to the type checker and compiler
+visitor. Each worker retains the instructions needed for x64 admission.
+For inputs up to 12 MiB, it also records six-byte operations and a separate
+array of 64-bit literals.
 Direct emission consumes these arrays after validation and releases them as
 each function finishes. If a conservative resource check fails, the compiler
 uses full validation for exact accounting and diagnostics.
@@ -185,9 +187,10 @@ The default shared library uses explicit checks. Both modes can fold constant
 addresses inside the declared memory minimum.
 
 With a matching profile, either a hot entry count or a hot branch count selects
-the full per-function optimizer. Hot callers can inline small, pure, frequently
-called helpers. Selection happens at build time. Execution never triggers
-recompilation.
+the full per-function optimizer. Hot callers can inline small helpers that
+read the same module's linear memory. The optimizer carries their bounds
+checks into the caller. Cross-module inlining still requires pure helpers.
+Selection happens at build time. Execution never triggers recompilation.
 
 Store targets, GC, exceptions, continuations, threads, shared memory, memory64,
 profile generation, debug info, fuel metering, size optimization, Spectre mitigations, and

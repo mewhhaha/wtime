@@ -474,6 +474,71 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### Scalar decoding and promotion of memory helpers
+
+From `ef563b9` to `0f53d4a`, the shared decoder began passing common scalar
+operands directly through type checking and x64 lowering. On the Gdev
+tutorial, eight-worker builds used **10% less compiler CPU** in both
+baseline and automatic modes. The initial libraries were byte-identical
+to the checkpoint. Wall times varied with load on the shared Linux x64
+Ryzen 7 7800X3D, so compare versions within each row.
+
+These are median in-memory builds in fresh processes with Rust 1.99.0 and
+the native ISA. There were nine alternating pairs after warmup for one
+worker and 24 for eight workers. CPU covers the whole process.
+
+| Mode | Wall (ms) | CPU (ms) | Initial ELF (bytes) |
+| --- | ---: | ---: | ---: |
+| Baseline, one worker | 344.03 → 303.25 | 299.33 → 271.76 | 14,082,712 |
+| Baseline, eight workers | 76.19 → 66.98 | 326.09 → 293.48 | 14,082,712 |
+| Automatic, eight workers | 103.79 → 98.02 | 333.84 → 300.46 | 14,267,032 |
+
+The [fresh-cache CLI command](#earlier-compiler-comparison) used `--baseline`
+and `--jobs 0` for 13 alternating pairs after warmup. File sizes held steady.
+
+| Input | Wall (ms) | CPU (ms) | Library (bytes) |
+| --- | ---: | ---: | ---: |
+| Gdev routes | 106.95 → 101.73 | 323.45 → 296.38 | 14,131,864 |
+| Gdev routes with `--guard-pages` | 66.91 → 65.80 | 302.82 → 280.23 | 12,460,776 |
+| Citadel | 14.86 → 13.45 | 43.31 → 41.42 | 1,630,872 |
+| Gdev tutorial | 67.80 → 65.00 | 313.46 → 290.22 | 14,082,712 |
+
+Two experiments explain why final machine-code emission still follows
+module admission. Keeping local lifetime plans during validation raised
+peak RSS from 82 to 116 MiB and compiler CPU by 9% in a 12-pair trial.
+Emitting independent bodies early left baseline time flat at 64.9 → 65.3 ms
+over 13 pairs. Most of the tutorial's instructions belong to functions
+that need the final global register assignment or indirect-call tables.
+Both experiments were discarded.
+
+On Gdev routes, a single 44-instruction helper accounted for 88,649 of
+107,665 function entries in a 16-batch sample including setup. The helper
+loads from linear memory. The optimizer now inlines such small helpers
+within a promotion batch and preserves their bounds checks. Cross-module
+inlining still excludes memory operations.
+
+The [route harness](../tools/wtime-aot/host/examples/auto_tier/README.md)
+ran 11 interleaved pairs with eight compiler jobs and 2,400 batches per
+process. Median guest-thread CPU over the last 1,200 batches fell from
+109.3 to 99.3 µs per batch in automatic mode. The promoted mapping grew
+from 56 to 60 KiB. Median wall time for the whole run, including startup
+and promotion, rose from 487 to 514 ms under varying load. All runs
+returned `fd144fdb3d3718e0`.
+
+In seven additional pairs the two versions shared one logical CPU and
+used one compiler worker, rotating CPUs between pairs. Automatic mode
+used 6.4–8.5% less guest CPU in every pair, with a median reduction of
+7.9%. The median change for baseline execution was +0.3%.
+
+All 20 diagnostic [Pen tutorial](../tools/wtime-aot/host/examples/auto_tier/README.md#reproduce-a-gameplay-check)
+replays matched the reference trace over 1,200 frames. Across five
+alternating pairs, median guest CPU was 314 → 311 ms, but the new build
+was slower in four pairs. In five more pairs running concurrently on the
+same four logical CPUs, guest CPU changed by −1.6% to +6.0% per pair
+(median +1.0%). A small gameplay regression remains possible. The separate
+plugin smoke run promoted 827 functions and mapped 3,870,720 bytes, up
+16 KiB from the previous run. Batch boundaries can change with scheduling.
+
 ### Streaming validation and x64 calls
 
 This comparison covers the changes from `7576887` to `ffd4f97` on a shared

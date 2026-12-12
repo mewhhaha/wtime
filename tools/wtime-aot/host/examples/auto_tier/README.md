@@ -115,9 +115,12 @@ Baseline entry points read an instance-local dispatch table. Empty slots run
 the original body and count entries. At four entries, a function signals the
 host. Every four runs the benchmark polls for a completed batch or new work.
 A signal triggers one scan for hot functions that still have empty slots.
-Grouping callers with their helpers lets the optimizer inline small pure
-functions. A threshold crossing during compilation stays pending for the
-next batch.
+Grouping callers with their helpers lets the optimizer inline small leaf
+functions. Within a batch, a helper can read the same instance's linear
+memory. Its loads and bounds checks stay on the original control paths,
+so writes and memory growth remain visible. Inlining can increase the
+size of a promotion batch. A threshold crossing during compilation stays
+pending for the next batch.
 
 A background worker compiles the selected functions from the validated module.
 Large batches can use up to four threads within the configured job count.
