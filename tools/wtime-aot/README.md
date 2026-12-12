@@ -208,6 +208,29 @@ while suspended in a synchronous host callback. The compiler CLI and Store keep
 their existing defaults. Use the fully optimized compiler for smaller images
 and predictable steady-state performance.
 
+### Short-lived x64 Store modules
+
+For an uncached module that runs once, including a Memory64 module, try
+`OptLevel::ShortRun` in `wtime-aot-host`. Measure both compilation and execution
+on your workload. The generated code can run more slowly, so the default
+`OptLevel::Speed` is usually a better fit for repeated calls.
+
+```rust
+use wtime_aot_host::{Config, Engine, Module, OptLevel};
+
+let mut config = Config::new();
+config.opt_level(OptLevel::ShortRun);
+let engine = Engine::new(&config)?;
+let module = Module::new(&engine, wasm_bytes)?;
+```
+
+This mode compiles every function up front. It keeps inlining, control-flow
+cleanup and global value numbering, and skips expensive loop and vector
+optimizations. The x64 compiler validates the entire module once when its
+feature set matches the engine's. Engines with different features, configured
+caches, profiles, custom function ordering or outlining use the regular
+pipeline, as do other architectures. The CLI and the Store ABI are unchanged.
+
 ## Supported Features by Target
 
 - **Goose standalone (`--backend rust`)**:

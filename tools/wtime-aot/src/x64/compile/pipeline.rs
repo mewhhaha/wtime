@@ -33,7 +33,9 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     mut precomputed: Option<inc_cache::PrecomputedWasmScan>,
     mode: Mode<'_>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
+    let short_run = matches!(mode, Mode::ShortRun);
     let (baseline, session, tiering) = match mode {
+        Mode::ShortRun => (false, None, None),
         Mode::Baseline => (true, None, None),
         Mode::Tiering(pass) => (true, None, Some(pass)),
         Mode::Optimizing(session) => (false, session, None),
@@ -61,6 +63,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let inc_enabled = ((opts.inc_cache_dir.is_some() && opts.cache_key_salt.is_some())
         || session.is_some())
         && !baseline
+        && !short_run
         && opts.opt
         && default_hooks
         && opts.pgo_gen_path.is_none();
@@ -1282,18 +1285,29 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                         (|| {
                             if let Some(ref eff) = effects {
                                 let ts = Instant::now();
-                                opt::optimize_func_stage2_with_pgo(
-                                    &mut ir,
-                                    &module,
-                                    eff,
-                                    opts.spectre_mitigations,
-                                    optimize_for_size,
-                                    layout.consume_fuel,
-                                    opts.effective_pgo_profile(),
-                                    bi as u32,
-                                    Some(&budget),
-                                    &mut scratch,
-                                )?;
+                                if short_run {
+                                    opt::optimize_short_run(
+                                        &mut ir,
+                                        &module,
+                                        eff,
+                                        opts.spectre_mitigations,
+                                        &budget,
+                                        &mut scratch,
+                                    )?;
+                                } else {
+                                    opt::optimize_func_stage2_with_pgo(
+                                        &mut ir,
+                                        &module,
+                                        eff,
+                                        opts.spectre_mitigations,
+                                        optimize_for_size,
+                                        layout.consume_fuel,
+                                        opts.effective_pgo_profile(),
+                                        bi as u32,
+                                        Some(&budget),
+                                        &mut scratch,
+                                    )?;
+                                }
                                 loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);
                             }
                             if opts.opt && opts.isa.has_avx2 {
