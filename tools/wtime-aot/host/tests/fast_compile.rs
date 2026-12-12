@@ -55,3 +55,43 @@ fn fast_compile_keeps_memory64_addresses_and_instance_state() {
         assert_eq!(next.call(&mut store, 0).unwrap(), 2);
     }
 }
+
+#[test]
+fn fast_compile_preserves_checks_on_sibling_paths_and_wider_accesses() {
+    for ty in ["i32", "i64"] {
+        let wasm = wat::parse_str(format!(
+            r#"(module
+            (memory {ty} 1 2)
+            (func (export "access") (param $addr i32) (param $side i32) (result i32)
+              (local $p {ty})
+              (local.set $p {address})
+              (drop (i32.load8_u (local.get $p)))
+              (if (local.get $side)
+                (then (i32.store offset=1 (local.get $p) (i32.const 77)))
+                (else (drop (i32.load offset=1 (local.get $p)))))
+              (i32.load8_u (local.get $p))))"#,
+            address = if ty == "i64" {
+                "(i64.extend_i32_u (local.get $addr))"
+            } else {
+                "(local.get $addr)"
+            }
+        ))
+        .unwrap();
+        let mut config = Config::new();
+        config.opt_level(OptLevel::FastCompile);
+        let engine = Engine::new(&config).unwrap();
+        let module = Module::new(&engine, wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let access = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "access")
+            .unwrap();
+        for side in [0, 1] {
+            assert_eq!(access.call(&mut store, (65531, side)).unwrap(), 0);
+            let err = access.call(&mut store, (65532, side)).unwrap_err();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+        }
+    }
+}

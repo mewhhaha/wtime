@@ -228,26 +228,36 @@ and predictable steady-state performance.
 
 ### Short-lived x64 Store modules
 
-For an uncached module that runs once, including a Memory64 module, try
-`OptLevel::ShortRun` in `wtime-aot-host`. Measure both compilation and execution
-on your workload. The generated code can run more slowly, so the default
-`OptLevel::Speed` is usually a better fit for repeated calls.
+For uncached x64 Store modules, including Memory64, choose an optimization
+level based on how often you expect to run the compiled code.
+
+| Mode | When to use it | Compilation work |
+| --- | --- | --- |
+| `OptLevel::Speed` (default) | Repeated calls or compute-heavy loops | Full optimization |
+| `OptLevel::ShortRun` | Short runs with meaningful guest computation | Keeps inlining, control-flow cleanup and global value numbering, skips expensive loop and vector passes |
+| `OptLevel::FastCompile` | One-off runs dominated by compilation | Compiles each function independently with SSA and register allocation, skipping whole-module optimization |
 
 ```rust
 use wtime_aot_host::{Config, Engine, Module, OptLevel};
 
 let mut config = Config::new();
-config.opt_level(OptLevel::ShortRun);
+config.opt_level(OptLevel::FastCompile);
 let engine = Engine::new(&config)?;
 let module = Module::new(&engine, wasm_bytes)?;
 ```
 
-This mode compiles every function up front. It keeps inlining, control-flow
-cleanup and global value numbering, and skips expensive loop and vector
-optimizations. The x64 compiler validates the entire module once when its
-feature set matches the engine's. Engines with different features, configured
-caches, profiles, custom function ordering or outlining use the regular
-pipeline, as do other architectures. The CLI and the Store ABI are unchanged.
+All three modes validate the entire module and compile every function up
+front. Measure `Module::new`, execution time and serialized size separately.
+`FastCompile` can produce larger images and slower guest code. The Store
+does not promote hot functions at runtime.
+
+Both short-lived modes use the regular pipeline with configured caches,
+profiles, custom function ordering or outlining, or a different engine
+feature set. Other architectures also use the regular pipeline.
+`FastCompile` additionally falls back for fuel metering, debug information,
+Spectre mitigations, custom function limits, and unsupported module features
+such as multiple memories, shared memory and GC. The CLI and Store ABI are
+unchanged.
 
 ## Supported Features by Target
 

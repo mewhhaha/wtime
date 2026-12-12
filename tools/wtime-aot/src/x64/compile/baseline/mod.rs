@@ -5,6 +5,7 @@ mod cache;
 pub(super) use cache::{Reuse, empty_cache, snapshot, snapshot_ref};
 mod emit;
 mod numeric;
+mod store;
 use super::ops::{self, Program};
 
 use super::{RodataConsts, ValidatedBacking, X64CompileOptions};
@@ -59,6 +60,7 @@ fn standard_options(opts: &X64CompileOptions) -> bool {
 struct Scratch {
     program: Program,
     lowering: OptIrScratch,
+    store: store::Scratch,
     opt: opt::Stage2Scratch,
     alloc: RegallocScratch,
 }
@@ -276,7 +278,11 @@ impl Plan {
         } else {
             // Fallback bodies still need coherent control flow and SSA,
             // but do not pay for speculative loop expansion or scheduling.
-            opt::prune_early_block_params(&mut ir, Some(budget))?;
+            if opts.target == crate::x64::module::X64Target::StoreCdylib {
+                scratch.store.prune(&mut ir, budget)?;
+            } else {
+                opt::prune_early_block_params(&mut ir, Some(budget))?;
+            }
         }
         if opts.verify {
             verify_ir(&ir, module)?;
