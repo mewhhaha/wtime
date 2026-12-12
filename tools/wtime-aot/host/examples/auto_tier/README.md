@@ -8,7 +8,7 @@ thread. It needs no profile file. It requires executable memfds and a mounted
 ## Use with Pen
 
 Use a Pen development build with tiering support (commit `6a8c5af` or later).
-From the extracted Linux x86-64 wtime-aot v0.13.0 archive, run
+From the extracted Linux x86-64 wtime-aot v0.14.0 archive, run
 
 ```sh
 export PEN_WTIME_AOT_BIN="$PWD/wtime-aot"

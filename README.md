@@ -54,6 +54,12 @@ The [cold-build measurements](docs/benchmarks.md#x64-cold-builds) cover compile
 time, compiler memory, and output size. The default optimizer generally produces
 smaller, faster code and supports incremental function reuse.
 
+Rust hosts can use [`OptLevel::FastCompile`](tools/wtime-aot/README.md#short-lived-x64-store-modules)
+for one-off uncached x64 Store modules. It cut compile and load time by
+46–50% on [two workloads](docs/benchmarks.md#fastcompile-for-x64-store-modules)
+compared with the default `Speed` mode. Images were larger and guest code
+can run more slowly.
+
 The Linux x86-64 AOT archive now includes an optional
 [online tiering library](tools/wtime-aot/host/examples/auto_tier/README.md).
 It lets Pen start with baseline code and optimize frequently called functions
@@ -116,4 +122,4 @@ tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot
 - **Using `wtime`** — [Embedding guide](docs/embedding.md) · [Native examples](examples/README.md) · [CLI, crates, & testing](docs/development.md)
 - **AOT Compiler** — [`wtime-aot` guide & threat model](tools/wtime-aot/README.md) · [x64 ABI & safety contract](docs/wtime-aot/x64-abi.md)
 - **Component Model, WASI, & SDKs** — [`wtime-run` & WASI P2/P3 host](tools/wtime-component-host/README.md) · [`wtime-bindgen` (WIT bindings)](tools/wtime-bindgen/README.md) · [`wtime-c-api` (C99 embedding SDK)](tools/wtime-c-api/README.md)
-- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.13.0`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.14.0`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

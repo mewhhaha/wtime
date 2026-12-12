@@ -2,6 +2,30 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.14.0] - 2026-12-12
+
+### Faster compilation for short-lived x64 Store modules
+
+- Rust hosts can select `OptLevel::FastCompile` for eligible uncached x64
+  modules, including Memory64 (#4). It validates the whole module and
+  selectively optimizes nested loops and small helpers. `Speed` remains
+  the default and cdylib ABI 8 is unchanged.
+- In [local benchmarks](docs/benchmarks.md#fastcompile-for-x64-store-modules),
+  FastCompile cut compile and load time by 50% on Gdev routes and 46% on
+  Goose Memory64 compared with Speed. Route execution time was unchanged
+  within measurement noise. Goose guest execution took 4% longer. Serialized
+  images grew by 6% and 25%, respectively.
+- The x64 baseline compiler now supports `--incremental` for repeated edits.
+  Linux x86-64 automatic tiering can cache and restore promoted functions.
+  Baseline libraries shrank by 3–4% on the three measured game modules.
+- The x64 optimizer reuses register coalescing data (#2) and stops SSA
+  pruning once the result converges (#3).
+
+### WASI Preview 2
+
+- Synchronous and asynchronous polls now sample duplicate socket readiness
+  subscriptions once per scan so they agree even if data arrives mid-scan.
+
 ## [0.13.0] - 2026-12-12
 
 ### Streaming validation and smaller x64 baseline builds
