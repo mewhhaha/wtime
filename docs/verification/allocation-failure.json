@@ -1,7 +1,7 @@
 {
   "passed": true,
   "source_stable": true,
-  "source_sha256": "d6de6b6262088b221a514fde3f66a327b3247fde3b856528617dff0e103e6875",
+  "source_sha256": "84ca41da3dd491021f11907ffe431da69d0bdf43315f3da772d71c8eeb2bac2f",
   "architecture": "x86_64",
   "command": [
     "target/evidence/debug/wtime-allocation-check"
