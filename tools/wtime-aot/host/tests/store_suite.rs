@@ -35,6 +35,69 @@ fn default_engine() -> Engine {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn memory_copy_uses_resolved_ranges_and_checks_bounds_before_skipping() {
+    let mut cfg = Config::new();
+    cfg.wasm_memory64(true).wasm_multi_memory(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+              (memory $a (export "a") i64 1 1)
+              (memory $b (export "b") i64 1 1)
+              (func (export "aa") (param i64 i64 i64)
+                (memory.copy $a $a (local.get 0) (local.get 1) (local.get 2)))
+              (func (export "bb") (param i64 i64 i64)
+                (memory.copy $b $b (local.get 0) (local.get 1) (local.get 2)))
+              (func (export "ab") (param i64 i64 i64)
+                (memory.copy $b $a (local.get 0) (local.get 1) (local.get 2))))"#,
+        ),
+    )
+    .unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let initial: [u8; 128] = std::array::from_fn(|i| i as u8);
+    let mut actual = [0; 128];
+    for (name, memory) in [("aa", "a"), ("bb", "b")] {
+        let copy = instance
+            .get_typed_func::<(i64, i64, i64), ()>(&mut store, name)
+            .unwrap();
+        let mem = instance.get_memory(&mut store, memory).unwrap();
+        for (dst, src, len) in [(0, 7, 65), (7, 0, 65), (32, 0, 32), (65, 0, 63), (4, 4, 60)] {
+            mem.write(&mut store, 0, &initial).unwrap();
+            let mut expected = initial;
+            expected.copy_within(src..src + len, dst);
+            copy.call(&mut store, (dst as i64, src as i64, len as i64))
+                .unwrap();
+            mem.read(&store, 0, &mut actual).unwrap();
+            assert_eq!(actual, expected, "{name} {dst} <- {src} ({len})");
+        }
+        copy.call(&mut store, (65536, 65536, 0)).unwrap();
+        for args in [
+            (65536, 65536, 1),
+            (65537, 65537, 0),
+            (0, 65535, 2),
+            (-1, 0, 1),
+        ] {
+            let err = copy.call(&mut store, args).unwrap_err();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+        }
+    }
+    // Equal offsets in different memories still require a copy.
+    let b = instance.get_memory(&mut store, "b").unwrap();
+    b.write(&mut store, 0, &[0; 128]).unwrap();
+    let copy = instance
+        .get_typed_func::<(i64, i64, i64), ()>(&mut store, "ab")
+        .unwrap();
+    copy.call(&mut store, (0, 0, 128)).unwrap();
+    b.read(&store, 0, &mut actual).unwrap();
+    assert_eq!(actual, initial);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn precompile_layout_preserves_function_identity_and_calls() {
     let engine = default_engine();
     let wasm = parse_wat(

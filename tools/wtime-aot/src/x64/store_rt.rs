@@ -2015,11 +2015,35 @@ fn emit_store_extra_mem_grow(has_avx512: bool) -> Result<Asm, String> {
     Ok(a)
 }
 
+// Rdi and Rsi are resolved destination and source addresses. The caller
+// checked both ranges and handled a zero length. Keep disjoint copies on
+// forward REP MOVSB even when the destination follows the source.
+fn emit_store_copy_bytes(a: &mut Asm) {
+    let lbl_bwd = a.new_label();
+    let lbl_done = a.new_label();
+    a.mov_rr(true, Gp::Rcx, Gp::Rdx);
+    // Unsigned dst - src < len means the destination starts inside the
+    // source. A lower address wraps to a large distance.
+    a.mov_rr(true, Gp::Rax, Gp::Rdi);
+    a.sub_rr(true, Gp::Rax, Gp::Rsi);
+    a.jcc(Cond::E, lbl_done);
+    a.cmp_rr(true, Gp::Rax, Gp::Rcx);
+    a.jcc(Cond::B, lbl_bwd);
+    a.rep_movsb();
+    a.jmp(lbl_done);
+    a.bind(lbl_bwd);
+    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -1));
+    a.lea(true, Gp::Rsi, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -1));
+    a.std_dir();
+    a.rep_movsb();
+    a.cld();
+    a.bind(lbl_done);
+}
+
 /// `HELPER_MEM_COPY`: `Rdi = dst, Rsi = src, Rdx = len` on memory 0 -> `R11d = 0 | TRAP_OOB`.
 fn emit_store_mem_copy(memory64: bool, spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(160);
     let lbl_oob = a.new_label();
-    let lbl_bwd = a.new_label();
     let lbl_done = a.new_label();
     if !memory64 {
         a.mov_rr(false, Gp::Rdi, Gp::Rdi);
@@ -2049,17 +2073,7 @@ fn emit_store_mem_copy(memory64: bool, spectre: bool) -> Result<Asm, String> {
     a.jcc(Cond::E, lbl_done);
     a.add_rr(true, Gp::Rdi, Gp::R14);
     a.add_rr(true, Gp::Rsi, Gp::R14);
-    a.mov_rr(true, Gp::Rcx, Gp::Rdx);
-    a.cmp_rr(true, Gp::Rdi, Gp::Rsi);
-    a.jcc(Cond::A, lbl_bwd);
-    a.rep_movsb();
-    a.jmp(lbl_done);
-    a.bind(lbl_bwd);
-    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -1));
-    a.lea(true, Gp::Rsi, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -1));
-    a.std_dir();
-    a.rep_movsb();
-    a.cld();
+    emit_store_copy_bytes(&mut a);
     a.bind(lbl_done);
     a.xor_rr(false, Gp::R11, Gp::R11);
     a.ret();
@@ -2113,7 +2127,6 @@ fn emit_store_mem_fill(memory64: bool, spectre: bool) -> Result<Asm, String> {
 fn emit_store_extra_mem_copy(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(200);
     let lbl_oob = a.new_label();
-    let lbl_bwd = a.new_label();
     let lbl_done = a.new_label();
     a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_STORE_MEM_DESCS));
     a.mov_rr(false, Gp::Rcx, Gp::Rcx);
@@ -2137,17 +2150,7 @@ fn emit_store_extra_mem_copy(spectre: bool) -> Result<Asm, String> {
     a.jcc(Cond::E, lbl_done);
     a.add_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 0));
     a.add_rm(true, Gp::Rsi, Mem::base_disp(Gp::R10, 0));
-    a.mov_rr(true, Gp::Rcx, Gp::Rdx);
-    a.cmp_rr(true, Gp::Rdi, Gp::Rsi);
-    a.jcc(Cond::A, lbl_bwd);
-    a.rep_movsb();
-    a.jmp(lbl_done);
-    a.bind(lbl_bwd);
-    a.lea(true, Gp::Rdi, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -1));
-    a.lea(true, Gp::Rsi, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -1));
-    a.std_dir();
-    a.rep_movsb();
-    a.cld();
+    emit_store_copy_bytes(&mut a);
     a.bind(lbl_done);
     a.xor_rr(false, Gp::R11, Gp::R11);
     a.ret();
