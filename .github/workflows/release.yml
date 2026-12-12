@@ -57,6 +57,21 @@ jobs:
           else
             strip --strip-unneeded tools/wtime-c-api/target/release/libwtime_c_api.so
           fi
+      - name: Build and verify the optional Linux x64 tier compiler
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          host=tools/wtime-aot/host
+          cargo test --locked --manifest-path "$host/Cargo.toml" --example auto_tier
+          cargo build --release --locked --manifest-path "$host/Cargo.toml" --example wtime_tier
+          plugin="$host/target/release/examples/libwtime_tier.so"
+          strip --strip-unneeded "$plugin"
+          python3 -B - "$plugin" <<'PY'
+          import ctypes, sys
+          plugin = ctypes.CDLL(sys.argv[1])
+          for entry in ("compile", "module_drop", "attach", "poll", "session_drop"):
+              getattr(plugin, f"wtime_tier_{entry}_v1")
+          PY
       - name: Smoke test built binaries
         run: |
           set -euo pipefail
@@ -121,7 +136,15 @@ jobs:
 
           mkdir -p "stage/wtime-aot"
           cp tools/wtime-aot/target/release/wtime-aot LICENSE-MIT LICENSE-APACHE tools/wtime-aot/README.md "stage/wtime-aot/"
-          tar -C "stage/wtime-aot" -czf "dist/wtime-aot-${TAG}-${TARGET}.tar.gz" wtime-aot LICENSE-MIT LICENSE-APACHE README.md
+          aot_files=(wtime-aot LICENSE-MIT LICENSE-APACHE README.md)
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            cp tools/wtime-aot/host/target/release/examples/libwtime_tier.so stage/wtime-aot/
+            guide=host/examples/auto_tier
+            mkdir -p "stage/wtime-aot/$guide"
+            cp "tools/wtime-aot/$guide/README.md" "tools/wtime-aot/$guide/check_pen.sh" "stage/wtime-aot/$guide/"
+            aot_files+=(libwtime_tier.so "$guide/README.md" "$guide/check_pen.sh")
+          fi
+          tar -C "stage/wtime-aot" -czf "dist/wtime-aot-${TAG}-${TARGET}.tar.gz" "${aot_files[@]}"
 
           mkdir -p "stage/wtime-run"
           cp tools/wtime-component-host/target/release/wtime-run LICENSE-MIT LICENSE-APACHE tools/wtime-component-host/README.md "stage/wtime-run/"

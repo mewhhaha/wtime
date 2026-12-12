@@ -2,6 +2,21 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.11.0] - 2026-12-12
+
+### Optional online tiering for Linux x86-64
+
+- The Linux x86-64 AOT archive includes `libwtime_tier.so`. Compatible
+  Pen builds can install optimized code while a game is paused in a host
+  callback. Existing guest frames keep running their original code.
+  See the [integration guide](tools/wtime-aot/host/examples/auto_tier/README.md).
+- Large promotion batches use up to four compiler threads. Reusing local
+  stack slots reduced the measured Gdev baseline image by 660 KiB.
+- Fully optimized builds remain the default. Tiering reduces cold startup
+  cost and uses more guest CPU and code space on the tested tutorial.
+  The public cdylib ABI stays at version 8.
+- Fixed portable AOT host builds and platform selection for native tests.
+
 ## [0.10.0] - 2026-12-12
 
 ### Faster x86-64 cold builds

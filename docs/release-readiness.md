@@ -1,4 +1,4 @@
-# Release readiness (`v0.10.0`)
+# Release readiness (`v0.11.0`)
 
 The release decision is verified by `python3 -B tools/checks/release_audit.py`.
 It joins the frozen proposal/source lock ([spec-lock.json](architecture/spec-lock.json)),
@@ -12,7 +12,7 @@ built executables, and documentation hashes, no semantic ledger owner remains
 pending, and no excluded or unspecified behavior is claimed as supported. Any
 missing, stale, unsupported, empty, or hash-mismatched item exits nonzero.
 
-## `v0.10.0` Target Scope
+## `v0.11.0` Target Scope
 
 - **Supported target**: `x86_64-unknown-linux-gnu` (`rustc 1.99.0`).
 - **CI & release binaries**: Native `ubuntu-24.04` (`x86_64-unknown-linux-gnu`)
@@ -40,8 +40,12 @@ missing, stale, unsupported, empty, or hash-mismatched item exits nonzero.
   SDK across all 4 targets, plus `SHA256SUMS.txt` and generated Homebrew formula
   `wtime.rb`), verifying reported `--version` tag parity before archiving, and
   publishes native multi-arch (`linux/amd64` + `linux/arm64`)
-  `ghcr.io/<owner>/wtime-run` container images. Local `v0.10.0`
+  `ghcr.io/<owner>/wtime-run` container images. Local `v0.11.0`
   release-manifest evidence remains scoped to `x86_64-unknown-linux-gnu`.
+- The Linux x86-64 wtime-aot archive includes the optional
+  `libwtime_tier.so` compiler plugin and its Pen integration guide.
+  Its callback tests run on Linux x86-64. The core runtime and the
+  other platforms keep their existing execution modes.
 - **Excluded scope**: JS/browser embedding APIs (`content-security-policy`,
   `ecmascript_module_integration`, `javascript_bigint_to_webassembly_i64_integration`,
   `js-promise-integration`, `js-string-builtins`), custom-descriptor JS

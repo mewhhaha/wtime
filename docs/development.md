@@ -94,11 +94,11 @@ WTIME_AOT_REQUIRE_NATIVE_TESTS=1 cargo test --locked --manifest-path tools/wtime
 
 ## Release Scope & Further Reading
 
-- **Supported targets & release binaries**: Local strict release-manifest evidence is scoped to `x86_64-unknown-linux-gnu`, while native CI and release archives cover Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows x86-64 — see [Release readiness (`v0.10.0`)](release-readiness.md).
+- **Supported targets & release binaries**: Local strict release-manifest evidence is scoped to `x86_64-unknown-linux-gnu`, while native CI and release archives cover Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows x86-64 — see [Release readiness (`v0.11.0`)](release-readiness.md).
 - **Spec scope**: WebAssembly Core 3.0 plus active Phase 3–5 proposals listed in [architecture/scope.md](architecture/scope.md). Browser/JS embedding APIs are excluded.
 - **Additional docs**:
   - [Embedding guide](embedding.md) and [native examples](../examples/README.md)
   - [Embedding & ownership contract](architecture/api.md)
   - [Semantic invariants](architecture/hard_task_contracts.md) and [dependency policy](architecture/dependencies.md)
-  - [Release readiness (`v0.10.0`)](release-readiness.md) and [release manifest](architecture/release-manifest.json)
+  - [Release readiness (`v0.11.0`)](release-readiness.md) and [release manifest](architecture/release-manifest.json)
   - [`wtime-aot` x64 ABI contract](wtime-aot/x64-abi.md)

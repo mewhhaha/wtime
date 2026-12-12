@@ -7,9 +7,18 @@ thread. It needs no profile file. It requires executable memfds and a mounted
 
 ## Use with Pen
 
-Build the optional native compiler library from the Wtime repository root.
-Use a Pen development build with support for `PEN_WTIME_AOT_TIER_LIB`. The
-ordinary compiler path requires wtime-aot v0.10.0 for modules that cannot tier.
+Use a Pen development build with tiering support (commit `6a8c5af` or later).
+From the extracted Linux x86-64 wtime-aot v0.11.0 archive, run
+
+```sh
+export PEN_WTIME_AOT_BIN="$PWD/wtime-aot"
+export PEN_WTIME_AOT_TIER_LIB="$PWD/libwtime_tier.so"
+export PEN_WTIME_AOT_TIER_TRACE=1
+```
+
+Then run Pen from the game checkout. Keep the regular compiler available
+for modules that cannot tier. To build the plugin from source instead,
+run these commands at the Wtime repository root.
 
 ```sh
 cargo build --locked --release --manifest-path tools/wtime-aot/host/Cargo.toml --example wtime_tier
