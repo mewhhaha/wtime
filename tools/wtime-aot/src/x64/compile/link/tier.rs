@@ -7,7 +7,7 @@ pub(in crate::x64::compile) struct TierTargets {
     pub(super) call: u64,
     pub(super) ro_distance: u64,
     pub(super) functions: Vec<u64>,
-    pub(super) helpers: Vec<u64>,
+    pub(in crate::x64::compile) helpers: Vec<u64>,
 }
 
 struct Body {

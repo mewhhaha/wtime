@@ -818,6 +818,14 @@ fn baseline_preserves_validation_errors_and_mixed_tier_output_across_worker_coun
         0x02, 0x40, 0x20, 0, 0x0e, 1, 0, 0, 0xb, // br_table inside a block
     ]);
     assert_eq!(compile(&valid, 1).unwrap(), compile(&valid, 3).unwrap());
+    // A nonstandard IR limit selects the full validation path. The limit
+    // is still well above this fixture's size and cannot affect output.
+    let mut full = X64CompileOptions::default();
+    full.fn_limits.max_blocks_per_fn -= 1;
+    assert_eq!(
+        compile_wasm_to_x64_so(&valid, &Default::default()).unwrap(),
+        compile_wasm_to_x64_so(&valid, &full).unwrap()
+    );
     // An invalid local index in the last function must never reach codegen.
     let invalid = build(&[0x20, 1]);
     let expected = compile_wasm_to_x64_so(&invalid, &Default::default()).unwrap_err();
@@ -827,4 +835,67 @@ fn baseline_preserves_validation_errors_and_mixed_tier_output_across_worker_coun
             expected.to_string()
         );
     }
+}
+
+#[test]
+fn baseline_incremental_matches_clean_after_edits_and_missing_code() {
+    use crate::x64::{
+        compile_wasm_to_x64_baseline, compile_wasm_to_x64_so_with_pending_save, inc_cache,
+        wait_pending_inc_cache_save,
+    };
+    let root = crate::build::create_fresh_test_root("wtime-x64-baseline-edit");
+    let opts = X64CompileOptions {
+        jobs: 2,
+        inc_cache_dir: Some(root.0.clone()),
+        cache_key_salt: Some([5; 32]),
+        ..Default::default()
+    };
+    let module = |imm: u8| {
+        wasm_module(&[
+            section(0, &vec![0; 256 * 1024]),
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&[0, 0, 0]),
+            export_sec(&[("run", 0, 2)]),
+            code_sec(&[
+                enc_body(&[], &[0x20, 0, 0x41, imm, 0x6a]),
+                enc_body(&[], &[0x20, 0, 0x10, 0]),
+                enc_body(&[], &[0x20, 0, 0x10, 1]),
+            ]),
+        ])
+    };
+    let build = |wasm: &[u8]| {
+        let (_, scan) = inc_cache::scan_wasm_for_x64_build(wasm, 2).unwrap();
+        let (image, pending) =
+            compile_wasm_to_x64_so_with_pending_save(wasm, &opts, Some(scan), true)?;
+        if let Some(pending) = pending {
+            wait_pending_inc_cache_save(pending, None);
+        }
+        Ok::<_, X64CompileError>(image)
+    };
+    let first = build(&module(2)).unwrap();
+    let edited = module(3);
+    let second = build(&edited).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        second,
+        compile_wasm_to_x64_baseline(&edited, &opts).unwrap()
+    );
+    let files = |extension: &str| {
+        std::fs::read_dir(root.0.join("x64-inc"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|x| x == extension))
+            .unwrap()
+    };
+    assert!(files("delta").is_file());
+    std::fs::remove_file(files("bin")).unwrap();
+    assert_eq!(build(&edited).unwrap(), second);
+    // Changed bodies must be validated even when their signatures are unchanged.
+    let mut invalid = module(4);
+    let i = invalid
+        .windows(5)
+        .position(|s| s == [0x20, 0, 0x41, 4, 0x6a])
+        .unwrap();
+    invalid[i + 1] = 1;
+    assert!(build(&invalid).is_err());
 }

@@ -48,6 +48,7 @@ const BIAS: i32 = 128;
 
 #[derive(Clone, Copy)]
 struct Local {
+    base: Gp,
     disp: i32,
     wide: bool,
     vector: bool,
@@ -67,6 +68,16 @@ struct Local {
 }
 
 impl Local {
+    fn width(&self) -> i32 {
+        if self.vector {
+            16
+        } else if self.wide {
+            8
+        } else {
+            4
+        }
+    }
+
     fn frame_word(&self) -> bool {
         !self.wide && !self.vector && self.reg.is_none() && self.constant.is_none()
     }
@@ -76,7 +87,7 @@ impl Local {
     }
 
     fn addr(&self) -> Mem {
-        Mem::base_disp(Rbp, self.disp)
+        Mem::base_disp(self.base, self.disp)
     }
 
     fn load(&self, a: &mut Asm, reg: Gp, wide: bool) {
@@ -111,6 +122,7 @@ fn local_plan(
                 4
             };
             Local {
+                base: Rbp,
                 disp: BIAS - bytes,
                 wide,
                 vector,
@@ -216,6 +228,10 @@ fn local_plan(
             let l = &mut plan[i];
             l.recycled &= l.read && l.def_depth != u32::MAX;
             if l.recycled {
+                // A single dominating write and no loop-carried read give
+                // the same bounded interval for a register as for a slot.
+                // Calls clobber the temporary register bank.
+                l.temporary |= !l.across_call;
                 if let Some(slot) = ends.iter().position(|&end| end <= l.last_write) {
                     ends[slot] = l.last + 1;
                     used = used.max(slot + 1);
@@ -228,18 +244,9 @@ fn local_plan(
         next -= 4 * used as i32;
         let locals = &mut plan[params.len()..];
         let mut offsets = [0i32; 16];
-        let width = |l: &Local| {
-            if l.vector {
-                16
-            } else if l.wide {
-                8
-            } else {
-                4
-            }
-        };
         let bucket = |l: &Local| usize::from(l.accesses.min(15));
         for l in locals.iter().filter(|l| !l.recycled) {
-            offsets[bucket(l)] += width(l);
+            offsets[bucket(l)] += l.width();
         }
         for pos in offsets.iter_mut().rev() {
             let end = next - *pos;
@@ -249,7 +256,7 @@ fn local_plan(
         bytes = BIAS - next;
         for l in locals.iter_mut().filter(|l| !l.recycled) {
             let pos = &mut offsets[bucket(l)];
-            *pos -= width(l);
+            *pos -= l.width();
             l.disp = *pos;
         }
     }
@@ -316,6 +323,32 @@ impl OperandSlots {
     }
 }
 
+// The second frame base sits between locals and operand slots. Rotate
+// the next 128 bytes of popular locals to the bottom of the local area,
+// leaving parameters and shared slots in place. Boundaries are always
+// whole slots, including unaligned v128 locals. Frame size stays fixed.
+fn split_frame(locals: &mut [Local], bottom: i32) {
+    let mut high = bottom;
+    let mut low = i32::MAX;
+    for l in locals.iter().filter(|l| !l.recycled && l.disp < -128) {
+        high = high.max(l.disp + l.width());
+        if l.disp >= -256 {
+            low = low.min(l.disp);
+        }
+    }
+    if low >= high {
+        return;
+    }
+    for l in locals.iter_mut().filter(|l| !l.recycled) {
+        if l.disp < low {
+            l.disp += high - low;
+        } else if l.disp < high {
+            l.disp -= low;
+            l.base = Rbx;
+        }
+    }
+}
+
 fn slot(i: usize) -> Mem {
     Mem::base_disp(Rbp, BIAS - 8 * (i as i32 + 1))
 }
@@ -339,7 +372,7 @@ pub(super) fn compile(
     {
         return Ok(None);
     }
-    let mut a = Asm::with_capacity(ops.len().saturating_mul(9).min(1 << 20));
+    let mut a = Asm::with_capacity(ops.len().saturating_mul(5).clamp(128, 1 << 20));
     layout.emit_tier_entry(&mut a, fi - m.imports.len());
     let early = a.new_label();
     let done = a.new_label();
@@ -358,7 +391,7 @@ pub(super) fn compile(
 
     // Nested calls can overwrite the context field. Save our caller's
     // return pointer in a private slot between locals and stack operands.
-    let (local_plan, saved, leaf_loop) = local_plan(&sig.params, &body.locals, ops, budget)?;
+    let (mut local_plan, saved, leaf_loop) = local_plan(&sig.params, &body.locals, ops, budget)?;
     let spills = layout_rets_stack_bytes(sig.results.iter().copied().map(Ty::from_val))? > 0;
     // Beyond 32 words the operands no longer fit disp8 relative to RBP.
     // Use callee-saved RBX as a second base and restore it on every exit.
@@ -395,10 +428,12 @@ pub(super) fn compile(
     }
     let operands = if separate {
         a.mov_mr(true, slot(saved_rbx), Rbx);
-        a.lea(true, Rbx, Mem::base_disp(Rbp, -(locals as i32) * 8));
+        let bottom = BIAS - (saved as i32) * 8;
+        split_frame(&mut local_plan[sig.params.len()..], bottom);
+        a.lea(true, Rbx, Mem::base_disp(Rbp, bottom));
         OperandSlots {
             base: Rbx,
-            bias: BIAS,
+            bias: -((locals - saved) as i32) * 8,
         }
     } else {
         OperandSlots {
@@ -441,7 +476,7 @@ pub(super) fn compile(
         comparison: None,
     };
     e.incoming(&sig.params)?;
-    // A temporary starts with a write in one straight-line region.
+    // Temporary locals start with a write that dominates their reads.
     // Other single writes must dominate every read to skip initialization.
     let needs_zero = e.local_plan[sig.params.len()..]
         .iter()
@@ -714,6 +749,20 @@ impl Emitter<'_> {
         }
     }
 
+    /// Comparisons leave their input intact. Both a register local and
+    /// the accumulator are already in suitable registers.
+    pub(super) fn compare_lhs(&mut self, wide: bool) -> Gp {
+        if let Some(&Top::Local(i)) = self.pending.last()
+            && let Some(src) = self.local_plan[i].reg
+        {
+            self.pending.pop();
+            self.height -= 1;
+            return src;
+        }
+        self.pop_alu(wide);
+        Rax
+    }
+
     /// Borrow a register local directly for a read-only right operand.
     pub(super) fn pop_rhs(&mut self, wide: bool) -> Gp {
         if let Some(&Top::Local(i)) = self.pending.last()
@@ -915,7 +964,7 @@ impl Emitter<'_> {
             }
             let from = &self.local_plan[get.arg as usize];
             let to = &self.local_plan[set.arg as usize];
-            if from.disp != src.disp - 4 * count
+            if from.base != src.base || to.base != dst.base || from.disp != src.disp - 4 * count
                 || to.disp != dst.disp - 4 * count
                 || !from.frame_word()
                 || !to.frame_word()
@@ -934,14 +983,14 @@ impl Emitter<'_> {
             2 | 3 => 2,
             _ => return false,
         };
-        if src.disp.abs_diff(dst.disp) < count * 4 {
+        if src.base == dst.base && src.disp.abs_diff(dst.disp) < count * 4 {
             return false;
         }
         self.pending.pop();
         self.height -= 1;
         self.flush();
         // The frame grows down, so the final word is at the lowest address.
-        let base = |l: Local| Mem::base_disp(Rbp, l.disp - 4 * (count as i32 - 1));
+        let base = |l: Local| Mem::base_disp(l.base, l.disp - 4 * (count as i32 - 1));
         if count == 4 {
             self.a.movdqu_xm(Xmm0, base(src));
             self.a.movdqu_mx(base(dst), Xmm0);
@@ -1162,6 +1211,7 @@ impl Emitter<'_> {
                             true
                         }
                         Some(Top::Local(src)) if self.local_plan[src].immutable_home(pc) => {
+                            self.local_plan[i].base = self.local_plan[src].base;
                             self.local_plan[i].disp = self.local_plan[src].disp;
                             true
                         }

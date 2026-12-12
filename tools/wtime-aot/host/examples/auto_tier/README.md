@@ -37,7 +37,7 @@ The plugin validates and compiles the adapted module in the Pen process.
 It returns a sealed anonymous ELF file. Pen loads its normal ABI 8 symbols
 and checks imports. Each instance gets a separate session. The plugin
 retains the original plan until the module unloads. This path recompiles
-on each new module load and does not populate Pen's disk cache. It uses
+the counting baseline on each load and does not populate Pen's disk cache. It uses
 a cooperative initial compile deadline. Use the regular compiler process
 when a hard build timeout or a persistent cache is important.
 
@@ -49,6 +49,30 @@ Only a clean admission rejection selects the regular compiler. A failed
 promotion stops further attempts for that instance and leaves the existing
 code callable. The host joins remaining compilation before unloading code,
 so closing a game can wait for an outstanding batch.
+
+### Reuse previously hot functions
+
+With the plugin or runner built from this checkout, set a private cache
+directory before launching the process. This option is off by default.
+
+```sh
+export WTIME_AOT_TIER_CACHE="$HOME/.cache/wtime/tier"
+export WTIME_AOT_TIMINGS=1  # optional, reports restored function counts
+```
+
+The first poll starts a worker that checks for optimized bodies from a
+previous run of the same Wasm bytes, compiler build, CPU features and ABI
+layout. The worker links these bodies against the new instance. The guest
+thread installs them as a batch at a later poll. Counters stay active during
+the lookup. New hot functions can still trigger further batches. A miss or
+damaged file leaves ordinary counter-based promotion active.
+
+The cache holds native code and relocation data. Only use a trusted directory
+that other users and guests cannot write. Guest memory, addresses and globals
+are never saved. A cold run pays for hashing and writing the cache. A warm
+run may map functions that the current workload never calls. Concurrent
+writers can replace each other's profiles. Unset `WTIME_AOT_TIER_CACHE` to
+disable reuse, or remove the directory between runs to reset the profile.
 
 ### Reproduce a gameplay check
 
@@ -103,7 +127,9 @@ packet transport. It excludes rendering, frame scheduling and host callbacks.
   promotions. Zero means no switch. `ready_ns` is wall time from the start
   through the first switch. `batches` and `hot` count installed batches and
   functions. `compile_ns` and `load_ns` sum the worker's compilation and
-  mapping times for those batches. `bytes` is the original ELF size and
+  mapping times for those batches. With caching, `compile_ns` includes
+  restoration or cache writes for successful batches. An unsuccessful
+  initial lookup contributes to elapsed time only. `bytes` is the original ELF size and
   `patch_bytes` is the page-rounded length of all installed mappings.
 - `tail_cpu_ns` is average foreground thread CPU time per run over the last
   half. Only interpret it as promoted throughput if the final switch happened

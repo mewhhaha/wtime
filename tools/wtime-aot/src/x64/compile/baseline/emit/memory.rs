@@ -16,23 +16,33 @@ fn access_size(op: u16) -> u64 {
     }
 }
 
-// A sequence of field reads can share one range check. Only look through
-// local assignments and drops: no externally visible effects, control flow,
-// other traps or writes to the address local may be crossed. A failing
-// read still produces the same memory trap. Limit work per check.
+// A later field read may extend a check across pure operations and
+// other scalar loads (all fail with the same OOB trap). Stop at stores,
+// changes to the address local, control flow and any other possible trap.
+// The original 32 consecutive field reads fit this bounded window.
 fn load_end(mut end: i32, base: usize, rest: &[Op]) -> i32 {
-    for [consume, get, load] in rest.as_chunks::<3>().0.iter().take(32) {
-        if !(consume.opcode == 0x1a || (consume.opcode == 0x21 && consume.arg as usize != base))
-            || get.opcode != 0x20
-            || get.arg as usize != base
-            || !matches!(load.opcode, 0x28..=0x35)
-        {
-            break;
+    let mut address = false;
+    for op in rest.iter().take(96) {
+        match op.opcode {
+            0x28..=0x35 if address => {
+                let Ok(next) = i32::try_from(u64::from(op.arg) + access_size(op.opcode)) else {
+                    break;
+                };
+                end = end.max(next);
+            }
+            0x21 | 0x22 if op.arg as usize == base => break,
+            0x1a..=0x1c
+            | 0x20..=0x23
+            | 0x28..=0x35
+            | 0x41..=0x6c
+            | 0x71..=0x7e
+            | 0x83..=0xa7
+            | 0xac
+            | 0xad
+            | 0xb2..=0xc4 => {}
+            _ => break,
         }
-        let Ok(next) = i32::try_from(u64::from(load.arg) + access_size(load.opcode)) else {
-            break;
-        };
-        end = end.max(next);
+        address = op.opcode == 0x20 && op.arg as usize == base;
     }
     end
 }

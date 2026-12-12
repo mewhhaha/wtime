@@ -62,7 +62,7 @@ unsafe extern "C" fn wtime_tier_compile_v1(
         let Ok((_, isa)) = resolve_x64_isa(cpu) else {
             return -1;
         };
-        let (image, plan) = match TieringPlan::start_before(bytes, isa, 8, deadline) {
+        let (image, mut plan) = match TieringPlan::start_before(bytes, isa, 8, deadline) {
             Ok(pair) => pair,
             Err(X64CompileError::AdmissionRejected(_)) => return -2,
             Err(err) => {
@@ -70,6 +70,11 @@ unsafe extern "C" fn wtime_tier_compile_v1(
                 return -1;
             }
         };
+        if let Some(dir) = std::env::var_os("WTIME_AOT_TIER_CACHE")
+            && let Err(err) = plan.enable_cache(std::path::Path::new(&dir))
+        {
+            eprintln!("wtime tier cache disabled ({err})");
+        }
         let Ok(image) = image_file(&image) else {
             return -1;
         };

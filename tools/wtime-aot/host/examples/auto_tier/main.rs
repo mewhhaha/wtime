@@ -167,6 +167,123 @@ mod tests {
         assert_eq!(guest.invoke(b"run", u32::MAX as u64).unwrap_err(), trap);
     }
 
+    #[test]
+    fn cached_tiers_relocate_and_keep_instance_state_private() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wtime-tier-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let guest = |n: i32| {
+            let wasm = wat::parse_str(format!(
+                r#"(module
+                (memory 1)
+                (global $n (mut i32) (i32.const {n}))
+                (func $inc (result i32)
+                    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+                    (global.get $n))
+                (func (export "run") (param i32) (result i32)
+                    (i32.store (local.get 0) (call $inc))
+                    (i32.load (local.get 0))))"#
+            ))
+            .unwrap();
+            Guest::with_cache(wasm.into(), "auto", 1, Some(&tmp)).unwrap()
+        };
+        let mut first = guest(1);
+        for n in 2..6 {
+            assert_eq!(first.invoke(b"run", 0).unwrap(), n);
+        }
+        assert_eq!(wait_for_batch(&mut first).hot, 2);
+        // Keep both mappings alive, then publish before the first guest call.
+        let mut warm = guest(1);
+        assert_eq!(wait_for_batch(&mut warm).hot, 2);
+        assert_eq!(warm.invoke(b"run", 0).unwrap(), 2);
+        assert!(warm.counts().iter().all(|&n| n == 0));
+        assert_eq!(first.invoke(b"run", 0).unwrap(), 6);
+        assert_eq!(
+            warm.invoke(b"run", 65535).unwrap_err(),
+            first.invoke(b"run", 65535).unwrap_err()
+        );
+        // A torn file must leave the counter-driven path operational.
+        let file = std::fs::read_dir(tmp.join("x64-inc"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.extension().is_some_and(|s| s == "bin"))
+            .unwrap();
+        std::fs::write(file, b"truncated").unwrap();
+        let mut recovered = guest(1);
+        for n in 2..6 {
+            assert_eq!(recovered.invoke(b"run", 0).unwrap(), n);
+        }
+        assert_eq!(wait_for_batch(&mut recovered).hot, 2);
+        let mut changed = guest(10);
+        for n in 11..15 {
+            assert_eq!(changed.invoke(b"run", 0).unwrap(), n);
+        }
+        assert_eq!(wait_for_batch(&mut changed).hot, 2);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn large_frame_keeps_mixed_width_locals_across_calls() {
+        let mut wat = String::from(
+            r#"(module (func $call)
+            (func (export "run") (param i32) (result i32)"#,
+        );
+        wat.push_str(&"(local i32 i64)".repeat(80));
+        for n in 1..=160 {
+            let value = format!("(i32.mul (local.get 0) (i32.const {n}))");
+            let value = if n % 2 == 0 {
+                format!("(i64.extend_i32_u {value})")
+            } else {
+                value
+            };
+            wat.push_str(&format!("(local.set {n} {value})"));
+        }
+        wat.push_str("(call $call) (i32.const 0)");
+        for n in 1..=160 {
+            wat.push_str(&format!("(local.get {n})"));
+            if n % 2 == 0 {
+                wat.push_str(" i32.wrap_i64");
+            }
+            wat.push_str(" i32.add ");
+        }
+        wat.push_str("))");
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut g = Guest::new(wasm.into(), "baseline", 1).unwrap();
+        for n in [1, 23, 0, 257] {
+            assert_eq!(g.invoke(b"run", n).unwrap(), n * 160 * 161 / 2);
+        }
+    }
+
+    #[test]
+    fn widened_load_checks_respect_traps_and_address_changes() {
+        let wasm = wat::parse_str(
+            r#"(module (memory 1)
+            (func (export "run") (param i32) (result i32)
+                (drop (i32.load (local.get 0)))
+                (i32.store (i32.const 0) (i32.const 42))
+                (i32.load offset=4 (local.get 0)))
+            (func (export "divide") (param i32) (result i32)
+                (drop (i32.load (local.get 0)))
+                (drop (i32.div_s (i32.const 4) (i32.const 0)))
+                (i32.load offset=4 (local.get 0)))
+            (func (export "change") (param i32) (result i32)
+                (drop (i32.load (local.get 0)))
+                (local.set 0 (i32.const 0))
+                (i32.load offset=4 (local.get 0))))"#,
+        )
+        .unwrap();
+        let mut g = Guest::new(wasm.into(), "baseline", 1).unwrap();
+        let trap = g.invoke(b"run", 65532).unwrap_err();
+        assert_eq!(g.memory().unwrap()[0], 42);
+        assert_ne!(g.invoke(b"divide", 65532).unwrap_err(), trap);
+        assert_eq!(g.invoke(b"change", 65532).unwrap(), 0);
+    }
+
     fn wait_for_batch(guest: &mut Guest) -> super::native::Promotion {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {

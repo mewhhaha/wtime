@@ -51,7 +51,7 @@ static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MAX_WASM_BYTES_C_RUST: usize = 256 << 20;
 
-const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub(crate) const SPECTRE_RUST_ERROR: &str = "--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c";
 
@@ -96,6 +96,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
     let mut target = crate::codegen::Target::GooseBin;
     let mut backend = Backend::Rust;
     let mut baseline = false;
+    let mut incremental = false;
     let mut guard_pages = false;
     let mut spectre_mitigations = false;
     let mut pgo_gen: Option<PathBuf> = None;
@@ -150,6 +151,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
                 };
             }
             "--baseline" => baseline = true,
+            "--incremental" => incremental = true,
             "--guard-pages" => guard_pages = true,
             "--spectre-mitigations" => spectre_mitigations = true,
             "--pgo-gen" => pgo_gen = Some(PathBuf::from(value()?)),
@@ -170,6 +172,11 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
     }
     if spectre_mitigations && backend == Backend::Rust {
         return Err(BuildError::Usage(SPECTRE_RUST_ERROR.into()));
+    }
+    if incremental && (!baseline || pgo_gen.is_some() || pgo_use.is_some() || spectre_mitigations) {
+        return Err(BuildError::Usage(
+            "--incremental requires --baseline without PGO or Spectre mitigations".into(),
+        ));
     }
     if baseline && backend != Backend::X64 {
         return Err(BuildError::Usage(
@@ -244,6 +251,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
             pgo_gen.as_deref(),
             loaded_pgo_use.as_ref(),
             baseline,
+            incremental,
         )?,
         Some(train) => build_trained(
             &module,
@@ -301,6 +309,7 @@ pub fn build(
         None,
         None,
         false,
+        false,
     )
     .map_err(|e| match e {
         BuildError::AdmissionRejected(s) | BuildError::Usage(s) | BuildError::Failed(s) => s,
@@ -319,6 +328,7 @@ fn build_classified(
     pgo_gen: Option<&Path>,
     pgo_use: Option<&crate::pgo::PgoProfile>,
     baseline: bool,
+    incremental: bool,
 ) -> Result<PathBuf, BuildError> {
     let deadline = std::time::Instant::now() + options.time_limit;
     if options.backend == Backend::C {
@@ -341,6 +351,7 @@ fn build_classified(
             pgo_use,
             deadline,
             baseline,
+            incremental,
         );
     }
     if options.backend == Backend::Aarch64 {
@@ -1399,7 +1410,7 @@ fn verified_cached_artifact(artifact: &Path, digest_file: &Path) -> bool {
     verified_cached_artifact_bytes(artifact, digest_file).is_some()
 }
 
-mod generator_fingerprint {
+pub(crate) mod generator_fingerprint {
     include!(concat!(env!("OUT_DIR"), "/generator_fingerprint.rs"));
 }
 
@@ -1705,6 +1716,7 @@ fn build_x64(
     pgo_use: Option<&crate::pgo::PgoProfile>,
     deadline: std::time::Instant,
     baseline: bool,
+    incremental: bool,
 ) -> Result<PathBuf, BuildError> {
     use std::io::Write as _;
     let timings = std::env::var_os("WTIME_AOT_TIMINGS").is_some_and(|v| v == "1");
@@ -1718,34 +1730,35 @@ fn build_x64(
     check_deadline(deadline, options.time_limit)?;
     let cache = ensure_private_dir(cache)?;
     let gen_sha = generator_fingerprint::GENERATOR_BUILD_SHA256;
-    let (wasm_sha, precomputed_scan) = if !baseline && pgo_gen.is_none() && pgo_use.is_none() {
-        match crate::x64::inc_cache::scan_wasm_for_x64_build(
-            &wasm,
-            options.jobs.unwrap_or(0) as usize,
-        ) {
-            Some((digest, scan)) => {
-                let mut h = Sha256::new();
-                h.update(&[1]);
-                h.update(&digest);
-                (h.finish(), Some(scan))
+    let (wasm_sha, precomputed_scan) =
+        if (!baseline || incremental) && pgo_gen.is_none() && pgo_use.is_none() {
+            match crate::x64::inc_cache::scan_wasm_for_x64_build(
+                &wasm,
+                options.jobs.unwrap_or(0) as usize,
+            ) {
+                Some((digest, scan)) => {
+                    let mut h = Sha256::new();
+                    h.update(&[1]);
+                    h.update(&digest);
+                    (h.finish(), Some(scan))
+                }
+                None => {
+                    let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
+                        .unwrap_or_else(|| crate::sha256::digest(&wasm));
+                    let mut h = Sha256::new();
+                    h.update(&[0]);
+                    h.update(&raw);
+                    (h.finish(), None)
+                }
             }
-            None => {
-                let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
-                    .unwrap_or_else(|| crate::sha256::digest(&wasm));
-                let mut h = Sha256::new();
-                h.update(&[0]);
-                h.update(&raw);
-                (h.finish(), None)
-            }
-        }
-    } else {
-        let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
-            .unwrap_or_else(|| crate::sha256::digest(&wasm));
-        let mut h = Sha256::new();
-        h.update(&[0]);
-        h.update(&raw);
-        (h.finish(), None)
-    };
+        } else {
+            let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
+                .unwrap_or_else(|| crate::sha256::digest(&wasm));
+            let mut h = Sha256::new();
+            h.update(&[0]);
+            h.update(&raw);
+            (h.finish(), None)
+        };
     let d_hash = t_b1.elapsed();
     let t_b2 = std::time::Instant::now();
     check_deadline(deadline, options.time_limit)?;
@@ -1846,11 +1859,12 @@ fn build_x64(
         pgo_use: pgo_use.cloned(),
         ..Default::default()
     };
-    let (so_bytes, pending_inc_save) = if baseline {
-        crate::x64::compile_wasm_to_x64_baseline(&wasm, &compile_opts).map(|img| (img, None))
-    } else {
-        crate::x64::compile_wasm_to_x64_so_with_pending_save(&wasm, &compile_opts, precomputed_scan)
-    }
+    let (so_bytes, pending_inc_save) = crate::x64::compile_wasm_to_x64_so_with_pending_save(
+        &wasm,
+        &compile_opts,
+        precomputed_scan,
+        baseline,
+    )
     .map_err(|e| match e {
         crate::x64::X64CompileError::AdmissionRejected(s) => BuildError::AdmissionRejected(s),
         crate::x64::X64CompileError::Failed(s) => BuildError::Failed(s),

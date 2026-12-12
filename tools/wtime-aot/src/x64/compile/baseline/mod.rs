@@ -1,10 +1,11 @@
 //! Independent function compilation. A failed selection discards private,
 //! unlinked code. Only a complete function can enter the shared linker.
 
+mod cache;
+pub(super) use cache::{Reuse, empty_cache, snapshot, snapshot_ref};
 mod emit;
 mod numeric;
-mod ops;
-pub(super) use ops::Program;
+use super::ops::{self, Program};
 
 use super::{RodataConsts, ValidatedBacking, X64CompileOptions};
 use crate::x64::asm::Asm;
@@ -82,10 +83,7 @@ impl Compiler<'_> {
                 .decode_body(index)
                 .map(Cow::Owned)
                 .map_err(|e| format!("x64: re-decoding validated body {index}: {e}")),
-            ValidatedBacking::Full(m) => Ok(Cow::Borrowed(&m.decoded().code[index])),
-            ValidatedBacking::Incremental(_) => {
-                Err("x64: baseline requires validated bodies".into())
-            }
+            other => Ok(Cow::Borrowed(&other.decoded().code[index])),
         }
     }
 }

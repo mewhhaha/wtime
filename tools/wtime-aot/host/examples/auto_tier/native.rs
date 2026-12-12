@@ -96,19 +96,32 @@ pub struct Guest {
 
 impl Guest {
     pub fn new(wasm: Arc<[u8]>, mode: &str, jobs: usize) -> Result<Self, String> {
+        let dir = std::env::var_os("WTIME_AOT_TIER_CACHE");
+        Self::with_cache(wasm, mode, jobs, dir.as_deref().map(std::path::Path::new))
+    }
+
+    pub(super) fn with_cache(
+        wasm: Arc<[u8]>,
+        mode: &str,
+        jobs: usize,
+        cache: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let (_, isa) = resolve_x64_isa("native")?;
         let opts = X64CompileOptions {
             isa,
             jobs,
             ..Default::default()
         };
-        let (image, plan) = match mode {
+        let (image, mut plan) = match mode {
             "baseline" => compile_wasm_to_x64_baseline(&wasm, &opts).map(|i| (i, None)),
             "full" => compile_wasm_to_x64_so(&wasm, &opts).map(|i| (i, None)),
             "auto" => TieringPlan::start(&wasm, isa, jobs).map(|(i, p)| (i, Some(p))),
             _ => return Err("expected baseline, full or auto".into()),
         }
         .map_err(|e| e.to_string())?;
+        if let (Some(plan), Some(dir)) = (&mut plan, cache) {
+            plan.enable_cache(dir)?;
+        }
         let owner = Library::load(&image)?;
         let call = owner.call_export()?;
         // SAFETY: ABI 8 function signatures. Imports have no host callback and trap if reached.

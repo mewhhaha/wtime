@@ -27,7 +27,7 @@ struct Batch {
     stats: Promotion,
 }
 
-type Worker = JoinHandle<Result<Batch, String>>;
+type Worker = JoinHandle<Result<Option<Batch>, String>>;
 
 /// Owns every optimized code mapping installed for this instance.
 pub struct Session {
@@ -35,6 +35,7 @@ pub struct Session {
     call: usize,
     plan: Arc<TieringPlan>,
     worker: Option<Worker>,
+    restore_pending: bool,
     promoted: Vec<Mapping>,
     failed: bool,
 }
@@ -51,6 +52,7 @@ impl Session {
         Self {
             ctx,
             call,
+            restore_pending: plan.cache_enabled(),
             plan,
             worker: None,
             promoted: Vec::new(),
@@ -82,12 +84,15 @@ impl Session {
             if !worker.is_finished() {
                 return Ok(None);
             }
-            let batch = self
+            let Some(batch) = self
                 .worker
                 .take()
                 .unwrap()
                 .join()
-                .map_err(|_| "worker panic")??;
+                .map_err(|_| "worker panic")??
+            else {
+                return Ok(None);
+            };
             // Keep the entire batch alive before publishing the first target.
             self.promoted.push(batch.mapping);
             // SAFETY: only this thread owns the instance. These ordinals
@@ -100,6 +105,11 @@ impl Session {
                 }
             }
             return Ok(Some(batch.stats));
+        }
+        // Probe once, without touching live counters. A pending crossing
+        // during restore is processed after the cached mappings are installed.
+        if std::mem::take(&mut self.restore_pending) {
+            return self.schedule(None, Vec::new());
         }
         // SAFETY: this exact baseline owns the zero-initialized aligned
         // arrays at these offsets. No references survive the next invocation.
@@ -124,14 +134,28 @@ impl Session {
             // borrow live guest state while linking on another thread.
             (selected, targets.to_vec())
         };
-        let plan = Arc::clone(plan);
+        self.schedule(Some(selected), installed)
+    }
+
+    fn schedule(
+        &mut self,
+        selected: Option<Vec<usize>>,
+        installed: Vec<usize>,
+    ) -> Result<Option<Promotion>, String> {
+        let plan = Arc::clone(&self.plan);
         let call = self.call;
         self.worker = Some(
             std::thread::Builder::new()
                 .name("tier-up".into())
                 .spawn(move || {
                     let start = Instant::now();
-                    let patch = plan.promote(&selected)?;
+                    let patch = if let Some(selected) = selected {
+                        plan.promote(&selected)?
+                    } else if let Some(patch) = plan.restore_hot()? {
+                        patch
+                    } else {
+                        return Ok(None);
+                    };
                     let compile = start.elapsed();
                     let start = Instant::now();
                     let bytes = patch.mapped_bytes();
@@ -142,11 +166,11 @@ impl Session {
                         hot: entries.len(),
                         bytes,
                     };
-                    Ok(Batch {
+                    Ok(Some(Batch {
                         mapping,
                         entries,
                         stats,
-                    })
+                    }))
                 })
                 .map_err(|e| e.to_string())?,
         );

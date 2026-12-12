@@ -97,6 +97,8 @@ impl CtxLayout {
 /// callbacks can publish targets while execution is suspended. Existing
 /// frames keep their code and only subsequent function entries switch.
 pub struct TieringPlan {
+    pub(super) cache: Option<super::tier_cache::TierCache>,
+    pub(super) shared_rodata_len: usize,
     pub(super) validated: ValidatedBacking,
     pub(super) module: X64Module,
     pub(super) layout: CtxLayout,
@@ -171,6 +173,9 @@ impl TieringPlan {
             budget: &self.budget,
         }
         .promote(selected)?;
+        if let Some(cache) = &self.cache {
+            cache.save(self, &bodies);
+        }
         TierPatch::new(&self.targets, self.module.imports.len(), bodies)
     }
 }

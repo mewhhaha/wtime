@@ -474,6 +474,90 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
+### Compact SSA input, baseline edits and cached promotion
+
+Measured on 2026-12-12 against the v0.13.0 Linux x64 release on a shared
+Ryzen 7 7800X3D with Rust 1.99.0. The [CLI comparison](#earlier-compiler-comparison)
+used fresh cache directories, native ISA and `--jobs 0`. These are medians
+of nine shuffled rounds after warmup. CPU sums all compiler threads.
+Load on this machine varied substantially, even within a round.
+
+| Input and compiler | Wall ms, v0.13.0 → new | CPU ms, v0.13.0 → new | Library bytes, v0.13.0 → new |
+| --- | ---: | ---: | ---: |
+| Gdev routes, optimized | 539 → 548 | 2,773 → 2,689 | 11,485,848 unchanged |
+| Gdev tutorial, optimized | 457 → 400 | 2,708 → 2,660 | 11,416,216 unchanged |
+| Citadel, optimized | 80.8 → 84.6 | 281 → 279 | 1,196,696 unchanged |
+| Gdev routes, baseline | 59.7 → 66.7 | 288 → 301 | 14,131,864 → 13,623,960 |
+| Gdev tutorial, baseline | 87.8 → 80.3 | 291 → 300 | 14,082,712 → 13,578,904 |
+| Citadel, baseline | 12.3 → 12.2 | 39.7 → 40.7 | 1,630,872 → 1,581,720 |
+
+Optimized libraries matched v0.13.0 byte for byte. Compact validation cut
+the optimizer's median validation time from 57.3 to 26.1 ms on routes and
+33.0 to 20.3 ms on the tutorial. Most optimizer time still goes to later
+passes. Smaller baseline code cost about 3–4% more compiler CPU. A separate
+15-round comparison on tmpfs also showed a 4–5% CPU increase.
+
+Against the original pre-v0.10 optimizer measured in the same nine rounds
+(615, 641 and 76.7 ms), baseline cold builds were **9.2×, 8.0× and 6.3×**
+faster respectively. With explicit checks the baseline libraries remain
+19%, 19% and 32% larger than optimized. With optional
+[`--guard-pages`](../tools/wtime-aot/README.md#fast-x64-cold-builds) they were
+11,997,928, 11,952,872 and 1,430,248 bytes, about 4%, 5% and 20% larger.
+This option changes address space, signal handling and unloading requirements.
+
+#### One-function edits
+
+For each trial, seed the cache with the routes module. Insert one additional
+`nop` before the first function's final `end` on each of 13 builds. Run
+`build --backend x64 --cdylib --target-cpu native --jobs 0 --baseline`
+with `--incremental` in the same directory and compare each library to a
+fresh baseline build of that edit. All 65 edits reused 3,706 of 3,707
+functions and produced byte-identical libraries.
+
+| Trial | Wall ms, clean → incremental | CPU ms, clean → incremental |
+| --- | ---: | ---: |
+| Local disk, first | 65.2 → 222.0 | 291 → 49 |
+| Local disk, second | 110.2 → 35.6 | 302 → 50 |
+| Local disk, third | 200.9 → 60.6 | 312 → 52 |
+| Local disk, fourth | 183.3 → 80.6 | 311 → 52 |
+| tmpfs | 131.8 → 37.3 | 305 → 55 |
+
+The CPU saving was consistent. Wall time was sensitive to scheduling
+and I/O. A separate cache check hit the 250 ms background save wait limit.
+The first trial's delay remains unexplained. Seeding added about 6–8% CPU
+and 23–25 MiB peak RSS over a clean baseline build. A separate one-function
+edit produced a 15 MiB code cache, a 353 KiB validation index and a
+567-byte delta.
+
+#### Execution and promotion
+
+The [route harness](../tools/wtime-aot/host/examples/auto_tier/README.md)
+ran nine shuffled rounds after warmup, with eight compiler jobs and 2,400
+batches of eight queries per process. Every run returned `fd144fdb3d3718e0`.
+All promotions finished before the final 1,200 batches used for guest CPU.
+
+| Mode | Median guest CPU per batch | First promotion after batches | Worker time for successful batches |
+| --- | ---: | ---: | ---: |
+| Fully optimized | 97.49 µs | — | — |
+| Baseline | 237.84 µs | — | — |
+| Automatic, cache disabled | 94.65 µs | 52 | 14.90 ms |
+| Automatic, warm cache | 88.48 µs | 36 | 9.59 ms |
+
+Both automatic runs installed 46 functions in one 60 KiB mapping above
+the 13,812,376-byte counting baseline. Hashing the input with up to four
+workers reduced median warm restore time from 11.36 to 9.59 ms. The two
+automatic modes run the same hot functions. Treat differences in their
+steady-state times as noise. Seven additional pairs sharing a logical
+CPU with one compiler job gave a median 2.7% baseline guest CPU reduction
+against v0.13.0 and a 0.8% increase for automatic tiering.
+
+The [Pen tutorial check](../tools/wtime-aot/host/examples/auto_tier/README.md#reproduce-a-gameplay-check)
+matched all 1,200 input and frame packets against full optimization on
+both cold and warm runs. The cold run first installed 236 functions on
+tick 60. The warm run restored 827 on tick 8 in a 3,805,184-byte mapping.
+These ticks depend on scheduling. The trace checks gameplay parity and
+does not measure frame rate.
+
 ### Scalar decoding and promotion of memory helpers
 
 From `ef563b9` to `0f53d4a`, the shared decoder began passing common scalar

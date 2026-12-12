@@ -142,38 +142,46 @@ aot=tools/wtime-aot/target/release/wtime-aot
 WTIME_AOT_TIMINGS=1 "$aot" game.wasm --backend x64 --baseline --cdylib -o game.so
 "$aot" build game.wasm --backend x64 --baseline --cdylib --cache /tmp/my-aot-cache
 
+# Use the same private cache directory before and after each edit.
+WTIME_AOT_TIMINGS=1 "$aot" build game.wasm --backend x64 --baseline --incremental \
+  --cdylib --cache "$HOME/.cache/wtime/dev"
+
 # Train a standalone program and optimize its frequently executed functions.
 "$aot" prog.wasm --backend x64 --pgo-gen prog.wtpgo -o train
 ./train
 "$aot" prog.wasm --backend x64 --baseline --pgo-use prog.wtpgo -o prog
 ```
 
-For eligible inputs of at least 256 KiB without an active profile, baseline
-and automatic tiering try [streaming validation](../../docs/architecture/api.md#projected-validation),
+For eligible inputs of 256 KiB through 12 MiB without an active profile,
+baseline, automatic tiering and the optimizer share a compact instruction
+format produced by [streaming validation](../../docs/architecture/api.md#projected-validation),
 including with `--jobs 1`. The decoder passes local accesses, `i32.const`
 and scalar numeric instructions directly to the type checker and compiler
-visitor. Each worker retains the instructions needed for x64 admission.
-For inputs up to 12 MiB, it also records six-byte operations and a separate
-array of 64-bit literals.
+visitor. Each worker retains the instructions needed for x64 admission
+and records six-byte operations and a separate array of 64-bit literals.
 Direct emission consumes these arrays after validation and releases them as
-each function finishes. If a conservative resource check fails, the compiler
-uses full validation for exact accounting and diagnostics.
+each function finishes. For cold optimized builds, each worker expands one
+function at a time into a reusable buffer for SSA lowering. If a conservative
+resource check fails, the compiler uses full validation for exact accounting
+and diagnostics.
 
-Larger inputs use only the admission projection and decode bodies again
-on demand. Functions that require SSA or later promotion also get a complete
-body with original offsets. All paths share the same ABI.
+For larger inputs the optimizer keeps full validation. Baseline and automatic
+tiering retain only the admission projection and decode bodies again on
+demand. All paths share the same ABI.
 
 After Wasm validation and x64 admission, workers compile the largest functions
 first. The linker receives the results in module order. The compiler scans
-local lifetimes, places frequently used locals near the frame pointer, and
-keeps short-lived values in registers. When a callee-saved register is free,
+local lifetimes, places frequently used locals within short displacement
+range of either frame base, and keeps short-lived values in registers.
+When a callee-saved register is free,
 it can hold a frequently accessed local across calls. Arguments and results
 can move directly between registers and local slots. A single-use temporary
 can stay on the operand stack across a neighboring local read. Integer arithmetic can
 consume register locals directly and fold an operand into a commutative
-operation even when the computed result is on the right. Adjacent scalar
-loads from the same address local can share one range check when only drops or
-assignments to other locals intervene. Stores keep their original trap order.
+operation even when the computed result is on the right. Scalar loads from
+the same address local can share one range check across pure arithmetic and
+other loads. The scan stops at control flow, stores, changes to the address
+local and instructions that could raise a different trap.
 The compiler emits scalar operations and common SIMD operations directly,
 with stack and memory checks. Functions
 with vector arguments or results, dynamic indirect calls, or instructions
@@ -195,13 +203,20 @@ Selection happens at build time. Execution never triggers recompilation.
 Store targets, GC, exceptions, continuations, threads, shared memory, memory64,
 profile generation, debug info, fuel metering, size optimization, Spectre mitigations, and
 custom IR limits use the regular pipeline. IR and register allocation
-verification apply to functions that use SSA. The baseline uses a distinct
-whole-artifact cache key and skips incremental function caching, so repeated
-small edits may be faster with the default compiler.
+verification apply to functions that use SSA.
+
+The baseline caches whole artifacts by default. For repeated small edits,
+`build --backend x64 --baseline --incremental` also saves verified validation
+summaries and unlinked function bodies. On a matching module shell and
+compiler configuration it can reuse unchanged functions and relink the
+library. A missing code entry triggers fresh compilation. The first build
+costs extra CPU, memory and disk space. Leave the flag off for one-shot
+builds. It cannot be combined with PGO or Spectre mitigations.
 
 Set `WTIME_AOT_TIMINGS=1` on a cache miss to see the number of functions and
 instructions compiled directly, profile-selected hot functions, and fallback
-functions. The Rust entry point is `x64::compile_wasm_to_x64_baseline` with
+functions. Incremental builds report `reused` and `compiled` counts instead.
+The Rust entry point for one-shot builds is `x64::compile_wasm_to_x64_baseline` with
 the same input and options as `x64::compile_wasm_to_x64_so`.
 
 Linux x64 also has an opt-in [tiering host and Pen integration](host/examples/auto_tier/README.md).

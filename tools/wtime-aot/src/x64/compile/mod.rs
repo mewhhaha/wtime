@@ -14,8 +14,10 @@ use wtime_validate::DecodedModule;
 mod baseline;
 mod incremental;
 mod link;
+mod ops;
 mod pipeline;
 mod prepare;
+mod tier_cache;
 mod tiering;
 pub use link::TierPatch;
 pub use tiering::{TierSlots, TieringPlan};
@@ -518,6 +520,7 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
     wasm: &[u8],
     opts: &X64CompileOptions,
     precomputed: Option<inc_cache::PrecomputedWasmScan>,
+    baseline: bool,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     compile_with_pending_layout(
         wasm,
@@ -526,7 +529,11 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
         &NativeOutlinePlan::default(),
         None,
         precomputed,
-        Mode::Optimizing(None),
+        if baseline {
+            Mode::Baseline
+        } else {
+            Mode::Optimizing(None)
+        },
     )
 }
 
@@ -704,7 +711,7 @@ impl ValidatedBacking {
         match self {
             ValidatedBacking::Full(_) => Ok(()),
             ValidatedBacking::Projected(..) => {
-                unreachable!("incremental cache disabled for baseline")
+                unreachable!("incremental SSA requires complete bodies")
             }
             ValidatedBacking::Incremental(v) => v.ensure_body_validated(bi),
         }

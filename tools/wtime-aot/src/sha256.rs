@@ -56,6 +56,16 @@ pub fn parallel_merkle_digest_with_chunk(
     bytes: &[u8],
     chunk_bytes: usize,
 ) -> Option<[u8; 32]> {
+    merkle_digest_with_workers(domain, bytes, chunk_bytes, 16)
+}
+
+/// Keep background hashing within the caller's worker budget.
+pub(crate) fn merkle_digest_with_workers(
+    domain: &[u8],
+    bytes: &[u8],
+    chunk_bytes: usize,
+    workers: usize,
+) -> Option<[u8; 32]> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     if bytes.len() <= chunk_bytes {
         let mut h = Sha256::new();
@@ -70,7 +80,7 @@ pub fn parallel_merkle_digest_with_chunk(
     leaf_hashes.resize(n_chunks, [0u8; 32]);
     let n_threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(16)
+        .min(workers.max(1))
         .min(n_chunks);
     let next_chunk = AtomicUsize::new(0);
     let mut local_slots: Vec<Vec<(usize, [u8; 32])>> = Vec::new();

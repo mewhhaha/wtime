@@ -45,7 +45,17 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let raw_salt = opts
         .cache_key_salt
         .or_else(|| session.map(|_| SESSION_DEFAULT_SALT));
-    let cache_key_salt = raw_salt.map(|salt| inc_cache::compute_x64_shell_salt(salt, opts));
+    let cache_key_salt = raw_salt.map(|salt| {
+        let options = inc_cache::compute_x64_shell_salt(salt, opts);
+        if baseline {
+            let mut hash = crate::sha256::Sha256::new();
+            hash.update(b"wtime/x64/baseline/v1");
+            hash.update(&options);
+            hash.finish()
+        } else {
+            options
+        }
+    });
     let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     let t_total = Instant::now();
     let budget = CompileBudget::with_limits(opts.deadline, opts.fn_limits);
@@ -62,7 +72,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         && matches!(opts.hooks.syscall_fault, runtime::SyscallFault::None);
     let inc_enabled = ((opts.inc_cache_dir.is_some() && opts.cache_key_salt.is_some())
         || session.is_some())
-        && !baseline
+        && (!baseline
+            || (precomputed.is_some()
+                && super::baseline::eligible_options(opts)
+                && opts.effective_pgo_profile().is_none()))
         && !short_run
         && opts.opt
         && default_hooks
@@ -273,11 +286,13 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         _ => X64CompileError::Failed(format!("invalid wasm: {e}")),
     };
 
-    // Retain admission facts instead of the full instruction array for large
-    // baseline builds. Online tiering retains this projection for later
-    // batches even with a single initial worker. Offline PGO keeps full bodies.
+    // Keep cold SSA input compact until each worker needs it. Incremental
+    // hits use the validation index. Larger baseline builds retain only
+    // admission facts and decode individual bodies on demand.
     let mut programs = Vec::new();
-    let projected = if baseline
+    let compact = wasm.len() <= 12 * 1024 * 1024;
+    let projected = if (baseline || (compact && !short_run && !capture_blocks))
+        && pre_vidx.is_none()
         && wasm.len() >= 256 * 1024
         && super::baseline::eligible_options(opts)
         && opts.effective_pgo_profile().is_none()
@@ -285,8 +300,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         // At most one six-byte operation per byte of input gives up to
         // 72 MiB of operation data. Reserve for two bytes per instruction
         // and grow as needed. Larger modules keep only admission facts.
-        if wasm.len() <= 12 * 1024 * 1024 {
-            use super::baseline::Program;
+        if compact {
+            use super::ops::Program;
             wtime_validate::try_validate_streaming_with(
                 wasm,
                 &x64_validate_features(),
@@ -369,6 +384,15 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             X64CompileError::AdmissionRejected(e)
         }
     })?;
+    // Projection drops simple instructions. Aggregate validation limits must
+    // use the original counts, including on the next incremental build.
+    if let ValidatedBacking::Projected(p) = &validated {
+        for (summary, &count) in admit_summaries.iter_mut().zip(p.instruction_counts()) {
+            summary.insn_count = count as u32;
+        }
+    }
+    let use_direct = baseline && super::baseline::eligible(&module, opts);
+    let inc_enabled = inc_enabled && (!baseline || use_direct);
     let d_admit = t0.elapsed();
     check_dl()?;
 
@@ -474,6 +498,13 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         && let Some(salt) = cache_key_salt
         && n_defs > 0
     {
+        // A direct body can depend on shell facts such as minimum memory
+        // size. Reuse it only within the same validated module shell.
+        let salt = if baseline {
+            shell_hash_opt.unwrap_or(salt)
+        } else {
+            salt
+        };
         let abi_hash = inc_cache::compute_abi_hash(
             &salt,
             opts.isa,
@@ -485,7 +516,12 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             &layout,
             &ro,
         );
-        let global_words = module.globals.len().div_ceil(64);
+        // Independent bodies never consult interprocedural effects.
+        let global_words = if baseline {
+            0
+        } else {
+            module.globals.len().div_ceil(64)
+        };
         let shared_rodata_len = image.rodata.len();
         let expected_num_helpers = image.helper_asms.len();
 
@@ -670,7 +706,9 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     };
 
     let mut used_incremental = false;
-    if let Some((abi_hash, Some(ref body_hashes), ref mut prev_opt)) = inc_ctx
+    if !baseline
+        && programs.is_empty()
+        && let Some((abi_hash, Some(ref body_hashes), ref mut prev_opt)) = inc_ctx
         && let Some(prev_cache) = prev_opt.take()
     {
         // Run speculative incremental compilation on a forked `CompileBudget` inheriting
@@ -740,11 +778,24 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
     }
 
-    let use_direct = baseline && n_defs > 0 && super::baseline::eligible(&module, opts);
+    let use_direct = use_direct && n_defs > 0;
     let mut baseline_compile = std::time::Duration::ZERO;
     if use_direct {
         let t = Instant::now();
-        compiled = super::baseline::Compiler {
+        let cache = inc_ctx.take().and_then(|(key, hashes, prior)| {
+            Some(super::baseline::Reuse::new(key, hashes?, prior))
+        });
+        // A validation index can survive a missing, stale or corrupt code
+        // cache. Materialize every skipped body that needs fresh code.
+        if matches!(validated, ValidatedBacking::Incremental(_)) {
+            for i in 0..n_defs {
+                if cache.as_ref().is_none_or(|c| !c.hit(i)) {
+                    check_dl()?;
+                    validated.ensure_body_validated(i).map_err(map_val_err)?;
+                }
+            }
+        }
+        let compiler = super::baseline::Compiler {
             validated: &validated,
             module: &module,
             layout: &layout,
@@ -752,15 +803,29 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             opts,
             config: alloc_cfg,
             budget: &budget,
+        };
+        if let Some(cache) = cache {
+            if let Some(shell) = shell_hash_opt
+                && admit_summaries.len() == n_defs
+            {
+                new_val_index = Some(cache.index(shell, admit_summaries, pre_vidx.as_deref()));
+            }
+            new_inc_cache = Some(std::sync::Arc::new(
+                compiler
+                    .rebuild(n_workers, programs, cache)
+                    .map_err(map_worker_err)?,
+            ));
+        } else {
+            compiled = compiler
+                .compile(n_workers, programs)
+                .map_err(map_worker_err)?;
         }
-        .compile(n_workers, programs)
-        .map_err(map_worker_err)?;
         baseline_compile = t.elapsed();
     } else if n_defs > 0 && !used_incremental {
         compiled.resize_with(n_defs, || None);
         // If the chosen pipeline needs complete bodies and we retained only a subset, repeat
         // validation + admission cleanly before cold compilation so every body is decoded.
-        if !matches!(validated, ValidatedBacking::Full(_)) {
+        if programs.is_empty() && !matches!(validated, ValidatedBacking::Full(_)) {
             validated = ValidatedBacking::Full(
                 wtime_validate::validate(wasm, &x64_validate_features(), &vlimits)
                     .map_err(map_val_err)?,
@@ -788,7 +853,11 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         let mut order_5a: Vec<(u32, u32)> = (0..n_defs)
             .map(|i| {
                 (
-                    u32::MAX - decoded.code[i].instructions.len().min(u32::MAX as usize) as u32,
+                    u32::MAX
+                        - programs
+                            .get(i)
+                            .map_or_else(|| decoded.code[i].instructions.len(), |p| p.ops.len())
+                            as u32,
                     i as u32,
                 )
             })
@@ -800,6 +869,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         type Phase5aItem = (usize, IrFunc, Option<(usize, bool, Vec<(u32, u32)>)>);
         let worker_irs: Mutex<Vec<Vec<Phase5aItem>>> = Mutex::new(Vec::with_capacity(n_workers));
         let run_5a = || {
+            let mut expanded = None;
             let mut local_out: Vec<Phase5aItem> = Vec::new();
             let mut opt_scratch = OptIrScratch::default();
             let mut cfg_dom = opt::CfgDom::default();
@@ -817,14 +887,32 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 let bi = order_5a[pos].1 as usize;
                 let func_index = n_imports + bi;
                 let ts = Instant::now();
-                let res = lower_wasm_to_ir_with_budget_and_scratch(
-                    decoded,
-                    &module,
-                    func_index,
-                    opts.opt,
-                    Some(&budget),
-                    &mut opt_scratch,
-                )
+                let res = if let Some(program) = programs.get(bi) {
+                    let body = expanded.get_or_insert_with(|| wtime_validate::FunctionBody {
+                        span: decoded.code[bi].span,
+                        locals: Vec::new(),
+                        instructions: Vec::new(),
+                        offsets: Vec::new(),
+                    });
+                    program.expand(&decoded.code[bi], body);
+                    crate::x64::ir::lower_body(
+                        body,
+                        &module,
+                        func_index,
+                        opts.opt,
+                        Some(&budget),
+                        &mut opt_scratch,
+                    )
+                } else {
+                    lower_wasm_to_ir_with_budget_and_scratch(
+                        decoded,
+                        &module,
+                        func_index,
+                        opts.opt,
+                        Some(&budget),
+                        &mut opt_scratch,
+                    )
+                }
                 .and_then(|mut ir| {
                     if opts.opt {
                         opt::prune_early_block_params_with_scratch(
@@ -879,6 +967,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             }
             run_5a();
         });
+        drop(programs);
         if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
             return Err(map_worker_err(err));
         }
@@ -1860,6 +1949,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             None
         };
 
+    let shared_rodata_len = image.rodata.len();
     let mut targets = None;
     let (img, text_len, guest_text_len, rodata_len) = image.link(
         compiled,
@@ -1927,6 +2017,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         // Optimized bodies omit the dispatch prologue.
         let slots = layout.tier_slots.take().expect("counting baseline");
         *slot = Some(super::TieringPlan {
+            cache: None,
+            shared_rodata_len,
             validated,
             module,
             layout,

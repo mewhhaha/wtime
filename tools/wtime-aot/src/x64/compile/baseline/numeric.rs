@@ -13,22 +13,30 @@ impl Emitter<'_> {
         match op {
             0x45 | 0x50 => {
                 let wide = op == 0x50;
-                self.pop_alu(wide);
-                self.a.test_rr(wide, Rax, Rax);
+                if let Some(mem) = self.take_mem() {
+                    self.a.cmp_mi8(wide, mem, 0);
+                } else {
+                    let lhs = self.compare_lhs(wide);
+                    self.a.test_rr(wide, lhs, lhs);
+                }
                 self.compare(Cond::E);
             }
             0x46..=0x4f | 0x51..=0x5a => {
                 let wide = op >= 0x51;
                 if let Some(imm) = self.take_imm(wide) {
-                    self.pop_alu(wide);
-                    self.a.cmp_ri(wide, Rax, imm);
+                    if let Some(mem) = self.take_mem() {
+                        self.a.cmp_mi(wide, mem, imm);
+                    } else {
+                        let lhs = self.compare_lhs(wide);
+                        self.a.cmp_ri(wide, lhs, imm);
+                    }
                 } else if let Some(mem) = self.take_mem() {
-                    self.pop_alu(wide);
-                    self.a.cmp_rm(wide, Rax, mem);
+                    let lhs = self.compare_lhs(wide);
+                    self.a.cmp_rm(wide, lhs, mem);
                 } else {
                     let rhs = self.pop_rhs(wide);
-                    self.pop_alu(wide);
-                    self.a.cmp_rr(wide, Rax, rhs);
+                    let lhs = self.compare_lhs(wide);
+                    self.a.cmp_rr(wide, lhs, rhs);
                 }
                 let idx = op - if wide { 0x51 } else { 0x46 };
                 self.compare(
