@@ -1933,6 +1933,7 @@ fn prune_block_params_impl(
 
         // Part A: Redundant block-param elimination (`bi > 0` only; never touch entry ABI `bb0.params`).
         let mut any_subst = false;
+        let mut retry = false;
         if has_non_entry_params {
             sc.def_block.clear();
             sc.def_block.resize(n_vals, u32::MAX);
@@ -2007,6 +2008,7 @@ fn prune_block_params_impl(
                         }
                     }
                 }
+                retry = sweep_changed;
                 if !sweep_changed {
                     break;
                 }
@@ -2334,18 +2336,24 @@ fn prune_block_params_impl(
                     *e = map_edge(*e);
                 }
                 td.default = map_edge(td.default);
-                changed_cfg |= !td
+                let edges_changed = !td
                     .unique_edges
                     .iter()
                     .map(|&(target, _)| target)
                     .eq(new_unique.iter().map(|&(target, _)| target));
+                changed_cfg |= edges_changed;
+                retry |= edges_changed;
                 td.unique_edges = new_unique;
             }
             ir.val_pool = new_pool;
             changed_any = true;
         }
 
-        if !any_subst && !drop_any_param {
+        // A stable substitution sweep has already resolved every retained
+        // parameter. Mark-sweep follows all of its incoming arguments, so
+        // dropping dead columns cannot expose another substitution. Retry
+        // only if we hit the sweep limit or changed the table edges.
+        if !retry {
             break;
         }
     }
@@ -3301,6 +3309,43 @@ mod tests {
         assert!(!cache.valid);
         assert!(!cache.prune(&mut ir, None).unwrap());
         assert_eq!(cache.analysis(&ir, None).unwrap().succs(1), &[2, 1]);
+    }
+
+    #[test]
+    fn pruning_retries_when_loop_parameters_need_more_than_four_sweeps() {
+        let mut ir = loop_ir();
+        ir.blocks[0].params = vec![Val(0)];
+        ir.val_tys.resize(7, Ty::I32);
+        ir.blocks[1].params = (1..=6).map(Val).collect();
+        // p6 = phi(x, p6), p5 = phi(x, p6), ..., p1 = phi(x, p2).
+        // Each forward sweep resolves just one more parameter from the end.
+        let initial = ir.push_pool(&[Val(0); 6]).unwrap();
+        let back = ir
+            .push_pool(&[Val(2), Val(3), Val(4), Val(5), Val(6), Val(6)])
+            .unwrap();
+        ir.blocks[0].term = Term::Jump {
+            target: BlockId(1),
+            args: initial,
+        };
+        ir.blocks[1].term = Term::BranchIf {
+            cond: Val(1),
+            then_bb: BlockId(1),
+            then_args: back,
+            else_bb: BlockId(2),
+            else_args: ValRange::EMPTY,
+        };
+
+        let mut cache = CfgCache::default();
+        cache.prune_params(&mut ir, None).unwrap();
+        assert!(ir.blocks[1].params.is_empty());
+        assert!(matches!(
+            ir.blocks[1].term,
+            Term::BranchIf {
+                cond: Val(0),
+                then_args: ValRange::EMPTY,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -7266,22 +7266,6 @@ mod tests {
         server.set_nonblocking(true).unwrap();
 
         let shared = SharedTcpStream::new(client, None);
-        // Saturate the OS TCP send buffer so `SharedTcpStream` holds unsent queued bytes and any
-        // synchronous blocking flush on the single executor thread would deadlock.
-        let chunk = vec![b'Z'; 32 * 1024];
-        let mut total_written = 0usize;
-        for _ in 0..512 {
-            shared.write_nonblocking(&chunk).unwrap();
-            total_written += chunk.len();
-            if shared.flush_step_nonblocking().unwrap() > 0 {
-                break;
-            }
-        }
-        assert!(
-            shared.flush_step_nonblocking().unwrap() > 0,
-            "failed to induce TCP backpressure after {total_written} bytes"
-        );
-
         let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
         let resources = Arc::new(Mutex::new(ResourceTable::new(32)));
         let out_h = {
@@ -7318,27 +7302,46 @@ mod tests {
             }
         }
 
-        // Run a 0-byte `blocking-write-zeroes-and-flush` concurrently with a same-thread peer
-        // drainer on `AsyncComponentRuntime`. If the host call blocked the OS thread, the drainer
-        // would never execute and the flush would time out.
+        // A nonblocking write can briefly stall and then drain before the
+        // host call polls the socket. Keep filling until the actual zero-byte
+        // flush yields to the peer on the same executor thread.
         let extra_zeroes = 256usize;
-        let expected_total = total_written + extra_zeroes;
-        let drained = Arc::new(Mutex::new(Vec::<u8>::with_capacity(expected_total)));
-        let drained_task = Arc::clone(&drained);
+        let total_written = std::cell::Cell::new(0usize);
+        let mut drained = Vec::new();
 
         let rt = AsyncComponentRuntime::new();
         let flush_fut: Pin<Box<dyn std::future::Future<Output = ()> + '_>> = Box::pin(async {
-            let async_ctx = NativeAsyncHostCallContext::from_store(
+            let mut async_ctx = NativeAsyncHostCallContext::from_store(
                 store.as_context_mut(),
                 Arc::clone(&resources),
             );
-            let (async_ctx, res0) = async_cb(
-                async_ctx,
-                vec![ComponentVal::Borrow(out_h), ComponentVal::U64(0)],
-            )
-            .await
-            .expect("0-byte async blocking-write-zeroes-and-flush");
-            assert_eq!(res0, Some(ComponentVal::ok(None)));
+            let chunk = vec![b'Z'; 32 * 1024];
+            let mut yielded = false;
+            for _ in 0..512 {
+                shared.write_nonblocking(&chunk).unwrap();
+                total_written.set(total_written.get() + chunk.len());
+                let mut flush = async_cb(
+                    async_ctx,
+                    vec![ComponentVal::Borrow(out_h), ComponentVal::U64(0)],
+                );
+                let (ctx, res0) = std::future::poll_fn(|cx| {
+                    let result = flush.as_mut().poll(cx);
+                    yielded |= result.is_pending();
+                    result
+                })
+                .await
+                .expect("0-byte async blocking-write-zeroes-and-flush");
+                assert_eq!(res0, Some(ComponentVal::ok(None)));
+                async_ctx = ctx;
+                if yielded {
+                    break;
+                }
+            }
+            assert!(
+                yielded,
+                "flush never yielded after {} bytes",
+                total_written.get()
+            );
 
             let (_async_ctx, res_n) = async_cb(
                 async_ctx,
@@ -7351,16 +7354,15 @@ mod tests {
             .expect("non-zero async blocking-write-zeroes-and-flush");
             assert_eq!(res_n, Some(ComponentVal::ok(None)));
         });
-        let drain_fut: Pin<Box<dyn std::future::Future<Output = ()> + '_>> = Box::pin(async move {
+        let drain_fut: Pin<Box<dyn std::future::Future<Output = ()> + '_>> = Box::pin(async {
             let mut buf = [0u8; 16 * 1024];
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             loop {
                 match server.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let mut g = drained_task.lock().unwrap();
-                        g.extend_from_slice(&buf[..n]);
-                        if g.len() >= expected_total {
+                        drained.extend_from_slice(&buf[..n]);
+                        if drained.len() >= total_written.get() + extra_zeroes {
                             break;
                         }
                     }
@@ -7376,9 +7378,9 @@ mod tests {
         });
 
         let _ = rt.run_concurrent(vec![flush_fut, drain_fut]);
-        let got = drained.lock().unwrap();
-        assert_eq!(got.len(), expected_total);
-        assert!(got[..total_written].iter().all(|&b| b == b'Z'));
-        assert!(got[total_written..].iter().all(|&b| b == 0));
+        let total_written = total_written.get();
+        assert_eq!(drained.len(), total_written + extra_zeroes);
+        assert!(drained[..total_written].iter().all(|&b| b == b'Z'));
+        assert!(drained[total_written..].iter().all(|&b| b == 0));
     }
 }
