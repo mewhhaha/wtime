@@ -4,6 +4,7 @@
 //! binary operation. Commit before local writes and edges.
 //! The low 32 bits of an i32/f32 are significant. Addresses always zero extend.
 
+mod call;
 mod memory;
 mod vector;
 use super::ops::{Op, Program};
@@ -54,6 +55,7 @@ struct Local {
     checked_epoch: u32,
     checked_end: i32,
     read: bool,
+    across_call: bool,
     temporary: bool,
     recycled: bool,
     last: u32,
@@ -116,6 +118,7 @@ fn local_plan(
                 checked_epoch: 0,
                 checked_end: 0,
                 read: false,
+                across_call: false,
                 temporary: false,
                 recycled: false,
                 last: u32::MAX,
@@ -132,7 +135,7 @@ fn local_plan(
     let mut start = 0;
     let mut loop_header = None;
     let mut writes = Vec::new();
-    let mut leaf = true;
+    let mut last_call = 0;
     for (i, ins) in instructions.iter().enumerate() {
         if i.is_multiple_of(4096) {
             budget.check_deadline()?;
@@ -170,6 +173,7 @@ fn local_plan(
                     if loop_header.is_some_and(|header| l.last_write < header) {
                         l.recycled = false;
                     }
+                    l.across_call |= l.last < last_call;
                     l.read = true;
                 } else {
                     l.last_write = pc;
@@ -185,7 +189,7 @@ fn local_plan(
                         scopes.push(pc);
                     }
                     0x10 | 0x11 | 0x40 | 0xa8..=0xab | 0xae..=0xb1 | 0xfc00..=0xfc0b => {
-                        leaf = false
+                        last_call = pc + 1
                     }
                     5 => *scopes.last_mut().unwrap() = pc,
                     0xb => {
@@ -252,7 +256,7 @@ fn local_plan(
     Ok((
         plan,
         (bytes as usize).div_ceil(8),
-        leaf && loop_header.is_some(),
+        last_call == 0 && loop_header.is_some(),
     ))
 }
 
@@ -360,7 +364,28 @@ pub(super) fn compile(
     // Use callee-saved RBX as a second base and restore it on every exit.
     let saved_rbx = saved + usize::from(spills);
     let separate = saved_rbx >= 32 && ops.len() >= 64;
-    let locals = saved_rbx + usize::from(separate);
+    // When RBX is free, pay one save/restore for the busiest local
+    // spanning calls. Otherwise R12 may be available in modules without
+    // a pinned global. No caller-saved register survives a call.
+    let preserve = if !separate {
+        Some(Rbx)
+    } else if layout.pinned_global.is_none() {
+        Some(R12)
+    } else {
+        None
+    };
+    let pinned = preserve.and_then(|reg| {
+        local_plan
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.across_call && l.accesses >= 6 && !l.vector && l.def_depth == u32::MAX
+            })
+            .max_by_key(|(_, l)| l.accesses)
+            .map(|(i, _)| (i, reg))
+    });
+    let saved_local = saved_rbx + usize::from(separate);
+    let locals = saved_local + usize::from(pinned.is_some());
     if locals > MAX_FRAME_BYTES as usize / 8 {
         return Ok(None);
     }
@@ -433,6 +458,9 @@ pub(super) fn compile(
     }
     if leaf_loop {
         e.pin_loop_locals(sig.params.len());
+    } else if let Some((i, reg)) = pinned {
+        e.a.mov_mr(true, slot(saved_local), reg);
+        e.pin_local(i, reg, sig.params.len());
     }
     for (pc, ins) in ops.iter().enumerate() {
         if pc.is_multiple_of(1024) {
@@ -478,6 +506,9 @@ pub(super) fn compile(
     })?;
     a.xor_rr(false, R11, R11);
     a.bind(exit);
+    if let Some((_, reg)) = pinned {
+        a.mov_rm(true, reg, slot(saved_local));
+    }
     if separate {
         a.mov_rm(true, Rbx, slot(saved_rbx));
     }
@@ -553,16 +584,19 @@ impl Emitter<'_> {
             if uses == 0 {
                 break;
             }
-            let reg = TEMPS[j];
-            let local = &mut self.local_plan[i];
-            if i < params {
-                local.load(&mut self.a, reg, true);
-            } else {
-                self.a.xor_rr(false, reg, reg);
-            }
-            local.reg = Some(reg);
+            self.pin_local(i, TEMPS[j], params);
             self.busy_until[j] = u32::MAX;
         }
+    }
+
+    fn pin_local(&mut self, i: usize, reg: Gp, params: usize) {
+        let local = &mut self.local_plan[i];
+        if i < params {
+            local.load(&mut self.a, reg, true);
+        } else {
+            self.a.xor_rr(false, reg, reg);
+        }
+        local.reg = Some(reg);
     }
 
     fn incoming(&mut self, params: &[ValType]) -> Result<(), String> {
@@ -767,111 +801,6 @@ impl Emitter<'_> {
     pub(super) fn propagate(&mut self) {
         self.a.test_rr(false, R11, R11);
         self.a.jcc(Cond::Ne, self.exit);
-    }
-
-    fn call(&mut self, index: u32, table: Option<u32>) -> Option<()> {
-        let (sig, indirect) = if let Some(table) = table {
-            let ci = self.layout.ci_tables[*self.m.ci_index.get(&(table, index))?];
-            if ci.dyn_table_desc_off >= 0 || ci.is_call_ref {
-                return None;
-            }
-            // Argument marshaling below uses R11 for overflow slots, leaving R10 intact.
-            self.pop(R10, ci.table_is64);
-            (self.m.module_types.get(index as usize)?, Some(ci))
-        } else {
-            (self.m.func_type(index as usize)?, None)
-        };
-        if !sig.params.iter().chain(&sig.results).all(scalar) {
-            return None;
-        }
-        // A pending register operand can alias an outgoing argument register.
-        if self
-            .pending
-            .iter()
-            .any(|op| matches!(op,Top::Local(i) if self.local_plan[*i].reg.is_some()))
-        {
-            self.flush();
-        }
-        // Marshal local.get arguments from their local homes. Only materialize
-        // live operands below the argument list. R11 is the sole scratch here.
-        let first = self.height - self.pending.len();
-        self.height -= sig.params.len();
-        let base = self.height;
-        let bytes = for_each_arg_slot(sig.params.iter().copied().map(Ty::from_val), |i, loc| {
-            let operand = (self.height + i)
-                .checked_sub(first)
-                .and_then(|j| self.pending.get(j))
-                .copied()
-                .unwrap_or(Top::Home);
-            if let AbiSlot::Gp(reg) = loc {
-                match operand {
-                    Top::Constant(c) => {
-                        if sig.params[i] == ValType::I32 {
-                            self.a.mov_ri32(reg, c as u32);
-                        } else {
-                            self.a.mov_ri64(reg, c);
-                        }
-                        return;
-                    }
-                    Top::Register => {
-                        self.a.mov_rr(sig.params[i] == ValType::I64, reg, Rax);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            let dst = self.operands.at(base + i);
-            let src = match operand {
-                Top::Home => dst,
-                Top::Local(j) => self.local_plan[j].addr(),
-                Top::Register => {
-                    self.a.mov_mr(true, dst, Rax);
-                    dst
-                }
-                Top::Constant(c) => {
-                    Self::store_constant(&mut self.a, dst, c);
-                    dst
-                }
-            };
-            load_abi(&mut self.a, sig.params[i], src, loc);
-        })
-        .ok()?;
-        self.pending.truncate(self.height.saturating_sub(first));
-        self.flush();
-        let ret_bytes =
-            layout_rets_stack_bytes(sig.results.iter().copied().map(Ty::from_val)).ok()?;
-        self.outgoing = self.outgoing.max(bytes.checked_add(ret_bytes)?);
-        if ret_bytes != 0 {
-            self.a.lea(true, R11, Mem::base_disp(Rsp, bytes));
-            self.a
-                .mov_mr(true, Mem::base_disp(R15, OFF_RET_SPILL_PTR), R11);
-        }
-        if let Some(ci) = indirect {
-            let toob = *self.table_oob.get_or_insert_with(|| self.a.new_label());
-            let bad = *self.bad_call.get_or_insert_with(|| self.a.new_label());
-            crate::x64::lower::emit_static_dispatch(&mut self.a, ci, toob, bad, false, false);
-        } else {
-            self.a.call_reloc(RelocTarget::Func(index));
-        }
-        self.propagate();
-        // A single integer result already occupies the top-of-stack register.
-        if matches!(sig.results.as_slice(), [ValType::I32 | ValType::I64]) {
-            self.result();
-            return Some(());
-        }
-        for_each_ret_slot(sig.results.iter().copied().map(Ty::from_val), |i, loc| {
-            let dst = self.operands.at(base + i);
-            if let AbiSlot::Stack(off) = loc {
-                let wide = matches!(sig.results[i], ValType::I64 | ValType::F64);
-                self.a.mov_rm(wide, R11, Mem::base_disp(Rsp, bytes + off));
-                self.a.mov_mr(wide, dst, R11);
-            } else {
-                save_abi(&mut self.a, sig.results[i], dst, loc);
-            }
-        })
-        .ok()?;
-        self.height += sig.results.len();
-        Some(())
     }
 
     fn branch(&mut self, depth: u32, when: Option<Cond>) -> Option<()> {
@@ -1170,12 +1099,12 @@ impl Emitter<'_> {
                 self.branch((self.control.len() - 1) as u32, Option::None)?;
                 self.dead = 1;
             }
-            0x10 => self.call(arg, Option::None)?,
+            0x10 => self.call(arg, Option::None, pc, rest)?,
             0x11 => {
                 let Pair(ty, table) = extra() else {
                     return Option::None;
                 };
-                self.call(*ty, Some(*table))?;
+                self.call(*ty, Some(*table), pc, rest)?;
             }
             0x1a if self.vectors.last() == Some(&self.height) => {
                 self.vectors.pop();
@@ -1262,6 +1191,26 @@ impl Emitter<'_> {
                     && self.copy_locals(pc, dst, rest)
                 {
                     return Some(());
+                }
+                // A plain assignment can store a register or a nonzero
+                // i32 directly. XOR plus a store is shorter for zero.
+                if op == 0x21 && dst.reg.is_none() {
+                    match self.pending.last().copied() {
+                        Some(Top::Local(src)) if self.local_plan[src].reg.is_some() => {
+                            let reg = self.pop_rhs(dst.wide);
+                            self.flush();
+                            self.a.mov_mr(dst.wide, dst.addr(), reg);
+                            return Some(());
+                        }
+                        Some(Top::Constant(c)) if !dst.wide && c != 0 => {
+                            self.pending.pop();
+                            self.height -= 1;
+                            self.flush();
+                            self.a.mov_mi32(false, dst.addr(), c as i32);
+                            return Some(());
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some(reg) = dst.reg
                     // Older reads may still refer to the previous owner of

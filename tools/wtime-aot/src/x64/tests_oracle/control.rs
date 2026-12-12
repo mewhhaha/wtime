@@ -784,3 +784,78 @@ fn oracle_baseline_select_preserves_ordered_and_unordered_flags() {
         &[],
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_nested_calls_and_mixed_result_assignments() {
+    // Both caller and callee use their parameter across a call. Pass
+    // different values so a missing callee-save restore changes the hash.
+    let mut caller = vec![0x20, 0, 0x41, 5, 0x6a, 0x10, 1];
+    let mut callee = vec![0x20, 0, 0x10, 2];
+    for _ in 0..5 {
+        callee.extend([0x20, 0, 0x6a]);
+    }
+    // Nine integers require both result registers and stack slots. The
+    // eighth overwrites the ninth, in Wasm stack order. Also return a float.
+    for i in 1..=8 {
+        callee.extend([0x20, 0, 0x41, i, 0x6a]);
+    }
+    callee.extend([0x43, 0, 0, 0xc0, 0x3f]);
+    for i in [9, 8, 8, 7, 6, 5, 4, 3, 2, 1] {
+        caller.extend([0x21, i]);
+    }
+    caller.extend([0x20, 9, 0xbc]); // i32.reinterpret_f32
+    for i in 1..=8 {
+        caller.extend([0x41, 31, 0x6c, 0x20, i, 0x6a, 0x20, 0, 0x6a]);
+    }
+    let mut results = vec![0x7f; 9];
+    results.push(0x7d);
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f], &results)]),
+        func_sec(&[0, 1, 0]),
+        export_sec(&[("run", 0, 0)]),
+        code_sec(&[
+            enc_body(&[(8, 0x7f), (1, 0x7d)], &caller),
+            enc_body(&[], &callee),
+            enc_body(&[], &[0x20, 0]),
+        ]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_nested_results",
+        &wasm,
+        &[c("run", ArgSpec::I32(17)), c("run", ArgSpec::I32(i32::MAX))],
+        &[],
+        &[],
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_baseline_overlapping_call_arguments() {
+    // Preserve a value below the call and swap the two volatile locals
+    // into argument registers. Include both signs of floating-point zero.
+    let caller = [
+        0x20, 0, 0x41, 5, 0x6a, 0x21, 1, // a = x + 5
+        0x20, 0, 0x41, 7, 0x6b, 0x21, 2, // b = x - 7
+        0x20, 1, 0x20, 1, 0x20, 2, // a, a, b
+        0x43, 0, 0, 0, 0, 0x43, 0, 0, 0, 0x80, // +0, -0
+        0x10, 1, 0x6a, // a + callee(a, b, +0, -0)
+    ];
+    let callee = [
+        0x20, 0, 0x20, 1, 0x6b, // a - b
+        0x20, 2, 0xbc, 0x73, 0x20, 3, 0xbc, 0x73, // xor both bit patterns
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f, 0x7f, 0x7d, 0x7d], &[0x7f])]),
+        func_sec(&[0, 1]),
+        export_sec(&[("run", 0, 0)]),
+        code_sec(&[enc_body(&[(2, 0x7f)], &caller), enc_body(&[], &callee)]),
+    ]);
+    assert_oracle_matrix(
+        "baseline_overlapping_args",
+        &wasm,
+        &[c("run", ArgSpec::I32(-19))],
+        &[],
+        &[],
+    );
+}

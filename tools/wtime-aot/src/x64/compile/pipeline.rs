@@ -278,20 +278,20 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     // batches even with a single initial worker. Offline PGO keeps full bodies.
     let mut programs = Vec::new();
     let projected = if baseline
-        && (vlimits.compile_threads > 1 || (tiering.is_some() && wasm.len() >= 256 * 1024))
+        && wasm.len() >= 256 * 1024
         && super::baseline::eligible_options(opts)
         && opts.effective_pgo_profile().is_none()
     {
-        // Bound the temporary operation array to 72 MiB (at most one
-        // six-byte operation per input byte). Larger modules, including
-        // large data sections, use the sparse projection alone.
+        // At most one six-byte operation per byte of input gives up to
+        // 72 MiB of operation data. Reserve for two bytes per instruction
+        // and grow as needed. Larger modules keep only admission facts.
         if wasm.len() <= 12 * 1024 * 1024 {
             use super::baseline::Program;
-            wtime_validate::try_validate_projected_with(
+            wtime_validate::try_validate_streaming_with(
                 wasm,
                 &x64_validate_features(),
                 &vlimits,
-                Program::new,
+                |bytes| Program::new(bytes.div_ceil(2)),
                 Program::visit,
             )
             .map(|(projection, ops)| {
@@ -299,12 +299,14 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 projection
             })
         } else {
-            wtime_validate::try_validate_projected(
+            wtime_validate::try_validate_streaming_with(
                 wasm,
                 &x64_validate_features(),
                 &vlimits,
-                module::needs_admission,
+                |_| (),
+                |_, ins| module::needs_admission(ins),
             )
+            .map(|(projection, _)| projection)
         }
     } else {
         None
