@@ -163,8 +163,53 @@ fn xmm_allowed_for(iv: &Interval, reg: Xmm, xmm_pool_mask: u32) -> bool {
         && !(iv.remat.is_some() && (XMM_CALLEE_MASK & bit) != 0)
 }
 
+// Both register classes consult the same weighted neighbors. Recoloring
+// never changes register class. Keep copy edges before ties and preserve
+// input order within each list, including duplicate edges and equal votes.
+struct Neighbors {
+    offsets: Vec<usize>,
+    edges: Vec<(u32, u32)>,
+}
+
+impl Neighbors {
+    fn new(values: usize, copies: &[(u32, u32, u32)], ties: &[(u32, u32, u32)]) -> Self {
+        let edges = copies.iter().chain(ties);
+        let mut offsets = vec![0; values + 1];
+        for &(a, b, _) in edges.clone() {
+            offsets[a as usize] += 1;
+            offsets[b as usize] += 1;
+        }
+        let mut end = 0;
+        for offset in &mut offsets {
+            end += *offset;
+            *offset = end;
+        }
+        // Fill backwards so the end offsets become the final starts.
+        let mut data = vec![(0, 0); end];
+        for &(a, b, w) in edges.rev() {
+            offsets[b as usize] -= 1;
+            data[offsets[b as usize]] = (a, w);
+            offsets[a as usize] -= 1;
+            data[offsets[a as usize]] = (b, w);
+        }
+        Self {
+            offsets,
+            edges: data,
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Neighbors {
+    type Output = [(u32, u32)];
+
+    fn index(&self, value: usize) -> &Self::Output {
+        &self.edges[self.offsets[value]..self.offsets[value + 1]]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recolor_gp_registers(
+    incoming: &Neighbors,
     gps: &[Interval],
     pool: &[(u32, u32)],
     copy_edges: &[(u32, u32, u32)],
@@ -179,11 +224,6 @@ fn recolor_gp_registers(
         return Some(());
     }
     let gp_pool_mask = gp_pool.iter().fold(0u16, |m, g| m | (1u16 << g.id()));
-    let mut incoming: Vec<Vec<(u32, u32)>> = vec![Vec::new(); locs.len()];
-    for &(p, a, weight) in copy_edges.iter().chain(tie_edges.iter()) {
-        incoming[p as usize].push((a, weight));
-        incoming[a as usize].push((p, weight));
-    }
     let mut occupied: [Occupied; 16] = Default::default();
     let mut pinned = vec![false; locs.len()];
     for loc in &*locs {
@@ -199,10 +239,11 @@ fn recolor_gp_registers(
         }
     }
 
-    let run_single_pass = |max_iters: usize,
-                           occupied: &mut [Occupied; 16],
-                           locs: &mut [Loc],
-                           work: &mut Work|
+    let mut votes: Vec<(Loc, u64)> = Vec::new();
+    let mut run_single_pass = |max_iters: usize,
+                               occupied: &mut [Occupied; 16],
+                               locs: &mut [Loc],
+                               work: &mut Work|
      -> Option<()> {
         for _ in 0..max_iters {
             let mut changed = false;
@@ -216,7 +257,7 @@ fn recolor_gp_registers(
                 }
                 // Count all incident edge copies, including existing agreements, before moving
                 // a register. Physical operands of rematerialized addresses keep their binding.
-                let mut votes: Vec<(Loc, u64)> = Vec::new();
+                votes.clear();
                 for &(other, weight) in &incoming[index] {
                     let other = locs[other as usize];
                     work.take(1 + votes.len())?;
@@ -236,7 +277,7 @@ fn recolor_gp_registers(
                     .find(|(l, _)| *l == Loc::Gp(current))
                     .map_or(0, |(_, w)| *w);
                 super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
-                for (other, w) in votes {
+                for &(other, w) in &votes {
                     if w <= current_votes {
                         break;
                     }
@@ -400,6 +441,7 @@ fn recolor_gp_registers(
 
 #[allow(clippy::too_many_arguments)]
 fn recolor_xmm_registers(
+    incoming: &Neighbors,
     fps: &[Interval],
     pool: &[(u32, u32)],
     copy_edges: &[(u32, u32, u32)],
@@ -413,16 +455,9 @@ fn recolor_xmm_registers(
         return Some(());
     }
     let xmm_pool_mask = xmm_pool.iter().fold(0u32, |m, x| m | (1u32 << x.id()));
-    let mut incoming: Vec<Vec<(u32, u32)>> = vec![Vec::new(); locs.len()];
-    let mut any_xmm_edge = false;
-    for &(p, a, weight) in copy_edges.iter().chain(tie_edges.iter()) {
-        if matches!(locs[p as usize], Loc::Xmm(_)) || matches!(locs[a as usize], Loc::Xmm(_)) {
-            incoming[p as usize].push((a, weight));
-            incoming[a as usize].push((p, weight));
-            any_xmm_edge = true;
-        }
-    }
-    if !any_xmm_edge {
+    if !fps.iter().any(|iv| {
+        matches!(locs[iv.val as usize], Loc::Xmm(_)) && !incoming[iv.val as usize].is_empty()
+    }) {
         return Some(());
     }
     let mut occupied: [Occupied; 32] = std::array::from_fn(|_| Occupied::new());
@@ -434,10 +469,11 @@ fn recolor_xmm_registers(
         }
     }
 
-    let run_single_pass = |max_iters: usize,
-                           occupied: &mut [Occupied; 32],
-                           locs: &mut [Loc],
-                           work: &mut Work|
+    let mut votes: Vec<(Loc, u64)> = Vec::new();
+    let mut run_single_pass = |max_iters: usize,
+                               occupied: &mut [Occupied; 32],
+                               locs: &mut [Loc],
+                               work: &mut Work|
      -> Option<()> {
         for _ in 0..max_iters {
             let mut changed = false;
@@ -449,7 +485,7 @@ fn recolor_xmm_registers(
                 if incoming[index].is_empty() {
                     continue;
                 }
-                let mut votes: Vec<(Loc, u64)> = Vec::new();
+                votes.clear();
                 for &(other, weight) in &incoming[index] {
                     let other = locs[other as usize];
                     work.take(1 + votes.len())?;
@@ -469,7 +505,7 @@ fn recolor_xmm_registers(
                     .find(|(l, _)| *l == Loc::Xmm(current))
                     .map_or(0, |(_, w)| *w);
                 super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
-                for (other, w) in votes {
+                for &(other, w) in &votes {
                     if w <= current_votes {
                         break;
                     }
@@ -787,7 +823,9 @@ pub(super) fn apply(
     // assignment, including when the bounded optional search runs out of work.
     let mut tentative = locs.clone();
     let mut work = Work(MAX_WORK);
+    let incoming = Neighbors::new(locs.len(), copy_slice, tie_slice);
     if recolor_gp_registers(
+        &incoming,
         gps,
         pool,
         copy_slice,
@@ -800,6 +838,7 @@ pub(super) fn apply(
     )
     .is_some()
         && recolor_xmm_registers(
+            &incoming,
             fps,
             pool,
             copy_slice,
@@ -811,6 +850,7 @@ pub(super) fn apply(
         )
         .is_some()
     {
+        drop(incoming);
         if *frame == 0 || copy_slice.is_empty() {
             *locs = tentative;
         } else if let Some(bytes) = pack_spills(
@@ -850,6 +890,35 @@ mod tests {
             remat_addr: None,
             remat_hoisted: false,
         }
+    }
+
+    #[test]
+    fn equal_votes_prefer_first_copy_even_with_repeated_and_reversed_edges() {
+        // v1 and v2 overlap, so only one can share v0's register. Both get
+        // four votes. v2 wins by encounter order despite its higher index.
+        let intervals = [interval(0, 0, 2), interval(1, 2, 4), interval(2, 2, 4)];
+        let mut locs = vec![Loc::Gp(Gp::Rax), Loc::Gp(Gp::Rcx), Loc::Gp(Gp::Rdx)];
+        let mut edges = JoinEdges::new(true, 3);
+        edges.add(2, 0, 1);
+        edges.add(0, 1, 4);
+        edges.add(2, 0, 1);
+        edges.add_tie(0, 2, 2);
+        apply(
+            edges,
+            &intervals,
+            &[],
+            &[],
+            &mut locs,
+            &[1; 3],
+            &[Gp::Rax, Gp::Rcx, Gp::Rdx],
+            0,
+            &[None; 3],
+            &[],
+            &[None; 3],
+            i64::MAX,
+            &mut 0,
+        );
+        assert_eq!(locs, [Loc::Gp(Gp::Rdx), Loc::Gp(Gp::Rcx), Loc::Gp(Gp::Rdx)]);
     }
 
     #[test]

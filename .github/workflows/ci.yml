@@ -242,14 +242,16 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-component-host/Cargo.toml
-      - run: cargo test --locked --manifest-path tools/wtime-component-host/Cargo.toml
+      # The 64-client reactor test measures a 50 ms deadline on shared Windows runners.
+      # Optimize the component host in both modes while retaining test assertions.
+      - run: cargo test --locked --config profile.test.package.wtime-component-host.opt-level=1 --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo clippy --locked --all-targets --features tls --manifest-path tools/wtime-component-host/Cargo.toml -- -D warnings
       - name: Check wtime-component-host (--features tls) rustdoc builds cleanly with -D warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --features tls --manifest-path tools/wtime-component-host/Cargo.toml
-      - run: cargo test --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml
+      - run: cargo test --locked --config profile.test.package.wtime-component-host.opt-level=1 --features tls --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo fmt --manifest-path tools/wtime-c-api/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-c-api/Cargo.toml -- -D warnings
       - name: Check wtime-c-api rustdoc builds cleanly with -D warnings
