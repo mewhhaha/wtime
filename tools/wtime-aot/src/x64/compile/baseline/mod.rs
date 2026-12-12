@@ -5,6 +5,7 @@ mod cache;
 pub(super) use cache::{Reuse, empty_cache, snapshot, snapshot_ref};
 mod emit;
 mod numeric;
+mod store;
 use super::ops::{self, Program};
 
 use super::{RodataConsts, ValidatedBacking, X64CompileOptions};
@@ -18,18 +19,34 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) fn eligible(m: &X64Module, opts: &X64CompileOptions) -> bool {
-    eligible_options(opts)
+    let store = opts.target == crate::x64::module::X64Target::StoreCdylib;
+    // The Store path uses full decoded bodies and SSA throughout. Keep
+    // sessions, profiles and special layouts on the optimizing pipeline.
+    let supported = if store {
+        standard_options(opts)
+            && opts.effective_pgo_profile().is_none()
+            && opts.inc_cache_dir.is_none()
+            && opts.cache_key_salt.is_none()
+            && m.extra_memories.is_empty()
+            && m.imported_globals.is_empty()
+            && !m.uses_call_ref
+    } else {
+        eligible_options(opts) && !m.memory64
+    };
+    supported
         && !m.uses_gc
         && !m.uses_exceptions
         && !m.uses_continuations
         && !m.uses_threads
-        && !m.memory64
         && !m.memory_shared
 }
 
 pub(super) fn eligible_options(opts: &X64CompileOptions) -> bool {
-    opts.target != crate::x64::module::X64Target::StoreCdylib
-        && !opts.debug_info
+    opts.target != crate::x64::module::X64Target::StoreCdylib && standard_options(opts)
+}
+
+fn standard_options(opts: &X64CompileOptions) -> bool {
+    !opts.debug_info
         && !opts.consume_fuel
         && !opts.spectre_mitigations
         && opts.pgo_gen_path.is_none()
@@ -43,6 +60,7 @@ pub(super) fn eligible_options(opts: &X64CompileOptions) -> bool {
 struct Scratch {
     program: Program,
     lowering: OptIrScratch,
+    store: store::Scratch,
     opt: opt::Stage2Scratch,
     alloc: RegallocScratch,
 }
@@ -101,8 +119,10 @@ struct Plan {
     hot: Vec<bool>,
 }
 
+const MAX_LEAF_INSTRUCTIONS: usize = 64;
+
 impl Plan {
-    fn prepare_profile(
+    fn prepare_optimization(
         &mut self,
         compiler: &Compiler<'_>,
         entries: Option<Vec<bool>>,
@@ -117,12 +137,12 @@ impl Plan {
                 .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
                 .collect(),
         };
-        // Keep only small, read-only, frequently called helpers for inlining.
+        // Only inline small, read-only helpers from the selected set.
         // An online sample may use projected validation, so request full
         // instructions only for the selected bodies.
         let mut scratch = OptIrScratch::default();
-        for (i, &frequent) in hot.iter().enumerate() {
-            if !frequent || compiler.instruction_count(i) > 64 {
+        for (i, &selected) in hot.iter().enumerate() {
+            if !selected || compiler.instruction_count(i) > MAX_LEAF_INSTRUCTIONS {
                 continue;
             }
             budget.check_deadline()?;
@@ -185,7 +205,10 @@ impl Plan {
             compiler.body(i)?
         } else {
             let body = compiler.body(i)?;
-            if !optimize_hot {
+            // The direct emitter assumes memory32 and a standalone context.
+            // Store modules keep the common checked SSA lowering, including
+            // memory64 addressing, host imports and runtime traps.
+            if !optimize_hot && opts.target != crate::x64::module::X64Target::StoreCdylib {
                 scratch.program.lower_body(&body.instructions);
                 if let Some(asm) =
                     emit::compile(&body, &scratch.program, module, layout, ro, fi, budget)?
@@ -237,7 +260,7 @@ impl Plan {
                 .map_err(Clone::clone)?
                 .as_ref()
                 .ok_or("x64: cannot allocate baseline effect summary")?;
-            // Profile counts choose the tier. Do not feed edge IDs from a
+            // Selection is per function. Do not feed edge IDs from a
             // different inlining plan into loop expansion or block placement.
             opt::optimize_func_stage2_with_pgo(
                 &mut ir,
@@ -257,7 +280,11 @@ impl Plan {
         } else {
             // Fallback bodies still need coherent control flow and SSA,
             // but do not pay for speculative loop expansion or scheduling.
-            opt::prune_early_block_params(&mut ir, Some(budget))?;
+            if opts.target == crate::x64::module::X64Target::StoreCdylib {
+                scratch.store.prune(&mut ir, budget)?;
+            } else {
+                opt::prune_early_block_params(&mut ir, Some(budget))?;
+            }
         }
         if opts.verify {
             verify_ir(&ir, module)?;
@@ -337,7 +364,7 @@ impl Compiler<'_> {
             }
         }
         let mut plan = Plan::default();
-        plan.prepare_profile(self, Some(hot))?;
+        plan.prepare_optimization(self, Some(hot))?;
         // A scene change can make hundreds of functions hot together.
         // Leave cores for the guest and renderer. Small batches stay serial.
         let workers = super::resolve_jobs(self.opts.jobs)
@@ -368,7 +395,11 @@ impl Compiler<'_> {
             ..Plan::default()
         };
         if self.opts.effective_pgo_profile().is_some() {
-            plan.prepare_profile(self, None)?;
+            plan.prepare_optimization(self, None)?;
+        } else if self.opts.target == crate::x64::module::X64Target::StoreCdylib
+            && let Some(entries) = store::select_kernels(&decoded.code, self.module, self.budget)?
+        {
+            plan.prepare_optimization(self, Some(entries))?;
         }
         let selected: Vec<_> = (0..decoded.code.len()).collect();
         self.finish(self.compile_batch(&plan, &selected, workers))

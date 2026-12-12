@@ -1828,8 +1828,10 @@ pub(crate) fn compile_wasm_so(
     outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
     #[cfg(target_arch = "x86_64")]
-    if engine.config().opt_level == OptLevel::ShortRun
-        && engine.config().cache.is_none()
+    if matches!(
+        engine.config().opt_level,
+        OptLevel::ShortRun | OptLevel::FastCompile
+    ) && engine.config().cache.is_none()
         && engine.config().artifact_cache_dir.is_none()
         && engine.inner.aot_session.is_none()
         && engine.config().pgo_profile.is_none()
@@ -1840,7 +1842,12 @@ pub(crate) fn compile_wasm_so(
         // This path always validates the complete binary under the engine's
         // exact feature set and limits. It never consults a validation cache.
         let opts = x64_store_options(engine, policy);
-        return wtime_aot::x64::compile_wasm_to_x64_short_run(wasm_bytes, &opts)
+        let compile = if engine.config().opt_level == OptLevel::FastCompile {
+            wtime_aot::x64::compile_wasm_to_x64_baseline
+        } else {
+            wtime_aot::x64::compile_wasm_to_x64_short_run
+        };
+        return compile(wasm_bytes, &opts)
             .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")));
     }
     Module::validate(engine, wasm_bytes)?;

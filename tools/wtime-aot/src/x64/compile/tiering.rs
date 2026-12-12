@@ -39,7 +39,8 @@ pub(super) fn reserve_slots(
     n: usize,
 ) -> Result<(), X64CompileError> {
     use X64CompileError::AdmissionRejected;
-    if !baseline::eligible(module, opts)
+    if opts.target == crate::x64::module::X64Target::StoreCdylib
+        || !baseline::eligible(module, opts)
         || n == 0
         || !module.dyn_tables.is_empty()
         || !module.extra_memories.is_empty()
