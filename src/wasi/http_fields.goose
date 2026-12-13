@@ -54,6 +54,12 @@ fn new_message(ctx: Preview2&, msg: HttpMessage) -> u64 {
     return ctx.next_http;
 }
 
+fn recycle_message(ctx: Preview2&, m: const HttpMessage&) {
+    for b in [m.headers,m.trailers,m.body,m.path,m.method,m.scheme,m.authority,m.exchange.line,m.exchange.wire] {
+        if b.cap > 0 { ctx.http_free.push(b); }
+    }
+}
+
 fn unref_message(ctx: Preview2&, key: u64) {
     var current = key;
     while current != 0 {
@@ -61,9 +67,7 @@ fn unref_message(ctx: Preview2&, key: u64) {
         if m {
             m.refs -= 1;
             if m.refs > 0 { return; }
-            for b in [m.headers,m.trailers,m.body,m.path,m.method,m.scheme,m.authority,m.exchange.line,m.exchange.wire] {
-                if b.cap > 0 { ctx.http_free.push(b); }
-            }
+            recycle_message(ctx,m);
             if m.exchange.active { close_file(m.exchange.fd); ctx.inflight_http -= 1; }
             let request = m.exchange.request;
             let _ = ctx.messages.remove(current);
@@ -73,7 +77,15 @@ fn unref_message(ctx: Preview2&, key: u64) {
 }
 
 fn release_http(ctx: Preview2&, kind: u32, key: u64) {
-    if kind == ctx.http.wait { unref_message(ctx,key); }
+    if kind == ctx.http.ids[HR_WRITER] {
+        // Dropping an unfinished body aborts the request even if a derived
+        // output stream or an outstanding future still holds its message.
+        let m = ctx.messages.get(key);
+        if m {
+            if !m.finished { m.finished = true; m.error = 7; }
+        }
+        unref_message(ctx,key);
+    } else if kind == ctx.http.wait { unref_message(ctx,key); }
     else if kind == ctx.input {
         let p = ctx.http_inputs.get(key);
         if p { unref_message(ctx, p); let _ = ctx.http_inputs.remove(key); }

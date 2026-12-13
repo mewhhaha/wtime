@@ -23,6 +23,31 @@ fn http_trim(s: const u8[:]) -> const u8[:] {
     return s[a..b];
 }
 
+fn http_tokens<H>(headers: const u8[:], field: const u8[:]) {
+    each_header(headers) { k,v =>
+        if k == field {
+            var start: i64 = 0;
+            for i in v.len+1 {
+                if i == v.len || v[i] == ',' {
+                    let token = http_trim(v[start..i]);
+                    if token.len != 0 { H(token); }
+                    start = i+1;
+                }
+            }
+        }
+    };
+}
+
+fn http_persistent(headers: const u8[:], old: bool) -> bool {
+    var keep = !old;
+    var close = false;
+    http_tokens(headers,"connection") { token =>
+        if http_eq(token,"close") { close = true; }
+        if http_eq(token,"keep-alive") { keep = true; }
+    };
+    return keep && !close;
+}
+
 fn http_number(s: const u8[:], radix: i64) -> i64 {
     if s.len == 0 { return -1; }
     var n: i64 = 0;
@@ -92,6 +117,10 @@ fn http_serialize(ctx: Preview2&, req: HttpMessage&, x: HttpExchange&) -> i64 {
     var length = false;
     var transfer = false;
     let headers = http_bytes(ctx,req.headers);
+    x.persistent = !x.connect && http_persistent(headers,false);
+    // RFC 9110 methods are case sensitive, including custom WIT variants.
+    x.retryable = x.head || method == "GET" || method == "OPTIONS" || method == "PUT" ||
+        method == "DELETE" || method == "TRACE";
     each_header(headers) { k,v =>
         let _ = v;
         if k == "host" { host = true; }
@@ -147,7 +176,8 @@ fn http_parse_field(ctx: Preview2&, x: HttpExchange&, dest: HttpBuf&, line: cons
     return -1;
 }
 
-// -1 needs more input, -2 is a complete message, >= 0 is a WASI error.
+// -1 needs input, -2 is complete, -3 requests a 100 Continue before
+// consuming the body, -4 rejects an expectation. Nonnegative codes are WASI errors.
 fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
     let state = m.exchange.framing;
     if state == HTTP_STATUS_LINE && m.exchange.incoming {
@@ -169,12 +199,14 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
             (line.len > 12 && line[12] != ' ') { return 35; }
         let status = http_number(line[9..12],10);
         if status < 100 || status > 599 { return 35; }
+        m.exchange.http10 = line[..8] == "HTTP/1.0";
         m.status = status as u64;
         m.exchange.framing = HTTP_HEADER_LINE;
     } else if state == HTTP_HEADER_LINE {
         if line.len > 0 { return http_parse_field(ctx,m.exchange,m.headers,line,false); }
         m.exchange.count = 0;
         m.exchange.total = 0;
+        var expect = false;
         if m.exchange.incoming {
             var hosts: i64 = 0;
             each_header(http_bytes(ctx,m.headers)) { key,value =>
@@ -187,6 +219,12 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
             };
             if hosts > 1 || (hosts == 0 && !m.exchange.http10) { return 35; }
             if hosts == 0 { http_put(ctx,m.authority,"localhost"); }
+            if m.exchange.remaining > ctx.max_http_body_bytes { return 35; }
+            var invalid = false;
+            http_tokens(http_bytes(ctx,m.headers),"expect") { token =>
+                if http_eq(token,"100-continue") { expect = true; } else { invalid = true; }
+            };
+            if invalid { return -4; }
             if !m.exchange.chunked && m.exchange.remaining < 0 { return -2; }
         }
         if m.status < 200 {
@@ -203,6 +241,7 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         else if m.exchange.remaining < 0 { m.exchange.framing = HTTP_UNTIL_EOF; }
         else if m.exchange.remaining > ctx.max_http_body_bytes { return 28; }
         else { m.exchange.framing = HTTP_FIXED; }
+        if expect && !m.exchange.http10 { return -3; }
     } else if state == HTTP_CHUNK_SIZE {
         var end: i64 = 0;
         while end < line.len && line[end] != ';' { end += 1; }
@@ -221,8 +260,8 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
     return -1;
 }
 
-fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:]) -> i64 {
-    var p: i64 = 0;
+// Leave p on the first byte of a pipelined request or unread response.
+fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:], p: i64&) -> i64 {
     while p < data.len {
         let state = m.exchange.framing;
         if state == HTTP_CHUNK_DATA || state == HTTP_FIXED || state == HTTP_UNTIL_EOF {

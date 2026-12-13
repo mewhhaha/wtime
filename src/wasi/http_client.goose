@@ -48,11 +48,15 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, addr: u8[28]&) -> i64 {
     return -1;
 }
 
-fn http_deadline(m: HttpMessage&, index: i64) -> i64 {
+// Request options may shorten the configured host deadlines. For writes
+// use the between-bytes option first, then the first-byte option.
+fn http_deadline(ctx: const Preview2&, m: const HttpMessage&, index: i64) -> i64 {
     let now = clock_ns();
-    if !m.configured[index] { return now + (if index == 0 { 10000000000 } else { 30000000000 }); }
-    if m.timeouts[index] > (9223372036854775807-now) as u64 { return 9223372036854775807; }
-    return now+(m.timeouts[index] as i64);
+    var timeout = if index == 0 { ctx.connect_timeout_ns } else { ctx.io_timeout_ns };
+    let slot = if index == 3 { if m.configured[2] { 2 } else { 1 } } else { index };
+    if m.configured[slot] && m.timeouts[slot] < timeout { timeout = m.timeouts[slot]; }
+    if timeout > (9223372036854775807-now) as u64 { return 9223372036854775807; }
+    return now+(timeout as i64);
 }
 
 fn http_io_error(rc: i64) -> i64 {
@@ -60,6 +64,66 @@ fn http_io_error(rc: i64) -> i64 {
     if rc == -110 { return 9; }
     if rc == -104 || rc == -103 || rc == -32 { return 7; }
     return 38;
+}
+
+// Keep entries in insertion order. Unlike socket addresses, origins
+// distinguish different host names that resolve to the same IP address.
+fn idle_remove(ctx: Preview2&, i: i64) -> i64 {
+    let fd = ctx.http_idle[i].fd;
+    for j in i+1..ctx.http_idle.len { ctx.http_idle[j-1] = ctx.http_idle[j]; }
+    let _ = ctx.http_idle.pop();
+    return fd;
+}
+
+fn idle_expire(ctx: Preview2&, now: i64) {
+    while ctx.http_idle.len != 0 && now-ctx.http_idle[0].since >= 30000000000 {
+        close_file(idle_remove(ctx,0));
+    }
+}
+
+fn idle_take(ctx: Preview2&, authority: const u8[:]) -> i64 {
+    let host, port = http_authority(authority);
+    idle_expire(ctx,clock_ns());
+    var i = ctx.http_idle.len;
+    while i > 0 {
+        i -= 1;
+        if port != ctx.http_idle[i].port || !http_eq(host,ctx.http_idle[i].host) { continue; }
+        let fd = idle_remove(ctx,i);
+        // Readability on an idle HTTP socket indicates EOF or extra bytes.
+        if wait_socket(fd,1,0) == 0 { return fd; }
+        close_file(fd);
+    }
+    return -1;
+}
+
+fn idle_put(ctx: Preview2&, fd: i64, authority: const u8[:]) {
+    if wait_socket(fd,1,0) != 0 { close_file(fd); return; }
+    let host, port = http_authority(authority);
+    let now = clock_ns();
+    idle_expire(ctx,now);
+    if ctx.http_idle.len >= 64 { close_file(idle_remove(ctx,0)); }
+    var first: i64 = -1;
+    var n: i64 = 0;
+    for i in ctx.http_idle.len {
+        if port == ctx.http_idle[i].port && http_eq(host,ctx.http_idle[i].host) {
+            if n == 0 { first = i; }
+            n += 1;
+        }
+    }
+    if n >= 8 { close_file(idle_remove(ctx,first)); }
+    var idle = IdleHttp { port: port, fd: fd, since: now, .. };
+    idle.host.append(host);
+    ctx.http_idle.push(idle);
+}
+
+fn http_start_connection(ctx: const Preview2&, m: HttpMessage&) -> i64 {
+    m.exchange.fd = native_socket(0,m.exchange.addr[0],1,m.exchange.addr);
+    if m.exchange.fd < 0 { return http_io_error(m.exchange.fd); }
+    m.exchange.deadline = http_deadline(ctx,m,0);
+    let rc = native_socket(2,m.exchange.fd,0,m.exchange.addr);
+    if rc < 0 && rc != -115 { return http_io_error(rc); }
+    m.exchange.phase = 1;
+    return -1;
 }
 
 // Progress is cooperative. A future can be driven by get, ready, block,
@@ -74,13 +138,16 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
             }
             let err = http_serialize(ctx,req,m.exchange);
             if err >= 0 { return err; }
+            if !m.exchange.connect { m.exchange.fd = idle_take(ctx,http_bytes(ctx,req.authority)); }
         } else { return 35; }
-        m.exchange.fd = native_socket(0,m.exchange.addr[0],1,m.exchange.addr);
-        if m.exchange.fd < 0 { return http_io_error(m.exchange.fd); }
-        m.exchange.deadline = http_deadline(m,0);
-        let rc = native_socket(2,m.exchange.fd,0,m.exchange.addr);
-        if rc < 0 && rc != -115 { return http_io_error(rc); }
-        m.exchange.phase = 1;
+        if m.exchange.fd >= 0 {
+            m.exchange.reused = true;
+            m.exchange.phase = 2;
+            m.exchange.deadline = http_deadline(ctx,m,3);
+        } else {
+            let code = http_start_connection(ctx,m);
+            if code >= 0 { return code; }
+        }
     }
     let fd = m.exchange.fd;
     if m.exchange.phase == 1 {
@@ -89,7 +156,7 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
         let err = native_socket(8,fd,0,m.exchange.addr);
         if err < 0 { return http_io_error(err); }
         m.exchange.phase = 2;
-        m.exchange.deadline = http_deadline(m,2);
+        m.exchange.deadline = http_deadline(ctx,m,3);
     }
     if m.exchange.phase == 2 {
         let bytes = http_bytes(ctx,m.exchange.wire);
@@ -99,10 +166,9 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
             if rc == -11 { return if clock_ns() >= m.exchange.deadline { 10 } else { -1 }; }
             if rc <= 0 { return http_io_error(rc); }
             m.exchange.sent += rc;
-            m.exchange.deadline = http_deadline(m,2);
         }
         m.exchange.phase = 3;
-        m.exchange.deadline = http_deadline(m,1);
+        m.exchange.deadline = http_deadline(ctx,m,1);
     }
     var empty: u8[0] = [];
     var buf: u8[8192] = [0;8192];
@@ -112,8 +178,11 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
         if rc == -11 { return if clock_ns() >= m.exchange.deadline { 9 } else { -1 }; }
         if rc < 0 { return http_io_error(rc); }
         if rc == 0 { return if m.exchange.framing == HTTP_UNTIL_EOF { -2 } else { 25 }; }
-        m.exchange.deadline = http_deadline(m,2);
-        let action = http_feed(ctx,m,buf[..rc]);
+        m.exchange.deadline = http_deadline(ctx,m,2);
+        m.exchange.received = true;
+        var used: i64 = 0;
+        let action = http_feed(ctx,m,buf[..rc],used);
+        if used != rc { m.exchange.persistent = false; }
         if action != -1 { return action; }
     }
     return -1;
@@ -124,11 +193,23 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
     let m = ctx.messages.get(key);
     if m {
         if !m.exchange.active { return true; }
-        let rc = http_step(ctx,m);
+        var rc = http_step(ctx,m);
+        // Retry exactly once after a failed pooled write or a disconnect
+        // before any response byte, and only for idempotent methods.
+        if (rc == 7 || rc == 25) && m.exchange.reused && m.exchange.retryable && !m.exchange.received {
+            close_file(m.exchange.fd);
+            m.exchange.reused = false;
+            m.exchange.sent = 0;
+            rc = http_start_connection(ctx,m);
+        }
         if rc == -1 { return false; }
         if rc >= 0 { m.error = rc; }
         request = m.exchange.request;
-        close_file(m.exchange.fd);
+        let req = ctx.messages.get(request);
+        if rc == -2 && m.exchange.persistent && m.exchange.framing != HTTP_UNTIL_EOF &&
+            http_persistent(http_bytes(ctx,m.headers),m.exchange.http10) && req {
+            idle_put(ctx,m.exchange.fd,http_bytes(ctx,req.authority));
+        } else { close_file(m.exchange.fd); }
         ctx.inflight_http -= 1;
         if m.exchange.line.cap != 0 { ctx.http_free.push(m.exchange.line); }
         if m.exchange.wire.cap != 0 { ctx.http_free.push(m.exchange.wire); }
@@ -165,7 +246,7 @@ fn http_open(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, options:
     if code >= 0 { unref_message(ctx,key); return code,wcomp::ComponentError {}; }
     msg.exchange.request = key;
     msg.exchange.active = true;
-    msg.exchange.deadline = http_deadline(msg,2);
+    msg.exchange.deadline = http_deadline(ctx,msg,3);
     ctx.inflight_http += 1;
     let future = new_message(ctx,msg);
     var val = wcomp::ComponentVal {};

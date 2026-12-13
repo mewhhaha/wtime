@@ -176,8 +176,7 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
         if code >= 0 { out = wcomp::variant_value(inst,out.ty,1,http_error_value(ctx,inst,code)); }
         return err;
     }
-    if id == HTTP_FUTURE_GET && !http_progress(ctx,key) { return wcomp::ComponentError {};
-    }
+    if id == HTTP_FUTURE_GET && !http_progress(ctx,key) { return wcomp::ComponentError {}; }
     let m = ctx.messages.get(key);
     if m {
         if id == HTTP_SEND {

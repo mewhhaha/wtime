@@ -150,7 +150,18 @@ struct HttpBuf {
     cap: i64 = 0,
 }
 
+struct IdleHttp {
+    host: u8[..512] = "",
+    port: i64,
+    fd: i64,
+    since: i64,
+}
+
 struct HttpExchange {
+    reused: bool = false,
+    retryable: bool = false,
+    received: bool = false,
+    persistent: bool = false,
     incoming: bool = false,
     http10: bool = false,
     active: bool = false,
@@ -203,8 +214,11 @@ root struct Preview2 {
     max_http_headers: i64 = 256,
     max_http_header_bytes: i64 = 65536,
     max_http_body_bytes: i64 = 16777216,
+    connect_timeout_ns: u64 = 10000000000,
+    io_timeout_ns: u64 = 30000000000,
     max_inflight_http_requests: i64 = 64,
     inflight_http: i64 = 0,
+    http_idle: IdleHttp[>..] = [],
     http_grants: HttpGrant[>..] = [],
     next_http: u64 = 0,
     http_pool: u8[>..] = [],

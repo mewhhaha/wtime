@@ -78,6 +78,8 @@ fn close_sockets(ctx: Preview2&) {
     ctx.sockets.each() { id, sock => let _ = id; close_file(sock.fd); };
     ctx.sockets.clear();
     ctx.messages.each() { id, m => let _ = id; if m.exchange.active { close_file(m.exchange.fd); } };
+    for idle in ctx.http_idle { close_file(idle.fd); }
+    ctx.http_idle.clear();
     ctx.messages.clear();
     ctx.http_pool.clear();
     ctx.http_free.clear();

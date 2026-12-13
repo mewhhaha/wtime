@@ -57,7 +57,11 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
 def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
     import socket
 
+    import check_http
+
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
+    check_http.check_options(elf)
+    check_http.check_client(elf)
     root = ROOT / "tests/fixtures/wasi"
     cases = {
         "/plain": b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",

@@ -1,5 +1,6 @@
 """Replay HTTP portions of the Rust wasi_http_sockets_async integration tests."""
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -46,9 +47,12 @@ def check_command(runner):
             sent.result()
 
 
-def check_server(runner, regression=False):
-    guest = "http-server.wasm" if regression else "http-incoming.wasm"
-    cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", GUESTS / guest]
+@contextmanager
+def serve(runner, guest, mode=None):
+    if mode:
+        cmd = [runner, "--allow-files", GUESTS, "--", GUESTS / guest, mode]
+    else:
+        cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", GUESTS / guest]
     with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             if not select.select([proc.stderr], [], [], 20)[0]:
@@ -58,42 +62,9 @@ def check_server(runner, regression=False):
             assert match, line
             addr = ("127.0.0.1", int(match[1]))
 
-            def send(data, status, expected=None):
-                with socket.create_connection(addr, timeout=10) as conn:
-                    conn.sendall(data)
-                    resp = bytearray()
-                    while chunk := conn.recv(4096):
-                        resp.extend(chunk)
-                assert resp.startswith(b"HTTP/1.1 " + status + b"\r\n"), resp
-                if expected is not None:
-                    assert b"\r\nx-handled: aot\r\n" in resp.lower(), resp
-                    assert resp.partition(b"\r\n\r\n")[2] == expected, resp
-
-                return resp
-
-            if regression:
-                # The CLI does not expose the test's raised header quota.
-                ok = b"200 OK"
-                close = b"Connection: close\r\n\r\n"
-                head = send(b"HEAD /head HTTP/1.1\r\nHost: localhost\r\n" + close, ok)
-                assert head.endswith(b"\r\n\r\n"), head
-                empty = send(b"GET /204 HTTP/1.1\r\nHost: localhost\r\n" + close, b"204 No Content")
-                assert empty.endswith(b"\r\n\r\n") and b"content-length" not in empty.lower(), empty
-                assert b"transfer-encoding" not in empty.lower(), empty
-                trailers = send(b"POST /trailers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-                                b"Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Client-Trailer: req-ok\r\n\r\n", ok)
-                assert b"transfer-encoding: chunked" in trailers.lower(), trailers
-                assert b"4\r\ntr=1\r\n" in trailers and b"x-server-trailer: resp-ok" in trailers.lower(), trailers
-                send(b"GET /head HTTP/1.1\r\nUser-Agent: test\r\n" + close, b"400 Bad Request")
-                send(b"GET /head HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n" + close, b"400 Bad Request")
-                return
-
-            ok = b"201 Created"
-            send(b"GET /live-get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", ok, b"/live-get|")
-            send(b"POST /live-post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n"
-                 b"Connection: close\r\n\r\nbody-live", ok, b"/live-post|body-live")
-            send(b"POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
-                 b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"400 Bad Request")
+            yield addr
+            if mode:
+                assert proc.wait(timeout=10) == 0
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -101,6 +72,239 @@ def check_server(runner, regression=False):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+
+def check_server(runner, regression=False):
+    guest = "http-server.wasm" if regression else "http-incoming.wasm"
+    with serve(runner, guest) as addr:
+        def send(data, status, expected=None):
+            with socket.create_connection(addr, timeout=10) as conn:
+                conn.sendall(data)
+                resp = bytearray()
+                while chunk := conn.recv(4096):
+                    resp.extend(chunk)
+            assert resp.startswith(b"HTTP/1.1 " + status + b"\r\n"), resp
+            if expected is not None:
+                assert b"\r\nx-handled: aot\r\n" in resp.lower(), resp
+                assert resp.partition(b"\r\n\r\n")[2] == expected, resp
+
+            return resp
+
+        if regression:
+            # The CLI does not expose the test's raised header quota.
+            ok = b"200 OK"
+            close = b"Connection: close\r\n\r\n"
+            head = send(b"HEAD /head HTTP/1.1\r\nHost: localhost\r\n" + close, ok)
+            assert head.endswith(b"\r\n\r\n"), head
+            empty = send(b"GET /204 HTTP/1.1\r\nHost: localhost\r\n" + close, b"204 No Content")
+            assert empty.endswith(b"\r\n\r\n") and b"content-length" not in empty.lower(), empty
+            assert b"transfer-encoding" not in empty.lower(), empty
+            trailers = send(b"POST /trailers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                            b"Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Client-Trailer: req-ok\r\n\r\n", ok)
+            assert b"transfer-encoding: chunked" in trailers.lower(), trailers
+            assert b"4\r\ntr=1\r\n" in trailers and b"x-server-trailer: resp-ok" in trailers.lower(), trailers
+            send(b"GET /head HTTP/1.1\r\nUser-Agent: test\r\n" + close, b"400 Bad Request")
+            send(b"GET /head HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n" + close, b"400 Bad Request")
+            return
+
+        ok = b"201 Created"
+        send(b"GET /live-get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", ok, b"/live-get|")
+        send(b"POST /live-post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n"
+             b"Connection: close\r\n\r\nbody-live", ok, b"/live-post|body-live")
+        send(b"POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
+             b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"400 Bad Request")
+def request(conn, method, path, headers=b"", body=b""):
+    conn.sendall(method + b" " + path + b" HTTP/1.1\r\nHost: localhost\r\n" + headers + b"\r\n" + body)
+
+
+def read_echo(stream, body, close=False):
+    status = stream.readline()
+    assert status == b"HTTP/1.1 200 OK\r\n", status
+    fields = {}
+    while (line := stream.readline()) != b"\r\n":
+        assert line and b":" in line, line
+        name, value = line.split(b":", 1)
+        fields[name.lower()] = value.strip()
+    assert fields[b"x-keep-alive"] == b"yes", fields
+    assert fields[b"connection"] == (b"close" if close else b"keep-alive"), fields
+    size = int(fields[b"content-length"])
+    received = stream.read(size)
+    assert received == body, (received, body)
+    if close:
+        assert stream.read(1) == b""
+
+
+def check_persistent(runner):
+    with serve(runner, "http-keep.wasm") as addr:
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            request(conn, b"GET", b"/first")
+            read_echo(stream, b"/first||tr=0")
+            request(conn, b"POST", b"/second", b"Content-Length: 11\r\n", b"hello-world")
+            read_echo(stream, b"/second|hello-world|tr=0")
+            request(conn, b"POST", b"/chunked", b"Transfer-Encoding: chunked\r\n",
+                    b"5\r\nchunk\r\n0\r\nX-Req-Trailer: verified\r\n\r\n")
+            read_echo(stream, b"/chunked|chunk|tr=1")
+            request(conn, b"GET", b"/close", b"Connection: close\r\n")
+            read_echo(stream, b"/close||tr=0", close=True)
+
+        # The second client must finish while the first is still uploading.
+        with socket.create_connection(addr, timeout=5) as slow, slow.makefile("rb") as stream:
+            request(slow, b"POST", b"/partial", b"Connection: close\r\nContent-Length: 5\r\n", b"a")
+            with socket.create_connection(addr, timeout=5) as other, other.makefile("rb") as second:
+                request(other, b"GET", b"/other", b"Connection: close\r\n")
+                read_echo(second, b"/other||tr=0", close=True)
+            slow.sendall(b"bcde")
+            read_echo(stream, b"/partial|abcde|tr=0", close=True)
+
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            conn.sendall(b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                         b"GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            read_echo(stream, b"/one||tr=0")
+            read_echo(stream, b"/two||tr=0", close=True)
+
+        check_continue(addr)
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            request(conn, b"POST", b"/unsupported", b"Expect: other\r\nContent-Length: 99\r\n")
+            assert stream.read() == (b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\n"
+                                     b"connection: close\r\n\r\nExpectation Failed")
+
+    for fixture, data, status in (
+        ("http-old.wasm", b"GET /http10 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", b"200 OK"),
+        ("http-info.wasm", b"GET /info HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+         b"500 Internal Server Error"),
+    ):
+        with serve(runner, fixture) as addr, socket.create_connection(addr, timeout=5) as conn:
+            conn.sendall(data)
+            with conn.makefile("rb") as stream:
+                raw = stream.read()
+            assert raw.startswith(b"HTTP/1.1 " + status + b"\r\n"), raw
+            assert b"connection: close\r\n" in raw.lower(), raw
+            if fixture == "http-old.wasm":
+                assert b"transfer-encoding" not in raw.lower(), raw
+                assert b"content-length: 12\r\n" in raw and raw.endswith(b"\r\n\r\npayload-body"), raw
+
+
+def check_continue(addr):
+    with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+        request(conn, b"POST", b"/expect", b"Content-Length: 11\r\nExpect: 100-continue\r\n")
+        assert stream.readline() == b"HTTP/1.1 100 Continue\r\n"
+        assert stream.readline() == b"\r\n"
+        conn.sendall(b"hello world")
+        read_echo(stream, b"/expect|hello world|tr=0")
+        request(conn, b"GET", b"/after-expect", b"Connection: close\r\n")
+        read_echo(stream, b"/after-expect||tr=0", close=True)
+
+
+def check_options(harness):
+    from contextlib import ExitStack
+
+    with serve(harness, "http-keep.wasm", mode="cap") as addr, ExitStack() as stack:
+        # Force all four clients to progress before any sends a second request.
+        clients = []
+        for i in range(4):
+            conn = stack.enter_context(socket.create_connection(addr, timeout=5))
+            stream = stack.enter_context(conn.makefile("rb"))
+            clients.append((conn, stream))
+            request(conn, b"GET", f"/c{i}-1".encode())
+        for i, (_, stream) in enumerate(clients):
+            read_echo(stream, f"/c{i}-1||tr=0".encode())
+        for i, (conn, stream) in enumerate(clients):
+            request(conn, b"GET", f"/c{i}-2".encode())
+            read_echo(stream, f"/c{i}-2||tr=0".encode(), close=True)
+
+    with serve(harness, "http-keep.wasm", mode="expect") as addr:
+        check_continue(addr)
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            request(conn, b"POST", b"/too-big", b"Content-Length: 9999\r\nExpect: 100-continue\r\n")
+            rejected = stream.read()
+            assert rejected.startswith(b"HTTP/1.1 400 Bad Request\r\n") and b"100 Continue" not in rejected, rejected
+
+    with serve(harness, "http-server.wasm", mode="headers") as addr:
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            headers = b"".join(f"X-Custom-{i}: val{i}\r\n".encode() for i in range(270))
+            request(conn, b"GET", b"/many-headers", headers)
+            raw = stream.read()
+            assert raw.startswith(b"HTTP/1.1 200 OK\r\n") and raw.endswith(b"headers-ok"), raw
+    print("  [PASS] HTTP concurrent clients, per-connection and total caps, Expect and header quotas")
+
+
+def check_client(harness):
+    """Run the same outbound exchanges as reactor_http_tls and remediation_regressions."""
+    def read(conn, method, path):
+        data = bytearray()
+        end = b"0\r\nx-out-trailer: sent-ok\r\n\r\n" if path == "/echo-req" else b"\r\n\r\n"
+        while end not in data:
+            chunk = conn.recv(4096)
+            assert chunk and len(data) < 65536, (method, path, data)
+            data.extend(chunk)
+        assert data.startswith(f"{method} {path} HTTP/1.1\r\n".encode()), data
+        return data
+
+    def reply(conn, payload):
+        conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n"
+                     "Connection: keep-alive\r\n\r\n".encode() + payload)
+
+    for mode in ("pool", "methods", "timeouts"):
+        guest = "http-options.wasm" if mode == "timeouts" else "http-client.wasm"
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(5)
+
+            def accept():
+                conn = server.accept()[0]
+                conn.settimeout(5)
+                return conn
+
+            cmd = [harness, "--allow-files", GUESTS, "--", GUESTS / guest, f"127.0.0.1:{server.getsockname()[1]}", mode]
+            with subprocess.Popen(cmd) as proc:
+                try:
+                    if mode == "pool":
+                        with accept() as conn:
+                            for path in [f"/req-{i}" for i in range(5)] + ["/close-after-send"]:
+                                read(conn, "GET", path)
+                                reply(conn, f"reused:{path}".encode())
+                        with accept() as conn:
+                            read(conn, "GET", "/after-stale")
+                            reply(conn, b"reused:/after-stale")
+                            read(conn, "GET", "/retry")
+                        with accept() as conn:
+                            read(conn, "GET", "/retry")
+                            reply(conn, b"retried")
+                            read(conn, "GET", "/partial")
+                            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\na")
+                    elif mode == "methods":
+                        with accept() as conn:
+                            read(conn, "GET", "/warm-then-drop")
+                            reply(conn, b"warmed")
+                            read(conn, "get", "/no-retry")
+                        with accept() as tunnel:
+                            read(tunnel, "CONNECT", "example.com:443")
+                            tunnel.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            with accept() as conn:
+                                read(conn, "GET", "/after-connect")
+                                reply(conn, b"GET:/after-connect")
+                    else:
+                        with accept() as conn:
+                            read(conn, "GET", "/early-hints")
+                            conn.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+                            reply(conn, b"ok")
+                            reply(conn, read(conn, "POST", "/echo-req"))
+                            # No bytes may be sent for /never-sent on either a new
+                            # socket or this one, even when its deadline expires.
+                            read(conn, "GET", "/slow-mid-body")
+                            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+                            time.sleep(0.25)
+                        with accept() as conn:
+                            for _ in range(2):
+                                read(conn, "GET", "/quota-ok")
+                                reply(conn, b"ok")
+                    assert proc.wait(timeout=5) == 0, mode
+                    assert not select.select([server], [], [], 0)[0], f"unexpected extra connection in {mode}"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    print("  [PASS] HTTP client pooling, stale sockets, case-sensitive retry, CONNECT, trailers, timeouts and quota")
 
 
 def main():
@@ -112,7 +316,8 @@ def main():
         check_command(runner)
         check_server(runner)
         check_server(runner, regression=True)
-        print(f"{runner}: 1 timer and HTTP command, 8 HTTP/1.1 server exchanges matched", flush=True)
+        check_persistent(runner)
+        print(f"{runner}: 1 timer and HTTP command, 21 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

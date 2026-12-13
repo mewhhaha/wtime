@@ -1,5 +1,7 @@
 // Replay incoming and outgoing components from wasi_http_sockets_async.rs.
 import std;
+import dictionary;
+import wasi.sockets;
 import os;
 import types.features;
 import decode.module;
@@ -18,6 +20,7 @@ import wasi.http_handler;
 import wasi.http_dispatch;
 import wasi.http_fields;
 import wasi.http_client;
+import wasi.http_server;
 
 fn success(err: wcomp::ComponentError) {
     if err.kind != wcomp::ComponentErrorKind.None { print(err.kind, " ", err.message); exit(1); }
@@ -87,10 +90,202 @@ fn run(raw: const u8[:], incoming: bool, authority: const u8[:]) {
     if ctx.inflight_http != 0 { print("leaked HTTP transfer"); exit(1); }
 }
 
+// The Rust fixtures re-export WASI interfaces. Invoke the exported
+// component functions, including poll and stream operations, in one Store.
+fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    var linker = wcomp::ComponentLinker {};
+    var ctx = wwasi::Preview2 { max_inflight_http_requests: 1, allow_loopback: true, .. };
+    success(wwasi::add_preview2(linker,ctx));
+    var store = wrt::Store {};
+    wrt::store_init(store,eng);
+    var bindings = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
+    let err = wcomp::instantiate_component(eng,store,linker,raw,inst) { event, params, out =>
+        wwasi::preview2_call(ctx,store,inst,event,params,out)
+    };
+    success(err);
+    let types = "wasi:http/types@0.2.0";
+    let outgoing = "wasi:http/outgoing-handler@0.2.0";
+    let poll = "wasi:io/poll@0.2.0";
+    let streams = "wasi:io/streams@0.2.0";
+    let none: wcomp::ComponentVal[0] = [];
+    fn param(group: const u8[:], name: const u8[:], i: i64) -> i64 {
+        let id, e = wcomp::get_func(inst,name,group);
+        success(e);
+        return wwasi::field_type(inst,bindings.funcs[id].signature,i);
+    }
+    fn call(group: const u8[:], name: const u8[:], argv: const wcomp::ComponentVal[:]) -> wcomp::ComponentVal {
+        var result = wcomp::ComponentVal {};
+        let e = wcomp::call_interface(eng,store,inst,group,name,argv,result) { event, params, out =>
+            wwasi::preview2_call(ctx,store,inst,event,params,out)
+        };
+        success(e);
+        return result;
+    }
+    fn ok(v: wcomp::ComponentVal) -> wcomp::ComponentVal {
+        if v.bits != 0 { print("expected success, got error for type ",v.ty); exit(1); }
+        return if v.first < 0 { wcomp::ComponentVal {} } else { inst.children[v.first] };
+    }
+    fn drop(v: wcomp::ComponentVal) {
+        let rid = bindings.types[v.ty-128].resource;
+        let entry, lookup = wcomp::get_checked(table,rid,v.bits as u32);
+        success(lookup);
+        let e = wcomp::drop_resource(eng,store,inst,entry.handle) { event, params, out =>
+            wwasi::preview2_call(ctx,store,inst,event,params,out)
+        };
+        success(e);
+    }
+    fn string(text: const u8[:]) -> wcomp::ComponentVal { return wwasi::http_scalar(inst,wcomp::STRING,text); }
+    fn word(n: u64) -> wcomp::ComponentVal { return wcomp::ComponentVal { ty: wcomp::U64, bits: n, .. }; }
+    fn set(req: wcomp::ComponentVal, name: const u8[:], value: wcomp::ComponentVal) {
+        let opt = wcomp::variant_value(inst,param(types,name,1),1,value);
+        let _ = ok(call(types,name,[req,opt]));
+    }
+    var retained = wcomp::ComponentVal {};
+    fn fetch(path: const u8[:], method: u64, expected: const u8[:], failure: u64, retain: bool) {
+        let fields = call(types,"[constructor]fields",none);
+        let req = call(types,"[constructor]outgoing-request",[fields]);
+        let name = "[method]outgoing-request.set-method";
+        let ty = param(types,name,1);
+        let token = if method == 9 { wcomp::variant_value(inst,ty,9,string("get")) }
+                    else { wcomp::ComponentVal { ty: ty, bits: method, .. } };
+        let _ = ok(call(types,name,[req,token]));
+        let scheme = "[method]outgoing-request.set-scheme";
+        set(req,scheme,wcomp::ComponentVal { ty: wwasi::field_type(inst,param(types,scheme,1),0), .. });
+        set(req,"[method]outgoing-request.set-authority",string(authority));
+        set(req,"[method]outgoing-request.set-path-with-query",string(path));
+        var opts = wcomp::ComponentVal { ty: param(outgoing,"handle",1), .. };
+        if failure == 9 || failure == 10 {
+            let timeouts = call(types,"[constructor]request-options",none);
+            set(timeouts,"[method]request-options.set-first-byte-timeout",word(500000000));
+            set(timeouts,"[method]request-options.set-between-bytes-timeout",word(50000000));
+            opts = wcomp::variant_value(inst,opts.ty,1,timeouts);
+        }
+        var body = wcomp::ComponentVal {};
+        var writer = wcomp::ComponentVal {};
+        if method == 2 {
+            body = ok(call(types,"[method]outgoing-request.body",[req]));
+            writer = ok(call(types,"[method]outgoing-body.write",[body]));
+            let data = wwasi::http_scalar(inst,ctx.bytes_ty,"hello-tr");
+            let _ = ok(call(streams,"[method]output-stream.blocking-write-and-flush",[writer,data]));
+            if failure == 0 {
+                drop(writer);
+                let trailers = call(types,"[constructor]fields",none);
+                let bytes = wwasi::http_scalar(inst,ctx.bytes_ty,"sent-ok");
+                let _ = ok(call(types,"[method]fields.append",[trailers,string("x-out-trailer"),bytes]));
+                set(body,"[static]outgoing-body.finish",trailers);
+            }
+        }
+        let start = clock_ns();
+        let future = ok(call(outgoing,"handle",[req,opts]));
+        if failure == 7 && method == 2 {
+            drop(body);
+            let check = call(streams,"[method]output-stream.check-write",[writer]);
+            if check.bits != 1 || inst.children[check.first].bits != 1 { print("dropped body still writable"); exit(1); }
+            drop(writer);
+        }
+        let wait = call(types,"[method]future-incoming-response.subscribe",[future]);
+        let _ = call(poll,"[method]pollable.block",[wait]);
+        drop(wait);
+        let ready = call(types,"[method]future-incoming-response.get",[future]);
+        if ready.bits != 1 { print("HTTP future pending after block"); exit(1); }
+        let outcome = ok(inst.children[ready.first]);
+        let elapsed = clock_ns()-start;
+        if failure != 0 {
+            let code = inst.children[outcome.first].bits;
+            if outcome.bits != 1 || (code != failure && !(method == 9 && failure == 7 && code == 25)) {
+                print(path," expected error ",failure," got ",code); exit(1);
+            }
+            if failure == 9 && elapsed >= 240000000 { print("late read timeout ",elapsed); exit(1); }
+            if failure == 10 { drop(writer); drop(body); }
+        } else {
+            let resp = ok(outcome);
+            if call(types,"[method]incoming-response.status",[resp]).bits != 200 { print(path," status"); exit(1); }
+            if method == 5 && elapsed >= 500000000 { print("CONNECT waited for EOF"); exit(1); }
+            let input = ok(call(types,"[method]incoming-response.consume",[resp]));
+            let stream = ok(call(types,"[method]incoming-body.stream",[input]));
+            var received: u8[>..] = [];
+            loop {
+                let read = call(streams,"[method]input-stream.blocking-read",[stream,word(4096)]);
+                if read.bits != 0 {
+                    if inst.children[read.first].bits != 1 { print("body stream error"); exit(1); }
+                    break;
+                }
+                received.append(wcomp::byte_contents(inst,ok(read)));
+            }
+            if method == 2 {
+                if find(received,"transfer-encoding: chunked") < 0 || find(received,"hello-tr") < 0 ||
+                    find(received,"x-out-trailer: sent-ok") < 0 { print("missing request trailers"); exit(1); }
+            } else if received[..] != expected { print(path," got ",received); exit(1); }
+            drop(stream);
+            drop(input);
+            drop(resp);
+        }
+        if retain { retained = future; } else { drop(future); }
+    }
+    if mode == "pool" {
+        for i in 5 {
+            var path: u8[..32] = "";
+            var expected: u8[..64] = "";
+            format(path,"/req-",i);
+            format(expected,"reused:",path);
+            fetch(path,0,expected,0,false);
+        }
+        fetch("/close-after-send",0,"reused:/close-after-send",0,false);
+        sleep_ms(20);
+        fetch("/after-stale",0,"reused:/after-stale",0,false);
+        fetch("/retry",0,"retried",0,false);
+        fetch("/partial",0,"",25,false);
+    } else if mode == "methods" {
+        fetch("/warm-then-drop",0,"warmed",0,false);
+        fetch("/no-retry",9,"",7,false);
+        fetch("example.com:443",5,"",0,false);
+        fetch("/after-connect",0,"GET:/after-connect",0,false);
+    } else {
+        fetch("/early-hints",0,"ok",0,false);
+        fetch("/echo-req",2,"",0,false);
+        fetch("/never-sent",2,"",10,false);
+        fetch("/aborted",2,"",7,false);
+        fetch("/slow-mid-body",0,"",9,false);
+        fetch("/quota-ok",0,"ok",0,true);
+        fetch("/quota-ok",0,"ok",0,false);
+        drop(retained);
+    }
+    if ctx.inflight_http != 0 || table.handles.count != 0 || ctx.messages.count != 0 {
+        print(mode," leaked transfers, handles or payloads ",ctx.inflight_http," ",table.handles.count," ",ctx.messages.count);
+        exit(1);
+    }
+    wwasi::close_sockets(ctx);
+}
+
 fn main() {
     let argv = args();
     var raw: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(1); }
+    if argv.len == 4 { client(raw,argv[2],argv[3]); return; }
+    if argv.len == 3 {
+        var ctx = wwasi::Preview2 {};
+        var env = wrt::Store {};
+        var options = wwasi::HttpServerConfig {};
+        if argv[2] == "cap" {
+            options.max_requests = 8;
+            options.max_concurrent_connections = 16;
+            options.max_requests_per_connection = 2;
+            options.keep_alive_ns = 5000000000;
+        } else if argv[2] == "expect" {
+            ctx.max_http_body_bytes = 64;
+            options.max_requests = 3;
+        } else if argv[2] == "headers" {
+            ctx.max_http_headers = 300;
+            ctx.max_http_header_bytes = 131072;
+            options.max_requests = 1;
+        } else { exit(1); }
+        exit(wwasi::http_listen("127.0.0.1:0",argv[1],raw,ctx,env,options));
+    }
     run(raw,true,"");
     raw.clear();
     if !read_file(argv[2],raw) { exit(1); }

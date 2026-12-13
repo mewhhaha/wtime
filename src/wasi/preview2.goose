@@ -244,6 +244,17 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     if entry {
         if id == P2_OUT_SUBSCRIBE && (entry.file.fd >= 0 || entry.http != 0) { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
+        if entry.http != 0 {
+            let msg = ctx.messages.get(entry.http);
+            if msg {
+                if msg.finished {
+                    let ty = if id == P2_CHECK_WRITE { ctx.check_result } else { ctx.write_result };
+                    entry.permit = 0;
+                    result = wcomp::variant_value(inst,ty,1,wcomp::ComponentVal { ty: ctx.stream_error, bits: 1, .. });
+                    return wcomp::ComponentError {};
+                }
+            }
+        }
         if id == P2_CHECK_WRITE {
             if socket != 0 {
                 let cap = tcp_capacity(ctx, socket);
