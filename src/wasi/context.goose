@@ -249,7 +249,13 @@ struct StreamFailure {
     http_output: bool = false,
 }
 
+fn io_deadline(ctx: const Preview2&, deadline: i64) -> i64 {
+    return if ctx.epoch_deadline >= 0 && ctx.epoch_deadline < deadline { ctx.epoch_deadline } else { deadline };
+}
+
 root struct Preview2 {
+    epoch_deadline: i64 = -1,
+    epoch_expired: bool = false,
     next_error: u64 = 0,
     failures: dictionary<u64, StreamFailure> = dictionary<u64, StreamFailure> {},
     transport: HttpTransport = HttpTransport {},

@@ -16,6 +16,7 @@ import runtime.gc;
 import runtime.rollback;
 import runtime.canonical;
 import runtime.fast;
+import runtime.budget;
 
 // ---- Subtype / runtime type matching helpers over Engine ----
 
@@ -315,6 +316,7 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
         mod_id: fi.mod_id,
         inst_id: fi.inst_id,
         ip: body.insns_start,
+        entry_ip: body.insns_start,
         end_ip: end_ip,
         locals_base: locs_base,
         locals_count: total_locs,
@@ -931,8 +933,17 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
 
         var step_err = wtype::err_ok();
 
-        // ---- Control & locals (hot path first) ----
-        if op == 0x20 {
+        // All branches to a loop land immediately after its opener.
+        // Test the destination, including initial fallthrough, once.
+        if s.budget_active {
+            let entry = ip == s.frames[fi_idx].entry_ip;
+            if entry || (ip > 0 && eng.pool.insns[ip-1].opcode == 0x03) {
+                step_err = charge_block(eng,s,mod_id,ip,s.frames[fi_idx].end_ip,entry,s.frames[fi_idx].arity);
+            } else if s.epoch_deadline >= 0 && (ip & 255) == 0 { step_err = charge(s,0); }
+        }
+        if s.budget_active && !wtype::err_is_ok(step_err) {
+            // Unwind through the same path as an instruction trap.
+        } else if op == 0x20 {
             // local.get
             s.stack.push(s.locals[locs_base + (ins.a as i64)]);
         } else if op == 0x21 {
@@ -1123,6 +1134,12 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 } else {
                     step_err = push_guest_frame(eng, s, callee_addr, arg_start);
                 }
+                // A direct straight-line leaf is accounted for in the
+                // caller's block. Dynamic targets always pay entry fuel.
+                if s.budget.has_fuel && (op == 0x10 || op == 0x12) && !cfi.is_host &&
+                    wtype::err_is_ok(step_err) && inline_leaf(eng,mod_id,ins.a) >= 0 {
+                    s.frames[s.frames.len-1].entry_ip = -1;
+                }
             }
         } else if op == 0x1A {
             let _ = s.stack.pop();
@@ -1266,19 +1283,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else {
                 let b = wtype::val_as_u32(s.stack.pop());
                 let a = wtype::val_as_u32(s.stack.pop());
-                let sa = a as! i32;
-                let sb = b as! i32;
-                var r = false;
-                if op == 0x46 { r = a == b; }
-                else if op == 0x47 { r = a != b; }
-                else if op == 0x48 { r = sa < sb; }
-                else if op == 0x49 { r = a < b; }
-                else if op == 0x4A { r = sa > sb; }
-                else if op == 0x4B { r = a > b; }
-                else if op == 0x4C { r = sa <= sb; }
-                else if op == 0x4D { r = a <= b; }
-                else if op == 0x4E { r = sa >= sb; }
-                else { r = a >= b; }
+                let r = compare_i32(op,a,b);
                 s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
             }
         } else if op >= 0x50 && op <= 0x5A {
@@ -2204,6 +2209,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                             if timeout > 0 && timeout <= 0x7fffffffffffffff - now { deadline = now + timeout; }
                             s.waiters[s.scope] = AtomicWaiter { blocked: true, memory: mem_addr, address: ea, deadline: deadline, .. };
                             return RunOutcome { kind: OutcomeKind.Paused, .. };
+                        } else if s.epoch_deadline >= 0 && (timeout < 0 || timeout >= s.epoch_deadline-clock_ns()) {
+                            let left = s.epoch_deadline-clock_ns();
+                            if left > 0 { sleep_ms((left-1)/1000000+1); }
+                            step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted");
                         } else if timeout < 0 {
                             step_err = wtype::err_new(wtype::ErrorKind.Host, "indefinite atomic wait requires a worker scheduler");
                         } else {
@@ -2399,7 +2408,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             return event;
         }
         if !wtype::err_is_ok(step_err) {
-            if step_err.kind == wtype::ErrorKind.Trap {
+            if step_err.kind == wtype::ErrorKind.Trap || (s.budget_active && step_err.kind == wtype::ErrorKind.ResourceLimit) {
                 var depth = s.frames.len;
                 while depth > start_frames {
                     depth -= 1;
@@ -2436,6 +2445,10 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
         return -1, wtype::err_new(wtype::ErrorKind.Link, "engine mismatch");
     }
     let me = eng.modules[mod_id];
+    if s.budget_active {
+        let init = charge(s,1);
+        if !wtype::err_is_ok(init) { return -1, init; }
+    }
     let limit = reserve_objects(s, 1 + me.functions_len + me.memories_len + me.tables_len + me.globals_len + me.tags_len);
     if !wtype::err_is_ok(limit) { return -1, limit; }
     var cp = checkpoint(s);

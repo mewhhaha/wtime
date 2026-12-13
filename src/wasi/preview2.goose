@@ -438,6 +438,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         } else {
             inst.bytes.resize(start+want, 0);
             loop {
+                if epoch_expired(ctx) { return epoch_error(); }
                 if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during read"); }
                 n = stdio_read(inst.bytes[start..]);
                 if n == -4 { continue; }
@@ -501,6 +502,7 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
                 if want > permit { want = permit; }
                 break;
             }
+            if epoch_expired(ctx) { return epoch_error(); }
             if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"execution cancelled during splice"); }
             if socket != 0 {
                 let rc = tcp_write(ctx,socket,"",true,true);
@@ -573,6 +575,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     var now = wasi_peek_time(s, 1);
     var ready: i64 = 0;
     loop {
+        if epoch_expired(ctx) { return epoch_error(); }
         if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
         sockets.resize(base,0);
         var http_ready = false;
@@ -589,6 +592,11 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if !immediate && !(s.wasi_virtual_clock && timer) {
             let ms = if timer { (earliest-now-1)/1000000+1 } else { 10 };
             timeout = if ms > 10 { 10 } else { ms as i64 };
+        }
+        if ctx.epoch_deadline >= 0 {
+            let left = ctx.epoch_deadline-clock_ns();
+            if left <= 0 { return epoch_error(); }
+            if timeout*1000000 > left { timeout = (left-1)/1000000+1; }
         }
         if mask != 0 {
             ready = stdio_poll(mask, if sockets.len == 0 { timeout } else { 0 });
@@ -646,7 +654,23 @@ fn p2_environment(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
     }
 }
 
+fn epoch_expired(ctx: Preview2&) -> bool {
+    if ctx.epoch_deadline >= 0 && clock_ns() >= ctx.epoch_deadline { ctx.epoch_expired = true; }
+    return ctx.epoch_expired;
+}
+
+fn epoch_error() -> wcomp::ComponentError {
+    return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"execution interrupted");
+}
+
 fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
+    args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    let err = preview2_dispatch(ctx,s,inst,event,args,result);
+    if epoch_expired(ctx) { return epoch_error(); }
+    return err;
+}
+
+fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
         if event.destructor.payload.kind == ctx.error_id { let _ = ctx.failures.remove(event.destructor.payload.key); }

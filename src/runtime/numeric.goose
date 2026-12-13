@@ -5,6 +5,23 @@ import math;
 import binary;
 import types.error;
 
+fn compare_i32(op: u16, a: u32, b: u32) -> bool {
+    let sa = a as! i32;
+    let sb = b as! i32;
+    var r = false;
+    if op == 0x46 { r = a == b; }
+    else if op == 0x47 { r = a != b; }
+    else if op == 0x48 { r = sa < sb; }
+    else if op == 0x49 { r = a < b; }
+    else if op == 0x4A { r = sa > sb; }
+    else if op == 0x4B { r = a > b; }
+    else if op == 0x4C { r = sa <= sb; }
+    else if op == 0x4D { r = a <= b; }
+    else if op == 0x4E { r = sa >= sb; }
+    else { r = a >= b; }
+    return r;
+}
+
 // ---- Integer bit ops ----
 
 fn clz32(x: u32) -> u32 {

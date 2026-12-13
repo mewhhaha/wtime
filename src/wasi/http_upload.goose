@@ -22,7 +22,7 @@ fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
         m.exchange.consumed += m.body.len;
         m.body.len = 0;
         m.pos = 0;
-        let left = tx.read_deadline-clock_ns();
+        let left = io_deadline(ctx,tx.read_deadline)-clock_ns();
         let n = native_recv(tx.fd,data,empty);
         if n == -4 { continue; }
         if n == -11 {

@@ -128,6 +128,9 @@ fn poll_with<Ready>(s: wrt::Store&, mem: u32) -> wtype::Error {
         else {
             let start = clock_ns();
             while true {
+                if s.epoch_deadline >= 0 && clock_ns() >= s.epoch_deadline {
+                    return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted");
+                }
                 if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled during poll_oneoff"); }
                 let elapsed = (clock_ns() - start) as! u64;
                 if elapsed >= earliest { break; }

@@ -9,6 +9,7 @@ import types.types;
 import types.features;
 import decode.module;
 import runtime.store;
+import runtime.budget;
 import runtime.exec;
 import component.error;
 import component.linker;
@@ -198,6 +199,7 @@ fn main() {
     }
     var calls: i64 = 0;
     wrt::store_define_link(s, "env", "add", wrt::ExternVal { addr: 9000, .. });
+    if test == "spin" { wrt::set_execution_limits(s,wrt::ExecutionLimits { has_fuel: true, fuel: 50, .. }); }
     let failure = wcomp::instantiate_component(eng, s, l, bytes, inst) { event, params, out => host(calls, event.id, params, out) };
     let sentinel, found = wrt::store_lookup_link(s, "env", "add");
     check(found && sentinel.addr == 9000 && s.links.len == 1 && s.scope == 0, "isolated core linker");
@@ -214,6 +216,18 @@ fn main() {
     check(calls == (if test == "start" { 1 } else { 0 }), "start count");
     if test == "start" || test == "good" || test == "exact" { return; }
     var result = wcomp::ComponentVal {};
+    if test == "spin" {
+        let n = wcomp::ComponentVal { ty: wcomp::U32, bits: 100000, .. };
+        let e = wcomp::call_interface(eng,s,inst,"","spin",[n],result) { event, params, out => host(calls,event.id,params,out) };
+        check(e.kind == wcomp::ComponentErrorKind.Runtime && e.message == "out of fuel", "component fuel trap");
+        check(s.frames.len == 0 && s.stack.len == 0 && inst.call_depth == 0 && s.budget.fuel == 0, "fuel unwind");
+        wrt::set_execution_limits(s,wrt::ExecutionLimits { has_fuel: true, fuel: 50, .. });
+        let small = wcomp::ComponentVal { ty: wcomp::U32, bits: 10, .. };
+        let ok = wcomp::call_interface(eng,s,inst,"","spin",[small],result) { event, params, out => host(calls,event.id,params,out) };
+        success(ok);
+        check(result.ty == wcomp::U32 && result.bits == 0, "replenished component fuel");
+        return;
+    }
     var argv: wcomp::ComponentVal[>..] = [];
     let iface = if test == "add" { "demo:math/ops@0.1.0" }
         else if test == "semver" { "demo:calc/out@0.2.0" }

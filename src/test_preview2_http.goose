@@ -350,7 +350,7 @@ fn main() {
             options.read_timeout_ns = 5000000000;
         } else if argv[2] == "upload" {
             ctx.max_http_body_bytes = 4096;
-            options.max_requests = 2;
+            options.max_requests = 4;
         } else if argv[2] == "trickle" {
             options.max_requests = 1;
             options.read_timeout_ns = 250000000;

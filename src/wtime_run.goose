@@ -7,6 +7,7 @@ import decode.module;
 import decode.decoder;
 import validate.validator;
 import runtime.store;
+import runtime.budget;
 import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
@@ -23,7 +24,7 @@ import component.binary;
 fn main() {
     let argv = args();
     if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
-        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+        write_stdout(usage());
         exit(0);
     }
     let cmd = argv[1];
@@ -110,7 +111,7 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         let serve = cmd == "serve";
         var options = wwasi::HttpServerConfig {};
         var address: u8[..520] = "127.0.0.1:8080";
@@ -118,10 +119,19 @@ fn main() {
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
         while path < argv.len {
+            if fuel_option(argv[path]) {
+                options.limits.has_fuel = true;
+                options.limits.fuel = option_number(argv,path,"--fuel");
+                continue;
+            }
+            if epoch_option(argv[path]) {
+                options.limits.timeout_ns = duration_ns(option_number(argv,path,"--epoch-ms"));
+                continue;
+            }
             if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
             if serve && (argv[path] == "--shutdown-timeout-ms" || starts_with(argv[path],"--shutdown-timeout-ms=")) {
-                let ms = serve_number(argv,path,"--shutdown-timeout-ms");
-                options.shutdown_timeout_ns = if ms > 9223372036854 { 9223372036854775807 } else { (ms as i64)*1000000 };
+                let ms = option_number(argv,path,"--shutdown-timeout-ms");
+                options.shutdown_timeout_ns = duration_ns(ms);
                 continue;
             }
             if serve && argv[path] == "--no-http2" { path += 1; continue; }
@@ -195,12 +205,14 @@ fn main() {
         if arg < argv.len && argv[arg] == "--" { arg += 1; }
         for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
         if wcomp::is_component_binary(raw) {
-            let code, linked, err = wwasi::run_preview2_with_context(eng, store, raw, ctx);
+            let code, linked, err = wwasi::run_preview2_with_context(eng, store, raw, ctx, options.limits);
             wwasi::close_files(ctx);
             if err.kind != wcomp::ComponentErrorKind.None {
                 var msg: u8[>..] = [];
                 format(msg, "wtime-run: ", if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
-                    ": ", wcomp::component_error_name(err.kind), ": ", err.message);
+                    ": ");
+                if err.kind != wcomp::ComponentErrorKind.Runtime { format(msg,wcomp::component_error_name(err.kind),": "); }
+                msg.append(err.message);
                 wrt::format_backtrace(eng, store, msg);
                 msg.push('\n');
                 write_stderr(msg);
@@ -225,8 +237,9 @@ fn main() {
         }
         let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
+        wrt::set_execution_limits(store,options.limits);
         let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
-        if !wtype::err_is_ok(ei) { write_stderr("wtime-run: instantiate failed\n"); exit(1); }
+        if !wtype::err_is_ok(ei) { command_error(eng,store,"failed to instantiate core module",ei); }
         let _ = wwasi::wasi_attach_instance(store, inst_id);
         let ext, found = wrt::store_instance_export(store, inst_id, "_start");
         if found && ext.kind == wtype::ExternalKind.Func {
@@ -234,7 +247,7 @@ fn main() {
             let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
             wwasi::p1_close_all(files);
             if store.wasi_exited { exit(store.wasi_exit_code); }
-            if out.kind == wrt::OutcomeKind.Error { exit(wtype::cli_exit_code(out.err.kind)); }
+            if out.kind == wrt::OutcomeKind.Error { command_error(eng,store,"WASI Preview 1 execution failed",out.err); }
         }
         exit(0);
     }
@@ -242,11 +255,32 @@ fn main() {
     exit(1);
 }
 
+fn command_error(eng: const wrt::Engine&, store: const wrt::Store&, label: const u8[:], err: wtype::Error) {
+    var msg: u8[>..] = [];
+    format(msg,"wtime-run: ",label,": ",err.msg);
+    wrt::format_backtrace(eng,store,msg);
+    msg.push('\n');
+    write_stderr(msg);
+    exit(1);
+}
+
+fn fuel_option(arg: const u8[:]) -> bool {
+    return arg == "--fuel" || starts_with(arg,"--fuel=");
+}
+
+fn epoch_option(arg: const u8[:]) -> bool {
+    return arg == "--epoch-ms" || starts_with(arg,"--epoch-ms=");
+}
+
+fn duration_ns(ms: u64) -> i64 {
+    return if ms > 9223372036854 { 9223372036854775807 } else { (ms as i64)*1000000 };
+}
+
 fn mount_option(arg: const u8[:]) -> bool {
     return arg == "--dir" || arg == "--ro-dir" || starts_with(arg, "--dir=") || starts_with(arg, "--ro-dir=");
 }
 
-fn serve_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
+fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
     var msg: u8[>..] = [];
     let separated = argv[path] == flag;
     if separated { path += 1; }
@@ -255,8 +289,8 @@ fn serve_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
         let start = if separated { 0 } else { flag.len+1 };
         let raw = argv[path][start..];
         path += 1;
-        if raw.len == 0 { format(msg,"empty value for ",flag); }
-        else if separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
+        if argv[1] == "serve" && raw.len == 0 { format(msg,"empty value for ",flag); }
+        else if argv[1] == "serve" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
         else {
             let n, ok = parse_uint(raw);
             if ok { return n; }
@@ -264,6 +298,12 @@ fn serve_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
         }
     }
     write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n");
-    exit(1);
+    write_stderr("\n");
+    write_stderr(usage());
+    exit(2);
     return 0;
+}
+
+fn usage() -> const u8[:] {
+    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }

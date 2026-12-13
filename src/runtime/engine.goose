@@ -91,6 +91,7 @@ root struct Engine {
     canonical_bytes: i64 = 0,
 
     // Fast register-bytecode tier (compiled on demand per module/body)
+    block_costs: dictionary<u64,u64> = dictionary<u64,u64> {},
     fast_loops: dictionary<u64,i64> = dictionary<u64,i64> {},
     fast_code: u64[>..] = [],
     fast_consts: u64[>..] = [],

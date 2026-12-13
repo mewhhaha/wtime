@@ -8,6 +8,7 @@ import types.error;
 import decode.module;
 import runtime.exec;
 import runtime.store;
+import runtime.budget;
 import component.linker;
 import component.resource;
 import component.error;
@@ -35,7 +36,7 @@ fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, k
     else { out.append(resp.body); }
 }
 
-fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: HttpMessage, response: HttpResponse&) -> wcomp::ComponentError {
+fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: HttpMessage, response: HttpResponse&, limits: wrt::ExecutionLimits) -> wcomp::ComponentError {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
@@ -50,6 +51,8 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: H
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
+    wrt::set_execution_limits(store,limits);
+    ctx.epoch_deadline = store.epoch_deadline;
     let linked = wcomp::instantiate_component(eng,store,linker,raw,inst) { event, params, out =>
         preview2_call(ctx,store,inst,event,params,out)
     };
@@ -59,6 +62,7 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: H
 }
 
 struct HttpServerConfig {
+    limits: wrt::ExecutionLimits = wrt::ExecutionLimits {},
     // A readable descriptor asks the listener to stop. The embedding owns it.
     shutdown_fd: i64 = -1,
     shutdown_timeout_ns: i64 = 30000000000,
@@ -132,6 +136,18 @@ fn http_access_log(arena: const Preview2&, peer: const HttpPeer&) {
 }
 
 fn http_close_peer(arena: Preview2&, peer: HttpPeer&) {
+    if peer.worker == 0 && !peer.idle {
+        // Closing with unread TCP data can reset the connection and hide
+        // a response such as 413. Send FIN first, then discard at most
+        // 64 KiB already queued. Never wait for more bytes from a client.
+        var addr: u8[28] = [0;28];
+        let _ = native_socket(7,peer.fd,1,addr);
+        var discard: u8[8192] = [0;8192];
+        var empty: u8[0] = [];
+        for i in 8 {
+            if native_recv(peer.fd,discard,empty) <= 0 { break; }
+        }
+    }
     close_file(peer.fd);
     if peer.worker > 0 {
         close_file(peer.channel);
@@ -166,7 +182,7 @@ fn http_configure(ctx: Preview2&, config: const Preview2&) {
 // guest can consume a handle, retain a stream or trap without affecting
 // another client or a subsequent request on the same connection.
 fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], config: const Preview2&,
-    env: const wrt::Store&, status: u64, timeout_ns: i64) {
+    env: const wrt::Store&, status: u64, options: HttpServerConfig) {
     var ctx = Preview2 {};
     http_configure(ctx,config);
     let req = peer.request;
@@ -200,11 +216,14 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
             http_put(ctx,request.exchange.line,http_bytes(arena,req.exchange.line));
         }
         ctx.transport = HttpTransport { reading: req.exchange.streaming, read_deadline: peer.deadline,
-            fd: peer.fd, timeout_ns: timeout_ns, head: head, old: old, keep: peer.keep, .. };
-        let err = http_respond(ctx,env,raw,request,response);
+            fd: peer.fd, timeout_ns: options.write_timeout_ns, head: head, old: old, keep: peer.keep, .. };
+        let err = http_respond(ctx,env,raw,request,response,options.limits);
         if ctx.transport.pending.len > 0 { http_put(arena,peer.pending,http_bytes(ctx,ctx.transport.pending)); }
         if ctx.transport.reading { peer.keep = false; }
-        if ctx.transport.read_error >= 0 {
+        if ctx.epoch_expired {
+            code = 500;
+            failure.append("component error: CanonicalAbi: HTTP request epoch_timeout expired");
+        } else if ctx.transport.read_error >= 0 {
             code = if ctx.transport.read_error == 17 { 413 } else { 400 };
         } else if err.kind != wcomp::ComponentErrorKind.None {
             code = 500;
@@ -287,7 +306,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
-    http_dispatch_request(arena,peer,raw,config,env,0,options.write_timeout_ns);
+    http_dispatch_request(arena,peer,raw,config,env,0,options);
     let rc = http_send_until(peer.fd,http_bytes(arena,peer.output),clock_ns()+options.write_timeout_ns,peer.access.sent);
     close_file(peer.fd);
     // One seqpacket holds the disposition, any pipelined input (at most
@@ -417,7 +436,7 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], l
             (options.max_requests < 0 || served < options.max_requests);
         let status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 17 { 413 } else { 400 };
         if status == 0 && http_start_handler(arena,peer,peers,listener,raw,config,env,options) { return true; }
-        http_dispatch_request(arena,peer,raw,config,env,if status == 0 { 503 } else { status },options.write_timeout_ns);
+        http_dispatch_request(arena,peer,raw,config,env,if status == 0 { 503 } else { status },options);
     }
     peer.deadline = clock_ns()+options.write_timeout_ns;
     return true;

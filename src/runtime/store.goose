@@ -451,6 +451,7 @@ struct CallFrame {
     mod_id: i64 = 0,
     inst_id: i64 = 0,
     ip: i64 = 0,
+    entry_ip: i64 = 0,
     end_ip: i64 = 0,
     locals_base: i64 = 0,
     locals_count: i64 = 0,
@@ -506,6 +507,12 @@ struct RunOutcome {
 
 let MEM_CHUNK_SHIFT: u32 = 16;
 let MEM_CHUNK_SIZE: i64 = 65536;
+
+struct ExecutionLimits {
+    has_fuel: bool = false,
+    fuel: u64 = 0,
+    timeout_ns: i64 = -1,
+}
 
 root struct Store {
     store_id: u64 = 0,
@@ -593,7 +600,11 @@ root struct Store {
 
     cancelled: bool = false,
 
-    // Fuel
+    budget: ExecutionLimits = ExecutionLimits {},
+    budget_active: bool = false,
+    epoch_deadline: i64 = -1,
+
+    // Per-invocation source instruction fuel
     fuel_active: bool = false,
     fuel_remaining: u64 = 0,
 
@@ -637,6 +648,9 @@ root struct Store {
 }
 
 fn store_init(s: Store&, eng: const Engine&) {
+    s.budget = ExecutionLimits {};
+    s.budget_active = false;
+    s.epoch_deadline = -1;
     s.store_id = next_runtime_id;
     next_runtime_id += 1;
     s.engine_id = eng.engine_id;

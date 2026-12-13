@@ -963,7 +963,7 @@ fn fast_try_invoke(
     fi0: FuncInst,
     args: const wtype::Value[:],
 ) -> RunOutcome, bool {
-    if s.fuel_active || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
+    if s.budget_active || s.fuel_active || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
         || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
         || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
         || s.limits.max_total_locals < eng.config.limits.max_total_locals { return RunOutcome {}, false; }
@@ -1050,7 +1050,7 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i6
 
 fn fast_try_loop(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
     let end = eng.ctrl_end[start];
-    if s.fuel_active || s.quantum != 0 || eng.config.limits.max_call_depth <= 0 ||
+    if s.budget_active || s.fuel_active || s.quantum != 0 || eng.config.limits.max_call_depth <= 0 ||
         frame.locals_count > 256 || end-start > 256 || end-start > s.limits.max_stack_height-s.stack.len {
         return false,wtype::err_ok();
     }

@@ -156,6 +156,48 @@ def check_graceful_drain(runner):
                     assert log == [prefix + b"/fast status=200 bytes_in=63 bytes_out=69", prefix + expected], log
 
 
+def check_execution_limits(runner):
+    """Compare complete responses and access logs, including recovery on a fresh Store."""
+    fuel = b"component error: out of fuel"
+    interrupt = b"component error: execution interrupted"
+    timeout = b"component error: CanonicalAbi: HTTP request epoch_timeout expired"
+    fast = (b"/fast", None)
+    cases = (
+        ("limits", ("--fuel", "5000"), ((b"/burn", fuel), fast)),
+        ("limits", ("--fuel=0",), ((b"/fast", fuel),)),
+        ("limits", ("--fuel=16",), ((b"/fast", fuel),)),
+        ("limits", ("--fuel=17",), (fast, fast)),
+        ("limits", ("--fuel=100016",), ((b"/burn", fuel),)),
+        ("limits", ("--fuel=100017",), ((b"/burn", None),)),
+        ("limits", ("--epoch-ms=80",), ((b"/hang", interrupt), fast)),
+        ("drain", ("--epoch-ms", "80"), ((b"/slow", timeout), fast)),
+    )
+    for name, flags, requests in cases:
+        guest = f"http-{name}.wasm"
+        with server_process(runner, guest, flags=("--access-log", *flags)) as (addr, proc):
+            expected = []
+            for path, error in requests:
+                started = time.monotonic()
+                with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                    request(conn, b"GET", path, b"Connection: close\r\n")
+                    response = stream.read()
+                if path in (b"/hang", b"/slow"):
+                    elapsed = time.monotonic() - started
+                    assert 0.06 <= elapsed < 3, (path, elapsed)
+                if error:
+                    wire = (b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: "
+                            + str(len(error)).encode() + b"\r\nconnection: close\r\n\r\n" + error)
+                else:
+                    wire = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nfast-ok"
+                assert response == wire, (flags, path, response)
+                expected.append(b"wtime-run: access worker=0 proto=HTTP/1.1 method=GET path=" + path
+                                + b" status=" + wire[9:12] + b" bytes_in=58 bytes_out=" + str(len(wire)).encode()
+                                + (b' error="' + error + b'"' if error else b""))
+            proc.terminate()
+            log = shutdown_log(proc)
+            assert log == expected, (flags, log, expected)
+
+
 def check_access_log(runner):
     prefix = b"wtime-run: access worker=0 proto=HTTP/1."
     close = b" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
@@ -477,7 +519,9 @@ def check_upload_limits(harness):
     with serve(harness, "http-framing.wasm", mode="early", expected_stdout=b"bytes=00016000;tr=1") as addr:
         early_request(addr)
     with serve(harness, "http-hash.wasm", mode="upload") as addr:
-        for chunks in ((5000,), (3000, 2000)):
+        # Exercise a rejection while more than one 8 KiB buffer of
+        # input is still queued, both before and after handler startup.
+        for chunks in ((5000,), (3000, 2000), (30000,), (3000, 30000)):
             with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
                 request(conn, b"POST", b"/too-big", CHUNKED + b"Connection: close\r\n")
                 for size in chunks:
@@ -660,8 +704,9 @@ def main():
         check_uploads(runner)
         check_shutdown(runner)
         check_graceful_drain(runner)
+        check_execution_limits(runner)
         check_access_log(runner)
-        print(f"{runner}: 1 timer and HTTP command, 56 HTTP/1.x server exchanges matched", flush=True)
+        print(f"{runner}: 1 timer and HTTP command, 68 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ fn wait_socket(fd: i64, events: u32, timeout: i64) -> i64 {
 fn drain_tcp(ctx: Preview2&, sock: Socket&, blocking: bool) -> i64 {
     if sock.write_error != 0 { return sock.write_error; }
     var sent: i64 = 0;
-    let limit = clock_ns()+30000000000;
+    let limit = io_deadline(ctx,clock_ns()+30000000000);
     while sent < sock.pending {
         let start = sock.buffer;
         let rc = native_send(sock.fd, ctx.send_buffers[start+sent..start+sock.pending], "");
@@ -62,7 +62,7 @@ fn tcp_write(ctx: Preview2&, key: u64, data: const u8[:], blocking: bool, flush:
         let status = drain_tcp(ctx, sock, blocking);
         if status < 0 { return status; }
         var sent: i64 = 0;
-        let limit = clock_ns()+30000000000;
+        let limit = io_deadline(ctx,clock_ns()+30000000000);
         while sock.pending == 0 && sent < data.len {
             let rc = native_send(sock.fd, data[sent..], "");
             if rc > 0 { sent += rc; continue; }
@@ -98,7 +98,7 @@ fn tcp_write(ctx: Preview2&, key: u64, data: const u8[:], blocking: bool, flush:
 fn tcp_read(ctx: Preview2&, s: const wrt::Store&, key: u64, data: u8[:], blocking: bool) -> i64 {
     let sock = ctx.sockets.get(key);
     if sock {
-        let limit = clock_ns()+30000000000;
+        let limit = io_deadline(ctx,clock_ns()+30000000000);
         var empty: u8[0] = [];
         loop {
             let rc = native_recv(sock.fd, data, empty);

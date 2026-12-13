@@ -72,7 +72,7 @@ fn http_flush(ctx: Preview2&, key: u64) -> i64 {
         else { wire.append(body); }
         tx.status = m.status;
         tx.committed = true;
-        let rc = http_send_until(tx.fd,wire,clock_ns()+tx.timeout_ns,tx.wire_out);
+        let rc = http_send_until(tx.fd,wire,io_deadline(ctx,clock_ns()+tx.timeout_ns),tx.wire_out);
         if rc < 0 { tx.failed = true; return rc; }
         tx.written += m.body.len;
         m.body.len = 0;
@@ -115,6 +115,6 @@ fn http_early_reply(ctx: Preview2&, key: u64) {
         tx.status = m.status;
         tx.committed = true;
         tx.complete = true;
-        tx.failed = http_send_until(tx.fd,wire,clock_ns()+tx.timeout_ns,tx.wire_out) < 0;
+        tx.failed = http_send_until(tx.fd,wire,io_deadline(ctx,clock_ns()+tx.timeout_ns),tx.wire_out) < 0;
     }
 }

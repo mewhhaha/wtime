@@ -792,7 +792,9 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
         for scenario in scenarios:
             run([str(harness), "--allow-files", str(tmp), "--", str(binary), scenario])
             count += 1
-    print(f"  [PASS] {count} linking, invocation and resource scenarios on {len(cases)} Rust component binaries")
+    binary.write_bytes((ROOT / "tests/fixtures/conformance/spin.wasm").read_bytes())
+    run([str(harness), "--allow-files", str(tmp), "--", str(binary), "spin"])
+    print(f"  [PASS] {count+1} linking, invocation, fuel and resource scenarios on {len(cases)+1} Rust component binaries")
     canonical = build_test(tmp, "canonical_calls", goosew, bootstrap)
     fixtures = ROOT / "tests/fixtures/component"
     result = run([str(canonical), "--allow-files", str(fixtures), "--", str(fixtures)])
@@ -1056,6 +1058,9 @@ def main() -> int:
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)
             test_preview2_http(tmp, goosew, bootstrap)
+            limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
+                          "--encoder", str(build_dir / "wtime-conformance")])
+            print("  [WASI] " + limits.stdout.strip())
             http = run([sys.executable, "-B", "scripts/check_http.py", "--runner", str(build_dir / "wtime-run")])
             print("  [P2] " + http.stdout.strip())
         random_host = build_test(tmp, "preview2_random", goosew, bootstrap)

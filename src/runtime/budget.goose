@@ -1,0 +1,253 @@
+namespace wrt;
+
+import os;
+import dictionary;
+import types.error;
+import runtime.store;
+import types.types;
+import runtime.numeric;
+
+// Command and server budgets belong to a Store. Re-entry through a host
+// function (including canonical realloc) must debit the same balance.
+fn set_execution_limits(s: Store&, limits: ExecutionLimits) {
+    s.budget = limits;
+    s.budget_active = limits.has_fuel || limits.timeout_ns >= 0;
+    s.epoch_deadline = -1;
+    if limits.timeout_ns >= 0 {
+        let now = clock_ns();
+        let max: i64 = 9223372036854775807;
+        s.epoch_deadline = if limits.timeout_ns > max-now { max } else { now+limits.timeout_ns };
+    }
+}
+
+fn charge(s: Store&, cost: u64) -> wtype::Error {
+    if s.epoch_deadline >= 0 && clock_ns() >= s.epoch_deadline {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted");
+    }
+    if s.budget.has_fuel {
+        if cost > s.budget.fuel {
+            s.budget.fuel = 0;
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit,"out of fuel");
+        }
+        s.budget.fuel -= cost;
+    }
+    return wtype::err_ok();
+}
+
+fn immediate_op(op: u16) -> bool {
+    return (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x5a)
+        || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a);
+}
+
+// Only fold control regions proven to contain straight-line code.
+// In particular an indirect call, a tail call or any kind of branch
+// must never let a recursive call or a back edge escape metering.
+fn straight_line(eng: const Engine&, start: i64, end: i64) -> bool {
+    for ip in start..end {
+        let op = eng.pool.insns[ip].opcode;
+        if op != 1 && (op < 0x1a || op == 0x1f || op > 0xc4) { return false; }
+    }
+    return true;
+}
+
+fn inline_leaf(eng: const Engine&, mid: i64, f: u32) -> i64 {
+    let me = eng.modules[mid];
+    if f < me.imported_funcs { return -1; }
+    let bi = me.bodies_start+(f-me.imported_funcs);
+    let b = eng.pool.bodies[bi];
+    if b.insns_len > 33 || !straight_line(eng,b.insns_start,b.insns_start+b.insns_len-1) { return -1; }
+    return bi;
+}
+
+// Limit partial evaluation to small modules. A mutable global is
+// constant only when it is private and no function can write it.
+fn constant_i32(eng: const Engine&, mid: i64, ip: i64) -> u32, bool {
+    let ins = eng.pool.insns[ip];
+    if ins.opcode == 0x41 { return ins.a,true; }
+    let me = eng.modules[mid];
+    if ins.opcode != 0x23 || ins.a < me.imported_globals || me.insns_len+me.exports_len > 4096 { return 0,false; }
+    let init = eng.pool.globals[me.globals_start+(ins.a-me.imported_globals)].init;
+    if init.len != 2 || eng.pool.insns[init.start].opcode != 0x41 { return 0,false; }
+    for i in me.exports_start..me.exports_start+me.exports_len {
+        let ex = eng.pool.exports[i];
+        if ex.kind == wtype::ExternalKind.Global && ex.index == ins.a { return 0,false; }
+    }
+    for i in me.insns_start..me.insns_start+me.insns_len {
+        if eng.pool.insns[i].opcode == 0x24 && eng.pool.insns[i].a == ins.a { return 0,false; }
+    }
+    return eng.pool.insns[init.start].a,true;
+}
+
+fn false_condition(eng: const Engine&, mid: i64, start: i64, ip: i64) -> bool {
+    if ip <= start { return false; }
+    let op = eng.pool.insns[ip-1].opcode;
+    if op >= 0x46 && op <= 0x4f && ip >= start+3 {
+        let a, ka = constant_i32(eng,mid,ip-3);
+        let b, kb = constant_i32(eng,mid,ip-2);
+        return ka && kb && !compare_i32(op,a,b);
+    }
+    let v, known = constant_i32(eng,mid,ip-1);
+    return known && v == 0;
+}
+
+// A dead diamond or a never-taken branch can leave an entire region
+// empty after CFG cleanup. Loads must be provably in bounds. No call
+// except an empty local function and no possible back edge is allowed.
+fn dead_region(eng: const Engine&, mid: i64, start: i64, end: i64, entry: bool) -> bool {
+    if end-start > 128 { return false; }
+    var simplified = false;
+    for ip in start..end {
+        let ins = eng.pool.insns[ip];
+        let op = ins.opcode;
+        if op == 0x01 || op == 0x05 || op == 0x0b || op == 0x1a || op == 0x20 || op == 0x23 ||
+            (op >= 0x41 && op <= 0x66) || (entry && (op == 0x21 || op == 0x22)) { continue; }
+        if op == 0x04 { simplified = true; continue; }
+        if op == 0x0d && false_condition(eng,mid,start,ip) { simplified = true; continue; }
+        if op == 0x10 {
+            let bi = inline_leaf(eng,mid,ins.a);
+            if bi < 0 || eng.pool.bodies[bi].insns_len != 1 { return false; }
+            simplified = true;
+            continue;
+        }
+        if op == 0x28 && ip > start && eng.pool.insns[ip-1].opcode == 0x41 {
+            let me = eng.modules[mid];
+            if ins.b < me.imported_memories { return false; }
+            let mem = eng.pool.memories[me.memories_start+(ins.b-me.imported_memories)];
+            if mem.shared || mem.index_type != wtype::IndexType.I32 { return false; }
+            let size = mem.limits.min << mem.page_size_log2;
+            if ins.u64_val > size || size-ins.u64_val < (eng.pool.insns[ip-1].a as u64)+4 { return false; }
+            continue;
+        }
+        return false;
+    }
+    return simplified;
+}
+
+// At a direct leaf call with literal integer arguments, propagate
+// constantness through the callee's register aliases. Charge dynamic
+// operations and materialized results, not folded immediate operands.
+fn specialized_leaf(eng: const Engine&, start: i64, end: i64, params: i64, locals: i64) -> u64, bool {
+    if params+locals > 32 { return 0,false; }
+    var known: bool[32] = [true;32];
+    var stack: bool[32] = [false;32];
+    var sp: i64 = 0;
+    var cost: u64 = 0;
+    for ip in start..end {
+        let ins = eng.pool.insns[ip];
+        let op = ins.opcode;
+        if op == 0x20 { stack[sp] = known[ins.a]; sp += 1; }
+        else if op == 0x21 || op == 0x22 {
+            known[ins.a] = stack[sp-1];
+            if op == 0x21 { sp -= 1; }
+        } else if op == 0x23 { stack[sp] = false; sp += 1; cost += 1; }
+        else if op == 0x24 {
+            sp -= 1;
+            if stack[sp] { cost += 1; }
+            cost += 1;
+        } else if op == 0x41 || op == 0x42 { stack[sp] = true; sp += 1; }
+        else if (op >= 0x6a && op <= 0x6c) || (op >= 0x71 && op <= 0x78) ||
+            (op >= 0x7c && op <= 0x7e) || (op >= 0x83 && op <= 0x8a) {
+            sp -= 1;
+            stack[sp-1] = stack[sp-1] && stack[sp];
+            if !stack[sp-1] { cost += 1; }
+        } else { return 0,false; }
+    }
+    for j in sp { if stack[j] { cost += 1; } }
+    return cost,true;
+}
+
+// Native wtime charges the first lowered basic block at function and
+// loop entry. Estimate its size from decoded instructions, excluding
+// register aliases, folded immediates and branch terminators. This is
+// independent of the interpreter's per-instruction ResourceLimits.fuel.
+recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64 {
+    var cost: u64 = 0;
+    var last_expr: i64 = -1;
+    var linear_end: i64 = -1;
+    var ip = start;
+    while ip < end {
+        let op = eng.pool.insns[ip].opcode;
+        let next = eng.pool.insns[ip+1].opcode;
+        if op == 0x01 || op == 0x02 || op == 0x20 || op == 0x1a {
+            // nop, block, local.get and drop emit no instruction.
+        } else if op == 0x23 && ip > start && eng.pool.insns[ip-1].opcode == 0x24 &&
+            eng.pool.insns[ip-1].a == eng.pool.insns[ip].a {
+            // Forward a global just written by the preceding instruction.
+        } else if op == 0x21 || op == 0x22 {
+            last_expr = -1;
+        } else if op == 0x03 && straight_line(eng,ip+1,eng.ctrl_end[ip]) {
+            linear_end = eng.ctrl_end[ip];
+        } else if ip == linear_end {
+            linear_end = -1;
+        } else if op == 0x10 || op == 0x12 {
+            let f = eng.pool.insns[ip].a;
+            let bi = inline_leaf(eng,mid,f);
+            if bi < 0 { cost += 1; }
+            else {
+                let b = eng.pool.bodies[bi];
+                let me = eng.modules[mid];
+                let ty = eng.pool.functions[me.functions_start+(f-me.imported_funcs)];
+                let n = eng.pool.subtypes[me.subtypes_start+ty].len1;
+                var j = ip;
+                while j > start && ip-j < n {
+                    let arg = eng.pool.insns[j-1].opcode;
+                    if arg != 0x41 && arg != 0x42 { break; }
+                    j -= 1;
+                }
+                var folded = false;
+                if b.insns_len == 1 {
+                    cost -= (ip-j) as u64;
+                    folded = true;
+                } else if n > 0 && ip-j == n {
+                    let units, ok = specialized_leaf(eng,b.insns_start,b.insns_start+b.insns_len-1,n,b.locals_len);
+                    if ok { cost = cost-(n as u64)+units; folded = true; }
+                }
+                if !folded {
+                    cost += block_cost(eng,mid,b.insns_start,b.insns_start+b.insns_len-1);
+                }
+            }
+            if op == 0x12 { break; }
+        } else if op < 0x10 || (op >= 0x12 && op <= 0x13) || op == 0x15 || op == 0x1f {
+            break;
+        } else if op >= 0x41 && op <= 0x44 {
+            if next != 0x1a && !(op <= 0x42 && immediate_op(next)) { cost += 1; }
+        } else if op >= 0x45 && op <= 0x5a && (next == 0x04 || next == 0x0d) {
+            break;
+        } else if immediate_op(op) && ip >= start+2 &&
+            (eng.pool.insns[ip-1].opcode == 0x41 || eng.pool.insns[ip-1].opcode == 0x42) {
+            let lhs = eng.pool.insns[ip-2];
+            if lhs.opcode == 0x20 {
+                // A repeated pure local/immediate expression can reuse
+                // its previous value until a local changes.
+                if last_expr < 0 || eng.pool.insns[last_expr].opcode != op ||
+                    eng.pool.insns[last_expr-2].a != lhs.a ||
+                    eng.pool.insns[last_expr-1].a != eng.pool.insns[ip-1].a ||
+                    eng.pool.insns[last_expr-1].u64_val != eng.pool.insns[ip-1].u64_val {
+                    cost += 1;
+                }
+                last_expr = ip;
+            } else if lhs.opcode != 0x41 && lhs.opcode != 0x42 { cost += 1; }
+        } else { cost += 1; }
+        ip += 1;
+    }
+    return cost;
+}
+
+fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> wtype::Error {
+    if !s.budget.has_fuel { return charge(s,0); }
+    let cached = eng.block_costs.get(ip as u64);
+    if cached { return charge(s,cached); }
+    var cost: u64 = 0;
+    if entry {
+        if arity != 0 || !dead_region(eng,mid,ip,end,true) { cost = block_cost(eng,mid,ip,end); }
+        if cost == 0 { cost = 1; }
+    } else {
+        let stop = eng.ctrl_end[ip-1];
+        if !straight_line(eng,ip,stop) && !dead_region(eng,mid,ip,stop,false) {
+            cost = block_cost(eng,mid,ip,stop);
+            if cost == 0 { cost = 1; }
+        }
+    }
+    let _ = eng.block_costs.insert(ip as u64,cost);
+    return charge(s,cost);
+}

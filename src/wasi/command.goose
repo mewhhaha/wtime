@@ -2,6 +2,7 @@ namespace wwasi;
 
 import os;
 import runtime.exec;
+import runtime.budget;
 import runtime.store;
 import component.linker;
 import component.resource;
@@ -20,7 +21,7 @@ fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, boo
     return code, linked, e;
 }
 
-fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&) -> i32, bool, wcomp::ComponentError {
+fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&, limits: wrt::ExecutionLimits = wrt::ExecutionLimits {}) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var l = wcomp::ComponentLinker {};
     let registered = add_preview2(l, ctx);
@@ -28,6 +29,9 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
+    wrt::set_execution_limits(s,limits);
+    ctx.epoch_deadline = s.epoch_deadline;
+    ctx.epoch_expired = false;
     let linked = wcomp::instantiate_component(eng, s, l, raw, inst) { event, params, out =>
         preview2_call(ctx, s, inst, event, params, out)
     };
