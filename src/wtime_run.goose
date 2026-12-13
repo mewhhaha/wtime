@@ -29,7 +29,8 @@ import component.compose;
 
 fn main() {
     let argv = args();
-    if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
+    if argv.len < 2 { usage_error("missing <module.wasm> argument"); return; }
+    if argv[1] == "--help" || argv[1] == "-h" {
         write_stdout(usage());
         exit(0);
     }
@@ -118,236 +119,297 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if plug_option(cmd) || cmd == "--max-threads" || starts_with(cmd,"--max-threads=") ||
-        cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) ||
-        cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "--env" ||
-        starts_with(cmd,"--env=") || (cmd.len > 0 && cmd[0] != '-') {
-        let serve = cmd == "serve";
-        var trusted = false;
-        var spectre = false;
-        var threads = wwasi::ThreadGroup {};
-        var explicit_limit = false;
-        var plugs: Plug[>..] = [];
-        var options = wwasi::HttpServerConfig {};
-        var address: u8[..520] = "127.0.0.1:8080";
-        var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
-        var store = wrt::Store {};
-        var ctx = wwasi::Preview2 { detect_terminals: true, .. };
-        while path < argv.len {
-            if plug_option(argv[path]) { parse_plug(argv,path,plugs); continue; }
-            if argv[path] == "--spectre" { spectre = true; path += 1; continue; }
-            if argv[path] == "--allow-precompiled" { trusted = true; path += 1; continue; }
-            if !serve && (argv[path] == "--max-threads" || starts_with(argv[path],"--max-threads=")) {
-                threads.limit = option_number(argv,path,"--max-threads");
-                explicit_limit = true;
-                continue;
-            }
-            if fuel_option(argv[path]) {
-                options.limits.has_fuel = true;
-                options.limits.fuel = option_number(argv,path,"--fuel");
-                continue;
-            }
-            if epoch_option(argv[path]) {
-                options.limits.timeout_ns = duration_ns(option_number(argv,path,"--epoch-ms"));
-                continue;
-            }
-            if serve && (argv[path] == "--workers" || starts_with(argv[path],"--workers=")) {
-                options.workers = option_number(argv,path,"--workers");
-                continue;
-            }
-            if serve && argv[path] == "--pooling" {
-                if options.pooling_max_instances == 0 { options.pooling_max_instances = 1000; }
-                path += 1;
-                continue;
-            }
-            if serve && (argv[path] == "--pooling-max-instances" || starts_with(argv[path],"--pooling-max-instances=")) {
-                options.pooling_max_instances = option_number(argv,path,"--pooling-max-instances") as u32;
-                continue;
-            }
-            if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
-            if serve && (argv[path] == "--shutdown-timeout-ms" || starts_with(argv[path],"--shutdown-timeout-ms=")) {
-                let ms = option_number(argv,path,"--shutdown-timeout-ms");
-                options.shutdown_timeout_ns = duration_ns(ms);
-                continue;
-            }
-            if serve && argv[path] == "--no-http2" { options.enable_http2 = false; path += 1; continue; }
-            if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
-                var off: i64 = 7;
-                if argv[path] == "--addr" { off = 0; path += 1; }
-                if path == argv.len || argv[path].len-off > 520 { write_stderr("wtime-run: invalid --addr\n"); exit(1); }
-                address.clear();
-                address.append(argv[path][off..]);
-                path += 1;
-                continue;
-            }
-            if argv[path] == "--allow-net" || argv[path] == "--allow-loopback" {
-                ctx.allow_net = argv[path] == "--allow-net";
-                ctx.allow_loopback = !ctx.allow_net;
-                path += 1;
-                continue;
-            }
-            if mount_option(argv[path]) {
-                let opt = argv[path];
-                let ro = starts_with(opt, "--ro-dir");
-                var skip: i64 = if ro { 9 } else { 6 };
-                if opt == "--dir" || opt == "--ro-dir" {
-                    path += 1;
-                    if path == argv.len { write_stderr("wtime-run: missing directory mount\n"); exit(1); }
-                    skip = 0;
-                }
-                var msg: u8[>..] = [];
-                if !wwasi::mount_dir(ctx, argv[path][skip..], ro, msg) {
-                    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
-                }
-                path += 1;
-                continue;
-            }
-            if argv[path] != "--env" && !starts_with(argv[path],"--env=") {
-                if serve && starts_with(argv[path],"-") { write_stderr("wtime-run: unsupported serve option\n"); exit(1); }
-                break;
-            }
-            var start: i64 = 6;
-            if argv[path] == "--env" {
-                path += 1;
-                if path == argv.len { write_stderr("wtime-run: missing value for --env\n"); exit(1); }
-                start = 0;
-            }
-            let spec = argv[path][start..];
-            var eq: i64 = 0;
-            while eq < spec.len && spec[eq] != '=' { eq += 1; }
-            if eq == 0 || eq == spec.len { write_stderr("wtime-run: expected KEY=VALUE for --env\n"); exit(1); }
-            wwasi::wasi_add_env(store, spec[..eq], spec[eq+1..]);
+    run_command(argv);
+}
+
+fn run_command(argv: u8[:][:]) {
+    let cmd = argv[1];
+    let serve = cmd == "serve";
+    var trusted = false;
+    var spectre = false;
+    var threads = wwasi::ThreadGroup {};
+    var explicit_limit = false;
+    var cert = false;
+    var key = false;
+    var ca = false;
+    var cache = false;
+    var diagnostic: u8[>..] = [];
+    var plugs: Plug[>..] = [];
+    var options = wwasi::HttpServerConfig {};
+    var address: u8[..520] = "127.0.0.1:8080";
+    var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
+    var store = wrt::Store {};
+    var ctx = wwasi::Preview2 { detect_terminals: true, .. };
+    while path < argv.len {
+        let arg = argv[path];
+        if arg == "--help" || arg == "-h" { write_stdout(usage()); return; }
+        if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
+        if !serve && arg == "--" {
             path += 1;
+            if path == argv.len { usage_error("missing <module.wasm> after \x60--\x60"); }
+            break;
         }
-        if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
-        var raw: u8[>..] = [];
-        if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
-        var kind = waot::detect_precompiled_kind(raw);
-        if kind != waot::PrecompiledKind.None {
-            if plugs.len > 0 {
-                write_stderr("wtime-run: --plug cannot be combined with a precompiled \x60.cwasm\x60 artifact; pass \x60--plug\x60 to \x60wtime-run compile\x60 or \x60wtime-run compose\x60 first\n");
-                exit(1);
+        let flag = path_flag(arg,serve);
+        if flag.len > 0 {
+            let _ = take_path(argv,path,flag);
+            if flag == "--tls-cert" { cert = true; }
+            else if flag == "--tls-key" { key = true; }
+            else if flag == "--tls-ca-cert" { ca = true; }
+            else { cache = true; }
+            continue;
+        }
+        if plug_option(argv[path]) { parse_plug(argv,path,plugs); continue; }
+        if argv[path] == "--spectre" { spectre = true; path += 1; continue; }
+        if argv[path] == "--allow-precompiled" { trusted = true; path += 1; continue; }
+        if !serve && (argv[path] == "--max-threads" || starts_with(argv[path],"--max-threads=")) {
+            threads.limit = option_number(argv,path,"--max-threads");
+            explicit_limit = true;
+            continue;
+        }
+        if fuel_option(argv[path]) {
+            options.limits.has_fuel = true;
+            options.limits.fuel = option_number(argv,path,"--fuel");
+            continue;
+        }
+        if epoch_option(argv[path]) {
+            options.limits.timeout_ns = duration_ns(option_number(argv,path,"--epoch-ms"));
+            continue;
+        }
+        if serve && (argv[path] == "--workers" || starts_with(argv[path],"--workers=")) {
+            options.workers = option_number(argv,path,"--workers");
+            continue;
+        }
+        if serve && argv[path] == "--pooling" {
+            if options.pooling_max_instances == 0 { options.pooling_max_instances = 1000; }
+            path += 1;
+            continue;
+        }
+        if serve && (argv[path] == "--pooling-max-instances" || starts_with(argv[path],"--pooling-max-instances=")) {
+            options.pooling_max_instances = option_number(argv,path,"--pooling-max-instances") as u32;
+            continue;
+        }
+        if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
+        if serve && (argv[path] == "--shutdown-timeout-ms" || starts_with(argv[path],"--shutdown-timeout-ms=")) {
+            let ms = option_number(argv,path,"--shutdown-timeout-ms");
+            options.shutdown_timeout_ns = duration_ns(ms);
+            continue;
+        }
+        if serve && argv[path] == "--no-http2" { options.enable_http2 = false; path += 1; continue; }
+        if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
+            var off: i64 = 7;
+            if argv[path] == "--addr" { off = 0; path += 1; }
+            if path == argv.len || argv[path].len-off > 520 { write_stderr("wtime-run: invalid --addr\n"); exit(1); }
+            address.clear();
+            address.append(argv[path][off..]);
+            path += 1;
+            continue;
+        }
+        if argv[path] == "--allow-net" || argv[path] == "--allow-loopback" {
+            ctx.allow_net = argv[path] == "--allow-net";
+            ctx.allow_loopback = !ctx.allow_net;
+            path += 1;
+            continue;
+        }
+        if mount_option(argv[path]) {
+            let opt = argv[path];
+            let ro = starts_with(opt, "--ro-dir");
+            var skip: i64 = if ro { 9 } else { 6 };
+            if opt == "--dir" || opt == "--ro-dir" {
+                path += 1;
+                if path == argv.len { write_stderr("wtime-run: missing directory mount\n"); exit(1); }
+                skip = 0;
             }
-            check_trust(argv[path],kind,serve,trusted);
-        } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
-            write_stderr("wtime-run: \x60");
-            write_stderr(argv[path]);
-            write_stderr("\x60 is not a recognized Core WebAssembly module, Component Model binary, or precompiled \x60.cwasm\x60 artifact\n");
+            var msg: u8[>..] = [];
+            if !wwasi::mount_dir(ctx, argv[path][skip..], ro, msg) {
+                write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
+            }
+            path += 1;
+            continue;
+        }
+        if argv[path] != "--env" && !starts_with(argv[path],"--env=") {
+            if starts_with(argv[path],"-") {
+                format(diagnostic,if serve { "unknown serve option \x60" } else { "unknown option \x60" },argv[path],"\x60");
+                usage_error(diagnostic);
+            }
+            break;
+        }
+        var start: i64 = 6;
+        if argv[path] == "--env" {
+            path += 1;
+            if path == argv.len { usage_error("missing value for --env"); }
+            start = 0;
+        }
+        let spec = argv[path][start..];
+        var eq: i64 = 0;
+        while eq < spec.len && spec[eq] != '=' { eq += 1; }
+        if eq == 0 || eq == spec.len {
+            if eq == spec.len { format(diagnostic,"expected KEY=VALUE for --env, got \x60",spec,"\x60"); }
+            else { format(diagnostic,"empty variable name in --env \x60",spec,"\x60"); }
+            usage_error(diagnostic);
+        }
+        wwasi::wasi_add_env(store, spec[..eq], spec[eq+1..]);
+        path += 1;
+    }
+    if cert != key { usage_error("--tls-cert and --tls-key must be provided together"); }
+    if argv.len <= path {
+        usage_error(if serve { "missing <component.wasm> argument for serve" } else { "missing <module.wasm> argument" });
+        return;
+    }
+    if cert || ca { write_stderr("wtime-run: TLS is unavailable in this build\n"); exit(1); }
+    if cache { write_stderr("wtime-run: --cache-dir is unavailable in this build\n"); exit(1); }
+    var raw: u8[>..] = [];
+    if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
+    var kind = waot::detect_precompiled_kind(raw);
+    if kind != waot::PrecompiledKind.None {
+        if plugs.len > 0 {
+            write_stderr("wtime-run: --plug cannot be combined with a precompiled \x60.cwasm\x60 artifact; pass \x60--plug\x60 to \x60wtime-run compile\x60 or \x60wtime-run compose\x60 first\n");
             exit(1);
         }
-        if plugs.len > 0 {
-            var err: u8[>..] = [];
-            if !compose_input(argv,argv[path],plugs,raw,err) {
-                write_stderr("wtime-run: "); write_stderr(err); write_stderr("\n"); exit(1);
-            }
-        }
-        if spectre && kind == waot::PrecompiledKind.None {
-            // Only execute the image compiled here from validated Wasm.
-            // Artifacts supplied by the caller still require explicit trust.
-            var generated: u8[>..] = [];
-            var error: u8[>..] = [];
-            let profile = waot::StoreProfile { spectre: true,fuel: options.limits.has_fuel,
-                epoch: options.limits.timeout_ns >= 0, .. };
-            if !wcomp::compile_artifact(raw,profile,generated,error) {
-                write_stderr("wtime-run: failed to compile module: "); write_stderr(error); write_stderr("\n");
-                exit(1);
-            }
-            raw.clear();
-            raw.append(generated);
-            kind = waot::detect_precompiled_kind(raw);
-            trusted = true;
-        }
-        if serve {
-            options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
-            options.spectre = spectre;
-            if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
-            options.shutdown_fd = wwasi::native_shutdown_fd();
-            if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
-            options.log_shutdown = true;
-            let status = wwasi::http_listen(address,argv[path],raw,ctx,store,options);
-            wwasi::close_file(options.shutdown_fd);
-            wwasi::close_files(ctx);
-            exit(status);
-        }
-        var module_pool = wdec::Module {};
-        var eng = wrt::Engine { pool: module_pool, .. };
-        let _ = wrt::engine_init(eng, wtype::config_all_phase3());
-        wrt::store_init(store, eng);
-        wwasi::wasi_add_arg(store, argv[path]);
-        var arg = path+1;
-        if arg < argv.len && argv[arg] == "--" { arg += 1; }
-        for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
-        let bundle = trusted && kind == waot::PrecompiledKind.Component;
-        if bundle || wcomp::is_component_binary(raw) {
-            let code, linked, err = wwasi::run_component_command(eng,store,raw,ctx,options.limits,bundle,spectre);
-            wwasi::close_files(ctx);
-            if err.kind != wcomp::ComponentErrorKind.None {
-                var msg: u8[>..] = [];
-                if bundle && err.kind == wcomp::ComponentErrorKind.Decode {
-                    format(msg,"wtime-run: failed to deserialize precompiled component \x60",argv[path],"\x60: ",err.message,"\n");
-                    write_stderr(msg);
-                    exit(code);
-                }
-                format(msg, "wtime-run: ", if linked && ctx.preview3 { "WASI Preview 3 execution failed" } else if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
-                    ": ");
-                if err.kind != wcomp::ComponentErrorKind.Runtime { format(msg,wcomp::component_error_name(err.kind),": "); }
-                msg.append(err.message);
-                wrt::format_backtrace(eng, store, msg);
-                msg.push('\n');
-                write_stderr(msg);
-            }
-            exit(code);
-        }
-        // The module format selects the owner of the pinned mount handles.
-        var files = wwasi::Preview1Files {};
-        for m in ctx.mounts {
-            if !wwasi::p1_preopen(files, m.fd, ctx.mount_names[m.start..m.end], (m.flags & 32) != 0) {
-                write_stderr("wtime-run: too many directory mounts\n");
-                exit(1);
-            }
-        }
-        ctx.mounts.clear();
-        let hosts = wwasi::wasi_register_imports(eng, store);
-        if !wtype::err_is_ok(hosts) {
-            write_stderr("wtime-run: ");
-            write_stderr(hosts.msg);
-            write_stderr("\n");
-            exit(wtype::cli_exit_code(hosts.kind));
-        }
-        if kind == waot::PrecompiledKind.CoreModule {
-            var error: u8[>..] = [];
-            let status = wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error);
-            wwasi::p1_close_all(files);
-            if error.len != 0 { write_stderr("wtime-run: "); write_stderr(error); write_stderr("\n"); }
-            exit(status);
-        }
-        let mod_id, ec = wrt::engine_compile_single(eng, raw);
-        if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
-        wrt::set_execution_limits(store,options.limits);
-        let link = wwasi::link_threads(eng,store,threads,explicit_limit);
-        if !wtype::err_is_ok(link) { command_error(eng,store,"failed to register wasi:threads imports",link); }
-        let err = wwasi::run_threads(eng,store,mod_id,threads,files);
-        wwasi::p1_close_all(files);
-        if store.wasi_exited { exit(store.wasi_exit_code); }
-        if !wtype::err_is_ok(err) {
-            if store.scope > 0 {
-                var msg: u8[>..] = [];
-                format(msg,"wtime-run: WASI thread ",threads.workers[store.scope].tid," trapped: ",err.msg,"\n");
-                write_stderr(msg);
-                exit(1);
-            }
-            if !threads.workers[0].started { command_error(eng,store,"failed to instantiate core module",err); }
-            command_error(eng,store,"WASI Preview 1 execution failed",err);
-        }
-        exit(0);
+        check_trust(argv[path],kind,serve,trusted);
+    } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
+        write_stderr("wtime-run: \x60");
+        write_stderr(argv[path]);
+        write_stderr("\x60 is not a recognized Core WebAssembly module, Component Model binary, or precompiled \x60.cwasm\x60 artifact\n");
+        exit(1);
     }
-    var msg: u8[>..] = [];
-    if cmd == "--cache-dir" && argv.len == 2 { msg.append("missing value for --cache-dir"); }
-    else if cmd == "--cache-dir" && starts_with(argv[2],"-") {
-        format(msg,"missing value for --cache-dir (got option \x60",argv[2],"\x60; use \x60--cache-dir=",argv[2],"\x60 for a dash-prefixed path)");
-    } else { format(msg,"unknown option \x60",cmd,"\x60"); }
+    if plugs.len > 0 {
+        var err: u8[>..] = [];
+        if !compose_input(argv,argv[path],plugs,raw,err) {
+            write_stderr("wtime-run: "); write_stderr(err); write_stderr("\n"); exit(1);
+        }
+    }
+    if spectre && kind == waot::PrecompiledKind.None {
+        // Only execute the image compiled here from validated Wasm.
+        // Artifacts supplied by the caller still require explicit trust.
+        var generated: u8[>..] = [];
+        var error: u8[>..] = [];
+        let profile = waot::StoreProfile { spectre: true,fuel: options.limits.has_fuel,
+            epoch: options.limits.timeout_ns >= 0, .. };
+        if !wcomp::compile_artifact(raw,profile,generated,error) {
+            write_stderr("wtime-run: failed to compile module: "); write_stderr(error); write_stderr("\n");
+            exit(1);
+        }
+        raw.clear();
+        raw.append(generated);
+        kind = waot::detect_precompiled_kind(raw);
+        trusted = true;
+    }
+    if serve {
+        options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
+        options.spectre = spectre;
+        if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
+        options.shutdown_fd = wwasi::native_shutdown_fd();
+        if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
+        options.log_shutdown = true;
+        let status = wwasi::http_listen(address,argv[path],raw,ctx,store,options);
+        wwasi::close_file(options.shutdown_fd);
+        wwasi::close_files(ctx);
+        exit(status);
+    }
+    var module_pool = wdec::Module {};
+    var eng = wrt::Engine { pool: module_pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    wrt::store_init(store, eng);
+    wwasi::wasi_add_arg(store, argv[path]);
+    var arg = path+1;
+    if arg < argv.len && argv[arg] == "--" { arg += 1; }
+    for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
+    let bundle = trusted && kind == waot::PrecompiledKind.Component;
+    if bundle || wcomp::is_component_binary(raw) {
+        let code, linked, err = wwasi::run_component_command(eng,store,raw,ctx,options.limits,bundle,spectre);
+        wwasi::close_files(ctx);
+        if err.kind != wcomp::ComponentErrorKind.None {
+            var msg: u8[>..] = [];
+            if bundle && err.kind == wcomp::ComponentErrorKind.Decode {
+                format(msg,"wtime-run: failed to deserialize precompiled component \x60",argv[path],"\x60: ",err.message,"\n");
+                write_stderr(msg);
+                exit(code);
+            }
+            format(msg, "wtime-run: ", if linked && ctx.preview3 { "WASI Preview 3 execution failed" } else if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
+                ": ");
+            if err.kind != wcomp::ComponentErrorKind.Runtime { format(msg,wcomp::component_error_name(err.kind),": "); }
+            msg.append(err.message);
+            wrt::format_backtrace(eng, store, msg);
+            msg.push('\n');
+            write_stderr(msg);
+        }
+        exit(code);
+    }
+    // The module format selects the owner of the pinned mount handles.
+    var files = wwasi::Preview1Files {};
+    for m in ctx.mounts {
+        if !wwasi::p1_preopen(files, m.fd, ctx.mount_names[m.start..m.end], (m.flags & 32) != 0) {
+            write_stderr("wtime-run: too many directory mounts\n");
+            exit(1);
+        }
+    }
+    ctx.mounts.clear();
+    let hosts = wwasi::wasi_register_imports(eng, store);
+    if !wtype::err_is_ok(hosts) {
+        write_stderr("wtime-run: ");
+        write_stderr(hosts.msg);
+        write_stderr("\n");
+        exit(wtype::cli_exit_code(hosts.kind));
+    }
+    if kind == waot::PrecompiledKind.CoreModule {
+        var error: u8[>..] = [];
+        let status = wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error);
+        wwasi::p1_close_all(files);
+        if error.len != 0 { write_stderr("wtime-run: "); write_stderr(error); write_stderr("\n"); }
+        exit(status);
+    }
+    let mod_id, ec = wrt::engine_compile_single(eng, raw);
+    if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
+    wrt::set_execution_limits(store,options.limits);
+    let link = wwasi::link_threads(eng,store,threads,explicit_limit);
+    if !wtype::err_is_ok(link) { command_error(eng,store,"failed to register wasi:threads imports",link); }
+    let err = wwasi::run_threads(eng,store,mod_id,threads,files);
+    wwasi::p1_close_all(files);
+    if store.wasi_exited { exit(store.wasi_exit_code); }
+    if !wtype::err_is_ok(err) {
+        if store.scope > 0 {
+            var msg: u8[>..] = [];
+            format(msg,"wtime-run: WASI thread ",threads.workers[store.scope].tid," trapped: ",err.msg,"\n");
+            write_stderr(msg);
+            exit(1);
+        }
+        if !threads.workers[0].started { command_error(eng,store,"failed to instantiate core module",err); }
+        command_error(eng,store,"WASI Preview 1 execution failed",err);
+    }
+    exit(0);
+}
+
+fn usage_error(msg: const u8[:]) {
     write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
     exit(2);
+}
+
+fn path_flag(arg: const u8[:], serve: bool) -> const u8[:] {
+    if arg == "--cache-dir" || starts_with(arg,"--cache-dir=") { return "--cache-dir"; }
+    if arg == "--tls-ca-cert" || starts_with(arg,"--tls-ca-cert=") { return "--tls-ca-cert"; }
+    if serve && (arg == "--tls-cert" || starts_with(arg,"--tls-cert=")) { return "--tls-cert"; }
+    if serve && (arg == "--tls-key" || starts_with(arg,"--tls-key=")) { return "--tls-key"; }
+    return "";
+}
+
+// A separate value beginning with '-' is another option. The inline
+// form still permits ordinary paths starting with a dash.
+fn take_path(argv: u8[:][:], i: i64&, flag: const u8[:]) -> const u8[:] {
+    let separate = argv[i] == flag;
+    if separate { i += 1; }
+    var msg: u8[>..] = [];
+    if i == argv.len { format(msg,"missing value for ",flag); }
+    else {
+        let start = if separate { 0 } else { flag.len+1 };
+        let value = argv[i][start..];
+        i += 1;
+        if value.len == 0 { format(msg,"empty value for ",flag); }
+        else if separate && value[0] == '-' {
+            format(msg,"missing value for ",flag," (got option \x60",value,"\x60; use \x60",flag,"=",value,"\x60 for a dash-prefixed path)");
+        } else { return value; }
+    }
+    usage_error(msg);
+    return "";
 }
 
 fn check_trust(path: const u8[:], kind: waot::PrecompiledKind, serve: bool, trusted: bool) {
@@ -412,10 +474,7 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
             else { format(msg,"invalid integer \x60",raw,"\x60 for ",flag); }
         }
     }
-    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n");
-    write_stderr("\n");
-    write_stderr(usage());
-    exit(2);
+    usage_error(msg);
     return 0;
 }
 
@@ -437,6 +496,11 @@ fn compile_command(argv: u8[:][:]) {
         if arg == "--help" || arg == "-h" { write_stdout(usage()); return; }
         if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
         if plug_option(arg) { parse_plug(argv,i,plugs); continue; }
+        if !compose && path_flag(arg,false) == "--cache-dir" {
+            let _ = take_path(argv,i,"--cache-dir");
+            write_stderr("wtime-run: --cache-dir is unavailable in this build\n");
+            exit(1);
+        }
         if !compose && arg == "--spectre" { profile.spectre = true; }
         else if !compose && arg == "--fuel" { profile.fuel = true; }
         else if !compose && starts_with(arg,"--fuel=") {
@@ -465,8 +529,7 @@ fn compile_command(argv: u8[:][:]) {
     if msg.len == 0 && input < 0 { msg.append(if compose { "missing <socket.wasm> argument for compose" } else { "missing <input.wasm> argument for compile" }); }
     if msg.len == 0 && output < 0 { msg.append(if compose { "missing required \x60-o <output.wasm>\x60 option for compose" } else { "missing required \x60-o <output.cwasm>\x60 option for compile" }); }
     if msg.len > 0 {
-        write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
-        exit(2);
+        usage_error(msg);
     }
     let path = argv[input];
     let dest = argv[output][skip..];
@@ -509,32 +572,17 @@ fn plug_option(arg: const u8[:]) -> bool {
 }
 
 fn parse_plug(argv: u8[:][:], i: i64&, plugs: Plug[>..]&) {
-    var msg: u8[>..] = [];
-    var start: i64 = 7;
-    if argv[i] == "--plug" {
-        i += 1;
-        start = 0;
-        if i >= argv.len { msg.append("missing value for --plug"); }
-        else if starts_with(argv[i],"-") {
-            format(msg,"missing value for --plug (got option \x60",argv[i],"\x60; use \x60--plug=",argv[i],"\x60 for a dash-prefixed path)");
-        }
+    let val = take_path(argv,i,"--plug");
+    let start = argv[i-1].len-val.len;
+    var eq: i64 = 0;
+    while eq < val.len && val[eq] != '=' { eq += 1; }
+    if eq < val.len && (file_exists(val) || is_dir(val)) { eq = val.len; }
+    if eq == 0 || eq+1 == val.len {
+        var msg: u8[>..] = [];
+        format(msg,if eq == 0 { "empty import name" } else { "empty component path" }," in --plug \x60",val,"\x60");
+        usage_error(msg);
     }
-    if msg.len == 0 {
-        let val = argv[i][start..];
-        var eq: i64 = 0;
-        while eq < val.len && val[eq] != '=' { eq += 1; }
-        if eq < val.len && (file_exists(val) || is_dir(val)) { eq = val.len; }
-        if val.len == 0 { msg.append("empty value for --plug"); }
-        else if eq == 0 { format(msg,"empty import name in --plug \x60",val,"\x60"); }
-        else if eq+1 == val.len { format(msg,"empty component path in --plug \x60",val,"\x60"); }
-        else {
-            plugs.push(Plug { i,start,if eq == val.len { start } else { start+eq+1 } });
-            i += 1;
-            return;
-        }
-    }
-    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
-    exit(2);
+    plugs.push(Plug { i-1,start,if eq == val.len { start } else { start+eq+1 } });
 }
 
 fn compose_input(argv: u8[:][:], path: const u8[:], plugs: const Plug[:], raw: u8[>..]&, msg: u8[>..]&) -> bool {
