@@ -274,6 +274,20 @@ export fn wt_recv(fd: i64, ptr: i64, size: i64, src: i64, len: i64) -> i64 {
 // seqpacket carries completion and any pipelined input back to the listener.
 extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, pair: u8[8]&) -> i64;
 extern fn sys_fork() -> i64;
+extern fn sys_affinity(pid: i64, size: i64, mask: u8[1024]&) -> i64;
+
+export fn wt_parallelism() -> i64 {
+    var mask: u8[1024] = [0;1024];
+    let n = sys_affinity(0,1024,mask);
+    if n <= 0 || n > 1024 { return 1; }
+    var cpus: i64 = 0;
+    for i in n {
+        var b = mask[i];
+        while b != 0 { b &= b-1; cpus += 1; }
+    }
+    return if cpus > 0 { cpus } else { 1 };
+}
+
 extern fn sys_getpid() -> i64;
 extern fn sys_getppid() -> i64;
 extern fn sys_prctl(op: i64, arg: i64, a: i64, b: i64, c: i64) -> i64;

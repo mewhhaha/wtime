@@ -101,6 +101,8 @@ def check_shutdown(runner):
         ((), signal.SIGTERM, False),
         (("--access-log", "--shutdown-timeout-ms=3000"), signal.SIGINT, False),
         (("--access-log", "--shutdown-timeout-ms", "20"), signal.SIGTERM, True),
+        (("--workers", "2", "--access-log", "--shutdown-timeout-ms=20"), signal.SIGTERM, True),
+        (("--workers=0", "--access-log", "--shutdown-timeout-ms=3000"), signal.SIGINT, False),
     ):
         with server_process(runner, "http-sse.wasm", flags=flags) as (addr, proc):
             with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
@@ -117,7 +119,13 @@ def check_shutdown(runner):
                 else:
                     assert tail == b"e\r\ndata: tick-2\n\n\r\n0\r\nx-stream-done: yes\r\n\r\n", tail
                 log = shutdown_log(proc)
-                expected = b"wtime-run: access worker=0 proto=HTTP/1.1 method=GET path=/sse "
+                worker = 0
+                if flags and flags[0].startswith("--workers"):
+                    match = re.match(rb"wtime-run: access worker=(\d+) ", log[0])
+                    assert match, log
+                    worker = int(match[1])
+                    assert worker < (2 if flags[0] == "--workers" else 64), worker
+                expected = f"wtime-run: access worker={worker} proto=HTTP/1.1 method=GET path=/sse ".encode()
                 if cancel:
                     expected += b'status=499 bytes_in=38 bytes_out=0 error="request cancelled before completion"'
                 else:
@@ -154,6 +162,30 @@ def check_graceful_drain(runner):
                         assert body.startswith(b"HTTP/1.1 200 OK") and body.endswith(b"slow-done"), body
                         expected = b"/slow status=200 bytes_in=58 bytes_out=66"
                     assert log == [prefix + b"/fast status=200 bytes_in=63 bytes_out=69", prefix + expected], log
+
+
+def check_workers(runner):
+    """Report each of eight simultaneous requests once across two workers."""
+    prefix = b"wtime-run: access worker="
+    flags = ("--workers=2", "--access-log", "--fuel", "5000")
+    with server_process(runner, "http-limits.wasm", flags=flags) as (addr, proc):
+        def exchange(path):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                request(conn, b"GET", path, b"Connection: close\r\n")
+                wire = stream.read()
+            if path == b"/fast":
+                assert wire.startswith(b"HTTP/1.1 200 OK") and wire.endswith(b"fast-ok"), wire
+                return b"proto=HTTP/1.1 method=GET path=/fast status=200 bytes_in=58 bytes_out=64"
+            assert wire.startswith(b"HTTP/1.1 500") and wire.endswith(b"out of fuel"), wire
+            return (b"proto=HTTP/1.1 method=GET path=/burn status=500 bytes_in=58 bytes_out=131"
+                    b' error="component error: out of fuel"')
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            expected = list(pool.map(exchange, [b"/fast", b"/burn"] * 4))
+        proc.terminate()
+        log = shutdown_log(proc)
+        assert all(line.startswith((prefix+b"0 ", prefix+b"1 ")) for line in log), log
+        assert sorted(line[len(prefix)+2:] for line in log) == sorted(expected), log
 
 
 def check_execution_limits(runner):
@@ -547,8 +579,71 @@ def check_upload_limits(harness):
     print("  [PASS] HTTP early response, late trailers, cumulative upload quota and deadline")
 
 
+def read_metrics(proc):
+    stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0 and not stderr, (proc.returncode, stdout, stderr)
+    return [line.split(b" ", 7) for line in stdout.splitlines()]
+
+
+def check_metrics(harness):
+    """Match the callback assertions in v070_production_server.rs."""
+    def exchange(path):
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            request(conn, b"GET", path, b"Connection: close\r\n")
+            return stream.read()
+
+    with server_process(harness, "http-metrics.wasm", mode="metrics") as (addr, proc):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(exchange, [b"/fast"] * 8))
+        for reply in replies:
+            assert reply.startswith(b"HTTP/1.1 200 OK") and reply.endswith(b"fast-ok"), reply
+        events = read_metrics(proc)
+        assert len(events) == 8, events
+        for worker, *fields in events:
+            assert worker in (b"0", b"1") and fields == [b"HTTP/1.1", b"GET", b"/fast", b"200", b"58", b"64", b""], fields
+
+    for mode, path, error in (
+        ("metrics-fuel", b"/burn", b"component error: out of fuel"),
+        ("metrics-epoch", b"/hang", b"component error: execution interrupted"),
+    ):
+        with server_process(harness, "http-limits.wasm", mode=mode) as (addr, proc):
+            start = time.monotonic()
+            failed = exchange(path)
+            assert time.monotonic() - start < 3
+            assert failed.startswith(b"HTTP/1.1 500") and failed.endswith(error), failed
+            assert exchange(b"/fast").endswith(b"fast-ok")
+            events = read_metrics(proc)
+            assert events == [
+                [b"0", b"HTTP/1.1", b"GET", path, b"500", b"58", str(len(failed)).encode(), error],
+                [b"0", b"HTTP/1.1", b"GET", b"/fast", b"200", b"58", b"64", b""],
+            ], events
+    # Two available connections constrain an eight-worker request to
+    # two actual workers. Keep the first open to force the second worker
+    # to handle a malformed request while a large path crosses the IPC.
+    with server_process(harness, "http-limits.wasm", mode="metrics-shared") as (addr, proc):
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            path = b"/fast?q=" + b"x"*(8192-len(b"/fast?q="))
+            request(conn, b"GET", path)
+            headers = receive_body(stream, b"fast-ok")
+            assert headers[b"connection"] == b"keep-alive"
+            with socket.create_connection(addr, timeout=5) as bad, bad.makefile("rb") as error:
+                bad.sendall(b"GET /bad HTTP/1.1\r\nConnection: close\r\n\r\n")
+                assert error.read().startswith(b"HTTP/1.1 400")
+            conn.sendall(b"GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n"*2)
+            headers = receive_body(stream, b"fast-ok")
+            assert headers[b"connection"] == b"close" and not stream.read(1)
+        events = read_metrics(proc)
+        assert len(events) == 3, len(events)
+        by_path = {event[3]: event for event in events}
+        assert set(by_path) == {path, b"/fast", b""}
+        assert by_path[path][0] == by_path[b"/fast"][0]
+        assert {by_path[path][0], by_path[b""][0]} == {b"0", b"1"}
+        assert by_path[b""][4] == b"400" and by_path[b""][7] == b"malformed HTTP request"
+    print("  [PASS] 15 HTTP request callbacks, two-worker admission, large paths and errors")
+
+
 def check_many_clients(harness):
-    with serve(harness, "http-multi.wasm", mode="multi") as addr:
+    with server_process(harness, "http-multi.wasm", mode="multi") as (addr, proc):
         def exchange(client):
             with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
                 path = f"/w-{client}-".encode()
@@ -561,7 +656,17 @@ def check_many_clients(harness):
                 assert reply[b"connection"] == b"close" and not stream.read(1), reply
         with ThreadPoolExecutor(max_workers=64) as pool:
             list(pool.map(exchange, range(64)))
-    print("  [PASS] HTTP 64 clients, 128 requests, keep-alive and coordinated completion")
+        events = read_metrics(proc)
+        assert len(events) == 128, events
+        by_path = {}
+        for worker, protocol, method, path, code, received, sent, error in events:
+            assert protocol == b"HTTP/1.1" and code == b"200" and not error, path
+            assert 0 <= int(worker) < 4 and int(received) > 0 and int(sent) > 0
+            assert method == (b"GET" if path.endswith(b"-1") else b"POST")
+            by_path[path] = worker
+        for i in range(64):
+            assert by_path[f"/w-{i}-1".encode()] == by_path[f"/w-{i}-2".encode()]
+    print("  [PASS] HTTP four workers, 64 clients, 128 callbacks, connection affinity and global cap")
 
 
 def check_options(harness):
@@ -705,8 +810,9 @@ def main():
         check_shutdown(runner)
         check_graceful_drain(runner)
         check_execution_limits(runner)
+        check_workers(runner)
         check_access_log(runner)
-        print(f"{runner}: 1 timer and HTTP command, 68 HTTP/1.x server exchanges matched", flush=True)
+        print(f"{runner}: 1 timer and HTTP command, 78 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

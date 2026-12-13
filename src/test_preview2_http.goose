@@ -24,6 +24,7 @@ import wasi.http_types;
 import wasi.fs_types;
 import wasi.http_client;
 import wasi.http_server;
+import wasi.http_workers;
 
 fn success(err: wcomp::ComponentError) {
     if err.kind != wcomp::ComponentErrorKind.None { print(err.kind, " ", err.message); exit(1); }
@@ -339,7 +340,23 @@ fn main() {
         } else if argv[2] == "expect" {
             ctx.max_http_body_bytes = 64;
             options.max_requests = 3;
+        } else if argv[2] == "metrics" {
+            options.max_requests = 8;
+            options.workers = 2;
+            options.limits = wrt::ExecutionLimits { has_fuel: true, fuel: 5000000, .. };
+        } else if argv[2] == "metrics-shared" {
+            options.max_requests = 3;
+            options.workers = 8;
+            options.max_concurrent_connections = 2;
+            options.keep_alive_ns = 5000000000;
+        } else if argv[2] == "metrics-fuel" {
+            options.max_requests = 2;
+            options.limits = wrt::ExecutionLimits { has_fuel: true, fuel: 5000, .. };
+        } else if argv[2] == "metrics-epoch" {
+            options.max_requests = 2;
+            options.limits.timeout_ns = 80000000;
         } else if argv[2] == "multi" {
+            options.workers = 4;
             options.max_requests = 128;
             options.max_concurrent_connections = 64;
             options.max_requests_per_connection = 10;
@@ -362,6 +379,18 @@ fn main() {
             ctx.max_http_header_bytes = 131072;
             options.max_requests = 1;
         } else { exit(1); }
+        if starts_with(argv[2],"metrics") || argv[2] == "multi" {
+            var count: i64 = 0;
+            var summary: u8[>..] = [];
+            let rc = wwasi::http_listen_with_metrics("127.0.0.1:0",argv[1],raw,ctx,env,options) { m =>
+                if m.duration_ns <= 0 || m.worker_id < 0 || (m.worker_id as u64) >= options.workers { exit(2); }
+                format(summary,m.worker_id," ",m.protocol," ",m.method," ",m.path," ",m.status," ",m.bytes_in," ",m.bytes_out," ",m.error,"\n");
+                count += 1;
+            };
+            if count != options.max_requests { exit(3); }
+            write_stdout(summary);
+            exit(rc);
+        }
         exit(wwasi::http_listen("127.0.0.1:0",argv[1],raw,ctx,env,options));
     }
     run(raw,true,"");

@@ -26,6 +26,7 @@ import wasi.http_fields;
 import wasi.http_wire;
 import wasi.http_dispatch;
 import wasi.http_send;
+import wasi.http_workers;
 
 fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, keep: bool) {
     let code = resp.status;
@@ -61,21 +62,6 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: H
     return wcomp::component_error(called.kind,called.message);
 }
 
-struct HttpServerConfig {
-    limits: wrt::ExecutionLimits = wrt::ExecutionLimits {},
-    // A readable descriptor asks the listener to stop. The embedding owns it.
-    shutdown_fd: i64 = -1,
-    shutdown_timeout_ns: i64 = 30000000000,
-    log_shutdown: bool = false,
-    access_log: bool = false,
-    max_requests: i64 = -1,
-    max_requests_per_connection: i64 = 100,
-    max_concurrent_connections: i64 = 64,
-    keep_alive_ns: i64 = 2000000000,
-    read_timeout_ns: i64 = 15000000000,
-    write_timeout_ns: i64 = 15000000000,
-}
-
 struct HttpAccess {
     started: i64 = 0,
     received: i64 = 0,
@@ -102,40 +88,29 @@ struct HttpPeer {
     keep: bool = false,
 }
 
-// Only the listener writes the log. Each worker returns its final wire
-// counters with the disposition so a shutdown race cannot log twice.
-fn http_access_log(arena: const Preview2&, peer: const HttpPeer&) {
+// The listener reports only after the handler has finished writing or
+// has been cancelled. In multi-worker mode the owning process invokes H.
+fn http_report<H>(arena: const Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bool) {
     let a = &peer.access;
     let method = http_bytes(arena,peer.request.method);
     let path = http_bytes(arena,peer.request.path);
-    let us = (clock_ns()-a.started+500)/1000;
-    var line: u8[>..] = [];
-    format(line,"wtime-run: access worker=0 proto=",if !a.rejected && peer.request.exchange.http10 { "HTTP/1.0" } else { "HTTP/1.1" },
-        " method=",if method.len == 0 { "UNKNOWN" } else { method }," path=",if a.rejected { "" } else { path },
-        " status=",a.status," duration_ms=",us/1000,".");
-    if us%1000 < 100 { line.push('0'); }
-    if us%1000 < 10 { line.push('0'); }
-    format(line,us%1000," bytes_in=",a.received," bytes_out=",a.sent);
-    if a.error.len > 0 {
-        line.append(" error=\"");
-        for c in a.error {
-            if c == 10 { line.append("\\n"); }
-            else if c == 13 { line.append("\\r"); }
-            else if c == 9 { line.append("\\t"); }
-            else if c == 0 { line.append("\\0"); }
-            else if c < 32 || c == 127 { line.push('?'); }
-            else {
-                if c == 34 || c == 92 { line.push(92); }
-                line.push(c);
-            }
-        }
-        line.push(34);
+    let m = HttpRequestMetrics {
+        method: if method.len == 0 { "UNKNOWN" } else { method },
+        path: if a.rejected { "" } else { path }, status: a.status as u16,
+        duration_ns: clock_ns()-a.started, bytes_in: a.received, bytes_out: a.sent,
+        protocol: if !a.rejected && peer.request.exchange.http10 { "HTTP/1.0" } else { "HTTP/1.1" },
+        worker_id: w.id, error: a.error,
+    };
+    if w.channel >= 0 {
+        if !send_metrics(w.channel,m) { w.failed = true; }
+    } else {
+        if log { http_access_log(m); }
+        H(m);
     }
-    line.push(10);
-    write_stderr(line);
+    peer.access = HttpAccess {};
 }
 
-fn http_close_peer(arena: Preview2&, peer: HttpPeer&) {
+fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bool) {
     if peer.worker == 0 && !peer.idle {
         // Closing with unread TCP data can reset the connection and hide
         // a response such as 413. Send FIN first, then discard at most
@@ -156,7 +131,7 @@ fn http_close_peer(arena: Preview2&, peer: HttpPeer&) {
             peer.access.status = 499;
             peer.access.sent = 0;
             peer.access.error.append("request cancelled before completion");
-            http_access_log(arena,peer);
+            http_report(arena,peer,w,log,H);
         }
     }
     recycle_message(arena,peer.request);
@@ -280,7 +255,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
 // connections. Each peer can have at most one active handler. A worker
 // never accepts a new request, even on a pipelined connection.
 fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
-    raw: const u8[:], config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig) -> bool {
+    raw: const u8[:], config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
     var channel: u8[4] = [0;4];
     let child = native_request_worker(0,channel);
     if child < 0 { return false; }
@@ -301,6 +276,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         return true;
     }
     close_file(listener);
+    if w.channel >= 0 { close_file(w.channel); }
     if options.shutdown_fd >= 0 { close_file(options.shutdown_fd); }
     for other in peers {
         if other.fd != peer.fd { close_file(other.fd); }
@@ -316,7 +292,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     packet.push(if keep { 1 } else { 0 });
     binary::write_u16le(packet,if keep { peer.pending.len as u16 } else { 0 });
     if keep { packet.append(http_bytes(arena,peer.pending)); }
-    if options.access_log {
+    if w.collect {
         binary::write_u16le(packet,peer.access.status as u16);
         binary::write_i64le(packet,peer.access.received);
         binary::write_i64le(packet,peer.access.sent);
@@ -332,7 +308,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     return false;
 }
 
-fn http_join_handler(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfig) -> bool {
+fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfig, w: HttpWorker&) -> bool {
     var packet: u8[8533] = [0;8533];
     var empty: u8[0] = [];
     let n = native_recv(peer.channel,packet,empty);
@@ -345,7 +321,7 @@ fn http_join_handler(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfi
     let pending, _ = binary::read_u16le(packet,1);
     let end = 3+(pending as i64);
     if pending > 8192 || end > n { return false; }
-    if options.access_log {
+    if w.collect {
         if n < end+18 || n > end+338 { return false; }
         let status, _ = binary::read_u16le(packet,end);
         let received, _ = binary::read_i64le(packet,end+2);
@@ -354,8 +330,7 @@ fn http_join_handler(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfi
         peer.access.received = received;
         peer.access.sent = sent;
         peer.access.error.append(packet[end+18..n]);
-        http_access_log(arena,peer);
-        peer.access = HttpAccess {};
+        http_report(arena,peer,w,options.access_log,H);
     }
     if packet[0] != 1 { return false; }
     recycle_message(arena,peer.request);
@@ -368,9 +343,9 @@ fn http_join_handler(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfi
 
 // Perform at most one read or write per ready peer. A complete pipelined
 // request in pending can advance even when poll reports no new input.
-fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, raw: const u8[:], config: const Preview2&,
-    env: const wrt::Store&, options: HttpServerConfig, served: i64&) -> bool {
-    if peer.worker > 0 { return http_join_handler(arena,peer,options); }
+fn http_peer_step<H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, raw: const u8[:], config: const Preview2&,
+    env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker&) -> bool {
+    if peer.worker > 0 { return http_join_handler(arena,peer,options,w,H); }
     if peer.output.len != 0 {
         let n = native_send(peer.fd,http_bytes(arena,peer.output)[peer.sent..],"");
         if n == -4 || n == -11 { return true; }
@@ -384,7 +359,7 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], l
             peer.interim = false;
             peer.deadline = peer.resume_read_deadline;
         } else {
-            if options.access_log { http_access_log(arena,peer); }
+            if w.collect { http_report(arena,peer,w,options.access_log,H); }
             if !peer.keep { return false; }
             peer.idle = true;
             peer.deadline = clock_ns()+options.keep_alive_ns;
@@ -406,11 +381,11 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], l
         peer.idle = false;
         peer.deadline = clock_ns()+options.read_timeout_ns;
     }
-    if options.access_log && peer.access.started == 0 { peer.access.started = clock_ns(); }
+    if w.collect && peer.access.started == 0 { peer.access.started = clock_ns(); }
     peer.request.exchange.incoming = true;
     var used: i64 = 0;
     let rc = http_feed(arena,peer.request,buf[..n],used);
-    if options.access_log {
+    if w.collect {
         // Rust consumes the entire header before rejecting a bad field.
         var counted = used;
         if rc >= 0 && peer.request.exchange.framing <= HTTP_HEADER_LINE {
@@ -430,37 +405,34 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], l
         peer.resume_read_deadline = peer.deadline;
         http_put(arena,peer.output,"HTTP/1.1 100 Continue\r\n\r\n");
     } else {
-        served += 1;
+        if !claim_request(w,options.max_requests) { return false; }
         peer.requests += 1;
-        peer.keep = peer.requests < options.max_requests_per_connection &&
-            (options.max_requests < 0 || served < options.max_requests);
+        peer.keep = peer.requests < options.max_requests_per_connection && !w.capped;
         let status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 17 { 413 } else { 400 };
-        if status == 0 && http_start_handler(arena,peer,peers,listener,raw,config,env,options) { return true; }
+        if status == 0 && http_start_handler(arena,peer,peers,listener,raw,config,env,options,w) { return true; }
         http_dispatch_request(arena,peer,raw,config,env,if status == 0 { 503 } else { status },options);
     }
     peer.deadline = clock_ns()+options.write_timeout_ns;
     return true;
 }
 
-fn serve_http_with_options(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
-    options: HttpServerConfig) -> i32 {
+fn http_worker_loop<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig, w: HttpWorker&) -> i32 {
     var arena = Preview2 {};
     http_configure(arena,config);
     var peers: HttpPeer[>..] = [];
     var poll: u8[>..] = [];
-    var served: i64 = 0;
     var addr: u8[28] = [0;28];
     var status: i32 = 0;
-    var stopping = false;
-    var stop_deadline: i64 = 9223372036854775807;
     let limit = if options.max_concurrent_connections < 1 { 1 } else { options.max_concurrent_connections };
     loop {
-        let capped = stopping || (options.max_requests >= 0 && served >= options.max_requests);
+        if w.failed { status = 1; break; }
+        let capped = w.stop_at >= 0 || w.capped;
         if capped && peers.len == 0 { break; }
         let accept = !capped && peers.len < limit;
         poll.clear();
         var wake = clock_ns()+1000000000;
-        if stop_deadline < wake { wake = stop_deadline; }
+        if w.stop_at >= 0 && w.stop_at < wake { wake = w.stop_at; }
         for i in peers.len {
             if peers[i].worker > 0 {
                 binary::write_u32le(poll,peers[i].channel as u32);
@@ -478,10 +450,11 @@ fn serve_http_with_options(listener: i64, raw: const u8[:], config: const Previe
             binary::write_u32le(poll,listener as u32);
             binary::write_u32le(poll,1);
         }
-        let watch = !stopping && options.shutdown_fd >= 0;
+        let control = if w.channel >= 0 { w.channel } else { options.shutdown_fd };
+        let watch = w.stop_at < 0 && control >= 0;
         let signal = poll.len;
         if watch {
-            binary::write_u32le(poll,options.shutdown_fd as u32);
+            binary::write_u32le(poll,control as u32);
             binary::write_u32le(poll,1);
         }
         let wait = wake-clock_ns();
@@ -491,36 +464,71 @@ fn serve_http_with_options(listener: i64, raw: const u8[:], config: const Previe
         let now = clock_ns();
         if watch && poll[signal+6] != 0 {
             if (poll[signal+6] & 32) != 0 { status = 1; break; }
-            stopping = true;
-            if options.log_shutdown { write_stderr("wtime-run: shutdown signal received, draining active connections...\n"); }
-            if options.shutdown_timeout_ns < stop_deadline-now { stop_deadline = now+options.shutdown_timeout_ns; }
+            if w.channel >= 0 {
+                let _ = http_admission(w,false);
+                if w.failed { status = 1; break; }
+            } else { w.stop_at = drain_deadline(options); }
         }
         var i = peers.len;
         while i > 0 {
             i -= 1;
             let reading = peers[i].output.len == 0;
-            let draining = stopping || (options.max_requests >= 0 && served >= options.max_requests);
+            let draining = w.stop_at >= 0 || w.capped;
             var live = peers[i].worker > 0 || (peers[i].deadline > now && !(draining && reading));
             if live && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
-                live = http_peer_step(arena,peers[i],peers,listener,raw,config,env,options,served);
+                live = http_peer_step(arena,peers[i],peers,listener,raw,config,env,options,w,H);
             }
             // Join any completions already queued before cancelling a worker.
-            if stopping && (now >= stop_deadline || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }
+            if w.stop_at >= 0 && (now >= w.stop_at || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }
             if !live {
-                http_close_peer(arena,peers[i]);
+                http_close_peer(arena,peers[i],w,options.access_log,H);
                 peers[i] = peers[peers.len-1];
                 peers.resize(peers.len-1,HttpPeer {});
             }
         }
-        if !stopping && accept && poll[offset+6] != 0 && (options.max_requests < 0 || served < options.max_requests) {
+        if w.stop_at < 0 && !w.capped && accept && poll[offset+6] != 0 {
             let fd = native_socket(4,listener,0,addr);
             if fd == -4 || fd == -11 { continue; }
             if fd < 0 { status = 1; break; }
             peers.push(HttpPeer { fd: fd, deadline: clock_ns()+options.read_timeout_ns, .. });
         }
     }
-    for i in peers.len { http_close_peer(arena,peers[i]); }
+    for i in peers.len { http_close_peer(arena,peers[i],w,options.access_log,H); }
     return status;
+}
+
+fn run_http_server<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig, observe: bool) -> i32 {
+    if options.max_requests == 0 { return 0; }
+    var worker = HttpWorker { collect: observe || options.access_log, .. };
+    let count = worker_count(options);
+    if count == 1 { return http_worker_loop(listener,raw,config,env,options,worker,H); }
+    var children: HttpChild[>..] = [];
+    let id = start_workers(children,count,worker);
+    if id < 0 { return 1; }
+    if id < count {
+        var local = options;
+        local.max_concurrent_connections = options.max_concurrent_connections/count;
+        if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
+        if local.shutdown_fd >= 0 { close_file(local.shutdown_fd); local.shutdown_fd = -1; }
+        let status = http_worker_loop(listener,raw,config,env,local,worker,H);
+        close_file(listener);
+        close_file(worker.channel);
+        exit(status);
+    }
+    let status = coordinate_http(children,options,H);
+    if status != 0 { stop_workers(children); }
+    return status;
+}
+
+fn serve_http_with_metrics<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig) -> i32 {
+    return run_http_server(listener,raw,config,env,options,true,H);
+}
+
+fn serve_http_with_options(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig) -> i32 {
+    return run_http_server(listener,raw,config,env,options,false) { m => let _ = m; };
 }
 
 fn http_handler_export(raw: const u8[:]) -> bool {
@@ -549,6 +557,16 @@ fn serve_wasi_http(listener: i64, raw: const u8[:], config: const Preview2&, env
 
 fn http_listen(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig = HttpServerConfig {}) -> i32 {
+    return http_listen_inner(address,path,raw,config,env,options,false) { m => let _ = m; };
+}
+
+fn http_listen_with_metrics<H>(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig) -> i32 {
+    return http_listen_inner(address,path,raw,config,env,options,true,H);
+}
+
+fn http_listen_inner<H>(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+    options: HttpServerConfig, observe: bool) -> i32 {
     if !http_handler_export(raw) {
         write_stderr("wtime-run: component requires a wasi:http/incoming-handler@0.2.x export\n");
         return 1;
@@ -577,7 +595,7 @@ fn http_listen(address: const u8[:], path: const u8[:], raw: const u8[:], config
     format(msg,"wtime-run: serving \x60",path,"\x60 (wasi:http@0.2) [HTTP/1.1] on http://",
         if host == "localhost" { "127.0.0.1" } else { host },":",actual,"\n");
     write_stderr(msg);
-    let status = serve_http_with_options(listener,raw,config,env,options);
+    let status = run_http_server(listener,raw,config,env,options,observe,H);
     close_file(listener);
     return status;
 }

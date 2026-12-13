@@ -14,6 +14,7 @@ import wasi.preview1;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;
+import wasi.http_workers;
 import wasi.native;
 import wasi.context;
 import wasi.filesystem;
@@ -126,6 +127,10 @@ fn main() {
             }
             if epoch_option(argv[path]) {
                 options.limits.timeout_ns = duration_ns(option_number(argv,path,"--epoch-ms"));
+                continue;
+            }
+            if serve && (argv[path] == "--workers" || starts_with(argv[path],"--workers=")) {
+                options.workers = option_number(argv,path,"--workers");
                 continue;
             }
             if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
@@ -289,8 +294,8 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
         let start = if separated { 0 } else { flag.len+1 };
         let raw = argv[path][start..];
         path += 1;
-        if argv[1] == "serve" && raw.len == 0 { format(msg,"empty value for ",flag); }
-        else if argv[1] == "serve" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
+        if argv[1] == "serve" && flag != "--workers" && raw.len == 0 { format(msg,"empty value for ",flag); }
+        else if argv[1] == "serve" && flag != "--workers" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
         else {
             let n, ok = parse_uint(raw);
             if ok { return n; }
@@ -305,5 +310,5 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--workers N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
