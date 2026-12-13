@@ -19,33 +19,46 @@ fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec 
     eng.pool.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
 }
 
-fn eng_is_supertype(eng: const Engine&, mod_id: i64, sub_idx: u32, sup_idx: u32) -> bool {
-    if sub_idx == sup_idx { return true; }
-    var cur = sub_idx;
-    var steps: i64 = 0;
-    while steps < 512 {
-        let st = eng_subtype(eng, mod_id, cur);
-        if !st.has_super { return false; }
-        if st.supertype == sup_idx { return true; }
-        if st.supertype >= cur { return false; }
-        cur = st.supertype;
-        steps += 1;
-    }
-    return false;
+fn eng_is_supertype(eng: const Engine&, m1: i64, sub: u32, m2: i64, sup: u32) -> bool {
+    wval::defined_subtype(eng.pool, eng.modules[m1].subtypes_start, sub, eng.modules[m2].subtypes_start, sup)
 }
 
 fn eng_func_sig_matches(eng: const Engine&, m1: i64, t1: u32, m2: i64, t2: u32) -> bool {
-    let s1 = eng_subtype(eng, m1, t1);
-    let s2 = eng_subtype(eng, m2, t2);
-    if s1.comp_kind != wtype::CompositeKind.Func || s2.comp_kind != wtype::CompositeKind.Func {
-        return false;
+    eng_subtype(eng, m1, t1).comp_kind == wtype::CompositeKind.Func
+        && eng_is_supertype(eng, m1, t1, m2, t2)
+}
+
+fn pooled_ref(eng: const Engine&, mod_id: i64, ty: wtype::RefType) -> wtype::RefType {
+    var result = ty;
+    if ty.heap.kind == wtype::HeapKind.Defined || ty.heap.kind == wtype::HeapKind.ExactDefined {
+        result.heap.idx += eng.modules[mod_id].subtypes_start as u32;
     }
-    if s1.len1 != s2.len1 || s1.len2 != s2.len2 { return false; }
-    for i in 0..s1.len1 {
-        if eng.pool.val_types[s1.start1 + i].kind != eng.pool.val_types[s2.start1 + i].kind { return false; }
+    return result;
+}
+
+fn linked_ref_matches(eng: const Engine&, m1: i64, a: wtype::RefType, m2: i64, b: wtype::RefType) -> bool {
+    let defined1 = a.heap.kind == wtype::HeapKind.Defined || a.heap.kind == wtype::HeapKind.ExactDefined;
+    let defined2 = b.heap.kind == wtype::HeapKind.Defined || b.heap.kind == wtype::HeapKind.ExactDefined;
+    if defined1 && defined2 {
+        if a.nullable && !b.nullable { return false; }
+        if b.heap.kind == wtype::HeapKind.ExactDefined {
+            return a.heap.kind == b.heap.kind && wval::equivalent_type(eng.pool,
+                eng.modules[m1].subtypes_start, a.heap.idx, eng.modules[m2].subtypes_start, b.heap.idx);
+        }
+        return eng_is_supertype(eng, m1, a.heap.idx, m2, b.heap.idx);
     }
-    for i in 0..s1.len2 {
-        if eng.pool.val_types[s1.start2 + i].kind != eng.pool.val_types[s2.start2 + i].kind { return false; }
+    return wval::ref_matches(eng.pool, pooled_ref(eng, m1, a), pooled_ref(eng, m2, b));
+}
+
+fn func_inst_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: i64, type_idx: u32) -> bool {
+    if !fi.is_host { return eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, type_idx); }
+    let ty = eng_subtype(eng, mod_id, type_idx);
+    if ty.comp_kind != wtype::CompositeKind.Func || ty.len1 != fi.host_params_len || ty.len2 != fi.host_results_len { return false; }
+    for i in ty.len1 {
+        if eng.pool.val_types[ty.start1 + i] != s.host_val_types[fi.host_params_start + i] { return false; }
+    }
+    for i in ty.len2 {
+        if eng.pool.val_types[ty.start2 + i] != s.host_val_types[fi.host_results_start + i] { return false; }
     }
     return true;
 }
@@ -61,6 +74,7 @@ fn ref_matches_heap_runtime(
     if rv.kind == wtype::RefKind.Null {
         return nullable;
     }
+    if rv.external { return target.kind == wtype::HeapKind.Extern; }
     match target.kind {
         Any => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array || rv.kind == wtype::RefKind.Extern,
         Eq => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array,
@@ -68,7 +82,7 @@ fn ref_matches_heap_runtime(
         Struct => rv.kind == wtype::RefKind.Struct,
         Array => rv.kind == wtype::RefKind.Array,
         Func => rv.kind == wtype::RefKind.Func,
-        Extern => rv.kind == wtype::RefKind.Extern,
+        Extern => false,
         Exn => rv.kind == wtype::RefKind.Exn,
         Cont => rv.kind == wtype::RefKind.Cont,
         None => false,
@@ -79,24 +93,15 @@ fn ref_matches_heap_runtime(
         Defined => {
             if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
                 let obj = s.gc_objs[rv.idx];
-                if obj.mod_id == mod_id {
-                    return eng_is_supertype(eng, mod_id, obj.type_idx, target.idx);
-                }
-                return obj.type_idx == target.idx;
+                return eng_is_supertype(eng, obj.mod_id, obj.type_idx, mod_id, target.idx);
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];
-                if fi.is_host { return true; }
-                if fi.mod_id == mod_id {
-                    return eng_is_supertype(eng, mod_id, fi.type_idx, target.idx)
-                        || eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, target.idx);
-                }
-                return eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, target.idx);
+                return func_inst_matches(eng, s, fi, mod_id, target.idx);
             }
             if rv.kind == wtype::RefKind.Cont {
                 let ct = s.conts[rv.idx];
-                if ct.mod_id == mod_id { return eng_is_supertype(eng, mod_id, ct.type_idx, target.idx); }
-                return ct.type_idx == target.idx;
+                return eng_is_supertype(eng, ct.mod_id, ct.type_idx, mod_id, target.idx);
             }
             return false;
         },
@@ -141,6 +146,7 @@ fn gc_alloc_struct(
         alive: true,
     });
     return wtype::RefVal {
+        external: false,
         kind: wtype::RefKind.Struct,
         heap: wtype::heap_defined(type_idx),
         idx: idx,
@@ -172,6 +178,7 @@ fn gc_alloc_array(
         alive: true,
     });
     return wtype::RefVal {
+        external: false,
         kind: wtype::RefKind.Array,
         heap: wtype::heap_defined(type_idx),
         idx: idx,
@@ -285,9 +292,7 @@ fn eval_const_expr(
             if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
             estack.push(wtype::val_ref(rv));
         } else if op == 0xFB1A || op == 0xFB1B {
-            // any.convert_extern / extern.convert_any (identity on RefVal, preserve nullability)
-            let v = estack.pop();
-            estack.push(v);
+            estack[estack.len - 1].ref_val.external = op == 0xFB1B;
         }
     }
     if estack.len == 0 {
@@ -438,6 +443,7 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
                         }
                         if c.kind == 1 || c.kind == 3 {
                             s.stack.push(wtype::val_ref(wtype::RefVal {
+                                external: false,
                                 kind: wtype::RefKind.Exn,
                                 heap: wtype::heap_abstract(wtype::HeapKind.Exn),
                                 idx: exn_idx,
@@ -720,7 +726,7 @@ fn invoke_func_with_host<H>(
                 } else {
                     callee_addr = rv.idx;
                     let cfi = s.funcs[callee_addr];
-                    if !cfi.is_host && !eng_func_sig_matches(eng, cfi.mod_id, cfi.type_idx, mod_id, ins.a) {
+                    if !func_inst_matches(eng, s, cfi, mod_id, ins.a) {
                         step_err = wtype::err_trap(wtype::TrapCode.IndirectCallTypeMismatch, "indirect call type mismatch");
                         call_ok = false;
                     }
@@ -1553,7 +1559,7 @@ fn invoke_func_with_host<H>(
                     do_branch(s, fi_idx, ins.a);
                 }
             } else if sub == 26 || sub == 27 {
-                // any.convert_extern / extern.convert_any (identity on RefVal)
+                s.stack[s.stack.len - 1].ref_val.external = sub == 27;
             } else if sub == 28 {
                 let v = wtype::val_as_u32(s.stack.pop());
                 s.stack.push(wtype::val_ref(wtype::ref_i31(v)));
@@ -1880,6 +1886,7 @@ fn invoke_func_with_host<H>(
                         ..
                     });
                     s.stack.push(wtype::val_ref(wtype::RefVal {
+                        external: false,
                         kind: wtype::RefKind.Cont,
                         heap: wtype::heap_defined(ins.a),
                         idx: cidx,
@@ -1920,6 +1927,7 @@ fn invoke_func_with_host<H>(
                         saved_stack_len: old_c.saved_stack_len,
                     });
                     s.stack.push(wtype::val_ref(wtype::RefVal {
+                        external: false,
                         kind: wtype::RefKind.Cont,
                         heap: wtype::heap_defined(ins.b),
                         idx: new_idx,
@@ -1977,6 +1985,7 @@ fn invoke_func_with_host<H>(
                                 // Push payload + continuation ref and branch to handler label
                                 for pv in payload { s.stack.push(pv); }
                                 s.stack.push(wtype::val_ref(wtype::RefVal {
+                                    external: false,
                                     kind: wtype::RefKind.Cont,
                                     heap: wtype::heap_abstract(wtype::HeapKind.Cont),
                                     idx: new_cidx,
@@ -2117,7 +2126,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             Func => {
                 if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected func)"); }
                 let cfi = s.funcs[ext.addr];
-                if !cfi.is_host && !eng_func_sig_matches(eng, cfi.mod_id, cfi.type_idx, mod_id, imp.type_idx) {
+                if !func_inst_matches(eng, s, cfi, mod_id, imp.type_idx) {
                     return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported function signature");
                 }
                 f_addrs.push(ext.addr);
@@ -2129,6 +2138,11 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             Table => {
                 if ext.kind != wtype::ExternalKind.Table { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected table)"); }
                 let actual = s.tables[ext.addr];
+                if actual.ty.index_type != imp.table_type.index_type
+                    || !linked_ref_matches(eng, actual.mod_id, actual.ty.element, mod_id, imp.table_type.element)
+                    || !linked_ref_matches(eng, mod_id, imp.table_type.element, actual.mod_id, actual.ty.element) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table type mismatch");
+                }
                 if actual.cur_len < imp.table_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table too small"); }
                 if imp.table_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.table_type.limits.max) {
                     return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table max mismatch");
@@ -2138,6 +2152,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             Memory => {
                 if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected memory)"); }
                 let actual = s.mems[ext.addr];
+                if actual.ty.index_type != imp.mem_type.index_type { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory index type mismatch"); }
                 if actual.cur_pages < imp.mem_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory too small"); }
                 if actual.ty.shared != imp.mem_type.shared { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory sharedness mismatch"); }
                 if actual.ty.page_size_log2 != imp.mem_type.page_size_log2 { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory page size mismatch"); }
@@ -2152,10 +2167,22 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
                 if actual.ty.mutable != imp.global_type.mutable || actual.ty.value.kind != imp.global_type.value.kind {
                     return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported global type");
                 }
+                if actual.ty.value.kind == wtype::ValKind.Ref {
+                    let a = actual.ty.value.ref_type;
+                    let b = imp.global_type.value.ref_type;
+                    if !linked_ref_matches(eng, actual.mod_id, a, mod_id, b)
+                        || (actual.ty.mutable && !linked_ref_matches(eng, mod_id, b, actual.mod_id, a)) {
+                        return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported global reference type");
+                    }
+                }
                 g_addrs.push(ext.addr);
             },
             Tag => {
                 if ext.kind != wtype::ExternalKind.Tag { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected tag)"); }
+                let tag = s.tags[ext.addr];
+                if !eng_func_sig_matches(eng, tag.mod_id, tag.type_idx, mod_id, imp.tag_type.function) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported tag type mismatch");
+                }
                 tg_addrs.push(ext.addr);
             },
         }
@@ -2220,7 +2247,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
         let v, ev = eval_const_expr(eng, s, mod_id, inst_id, gd.init);
         if !wtype::err_is_ok(ev) { return -1, ev; }
         let gaddr = s.globals.len as u32;
-        s.globals.push(GlobalInst { ty: gd.ty, val: v });
+        s.globals.push(GlobalInst { mod_id: mod_id, ty: gd.ty, val: v });
         s.inst_u32s[gs_start + g_addrs.len + i] = gaddr;
     }
 
@@ -2235,6 +2262,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
         }
         let taddr, et = table_alloc(s, td.ty, init_rv);
         if !wtype::err_is_ok(et) { return -1, et; }
+        s.tables[taddr].mod_id = mod_id;
         t_addrs.push(taddr);
     }
     let ts_start = s.inst_u32s.len;
@@ -2310,7 +2338,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             let ei = s.elems[eaddr];
             let n: u64 = ei.len as u64;
             if off > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - off {
-                return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds element segment");
+                return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access in element segment");
             }
             var k: u64 = 0;
             while k < n {

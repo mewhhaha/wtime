@@ -122,6 +122,7 @@ struct NameEntry {
 }
 
 struct WatTypeRec {
+    single_member: bool = true,
     aggregate_node: i64 = -1,
     params_start: i64 = 0,
     params_len: i64 = 0,
@@ -154,6 +155,7 @@ root struct WatBuilder {
     tag_names: NameEntry[>..] = [],
 
     types: WatTypeRec[>..] = [],
+    group_sizes: i64[>..] = [],
     type_vts: u8[>..] = [],
 
     import_bytes: u8[>..] = [],
@@ -256,6 +258,20 @@ fn type_count(bytes: const u8[:]) -> u32 {
     return count;
 }
 
+// Cast instructions encode nullability in the opcode or a flags byte,
+// followed by the heap type without a value-type prefix.
+fn write_cast_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, out: u8[>..]&) -> bool, bool {
+    var ty: u8[>..] = [];
+    if !write_value_type(doc, wb, node, ty) { return false, false; }
+    if ty[0] == 0x63 || ty[0] == 0x64 {
+        out.append(ty[1..]);
+        return ty[0] == 0x63, true;
+    }
+    if ty[0] < 0x68 || ty[0] > 0x75 { return false, false; }
+    out.push(ty[0]);
+    return true, true;
+}
+
 fn write_field_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, out: u8[>..]&) -> bool {
     if node < 0 { return false; }
     let mut = snode_head_atom(doc, node, "mut");
@@ -265,6 +281,73 @@ fn write_field_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, out:
     else if snode_is_atom(doc, ty, "i16") { out.push(0x77); }
     else if !write_value_type(doc, wb, ty, out) { return false; }
     out.push(if mut { 1 } else { 0 });
+    return true;
+}
+
+fn function_signature(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, params: u8[>..]&, results: u8[>..]&) -> bool {
+    var part = snode_child(doc, node, 1);
+    var seen_result = false;
+    while part >= 0 {
+        let result = snode_head_atom(doc, part, "result");
+        if !result && (seen_result || !snode_head_atom(doc, part, "param")) { return false; }
+        seen_result = result;
+        var ty = snode_child(doc, part, 1);
+        if !result && ty >= 0 && starts_with(snode_text(doc, ty), "$") {
+            if snode_child_count(doc, part) != 3 { return false; }
+            ty = doc.nodes[ty].next_sibling;
+        }
+        while ty >= 0 {
+            if result {
+                if !write_value_type(doc, wb, ty, results) { return false; }
+            } else if !write_value_type(doc, wb, ty, params) { return false; }
+            ty = doc.nodes[ty].next_sibling;
+        }
+        part = doc.nodes[part].next_sibling;
+    }
+    return true;
+}
+
+// Collect every explicit type name before resolving signatures. A recursive
+// group contributes one entry to the type section and one index per member.
+fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
+    var field = first;
+    while field >= 0 {
+        let group = snode_head_atom(doc, field, "rec");
+        if group || snode_head_atom(doc, field, "type") {
+            let count = if group { snode_child_count(doc, field) - 1 } else { 1 };
+            wb.group_sizes.push(if group { count } else { -1 });
+            var member = if group { snode_child(doc, field, 1) } else { field };
+            for i in count {
+                if !snode_head_atom(doc, member, "type") { return false; }
+                var ty = snode_child(doc, member, 1);
+                if ty >= 0 && starts_with(snode_text(doc, ty), "$") {
+                    let name = snode_text(doc, ty);
+                    let _, duplicate = wb_find_name(wb, wb.type_names, name);
+                    if duplicate { return false; }
+                    wb_add_name(wb, wb.type_names, name, wb.types.len as u32);
+                    ty = doc.nodes[ty].next_sibling;
+                }
+                if ty < 0 || doc.nodes[ty].next_sibling >= 0 { return false; }
+                wb.types.push(WatTypeRec { aggregate_node: ty, single_member: count == 1, .. });
+                member = doc.nodes[member].next_sibling;
+            }
+        }
+        field = doc.nodes[field].next_sibling;
+    }
+    for i in wb.types.len {
+        let node = wb.types[i].aggregate_node;
+        if !snode_head_atom(doc, node, "func") { continue; }
+        var params: u8[>..] = [];
+        var results: u8[>..] = [];
+        if !function_signature(doc, wb, node, params, results) { return false; }
+        wb.types[i].aggregate_node = -1;
+        wb.types[i].params_start = wb.type_vts.len;
+        wb.types[i].params_len = params.len;
+        wb.type_vts.append(params);
+        wb.types[i].results_start = wb.type_vts.len;
+        wb.types[i].results_len = results.len;
+        wb.type_vts.append(results);
+    }
     return true;
 }
 
@@ -291,6 +374,17 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
         out.push(0x5E);
         return snode_child_count(doc, ty) == 2 && write_field_type(doc, wb, snode_child(doc, ty, 1), out);
     }
+    if snode_head_atom(doc, ty, "func") {
+        var params: u8[>..] = [];
+        var results: u8[>..] = [];
+        if !function_signature(doc, wb, ty, params, results) { return false; }
+        out.push(0x60);
+        write_uleb32(out, type_count(params));
+        out.append(params);
+        write_uleb32(out, type_count(results));
+        out.append(results);
+        return true;
+    }
     if !snode_head_atom(doc, ty, "struct") { return false; }
     out.push(0x5F);
     var field = snode_child(doc, ty, 1);
@@ -315,7 +409,7 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
 fn wb_intern_func_type(wb: WatBuilder&, params: const u8[:], results: const u8[:]) -> u32 {
     for i in wb.types.len {
         let t = wb.types[i];
-        if t.aggregate_node < 0 && t.params_len == params.len && t.results_len == results.len {
+        if t.single_member && t.aggregate_node < 0 && t.params_len == params.len && t.results_len == results.len {
             if wb.type_vts[t.params_start..t.params_start + t.params_len] == params
                 && wb.type_vts[t.results_start..t.results_start + t.results_len] == results {
                 return i as u32;
@@ -323,6 +417,7 @@ fn wb_intern_func_type(wb: WatBuilder&, params: const u8[:], results: const u8[:
         }
     }
     let tidx = wb.types.len as u32;
+    wb.group_sizes.push(-1);
     let ps = wb.type_vts.len;
     wb.type_vts.append(params);
     let rs = wb.type_vts.len;
@@ -674,7 +769,7 @@ recursive fn encode_single_folded(
     out: u8[>..]&,
 ) -> bool {
     let head = doc.nodes[list_node].first_child;
-    if head < 0 { return true; }
+    if head < 0 || doc.nodes[head].kind != SNodeKind.Atom { return false; }
     let op = snode_text(doc, head);
     if op == "block" || op == "loop" {
         out.push(if op == "block" { 0x02 } else { 0x03 });
@@ -717,9 +812,14 @@ recursive fn encode_single_folded(
         var else_node: i64 = -1;
         // Emit condition expressions before (then ...)
         while arg >= 0 {
-            if snode_head_atom(doc, arg, "then") { then_node = arg; }
-            else if snode_head_atom(doc, arg, "else") { else_node = arg; }
-            else {
+            if snode_head_atom(doc, arg, "then") {
+                if then_node >= 0 { return false; }
+                then_node = arg;
+            } else if snode_head_atom(doc, arg, "else") {
+                if then_node < 0 || else_node >= 0 { return false; }
+                else_node = arg;
+            } else {
+                if then_node >= 0 || doc.nodes[arg].kind != SNodeKind.List { return false; }
                 let ok = encode_single_folded(doc, wb, arg, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, out);
                 if !ok { return false; }
             }
@@ -1064,6 +1164,37 @@ recursive fn encode_flat_op(
         }
         return cur, true;
     }
+    if op == "ref.test" || op == "ref.cast" {
+        var ht: u8[>..] = [];
+        let nullable, ok = write_cast_type(doc, wb, cur, ht);
+        if !ok { return cur, false; }
+        var code: u8 = if op == "ref.test" { 20 } else { 22 };
+        if nullable { code += 1; }
+        out.push(0xFB);
+        out.push(code);
+        out.append(ht);
+        return doc.nodes[cur].next_sibling, true;
+    }
+    if op == "br_on_cast" || op == "br_on_cast_fail" {
+        if cur < 0 { return cur, false; }
+        let depth, found = find_label_depth(lbl_names, lbl_starts, lbl_lens, snode_text(doc, cur));
+        if !found { return cur, false; }
+        var ht: u8[>..] = [];
+        cur = doc.nodes[cur].next_sibling;
+        let src_null, ok1 = write_cast_type(doc, wb, cur, ht);
+        if !ok1 { return cur, false; }
+        cur = doc.nodes[cur].next_sibling;
+        let dst_null, ok2 = write_cast_type(doc, wb, cur, ht);
+        if !ok2 { return cur, false; }
+        var flags: u8 = if src_null { 1 } else { 0 };
+        if dst_null { flags |= 2; }
+        out.push(0xFB);
+        out.push(if op == "br_on_cast" { 24 } else { 25 });
+        out.push(flags);
+        write_uleb32(out, depth);
+        out.append(ht);
+        return doc.nodes[cur].next_sibling, true;
+    }
     if op == "ref.null" {
         out.push(0xD0);
         if cur < 0 || !write_heap_type(wb, snode_text(doc, cur), out) { return cur, false; }
@@ -1263,7 +1394,8 @@ fn write_data_target(wb: WatBuilder&, mem: u32) {
 // Inline imports use the same descriptor encoder as explicit imports.
 fn inline_import(doc: const SExprDoc&, field: i64) -> i64 {
     if !snode_head_atom(doc, field, "func") && !snode_head_atom(doc, field, "global")
-        && !snode_head_atom(doc, field, "memory") && !snode_head_atom(doc, field, "table") { return -1; }
+        && !snode_head_atom(doc, field, "memory") && !snode_head_atom(doc, field, "table")
+        && !snode_head_atom(doc, field, "tag") { return -1; }
     var n = snode_child(doc, field, 1);
     if n >= 0 && doc.nodes[n].kind == SNodeKind.Atom && starts_with(snode_text(doc, n), "$") {
         n = doc.nodes[n].next_sibling;
@@ -1303,50 +1435,18 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
     var wb = WatBuilder {};
     var def_func_idx: u32 = 0;
 
-    // Pass 1: types, imports, and declarations
+    if !declare_types(doc, wb, cur) { err.append("invalid type declaration"); return false; }
     var c = cur;
+    var saw_definition = false;
     while c >= 0 {
         if doc.nodes[c].kind == SNodeKind.List {
-            if snode_head_atom(doc, c, "type") {
-                var a = doc.nodes[doc.nodes[c].first_child].next_sibling;
-                var tname_node: i64 = -1;
-                if a >= 0 && doc.nodes[a].kind == SNodeKind.Atom && snode_text(doc, a).len > 0 && snode_text(doc, a)[0] == '$' {
-                    tname_node = a;
-                    a = doc.nodes[a].next_sibling;
-                }
-                if a >= 0 && snode_head_atom(doc, a, "func") {
-                    var params: u8[>..] = [];
-                    var results: u8[>..] = [];
-                    var fc = doc.nodes[doc.nodes[a].first_child].next_sibling;
-                    while fc >= 0 {
-                        if snode_head_atom(doc, fc, "param") {
-                            var pc = doc.nodes[doc.nodes[fc].first_child].next_sibling;
-                            while pc >= 0 {
-                                let t = snode_text(doc, pc);
-                                if !starts_with(t, "$") && !write_value_type(doc, wb, pc, params) { err.append("invalid parameter"); return false; }
-                                pc = doc.nodes[pc].next_sibling;
-                            }
-                        } else if snode_head_atom(doc, fc, "result") {
-                            var rc = doc.nodes[doc.nodes[fc].first_child].next_sibling;
-                            while rc >= 0 {
-                                if !write_value_type(doc, wb, rc, results) { err.append("invalid result"); return false; }
-                                rc = doc.nodes[rc].next_sibling;
-                            }
-                        }
-                        fc = doc.nodes[fc].next_sibling;
-                    }
-                    let tidx = wb.types.len as u32;
-                    let ps = wb.type_vts.len; wb.type_vts.append(params);
-                    let rs = wb.type_vts.len; wb.type_vts.append(results);
-                    wb.types.push(WatTypeRec { params_start: ps, params_len: params.len, results_start: rs, results_len: results.len, .. });
-                    if tname_node >= 0 { wb_add_name(wb, wb.type_names, snode_text(doc, tname_node), tidx); }
-                } else if a >= 0 {
-                    let tidx = wb.types.len as u32;
-                    wb.types.push(WatTypeRec { aggregate_node: a, .. });
-                    if tname_node >= 0 { wb_add_name(wb, wb.type_names, snode_text(doc, tname_node), tidx); }
-                }
-            } else if snode_head_atom(doc, c, "import") || inline_import(doc, c) >= 0 {
-                let abbrev = inline_import(doc, c);
+            let abbrev = inline_import(doc, c);
+            if abbrev < 0 && (snode_head_atom(doc, c, "func") || snode_head_atom(doc, c, "table")
+                || snode_head_atom(doc, c, "memory") || snode_head_atom(doc, c, "global") || snode_head_atom(doc, c, "tag")) {
+                saw_definition = true;
+            }
+            if snode_head_atom(doc, c, "import") || abbrev >= 0 {
+                if saw_definition { err.append("import after definition"); return false; }
                 let header = if abbrev >= 0 { abbrev } else { c };
                 let mnode = snode_child(doc, header, 1);
                 let nnode = snode_child(doc, header, 2);
@@ -1361,6 +1461,7 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                             if snode_head_atom(doc, c, "func") { wb_add_export(wb, en, 0, wb.imported_funcs); }
                             else if snode_head_atom(doc, c, "table") { wb_add_export(wb, en, 1, wb.imported_tables); }
                             else if snode_head_atom(doc, c, "memory") { wb_add_export(wb, en, 2, wb.imported_mems); }
+                            else if snode_head_atom(doc, c, "tag") { wb_add_export(wb, en, 4, wb.imported_tags); }
                             else { wb_add_export(wb, en, 3, wb.imported_globals); }
                         }
                         ex = doc.nodes[ex].next_sibling;
@@ -1398,6 +1499,18 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                         wb.import_bytes.push(0x00);
                         write_uleb32(wb.import_bytes, tidx);
                         wb.imported_funcs += 1;
+                    } else if snode_head_atom(doc, dnode, "tag") {
+                        var ta = snode_child(doc, dnode, 1);
+                        if ta >= 0 && starts_with(snode_text(doc, ta), "$") {
+                            wb_add_name(wb, wb.tag_names, snode_text(doc, ta), wb.imported_tags);
+                            ta = doc.nodes[ta].next_sibling;
+                        }
+                        if abbrev >= 0 { ta = doc.nodes[abbrev].next_sibling; }
+                        wb.import_bytes.push(4);
+                        wb.import_bytes.push(0);
+                        let rest, valid = encode_type_use(doc, wb, ta, false, wb.import_bytes);
+                        if !valid || rest >= 0 { err.append("invalid imported tag signature"); return false; }
+                        wb.imported_tags += 1;
                     } else if snode_head_atom(doc, dnode, "memory") {
                         var ma = doc.nodes[doc.nodes[dnode].first_child].next_sibling;
                         if ma >= 0 && doc.nodes[ma].kind == SNodeKind.Atom && snode_text(doc, ma)[0] == '$' {
@@ -1430,15 +1543,25 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                             ta = doc.nodes[ta].next_sibling;
                         }
                         if abbrev >= 0 { ta = doc.nodes[abbrev].next_sibling; }
-                        var min_t: u64 = 0; var has_max = false; var max_t: u64 = 0; var elem_t: u8 = 0x70;
-                        if ta >= 0 { let v, ok = parse_wat_i64(snode_text(doc, ta)); if ok { min_t = v as! u64; ta = doc.nodes[ta].next_sibling; } }
-                        if ta >= 0 { let v, ok = parse_wat_i64(snode_text(doc, ta)); if ok { has_max = true; max_t = v as! u64; ta = doc.nodes[ta].next_sibling; } }
-                        if ta >= 0 { let vt, ok = encode_valtype_atom(snode_text(doc, ta)); if ok { elem_t = vt; } }
+                        let is64 = ta >= 0 && snode_is_atom(doc, ta, "i64");
+                        if is64 || (ta >= 0 && snode_is_atom(doc, ta, "i32")) { ta = doc.nodes[ta].next_sibling; }
+                        if ta < 0 { err.append("missing table limits"); return false; }
+                        let min_t, valid = parse_wat_i64(snode_text(doc, ta));
+                        if !valid { err.append("invalid table minimum"); return false; }
+                        ta = doc.nodes[ta].next_sibling;
+                        var has_max = false;
+                        var max_t: u64 = 0;
+                        if ta >= 0 {
+                            let v, ok = parse_wat_i64(snode_text(doc, ta));
+                            if ok { has_max = true; max_t = v as! u64; ta = doc.nodes[ta].next_sibling; }
+                        }
                         wb.import_bytes.push(0x01);
-                        wb.import_bytes.push(elem_t);
-                        wb.import_bytes.push(if has_max { 1 } else { 0 });
-                        write_uleb32(wb.import_bytes, min_t as! u32);
-                        if has_max { write_uleb32(wb.import_bytes, max_t as! u32); }
+                        if !write_value_type(doc, wb, ta, wb.import_bytes) { err.append("invalid table type"); return false; }
+                        var flags: u8 = if is64 { 4 } else { 0 };
+                        if has_max { flags |= 1; }
+                        wb.import_bytes.push(flags);
+                        write_uleb64(wb.import_bytes, min_t as! u64);
+                        if has_max { write_uleb64(wb.import_bytes, max_t); }
                         wb.imported_tables += 1;
                     } else if snode_head_atom(doc, dnode, "global") {
                         var ga = doc.nodes[doc.nodes[dnode].first_child].next_sibling;
@@ -1570,6 +1693,7 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                 var min_t: u64 = 0; var has_max = false; var max_t: u64 = 0;
                 if ta >= 0 { let v, ok = parse_wat_i64(snode_text(doc, ta)); if ok { min_t = v as! u64; ta = doc.nodes[ta].next_sibling; } }
                 if ta >= 0 { let v, ok = parse_wat_i64(snode_text(doc, ta)); if ok { has_max = true; max_t = v as! u64; ta = doc.nodes[ta].next_sibling; } }
+                var initializer: i64 = -1;
                 if ta >= 0 {
                     let init = doc.nodes[ta].next_sibling;
                     if init >= 0 && snode_head_atom(doc, init, "elem") {
@@ -1577,6 +1701,10 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                         has_max = true;
                         max_t = min_t;
                         wb.elements.push(WatElement { node: init, table_idx: tidx, is64: is64, element_type: ta });
+                    } else if init >= 0 {
+                        initializer = init;
+                        wb.table_bytes.push(0x40);
+                        wb.table_bytes.push(0);
                     }
                 }
                 if ta < 0 || !write_value_type(doc, wb, ta, wb.table_bytes) {
@@ -1589,6 +1717,18 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                 wb.table_bytes.push(flags);
                 if is64 { write_uleb64(wb.table_bytes, min_t); } else { write_uleb32(wb.table_bytes, min_t as! u32); }
                 if has_max { if is64 { write_uleb64(wb.table_bytes, max_t); } else { write_uleb32(wb.table_bytes, max_t as! u32); } }
+                if initializer >= 0 {
+                    var empty_names: u8[>..] = [];
+                    var empty_entries: NameEntry[>..] = [];
+                    var ln: u8[>..] = [];
+                    var ls: i64[>..<] = [];
+                    var ll: i64[>..<] = [];
+                    if !encode_wat_instr_seq(doc, wb, initializer, empty_names, empty_entries, ln, ls, ll, wb.table_bytes) {
+                        err.append("invalid table initializer");
+                        return false;
+                    }
+                    wb.table_bytes.push(0x0B);
+                }
                 wb.table_count += 1;
             } else if snode_head_atom(doc, c, "tag") {
                 let tgidx = wb.imported_tags + wb.tag_count;
@@ -1597,18 +1737,15 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                     wb_add_name(wb, wb.tag_names, snode_text(doc, ta), tgidx);
                     ta = doc.nodes[ta].next_sibling;
                 }
-                var params: u8[>..] = [];
-                var results: u8[>..] = [];
-                while ta >= 0 {
-                    if snode_head_atom(doc, ta, "param") {
-                        var pc = doc.nodes[doc.nodes[ta].first_child].next_sibling;
-                        while pc >= 0 { if !write_value_type(doc, wb, pc, params) { err.append("invalid parameter"); return false; } pc = doc.nodes[pc].next_sibling; }
-                    }
+                while ta >= 0 && snode_head_atom(doc, ta, "export") {
+                    let en = snode_child(doc, ta, 1);
+                    if en < 0 { err.append("missing tag export name"); return false; }
+                    wb_add_export(wb, snode_text(doc, en), 4, tgidx);
                     ta = doc.nodes[ta].next_sibling;
                 }
-                let fti = wb_intern_func_type(wb, params, results);
                 wb.tag_bytes.push(0);
-                write_uleb32(wb.tag_bytes, fti);
+                let rest, valid = encode_type_use(doc, wb, ta, false, wb.tag_bytes);
+                if !valid || rest >= 0 { err.append("invalid tag signature"); return false; }
                 wb.tag_count += 1;
             } else if snode_head_atom(doc, c, "global") {
                 let gidx = wb.imported_globals + wb.global_count;
@@ -1649,6 +1786,7 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
                         if dk == "func" { let idx, ok = wb_find_name(wb, wb.func_names, s); if ok { wb_add_export(wb, snode_text(doc, nnode), 0, idx); } }
                         else if dk == "table" { let idx, ok = wb_find_name(wb, wb.table_names, s); if ok { wb_add_export(wb, snode_text(doc, nnode), 1, idx); } }
                         else if dk == "memory" { let idx, ok = wb_find_name(wb, wb.mem_names, s); if ok { wb_add_export(wb, snode_text(doc, nnode), 2, idx); } }
+                        else if dk == "tag" { let idx, ok = wb_find_name(wb, wb.tag_names, s); if ok { wb_add_export(wb, snode_text(doc, nnode), 4, idx); } }
                         else if dk == "global" { let idx, ok = wb_find_name(wb, wb.global_names, s); if ok { wb_add_export(wb, snode_text(doc, nnode), 3, idx); } }
                     }
                 }
@@ -1781,24 +1919,34 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
     out.push(0x01); out.push(0x00); out.push(0x00); out.push(0x00);
 
     // 1. Type section
-    if wb.types.len > 0 {
+    if wb.group_sizes.len > 0 {
         var sec: u8[>..] = [];
-        write_uleb32(sec, wb.types.len as u32);
-        for t in wb.types {
-            if t.aggregate_node >= 0 {
-                if !write_aggregate_type(doc, wb, t.aggregate_node, sec) {
-                    err.append("invalid aggregate type");
-                    return false;
-                }
-                continue;
+        write_uleb32(sec, wb.group_sizes.len as u32);
+        var idx: i64 = 0;
+        for size in wb.group_sizes {
+            if size >= 0 {
+                sec.push(0x4E);
+                write_uleb32(sec, size as u32);
             }
-            sec.push(0x60);
-            let params = wb.type_vts[t.params_start..t.params_start + t.params_len];
-            write_uleb32(sec, type_count(params));
-            sec.append(params);
-            let results = wb.type_vts[t.results_start..t.results_start + t.results_len];
-            write_uleb32(sec, type_count(results));
-            sec.append(results);
+            let members: i64 = if size < 0 { 1 } else { size };
+            for i in members {
+                let t = wb.types[idx];
+                idx += 1;
+                if t.aggregate_node >= 0 {
+                    if !write_aggregate_type(doc, wb, t.aggregate_node, sec) {
+                        err.append("invalid aggregate type");
+                        return false;
+                    }
+                    continue;
+                }
+                sec.push(0x60);
+                let params = wb.type_vts[t.params_start..t.params_start + t.params_len];
+                write_uleb32(sec, type_count(params));
+                sec.append(params);
+                let results = wb.type_vts[t.results_start..t.results_start + t.results_len];
+                write_uleb32(sec, type_count(results));
+                sec.append(results);
+            }
         }
         write_section(out, 1, sec);
     }

@@ -199,8 +199,10 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     let loc_base = eng.pool.local_types.len;
 
     eng.pool.bytes.append(m.bytes);
+    let group_base = eng.pool.type_groups.len as u32;
     for st in m.subtypes {
         var r = st;
+        r.group_idx += group_base;
         if r.comp_kind == wtype::CompositeKind.Func {
             r.start1 += vt_base;
             r.start2 += vt_base;
@@ -209,7 +211,11 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         }
         eng.pool.subtypes.push(r);
     }
-    for tg in m.type_groups { eng.pool.type_groups.push(tg); }
+    for tg in m.type_groups {
+        var group = tg;
+        group.start += st_base;
+        eng.pool.type_groups.push(group);
+    }
     for vt in m.val_types { eng.pool.val_types.push(vt); }
     for f in m.fields { eng.pool.fields.push(f); }
     for imp in m.imports { eng.pool.imports.push(imp); }
@@ -327,6 +333,7 @@ struct MemInst {
 }
 
 struct TableInst {
+    mod_id: i64 = -1,
     ty: wtype::TableType = wtype::TableType {},
     cur_len: u64 = 0,
     slots_start: i64 = 0,
@@ -334,6 +341,7 @@ struct TableInst {
 }
 
 struct GlobalInst {
+    mod_id: i64 = -1,
     ty: wtype::GlobalType = wtype::GlobalType {},
     val: wtype::Value = wtype::Value {},
 }
@@ -902,7 +910,7 @@ fn table_alloc(s: Store&, tt: wtype::TableType, init_val: wtype::RefVal) -> u32,
         s.table_slots.push(init_val);
     }
     let addr = s.tables.len as u32;
-    s.tables.push(TableInst { ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
+    s.tables.push(TableInst { mod_id: -1, ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
     s.total_table_elems += tt.limits.min;
     return addr, wtype::err_ok();
 }

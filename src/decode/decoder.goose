@@ -1092,6 +1092,9 @@ fn decode_module_opt(
                         m.elem_exprs.push(sp);
                     }
                 } else {
+                    // Index-form elements are all ref.func, so none can be
+                    // null when typed function references are available.
+                    if s.features.function_references { el.ref_type.nullable = false; }
                     if (f & 3) != 0 {
                         let ek, eek = r_byte(s);
                         if !wtype::err_is_ok(eek) { return eek; }

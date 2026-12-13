@@ -228,6 +228,7 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/store_calls.wast"),
             str(ROOT / "tests/fixtures/conformance/literals.wast"),
             str(ROOT / "tests/fixtures/conformance/vectors_tables.wast"),
+            str(ROOT / "tests/fixtures/conformance/type_identity.wast"),
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout

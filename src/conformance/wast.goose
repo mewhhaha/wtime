@@ -37,16 +37,16 @@ fn register_spectest(s: wrt::Store&) {
     let _ = wrt::store_add_host_func(s, "spectest", "print_f64_f64", wrt::HOST_SPECTEST, 6, p_ff, r0);
 
     let g0 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { ty: wtype::GlobalType { value: i32_t, mutable: false }, val: wtype::val_i32(666) });
+    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: i32_t, mutable: false }, val: wtype::val_i32(666) });
     wrt::store_define_link(s, "spectest", "global_i32", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g0 });
     let g1 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { ty: wtype::GlobalType { value: i64_t, mutable: false }, val: wtype::val_i64(666) });
+    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: i64_t, mutable: false }, val: wtype::val_i64(666) });
     wrt::store_define_link(s, "spectest", "global_i64", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g1 });
     let g2 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { ty: wtype::GlobalType { value: f32_t, mutable: false }, val: wtype::val_f32_bits(binary::bits_of_f32(666.6)) });
+    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: f32_t, mutable: false }, val: wtype::val_f32_bits(binary::bits_of_f32(666.6)) });
     wrt::store_define_link(s, "spectest", "global_f32", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g2 });
     let g3 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { ty: wtype::GlobalType { value: f64_t, mutable: false }, val: wtype::val_f64_bits(binary::bits_of_f64(666.6)) });
+    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: f64_t, mutable: false }, val: wtype::val_f64_bits(binary::bits_of_f64(666.6)) });
     wrt::store_define_link(s, "spectest", "global_f64", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g3 });
 
     let tt = wtype::TableType { limits: wtype::Limits { min: 10, has_max: true, max: 20 }, index_type: wtype::IndexType.I32, element: wtype::ref_funcref() };
@@ -100,10 +100,12 @@ fn parse_wast_const(doc: const SExprDoc&, node: i64) -> wtype::Value, bool {
         let v, next, ok = vector_literal(doc, a, false);
         return wtype::val_v128(v.lo, v.hi), ok && next < 0;
     }
-    if op == "ref.extern" {
+    if op == "ref.extern" || op == "ref.host" {
         let id, ok = parse_wat_int(s, 32);
         if !ok || s[0] == '-' || s[0] == '+' { return wtype::Value {}, false; }
-        return wtype::val_ref(wtype::ref_extern(id as u32)), true;
+        var rv = wtype::ref_extern(id as u32);
+        rv.external = op == "ref.extern";
+        return wtype::val_ref(rv), true;
     }
     if op == "ref.null" {
         let heap, ok = wat_abstract_heap(s);
@@ -121,7 +123,9 @@ recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: 
     if actual.kind == wtype::ValKind.Ref {
         let kind = actual.ref_val.kind;
         if op == "ref.null" { return kind == wtype::RefKind.Null; }
-        if op == "ref.extern" && a < 0 { return kind == wtype::RefKind.Extern; }
+        if op == "ref.extern" && a < 0 { return kind != wtype::RefKind.Null && actual.ref_val.external; }
+        if op == "ref.any" { return !actual.ref_val.external && (kind == wtype::RefKind.Extern || kind == wtype::RefKind.Struct || kind == wtype::RefKind.Array || kind == wtype::RefKind.I31); }
+        if actual.ref_val.external && op != "ref.extern" && op != "either" { return false; }
         if op == "ref.func" && a < 0 { return kind == wtype::RefKind.Func; }
         if op == "ref.i31" { return kind == wtype::RefKind.I31; }
         if op == "ref.struct" { return kind == wtype::RefKind.Struct; }
@@ -159,7 +163,8 @@ recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: 
     if !ok { return false; }
     if exp.kind != actual.kind { return false; }
     return exp.lo == actual.lo && exp.hi == actual.hi && exp.ref_val.kind == actual.ref_val.kind
-        && exp.ref_val.idx == actual.ref_val.idx && exp.ref_val.gen == actual.ref_val.gen;
+        && exp.ref_val.idx == actual.ref_val.idx && exp.ref_val.gen == actual.ref_val.gen
+        && exp.ref_val.external == actual.ref_val.external;
 }
 
 fn trap_category(msg: const u8[:]) -> const u8[:] {

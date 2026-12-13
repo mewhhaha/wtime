@@ -232,6 +232,9 @@ enum RefKind {
 }
 
 struct RefVal {
+    // Conversions between anyref and externref preserve the payload and
+    // change which hierarchy exposes it to casts and host result matching.
+    external: bool = false,
     kind: RefKind = RefKind.Null,
     heap: HeapType = HeapType {},
     idx: u32 = 0,
@@ -239,19 +242,19 @@ struct RefVal {
 }
 
 fn ref_null(h: HeapType) -> RefVal {
-    RefVal { kind: RefKind.Null, heap: h, idx: 0, gen: 0 }
+    RefVal { external: false, kind: RefKind.Null, heap: h, idx: 0, gen: 0 }
 }
 
 fn ref_func(func_addr: u32) -> RefVal {
-    RefVal { kind: RefKind.Func, heap: heap_abstract(HeapKind.Func), idx: func_addr, gen: 0 }
+    RefVal { external: false, kind: RefKind.Func, heap: heap_abstract(HeapKind.Func), idx: func_addr, gen: 0 }
 }
 
 fn ref_extern(id: u32) -> RefVal {
-    RefVal { kind: RefKind.Extern, heap: heap_abstract(HeapKind.Extern), idx: id, gen: 0 }
+    RefVal { external: true, kind: RefKind.Extern, heap: heap_abstract(HeapKind.Extern), idx: id, gen: 0 }
 }
 
 fn ref_i31(val31: u32) -> RefVal {
-    RefVal { kind: RefKind.I31, heap: heap_abstract(HeapKind.I31), idx: val31 & 0x7FFFFFFF, gen: 0 }
+    RefVal { external: false, kind: RefKind.I31, heap: heap_abstract(HeapKind.I31), idx: val31 & 0x7FFFFFFF, gen: 0 }
 }
 
 struct Value {

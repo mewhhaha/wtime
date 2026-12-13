@@ -770,10 +770,24 @@ fn validate_gc_insn(
         }
         let from_rt = wtype::RefType { nullable: (ins.aux & 1) != 0, heap: ins.heap1 };
         let to_rt = wtype::RefType { nullable: (ins.aux & 2) != 0, heap: ins.heap2 };
+        if !heap_valid(m, ins.heap1) || !heap_valid(m, ins.heap2) || !ref_matches(m, to_rt, from_rt)
+            || heap_top_kind(m, ins.heap2) == wtype::HeapKind.Cont {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid cast target");
+        }
         let _, e1 = pop_expect(m, st, wtype::vt_ref(from_rt));
         if !wtype::err_is_ok(e1) { return e1; }
         let is_fail = sub == 25 || sub == 38;
-        let remain = if is_fail { to_rt } else { wtype::RefType { nullable: from_rt.nullable && !to_rt.nullable, heap: from_rt.heap } };
+        let difference = wtype::RefType { nullable: from_rt.nullable && !to_rt.nullable, heap: from_rt.heap };
+        let branch = if is_fail { difference } else { to_rt };
+        let remain = if is_fail { to_rt } else { difference };
+        let start, count = label_types_span(st.ctrls[st.ctrls.len - 1 - lbl]);
+        if count == 0 || !val_matches(m, wtype::vt_ref(branch), st.block_types[start + count - 1]) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "cast branch result mismatch");
+        }
+        let ep = pop_block_types(m, st, start, count - 1);
+        if !wtype::err_is_ok(ep) { return ep; }
+        let er = push_block_types(st, start, count - 1, max_stack);
+        if !wtype::err_is_ok(er) { return er; }
         return push_op(st, op_val(wtype::vt_ref(remain)), max_stack);
     }
     if sub == 26 {
@@ -1148,8 +1162,21 @@ fn validate_function_body(
                 if tll != dll {
                     return wtype::err_new(wtype::ErrorKind.Validation, "br_table label arity mismatch");
                 }
-                for k in 0..dll {
-                    if !val_matches(m, st.block_types[dls + k], st.block_types[tls + k]) {
+                // Check the actual branch arguments against every target.
+                // The default label may have a broader reference type, or
+                // the stack may be polymorphic after unreachable.
+                let current = st.ctrls[st.ctrls.len - 1];
+                var pos = st.stack.len;
+                var k = tll;
+                while k > 0 {
+                    if pos == current.height {
+                        if current.unreachable { break; }
+                        return wtype::err_new(wtype::ErrorKind.Validation, "br_table operand stack underflow");
+                    }
+                    pos -= 1;
+                    k -= 1;
+                    let arg = st.stack[pos];
+                    if !arg.unknown && !val_matches(m, arg.vt, st.block_types[tls + k]) {
                         return wtype::err_new(wtype::ErrorKind.Validation, "br_table label type mismatch");
                     }
                 }
@@ -1960,6 +1987,9 @@ fn validate_module_sections(
                 }
                 if (imp.tag_type.function as i64) >= m.subtypes.len || m.subtypes[imp.tag_type.function].comp_kind != wtype::CompositeKind.Func {
                     return wtype::err_new(wtype::ErrorKind.Validation, "invalid imported tag function type");
+                }
+                if !features.stack_switching && m.subtypes[imp.tag_type.function].len2 != 0 {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "exception tag must have empty results");
                 }
             },
         }
