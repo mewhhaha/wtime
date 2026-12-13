@@ -108,6 +108,8 @@ fn encode_valtype_atom(s: const u8[:]) -> u8, bool {
     if s == "structref" { return 0x6B, true; }
     if s == "arrayref" { return 0x6A, true; }
     if s == "exnref" { return 0x69, true; }
+    if s == "contref" { return 0x68, true; }
+    if s == "nullcontref" { return 0x75, true; }
     if s == "nullref" { return 0x71, true; }
     if s == "nullexternref" { return 0x72, true; }
     if s == "nullfuncref" { return 0x73, true; }
@@ -429,6 +431,14 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
         write_uleb32(out, idx);
         ty = doc.nodes[ty].next_sibling;
         if ty < 0 { return false; }
+    }
+    if snode_head_atom(doc, ty, "cont") {
+        if snode_child_count(doc, ty) != 2 { return false; }
+        let idx, found = wb_find_name(wb, wb.type_names, snode_text(doc, snode_child(doc, ty, 1)));
+        if !found { return false; }
+        out.push(0x5D);
+        write_sleb64(out, idx);
+        return true;
     }
     if snode_head_atom(doc, ty, "array") {
         out.push(0x5E);
@@ -1142,11 +1152,60 @@ recursive fn encode_flat_op(
         for t in targets { write_uleb32(out, t); }
         return cur, true;
     }
-    if op == "throw" {
+    if op == "cont.new" || op == "cont.bind" || op == "resume" || op == "resume_throw"
+        || op == "resume_throw_ref" || op == "switch" {
+        if cur < 0 { return cur, false; }
+        let ty, found = wb_find_name(wb, wb.type_names, snode_text(doc, cur));
+        if !found { return cur, false; }
+        let opcode: u8 = if op == "cont.new" { 0xE0 } else if op == "cont.bind" { 0xE1 }
+            else if op == "resume" { 0xE3 } else if op == "resume_throw" { 0xE4 }
+            else if op == "resume_throw_ref" { 0xE5 } else { 0xE6 };
+        out.push(opcode);
+        write_uleb32(out, ty);
+        cur = doc.nodes[cur].next_sibling;
+        if opcode == 0xE1 || opcode == 0xE4 || opcode == 0xE6 {
+            if cur < 0 { return cur, false; }
+            let name = snode_text(doc, cur);
+            if opcode == 0xE1 {
+                let idx, ok = wb_find_name(wb, wb.type_names, name);
+                if !ok { return cur, false; }
+                write_uleb32(out, idx);
+            } else {
+                let idx, ok = wb_find_name(wb, wb.tag_names, name);
+                if !ok { return cur, false; }
+                write_uleb32(out, idx);
+            }
+            cur = doc.nodes[cur].next_sibling;
+        }
+        if opcode >= 0xE3 && opcode <= 0xE5 {
+            var handlers: u8[>..] = [];
+            var n: u32 = 0;
+            while cur >= 0 && snode_head_atom(doc, cur, "on") {
+                if snode_child_count(doc, cur) != 3 { return cur, false; }
+                let tag, ok = wb_find_name(wb, wb.tag_names, snode_text(doc, snode_child(doc, cur, 1)));
+                if !ok { return cur, false; }
+                let target = snode_child(doc, cur, 2);
+                let switching = snode_is_atom(doc, target, "switch");
+                handlers.push(if switching { 1 } else { 0 });
+                write_uleb32(handlers, tag);
+                if !switching {
+                    let label, valid = find_label_depth(lbl_names, lbl_starts, lbl_lens, snode_text(doc, target));
+                    if !valid { return cur, false; }
+                    write_uleb32(handlers, label);
+                }
+                n += 1;
+                cur = doc.nodes[cur].next_sibling;
+            }
+            write_uleb32(out, n);
+            out.append(handlers);
+        }
+        return cur, true;
+    }
+    if op == "throw" || op == "suspend" {
         if cur < 0 { return cur, false; }
         let idx, ok = wb_find_name(wb, wb.tag_names, snode_text(doc, cur));
         if !ok { return cur, false; }
-        out.push(0x08);
+        out.push(if op == "throw" { 0x08 } else { 0xE2 });
         write_uleb32(out, idx);
         return doc.nodes[cur].next_sibling, true;
     }

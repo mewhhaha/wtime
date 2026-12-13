@@ -87,6 +87,52 @@ fn pop_pool_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -
     return wtype::err_ok();
 }
 
+fn pool_subtype(m: const wdec::Module&, a: i64, an: i64, b: i64, bn: i64) -> bool {
+    if an != bn { return false; }
+    for i in an {
+        if !val_matches(m, m.val_types[a + i], m.val_types[b + i]) { return false; }
+    }
+    return true;
+}
+
+fn continuation_signature(m: const wdec::Module&, ref: wtype::ValType) -> wtype::SubTypeRec, bool {
+    let h = ref.ref_type.heap;
+    if ref.kind != wtype::ValKind.Ref || (h.kind != wtype::HeapKind.Defined && h.kind != wtype::HeapKind.ExactDefined)
+        || h.idx >= m.subtypes.len || m.subtypes[h.idx].comp_kind != wtype::CompositeKind.Cont {
+        return wtype::SubTypeRec {}, false;
+    }
+    return m.subtypes[m.subtypes[h.idx].cont_func], true;
+}
+
+fn validate_handlers(m: const wdec::Module&, st: const ValState&, ins: wdec::Instruction, ft: wtype::SubTypeRec) -> wtype::Error {
+    for i in ins.pool_start..ins.pool_start + ins.pool_len {
+        let handler = m.resume_handlers[i];
+        let tag, found = wdec::mod_tag_type(m, handler.tag);
+        if !found { return wtype::err_new(wtype::ErrorKind.Validation, "unknown handler tag"); }
+        let t = m.subtypes[tag.function];
+        if handler.is_switch {
+            if t.len1 != 0 || !pool_subtype(m, t.start2, t.len2, ft.start2, ft.len2) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "switch handler tag mismatch");
+            }
+            continue;
+        }
+        if handler.label >= st.ctrls.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown handler label"); }
+        let start, count = label_types_span(st.ctrls[st.ctrls.len - 1 - handler.label]);
+        if count != t.len1 + 1 { return wtype::err_new(wtype::ErrorKind.Validation, "handler payload arity mismatch"); }
+        for j in t.len1 {
+            if !val_matches(m, m.val_types[t.start1 + j], st.block_types[start + j]) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "handler payload type mismatch");
+            }
+        }
+        let ct, ok = continuation_signature(m, st.block_types[start + count - 1]);
+        if !ok || !pool_subtype(m, ct.start1, ct.len1, t.start2, t.len2)
+            || !pool_subtype(m, ft.start2, ft.len2, ct.start2, ct.len2) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "handler continuation type mismatch");
+        }
+    }
+    return wtype::err_ok();
+}
+
 fn check_tail_results(m: const wdec::Module&, st: ValState&, callee: wtype::SubTypeRec) -> wtype::Error {
     let caller = st.ctrls[0];
     if callee.len2 != caller.results_len {
@@ -822,6 +868,7 @@ fn validate_gc_insn(
         // ref.test / ref.test_null / ref.cast / ref.cast_null
         if !heap_valid(m, ins.heap1) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
         let top = heap_top_kind(m, ins.heap1);
+        if top == wtype::HeapKind.Cont { return wtype::err_new(wtype::ErrorKind.Validation, "continuations cannot be cast"); }
         let _, e1 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(top) }));
         if !wtype::err_is_ok(e1) { return e1; }
         if sub == 20 || sub == 21 {
@@ -1720,7 +1767,8 @@ fn validate_function_body(
                 if !wtype::err_is_ok(ep) { return ep; }
             } else if op == 0xE1 {
                 // cont.bind
-                if (ins.a as i64) >= m.subtypes.len || (ins.b as i64) >= m.subtypes.len {
+                if ins.a >= m.subtypes.len || ins.b >= m.subtypes.len
+                    || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont || m.subtypes[ins.b].comp_kind != wtype::CompositeKind.Cont {
                     return wtype::err_new(wtype::ErrorKind.Validation, "invalid cont.bind type");
                 }
                 let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
@@ -1729,6 +1777,10 @@ fn validate_function_body(
                 let dst_ft = m.subtypes[m.subtypes[ins.b].cont_func];
                 if src_ft.len1 < dst_ft.len1 { return wtype::err_new(wtype::ErrorKind.Validation, "cont.bind param count mismatch"); }
                 let bound = src_ft.len1 - dst_ft.len1;
+                if !pool_subtype(m, dst_ft.start1, dst_ft.len1, src_ft.start1 + bound, src_ft.len1 - bound)
+                    || !pool_subtype(m, src_ft.start2, src_ft.len2, dst_ft.start2, dst_ft.len2) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "cont.bind signature mismatch");
+                }
                 let ep = pop_pool_types(m, st, src_ft.start1, bound);
                 if !wtype::err_is_ok(ep) { return ep; }
                 let epu = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.b) })), max_stack);
@@ -1750,6 +1802,8 @@ fn validate_function_body(
                 let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
                 if !wtype::err_is_ok(ec) { return ec; }
                 let cft = m.subtypes[m.subtypes[ins.a].cont_func];
+                let handlers = validate_handlers(m, st, ins, cft);
+                if !wtype::err_is_ok(handlers) { return handlers; }
                 if op == 0xE3 {
                     let ep = pop_pool_types(m, st, cft.start1, cft.len1);
                     if !wtype::err_is_ok(ep) { return ep; }
@@ -1757,6 +1811,7 @@ fn validate_function_body(
                     let tg, ok = wdec::mod_tag_type(m, ins.b);
                     if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown tag"); }
                     let tft = m.subtypes[tg.function];
+                    if tft.len2 != 0 { return wtype::err_new(wtype::ErrorKind.Validation, "resume_throw requires exception tag"); }
                     let ep = pop_pool_types(m, st, tft.start1, tft.len1);
                     if !wtype::err_is_ok(ep) { return ep; }
                 } else {
@@ -1773,10 +1828,18 @@ fn validate_function_body(
                 let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
                 if !wtype::err_is_ok(ec) { return ec; }
                 let cft = m.subtypes[m.subtypes[ins.a].cont_func];
-                if cft.len1 > 0 {
-                    let ep = pop_pool_types(m, st, cft.start1, cft.len1 - 1);
-                    if !wtype::err_is_ok(ep) { return ep; }
+                let tag, found = wdec::mod_tag_type(m, ins.b);
+                if !found || cft.len1 == 0 { return wtype::err_new(wtype::ErrorKind.Validation, "missing switch tag or peer"); }
+                let tt = m.subtypes[tag.function];
+                let peer, valid = continuation_signature(m, m.val_types[cft.start1 + cft.len1 - 1]);
+                if !valid || tt.len1 != 0 || !pool_subtype(m, cft.start2, cft.len2, tt.start2, tt.len2)
+                    || !pool_subtype(m, tt.start2, tt.len2, peer.start2, peer.len2) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "switch peer signature mismatch");
                 }
+                let ep = pop_pool_types(m, st, cft.start1, cft.len1 - 1);
+                if !wtype::err_is_ok(ep) { return ep; }
+                let er = push_pool_types(m, st, peer.start1, peer.len1, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
             }
         } else if op >= 0xFC00 && op <= 0xFC16 {
             let sub = op & 0xFF;

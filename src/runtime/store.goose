@@ -425,11 +425,16 @@ struct ContRec {
     // Saved frame / bound arguments
     bound_start: i64 = 0,
     bound_len: i64 = 0,
-    saved_ip: i64 = 0,
-    saved_locals_start: i64 = 0,
-    saved_locals_len: i64 = 0,
+    saved_frames_start: i64 = 0,
+    saved_frames_len: i64 = 0,
+    saved_labels_start: i64 = 0,
+    saved_labels_len: i64 = 0,
     saved_stack_start: i64 = 0,
     saved_stack_len: i64 = 0,
+    saved_locals_start: i64 = 0,
+    saved_locals_len: i64 = 0,
+    fuel_active: bool = false,
+    fuel_remaining: u64 = 0,
 }
 
 struct CallFrame {
@@ -453,7 +458,7 @@ struct LabelFrame {
     stack_height: i64 = 0,
     arity: i64 = 0,
     target_ip: i64 = 0,      // loop start or block end
-    try_ins_ip: i64 = -1,    // >= 0 if this label is a try_table
+    open_ip: i64 = -1,        // block signature and try_table handlers
 }
 
 enum OutcomeKind {
@@ -469,6 +474,7 @@ struct RunOutcome {
     results_len: i64 = 0,
     exn_idx: u32 = 0,
     suspend_tag: u32 = 0,
+    suspend_cont: u32 = 0,
     err: wtype::Error = wtype::Error {},
 }
 
@@ -516,6 +522,8 @@ root struct Store {
     exn_vals: wtype::Value[>..] = [],
     conts: ContRec[>..] = [],
     cont_vals: wtype::Value[>..] = [],
+    cont_frames: CallFrame[>..] = [],
+    cont_labels: LabelFrame[>..] = [],
 
     // Execution stacks
     stack: wtype::Value[>..<] = [],

@@ -364,7 +364,7 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
         stack_height: arg_start,
         arity: st.len2,
         target_ip: end_ip,
-        try_ins_ip: -1,
+        open_ip: -1,
     });
     s.frames.push(CallFrame {
         func_addr: faddr,
@@ -432,8 +432,8 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
         var li = s.labels.len - 1;
         while li >= f.labels_base {
             let lbl = s.labels[li];
-            if lbl.try_ins_ip >= 0 {
-                let tins = eng.pool.insns[lbl.try_ins_ip];
+            if lbl.opcode == 0x1F {
+                let tins = eng.pool.insns[lbl.open_ip];
                 for ci in tins.pool_start..tins.pool_start + tins.pool_len {
                     let c = eng.pool.catches[ci];
                     var matched = false;
@@ -485,6 +485,183 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
         let _ = s.frames.pop();
     }
     return false;
+}
+
+fn exception_from_stack(eng: const Engine&, s: Store&, tag_addr: u32) -> u32 {
+    let tg = s.tags[tag_addr];
+    let tft = eng_subtype(eng, tg.mod_id, tg.type_idx);
+    let vstart = s.exn_vals.len;
+    let base = s.stack.len - tft.len1;
+    for k in 0..tft.len1 {
+        s.exn_vals.push(s.stack[base + k]);
+    }
+    s.stack.resize(base, wtype::Value {});
+    let exn_idx = s.exns.len as u32;
+    s.exns.push(ExnRec { tag_addr: tag_addr, vals_start: vstart, vals_len: tft.len1 });
+    return exn_idx;
+}
+
+// A prompt belongs to the boundary between the resumer and the resumed
+// call. A tail call replaces the callee but keeps that boundary intact.
+fn set_prompt(s: Store&, fi: i64, cont_idx: u32, resume_ip: i64) {
+    s.frames[fi].is_cont_root = true;
+    s.frames[fi].resume_ins_ip = resume_ip;
+    s.frames[fi].cont_idx = cont_idx;
+}
+
+fn continuation_ready(s: const Store&, rv: wtype::RefVal) -> wtype::Error {
+    if rv.kind == wtype::RefKind.Null {
+        return wtype::err_trap(wtype::TrapCode.NullReference, "null continuation reference");
+    }
+    if rv.kind != wtype::RefKind.Cont || rv.idx >= s.conts.len || s.conts[rv.idx].used {
+        return wtype::err_trap(wtype::TrapCode.Other, "continuation already consumed");
+    }
+    return wtype::err_ok();
+}
+
+fn continuation_ref(idx: u32, ty: u32) -> wtype::Value {
+    wtype::val_ref(wtype::RefVal { kind: wtype::RefKind.Cont, heap: wtype::heap_defined(ty), idx: idx, gen: 1, .. })
+}
+
+fn find_prompt(eng: const Engine&, s: const Store&, start: i64, tag: u32, switching: bool) -> i64, i64 {
+    var fi = s.frames.len - 1;
+    while fi > start {
+        let f = s.frames[fi];
+        if f.is_cont_root {
+            let ins = eng.pool.insns[f.resume_ins_ip];
+            for i in ins.pool_start..ins.pool_start + ins.pool_len {
+                let h = eng.pool.resume_handlers[i];
+                if h.is_switch == switching && store_inst_tag(s, s.frames[fi - 1].inst_id, h.tag) == tag {
+                    return fi, h.label;
+                }
+            }
+        }
+        fi -= 1;
+    }
+    return -1, -1;
+}
+
+// Validation ensures that the last branch operand is a typed continuation.
+fn handler_type(eng: const Engine&, s: const Store&, root_idx: i64, depth: i64) -> u32 {
+    let parent = s.frames[root_idx - 1];
+    let lbl = s.labels[s.frames[root_idx].labels_base - 1 - depth];
+    if lbl.open_ip < 0 {
+        let ft = eng_subtype(eng, parent.mod_id, s.funcs[parent.func_addr].type_idx);
+        return eng.pool.val_types[ft.start2 + ft.len2 - 1].ref_type.heap.idx;
+    }
+    let ins = eng.pool.insns[lbl.open_ip];
+    if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (ins.imm_kind == wdec::IMM_TRY_TABLE && ins.aux == 1) {
+        return ins.vt.ref_type.heap.idx;
+    }
+    let ft = eng_subtype(eng, parent.mod_id, ins.u64_val as u32);
+    if lbl.opcode == 0x03 { return eng.pool.val_types[ft.start1 + ft.len1 - 1].ref_type.heap.idx; }
+    return eng.pool.val_types[ft.start2 + ft.len2 - 1].ref_type.heap.idx;
+}
+
+// The pools retain their slots for the store lifetime. Charge their full
+// high water marks, with aligned upper bounds for the Goose record layouts.
+fn continuation_fits(s: const Store&, frames: i64, labels: i64, vals: i64) -> bool {
+    (s.conts.len + 1) * 128 + (s.cont_frames.len + frames) * 112
+        + (s.cont_labels.len + labels) * 48 + (s.cont_vals.len + vals) * 64 <= s.limits.max_continuation_bytes
+}
+
+// Save the complete segment above the selected prompt. Keep the payload
+// on the caller's stack. All offsets are relative to the captured root so
+// the segment may be resumed at a different depth and in another instance.
+fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) -> u32, wtype::Error {
+    let base = s.frames[first];
+    let end = s.stack.len - payload;
+    let c = ContRec {
+        func_addr: base.func_addr, mod_id: mod_id, type_idx: ty, suspended: true,
+        saved_frames_start: s.cont_frames.len, saved_frames_len: s.frames.len - first,
+        saved_labels_start: s.cont_labels.len, saved_labels_len: s.labels.len - base.labels_base,
+        saved_stack_start: s.cont_vals.len, saved_stack_len: end - base.stack_base,
+        saved_locals_start: s.cont_vals.len + end - base.stack_base, saved_locals_len: s.locals.len - base.locals_base,
+        fuel_active: s.fuel_active, fuel_remaining: s.fuel_remaining,
+        ..
+    };
+    if !continuation_fits(s, c.saved_frames_len, c.saved_labels_len, c.saved_stack_len + c.saved_locals_len) {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
+    }
+    for i in first..s.frames.len {
+        var f = s.frames[i];
+        f.stack_base -= base.stack_base;
+        f.locals_base -= base.locals_base;
+        f.labels_base -= base.labels_base;
+        s.cont_frames.push(f);
+    }
+    for i in base.labels_base..s.labels.len {
+        var l = s.labels[i];
+        l.stack_height -= base.stack_base;
+        s.cont_labels.push(l);
+    }
+    for i in base.stack_base..end { s.cont_vals.push(s.stack[i]); }
+    for i in base.locals_base..s.locals.len { s.cont_vals.push(s.locals[i]); }
+    for i in payload { s.stack[base.stack_base + i] = s.stack[end + i]; }
+    s.stack.resize(base.stack_base + payload, wtype::Value {});
+    s.locals.resize(base.locals_base, wtype::Value {});
+    s.labels.resize(base.labels_base, LabelFrame {});
+    s.frames.resize(first, CallFrame {});
+    let idx = s.conts.len as u32;
+    s.conts.push(c);
+    return idx, wtype::err_ok();
+}
+
+fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i64, throwing: bool) -> wtype::Error {
+    let c = s.conts[idx];
+    if throwing && !c.suspended {
+        s.conts[idx].used = true;
+        return wtype::err_ok();
+    }
+    let first = s.frames.len;
+    let base = s.stack.len - argc;
+    let bound = if throwing { 0 } else { c.bound_len };
+    let gap = c.saved_stack_len + bound;
+    if first + c.saved_frames_len > s.limits.max_call_depth || s.locals.len + c.saved_locals_len > s.limits.max_total_locals
+        || s.stack.len + gap > s.limits.max_stack_height {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation exceeds stack limits");
+    }
+    // Insert the captured stack and bound arguments just below the supplied arguments.
+    if gap > 0 {
+        s.stack.resize(s.stack.len + gap, wtype::Value {});
+        var i = argc;
+        while i > 0 {
+            i -= 1;
+            s.stack[base + gap + i] = s.stack[base + i];
+        }
+        for j in c.saved_stack_len { s.stack[base + j] = s.cont_vals[c.saved_stack_start + j]; }
+        for j in bound { s.stack[base + c.saved_stack_len + j] = s.cont_vals[c.bound_start + j]; }
+    }
+    if !c.suspended {
+        let fi = s.funcs[c.func_addr];
+        if fi.is_host {
+            s.conts[idx].used = true;
+            return H(fi.host_kind, fi.host_id);
+        }
+        let e = push_guest_frame(eng, s, c.func_addr, base);
+        if !wtype::err_is_ok(e) { return e; }
+    } else {
+        for j in c.saved_frames_len {
+            var f = s.cont_frames[c.saved_frames_start + j];
+            f.stack_base += base;
+            f.locals_base += s.locals.len;
+            f.labels_base += s.labels.len;
+            s.frames.push(f);
+        }
+        for j in c.saved_labels_len {
+            var l = s.cont_labels[c.saved_labels_start + j];
+            l.stack_height += base;
+            s.labels.push(l);
+        }
+        for j in c.saved_locals_len { s.locals.push(s.cont_vals[c.saved_locals_start + j]); }
+        if c.fuel_active && (!s.fuel_active || s.fuel_remaining > c.fuel_remaining) {
+            s.fuel_active = true;
+            s.fuel_remaining = c.fuel_remaining;
+        }
+    }
+    s.conts[idx].used = true;
+    if ip >= 0 { set_prompt(s, first, idx, ip); }
+    return wtype::err_ok();
 }
 
 // ---- Main execution loop ----
@@ -628,7 +805,7 @@ fn invoke_func_with_host<H>(
                 stack_height: h,
                 arity: arity,
                 target_ip: target,
-                try_ins_ip: if op == 0x1F { ip } else { -1 },
+                open_ip: ip,
             });
         } else if op == 0x04 {
             // if
@@ -643,7 +820,7 @@ fn invoke_func_with_host<H>(
                     stack_height: h,
                     arity: rn,
                     target_ip: end_ip,
-                    try_ins_ip: -1,
+                    open_ip: ip,
                 });
             } else if else_ip >= 0 {
                 s.labels.push(LabelFrame {
@@ -651,7 +828,7 @@ fn invoke_func_with_host<H>(
                     stack_height: h,
                     arity: rn,
                     target_ip: end_ip,
-                    try_ins_ip: -1,
+                    open_ip: ip,
                 });
                 s.frames[fi_idx].ip = else_ip + 1;
             } else {
@@ -693,16 +870,7 @@ fn invoke_func_with_host<H>(
         } else if op == 0x08 {
             // throw
             let tag_addr = store_inst_tag(s, inst_id, ins.a);
-            let tg = s.tags[tag_addr];
-            let tft = eng_subtype(eng, tg.mod_id, tg.type_idx);
-            let vstart = s.exn_vals.len;
-            let base = s.stack.len - tft.len1;
-            for k in 0..tft.len1 {
-                s.exn_vals.push(s.stack[base + k]);
-            }
-            s.stack.resize(base, wtype::Value {});
-            let exn_idx = s.exns.len as u32;
-            s.exns.push(ExnRec { tag_addr: tag_addr, vals_start: vstart, vals_len: tft.len1 });
+            let exn_idx = exception_from_stack(eng, s, tag_addr);
             if !unwind_exception(eng, s, exn_idx) {
                 return RunOutcome { kind: OutcomeKind.Exception, exn_idx: exn_idx, .. };
             }
@@ -770,6 +938,9 @@ fn invoke_func_with_host<H>(
                         step_err = H(cfi.host_kind, cfi.host_id);
                     } else {
                         step_err = push_guest_frame(eng, s, callee_addr, cur.stack_base);
+                        if cur.is_cont_root && wtype::err_is_ok(step_err) {
+                            set_prompt(s, fi_idx, cur.cont_idx, cur.resume_ins_ip);
+                        }
                     }
                 } else if cfi.is_host {
                     step_err = H(cfi.host_kind, cfi.host_id);
@@ -1894,205 +2065,105 @@ fn invoke_func_with_host<H>(
         } else if op >= 0xE0 && op <= 0xE6 {
             // Stack switching (typed one-shot continuations)
             if op == 0xE0 {
-                // cont.new
                 let fn_ref = s.stack.pop().ref_val;
                 if fn_ref.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function in cont.new");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function reference");
+                } else if !continuation_fits(s, 0, 0, 0) {
+                    step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
                 } else {
-                    let cidx = s.conts.len as u32;
-                    s.conts.push(ContRec {
-                        func_addr: fn_ref.idx,
-                        mod_id: mod_id,
-                        type_idx: ins.a,
-                        used: false,
-                        suspended: false,
-                        ..
-                    });
-                    s.stack.push(wtype::val_ref(wtype::RefVal {
-                        external: false,
-                        kind: wtype::RefKind.Cont,
-                        heap: wtype::heap_defined(ins.a),
-                        idx: cidx,
-                        gen: 1,
-                    }));
+                    let idx = s.conts.len as u32;
+                    s.conts.push(ContRec { func_addr: fn_ref.idx, mod_id: mod_id, type_idx: ins.a, .. });
+                    s.stack.push(continuation_ref(idx, ins.a));
                 }
             } else if op == 0xE1 {
-                // cont.bind
                 let cref = s.stack.pop().ref_val;
-                if cref.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null continuation");
-                } else if s.conts[cref.idx].used {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "continuation already consumed");
-                } else {
-                    let src_ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
-                    let dst_ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.b).cont_func);
-                    let n_bind = src_ft.len1 - dst_ft.len1;
-                    let old_c = s.conts[cref.idx];
-                    s.conts[cref.idx].used = true;
-                    let bstart = s.cont_vals.len;
-                    for k in 0..old_c.bound_len { s.cont_vals.push(s.cont_vals[old_c.bound_start + k]); }
-                    let sbase = s.stack.len - n_bind;
-                    for k in 0..n_bind { s.cont_vals.push(s.stack[sbase + k]); }
-                    s.stack.resize(sbase, wtype::Value {});
-                    let new_idx = s.conts.len as u32;
-                    s.conts.push(ContRec {
-                        func_addr: old_c.func_addr,
-                        mod_id: mod_id,
-                        type_idx: ins.b,
-                        used: false,
-                        suspended: old_c.suspended,
-                        bound_start: bstart,
-                        bound_len: old_c.bound_len + n_bind,
-                        saved_ip: old_c.saved_ip,
-                        saved_locals_start: old_c.saved_locals_start,
-                        saved_locals_len: old_c.saved_locals_len,
-                        saved_stack_start: old_c.saved_stack_start,
-                        saved_stack_len: old_c.saved_stack_len,
-                    });
-                    s.stack.push(wtype::val_ref(wtype::RefVal {
-                        external: false,
-                        kind: wtype::RefKind.Cont,
-                        heap: wtype::heap_defined(ins.b),
-                        idx: new_idx,
-                        gen: 1,
-                    }));
-                }
-            } else if op == 0xE2 {
-                // suspend
-                let tag_addr = store_inst_tag(s, inst_id, ins.a);
-                let tg = s.tags[tag_addr];
-                let tft = eng_subtype(eng, tg.mod_id, tg.type_idx);
-                // Search active call frames for a continuation root with a matching handler
-                var handled = false;
-                var scan = s.frames.len - 1;
-                while scan >= start_frames {
-                    if s.frames[scan].is_cont_root {
-                        let res_ip = s.frames[scan].resume_ins_ip;
-                        let rins = eng.pool.insns[res_ip];
-                        let parent_fi = scan - 1;
-                        let parent_inst = s.frames[parent_fi].inst_id;
-                        for hi in rins.pool_start..rins.pool_start + rins.pool_len {
-                            let h = eng.pool.resume_handlers[hi];
-                            if !h.is_switch && store_inst_tag(s, parent_inst, h.tag) == tag_addr {
-                                // Save suspended frame state into new continuation
-                                let cur_f = s.frames[scan];
-                                let payload_base = s.stack.len - tft.len1;
-                                var payload: wtype::Value[>..] = [];
-                                for k in 0..tft.len1 { payload.push(s.stack[payload_base + k]); }
-                                s.stack.resize(payload_base, wtype::Value {});
-
-                                let sl_start = s.cont_vals.len;
-                                for k in 0..cur_f.locals_count { s.cont_vals.push(s.locals[cur_f.locals_base + k]); }
-                                let ss_start = s.cont_vals.len;
-                                let ss_len = s.stack.len - cur_f.stack_base;
-                                for k in 0..ss_len { s.cont_vals.push(s.stack[cur_f.stack_base + k]); }
-                                let new_cidx = s.conts.len as u32;
-                                s.conts.push(ContRec {
-                                    func_addr: cur_f.func_addr,
-                                    mod_id: cur_f.mod_id,
-                                    type_idx: s.conts[cur_f.cont_idx].type_idx,
-                                    used: false,
-                                    suspended: true,
-                                    saved_ip: cur_f.ip,
-                                    saved_locals_start: sl_start,
-                                    saved_locals_len: cur_f.locals_count,
-                                    saved_stack_start: ss_start,
-                                    saved_stack_len: ss_len,
-                                    ..
-                                });
-                                // Tear down continuation frames back to parent
-                                s.stack.resize(cur_f.stack_base, wtype::Value {});
-                                s.locals.resize(cur_f.locals_base, wtype::Value {});
-                                s.labels.resize(cur_f.labels_base, LabelFrame {});
-                                s.frames.resize(scan, CallFrame {});
-                                // Push payload + continuation ref and branch to handler label
-                                for pv in payload { s.stack.push(pv); }
-                                s.stack.push(wtype::val_ref(wtype::RefVal {
-                                    external: false,
-                                    kind: wtype::RefKind.Cont,
-                                    heap: wtype::heap_abstract(wtype::HeapKind.Cont),
-                                    idx: new_cidx,
-                                    gen: 1,
-                                }));
-                                do_branch(s, parent_fi, h.label);
-                                handled = true;
-                                break;
-                            }
-                        }
-                        if handled { break; }
-                    }
-                    scan -= 1;
-                }
-                if !handled {
-                    s.frames.resize(start_frames, CallFrame {});
-                    s.locals.resize(start_locals, wtype::Value {});
-                    s.labels.resize(start_labels, LabelFrame {});
-                    s.stack.resize(start_stack, wtype::Value {});
-                    return RunOutcome { kind: OutcomeKind.Suspended, suspend_tag: tag_addr, .. };
-                }
-            } else if op == 0xE3 {
-                // resume
-                let cref = s.stack.pop().ref_val;
-                if cref.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null continuation");
-                } else if s.conts[cref.idx].used {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "continuation already consumed");
-                } else {
-                    let ct = s.conts[cref.idx];
-                    s.conts[cref.idx].used = true;
-                    let cft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
-                    if ct.suspended {
-                        // Restore saved suspended frame and push resumed values
-                        let n_res = cft.len1;
-                        let rbase = s.stack.len - n_res;
-                        var resumed_vals: wtype::Value[>..] = [];
-                        for k in 0..n_res { resumed_vals.push(s.stack[rbase + k]); }
-                        s.stack.resize(rbase, wtype::Value {});
-                        let lbase = s.locals.len;
-                        for k in 0..ct.saved_locals_len { s.locals.push(s.cont_vals[ct.saved_locals_start + k]); }
-                        let sbase = s.stack.len;
-                        for k in 0..ct.saved_stack_len { s.stack.push(s.cont_vals[ct.saved_stack_start + k]); }
-                        for rv in resumed_vals { s.stack.push(rv); }
-                        let fi = s.funcs[ct.func_addr];
-                        let me = eng.modules[fi.mod_id];
-                        let body = eng.pool.bodies[me.bodies_start + fi.local_idx];
-                        let lbl_base = s.labels.len;
-                        let end_ip = body.insns_start + body.insns_len - 1;
-                        s.labels.push(LabelFrame { opcode: 0x00, stack_height: sbase, arity: cft.len2, target_ip: end_ip, try_ins_ip: -1 });
-                        s.frames.push(CallFrame {
-                            func_addr: ct.func_addr,
-                            mod_id: fi.mod_id,
-                            inst_id: fi.inst_id,
-                            ip: ct.saved_ip,
-                            end_ip: end_ip,
-                            locals_base: lbase,
-                            locals_count: ct.saved_locals_len,
-                            stack_base: sbase,
-                            labels_base: lbl_base,
-                            arity: cft.len2,
-                            is_cont_root: true,
-                            cont_idx: cref.idx,
-                            resume_ins_ip: ip,
-                        });
+                step_err = continuation_ready(s, cref);
+                if wtype::err_is_ok(step_err) {
+                    let src = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
+                    let dst = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.b).cont_func);
+                    let n = src.len1 - dst.len1;
+                    var c = s.conts[cref.idx];
+                    if !continuation_fits(s, 0, 0, c.bound_len + n) {
+                        step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
                     } else {
-                        let n_pass = cft.len1;
-                        let pbase = s.stack.len - n_pass;
-                        var all_args: wtype::Value[>..] = [];
-                        for k in 0..ct.bound_len { all_args.push(s.cont_vals[ct.bound_start + k]); }
-                        for k in 0..n_pass { all_args.push(s.stack[pbase + k]); }
-                        s.stack.resize(pbase, wtype::Value {});
-                        for a in all_args { s.stack.push(a); }
-                        step_err = push_guest_frame(eng, s, ct.func_addr, pbase);
-                        if wtype::err_is_ok(step_err) {
-                            let new_fi = s.frames.len - 1;
-                            s.frames[new_fi].is_cont_root = true;
-                            s.frames[new_fi].cont_idx = cref.idx;
-                            s.frames[new_fi].resume_ins_ip = ip;
-                        }
+                        let start = s.cont_vals.len;
+                        for k in c.bound_len { s.cont_vals.push(s.cont_vals[c.bound_start + k]); }
+                        for k in s.stack.len - n..s.stack.len { s.cont_vals.push(s.stack[k]); }
+                        s.stack.resize(s.stack.len - n, wtype::Value {});
+                        c.mod_id = mod_id;
+                        c.type_idx = ins.b;
+                        c.bound_start = start;
+                        c.bound_len += n;
+                        s.conts[cref.idx].used = true;
+                        let idx = s.conts.len as u32;
+                        s.conts.push(c);
+                        s.stack.push(continuation_ref(idx, ins.b));
+                    }
+                }
+            } else if op == 0xE2 || op == 0xE6 {
+                let switching = op == 0xE6;
+                let tag = store_inst_tag(s, inst_id, if switching { ins.b } else { ins.a });
+                let tg = s.tags[tag];
+                let payload = eng_subtype(eng, tg.mod_id, tg.type_idx).len1;
+                let first, depth = find_prompt(eng, s, start_frames, tag, switching);
+                if switching { step_err = continuation_ready(s, s.stack[s.stack.len - 1].ref_val); }
+                if wtype::err_is_ok(step_err) && first < 0 {
+                    // A host resume must retry an unhandled switch with the same peer.
+                    if switching { s.frames[fi_idx].ip = ip; }
+                    let idx, e = capture_segment(s, start_frames, payload, mod_id, 0);
+                    step_err = e;
+                    if wtype::err_is_ok(e) {
+                        let start = s.last_results.len;
+                        for k in start_stack..s.stack.len { s.last_results.push(s.stack[k]); }
+                        s.stack.resize(start_stack, wtype::Value {});
+                        return RunOutcome { kind: OutcomeKind.Suspended, results_start: start, results_len: payload,
+                            suspend_tag: tag, suspend_cont: idx, .. };
+                    }
+                } else if wtype::err_is_ok(step_err) && switching {
+                    let peer = s.stack.pop().ref_val;
+                    let ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
+                    let ty = eng.pool.val_types[ft.start1 + ft.len1 - 1].ref_type.heap.idx;
+                    let resume_ip = s.frames[first].resume_ins_ip;
+                    let idx, e = capture_segment(s, first, ft.len1 - 1, mod_id, ty);
+                    step_err = e;
+                    if wtype::err_is_ok(e) {
+                        s.stack.push(continuation_ref(idx, ty));
+                        step_err = install_segment(eng, s, peer.idx, resume_ip, ft.len1, false) { k, id => H(k, id) };
+                    }
+                } else if wtype::err_is_ok(step_err) {
+                    let ty = handler_type(eng, s, first, depth);
+                    let idx, e = capture_segment(s, first, payload, s.frames[first - 1].mod_id, ty);
+                    step_err = e;
+                    if wtype::err_is_ok(e) {
+                        s.stack.push(continuation_ref(idx, ty));
+                        do_branch(s, first - 1, depth);
                     }
                 }
             } else {
-                step_err = wtype::err_trap(wtype::TrapCode.Other, "unsupported continuation resume/switch variant");
+                // resume / resume_throw / resume_throw_ref
+                let cref = s.stack.pop().ref_val;
+                step_err = continuation_ready(s, cref);
+                if wtype::err_is_ok(step_err) {
+                    var n: i64 = 0;
+                    var exn: u32 = 0;
+                    if op == 0xE3 {
+                        n = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func).len1;
+                    } else if op == 0xE4 {
+                        exn = exception_from_stack(eng, s, store_inst_tag(s, inst_id, ins.b));
+                    } else {
+                        let rv = s.stack.pop().ref_val;
+                        if rv.kind == wtype::RefKind.Null {
+                            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null exception reference");
+                        }
+                        exn = rv.idx;
+                    }
+                    if wtype::err_is_ok(step_err) {
+                        step_err = install_segment(eng, s, cref.idx, ip, n, op != 0xE3) { k, id => H(k, id) };
+                        if wtype::err_is_ok(step_err) && op != 0xE3 && !unwind_exception(eng, s, exn) {
+                            return RunOutcome { kind: OutcomeKind.Exception, exn_idx: exn, .. };
+                        }
+                    }
+                }
             }
         } else {
             step_err = wtype::err_trap(wtype::TrapCode.Other, "unimplemented opcode");
