@@ -466,6 +466,19 @@ The [server comparison](../scripts/check_http3.py) checks response bytes and acc
 
 At the drain deadline the listener half-closes the control channel. The interpreter checks for this event every 4,096 interpreter steps (including inside register loops) in request workers. It can unwind a CPU loop and send an HTTP 500 before the listener reaps the worker. After 100 ms the listener forcibly cancels any remaining handler, including one blocked in a host call. This extra interval can extend shutdown. General cooperative cancellation of host waits remains open.
 
+### HTTP/2 protocol checks
+
+[HPACK](../src/http2/hpack.goose) uses independent encoder and decoder tables. The [header validator](../src/http2/headers.goose) checks a complete decoded block so that a stream error can leave the connection's dynamic table intact. The [frame parser](../src/http2/frame.goose) reports partial input, bytes consumed, error scope and the offsets of an unpadded fragment. The [Goose protocol tests](../src/test_http2.goose) in `scripts/test.py` cover the cases in the first ten tests in Rust's `http2_protocol.rs`, including RFC 7541 Appendix C, all 256 octets, size changes, malformed header fields, flow control, continuation order and a 40,000-byte header block split across three frames.
+
+For a separate byte comparison, build the Rust host at `2fe6f48` with its default debug target directory.
+
+```sh
+cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --locked --lib
+python3 -B scripts/check_hpack.py "$RUST"
+```
+
+The test-only driver calls the Rust library to produce 2,048 blocks across repeated table resizes and evictions. The Goose test checks every decoded field, re-encoded byte and table size. These checks cover protocol primitives. The CLI still serves HTTP/1.x. HTTP/2 connection setup, stream scheduling, pooling, TLS and ALPN are outstanding. Numeric error codes and stream scope are checked in selected cases. Diagnostic text parity is unverified.
+
 ## Binding generator
 
 The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. The generator runs entirely in Goose. The emitted Rust code targets the Rust component host API and includes sync and async callbacks, linker registration, typed handles for eligible exports, and dynamic calls. Host conversions cover records, variants, enums, flags, tuples, lists, options, results, resources and async handles. The WIT reader resolves aliases, inline interfaces, resource declarations and dependencies in a package directory.
