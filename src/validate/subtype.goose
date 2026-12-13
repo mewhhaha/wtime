@@ -258,13 +258,39 @@ fn valid_group_value(m: const wdec::Module&, vt: wtype::ValType, end: i64) -> bo
     return (h.kind != wtype::HeapKind.Defined && h.kind != wtype::HeapKind.ExactDefined) || h.idx < end;
 }
 
+// The public validator reports a common diagnostic for proposal gates.
+// Encoding-specific gates have separate diagnostics in the binary reader.
+fn disabled_feature() -> wtype::Error {
+    wtype::err_new(wtype::ErrorKind.DisabledFeature, "instruction feature disabled")
+}
+
+fn validate_value_type(m: const wdec::Module&, features: const wtype::FeatureSet&, vt: wtype::ValType) -> wtype::Error {
+    if vt.kind == wtype::ValKind.V128 && !features.simd128 { return disabled_feature(); }
+    if vt.kind != wtype::ValKind.Ref { return wtype::err_ok(); }
+    if !features.reference_types { return disabled_feature(); }
+    let h = vt.ref_type.heap;
+    if !heap_valid(m, h) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "heap type index out of bounds");
+    }
+    let enabled = match h.kind {
+        Func, Extern => true,
+        Defined => features.function_references || features.gc,
+        ExactDefined => features.custom_descriptors,
+        Exn, NoExn => features.exception_handling,
+        Cont, NoCont => features.stack_switching,
+        _ => features.gc,
+    };
+    if !enabled { return disabled_feature(); }
+    return wtype::err_ok();
+}
+
 fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) -> wtype::Error {
     for i in m.subtypes.len {
         let st = m.subtypes[i];
         let g = m.type_groups[st.group_idx];
         let max_valid_idx = g.start + g.len;
         if (!st.final_ || st.has_super) && !features.gc {
-            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "subtypes require GC");
+            return disabled_feature();
         }
         if st.has_super {
             if (st.supertype as i64) >= i {
@@ -321,7 +347,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
         }
         if st.has_descriptor {
             if !features.custom_descriptors {
-                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled");
+                return disabled_feature();
             }
             if (st.descriptor as i64) >= max_valid_idx {
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor type index out of bounds");
@@ -334,12 +360,12 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor supertype mismatch");
             }
             if !d.has_describes || (d.describes as i64) != i {
-                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor does not describe target type");
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor reciprocity mismatch");
             }
         }
         if st.has_describes {
             if !features.custom_descriptors {
-                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled");
+                return disabled_feature();
             }
             if st.describes >= i { return wtype::err_new(wtype::ErrorKind.Validation, "described type must precede descriptor"); }
             let target = m.subtypes[st.describes];
@@ -353,36 +379,28 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
         match st.comp_kind {
             Func => {
                 if st.len2 > 1 && !features.multi_value {
-                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "multi-value function results disabled");
+                    return disabled_feature();
                 }
                 for p in 0..st.len1 {
                     let vt = m.val_types[st.start1 + p];
                     if !valid_group_value(m, vt, max_valid_idx) {
                         return wtype::err_new(wtype::ErrorKind.Validation, "invalid parameter value type");
                     }
-                    if vt.kind == wtype::ValKind.V128 && !features.simd128 {
-                        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled");
-                    }
-                    if vt.kind == wtype::ValKind.Ref && !features.reference_types {
-                        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled");
-                    }
+                    let err = validate_value_type(m, features, vt);
+                    if !wtype::err_is_ok(err) { return err; }
                 }
                 for r in 0..st.len2 {
                     let vt = m.val_types[st.start2 + r];
                     if !valid_group_value(m, vt, max_valid_idx) {
                         return wtype::err_new(wtype::ErrorKind.Validation, "invalid result value type");
                     }
-                    if vt.kind == wtype::ValKind.V128 && !features.simd128 {
-                        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled");
-                    }
-                    if vt.kind == wtype::ValKind.Ref && !features.reference_types {
-                        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled");
-                    }
+                    let err = validate_value_type(m, features, vt);
+                    if !wtype::err_is_ok(err) { return err; }
                 }
             },
             Struct => {
                 if !features.gc {
-                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC struct types disabled");
+                    return disabled_feature();
                 }
                 for f in 0..st.len1 {
                     let ft = m.fields[st.start1 + f];
@@ -393,7 +411,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
             },
             Array => {
                 if !features.gc {
-                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC array types disabled");
+                    return disabled_feature();
                 }
                 let ft = m.fields[st.start1];
                 if ft.storage.kind == wtype::StorageKind.Val && !valid_group_value(m, ft.storage.val_type, max_valid_idx) {
@@ -402,7 +420,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
             },
             Cont => {
                 if !features.stack_switching {
-                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "stack switching disabled");
+                    return disabled_feature();
                 }
                 if (st.cont_func as i64) >= max_valid_idx || m.subtypes[st.cont_func].comp_kind != wtype::CompositeKind.Func {
                     return wtype::err_new(wtype::ErrorKind.Validation, "continuation must reference function type");

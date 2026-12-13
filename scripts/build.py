@@ -21,6 +21,7 @@ TARGETS = [
     ("wtime-wasi", "src/wtime_wasi.goose"),
     ("wtime-goose", "src/wtime_goose.goose"),
     ("wtime-conformance", "src/wtime_conformance.goose"),
+    ("wtime-probe", "src/wtime_probe.goose"),
     ("wtime-run", "src/wtime_run.goose"),
     ("wtime-bindgen", "src/wtime_bindgen.goose"),
     ("wtime-c-api", "src/wtime_c_api.goose"),
@@ -192,7 +193,8 @@ def main() -> int:
                 "--wasm-max-pages",
                 # goosew partitions the virtual address space across owners.
                 # Store.locals needs room for one million active Value slots.
-                "262144",
+                # The isolated probe runs under a 256 MiB address space cap.
+                "3072" if name == "wtime-probe" else "262144",
                 "--cache-dir",
                 str(cache_dir),
                 args.opt,

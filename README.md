@@ -23,6 +23,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 | **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |
 | **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |
 | **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
+| **`wtime-probe`** | `src/wtime_probe.goose` | Development tool for [isolated validation and execution comparisons](docs/development.md#probe-and-feature-profiles) |
 | **`wtime-run`** | `src/wtime_run.goose` | Component Model binary decoder/validator (`0x0d`), WIT parser, Canonical ABI helpers, and runner |
 | **`wtime-bindgen`** | `src/wtime_bindgen.goose` | WIT-to-Goose and WIT-to-Rust host/guest bindings generator |
 | **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | Exported C99 embedding ABI compiled to `libwtime_c_api.so` |
@@ -33,14 +34,14 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 Every binary is compiled in two stages by `scripts/build.py`:
 
-1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`).
+1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable (`build/<name>.elf` + launcher `build/<name>`) or shared library (`build/libwtime_c_api.so` via `--cdylib`).
 
 ```sh
 # Type-check all Goose targets
 python3 -B scripts/build.py --check-only
 
-# Compile all 8 targets via goosew + previous wtime-aot
+# Compile all eight tools and the development probe via goosew + previous wtime-aot
 python3 -B scripts/build.py --goosew /path/to/goosew --wtime-aot /path/to/prev-wtime-aot
 
 # Run the full end-to-end verification suite

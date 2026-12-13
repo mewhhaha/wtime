@@ -20,7 +20,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | `src/conformance/{sexpr,wat,wast}.goose` | `wconf` | S-expression parser, WAT->Wasm encoder, `.wast` runner with `spectest` host |
 | `src/component/{wit,binary}.goose` | `wcomp` | WIT parser, Component Model binary decoder (`0x0d`), Canonical ABI layout helpers |
 | `src/bindgen/codegen.goose` | `wbind` | WIT-to-Goose and WIT-to-Rust code generator |
-| `src/wtime_*.goose` | (entrypoints) | `wtime-cli`, `wtime-aot`, `wtime-wasi`, `wtime-goose`, `wtime-conformance`, `wtime-run`, `wtime-bindgen`, `wtime-c-api` |
+| `src/wtime_*.goose` | (entrypoints) | `wtime-cli`, `wtime-aot`, `wtime-wasi`, `wtime-goose`, `wtime-conformance`, `wtime-probe`, `wtime-run`, `wtime-bindgen`, `wtime-c-api` |
 
 ---
 
@@ -74,7 +74,24 @@ python3 -B scripts/check_cli.py /path/to/rust/target/release
 
 The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 186 comparisons include metadata on unlinked modules, feature and fuel overrides, errors, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility. The standalone bootstrap lacks the ranged file read import. Goose currently enforces the module byte limit after reading the file, so the oversized input check only establishes the visible diagnostic and exit code.
 
-The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the eight generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
+The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the nine generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
+
+### Probe and feature profiles
+
+The [Goose probe](../src/wtime_probe.goose) implements the development JSON protocol from `wtime-conformance`. Pass a profile and module to validate, then optionally a comma-separated list of zero-argument exports to invoke on one instance. The historical mode names are report labels. Metered invocations use the source interpreter. The probe reserves 3,072 Wasm pages to fit the harness’s 256 MiB process limit. Very large inputs may hit a Goose allocation limit first.
+
+```sh
+build/wtime-probe stable-core tests/fixtures/feature_profiles/typed_call_indirect.wasm run
+python3 -B -m unittest discover -s tools/checks/tests
+probe=/path/to/rust/target/release/wtime-probe
+python3 -B scripts/check_probe.py --oracle "$probe"
+python3 -B tools/checks/differential.py --target build/wtime-probe --output build/differential \
+  --oracle "$probe" --oracle-sha256 "$(sha256sum "$probe" | cut -d' ' -f1)"
+```
+
+[The release replay](../scripts/check_probe.py) verifies the generator and fixture hashes in the Rust report, then checks two ordered arrays of responses against SHA-256 digests recorded from Rust `2fe6f48`. With `--oracle` it also compares each result directly. All 1,000 release inputs matched, including diagnostics and offsets (101 valid, 877 malformed and 22 invalid). All 105 combinations of 35 modules and three profiles matched (62 valid and 43 unsupported as expected). The separate execution comparison matched all 100 vectors and Rust results. Node supported 80 and reported 20 unsupported. The original differential report hashes the target launcher. Record `sha256sum build/wtime-probe.elf` separately to identify the native build.
+
+The [profile harness](../src/test_profiles.goose) ports the 28 cases in Rust’s `feature_profiles.rs`. It checks individual proposal switches, dependencies, syntax-only uses, callback results under five feature configurations and typed indirect calls. CI runs these tests, both response digests and the 100 expected execution vectors without requiring a Rust toolchain.
 
 ### Rust test inventory
 
@@ -85,7 +102,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
 | wtime-conformance | 54 | All locked scripts pass. Reference report generation, instrumentation and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
-| wtime-runtime | 499 | Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
+| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
 | wtime-types | 15 | Public type contracts and diagnostics need separate checks. |
 | wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
 

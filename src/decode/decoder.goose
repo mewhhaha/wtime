@@ -570,10 +570,11 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             let e = decode_memarg(r, ins);
             return ins, e;
         } else if sub == 12 || sub == 13 {
-            let lo, e1 = r_u64le(r);
-            if !wtype::err_is_ok(e1) { return ins, e1; }
-            let hi, e2 = r_u64le(r);
-            if !wtype::err_is_ok(e2) { return ins, e2; }
+            // The immediate is a single operand. A short read points to its start.
+            var imm, err = r_child(r, 16);
+            if !wtype::err_is_ok(err) { return ins, err; }
+            let lo, _ = r_u64le(imm);
+            let hi, _ = r_u64le(imm);
             ins.imm_kind = IMM_BYTES16;
             ins.u64_val = lo;
             ins.u64_val2 = hi;
@@ -990,8 +991,6 @@ fn decode_module_opt(
             }
         } else if id == 13 {
             // Tag section
-            let ef = r_feature(s, s.features.exception_handling, "tags");
-            if !wtype::err_is_ok(ef) { return ef; }
             let n, en = r_count(s);
             if !wtype::err_is_ok(en) { return en; }
             if n > limits.max_tags {
@@ -1128,9 +1127,6 @@ fn decode_module_opt(
             // Code section
             let n, en = r_count(s);
             if !wtype::err_is_ok(en) { return en; }
-            if n != m.functions.len {
-                return r_err(s, "function and code section lengths differ");
-            }
             for _ in 0..n {
                 let body_len_u32, ebl = r_u32(s);
                 if !wtype::err_is_ok(ebl) { return ebl; }
@@ -1192,13 +1188,13 @@ fn decode_module_opt(
     }
 
     if m.functions.len != m.bodies.len {
-        return wtype::err_new(wtype::ErrorKind.Decode, "function and code section lengths differ");
-    }
-    if m.has_data_count && (m.data.len as u32) != m.data_count {
-        return wtype::err_new(wtype::ErrorKind.Decode, "data count and data section lengths differ");
+        return r_err(r, "function/code count mismatch");
     }
     if m.saw_data_count_op && !m.has_data_count {
-        return wtype::err_new(wtype::ErrorKind.Decode, "data count section required");
+        return r_err(r, "data count section required");
+    }
+    if m.has_data_count && (m.data.len as u32) != m.data_count {
+        return r_err(r, "data count mismatch");
     }
     return wtype::err_ok();
 }

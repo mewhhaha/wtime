@@ -56,7 +56,7 @@ fn r_byte(r: Reader&) -> u8, wtype::Error {
 
 fn r_take(r: Reader&, n: i64) -> const u8[:], wtype::Error {
     if n < 0 || n > r_remaining(r) {
-        return r.data[..0], r_err(r, "unexpected end of input");
+        return r.data[..0], r_err(r, "length exceeds input");
     }
     let start = r.pos;
     r.pos += n;
@@ -74,7 +74,7 @@ fn r_child(r: Reader&, n: i64) -> Reader, wtype::Error {
 
 fn r_finish(r: const Reader&) -> wtype::Error {
     if r.pos != r.data.len {
-        return r_err(r, "trailing bytes in section");
+        return r_err(r, "trailing bytes");
     }
     return wtype::err_ok();
 }
@@ -92,9 +92,10 @@ fn r_u32(r: Reader&) -> u32, wtype::Error {
         if !wtype::err_is_ok(e) { return 0, e; }
         let low: u32 = b & 0x7F;
         if shift == 28 {
-            if (b & 0x80) != 0 || low > 0x0F {
-                return 0, r_err(r, "u32 LEB128 overflow");
+            if low > 0x0F {
+                return 0, r_err(r, "unsigned LEB overflow");
             }
+            if (b & 0x80) != 0 { return 0, r_err(r, "unterminated LEB"); }
         }
         result |= low << shift;
         if (b & 0x80) == 0 {
@@ -102,7 +103,7 @@ fn r_u32(r: Reader&) -> u32, wtype::Error {
         }
         shift += 7;
     }
-    return 0, r_err(r, "u32 LEB128 overflow");
+    return 0, r_err(r, "unterminated LEB");
 }
 
 fn r_u64(r: Reader&) -> u64, wtype::Error {
@@ -113,9 +114,10 @@ fn r_u64(r: Reader&) -> u64, wtype::Error {
         if !wtype::err_is_ok(e) { return 0, e; }
         let low: u64 = b & 0x7F;
         if shift == 63 {
-            if (b & 0x80) != 0 || low > 1 {
-                return 0, r_err(r, "u64 LEB128 overflow");
+            if low > 1 {
+                return 0, r_err(r, "unsigned LEB overflow");
             }
+            if (b & 0x80) != 0 { return 0, r_err(r, "unterminated LEB"); }
         }
         result |= low << shift;
         if (b & 0x80) == 0 {
@@ -123,7 +125,7 @@ fn r_u64(r: Reader&) -> u64, wtype::Error {
         }
         shift += 7;
     }
-    return 0, r_err(r, "u64 LEB128 overflow");
+    return 0, r_err(r, "unterminated LEB");
 }
 
 fn r_signed(r: Reader&, bits: u32) -> i64, wtype::Error {
@@ -136,21 +138,19 @@ fn r_signed(r: Reader&, bits: u32) -> i64, wtype::Error {
         b = byte_val;
         let low: u64 = b & 0x7F;
         if shift + 7 >= bits {
-            if (b & 0x80) != 0 {
-                return 0, r_err(r, "signed LEB128 too long");
-            }
             let rem_bits = bits - shift;
             let sign_bit: u8 = (1 as u8) << (rem_bits - 1);
             let mask: u8 = (0x7F as u8) & ~(((1 as u8) << rem_bits) - 1);
             if (b & sign_bit) != 0 {
                 if (b & mask) != mask {
-                    return 0, r_err(r, "signed LEB128 overflow");
+                    return 0, r_err(r, "signed LEB overflow");
                 }
             } else {
                 if (b & mask) != 0 {
-                    return 0, r_err(r, "signed LEB128 overflow");
+                    return 0, r_err(r, "signed LEB overflow");
                 }
             }
+            if (b & 0x80) != 0 { return 0, r_err(r, "unterminated LEB"); }
         }
         if shift < 64 {
             result |= low << shift;

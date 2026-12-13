@@ -41,6 +41,12 @@ jobs:
           --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           --rust-oracle "$HOME/.local/opt/prev-wtime/wtime-cli"
 
+      - name: Check release inputs, profiles and generated execution vectors
+        run: |
+          python3 -B -m unittest discover -s tools/checks/tests
+          python3 -B scripts/check_probe.py
+          python3 -B tools/checks/differential.py --target build/wtime-probe --output build/differential
+
       - name: Compare all locked suites with per-file Rust v0.15.0 counts
         run: |
           for suite in mvp core3 phase3 interactions; do

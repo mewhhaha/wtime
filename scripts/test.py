@@ -29,6 +29,16 @@ def run(cmd: list[str], cwd: Path = ROOT, expect: int | None = 0) -> subprocess.
     return proc
 
 
+def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
+    wasm = tmp / f"{name}.wasm"
+    elf = tmp / f"{name}.elf"
+    run([goosew, f"src/test_{name}.goose", "--target", "wasm-direct", "--wasm-memory64",
+         "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)])
+    run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])
+    elf.chmod(elf.stat().st_mode | stat.S_IXUSR)
+    return elf
+
+
 def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> None:
     ledger = json.loads((ROOT / "docs/architecture/opcodes.json").read_bytes())
     assigned = [row["encoding"] for row in ledger["instructions"]]
@@ -54,18 +64,51 @@ def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> Non
         records.extend(data)
     cases = tmp / "dispatch.bin"
     cases.write_bytes(records)
-    wasm = tmp / "decoder.wasm"
-    elf = tmp / "decoder.elf"
-    run([goosew, "src/test_decoder.goose", "--target", "wasm-direct", "--wasm-memory64",
-         "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)])
-    run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])
-    elf.chmod(elf.stat().st_mode | stat.S_IXUSR)
+    elf = build_test(tmp, "decoder", goosew, bootstrap)
     modules = sorted(build_dir.glob("wtime-*.wasm"))
     result = run([str(elf), "--allow-files", "/", "--", str(cases), *map(str, modules)], expect=None)
     if result.returncode:
         failures = [keys[int(i)] for i in re.findall(r"opcode mismatch (\d+)", result.stdout)]
         raise AssertionError(f"decoder audit failed for {failures}\n{result.stdout}{result.stderr}")
     print(f"  [PASS] decoder ({len(assigned)} assigned, {len(reserved)} reserved, {len(modules)} modules)")
+
+
+def test_probe(build_dir: Path, tmp: Path) -> None:
+    wat = tmp / "probe.wat"
+    wasm = tmp / "probe.wasm"
+    wat.write_text("""(module
+  (memory (export "mem") 1)
+  (global $n (mut i32) (i32.const 0))
+  (func (export "inc") (result i32)
+    global.get $n i32.const 1 i32.add global.set $n global.get $n)
+  (func (export "values") (result i32 i64 f32 f64 v128 funcref externref)
+    i32.const -1 i64.const -1 f32.const -0 f64.const -0
+    v128.const i64x2 -1 -1 ref.func 0 ref.null extern)
+  (func (export "trap") unreachable))""")
+    run([str(build_dir / "wtime-conformance"), "encode", str(wat), "-o", str(wasm)])
+
+    def probe(names: str, mode: str = "decoded") -> dict:
+        return json.loads(run([str(build_dir / "wtime-probe"), "stable-core", str(wasm),
+                               names, "--mode", mode]).stdout)
+
+    values = [
+        ("i32", 2**32 - 1), ("i64", 2**64 - 1), ("f32", 2**31), ("f64", 2**63),
+        ("v128", 2**128 - 1), ("ref", "nonnull"), ("ref", "null"),
+    ]
+    for mode in ("decoded", "compact", "portable", "reference"):
+        assert probe("inc,inc,values", mode) == {
+            "execution_mode": mode, "status": "returned",
+            "results": [
+                {"name": "inc", "values": [{"type": "i32", "bits": "1"}]},
+                {"name": "inc", "values": [{"type": "i32", "bits": "2"}]},
+                {"name": "values", "values": [{"type": k, "bits": str(v)} for k, v in values]},
+            ],
+        }
+    assert probe("trap")["trap"] == "Unreachable"
+    assert probe("inc,missing")["status"] == "link-error"
+    assert probe("mem")["status"] == "host-error"
+    assert probe("inc", "unknown")["message"] == "Host: unknown execution mode"
+    print("  [PASS] wtime-probe (shared state, bits, mode labels and errors)")
 
 
 def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
@@ -320,7 +363,7 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     """)
     result = run([conf, "run", "--profile", "mvp", str(strict)], expect=1)
     assert "total: passed=1 failed=1 unsupported=0 setup=1" in result.stdout, result.stdout
-    assert "mutable exported globals disabled" in result.stderr, result.stderr
+    assert "FAIL line 7: compile module: DisabledFeature: instruction feature disabled" in result.stderr, result.stderr
     historical = tmp / "mvp" / "historical.wast"
     historical.parent.mkdir()
     historical.write_text(strict.read_text() + """
@@ -602,7 +645,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="wtime-goose-test-") as td:
         tmp = Path(td)
-        test_decoder(build_dir, tmp, goosew, build_mod.find_prev_wtime_aot(args.wtime_aot))
+        bootstrap = build_mod.find_prev_wtime_aot(args.wtime_aot)
+        test_decoder(build_dir, tmp, goosew, bootstrap)
+        profiles = build_test(tmp, "profiles", goosew, bootstrap)
+        run([str(profiles), "--allow-files", "/", "--"])
+        print("  [PASS] 28 feature profile cases including host calls and typed indirect calls")
+        test_probe(build_dir, tmp)
         test_wtime_cli(build_dir, tmp, args.rust_oracle)
         test_optimized_execution(build_dir, tmp, args.rust_oracle)
         test_wtime_conformance(build_dir, tmp)
