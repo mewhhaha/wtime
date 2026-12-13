@@ -228,7 +228,7 @@ fn run_wast_invoke(
     if sc.workers[s.scope].frame_count > 0 {
         restore_worker(sc, s);
         s.quantum = 2048;
-        let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => spectest_dispatch(s, hk, hid) };
+        let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => wrt::stack_result(spectest_dispatch(s, hk, hid)) };
         s.quantum = 0;
         return result;
     }

@@ -77,8 +77,8 @@ fn probe_value(out: u8[>..]&, v: wtype::Value) {
 fn probe_module(out: u8[>..]&, profile: const u8[:], path: const u8[:], invoke: bool, names: const u8[:]) {
     var cfg = wtype::config_default();
     if profile == "mvp" { cfg.features = wtype::features_mvp(); }
-    else if profile == "all-phase3-core" { cfg = wtype::config_all_phase3(); }
-    else if profile != "stable-core" { probe_host_error(out, "unknown profile"); return; }
+    else if profile == "stable-core" { cfg.features = wtype::features_stable_core(); }
+    else if profile != "all-phase3-core" { probe_host_error(out, "unknown profile"); return; }
     cfg.limits = wtype::ResourceLimits {
         max_module_bytes: 1048576,
         max_types: 4096,

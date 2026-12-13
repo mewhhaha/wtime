@@ -194,10 +194,8 @@ struct Config {
 }
 
 fn config_default() -> Config {
-    Config {
-        features: features_stable_core(),
-        limits: limits_default(),
-    }
+    // Rust v0.15 derives Config::default from FeatureSet::default.
+    config_all_phase3()
 }
 
 fn config_all_phase3() -> Config {

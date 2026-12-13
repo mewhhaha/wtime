@@ -392,6 +392,9 @@ struct ExnRec {
 
 struct ContRec {
     synthetic: bool = false,
+    param_owner: i64 = -1,
+    param_start: i64 = 0,
+    param_len: i64 = 0,
     canonical: u32 = 0,
     gc_slot: u32 = 0,
     gen: u64 = 1,
@@ -440,6 +443,22 @@ struct LabelFrame {
     open_ip: i64 = -1,        // block signature and try_table handlers
 }
 
+// Host handles keep identical numeric slots in different stores distinct.
+// The guest interpreter uses the local address after checking the handle.
+struct HostHandle {
+    store: u64 = 0,
+    kind: wtype::ExternalKind = wtype::ExternalKind.Func,
+    addr: u32 = 0,
+}
+
+fn handle(s: const Store&, kind: wtype::ExternalKind, addr: u32) -> HostHandle {
+    HostHandle { store: s.store_id, kind: kind, addr: addr }
+}
+
+fn handle_valid(s: const Store&, h: HostHandle, kind: wtype::ExternalKind, len: i64) -> bool {
+    h.store == s.store_id && h.kind == kind && h.addr < len
+}
+
 enum OutcomeKind {
     Returned,
     Exception,
@@ -452,17 +471,14 @@ struct RunOutcome {
     kind: OutcomeKind = OutcomeKind.Returned,
     results_start: i64 = 0,
     results_len: i64 = 0,
-    exn_idx: u32 = 0,
-    suspend_tag: u32 = 0,
-    suspend_cont: u32 = 0,
+    exception: wtype::RefVal = wtype::RefVal {},
+    tag: HostHandle = HostHandle {},
     continuation: wtype::RefVal = wtype::RefVal {},
     err: wtype::Error = wtype::Error {},
 }
 
 let MEM_CHUNK_SHIFT: u32 = 16;
 let MEM_CHUNK_SIZE: i64 = 65536;
-
-var next_store_id: u64 = 1;
 
 root struct Store {
     store_id: u64 = 0,
@@ -571,8 +587,8 @@ root struct Store {
 }
 
 fn store_init(s: Store&, eng: const Engine&) {
-    s.store_id = next_store_id;
-    next_store_id += 1;
+    s.store_id = next_runtime_id;
+    next_runtime_id += 1;
     s.engine_id = eng.engine_id;
     s.features = eng.config.features;
     s.limits = eng.config.limits;
@@ -1138,7 +1154,6 @@ fn store_inst_data(s: const Store&, inst_id: i64, idx: u32) -> u32 {
 fn store_inst_elem(s: const Store&, inst_id: i64, idx: u32) -> u32 {
     s.inst_u32s[s.instances[inst_id].elems_start + (idx as i64)]
 }
-
 
 fn store_func_ref(s: const Store&, addr: u32) -> wtype::RefVal {
     var r = wtype::ref_func(addr);

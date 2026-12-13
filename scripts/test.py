@@ -666,7 +666,10 @@ def main() -> int:
         run([str(gc), "--allow-files", "/", "--", str(wasm)])
         print("  [PASS] GC, exception cycles, host roots and forced T163 collection")
         continuations = build_test(tmp, "continuations", goosew, bootstrap)
-        run([str(continuations), "--allow-files", "/", "--"])
+        boundary = tmp / "boundary.wasm"
+        run([str(build_dir / "wtime-conformance"), "encode",
+             str(ROOT / "tests/fixtures/continuations/boundary.wat"), "-o", str(boundary)])
+        run([str(continuations), "--allow-files", "/", "--", str(boundary)])
         print("  [PASS] continuation fixtures, suspension, fuel, cancellation and collection")
         test_decoder(build_dir, tmp, goosew, bootstrap)
         profiles = build_test(tmp, "profiles", goosew, bootstrap)

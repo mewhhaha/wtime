@@ -385,7 +385,13 @@ fn append_decimal(out: u8[>..]&, text: const u8[:]) {
     }
 }
 
-fn format_value(out: u8[>..]&, v: Value) {
+// Guest arenas reserve generation zero. Rust's display starts at zero.
+fn format_handle(out: u8[>..]&, owner: u64, idx: u32, gen: u64, gc: bool = false) {
+    format(out, if gc { "GcRef" } else { "Handle" }, " { store: ", owner, ", index: ", idx,
+        ", generation: ", if gen == 0 { 0 } else { gen - 1 }, " }");
+}
+
+fn format_value(out: u8[>..]&, v: Value, debug: bool = false) {
     match v.kind {
         I32 => {
             format(out, "I32(", val_as_i32(v), ")");
@@ -395,6 +401,7 @@ fn format_value(out: u8[>..]&, v: Value) {
         },
         F32 => {
             let bits = val_as_f32_bits(v);
+            if debug { format(out, "F32(", bits, ")"); return; }
             let f = binary::f32_of_bits(bits);
             var text: u8[>..] = [];
             format(text, f);
@@ -407,6 +414,7 @@ fn format_value(out: u8[>..]&, v: Value) {
         },
         F64 => {
             let bits = val_as_f64_bits(v);
+            if debug { format(out, "F64(", bits, ")"); return; }
             let f = binary::f64_of_bits(bits);
             var text: u8[>..] = [];
             format(text, f);
@@ -427,23 +435,40 @@ fn format_value(out: u8[>..]&, v: Value) {
             out.append("]))");
         },
         Ref => {
-            match v.ref_val.kind {
+            let r = v.ref_val;
+            match r.kind {
                 Null => {
                     let heap = v.ref_val.heap;
                     var name: u8[>..] = [];
                     format(name, heap.kind);
                     out.append("Ref(Null(");
                     out.append(name[find(name, ".") + 1..]);
-                    if heap.kind == HeapKind.Defined || heap.kind == HeapKind.ExactDefined { format(out, "(", heap.idx, ")"); }
+                    if heap.kind == HeapKind.Defined || heap.kind == HeapKind.ExactDefined { format(out, "(TypeIdx(", heap.idx, "))"); }
                     out.append("))");
                 },
-                Func => { format(out, "Ref(Func(", v.ref_val.idx, "))"); },
-                Extern => { format(out, "Ref(Extern(", v.ref_val.idx, "))"); },
-                I31 => { format(out, "Ref(I31(", v.ref_val.idx, "))"); },
-                Struct => { format(out, "Ref(Struct(", v.ref_val.idx, "))"); },
-                Array => { format(out, "Ref(Array(", v.ref_val.idx, "))"); },
-                Exn => { format(out, "Ref(Exn(", v.ref_val.idx, "))"); },
-                Cont => { format(out, "Ref(Cont(", v.ref_val.idx, "))"); },
+                Func => {
+                    out.append("Ref(Func(Func(");
+                    format_handle(out, r.owner, r.idx, r.gen);
+                    out.append(")))");
+                },
+                Extern => {
+                    out.append(if r.external { "Ref(Extern(ExternRef(" } else { "Ref(InternalExtern(ExternRef(" });
+                    format_handle(out, r.owner, r.idx, r.gen);
+                    out.append(")))");
+                },
+                I31 => {
+                    format(out, if r.external { "Ref(ExternI31(" } else { "Ref(I31(" }, ((r.idx << 1) as! i32) >> 1, "))");
+                },
+                Struct, Array, Cont => {
+                    out.append(if r.external { "Ref(ExternGc(" } else { "Ref(Gc(" });
+                    format_handle(out, r.owner, r.idx, r.gen, true);
+                    out.append("))");
+                },
+                Exn => {
+                    out.append("Ref(Exn(ExceptionRef(");
+                    format_handle(out, r.owner, r.idx, r.gen);
+                    out.append(")))");
+                },
             }
         },
     }

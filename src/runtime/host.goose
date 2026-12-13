@@ -7,22 +7,6 @@ import runtime.store;
 import runtime.exec;
 import runtime.gc;
 
-// Host handles keep identical numeric slots in different stores distinct.
-// The guest interpreter uses the local address after checking the handle.
-struct HostHandle {
-    store: u64 = 0,
-    kind: wtype::ExternalKind = wtype::ExternalKind.Func,
-    addr: u32 = 0,
-}
-
-fn handle(s: const Store&, kind: wtype::ExternalKind, addr: u32) -> HostHandle {
-    HostHandle { store: s.store_id, kind: kind, addr: addr }
-}
-
-fn handle_valid(s: const Store&, h: HostHandle, kind: wtype::ExternalKind, len: i64) -> bool {
-    h.store == s.store_id && h.kind == kind && h.addr < len
-}
-
 // Host-created resources have no module type context. Guest definitions
 // instead use the validated module types and initializers during linking.
 fn store_create_memory(s: Store&, ty: wtype::MemoryType) -> HostHandle, wtype::Error {

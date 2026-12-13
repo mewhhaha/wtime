@@ -34,6 +34,31 @@ def cases(oracle, tmp):
         ["run", module, "un"], ["run", module, "v"], ["run", module, "n"], ["exports", module],
         ["run", module, "i32", "ref:0"],
     ]
+    # The default and explicit stable-core differ in the Rust executable.
+    suspended = ROOT / "tests/fixtures/continuations/unhandled.wasm"
+    for profile in ([], ["--profile", "stable-core"], ["--profile", "all-phase3-core"]):
+        yield [*profile, "check", suspended]
+        yield [*profile, "run", suspended, "run"]
+    for name in ("generator", "nested", "throw", "switch"):
+        yield ["run", ROOT / "tests/fixtures/continuations" / f"{name}.wasm", "run"]
+    boundary = tmp / "boundary.wasm"
+    encode(oracle, boundary, (ROOT / "tests/fixtures/continuations/boundary.wat").read_text())
+    yield ["run", boundary, "new"]
+    outcomes = tmp / "outcomes.wasm"
+    encode(oracle, outcomes, """(module
+      (type $s (struct))
+      (tag $a)
+      (tag $b (param i32 i64 f32 f64 v128 funcref))
+      (func (export "ex") (throw $a))
+      (func (export "sus") (suspend $b (i32.const -1) (i64.const -1) (f32.const 1.5)
+            (f64.const -0) (v128.const i64x2 33 4) (ref.null func)))
+      (func (export "ref") (result funcref) (ref.func 0))
+      (func (export "i31") (result i31ref) (ref.i31 (i32.const -1)))
+      (func (export "gc") (result (ref $s) (ref null $s)) (struct.new $s) (ref.null $s))
+      (func (export "caught") (result exnref) (block $b (result exnref)
+        (try_table (catch_all_ref $b) (throw $a)) unreachable)))""")
+    for name in ("ex", "sus", "ref", "i31", "gc", "caught"):
+        yield ["run", outcomes, name]
     # Original cli_smoke.py fixtures and the invalid-header path.
     for stem in ("add", "trap", "import"):
         fixture = tmp / f"{stem}.wasm"

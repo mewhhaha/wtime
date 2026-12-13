@@ -6,9 +6,9 @@ import types.features;
 import types.types;
 import decode.module;
 
-// Each engine has a separate identity space. The native bootstrap runs
+// Engine and Store identities share one sequence, as in the Rust runtime. The native bootstrap runs
 // this code on one host thread.
-var next_engine_id: u64 = 1;
+var next_runtime_id: u64 = 1;
 
 struct CanonicalTypeId {
     engine: u64,
@@ -110,8 +110,8 @@ fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
     let ef = wtype::features_validate(cfg.features);
     if !wtype::err_is_ok(ef) { return ef; }
     if eng.engine_id == 0 {
-        eng.engine_id = next_engine_id;
-        next_engine_id += 1;
+        eng.engine_id = next_runtime_id;
+        next_runtime_id += 1;
     }
     eng.config = cfg;
     return wtype::err_ok();

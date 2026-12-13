@@ -367,9 +367,9 @@ fn do_branch(s: Store&, frame_idx: i64, depth: i64) {
 
 // ---- Exception propagation ----
 
-fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
+fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32, start_frames: i64) -> bool {
     let exn = s.exns[exn_idx];
-    while s.frames.len > 0 {
+    while s.frames.len > start_frames {
         let fi = s.frames.len - 1;
         let f = s.frames[fi];
         var li = s.labels.len - 1;
@@ -590,6 +590,9 @@ fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: Tag
     let idx, e = capture_segment(s, first, payload, outer.mod_id, 0);
     if !wtype::err_is_ok(e) { return 0, e; }
     s.conts[idx].synthetic = true;
+    s.conts[idx].param_owner = tag.mod_id;
+    s.conts[idx].param_start = params.start2;
+    s.conts[idx].param_len = n;
     s.conts[idx].canonical = id;
     return idx, e;
 }
@@ -615,20 +618,121 @@ fn check_host_values(eng: const Engine&, s: const Store&, mod_id: i64, base: i64
     return wtype::err_ok();
 }
 
-fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64) -> wtype::Error {
+// Adapt callbacks that already put their results on the operand stack.
+fn stack_result(err: wtype::Error) -> RunOutcome {
+    RunOutcome { kind: if wtype::err_is_ok(err) { OutcomeKind.Returned } else { OutcomeKind.Error },
+        results_start: -1, err: err, .. }
+}
+
+fn host_error(message: const u8[:]) -> RunOutcome {
+    stack_result(wtype::err_new(wtype::ErrorKind.Host, message))
+}
+
+fn signature_value(eng: const Engine&, s: const Store&, owner: i64, pos: i64) -> wtype::ValType {
+    if owner < 0 { return s.host_val_types[pos]; }
+    return eng.pool.val_types[pos];
+}
+
+fn same_value_type(eng: const Engine&, a: wtype::ValType, ma: i64, b: wtype::ValType, mb: i64) -> bool {
+    if a.kind != b.kind { return false; }
+    if a.kind != wtype::ValKind.Ref { return true; }
+    let h = a.ref_type.heap;
+    if a.ref_type.nullable != b.ref_type.nullable || h.kind != b.ref_type.heap.kind { return false; }
+    if h.kind == wtype::HeapKind.Defined || h.kind == wtype::HeapKind.ExactDefined {
+        return ma >= 0 && mb >= 0 && canonical_id(eng, ma, h.idx) == canonical_id(eng, mb, b.ref_type.heap.idx);
+    }
+    return a.ref_type == b.ref_type;
+}
+
+// Continuation signatures must agree exactly, even when the function
+// and tag use different module-local numbers for the same concrete type.
+fn suspension_matches(eng: const Engine&, s: const Store&, c: ContRec, tg: TagInst, fi: FuncInst) -> bool {
+    let tag = tag_signature(eng, tg);
+    var param_owner = c.mod_id;
+    var ft = wtype::SubTypeRec {};
+    if c.synthetic {
+        ft = eng_subtype(eng, c.mod_id, s.funcs[c.func_addr].type_idx);
+        param_owner = c.param_owner;
+        ft.start1 = c.param_start;
+        ft.len1 = c.param_len;
+    } else {
+        ft = eng_subtype(eng, c.mod_id, eng_subtype(eng, c.mod_id, c.type_idx).cont_func);
+    }
+    if ft.len1 != tag.len2 || ft.len2 != fi.host_results_len { return false; }
+    for i in ft.len1 {
+        let a = signature_value(eng, s, param_owner, ft.start1 + i);
+        let b = signature_value(eng, s, tg.mod_id, tag.start2 + i);
+        if !same_value_type(eng, a, param_owner, b, tg.mod_id) { return false; }
+    }
+    for i in ft.len2 {
+        let a = eng.pool.val_types[ft.start2 + i];
+        let b = s.host_val_types[fi.host_results_start + i];
+        if !same_value_type(eng, a, c.mod_id, b, fi.mod_id) { return false; }
+    }
+    return true;
+}
+
+fn forward_suspension(eng: const Engine&, s: Store&, fi: FuncInst, out: RunOutcome) -> RunOutcome {
+    if !handle_valid(s, out.tag, wtype::ExternalKind.Tag, s.tags.len) { return host_error("foreign or stale handle"); }
+    if continuation_ready(s, out.continuation).kind != wtype::ErrorKind.None {
+        return host_error("host suspension requires a live ready continuation");
+    }
+    let tg = s.tags[out.tag.addr];
+    let ty = tag_signature(eng, tg);
+    if out.results_len != ty.len1 || out.results_start < 0 || out.results_start > s.last_results.len - ty.len1 {
+        return host_error("suspension payload count");
+    }
+    for i in ty.len1 {
+        let expected = signature_value(eng, s, tg.mod_id, ty.start1 + i);
+        if !value_matches(eng, s, tg.mod_id, s.last_results[out.results_start + i], expected) {
+            return host_error("suspension payload type");
+        }
+    }
+    if !suspension_matches(eng, s, s.conts[out.continuation.idx], tg, fi) {
+        return host_error("suspension continuation signature");
+    }
+    for i in ty.len1 { publish_value(s, s.last_results[out.results_start + i]); }
+    publish_value(s, wtype::val_ref(out.continuation));
+    return out;
+}
+
+fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_suspend: bool) -> RunOutcome {
     let inputs = check_host_values(eng, s, fi.mod_id, base, fi.host_params_start, fi.host_params_len);
-    if !wtype::err_is_ok(inputs) { return inputs; }
+    if !wtype::err_is_ok(inputs) { return stack_result(inputs); }
     let saved = s.active_roots.len;
     for j in base..s.stack.len {
         if s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
     }
-    let err = H(fi.host_kind, fi.host_id);
+    let out = H(fi.host_kind, fi.host_id);
     s.active_roots.resize(saved, wtype::Value {});
-    if !wtype::err_is_ok(err) { return err; }
-    return check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len);
+    if out.kind == OutcomeKind.Returned && out.results_start == -1 {
+        return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len));
+    }
+    s.stack.resize(base, wtype::Value {});
+    if out.kind == OutcomeKind.Suspended {
+        if !allow_suspend { return host_error("host suspension cannot cross an active guest call"); }
+        return forward_suspension(eng, s, fi, out);
+    }
+    if out.kind == OutcomeKind.Exception {
+        if !exception_valid(s, out.exception) { return host_error("foreign or stale handle"); }
+        return out;
+    }
+    if out.kind == OutcomeKind.Error && !wtype::err_is_ok(out.err) { return out; }
+    if out.kind != OutcomeKind.Returned || out.results_start < 0 || out.results_len != fi.host_results_len
+        || out.results_start > s.last_results.len - out.results_len {
+        return host_error("invalid host outcome");
+    }
+    for i in out.results_len { s.stack.push(s.last_results[out.results_start + i]); }
+    return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len));
 }
 
-fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i64, throwing: bool) -> wtype::Error {
+fn publish_exception(s: Store&, idx: u32) -> RunOutcome {
+    let value = exception_value(s, idx);
+    publish_value(s, value);
+    return RunOutcome { kind: OutcomeKind.Exception, exception: value.ref_val, .. };
+}
+
+fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i64, throwing: bool, event: RunOutcome&) -> wtype::Error {
     let c = s.conts[idx];
     if throwing && !c.suspended {
         s.conts[idx].used = true;
@@ -657,7 +761,8 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
         let fi = s.funcs[c.func_addr];
         if fi.is_host {
             s.conts[idx].used = true;
-            return call_host(eng, s, fi, base) { k, id => H(k, id) };
+            event = call_host(eng, s, fi, base, true) { k, id => H(k, id) };
+            return event.err;
         }
         let e = push_guest_frame(eng, s, c.func_addr, base);
         if !wtype::err_is_ok(e) { return e; }
@@ -687,7 +792,11 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
 
 // ---- Main execution loop ----
 
-fn invoke_func_with_host<H>(
+fn invoke_func_with_host<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
+    invoke_func_with_outcome(eng, s, func_addr, args) { k, id => stack_result(H(k, id)) }
+}
+
+fn invoke_func_with_outcome<H>(
     eng: Engine&,
     s: Store&,
     func_addr: u32,
@@ -724,10 +833,11 @@ fn invoke_func_with_host<H>(
     for a in args { s.stack.push(a); }
 
     if fi0.is_host {
-        let he = call_host(eng, s, fi0, start_stack) { k, id => H(k, id) };
-        if !wtype::err_is_ok(he) {
+        let out = call_host(eng, s, fi0, start_stack, true) { k, id => H(k, id) };
+        if out.kind != OutcomeKind.Returned {
             s.stack.resize(start_stack, wtype::Value {});
-            return RunOutcome { kind: OutcomeKind.Error, err: he, .. };
+            if out.kind == OutcomeKind.Exception { return publish_exception(s, out.exception.idx); }
+            return out;
         }
         let rstart = s.last_results.len;
         let rlen = s.stack.len - start_stack;
@@ -748,6 +858,7 @@ fn invoke_func_with_host<H>(
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
+    var event = RunOutcome {};
     var remaining = s.quantum;
     while s.frames.len > start_frames {
         if s.quantum > 0 {
@@ -904,18 +1015,16 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let tag_addr = store_inst_tag(s, inst_id, ins.a);
             let exn_idx, err = exception_from_stack(eng, s, tag_addr);
             step_err = err;
-            if wtype::err_is_ok(err) && !unwind_exception(eng, s, exn_idx) {
-                publish_value(s, exception_value(s, exn_idx));
-                return RunOutcome { kind: OutcomeKind.Exception, exn_idx: exn_idx, .. };
+            if wtype::err_is_ok(err) && !unwind_exception(eng, s, exn_idx, start_frames) {
+                return publish_exception(s, exn_idx);
             }
         } else if op == 0x0A {
             // throw_ref
             let rv = s.stack.pop().ref_val;
             if rv.kind == wtype::RefKind.Null {
                 step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null exception reference");
-            } else if !unwind_exception(eng, s, rv.idx) {
-                publish_value(s, exception_value(s, rv.idx));
-                return RunOutcome { kind: OutcomeKind.Exception, exn_idx: rv.idx, .. };
+            } else if !unwind_exception(eng, s, rv.idx, start_frames) {
+                return publish_exception(s, rv.idx);
             }
         } else if op == 0x10 || op == 0x12 || op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15 {
             // call / return_call / call_indirect / return_call_indirect / call_ref / return_call_ref
@@ -970,7 +1079,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     s.locals.resize(cur.locals_base, wtype::Value {});
                     s.labels.resize(cur.labels_base, LabelFrame {});
                     if cfi.is_host {
-                        step_err = call_host(eng, s, cfi, cur.stack_base) { k, id => H(k, id) };
+                        event = call_host(eng, s, cfi, cur.stack_base, false) { k, id => H(k, id) };
+                        step_err = event.err;
                     } else {
                         step_err = push_guest_frame(eng, s, callee_addr, cur.stack_base);
                         if cur.is_cont_root && wtype::err_is_ok(step_err) {
@@ -978,7 +1088,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         }
                     }
                 } else if cfi.is_host {
-                    step_err = call_host(eng, s, cfi, arg_start) { k, id => H(k, id) };
+                    event = call_host(eng, s, cfi, arg_start, false) { k, id => H(k, id) };
+                    step_err = event.err;
                 } else {
                     step_err = push_guest_frame(eng, s, callee_addr, arg_start);
                 }
@@ -2191,7 +2302,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         for k in start_stack..s.stack.len { publish_value(s, s.stack[k]); s.last_results.push(s.stack[k]); }
                         s.stack.resize(start_stack, wtype::Value {});
                         return RunOutcome { kind: OutcomeKind.Suspended, results_start: start, results_len: payload,
-                            suspend_tag: tag, suspend_cont: idx, continuation: token.ref_val, .. };
+                            tag: handle(s, wtype::ExternalKind.Tag, tag), continuation: token.ref_val, .. };
                     }
                 } else if wtype::err_is_ok(step_err) && switching {
                     let peer = s.stack.pop().ref_val;
@@ -2202,7 +2313,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     step_err = e;
                     if wtype::err_is_ok(e) {
                         s.stack.push(continuation_ref(s, idx, ty));
-                        step_err = install_segment(eng, s, peer.idx, resume_ip, ft.len1, false) { k, id => H(k, id) };
+                        step_err = install_segment(eng, s, peer.idx, resume_ip, ft.len1, false, event) { k, id => H(k, id) };
                     }
                 } else if wtype::err_is_ok(step_err) {
                     let ty = handler_type(eng, s, first, depth);
@@ -2234,10 +2345,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         exn = rv.idx;
                     }
                     if wtype::err_is_ok(step_err) {
-                        step_err = install_segment(eng, s, cref.idx, ip, n, op != 0xE3) { k, id => H(k, id) };
-                        if wtype::err_is_ok(step_err) && op != 0xE3 && !unwind_exception(eng, s, exn) {
-                            publish_value(s, exception_value(s, exn));
-                            return RunOutcome { kind: OutcomeKind.Exception, exn_idx: exn, .. };
+                        step_err = install_segment(eng, s, cref.idx, ip, n, op != 0xE3, event) { k, id => H(k, id) };
+                        if wtype::err_is_ok(step_err) && op != 0xE3 && !unwind_exception(eng, s, exn, start_frames) {
+                            return publish_exception(s, exn);
                         }
                     }
                 }
@@ -2246,6 +2356,18 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             step_err = wtype::err_trap(wtype::TrapCode.Other, "unimplemented opcode");
         }
 
+        if event.kind == OutcomeKind.Exception {
+            if !unwind_exception(eng, s, event.exception.idx, start_frames) { return publish_exception(s, event.exception.idx); }
+            event.kind = OutcomeKind.Returned;
+        } else if event.kind == OutcomeKind.Suspended {
+            // A continuation that starts in a host function can return a
+            // suspension directly, without capturing its guest resumer.
+            s.frames.resize(start_frames, CallFrame {});
+            s.locals.resize(start_locals, wtype::Value {});
+            s.labels.resize(start_labels, LabelFrame {});
+            s.stack.resize(start_stack, wtype::Value {});
+            return event;
+        }
         if !wtype::err_is_ok(step_err) {
             if step_err.kind == wtype::ErrorKind.Trap {
                 var depth = s.frames.len;

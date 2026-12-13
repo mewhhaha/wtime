@@ -93,6 +93,16 @@ fn fail_invocation(eng: const wrt::Engine&, store: const wrt::Store&, e: wtype::
     fail_cli(wtype::cli_exit_code(e.kind), msg);
 }
 
+fn print_result(out: u8[>..]&, s: const wrt::Store&, v: wtype::Value, debug: bool) {
+    var val = v;
+    if v.kind == wtype::ValKind.Ref && v.ref_val.kind == wtype::RefKind.Cont {
+        // The Rust CLI prints continuations as their underlying GC handles.
+        val.ref_val.idx = s.conts[v.ref_val.idx].gc_slot;
+        val.ref_val.gen = s.gc_objs[val.ref_val.idx].gen;
+    }
+    wtype::format_value(out, val, debug);
+}
+
 fn main() {
     let argv = args();
     if argv.len <= 1 {
@@ -324,7 +334,7 @@ fn main() {
         Returned => {
             var out: u8[>..] = [];
             for i in outcome.results_start..outcome.results_start + outcome.results_len {
-                wtype::format_value(out, store.last_results[i]);
+                print_result(out, store, store.last_results[i], false);
                 out.push('\n');
             }
             write_stdout(out);
@@ -332,13 +342,22 @@ fn main() {
         },
         Exception => {
             var msg: u8[>..] = [];
-            format(msg, "uncaught guest exception: exn[", outcome.exn_idx, "]");
+            msg.append("uncaught guest exception: ExceptionRef(");
+            wtype::format_handle(msg, outcome.exception.owner, outcome.exception.idx, outcome.exception.gen);
+            msg.push(')');
             fail_cli(4, msg);
         },
         Paused => { fail_cli(4, "unexpected worker pause outside the scheduler"); },
         Suspended => {
             var msg: u8[>..] = [];
-            format(msg, "guest suspended at tag[", outcome.suspend_tag, "]");
+            msg.append("guest suspended at Tag(");
+            wtype::format_handle(msg, outcome.tag.store, outcome.tag.addr, 0);
+            msg.append(") with [");
+            for i in outcome.results_len {
+                if i > 0 { msg.append(", "); }
+                print_result(msg, store, store.last_results[outcome.results_start + i], true);
+            }
+            msg.push(']');
             fail_cli(4, msg);
         },
         Error => {

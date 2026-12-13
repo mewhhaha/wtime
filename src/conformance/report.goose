@@ -18,7 +18,7 @@ fn report_fatal(msg: const u8[:]) {
 fn suite_config(profile: const u8[:]) -> wtype::Config {
     var cfg = wtype::config_all_phase3();
     if profile == "mvp" { cfg.features = wtype::features_mvp(); }
-    else if profile == "stable-core" { cfg = wtype::config_default(); }
+    else if profile == "stable-core" { cfg.features = wtype::features_stable_core(); }
     else if profile != "all-phase3-core" { report_fatal("unknown profile"); }
     cfg.limits.has_fuel = true;
     cfg.limits.fuel = 10000000;
