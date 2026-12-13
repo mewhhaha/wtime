@@ -2,6 +2,24 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.15.0] - 2026-12-13
+
+### Faster default x64 Store compilation
+
+- The default `OptLevel::Speed` now compiles eligible uncached x64 Store
+  modules one function at a time. `ShortRun` and `FastCompile` are deprecated.
+  Remove those settings or use `Speed`. Both configuration setters accept
+  the old names and the engine reports `Speed`.
+- In [local measurements](docs/benchmarks.md#default-speed-for-x64-store-modules),
+  compile and load time fell by 27% on Goose and 32% on Gdev compared
+  with the previous whole-module optimizer. Serialized images shrank by
+  4% and 10%. Guest execution times were within measurement noise.
+- Cached builds retain whole-module optimization. Turning caching on or
+  off can change serialized bytes. Gdev peak compilation memory increased
+  by about 19 MiB.
+- Loop optimization no longer depends on the order of Store exports.
+  The compiler CLI, other architectures and cdylib ABI 8 are unchanged.
+
 ## [0.14.0] - 2026-12-12
 
 ### Faster compilation for short-lived x64 Store modules
