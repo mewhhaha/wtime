@@ -25,6 +25,7 @@ import component.error;
 import component.wit;
 import component.binary;
 import component.compile;
+import component.compose;
 
 fn main() {
     let argv = args();
@@ -33,7 +34,7 @@ fn main() {
         exit(0);
     }
     let cmd = argv[1];
-    if cmd == "compile" { compile_command(argv); return; }
+    if cmd == "compile" || cmd == "compose" { compile_command(argv); return; }
     if cmd == "check" || cmd == "inspect" {
         if argv.len < 3 {
             write_stderr("wtime-run: missing file path\n");
@@ -117,18 +118,23 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if cmd == "--max-threads" || starts_with(cmd,"--max-threads=") || cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if plug_option(cmd) || cmd == "--max-threads" || starts_with(cmd,"--max-threads=") ||
+        cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) ||
+        cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "--env" ||
+        starts_with(cmd,"--env=") || (cmd.len > 0 && cmd[0] != '-') {
         let serve = cmd == "serve";
         var trusted = false;
         var spectre = false;
         var threads = wwasi::ThreadGroup {};
         var explicit_limit = false;
+        var plugs: Plug[>..] = [];
         var options = wwasi::HttpServerConfig {};
         var address: u8[..520] = "127.0.0.1:8080";
         var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
         while path < argv.len {
+            if plug_option(argv[path]) { parse_plug(argv,path,plugs); continue; }
             if argv[path] == "--spectre" { spectre = true; path += 1; continue; }
             if argv[path] == "--allow-precompiled" { trusted = true; path += 1; continue; }
             if !serve && (argv[path] == "--max-threads" || starts_with(argv[path],"--max-threads=")) {
@@ -218,12 +224,22 @@ fn main() {
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
         var kind = waot::detect_precompiled_kind(raw);
         if kind != waot::PrecompiledKind.None {
+            if plugs.len > 0 {
+                write_stderr("wtime-run: --plug cannot be combined with a precompiled \x60.cwasm\x60 artifact; pass \x60--plug\x60 to \x60wtime-run compile\x60 or \x60wtime-run compose\x60 first\n");
+                exit(1);
+            }
             check_trust(argv[path],kind,serve,trusted);
         } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
             write_stderr("wtime-run: \x60");
             write_stderr(argv[path]);
             write_stderr("\x60 is not a recognized Core WebAssembly module, Component Model binary, or precompiled \x60.cwasm\x60 artifact\n");
             exit(1);
+        }
+        if plugs.len > 0 {
+            var err: u8[>..] = [];
+            if !compose_input(argv,argv[path],plugs,raw,err) {
+                write_stderr("wtime-run: "); write_stderr(err); write_stderr("\n"); exit(1);
+            }
         }
         if spectre && kind == waot::PrecompiledKind.None {
             // Only execute the image compiled here from validated Wasm.
@@ -404,10 +420,12 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--plug [IMPORT=]PATH] [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--plug [IMPORT=]PATH] [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compose [--plug [IMPORT=]PATH] SOCKET.wasm -o OUTPUT.wasm\n       wtime-run compile [--plug [IMPORT=]PATH] [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
 
 fn compile_command(argv: u8[:][:]) {
+    let compose = argv[1] == "compose";
+    var plugs: Plug[>..] = [];
     var input: i64 = -1;
     var output: i64 = -1;
     var skip: i64 = 0;
@@ -418,9 +436,10 @@ fn compile_command(argv: u8[:][:]) {
         let arg = argv[i];
         if arg == "--help" || arg == "-h" { write_stdout(usage()); return; }
         if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
-        if arg == "--spectre" { profile.spectre = true; }
-        else if arg == "--fuel" { profile.fuel = true; }
-        else if starts_with(arg,"--fuel=") {
+        if plug_option(arg) { parse_plug(argv,i,plugs); continue; }
+        if !compose && arg == "--spectre" { profile.spectre = true; }
+        else if !compose && arg == "--fuel" { profile.fuel = true; }
+        else if !compose && starts_with(arg,"--fuel=") {
             let _, valid = parse_uint(arg[7..]);
             if arg.len == 7 { msg.append("empty value for --fuel"); break; }
             if !valid { format(msg,"invalid integer \x60",arg[7..],"\x60 for --fuel"); break; }
@@ -438,13 +457,13 @@ fn compile_command(argv: u8[:][:]) {
             output = i;
             skip = if arg[1] == 'o' { 3 } else { 9 };
             if skip == arg.len { format(msg,"empty value for ",arg[..skip-1]); break; }
-        } else if starts_with(arg,"-") { format(msg,"unknown compile option \x60",arg,"\x60"); break; }
-        else if input >= 0 { format(msg,"unexpected extra argument \x60",arg,"\x60 for compile"); break; }
+        } else if starts_with(arg,"-") { format(msg,"unknown ",argv[1]," option \x60",arg,"\x60"); break; }
+        else if input >= 0 { format(msg,"unexpected extra argument \x60",arg,"\x60 for ",argv[1]); break; }
         else { input = i; }
         i += 1;
     }
-    if msg.len == 0 && input < 0 { msg.append("missing <input.wasm> argument for compile"); }
-    if msg.len == 0 && output < 0 { msg.append("missing required \x60-o <output.cwasm>\x60 option for compile"); }
+    if msg.len == 0 && input < 0 { msg.append(if compose { "missing <socket.wasm> argument for compose" } else { "missing <input.wasm> argument for compile" }); }
+    if msg.len == 0 && output < 0 { msg.append(if compose { "missing required \x60-o <output.wasm>\x60 option for compose" } else { "missing required \x60-o <output.cwasm>\x60 option for compile" }); }
     if msg.len > 0 {
         write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
         exit(2);
@@ -462,6 +481,10 @@ fn compile_command(argv: u8[:][:]) {
                 " artifact; \x60wtime-run compile\x60 expects a Core WebAssembly module or Component Model binary");
         } else if !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
             format(msg,"\x60",path,"\x60 is not a recognized Core WebAssembly module or Component Model binary");
+        } else if (compose || plugs.len > 0) && !compose_input(argv,path,plugs,raw,msg) {
+            // Preserve the destination on any composition failure.
+        } else if compose {
+            if !write_file_atomic(dest,raw) { format(msg,"failed to write \x60",dest,"\x60"); }
         } else {
             var out: u8[>..] = [];
             var error: u8[>..] = [];
@@ -473,4 +496,80 @@ fn compile_command(argv: u8[:][:]) {
     if msg.len > 0 {
         write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
     }
+}
+
+struct Plug {
+    arg: i64,
+    offset: i64,
+    path: i64,
+}
+
+fn plug_option(arg: const u8[:]) -> bool {
+    return arg == "--plug" || starts_with(arg,"--plug=");
+}
+
+fn parse_plug(argv: u8[:][:], i: i64&, plugs: Plug[>..]&) {
+    var msg: u8[>..] = [];
+    var start: i64 = 7;
+    if argv[i] == "--plug" {
+        i += 1;
+        start = 0;
+        if i >= argv.len { msg.append("missing value for --plug"); }
+        else if starts_with(argv[i],"-") {
+            format(msg,"missing value for --plug (got option \x60",argv[i],"\x60; use \x60--plug=",argv[i],"\x60 for a dash-prefixed path)");
+        }
+    }
+    if msg.len == 0 {
+        let val = argv[i][start..];
+        var eq: i64 = 0;
+        while eq < val.len && val[eq] != '=' { eq += 1; }
+        if eq < val.len && (file_exists(val) || is_dir(val)) { eq = val.len; }
+        if val.len == 0 { msg.append("empty value for --plug"); }
+        else if eq == 0 { format(msg,"empty import name in --plug \x60",val,"\x60"); }
+        else if eq+1 == val.len { format(msg,"empty component path in --plug \x60",val,"\x60"); }
+        else {
+            plugs.push(Plug { i,start,if eq == val.len { start } else { start+eq+1 } });
+            i += 1;
+            return;
+        }
+    }
+    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
+    exit(2);
+}
+
+fn compose_input(argv: u8[:][:], path: const u8[:], plugs: const Plug[:], raw: u8[>..]&, msg: u8[>..]&) -> bool {
+    if !wcomp::is_component_binary(raw) {
+        if argv[1] == "compose" { format(msg,"\x60",path,"\x60 is not a WebAssembly Component Model binary"); }
+        else { format(msg,"--plug requires a WebAssembly Component Model binary, but \x60",path,"\x60 is a Core WebAssembly module"); }
+        return false;
+    }
+    var g = wcomp::Composer {};
+    let e = wcomp::add_component(g,raw);
+    if !wtype::err_is_ok(e) { format(msg,"failed to load socket \x60",path,"\x60 for composition: ",e.msg); return false; }
+    var data: u8[>..] = [];
+    for p in plugs {
+        let spec = argv[p.arg];
+        let file = spec[p.path..];
+        let name = if p.offset == p.path { "" } else { spec[p.offset..p.path-1] };
+        data.clear();
+        if !read_file(file,data) { format(msg,"failed to read --plug \x60",file,"\x60"); return false; }
+        if !wcomp::is_component_binary(data) {
+            format(msg,"--plug \x60",file,"\x60 is not a WebAssembly Component Model binary");
+            return false;
+        }
+        let err = wcomp::add_component(g,data);
+        if !wtype::err_is_ok(err) { format(msg,"invalid --plug \x60",file,"\x60: ",err.msg); return false; }
+        if !wcomp::plug_component(g,name) {
+            if name.len == 0 { format(msg,"--plug \x60",file,"\x60 did not match any unsatisfied import"); }
+            else { format(msg,"--plug \x60",spec[p.offset..],"\x60 could not be wired"); }
+            return false;
+        }
+    }
+    let built = wcomp::compose_bytes(g,raw);
+    if !wtype::err_is_ok(built) {
+        let kind = if built.kind == wtype::ErrorKind.ResourceLimit { "LimitExceeded" } else { wtype::error_kind_name(built.kind) };
+        format(msg,"component composition failed: ",kind,": ",built.msg);
+        return false;
+    }
+    return true;
 }

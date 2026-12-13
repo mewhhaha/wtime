@@ -549,11 +549,26 @@ build/wtime-run compile tests/fixtures/precompiled/p2.wasm --output=build/comman
 build/wtime-run --allow-precompiled build/command.cwasm
 ```
 
-The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel and Spectre profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts, cache management, composition with `--plug`, and the epoch compiler option.
+The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel and Spectre profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts, cache management and the epoch compiler option.
 
 With `--spectre`, the x64 Store compiler emits `lfence` after memory bounds checks on the supported loads, stores, fills and active data segments. On raw Wasm the runner compiles an image in memory, then executes it. Existing images still require `--allow-precompiled`. The tests check profile compatibility, fence emission and execution on a small fixture. They make no claim of complete mitigation coverage.
 
 With `--bin-dir`, [the comparison](../scripts/check_precompiled.py) also runs Goose-generated core images under both CLIs, including all 37 fuel boundaries. It builds the original `v070_integration.rs` with `CARGO_BIN_EXE_wtime-run` pointing to the Goose launcher. The selected test compiles all three fixtures, checks trust errors and runs the two commands and the HTTP server. The Rust host library and its dependencies are required for this test only.
+
+### Component composition
+
+Use `--plug [IMPORT=]PATH` repeatedly with `wtime-run`, `serve`, `compose` or `compile`. Supply each consumer before its dependencies. The [composer](../src/component/compose.goose) matches the import sort and name, preferring exact names and then compatible interface versions. It embeds the original components in dependency order, shares unresolved imports, [remaps their types](../src/component/compose_types.goose) and re-exports the socket’s exports. It validates the wrapper before publishing it. The CLI currently limits the aggregate inputs to 64 MiB. The Rust library’s general graph wiring API remains open.
+
+```sh
+fixtures=tests/fixtures/precompiled
+build/wtime-run --plug "$fixtures/plug.wasm" "$fixtures/socket.wasm"
+build/wtime-run compose --plug="demo:math/ops@0.1.0=$fixtures/plug.wasm" "$fixtures/socket.wasm" -o build/composed.wasm
+build/wtime-run build/composed.wasm
+python3 -B scripts/check_compose.py --oracle "$RUST_RUN"
+python3 -B scripts/check_run_original.py "$RUST" --suite component_composition
+```
+
+The two inputs come from `cli_wtime_run_plug_compose_and_compile_end_to_end` in the Rust host’s `component_composition.rs`. The original test also runs the composed component with the Rust host and checks the result of the exported command. The [wrapper comparison](../scripts/check_compose.py) checks status, diagnostics, output bytes and preservation of the old destination on failure. Pass `--records DIR` to include additional host inputs captured by [the component recorder](../scripts/check_component.py). Across 183 distinct valid library and host inputs, 181 wrappers matched byte for byte. Both tools rejected two cases with identical diagnostics for a concrete resource and a nesting limit.
 
 ### Original wtime-run CLI tests
 
@@ -564,7 +579,7 @@ python3 -B scripts/check_run_original.py "$RUST" --runner "$RUST_RUN"
 python3 -B scripts/check_run_original.py "$RUST" --runner build/wtime-run
 ```
 
-At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 6/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. The third failure requires component composition. CI runs the six passing cases across `native_component`, `real_wasip2`, `v070_production_server` and `v070_integration`. Each filtered run reports its omissions.
+At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 7/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. CI runs the seven passing cases across `native_component`, `real_wasip2`, `v070_production_server`, `component_composition` and `v070_integration`. Each filtered run reports its omissions.
 
 ### WASI threads in core commands
 
