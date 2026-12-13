@@ -78,7 +78,7 @@ fn main() {
         var order: i64[>..] = [];
         wbind::select_worlds(doc, opts, order, msg);
         if msg.len != 0 { fail(msg); }
-        if opts.guest { wbind::generate_guest(doc, order, out, msg); }
+        if opts.guest { wbind::generate_guest(doc, opts, order, out, msg); }
         else { wbind::generate_host(doc, opts, order, out, msg); }
     }
     if msg.len != 0 { fail(msg); }

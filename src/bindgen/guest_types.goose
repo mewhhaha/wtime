@@ -5,6 +5,7 @@ import component.wit;
 import component.layout;
 import bindgen.ident;
 import bindgen.world;
+import bindgen.flags;
 
 fn wit_generic(ty: const u8[:], name: const u8[:]) -> bool {
     return ty.len > name.len+2 && ty[..name.len] == name && ty[name.len] == '<' && ty[ty.len-1] == '>';
@@ -82,11 +83,12 @@ struct GuestLayout {
     flat: i64 = 0,
     cleanup: bool = false,
     optional: bool = false,
+    flags: bool = false,
 }
 
 fn abi_align(n: i64, alignment: i64) -> i64 { (n+alignment-1) & (0-alignment) }
 
-fn guest_layout(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:]) -> GuestLayout {
+fn guest_leaf(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:]) -> GuestLayout {
     var layout = GuestLayout {};
     if ty.len == 0 { return layout; }
     if wit_generic(ty, "option") && primitive(ty[7..ty.len-1]) {
@@ -124,15 +126,27 @@ fn guest_layout(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:]) -> Guest
     }
     if layout.definition < 0 { return layout; }
     let td = doc.typedefs[layout.definition];
+    if td.kind == wcomp::WitItemKind.Flags && td.fields_len > 0 {
+        layout.flags = true;
+        layout.flat = (td.fields_len+31)/32;
+        layout.align = if td.fields_len <= 8 { 1 } else { if td.fields_len <= 16 { 2 } else { 4 } };
+        layout.size = layout.align * layout.flat;
+    }
+    return layout;
+}
+
+fn guest_layout(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:]) -> GuestLayout {
+    var layout = guest_leaf(doc, scope, ty);
+    if layout.definition < 0 || layout.flags { return layout; }
+    let td = doc.typedefs[layout.definition];
     if td.kind != wcomp::WitItemKind.Record { return GuestLayout {}; }
     for i in td.fields_start..td.fields_start+td.fields_len {
-        let field = wcomp::wit_str(doc, doc.params[i].ty);
-        if !guest_scalar(field) { return GuestLayout {}; }
-        let a = wcomp::canon_prim_align(field) as i64;
-        if a > layout.align { layout.align = a; }
-        layout.size = abi_align(layout.size, a) + (wcomp::canon_prim_size(field) as i64);
-        layout.flat += if field == "string" { 2 } else { 1 };
-        if field == "string" { layout.cleanup = true; }
+        let field = guest_leaf(doc, scope, wcomp::wit_str(doc, doc.params[i].ty));
+        if field.flat == 0 || field.optional { return GuestLayout {}; }
+        if field.align > layout.align { layout.align = field.align; }
+        layout.size = abi_align(layout.size, field.align) + field.size;
+        layout.flat += field.flat;
+        if field.cleanup { layout.cleanup = true; }
     }
     layout.size = abi_align(layout.size, layout.align);
     return layout;
@@ -145,12 +159,12 @@ struct GuestOrigin {
     name: wcomp::WitSpan = wcomp::WitSpan {},
 }
 
-fn same_record(doc: const wcomp::WitDoc&, left: i64, right: i64) -> bool {
+fn same_guest_type(doc: const wcomp::WitDoc&, left: i64, right: i64) -> bool {
     if left < 0 || right < 0 { return false; }
     if left == right { return true; }
     let a = doc.typedefs[left];
     let b = doc.typedefs[right];
-    if a.kind != wcomp::WitItemKind.Record || b.kind != a.kind || a.fields_len != b.fields_len { return false; }
+    if (a.kind != wcomp::WitItemKind.Record && a.kind != wcomp::WitItemKind.Flags) || b.kind != a.kind || a.fields_len != b.fields_len { return false; }
     for i in a.fields_len {
         let x = doc.params[a.fields_start+i];
         let y = doc.params[b.fields_start+i];
@@ -168,12 +182,12 @@ fn guest_origin(doc: const wcomp::WitDoc&, definition: i64) -> GuestOrigin {
         if wcomp::wit_str(doc, iface.package_name) != wcomp::wit_str(doc, doc.package_name) { continue; }
         var label = wcomp::WitSpan {};
         for i in iface.types_start..iface.types_start+iface.types_len {
-            if !same_record(doc, definition, i) { continue; }
+            if !same_guest_type(doc, definition, i) { continue; }
             let name = doc.typedefs[i].name;
             if label.len == 0 || earlier(wcomp::wit_str(doc, name), wcomp::wit_str(doc, label)) { label = name; }
         }
         for i in iface.uses_start..iface.uses_start+iface.uses_len {
-            if !same_record(doc, definition, doc.uses[i].definition) { continue; }
+            if !same_guest_type(doc, definition, doc.uses[i].definition) { continue; }
             let name = doc.uses[i].local;
             if label.len == 0 || earlier(wcomp::wit_str(doc, name), wcomp::wit_str(doc, label)) { label = name; }
         }
@@ -214,27 +228,35 @@ fn guest_type(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, ty: const u8
     else { rust_ident(out, ty, IdentCase.Camel); }
 }
 
-fn guest_record(out: u8[>..]&, doc: const wcomp::WitDoc&, td: wcomp::WitTypeDef, name: const u8[:], err: u8[>..]&) {
+fn guest_record(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, td: wcomp::WitTypeDef, name: const u8[:], serde: bool, err: u8[>..]&) {
     if td.kind != wcomp::WitItemKind.Record { err.append("unsupported WIT feature: guest type declaration"); return; }
     format(out, "    /// Generated from WIT record \x60", name, "\x60.\n");
-    out.append("    #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq)]\n    pub struct ");
+    out.append("    #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq");
+    var eligible = serde;
+    for i in td.fields_start..td.fields_start+td.fields_len {
+        let field = wcomp::wit_str(doc, doc.params[i].ty);
+        let leaf = guest_leaf(doc, scope, field);
+        if (guest_handle(field) && field != "error-context") || (leaf.flags && leaf.flat > 2) { eligible = false; }
+    }
+    if eligible { out.append(", serde::Serialize, serde::Deserialize"); }
+    out.append(")]\n    pub struct ");
     rust_ident(out, name, IdentCase.Camel);
     out.append(" {\n");
     for i in td.fields_start..td.fields_start+td.fields_len {
         let field = doc.params[i];
         let ty = wcomp::wit_str(doc, field.ty);
-        if !guest_scalar(ty) { err.append("unsupported WIT feature: guest record field"); return; }
+        if !guest_scalar(ty) && !guest_leaf(doc, scope, ty).flags { err.append("unsupported WIT feature: guest record field"); return; }
         let label = wcomp::wit_str(doc, field.name);
         format(out, "        /// Field \x60", label, "\x60.\n        pub ");
         rust_ident(out, label);
         out.append(": ");
-        guest_scalar_type(out, ty, true);
+        guest_type(out, doc, scope, ty);
         out.append(",\n");
     }
     out.append("    }\n\n");
 }
 
-fn guest_types(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, err: u8[>..]&) {
+fn guest_types(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, serde: bool, err: u8[>..]&) {
     let iface = doc.interfaces[scope];
     var ids: i64[>..] = [];
     var labels: wcomp::WitSpan[>..] = [];
@@ -264,7 +286,11 @@ fn guest_types(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, err: u8[>..
         let origin = guest_origin(doc, ids[i]);
         let name = wcomp::wit_str(doc, labels[i]);
         if origin.owner == scope && wcomp::wit_str(doc, origin.name) == name {
-            guest_record(out, doc, doc.typedefs[ids[i]], name, err);
+            let td = doc.typedefs[ids[i]];
+            if td.kind == wcomp::WitItemKind.Flags {
+                emit_flags(out, doc, td, name, serde && td.fields_len <= 64);
+                out.push('\n');
+            } else { guest_record(out, doc, scope, td, name, serde, err); }
         } else if origin.owner >= 0 {
             if wcomp::wit_str(doc, origin.name) == name { out.append("    pub use "); }
             else {

@@ -146,6 +146,20 @@ def main():
             interface api { name: func() -> string; tick: func(); }""",
         "standalone": "interface math { square: func(n: s64) -> s64; }",
     }
+    for width in (8, 9, 16, 17, 32, 33, 64, 65, 97):
+        fields = ", ".join(f"f{i}" for i in range(width))
+        guest[f"flags{width}"] = """interface perms {
+            flags rights { """ + fields + """ }
+            record pack { a: u8, bits: rights, b: bool }
+            check: func(v: rights) -> rights;
+            bundle: func(p: pack) -> pack;
+        }
+        world app {
+            use perms.{rights, pack};
+            import perms;
+            export pass: func(p: pack) -> pack;
+            export one: func(v: rights) -> rights;
+        }"""
     options = ["demo.wit", "--world", "cli-world", "--async-exports"]
     cases = [[], ["--help"], ["--version"], ["-V"], ["-h"], ["--bogus"],
              ["--world"], ["--module-prefix"], ["-o"], ["--output"],
@@ -161,6 +175,8 @@ def main():
              *[[name + ".wit"] for name in programs]]
     cases.extend([[name + ".wit", "--guest"] for name in
                   (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
+    cases.extend([[name + ".wit", "--guest", "--derive-serde"]
+                  for name in ("flags8", "flags33", "flags65", "records", "handles")])
     cases.extend([["inline.wit", "--guest", "--world", "b"], ["shared.wit", "--guest", "--world", "client"],
                   ["demo.wit", "--guest", "-o", "out.rs"], ["directory", "--guest"], ["directory"], ["packages", "--guest"]])
     passed = 0
