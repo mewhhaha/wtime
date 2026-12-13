@@ -1,6 +1,7 @@
 import std;
 import os;
 import component.wit;
+import component.wit_path;
 import bindgen.codegen;
 import bindgen.world;
 
@@ -63,7 +64,7 @@ fn main() {
     if input < 0 { fail("missing required <input.wit> file path", true); }
     let path = argv[input];
     var src: u8[>..] = [];
-    if !read_file(path, src) {
+    if !wcomp::wit_read_path(path, src) {
         format(msg, "WIT parse error: WitParse: failed to read WIT path '", path, "': No such file or directory (os error 2)");
         fail(msg);
     }

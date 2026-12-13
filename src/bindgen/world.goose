@@ -141,8 +141,9 @@ fn emit_world(out: u8[>..]&, doc: const wcomp::WitDoc&, w: wcomp::WitWorld, opts
     for i in w.exports_start..w.exports_start + w.exports_len {
         let item = doc.world_items[i];
         if item.func >= 0 { continue; }
-        for iface in doc.interfaces {
-            if iface.types_len > 0 || wcomp::wit_str(doc, item.name) != wcomp::wit_str(doc, iface.name) { continue; }
+        if item.iface >= 0 {
+            let iface = doc.interfaces[item.iface];
+            if iface.types_len > 0 { continue; }
             emit_export_interface(doc, iface, opts, world, out, interface_fields, interface_init, interface_args, accessors, err);
             if err.len > 0 { return; }
         }
@@ -225,8 +226,8 @@ fn generate_host(doc: const wcomp::WitDoc&, opts: Options, out: u8[>..]&, err: u
             for i in w.imports_start..w.exports_start + w.exports_len {
                 let item = doc.world_items[i];
                 if item.func < 0 {
-                    for iface in doc.interfaces {
-                        if wcomp::wit_str(doc, item.name) != wcomp::wit_str(doc, iface.name) { continue; }
+                    if item.iface >= 0 {
+                        let iface = doc.interfaces[item.iface];
                         for fi in iface.funcs_start..iface.funcs_start + iface.funcs_len {
                             let f = doc.funcs[fi];
                             if f.asynchronous {
@@ -252,6 +253,7 @@ fn generate_host(doc: const wcomp::WitDoc&, opts: Options, out: u8[>..]&, err: u
     if doc.has_package { format(out, "// WIT package: ", wcomp::wit_str(doc, doc.package_name), "\n"); }
     out.append("// Do not edit by hand.\n\n");
     for iface in doc.interfaces {
+        if wcomp::wit_str(doc, iface.package_name) != wcomp::wit_str(doc, doc.package_name) { continue; }
         if iface.types_len > 0 { emit_rust_types(doc, iface, out); }
         else { emit_interface(doc, iface, opts, out, err); }
         if err.len > 0 { return; }
@@ -430,12 +432,7 @@ fn emit_methods(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:
 }
 
 fn interface_id(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, out: u8[>..]&) {
-    let pkg = wcomp::wit_str(doc, doc.package_name);
-    var at = pkg.len;
-    for i in pkg.len { if pkg[i] == '@' { at = i; break; } }
-    if at > 0 { out.append(pkg[..at]); out.push('/'); }
-    out.append(wcomp::wit_str(doc, iface.name));
-    out.append(pkg[at..]);
+    wcomp::wit_interface_id(doc, iface, out);
 }
 
 fn interface_functions(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, ids: i64[>..]&, err: u8[>..]&) {
