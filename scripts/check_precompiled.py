@@ -8,7 +8,7 @@ import struct
 import subprocess
 import tempfile
 
-from test import ROOT, build_test
+from test import ROOT, build_linux_test, build_test
 
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
@@ -308,6 +308,25 @@ def check_generator(tmp, rust, runner, conf):
     print("Both invalid input and recompilation of native code preserved the destination")
 
 
+def check_consumer(tmp, rust, runner, consumer):
+    """Run the original multi-module inputs in a standalone Goose embedding."""
+    original = INPUTS / "multi.wasm"
+    raw = original.read_bytes()
+    # precompile_cwasm.rs appends a valid custom section whose last 20
+    # bytes also meet the length and magic checks for an old module image.
+    mimic = tmp / "mimic.wasm"
+    mimic.write_bytes(raw + b"\0\x16\x01t" + struct.pack("<IQ", 4, len(raw)) + b"WTMS0002")
+    image = tmp / "multi.cwasm"
+    for compiler in (rust, runner):
+        for source in (original, mimic, INPUTS / 'nested.wasm'):
+            image.unlink(missing_ok=True)
+            subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)
+            result = subprocess.run([consumer, "--allow-files", tmp, "--", "--allow-precompiled", image],
+                                    capture_output=True, timeout=20)
+            assert (result.returncode, result.stdout, result.stderr) == (0, b"ok\n", b""), result
+    print("Separate Goose consumer called fma and combine in fresh Stores with both compilers")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_checkout", type=Path)
@@ -324,5 +343,7 @@ if __name__ == "__main__":
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
+            consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
+            check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
             from check_run_original import original_tests
             original_tests(debug.parent.parent, args.bin_dir / "wtime-run", ["v070_integration"], tmp)

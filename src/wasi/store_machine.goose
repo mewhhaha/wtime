@@ -50,7 +50,8 @@ fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span) -> b
 
 fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wtype::SubTypeRec,
     s: const wrt::Store&, host: wrt::FuncInst) -> i64 {
-    if !host.is_host || (host.host_kind != wrt::HOST_WASI && host.host_kind != wrt::HOST_COMPONENT) ||
+    if !host.is_host || (host.host_kind != wrt::HOST_WASI && host.host_kind != wrt::HOST_COMPONENT &&
+        host.host_kind != wrt::HOST_NATIVE) ||
         ty.len1 != host.host_params_len || ty.len2 != host.host_results_len { return -1; }
     for i in ty.len1 {
         if m.val_types[ty.start1+i].kind != s.host_val_types[host.host_params_start+i].kind { return -1; }
@@ -168,7 +169,10 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let addr = binary::u64le(f,264);
     if addr >= (s.funcs.len as u64) { return false; }
     let func = s.funcs[addr as i64];
-    if !func.is_host || func.host_kind != expected_kind { return false; }
+    // Native core instances can import earlier instances' core exports.
+    // The component dispatcher enters the callee on its own native frame.
+    let peer = expected_kind == wrt::HOST_COMPONENT && func.host_kind == wrt::HOST_NATIVE;
+    if !func.is_host || (!peer && func.host_kind != expected_kind) { return false; }
     let base = binary::u64le(f,CTX+144);
     let args = (binary::u64le(f,272)-base) as! i64;
     let results = (binary::u64le(f,280)-base) as! i64;

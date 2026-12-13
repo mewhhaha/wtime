@@ -244,6 +244,7 @@ let HOST_WASI: u32 = 2;
 let HOST_GOOSE: u32 = 3;
 let HOST_COMPONENT: u32 = 4;
 let HOST_INTERRUPT: u32 = 5;
+let HOST_NATIVE: u32 = 6;
 
 struct InstantiationCheckpoint {
     exposed: bool = false,

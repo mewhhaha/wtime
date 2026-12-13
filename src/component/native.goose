@@ -18,7 +18,6 @@ import component.scope;
 // A component plan may be instantiated more than once. Each Store gets
 // independent mappings, contexts and guest stacks. Resolve functions via
 // the ordinary component linker so lowerings still use the canonical ABI.
-let HOST_NATIVE: u32 = 6;
 
 fn release_native(inst: ComponentInstance&) {
     if inst.native_modules.len == 0 { return; }
@@ -158,7 +157,7 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
             let sig = meta.export_sigs[slot];
             if ty.len1 > 64 || ty.len2 > 64 || !wwasi::native_params(m,ty.start1,ty.len1,sig.params) ||
                 !wwasi::native_params(m,ty.start2,ty.len2,sig.results) { return link_error("unsupported native export signature"); }
-            let handle, err = wrt::store_create_host_func(eng,s,HOST_NATIVE,inst.native_funcs.len as u32,
+            let handle, err = wrt::store_create_host_func(eng,s,wrt::HOST_NATIVE,inst.native_funcs.len as u32,
                 m.val_types[ty.start1..ty.start1+ty.len1],m.val_types[ty.start2..ty.start2+ty.len2]);
             if !wtype::err_is_ok(err) { return runtime_error(err); }
             let func = code.defs[ex.index-m.imported_funcs];

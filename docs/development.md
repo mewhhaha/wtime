@@ -537,6 +537,8 @@ The same comparison checks 25 Preview 2 command results, including the default, 
 
 The loader supports integer function signatures and one private memory with 64 KiB pages, which other core instances in the component may import. It mirrors up to 256 MiB into the Goose Store on callbacks. Component instances have a combined 256 MiB limit on native frames and cannot use core start sections. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery and deeper native backtraces remain open.
 
+A [separate Goose consumer](../src/test_bundle_consumer.goose) also loads trusted artifacts from both compilers. This covers two modules linked through the core `math::mul` export, a variant with a custom section ending in `WTMS0002`, and four modules in three nested components. The [comparison](../scripts/check_precompiled.py) checks 32 calls per producer, each in a fresh Store. The `multi.wasm` and `nested.wasm` fixtures are from the Rust host’s `precompile_cwasm.rs`. The latter runs the same 24 inputs as the Rust test, sequentially. Concurrent reuse of the plan has yet to be verified. These checks complement the two failing Rust consumer tests below.
+
 ### Compiling Store images on Linux x64
 
 `wtime-run compile` uses the [Goose Store emitter](../src/aot/store_compile.goose) to generate position-independent x64 code. It takes raw Wasm, validates it and writes the artifact atomically. Core images use the `WTMS0003` envelope and a source SHA-256 digest. The [bundle writer](../src/component/compile.goose) compiles the modules of a component in depth-first order. Goose uses a distinct producer identity for bundles, so a Rust-only component consumer will reject that fingerprint. Core modules can be exchanged in either direction.
