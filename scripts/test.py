@@ -838,6 +838,12 @@ def main() -> int:
         incremental = build_test(tmp, "incremental", goosew, bootstrap)
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
+        resources = build_test(tmp, "resources", goosew, bootstrap)
+        destructor = tmp / "destructor.wasm"
+        run([str(build_dir / "wtime-conformance"), "encode",
+             str(ROOT / "tests/fixtures/component/destructor.wat"), "-o", str(destructor)])
+        run([str(resources), "--allow-files", str(tmp), "--", str(destructor)])
+        print("  [PASS] component resource transfers, borrows and host and guest destructors")
         component = build_test(tmp, "component", goosew, bootstrap)
         results = run([sys.executable, "-B", "scripts/check_component.py", "--harness", str(component)])
         print(f"  [PASS] {results.stdout.strip()}")

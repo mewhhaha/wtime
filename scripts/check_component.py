@@ -35,7 +35,8 @@ RECORDER = r"""
     out
 """
 
-def capture(tmp):
+
+def capture(tmp, host=False):
     source, records = tmp / "source", tmp / "records"
     source.mkdir()
     records.mkdir()
@@ -46,8 +47,21 @@ def capture(tmp):
     path = crate / "src/binary.rs"
     src = path.read_text()
     path.write_text(src.replace("    decode_component_depth(bytes, limits, 0)", RECORDER, 1))
-    subprocess.run(["cargo", "test", "--locked", "--", "--test-threads=1"], cwd=crate, check=True,
-                   env={**os.environ, "WTIME_RECORD_DIR": str(records), "CARGO_TARGET_DIR": str(tmp / "target")})
+    env = {**os.environ, "WTIME_RECORD_DIR": str(records)}
+    cmd = ["cargo", "test", "--locked"]
+    if host:
+        crate = source / "tools/wtime-component-host"
+        env.update(WTIME_REQUIRE_WASIP2_TESTS="1", WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
+                   CARGO_BUILD_JOBS="4", RUST_TEST_THREADS="4")
+        cmd.extend(["--no-fail-fast", "--features", "tls"])
+    else:
+        env["CARGO_TARGET_DIR"] = str(tmp / "target")
+        cmd.extend(["--", "--test-threads=1"])
+    subprocess.run(cmd, cwd=crate, check=True, env=env)
+    return read_records(records)
+
+
+def read_records(records):
     data = []
     for path in records.glob("*.txt"):
         name, limits, result = path.read_text().split("\n", 2)
@@ -82,7 +96,19 @@ def check(data):
         raise ValueError("unexpected component test coverage or reference")
 
 
-def replay(tmp, harness, data):
+def replay(tmp, harness, data, host=False):
+    totals = collections.Counter(row[-1].split()[0] for row in data["calls"])
+    encodings = sum(row[3] is not None for row in data["calls"])
+    if host:
+        # CLI subprocesses also call the decoder. Report the actual counts
+        # and fail on lost coverage of the v0.15.0 Linux x64 host tests.
+        names = {row[0] for row in data["calls"]}
+        binaries = {row[2] for row in data["calls"]}
+        print(f"Captured {len(data['calls'])} calls, {len(binaries)} distinct binaries, {len(names)} caller names")
+        if (len(names) < 127 or len(binaries) < 150 or totals["valid"] < 220
+                or totals["decode"] < 1 or totals["validate"] < 1
+                or encodings != totals["valid"] + totals["validate"]):
+            raise SystemExit("incomplete host coverage")
     matched = collections.Counter()
     binary = tmp / "component.wasm"
     output = tmp / "encoded.wasm"
@@ -92,7 +118,7 @@ def replay(tmp, harness, data):
         output.unlink(missing_ok=True)
         cmd = [harness, "--allow-files", tmp, "--", binary, *map(str, policy), output]
         try:
-            result = subprocess.run(cmd, capture_output=True, timeout=15, text=True)
+            result = subprocess.run(cmd, capture_output=True, timeout=60 if host else 15, text=True)
             actual = result.stdout.rstrip("\n")
             if result.returncode or result.stderr:
                 actual = f"exit {result.returncode} {result.stderr} {actual}"
@@ -107,21 +133,30 @@ def replay(tmp, harness, data):
             matched[expected.split()[0]] += 1
         else:
             print(f"{index} {name} expected {expected!r}, got {actual!r}")
-    print("Matched " + ", ".join(f"{matched[k]}/{n} {k}" for k, n in COUNTS.items()) + " component results")
-    print(f"Matched {roundtrips}/71 Rust component encodings")
-    if matched != COUNTS or roundtrips != 71:
+    print("Matched " + ", ".join(f"{matched[k]}/{n} {k}" for k, n in totals.items()) + " component results")
+    print(f"Matched {roundtrips}/{encodings} Rust component encodings")
+    if matched != totals or roundtrips != encodings:
         raise SystemExit(1)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--capture", action="store_true", help="Regenerate the small component library fixture")
+    modes.add_argument("--host", action="store_true", help="Capture and replay the original TLS component-host tests")
     parser.add_argument("--harness", type=Path)
     args = parser.parse_args()
-    if not (args.capture or args.harness):
-        parser.error("provide --capture and/or --harness")
+    if not (args.capture or args.harness or args.host):
+        parser.error("provide --capture, --host or --harness")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.host:
+            if not args.harness:
+                from build import find_goosew, find_prev_wtime_aot
+                from test import build_test
+                args.harness = build_test(tmp, "component", find_goosew(None), find_prev_wtime_aot(None))
+            replay(tmp, args.harness, pack(capture(tmp, host=True)), host=True)
+            return
         if args.capture:
             data = pack(capture(tmp))
             check(data)

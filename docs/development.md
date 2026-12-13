@@ -213,6 +213,14 @@ The [component replay](../scripts/check_component.py) records all 84 decoder cal
 
 Before static validation, all 19 invalid cases passed the Goose checker. The suite also checks the Goose `wtime-run check` and `inspect` commands on components with multiple declarations per section. The Rust host has a different command surface. These results cover the binary format and exclude linking, component execution, composition and WASI Preview 2 or 3 behavior.
 
+For a wider comparison, run `python3 -B scripts/check_component.py --host` with `GOOSEW` and `WTIME_AOT_BIN` set. This builds the TLS-enabled Rust component host in a temporary checkout and requires its native and WASI Preview 2 tests. The Linux x64 run used Rust 1.99 with the `wasm32-wasip2` and `wasm32-unknown-unknown` targets. Set `TMPDIR` to a directory with room for the Cargo build. Rust ran 202 tests and ignored the opt-in HTTP throughput benchmark. Goose matched 222 decoder and validator results from 150 distinct binaries, including a 2.95 MB WASI program, and all 221 re-encodings. The script discards these binaries after comparison. Rust still executes the host workloads.
+
+## Component resources
+
+The [resource table](../src/component/resource.goose) assigns nominal type IDs and tracks owners, borrows and outstanding loans. A transfer changes the handle while preserving the representation and payload. The caller can roll back a transfer on a failed operation. Use `with_borrow_scope` and `scoped_borrow` to release both direct loans and table entries on return, including error returns.
+
+The embedding owns host payload storage and supplies a type tag and 64-bit key. After `drop_handle` removes an entry, pass its pending destructor to `invoke_dtor`. A host callback can then allocate or drop another handle. A guest destructor receives the representation as an i32 in the same Store. The [resource tests](../src/test_resources.goose) cover these paths in isolation, including execution of a [Wasm destructor](../tests/fixtures/component/destructor.wat). Guest destructors use `invoke_func` without host import callbacks. Component instantiation and canonical resource operations still need to use the table.
+
 ## Binding generator
 
 The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. The generator runs entirely in Goose. The emitted Rust code targets the Rust component host API and includes sync and async callbacks, linker registration, typed handles for eligible exports, and dynamic calls. Host conversions cover records, variants, enums, flags, tuples, lists, options, results, resources and async handles. The WIT reader resolves aliases, inline interfaces, resource declarations and dependencies in a package directory.
