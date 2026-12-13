@@ -72,6 +72,8 @@ let HTTP_END: u32 = 248;
 let HTTP_FUTURE_SUB: u32 = 249;
 let HTTP_FUTURE_GET: u32 = 250;
 let HTTP_HANDLE: u32 = 251;
+let HTTP_REQ_OPTIONS: u32 = 252;
+let HTTP_CLONE_OPTIONS: u32 = 253;
 
 fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
     let g = wcomp::linker_instance(l, 0, "wasi:http/types@0.2.0");
@@ -111,19 +113,7 @@ fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError
     let schemeOpt = unary_type(l, 0x6b, scheme);
     let small = unary_type(l, 0x6b, wcomp::U32);
     let duration = unary_type(l, 0x6b, wcomp::U64);
-    let dns = named_type(l, g, "DNS-error-payload", 0x72, "rcode info-code", [text, unary_type(l, 0x6b, wcomp::U16)]);
-    let tls = named_type(l, g, "TLS-alert-received-payload", 0x72, "alert-id alert-message", [unary_type(l, 0x6b, wcomp::U8), text]);
-    let size = named_type(l, g, "field-size-payload", 0x72, "field-name field-size", [text, small]);
-    var payload: i64[39] = [0; 39];
-    payload[1] = dns;
-    payload[14] = tls;
-    payload[22] = unary_type(l, 0x6b, size);
-    for i in [17,28] { payload[i] = duration; }
-    for i in [21,23,26,29] { payload[i] = small; }
-    for i in [24,27,30] { payload[i] = size; }
-    for i in [31,32,38] { payload[i] = text; }
-    let code = named_type(l, g, "error-code", 0x71,
-        "DNS-timeout DNS-error destination-not-found destination-unavailable destination-IP-prohibited destination-IP-unroutable connection-refused connection-terminated connection-timeout connection-read-timeout connection-write-timeout connection-limit-reached TLS-protocol-error TLS-certificate-error TLS-alert-received HTTP-request-denied HTTP-request-length-required HTTP-request-body-size HTTP-request-method-invalid HTTP-request-URI-invalid HTTP-request-URI-too-long HTTP-request-header-section-size HTTP-request-header-size HTTP-request-trailer-section-size HTTP-request-trailer-size HTTP-response-incomplete HTTP-response-header-section-size HTTP-response-header-size HTTP-response-body-size HTTP-response-trailer-section-size HTTP-response-trailer-size HTTP-response-transfer-coding HTTP-response-content-coding HTTP-response-timeout HTTP-upgrade-failed HTTP-protocol-error loop-detected configuration-error internal-error", payload);
+    let code = http_error_type(l, g, text, small, duration);
     ctx.http.error = code;
     ctx.http.header_error = header;
     wcomp::bind_member(l, handler, "error-code", 3, code);
@@ -202,5 +192,114 @@ fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError
     declare(g, "[method]future-incoming-response.subscribe", [borrow[HR_FUTURE]], ctx.own_poll, HTTP_FUTURE_SUB);
     declare(g, "[method]future-incoming-response.get", [borrow[HR_FUTURE]], future, HTTP_FUTURE_GET);
     declare(handler, "handle", [own[HR_REQUEST], maybeOptions], started, HTTP_HANDLE);
+    return wcomp::ComponentError {};
+}
+
+fn http_error_type(l: wcomp::ComponentLinker&, g: i64, text: i64, small: i64, duration: i64) -> i64 {
+    let dns = named_type(l, g, "DNS-error-payload", 0x72, "rcode info-code", [text, unary_type(l, 0x6b, wcomp::U16)]);
+    let tls = named_type(l, g, "TLS-alert-received-payload", 0x72, "alert-id alert-message", [unary_type(l, 0x6b, wcomp::U8), text]);
+    let size = named_type(l, g, "field-size-payload", 0x72, "field-name field-size", [text, small]);
+    var payload: i64[39] = [0; 39];
+    payload[1] = dns;
+    payload[14] = tls;
+    payload[22] = unary_type(l, 0x6b, size);
+    for i in [17,28] { payload[i] = duration; }
+    for i in [21,23,26,29] { payload[i] = small; }
+    for i in [24,27,30] { payload[i] = size; }
+    for i in [31,32,38] { payload[i] = text; }
+    let code = named_type(l, g, "error-code", 0x71,
+        "DNS-timeout DNS-error destination-not-found destination-unavailable destination-IP-prohibited destination-IP-unroutable connection-refused connection-terminated connection-timeout connection-read-timeout connection-write-timeout connection-limit-reached TLS-protocol-error TLS-certificate-error TLS-alert-received HTTP-request-denied HTTP-request-length-required HTTP-request-body-size HTTP-request-method-invalid HTTP-request-URI-invalid HTTP-request-URI-too-long HTTP-request-header-section-size HTTP-request-header-size HTTP-request-trailer-section-size HTTP-request-trailer-size HTTP-response-incomplete HTTP-response-header-section-size HTTP-response-header-size HTTP-response-body-size HTTP-response-trailer-section-size HTTP-response-trailer-size HTTP-response-transfer-coding HTTP-response-content-coding HTTP-response-timeout HTTP-upgrade-failed HTTP-protocol-error loop-detected configuration-error internal-error", payload);
+    return code;
+}
+
+fn add_p3_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
+    let g = wcomp::linker_instance(l, 0, "wasi:http/types@0.3.0");
+    let handler = wcomp::linker_instance(l, 0, "wasi:http/client@0.3.0");
+    let names = ["fields", "request", "response", "request-options"];
+    let kinds = [HR_FIELDS, HR_REQUEST, HR_RESPONSE, HR_OPTIONS];
+    for i in names.len {
+        let rid = wcomp::fresh_resource_type_id();
+        ctx.http.ids[kinds[i]] = rid;
+        ctx.http.own[kinds[i]] = wcomp::handle_type(l, rid, true);
+        ctx.http.borrow[kinds[i]] = wcomp::handle_type(l, rid, false);
+        let e = wcomp::linker_resource(l, g, names[i], rid);
+        if e.kind != wcomp::ComponentErrorKind.None { return e; }
+        if kinds[i] == HR_REQUEST || kinds[i] == HR_RESPONSE {
+            let client = wcomp::linker_resource(l, handler, names[i], rid);
+            if client.kind != wcomp::ComponentErrorKind.None { return client; }
+        }
+    }
+    let own = ctx.http.own;
+    let borrow = ctx.http.borrow;
+    let unit: i64[0] = [];
+    let str = wcomp::STRING;
+    wcomp::bind_member(l, g, "field-name", 3, str);
+    wcomp::bind_member(l, g, "field-value", 3, ctx.bytes_ty);
+    wcomp::bind_member(l, g, "status-code", 3, wcomp::U16);
+    let method = named_type(l, g, "method", 0x71, "get head post put delete connect options trace patch other", [0,0,0,0,0,0,0,0,0,str]);
+    let scheme = named_type(l, g, "scheme", 0x71, "HTTP HTTPS other", [0,0,str]);
+    let text = unary_type(l, 0x6b, str);
+    let header = named_type(l, g, "header-error", 0x71, "invalid-syntax forbidden immutable size-exceeded other", [0,0,0,0,text]);
+    let schemeOpt = unary_type(l, 0x6b, scheme);
+    let small = unary_type(l, 0x6b, wcomp::U32);
+    let duration = unary_type(l, 0x6b, wcomp::U64);
+    let code = http_error_type(l, g, text, small, duration);
+    ctx.http.error = code;
+    ctx.http.header_error = header;
+    wcomp::bind_member(l, handler, "error-code", 3, code);
+    ctx.http.pair = net_tuple(l, [str,ctx.bytes_ty]);
+    let entries = unary_type(l, 0x70, ctx.http.pair);
+    let values = unary_type(l, 0x70, ctx.bytes_ty);
+    let fieldsResult = result_type(l, own[HR_FIELDS], header);
+    let edit = result_type(l, 0, header);
+    let maybeFields = unary_type(l, 0x6b, own[HR_FIELDS]);
+    let maybeOptions = unary_type(l, 0x6b, own[HR_OPTIONS]);
+    let contents = unary_type(l, 0x6b, ctx.cli.stream);
+    let done = unary_type(l, 0x65, result_type(l, 0, code));
+    let trailers = unary_type(l, 0x65, result_type(l, maybeFields, code));
+    let consume = net_tuple(l, [ctx.cli.stream, trailers]);
+    fn declare(group: i64, name: const u8[:], params: const i64[:], ty: i64, id: u32) {
+        ctx.http.results[id-HTTP_ERR] = ty;
+        let e = wcomp::linker_func(l, group, name, params, ty, id, id == HTTP_HANDLE);
+        if e.kind != wcomp::ComponentErrorKind.None { return e from add_p3_http; }
+    }
+    declare(g, "[constructor]fields", unit, own[HR_FIELDS], HTTP_FIELDS);
+    declare(g, "[static]fields.from-list", [entries], fieldsResult, HTTP_FROM);
+    declare(g, "[method]fields.get", [borrow[HR_FIELDS], str], values, HTTP_GET);
+    declare(g, "[method]fields.has", [borrow[HR_FIELDS], str], wcomp::BOOL, HTTP_HAS);
+    declare(g, "[method]fields.set", [borrow[HR_FIELDS], str, values], edit, HTTP_SET);
+    declare(g, "[method]fields.delete", [borrow[HR_FIELDS], str], edit, HTTP_DELETE);
+    declare(g, "[method]fields.append", [borrow[HR_FIELDS], str, ctx.bytes_ty], edit, HTTP_APPEND);
+    declare(g, "[method]fields.copy-all", [borrow[HR_FIELDS]], entries, HTTP_ENTRIES);
+    declare(g, "[method]fields.clone", [borrow[HR_FIELDS]], own[HR_FIELDS], HTTP_CLONE);
+    let optError = named_type(l, g, "request-options-error", 0x71, "not-supported immutable other", [0,0,text]);
+    let changed = result_type(l, 0, optError);
+    let opt = borrow[HR_OPTIONS];
+    declare(g, "[constructor]request-options", unit, own[HR_OPTIONS], HTTP_OPTIONS);
+    declare(g, "[method]request-options.clone", [opt], own[HR_OPTIONS], HTTP_CLONE_OPTIONS);
+    declare(g, "[method]request-options.get-connect-timeout", [opt], duration, HTTP_CONNECT);
+    declare(g, "[method]request-options.set-connect-timeout", [opt,duration], changed, HTTP_SET_CONNECT);
+    declare(g, "[method]request-options.get-first-byte-timeout", [opt], duration, HTTP_FIRST);
+    declare(g, "[method]request-options.set-first-byte-timeout", [opt,duration], changed, HTTP_SET_FIRST);
+    declare(g, "[method]request-options.get-between-bytes-timeout", [opt], duration, HTTP_BETWEEN);
+    declare(g, "[method]request-options.set-between-bytes-timeout", [opt,duration], changed, HTTP_SET_BETWEEN);
+    declare(g, "[method]request.get-options", [borrow[HR_REQUEST]], maybeOptions, HTTP_REQ_OPTIONS);
+    declare(g, "[static]request.new", [own[HR_FIELDS], contents, trailers, maybeOptions], net_tuple(l, [own[HR_REQUEST], done]), HTTP_REQUEST);
+    declare(g, "[method]request.get-method", [borrow[HR_REQUEST]], method, HTTP_REQ_METHOD);
+    declare(g, "[method]request.set-method", [borrow[HR_REQUEST], method], ctx.unit_result, HTTP_SET_METHOD);
+    declare(g, "[method]request.get-path-with-query", [borrow[HR_REQUEST]], text, HTTP_REQ_PATH);
+    declare(g, "[method]request.set-path-with-query", [borrow[HR_REQUEST], text], ctx.unit_result, HTTP_SET_PATH);
+    declare(g, "[method]request.get-scheme", [borrow[HR_REQUEST]], schemeOpt, HTTP_REQ_SCHEME);
+    declare(g, "[method]request.set-scheme", [borrow[HR_REQUEST], schemeOpt], ctx.unit_result, HTTP_SET_SCHEME);
+    declare(g, "[method]request.get-authority", [borrow[HR_REQUEST]], text, HTTP_REQ_AUTHORITY);
+    declare(g, "[method]request.set-authority", [borrow[HR_REQUEST], text], ctx.unit_result, HTTP_SET_AUTHORITY);
+    declare(g, "[method]request.get-headers", [borrow[HR_REQUEST]], own[HR_FIELDS], HTTP_REQ_HEADERS);
+    declare(g, "[static]request.consume-body", [own[HR_REQUEST],done], consume, HTTP_CONSUME);
+    declare(g, "[static]response.new", [own[HR_FIELDS],contents,trailers], net_tuple(l, [own[HR_RESPONSE],done]), HTTP_RESPONSE);
+    declare(g, "[method]response.set-status-code", [borrow[HR_RESPONSE],wcomp::U16], ctx.unit_result, HTTP_SET_CODE);
+    declare(g, "[method]response.get-status-code", [borrow[HR_RESPONSE]], wcomp::U16, HTTP_STATUS);
+    declare(g, "[method]response.get-headers", [borrow[HR_RESPONSE]], own[HR_FIELDS], HTTP_RES_HEADERS);
+    declare(g, "[static]response.consume-body", [own[HR_RESPONSE],done], consume, HTTP_RES_CONSUME);
+    declare(handler, "send", [own[HR_REQUEST]], result_type(l, own[HR_RESPONSE], code), HTTP_HANDLE);
     return wcomp::ComponentError {};
 }

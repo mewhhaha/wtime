@@ -5,6 +5,7 @@ import types.types;
 import runtime.store;
 import component.linker;
 import component.indirect;
+import component.transfers;
 import component.error;
 
 let CHANNEL_BLOCKED: u32 = 0xffffffff;
@@ -41,7 +42,7 @@ fn find_channel(inst: const ComponentInstance&, ty: i64, handle: u32, read: bool
     if handle == 0 { return -1; }
     for i in inst.channels.len {
         let ch = inst.channels[i];
-        if ch.scope == scope && ch.ty == ty && (if read { ch.reader } else { ch.writer }) == handle
+        if ch.scope == scope && ch.ty == ty && (!read || (ch.forward < 0 && !ch.held)) && (if read { ch.reader } else { ch.writer }) == handle
             && (ch.host == 0 || ch.host_reads != read) { return i; }
     }
     return -1;
@@ -98,6 +99,51 @@ fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64) -> i64 {
     return pos;
 }
 
+// Relay a completed future without allocating another buffer slot. A
+// chain can arise when several components pass a body on to a consumer.
+// Each hop consumes the source reader and closes the destination writer.
+fn relay_future(inst: ComponentInstance&, index: i64) {
+    var i = index;
+    while inst.channels[i].forward >= 0 {
+        let src = inst.channels[i];
+        if !src.ready && src.writer != 0 { return; }
+        let dest = src.forward;
+        if src.ready {
+            if inst.channels[dest].reader != 0 {
+                inst.channels[dest].value = src.value;
+                inst.channels[dest].payload = src.payload;
+                inst.channels[dest].detail = src.detail;
+                inst.channels[dest].ready = true;
+            } else { inst.buffered_items -= 1; }
+            inst.channels[i].ready = false;
+            inst.channels[i].consumed = true;
+        }
+        inst.channels[i].reader = 0;
+        inst.channels[i].read = WaitTarget {};
+        inst.channels[i].order = 0;
+        inst.channels[i].forward = -1;
+        inst.channels[dest].writer = 0;
+        inst.channels[dest].write_set = 0;
+        inst.live_handles -= 2;
+        notify_reader(inst, dest);
+        i = dest;
+    }
+}
+
+fn forward_future(inst: ComponentInstance&, source: i64, target: i64) -> ComponentError {
+    let a = inst.channels[source];
+    let b = inst.channels[target];
+    if a.reader == 0 || a.forward >= 0 || b.writer == 0 || a.ty != b.ty || a.consumed || b.ready || b.consumed {
+        return canon_error("invalid future transfer");
+    }
+    var end = target;
+    while inst.channels[end].forward >= 0 { end = inst.channels[end].forward; }
+    if end == source { return canon_error("cyclic future transfer"); }
+    inst.channels[source].forward = target;
+    relay_future(inst, source);
+    return ComponentError {};
+}
+
 fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
     if read {
         consume_bytes(inst, index, inst.channels[index].length);
@@ -112,6 +158,7 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
         inst.channels[index].writer = 0;
         inst.channels[index].write_set = 0;
         notify_reader(inst, index);
+        relay_future(inst, index);
     }
     inst.live_handles -= 1;
 }
@@ -148,6 +195,7 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     inst.channels[index].ready = true;
     notify_reader(inst, index);
     inst.buffered_items += 1;
+    relay_future(inst, index);
     return 0, ComponentError {};
 }
 
@@ -173,7 +221,9 @@ fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, p
     if ch.value.ty != 0 {
         let mark = inst.children.len;
         let val = future_value(inst, index);
+        let base = inst.transfers.len;
         let next, _, e = store_payload(s, inst, mem, ptr, val);
+        finish_transfers(inst, base, e.kind != ComponentErrorKind.None || next.ty != 0);
         inst.children.resize(mark, ComponentVal {});
         if e.kind != ComponentErrorKind.None { return 0, e; }
         if next.ty != 0 { return 0, canon_error("unsupported future payload"); }

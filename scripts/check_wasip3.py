@@ -1,7 +1,9 @@
 """Compare Preview 3 commands from Rust component-host v0.15.0."""
 import argparse
 from pathlib import Path
+import socket
 import subprocess
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 GUESTS = ROOT / "tests/fixtures/wasi"
@@ -20,7 +22,106 @@ CASES = {
     "writers": NO_RUN,
     "sockets": NO_RUN,
     "socket-api": NO_RUN,
+    "http": NO_RUN,
+    "http-api": NO_RUN,
+    "http-allow": NO_RUN,
 }
+
+
+def check_http(elf: Path) -> None:
+    """Replay the plain HTTP client cases in wasi_p3.rs with a local peer."""
+    def expect(conn, request):
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            part = conn.recv(4096)
+            assert part and len(data) < 16384, data
+            data.extend(part)
+        assert data.startswith(request + b" HTTP/1.1\r\n"), data
+        return bytes(data)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        sock.settimeout(0.1)
+        cmd = [elf, "--allow-files", GUESTS, "--", GUESTS / "p3-http.wasm",
+               f"127.0.0.1:{sock.getsockname()[1]}", GUESTS / "p3-http-api.wasm", GUESTS / "p3-http-allow.wasm"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def accept():
+                deadline = time.monotonic() + 15
+                while proc.poll() is None and time.monotonic() < deadline:
+                    try:
+                        conn, _ = sock.accept()
+                    except TimeoutError:
+                        continue
+                    conn.settimeout(5)
+                    return conn
+                raise AssertionError("missing HTTP request")
+
+            try:
+                with accept() as conn:
+                    data = expect(conn, b"POST /v3/echo")
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    assert b"x-test: wasi-p3" in head.lower() and b"content-length: 11" in head.lower()
+                    while len(body) < 11:
+                        chunk = conn.recv(12)
+                        assert chunk
+                        body += chunk
+                    assert body == b"req-body-03"
+                    reply = b"hello-from-wasi-http-0.3"
+                    conn.sendall(b"HTTP/1.1 201 Created\r\nx-reply: ok-p3\r\ncontent-length: %d\r\n"
+                                 b"connection: close\r\n\r\n" % len(reply))
+                    time.sleep(0.02)
+                    conn.sendall(reply)
+                ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                with accept() as conn:
+                    data = expect(conn, b"GET /stdin")
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    assert b"content-length: 15" in head.lower()
+                    while len(body) < 15:
+                        chunk = conn.recv(16)
+                        assert chunk
+                        body += chunk
+                    assert body == b"body-from-stdin"
+                    conn.sendall(ok)
+                with accept() as conn:
+                    expect(conn, b"GET /cancel")
+                    assert conn.recv(1) == b"", "cancelled exchange kept its socket open"
+                with accept() as conn:
+                    expect(conn, b"GET /chunked")
+                    body = b"before\r\n0\r\n\r\nafter"
+                    conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+                                 + b"%x\r\n" % len(body) + body + b"\r\n0\r\nx-end-trailer: ok-p3\r\n\r\n")
+                    # Waiting for the next request proves the client did not require EOF.
+                    expect(conn, b"GET /steady")
+                    conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n")
+                    for part in (b"aa", b"bb", b"cc", b"dd"):
+                        time.sleep(0.08)
+                        conn.sendall(part)
+                for n in (1, 2):
+                    with accept() as conn:
+                        for seq in (2*n - 1, 2*n):
+                            expect(conn, b"GET /pool")
+                            body = f"conn={n};seq={seq}".encode()
+                            conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: keep-alive\r\n\r\n"
+                                         % len(body) + body)
+                        # Close despite keep-alive to make the pooled connection stale.
+                with accept() as conn:
+                    expect(conn, b"GET /stall")
+                    conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhi")
+                    time.sleep(0.45)
+                    assert conn.recv(1) == b"", "expected the 100 ms between-bytes timeout"
+                with accept() as conn:
+                    data = expect(conn, b"GET /ok")
+                    assert f"host: localhost:{sock.getsockname()[1]}".encode() in data.lower()
+                    conn.sendall(ok)
+                output = proc.communicate(timeout=15)
+                assert proc.returncode == 0 and output == (b"", b""), output
+            except BaseException:
+                if proc.poll() is None:
+                    proc.kill()
+                print("Preview 3 HTTP guest output", proc.communicate())
+                raise
+    print("  [PASS] Preview 3 HTTP denial, POST, trailers, completion, cancellation, timeouts and pooling")
 
 
 def check(runner: Path, oracle: Path | None = None) -> None:

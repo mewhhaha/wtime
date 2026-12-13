@@ -175,7 +175,9 @@ fn each_header<H>(data: const u8[:]) {
 
 fn add_header(ctx: const Preview2&, data: u8[>..]&, count: i64&, name: const u8[:], value: const u8[:]) -> i64 {
     if !http_token(name) || !http_value(value) { return 0; }
-    if count >= ctx.max_http_headers || data.len-2*count+name.len+value.len > ctx.max_http_header_bytes { return 1; }
+    // Preview 3 charges the colon, space and CRLF as well as field data.
+    let bytes = data.len-2*count+name.len+value.len+(if ctx.preview3 { 4*(count+1) } else { 0 });
+    if count >= ctx.max_http_headers || bytes > ctx.max_http_header_bytes { return if ctx.preview3 { 3 } else { 1 }; }
     for c in name { data.push(http_lower(c)); }
     data.push(0);
     data.append(value);

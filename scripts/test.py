@@ -1129,6 +1129,8 @@ def main() -> int:
             test_preview2_network(tmp, goosew, bootstrap)
             test_preview3_network(tmp, goosew, bootstrap)
             test_preview2_http(tmp, goosew, bootstrap)
+            import check_wasip3
+            check_wasip3.check_http(build_linux_test(tmp, "preview3_http", goosew, bootstrap))
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
                           "--encoder", str(build_dir / "wtime-conformance")])
             print("  [WASI] " + limits.stdout.strip())

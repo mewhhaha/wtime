@@ -7,21 +7,21 @@ import runtime.store;
 import component.linker;
 import component.error;
 import component.channels;
+import component.resource;
 import wasi.context;
 import wasi.fs_types;
 import wasi.p3_files;
+import wasi.p3_http;
+import wasi.http_types;
 import wasi.p3_sockets;
 import wasi.net_types;
 import wasi.preview2;
-import wasi.stdio;
+import wasi.p3_stdio;
 import wasi.clock;
 import wasi.random;
 
 let P3_RUN = "wasi:cli/run@0.3.0";
 let P3_CWD: u32 = 300;
-let P3_INPUT: u32 = 301;
-let P3_OUTPUT: u32 = 302;
-let P3_ERROR: u32 = 303;
 
 fn add_preview3(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
     ctx.preview3 = true;
@@ -55,63 +55,26 @@ fn add_preview3(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
             pair[..if i == 0 { 0 } else { 1 }], if i == 0 { ctx.cli.stdin } else { ctx.cli.completion }, P3_INPUT+(i as u32));
         if f.kind != wcomp::ComponentErrorKind.None { return f; }
     }
+    let http = add_p3_http(l, ctx);
+    if http.kind != wcomp::ComponentErrorKind.None { return http; }
     let sockets = add_p3_sockets(l, ctx);
     if sockets.kind != wcomp::ComponentErrorKind.None { return sockets; }
     return add_filesystem(l, ctx);
 }
 
-fn finish_stdio(ctx: Preview2&, inst: wcomp::ComponentInstance&, index: i64) -> wcomp::ComponentError {
-    let ch = inst.channels[index];
-    wcomp::close_endpoint(inst, index, ch.host_reads);
-    inst.channels[index].host = 0;
-    let status, e = wcomp::resolve_future(inst, ch.completion, wcomp::ComponentVal { ty: ctx.cli.status, .. });
-    wcomp::close_endpoint(inst, ch.completion, false);
-    if status == wcomp::CHANNEL_BLOCKED { return wcomp::component_error(wcomp::ComponentErrorKind.LimitExceeded, "async buffer full"); }
-    return e;
-}
-
-fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, index: i64, requested: i64) -> wcomp::ComponentError {
-    let ch = inst.channels[index];
-    if ch.host_reads {
-        let bytes = inst.channel_bytes[ch.first..ch.first+ch.length];
-        if ch.host == P3_OUTPUT { write_stdout(bytes); } else { write_stderr(bytes); }
-        wcomp::consume_bytes(inst, index, ch.length);
-        if ch.writer == 0 { return finish_stdio(ctx, inst, index); }
-        return wcomp::ComponentError {};
-    }
-    if ch.reader == 0 { return finish_stdio(ctx, inst, index); }
-    let room = wcomp::channel_capacity(inst);
-    let want = if room < requested { room } else { requested };
-    if want == 0 { return wcomp::ComponentError {}; }
-    var n: i64 = 0;
-    if s.wasi_inherit_stdin {
-        var data: u8[>..] = [];
-        data.resize(want, 0);
-        loop {
-            if epoch_expired(ctx) { return epoch_error(); }
-            if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during read"); }
-            n = stdio_read(data);
-            if n == -4 { continue; }
-            if n != -11 { break; }
-            let ready = stdio_poll(1, 10);
-            if ready < 0 && ready != -4 { n = ready; break; }
-        }
-        if n < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "stdin read failed"); }
-        let start = wcomp::reserve_bytes(inst, index, n);
-        for i in n { inst.channel_bytes[start+i] = data[i]; }
-    } else {
-        let left = s.wasi_stdin.len-s.wasi_stdin_pos;
-        n = if left < want { left } else { want };
-        let start = wcomp::reserve_bytes(inst, index, n);
-        for i in n { inst.channel_bytes[start+i] = s.wasi_stdin[s.wasi_stdin_pos+i]; }
-        s.wasi_stdin_pos += n;
-    }
-    if n == 0 { return finish_stdio(ctx, inst, index); }
-    return wcomp::ComponentError {};
-}
-
 fn preview3_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
+        let p = event.destructor.payload;
+        if p.kind == ctx.http.ids[HR_REQUEST] || p.kind == ctx.http.ids[HR_RESPONSE] {
+            return p3_http_drop(ctx, s, inst, p.key);
+        }
+    }
+    if event.id >= HTTP_ERR && event.id <= HTTP_CLONE_OPTIONS {
+        let err = p3_http_call(ctx, s, inst, event, args, result);
+        if epoch_expired(ctx) { return epoch_error(); }
+        return err;
+    }
     if event.id >= NET_INSTANCE && event.id <= P3_DISCONNECT {
         let err = p3_socket_call(ctx, s, inst, event, args, result);
         if epoch_expired(ctx) { return epoch_error(); }

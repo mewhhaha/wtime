@@ -79,6 +79,8 @@ struct ComponentHostCall {
     id: u32,
     destructor: PendingDtor = PendingDtor {},
     poll: i64 = -1,
+    // A pending host operation can return an opaque token in result.bits.
+    token: u64 = 0,
 }
 
 struct ResourceBinding {
@@ -105,6 +107,7 @@ struct PendingLower {
     children: i64 = 0,
     retptr: u64 = 0,
     poll: i64 = 0,
+    token: u64 = 0,
 }
 
 struct TaskFrame {
@@ -149,6 +152,8 @@ struct Channel {
     host_reads: bool = false,
     host_key: u64 = 0,
     completion: i64 = -1,
+    forward: i64 = -1,
+    held: bool = false,
 }
 
 // Group zero contains host definitions. Instantiation copies them so that
@@ -187,6 +192,9 @@ root struct ComponentInstance {
     cooperative: bool = false,
     wake_ns: i64 = -1,
     parked: bool = false,
+    host_func: i64 = -1,
+    host_poll: i64 = 0,
+    host_token: u64 = 0,
     lower: PendingLower = PendingLower {},
     tasks: TaskFrame[>..] = [],
     sync_slots: u32[2] = [0; 2],

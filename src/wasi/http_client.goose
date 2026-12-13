@@ -244,20 +244,26 @@ fn http_open(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, options:
         if opts { msg.configured = opts.configured; msg.timeouts = opts.timeouts; }
         unref_message(ctx,k);
     }
-    var code: i64 = 35;
-    let req = ctx.messages.get(key);
-    if req { code = http_destination(ctx,req,msg.exchange.addr); }
-    if code < 0 && ctx.inflight_http >= ctx.max_inflight_http_requests { code = 11; }
-    if code >= 0 { unref_message(ctx,key); return code,wcomp::ComponentError {}; }
-    msg.exchange.request = key;
-    msg.exchange.active = true;
-    msg.exchange.deadline = http_deadline(ctx,msg,3);
-    ctx.inflight_http += 1;
-    let future = new_message(ctx,msg);
+    let future, code = start_http_exchange(ctx, key, msg);
+    if code >= 0 { unref_message(ctx,key); return code, wcomp::ComponentError {}; }
     var val = wcomp::ComponentVal {};
     let e = http_own(ctx,inst,val,HR_FUTURE,future);
     if e.kind != wcomp::ComponentErrorKind.None { return -1,e; }
     let _ = http_progress(ctx,future);
     out = wcomp::variant_value(inst,out.ty,0,val);
     return -1,wcomp::ComponentError {};
+}
+
+fn start_http_exchange(ctx: Preview2&, key: u64, msg: HttpMessage&) -> u64, i64 {
+    var code: i64 = 35;
+    let req = ctx.messages.get(key);
+    if req { code = http_destination(ctx,req,msg.exchange.addr); }
+    if code < 0 && ctx.inflight_http >= ctx.max_inflight_http_requests { code = 11; }
+    if code >= 0 { return 0, code; }
+    msg.exchange.request = key;
+    msg.exchange.active = true;
+    msg.exchange.deadline = http_deadline(ctx,msg,3);
+    ctx.inflight_http += 1;
+    let future = new_message(ctx,msg);
+    return future, -1;
 }

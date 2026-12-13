@@ -446,7 +446,14 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
     if action >= 5 {
         if op < 21 { return close_stream(inst, index, read, H); }
-        close_endpoint(inst, index, read);
+        if read && inst.channels[index].ready {
+            let mark = inst.children.len;
+            let value, e = take_future(inst, index);
+            if e.kind != ComponentErrorKind.None { return e; }
+            close_endpoint(inst, index, true);
+            discard_result(eng, s, inst, value, inst.limits.max_type_depth, H);
+            inst.children.resize(mark, ComponentVal {});
+        } else { close_endpoint(inst, index, read); }
         return ComponentError {};
     }
     if action > 2 { return canon_error("no pending operation to cancel"); }
@@ -498,13 +505,23 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     } else {
         let ty = channel_element(inst, a.target);
         var value = ComponentVal {};
+        let transfer = inst.transfers.len;
+        let children = inst.children.len;
+        let bytes = inst.bytes.len;
         if ty != 0 {
-            if !direct_value(inst.bindings, ty) || handle_kind(inst.bindings, ty) != 0 { return canon_error("unsupported future payload"); }
             let val, e = lift_memory(inst, s, a.options, ty, ptr, inst.limits.max_type_depth);
-            if e.kind != ComponentErrorKind.None { return e; }
+            if e.kind != ComponentErrorKind.None {
+                finish_transfers(inst, transfer, true);
+                inst.children.resize(children, ComponentVal {});
+                inst.bytes.resize(bytes, 0);
+                return e;
+            }
             value = val;
         }
         let status, e = resolve_future(inst, index, value);
+        finish_transfers(inst, transfer, e.kind != ComponentErrorKind.None || status != 0);
+        inst.children.resize(children, ComponentVal {});
+        inst.bytes.resize(bytes, 0);
         if e.kind != ComponentErrorKind.None { return e; }
         s.stack.push(wtype::val_u32(status));
     }
@@ -746,9 +763,12 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     }
     result = ComponentVal {};
     if f.host {
-        let event = ComponentHostCall { id: f.address, .. };
+        let polling = inst.cooperative && inst.call_depth == 0 && sig.tag == 0x43;
+        let event = ComponentHostCall { id: f.address, poll: if polling { inst.host_poll } else { -1 },
+            token: if polling { inst.host_token } else { 0 }, .. };
         let e = H(event, args, &result);
         if e.kind != ComponentErrorKind.None { return e; }
+        if result.pending && polling { return ComponentError {}; }
         if result.pending || result.ty != sig.result { return canon_error("component result type mismatch"); }
         return ComponentError {};
     }
@@ -1102,14 +1122,21 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     inst.lower = PendingLower {};
     var result = ComponentVal {};
     var e = ComponentError {};
-    if s.cancelled { e = canon_error("execution cancelled"); }
+    if s.cancelled {
+        if state.token != 0 {
+            let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
+            let _ = H(event, inst.arguments[first..], &result);
+        }
+        e = canon_error("execution cancelled");
+    }
     else if inst.cooperative && adapter.options.asynchronous && f.host && inst.call_depth == 1 {
-        let event = ComponentHostCall { id: f.address, poll: state.poll, .. };
+        let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
         e = H(event, inst.arguments[first..], &result);
         if e.kind == ComponentErrorKind.None && result.pending {
             inst.lower = state;
             inst.lower.poll += 1;
-            inst.wake_ns = 0;
+            inst.lower.token = result.bits;
+            if inst.wake_ns < 0 { inst.wake_ns = 0; }
             if state.poll == 0 {
                 s.stack.push(wtype::val_u32(2));
                 s.pause_after_host = true;

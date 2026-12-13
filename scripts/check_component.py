@@ -126,8 +126,8 @@ def check_preview3_fixtures(calls):
     interface = re.compile(rb"wasi:[a-z0-9-]+/[a-z0-9-]+@0\.3\.")
     observed = named | {(row[0], row[2]) for row in calls if interface.search(bytes.fromhex(row[2]))}
     for label, inputs, min_guests, min_callers, min_matches in (
-        ("wasi_p3_* tests", named, 18, 21, 10),
-        ("including other 0.3 callers", observed, 28, 29, 13),
+        ("wasi_p3_* tests", named, 18, 21, 13),
+        ("including other 0.3 callers", observed, 28, 29, 16),
     ):
         guests = {binary for _, binary in inputs}
         names = {name for name, _ in inputs}

@@ -17,6 +17,7 @@ import wasi.sockets;
 import wasi.socket_io;
 import wasi.native;
 import wasi.p3_files;
+import wasi.http_fields;
 
 let P3_SEND: u32 = 152;
 let P3_RECEIVE: u32 = 153;
@@ -91,7 +92,14 @@ fn add_p3_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::Componen
 fn p3_lookup(ctx: Preview2&, inst: wcomp::ComponentInstance&, name: const u8[:],
     ty: i64, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     var r = Resolver {};
-    let failure = resolve_literal(ctx, name, r);
+    var failure = resolve_literal(ctx, name, r);
+    // Name lookup has no port. A host grant permits lookup, while send
+    // still checks the exact port against the original authority.
+    if failure == 1 {
+        for grant in ctx.http_grants {
+            if http_eq(grant.host, name) { failure = 0; break; }
+        }
+    }
     if failure != 0 || r.error != 0 {
         let code: u64 = if failure == 1 { 0 } else if failure != 0 { 1 } else { 2 };
         out = wcomp::variant_value(inst, ty, 1, wcomp::ComponentVal { ty: field_type(inst, ty, 1), bits: code, .. });

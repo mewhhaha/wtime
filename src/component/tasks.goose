@@ -10,6 +10,31 @@ import component.waitables;
 import component.transfers;
 import types.types;
 
+// A host re-export has no interpreter frames. Retain the original arguments
+// across polls, and give the host a final poll on Store cancellation.
+fn poll_host<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64,
+    result: ComponentVal&) -> i64, ComponentError {
+    inst.wake_ns = -1;
+    inst.parked = false;
+    inst.cooperative = true;
+    let err = invoke_component(eng, s, inst, id, inst.arguments, result, H);
+    inst.cooperative = false;
+    if err.kind == ComponentErrorKind.None && result.pending && !s.cancelled {
+        inst.parked = true;
+        inst.host_func = id;
+        inst.host_poll += 1;
+        inst.host_token = result.bits;
+        if inst.wake_ns < 0 { inst.wake_ns = 0; }
+        return inst.wake_ns, err;
+    }
+    inst.host_func = -1;
+    inst.host_token = 0;
+    inst.host_poll = 0;
+    inst.arguments.clear();
+    if s.cancelled { return -1, canon_error("execution cancelled"); }
+    return -1, err;
+}
+
 // Poll one top-level async lift per Store. The core interpreter retains
 // checked frames, fuel, labels and live roots while a host timer is pending.
 // A nonnegative deadline means the caller should poll this instance again.
@@ -23,6 +48,12 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
         }
         let id, err = get_func(inst, name, interface);
         if err.kind != ComponentErrorKind.None { return -1, err; }
+        let f = inst.bindings.funcs[id];
+        if f.host && inst.bindings.types[f.signature-128].tag == 0x43 {
+            if inst.arguments.len != 0 { return -1, canon_error("async call requires idle arguments"); }
+            for arg in args { inst.arguments.push(arg); }
+            return poll_host(eng, s, inst, id, result, H);
+        }
         if !inst.bindings.funcs[id].options.asynchronous { return -1, canon_error("expected an async lift"); }
         inst.error = ComponentError {};
         inst.cooperative = true;
@@ -31,6 +62,7 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
         return inst.wake_ns, e;
     }
     if !s.cancelled && clock_ns() < inst.wake_ns { return inst.wake_ns, ComponentError {}; }
+    if inst.host_func >= 0 { return poll_host(eng, s, inst, inst.host_func, result, H); }
     inst.wake_ns = -1;
     inst.parked = false;
     inst.call_depth += 1;
