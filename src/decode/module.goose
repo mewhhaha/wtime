@@ -112,6 +112,7 @@ struct DataRec {
 }
 
 struct ElementRec {
+    function_indices: bool = false,
     mode: SegmentModeKind = SegmentModeKind.Passive,
     table_idx: u32 = 0,
     offset_expr: ExprSpan = ExprSpan {},

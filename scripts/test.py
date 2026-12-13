@@ -230,9 +230,36 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/vectors_tables.wast"),
             str(ROOT / "tests/fixtures/conformance/type_identity.wast"),
             str(ROOT / "tests/fixtures/conformance/instances_arrays.wast"),
+            str(ROOT / "tests/fixtures/interactions/exact-compact.wast"),
+            str(ROOT / "tests/fixtures/interactions/shared-wide-simd.wast"),
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout
+    # MVP index-form elements are legal even though explicit ref.func is
+    # unavailable. Only the historical corpus enables mutable exports.
+    strict = tmp / "strict.wast"
+    strict.write_text("""(module
+      (type $f (func (result i32)))
+      (func $answer (type $f) i32.const 42)
+      (table funcref (elem $answer))
+      (func (export "call") (result i32) i32.const 0 call_indirect (type $f)))
+    (assert_return (invoke "call") (i32.const 42))
+    (module (global (export "g") (mut i32) (i32.const 0)))
+    """)
+    result = run([conf, "run", "--profile", "mvp", str(strict)], expect=1)
+    assert "total: passed=1 failed=1 unsupported=0 setup=1" in result.stdout, result.stdout
+    assert "mutable exported globals disabled" in result.stderr, result.stderr
+    historical = tmp / "mvp" / "historical.wast"
+    historical.parent.mkdir()
+    historical.write_text(strict.read_text() + """
+    (module (func (export "nan") (result f32) (f32.const nan)))
+    (assert_return_canonical_nan (invoke "nan"))
+    (assert_trap (invoke "nan") "unreachable")
+    (assert_invalid (module (func)) "type mismatch")
+    """)
+    result = run([conf, "run", "--profile", "mvp", str(historical)], expect=1)
+    assert "total: passed=2 failed=2 unsupported=0 setup=3" in result.stdout, result.stdout
+    assert "compatibility_assertions" not in result.stdout
     # The harness itself must reject false positives, especially when
     # the encoder fails before a validation assertion reaches the engine.
     negative = tmp / "wrong_expectations.wast"

@@ -50,7 +50,11 @@ python3 -B scripts/conformance.py --suite core3 --filter f32 --filter f64 --orac
 
 Use `--cache DIR` to reuse an existing corpus checkout. The script checks selected file hashes against `docs/architecture/corpus-lock.json`. It runs files separately with a timeout and records diagnostics in `build/<suite>.json`. A failure, unsupported directive, missing result or count mismatch fails the comparison. Without `--oracle` the script only checks Goose results.
 
-`matched_in_clean_files` includes only assertions from files where Goose reported no problems and matched the reference count. Setup directives are counted separately. This metric cannot prove that the two implementations reject every input for the same reason. The historical Rust reports include instrumentation and compatibility handling that the Goose runner does not yet reproduce.
+`matched_in_clean_files` includes only assertions from files where Goose reported no problems and matched the reference count. Setup directives are counted separately. This metric cannot prove that the two implementations reject every input for the same reason. The historical Rust reports also include execution instrumentation. The Goose comparison measures outcomes and counts.
+
+Each explicit profile uses the Rust conformance limits of 10 million fuel per invocation, 512 guest call frames and 64 MiB per memory. The runner recognizes the historical wg-1.0 corpus by the `mvp` path component, as Rust does. It supports the old NaN directives and segment syntax, permits mutable global imports and exports, and checks current instantiation traps for out-of-range segments. Ordinary scripts retain strict MVP settings.
+
+The report counts `compatibility_assertions` separately within the total. These include historical invalid cases rejected by disabled features, segment traps and the expectation changes from Rust v0.15.0 in [compatibility.goose](../src/conformance/compatibility.goose). The latter require the original SHA-256 digest and directive byte offset. They check current behavior for padded indices, unreachable code, writes before a segment trap and stack-switching tags. No assertion is skipped. When using `--oracle`, each file must also match Rust's compatibility count.
 
 ## Automatic optimization
 

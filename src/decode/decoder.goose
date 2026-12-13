@@ -1092,6 +1092,7 @@ fn decode_module_opt(
                         m.elem_exprs.push(sp);
                     }
                 } else {
+                    el.function_indices = true;
                     // Index-form elements are all ref.func, so none can be
                     // null when typed function references are available.
                     if s.features.function_references { el.ref_type.nullable = false; }

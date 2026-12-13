@@ -16,9 +16,11 @@ struct SNode {
     first_child: i64 = -1,
     next_sibling: i64 = -1,
     line: i64 = 1,
+    source_offset: i64 = 0,
 }
 
 root struct SExprDoc {
+    legacy_segments: bool = false,
     nodes: SNode[>..] = [],
     text: u8[>..] = [],
     roots: i64[>..] = [],
@@ -255,7 +257,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             err.append("unexpected token"); return false, err;
         }
         let nid = doc.nodes.len;
-        doc.nodes.push(SNode { kind: SNodeKind.Atom, text_start: tstart, text_len: doc.text.len - tstart, line: line, .. });
+        doc.nodes.push(SNode { kind: SNodeKind.Atom, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: pos - (doc.text.len - tstart), .. });
         if open_lists.len == 0 {
             doc.roots.push(nid);
         } else {

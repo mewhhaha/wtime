@@ -63,6 +63,12 @@ fn func_inst_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: 
     return true;
 }
 
+fn exact_func_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: i64, type_idx: u32) -> bool {
+    if fi.is_host { return func_inst_matches(eng, s, fi, mod_id, type_idx); }
+    return wval::equivalent_type(eng.pool, eng.modules[fi.mod_id].subtypes_start, fi.type_idx,
+        eng.modules[mod_id].subtypes_start, type_idx);
+}
+
 fn ref_matches_heap_runtime(
     eng: const Engine&,
     s: const Store&,
@@ -108,11 +114,12 @@ fn ref_matches_heap_runtime(
         ExactDefined => {
             if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
                 let obj = s.gc_objs[rv.idx];
-                return obj.mod_id == mod_id && obj.type_idx == target.idx;
+                return wval::equivalent_type(eng.pool, eng.modules[obj.mod_id].subtypes_start, obj.type_idx,
+                    eng.modules[mod_id].subtypes_start, target.idx);
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];
-                return !fi.is_host && fi.mod_id == mod_id && fi.type_idx == target.idx;
+                return exact_func_matches(eng, s, fi, mod_id, target.idx);
             }
             return false;
         },
@@ -2149,6 +2156,8 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             },
             ExactFunc => {
                 if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected exact func)"); }
+                let fi = s.funcs[ext.addr];
+                if !exact_func_matches(eng, s, fi, mod_id, imp.type_idx) { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible exact function import"); }
                 f_addrs.push(ext.addr);
             },
             Table => {

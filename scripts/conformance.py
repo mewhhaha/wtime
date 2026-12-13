@@ -63,6 +63,7 @@ def run_file(args, path, profile, scratch):
                 original[key] for key in ("skipped", "failed", "unsupported", "text_tool_errors")):
             raise RuntimeError(f"Incomplete Rust reference on {path}")
         record["expected"] = original["selected"]
+        record["expected_compatibility"] = original["compatibility_assertions"]
     try:
         result = subprocess.run([args.runner, "run", "--profile", profile, path],
                                 capture_output=True, timeout=args.timeout)
@@ -73,6 +74,8 @@ def run_file(args, path, profile, scratch):
         return {**record, "error": f"exit {result.returncode} without totals",
                 "diagnostic": result.stderr[:500].decode(errors="replace")}
     passed, failed, unsupported, setup = map(int, match.groups())
+    compatibility = re.search(rb"^compatibility_assertions=(\d+)$", result.stdout, re.MULTILINE)
+    record["compatibility"] = int(compatibility[1]) if compatibility else 0
     record.update(passed=passed, failed=failed, unsupported=unsupported, setup=setup)
     if result.stderr:
         record["diagnostic"] = result.stderr[:500].decode(errors="replace")
@@ -82,6 +85,8 @@ def run_file(args, path, profile, scratch):
         record["error"] = "no checks or setup"
     elif args.oracle and passed != record["expected"]:
         record["error"] = "assertion count mismatch"
+    elif args.oracle and record["compatibility"] != record["expected_compatibility"]:
+        record["error"] = "compatibility assertion count mismatch"
     else:
         record["ok"] = True
     return record
@@ -113,6 +118,7 @@ def main():
     summary = {"suite": args.suite, "profile": profile,
                "lock_sha256": hashlib.sha256(LOCK.read_bytes()).hexdigest(),
                "files": len(records), "clean_files": sum(x["ok"] for x in records.values()),
+               "compatibility_assertions": sum(x.get("compatibility", 0) for x in records.values()),
                "reported_passes": sum(x.get("passed", 0) for x in records.values()),
                "incomplete_files": sum("passed" not in x for x in records.values())}
     if args.oracle:

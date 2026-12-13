@@ -44,12 +44,19 @@ fn main() {
             if argv[3] == "mvp" { cfg.features = wtype::features_mvp(); }
             else if argv[3] == "stable-core" { cfg = wtype::config_default(); }
             else if argv[3] != "all-phase3-core" { write_stderr("unknown profile\n"); exit(1); }
+            // Match the reference conformance adapter's resource policy.
+            cfg.limits.has_fuel = true;
+            cfg.limits.fuel = 10000000;
+            cfg.limits.max_call_depth = 512;
+            cfg.limits.max_memory_pages = 0xffffffffffffffff;
+            cfg.limits.max_memory_bytes = 67108864;
             first = 4;
         }
         if argv.len <= first {
             write_stderr("wtime-conformance: run requires at least one .wast path\n");
             exit(1);
         }
+        var compatibility: i64 = 0;
         var total_passed: i64 = 0;
         var total_failed: i64 = 0;
         var total_setup: i64 = 0;
@@ -63,7 +70,14 @@ fn main() {
                 exit(1);
             }
             var rep: u8[>..] = [];
-            let r = wconf::run_wast_script(src, cfg, rep);
+            // The wg-1.0 corpus uses pre-bulk-memory segment syntax and
+            // permits mutable global imports and exports. Keep strict MVP
+            // for ordinary user scripts, as the reference runner does.
+            let legacy = starts_with(argv[i], "mvp/") || find(argv[i], "/mvp/") >= 0;
+            var script_cfg = cfg;
+            if legacy { script_cfg.features.mutable_globals = true; }
+            let r = wconf::run_wast_script(src, script_cfg, legacy, rep);
+            compatibility += r.compatibility;
             total_setup += r.setup;
             total_unsupported += r.unsupported;
             total_passed += r.passed;
@@ -75,6 +89,7 @@ fn main() {
         }
         var sum: u8[>..] = [];
         format(sum, "total: passed=", total_passed, " failed=", total_failed, " unsupported=", total_unsupported, " setup=", total_setup, "\n");
+        if compatibility > 0 { format(sum, "compatibility_assertions=", compatibility, "\n"); }
         write_stdout(sum);
         exit(if total_failed == 0 && total_unsupported == 0 { 0 } else { 1 });
     }

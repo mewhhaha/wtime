@@ -269,6 +269,24 @@ fn validate_mem_access(
     return e;
 }
 
+fn function_reference_heap(m: const wdec::Module&, features: const wtype::FeatureSet&, func: u32, type_idx: u32) -> wtype::HeapType {
+    if !features.function_references { return wtype::heap_abstract(wtype::HeapKind.Func); }
+    if features.custom_descriptors {
+        if func >= m.imported_funcs { return wtype::heap_exact(type_idx); }
+        var index: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+                if index == func {
+                    if imp.kind == wdec::ImportKindTag.ExactFunc { return wtype::heap_exact(type_idx); }
+                    break;
+                }
+                index += 1;
+            }
+        }
+    }
+    return wtype::heap_defined(type_idx);
+}
+
 fn validate_const_expr(
     m: const wdec::Module&,
     features: const wtype::FeatureSet&,
@@ -315,7 +333,7 @@ fn validate_const_expr(
             if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
             let tidx, ok = wdec::mod_func_type_idx(m, ins.a);
             if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown function in ref.func"); }
-            let h = if features.function_references { wtype::heap_defined(tidx) } else { wtype::heap_abstract(wtype::HeapKind.Func) };
+            let h = function_reference_heap(m, features, ins.a, tidx);
             stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: h }));
         } else if op == 0x6A || op == 0x6B || op == 0x6C {
             if !features.extended_const { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "extended constant expressions disabled"); }
@@ -409,7 +427,8 @@ fn validate_const_expr(
                     }
                 }
             }
-            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) }));
+            let h = if features.custom_descriptors { wtype::heap_exact(ins.a) } else { wtype::heap_defined(ins.a) };
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: h }));
         } else if op == 0xFB1A {
             // any.convert_extern
             if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
@@ -693,7 +712,8 @@ fn validate_gc_insn(
             let _, e2 = pop_expect(m, st, wtype::vt_i32());
             if !wtype::err_is_ok(e2) { return e2; }
         }
-        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) })), max_stack);
+        let h = if features.custom_descriptors { wtype::heap_exact(ins.a) } else { wtype::heap_defined(ins.a) };
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: h })), max_stack);
     }
     if sub >= 11 && sub <= 14 {
         // array.get / get_s / get_u / set
@@ -1432,9 +1452,8 @@ fn validate_function_body(
             if !wtype::err_is_ok(em) { return em; }
         } else if op == 0x3F || op == 0x40 {
             // memory.size / memory.grow
-            if ins.a != 0 && !features.multi_memory {
-                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "multi-memory disabled");
-            }
+            // The module-wide memory count already enforces multi-memory.
+            // A nonexistent index is a validation error in every profile.
             let mt, ok = wdec::mod_memory_type(m, ins.a);
             if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
             let it = wtype::index_val_type(mt.index_type);
@@ -1602,7 +1621,7 @@ fn validate_function_body(
             if (ins.a as i64) >= st.declared_funcs.len || !st.declared_funcs[ins.a] {
                 return wtype::err_new(wtype::ErrorKind.Validation, "undeclared function reference");
             }
-            let h = if features.function_references { wtype::heap_defined(tidx) } else { wtype::heap_abstract(wtype::HeapKind.Func) };
+            let h = function_reference_heap(m, features, ins.a, tidx);
             let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: h })), max_stack);
             if !wtype::err_is_ok(ep) { return ep; }
         } else if op == 0xD3 {
@@ -1904,6 +1923,10 @@ fn validate_memory_type(mt: wtype::MemoryType, features: const wtype::FeatureSet
             return wtype::err_new(wtype::ErrorKind.Validation, "unsupported custom page size (only 1 or 65536 bytes)");
         }
     }
+    if mt.index_type == wtype::IndexType.I32
+        && (mt.limits.min > 0xFFFFFFFF || (mt.limits.has_max && mt.limits.max > 0xFFFFFFFF)) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory32 page count exceeds u32");
+    }
     let max_pages = wtype::memory_addressable_pages(mt);
     if mt.limits.min > max_pages {
         return wtype::err_new(wtype::ErrorKind.Validation, "memory size exceeds addressable range");
@@ -2132,6 +2155,14 @@ fn validate_module_sections(
             if !wtype::err_is_ok(eoff) { return eoff; }
         }
         for j in el.items_start..el.items_start + el.items_len {
+            // Index-form segments predate reference types. The decoder
+            // synthesizes ref.func for execution, but MVP checks only the index.
+            if el.function_indices && !features.reference_types {
+                let idx = m.insns[m.elem_exprs[j].start].a;
+                let _, known = wdec::mod_func_type_idx(m, idx);
+                if !known { return wtype::err_new(wtype::ErrorKind.Validation, "unknown function in element segment"); }
+                continue;
+            }
             let eitem = validate_const_expr(m, features, m.elem_exprs[j], wtype::vt_ref(el.ref_type), total_globals, st.declared_funcs);
             if !wtype::err_is_ok(eitem) { return eitem; }
         }

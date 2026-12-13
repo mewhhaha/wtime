@@ -177,7 +177,7 @@ fn heap_matches(m: const wdec::Module&, sub: wtype::HeapType, sup: wtype::HeapTy
     }
     // Exact target only accepts exact same type or matching bottom (handled above)
     if sup.kind == wtype::HeapKind.ExactDefined {
-        return sub.kind == wtype::HeapKind.ExactDefined && sub.idx == sup.idx;
+        return sub.kind == wtype::HeapKind.ExactDefined && equivalent_type(m, 0, sub.idx, 0, sup.idx);
     }
     // Abstract supertypes
     if sup.kind == wtype::HeapKind.Any {
