@@ -58,7 +58,7 @@ def main():
     # Cargo compiles the original consumer and all host dependencies first.
     cargo = subprocess.run(["cargo", "test", "--locked", "--test", "macro_bindgen",
                             "--message-format=json-render-diagnostics"], cwd=tool,
-                           stdout=subprocess.PIPE, text=True, check=True)
+                           stdout=subprocess.PIPE, text=True)
     libraries = set()
     for line in cargo.stdout.splitlines():
         if not line.startswith("{"):
@@ -67,6 +67,7 @@ def main():
         message = json.loads(line)
         if message["reason"] == "compiler-artifact":
             libraries.update(Path(f) for f in message["filenames"] if f.endswith(".rlib"))
+    cargo.check_returncode()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td).resolve()
         driver = build_test(tmp, "bindgen_macro", build.find_goosew(args.goosew), build.find_prev_wtime_aot(args.wtime_aot))

@@ -74,9 +74,10 @@ jobs:
           python3 -B scripts/check_bindgen_fixtures.py .cache/rust-oracle --compile-guests --execute-hosts
 
       - name: Run the original Rust proc macro tests with the Goose generator
-        run: >
-          python3 -B scripts/check_bindgen_macro.py .cache/rust-oracle
-          --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+        run: |
+          (cd .cache/rust-oracle && rustup target add wasm32-unknown-unknown)
+          python3 -B scripts/check_bindgen_macro.py .cache/rust-oracle \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
       - name: Check release inputs, profiles and generated execution vectors
         run: |
