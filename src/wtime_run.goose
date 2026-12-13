@@ -10,6 +10,7 @@ import runtime.store;
 import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
+import wasi.preview1_files;
 import wasi.command;
 import wasi.context;
 import wasi.filesystem;
@@ -165,7 +166,15 @@ fn main() {
             }
             exit(code);
         }
-        if ctx.mounts.len > 0 { write_stderr("wtime-run: directory mounts require a component\n"); exit(1); }
+        // The module format selects the owner of the pinned mount handles.
+        var files = wwasi::Preview1Files {};
+        for m in ctx.mounts {
+            if !wwasi::p1_preopen(files, m.fd, ctx.mount_names[m.start..m.end], (m.flags & 32) != 0) {
+                write_stderr("wtime-run: too many directory mounts\n");
+                exit(1);
+            }
+        }
+        ctx.mounts.clear();
         let hosts = wwasi::wasi_register_imports(eng, store);
         if !wtype::err_is_ok(hosts) {
             write_stderr("wtime-run: ");
@@ -175,13 +184,14 @@ fn main() {
         }
         let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
-        let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch(store, hk, hid) };
+        let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
         if !wtype::err_is_ok(ei) { write_stderr("wtime-run: instantiate failed\n"); exit(1); }
         let _ = wwasi::wasi_attach_instance(store, inst_id);
         let ext, found = wrt::store_instance_export(store, inst_id, "_start");
         if found && ext.kind == wtype::ExternalKind.Func {
             var no_args: wtype::Value[>..] = [];
-            let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid => wwasi::wasi_dispatch(store, hk, hid) };
+            let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
+            wwasi::p1_close_all(files);
             if store.wasi_exited { exit(store.wasi_exit_code); }
             if out.kind == wrt::OutcomeKind.Error { exit(wtype::cli_exit_code(out.err.kind)); }
         }

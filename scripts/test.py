@@ -724,6 +724,36 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     r = run([wasi, str(wasi_wasm), "--", "arg1", "arg2"], expect=3)
     assert r.stdout == "wasi-ok\n", repr(r.stdout)
 
+    if sys.platform == "linux" and os.uname().machine == "x86_64":
+        wat = tmp / "p1_file.wat"
+        wat.write_text("""(module
+          (import "wasi_snapshot_preview1" "path_open" (func $open
+            (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write
+            (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 16) "sub/out")
+          (data (i32.const 32) "hello")
+          (func (export "_start") (local $err i32)
+            (local.set $err (call $open (i32.const 3) (i32.const 0) (i32.const 16)
+              (i32.const 7) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 8)))
+            (if (local.get $err) (then (call $exit (local.get $err))))
+            (i32.store (i32.const 0) (i32.const 32))
+            (i32.store (i32.const 4) (i32.const 5))
+            (call $exit (call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12)))))""")
+        wasm = str(wat.with_suffix(".wasm"))
+        run([conf, "encode", str(wat), "-o", wasm])
+        mount = tmp / "preview1-dir"
+        (mount / "sub").mkdir(parents=True)
+        output = mount / "sub/out"
+        run([wrun, "--ro-dir", f"{mount}::/work", wasm], expect=76)
+        assert not output.exists()
+        for runner, spec in ((wrun, f"{mount}::/work"), (wasi, str(mount))):
+            run([runner, "--dir", spec, wasm])
+            assert output.read_bytes() == b"hello"
+            output.unlink()
+
     # The instruction after proc_exit must never execute. A standalone
     # unreachable without proc_exit must still be reported as a real trap.
     for status in (0, 42, None):

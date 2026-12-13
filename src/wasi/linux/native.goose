@@ -1,6 +1,6 @@
 namespace wwasi;
 
-// Only the temporary compiler used to link wtime-run has these imports.
+// Only the temporary compiler used to link trusted WASI runners has these imports.
 // Descriptors never cross the component resource boundary.
 extern fn native_preopen(path: const u8[:]) -> i64 = "wt_preopen";
 extern fn native_open(path: const u8[:], fd: i64, flags: i64) -> i64 = "wt_open";

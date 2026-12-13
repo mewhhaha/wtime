@@ -1,8 +1,9 @@
 
-// Private addition to process.goose for linking wtime-run only.
+// Private addition to process.goose for linking trusted WASI runners only.
 extern fn sys_pread(fd: i64, data: u8[:], offset: i64) -> i64;
 extern fn sys_pwrite(fd: i64, data: const u8[:], offset: i64) -> i64;
 extern fn sys_dup(fd: i64) -> i64;
+extern fn sys_lseek(fd: i64, off: i64, whence: i64) -> i64;
 extern fn sys_truncate(fd: i64, size: i64) -> i64;
 extern fn sys_fdatasync(fd: i64) -> i64;
 extern fn sys_utimensat(fd: i64, path: u8[1]&, times: u8[32]&, flags: i64) -> i64;
@@ -139,6 +140,7 @@ export fn wt_mutate(ptr: i64, len: i64, target: i64, size: i64, fd: i64, other: 
 export fn wt_ctl(fd: i64, op: i64, arg: i64) -> i64 {
     if op == 0 { return sys_close(fd); }
     if op == 1 { return sys_dup(fd); }
+    if op == 6 { return sys_lseek(fd, 0, 1); }
     if op == 2 { return sys_truncate(fd, arg); }
     if op == 3 { return sys_fsync(fd); }
     if op == 4 { return sys_fdatasync(fd); }

@@ -36,6 +36,27 @@ let WASI_FD_TELL: u32 = 23;
 // dispatch IDs encode how many operands to consume before returning ENOSYS.
 let WASI_NOSYS_BASE: u32 = 100;
 
+// Extended file imports encode arity in the last digit for the bootstrap
+// fallback and for extracting all operands before touching guest memory.
+let WASI_FD_FILESTAT_SET_TIMES: u32 = 204;
+let WASI_FD_RENUMBER: u32 = 212;
+let WASI_PATH_LINK: u32 = 227;
+let WASI_PATH_READLINK: u32 = 236;
+let WASI_PATH_SYMLINK: u32 = 245;
+let WASI_FD_PREAD: u32 = 255;
+let WASI_FD_PWRITE: u32 = 265;
+let WASI_FD_FDSTAT_SET_FLAGS: u32 = 272;
+let WASI_FD_FDSTAT_SET_RIGHTS: u32 = 283;
+let WASI_FD_FILESTAT_GET: u32 = 292;
+let WASI_FD_FILESTAT_SET_SIZE: u32 = 302;
+let WASI_FD_READDIR: u32 = 315;
+let WASI_FD_ADVISE: u32 = 324;
+let WASI_FD_ALLOCATE: u32 = 333;
+let WASI_PATH_OPEN: u32 = 349;
+let WASI_PATH_FILESTAT_GET: u32 = 355;
+let WASI_PATH_FILESTAT_SET_TIMES: u32 = 367;
+let WASI_FD_DATASYNC: u32 = 371;
+
 fn wasi_add_arg(s: wrt::Store&, a: const u8[:]) {
     let start = s.host_args_bytes.len;
     s.host_args_bytes.append(a);
@@ -83,11 +104,11 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     bind("sock_recv", WASI_NOSYS_BASE + 6, p_ren, r1);
     bind("sock_send", WASI_NOSYS_BASE + 5, p_stat, r1);
     bind("sock_shutdown", WASI_NOSYS_BASE + 2, p2, r1);
-    bind("fd_filestat_set_times", WASI_NOSYS_BASE + 4, p_hint, r1);
-    bind("fd_renumber", WASI_NOSYS_BASE + 2, p2, r1);
-    bind("path_link", WASI_NOSYS_BASE + 7, p_link, r1);
-    bind("path_readlink", WASI_NOSYS_BASE + 6, p_ren, r1);
-    bind("path_symlink", WASI_NOSYS_BASE + 5, p_stat, r1);
+    bind("fd_filestat_set_times", WASI_FD_FILESTAT_SET_TIMES, p_hint, r1);
+    bind("fd_renumber", WASI_FD_RENUMBER, p2, r1);
+    bind("path_link", WASI_PATH_LINK, p_link, r1);
+    bind("path_readlink", WASI_PATH_READLINK, p_ren, r1);
+    bind("path_symlink", WASI_PATH_SYMLINK, p_stat, r1);
     bind("args_get", WASI_ARGS_GET, p2, r1);
     bind("args_sizes_get", WASI_ARGS_SIZES_GET, p2, r1);
     bind("environ_get", WASI_ENVIRON_GET, p2, r1);
@@ -100,22 +121,22 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     bind("fd_prestat_dir_name", WASI_FD_PRESTAT_DIR_NAME, p3, r1);
     bind("fd_read", WASI_FD_READ, p4, r1);
     bind("fd_write", WASI_FD_WRITE, p4, r1);
-    bind("fd_pread", WASI_NOSYS_BASE + 5, p_io, r1);
-    bind("fd_pwrite", WASI_NOSYS_BASE + 5, p_io, r1);
+    bind("fd_pread", WASI_FD_PREAD, p_io, r1);
+    bind("fd_pwrite", WASI_FD_PWRITE, p_io, r1);
     bind("fd_tell", WASI_FD_TELL, p2, r1);
-    bind("fd_fdstat_set_flags", WASI_NOSYS_BASE + 2, p2, r1);
-    bind("fd_fdstat_set_rights", WASI_NOSYS_BASE + 3, p_pair, r1);
-    bind("fd_filestat_get", WASI_NOSYS_BASE + 2, p2, r1);
-    bind("fd_filestat_set_size", WASI_NOSYS_BASE + 2, p_size, r1);
-    bind("fd_readdir", WASI_NOSYS_BASE + 5, p_io, r1);
-    bind("fd_advise", WASI_NOSYS_BASE + 4, p_hint, r1);
-    bind("fd_allocate", WASI_NOSYS_BASE + 3, p_pair, r1);
-    bind("path_open", WASI_NOSYS_BASE + 9, p_open, r1);
-    bind("path_filestat_get", WASI_NOSYS_BASE + 5, p_stat, r1);
-    bind("path_filestat_set_times", WASI_NOSYS_BASE + 7, p_times, r1);
+    bind("fd_fdstat_set_flags", WASI_FD_FDSTAT_SET_FLAGS, p2, r1);
+    bind("fd_fdstat_set_rights", WASI_FD_FDSTAT_SET_RIGHTS, p_pair, r1);
+    bind("fd_filestat_get", WASI_FD_FILESTAT_GET, p2, r1);
+    bind("fd_filestat_set_size", WASI_FD_FILESTAT_SET_SIZE, p_size, r1);
+    bind("fd_readdir", WASI_FD_READDIR, p_io, r1);
+    bind("fd_advise", WASI_FD_ADVISE, p_hint, r1);
+    bind("fd_allocate", WASI_FD_ALLOCATE, p_pair, r1);
+    bind("path_open", WASI_PATH_OPEN, p_open, r1);
+    bind("path_filestat_get", WASI_PATH_FILESTAT_GET, p_stat, r1);
+    bind("path_filestat_set_times", WASI_PATH_FILESTAT_SET_TIMES, p_times, r1);
     bind("fd_seek", WASI_FD_SEEK, p_seek, r1);
     bind("fd_sync", WASI_FD_SYNC, p1, r1);
-    bind("fd_datasync", WASI_FD_SYNC, p1, r1);
+    bind("fd_datasync", WASI_FD_DATASYNC, p1, r1);
     bind("path_create_directory", WASI_PATH_CREATE_DIR, p3, r1);
     bind("path_unlink_file", WASI_PATH_UNLINK_FILE, p3, r1);
     bind("path_remove_directory", WASI_PATH_REMOVE_DIR, p3, r1);
@@ -213,6 +234,11 @@ fn dispatch_preview1(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Err
     if host_id == WASI_SCHED_YIELD {
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
         return wtype::err_ok();
+    }
+    if host_id == WASI_FD_DATASYNC { let _ = s.stack.pop(); return errno(s, ERRNO_SUCCESS); }
+    if host_id >= 200 {
+        for _ in (host_id % 10) as i64 { let _ = s.stack.pop(); }
+        return errno(s, ERRNO_NOSYS);
     }
     if host_id > WASI_NOSYS_BASE && host_id <= WASI_NOSYS_BASE + 9 {
         for _ in (host_id - WASI_NOSYS_BASE) as i64 { let _ = s.stack.pop(); }

@@ -71,7 +71,25 @@ struct PollEvent {
     delay: u64 = 0,
 }
 
+fn stdio_event(s: const wrt::Store&, event: PollEvent, id: u32) -> PollEvent {
+    var ev = event;
+    let tag = ev.tag;
+    if id > 2 { ev.error = ERRNO_BADF; }
+    else if (tag == 1) != (id == 0) { ev.error = ERRNO_NOTCAPABLE; }
+    else if tag == 2 { ev.nbytes = 65536; }
+    else if s.wasi_inherit_stdin { ev.error = ERRNO_NOSYS; }
+    else {
+        ev.nbytes = (s.wasi_stdin.len - s.wasi_stdin_pos) as u64;
+        if ev.nbytes == 0 { ev.flags = 1; }
+    }
+    return ev;
+}
+
 fn poll_oneoff(s: wrt::Store&, mem: u32) -> wtype::Error {
+    return poll_with(s, mem) { ev, id => stdio_event(s, ev, id) };
+}
+
+fn poll_with<Ready>(s: wrt::Store&, mem: u32) -> wtype::Error {
     let count_ptr: u64 = wtype::val_as_u32(s.stack.pop());
     let n: u64 = wtype::val_as_u32(s.stack.pop());
     var output: u64 = wtype::val_as_u32(s.stack.pop());
@@ -99,14 +117,7 @@ fn poll_oneoff(s: wrt::Store&, mem: u32) -> wtype::Error {
                 if timeout > base { ev.delay = timeout - base; }
             }
         } else if tag == 1 || tag == 2 {
-            if id > 2 { ev.error = ERRNO_BADF; }
-            else if (tag == 1) != (id == 0) { ev.error = ERRNO_NOTCAPABLE; }
-            else if tag == 2 { ev.nbytes = 65536; }
-            else if s.wasi_inherit_stdin { ev.error = ERRNO_NOSYS; }
-            else {
-                ev.nbytes = (s.wasi_stdin.len - s.wasi_stdin_pos) as u64;
-                if ev.nbytes == 0 { ev.flags = 1; }
-            }
+            ev = Ready(ev, id);
         } else { return errno(s, ERRNO_INVAL); }
         if ev.delay < earliest { earliest = ev.delay; }
         events.push(ev);

@@ -7,6 +7,8 @@ import types.types;
 import runtime.store;
 import runtime.exec;
 import wasi.preview1;
+import wasi.preview1_files;
+import wasi.native;
 
 fn main() {
     let argv = args();
@@ -28,6 +30,7 @@ fn main() {
         exit(wtype::cli_exit_code(hosts.kind));
     }
 
+    var files = wwasi::Preview1Files {};
     var mod_path: u8[>..] = [];
     var idx: i64 = 1;
     var after_sep = false;
@@ -39,7 +42,13 @@ fn main() {
             continue;
         }
         if !after_sep && a == "--dir" && idx + 1 < argv.len {
-            wwasi::wasi_add_preopen(store, argv[idx + 1]);
+            let dir = argv[idx+1];
+            let fd = wwasi::native_preopen(dir);
+            if fd == -38 { wwasi::wasi_add_preopen(store, dir); }
+            else if !wwasi::p1_preopen(files, fd, dir, true) {
+                write_stderr("wtime-wasi: failed to preopen directory\n");
+                exit(1);
+            }
             idx += 2;
             continue;
         }
@@ -73,7 +82,7 @@ fn main() {
         exit(wtype::cli_exit_code(ec.kind));
     }
     let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid =>
-        wwasi::wasi_dispatch(store, hk, hid)
+        wwasi::wasi_dispatch_files(files, store, hk, hid)
     };
     if !wtype::err_is_ok(ei) {
         var msg: u8[>..] = [];
@@ -91,8 +100,9 @@ fn main() {
     }
     var no_args: wtype::Value[>..] = [];
     let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid =>
-        wwasi::wasi_dispatch(store, hk, hid)
+        wwasi::wasi_dispatch_files(files, store, hk, hid)
     };
+    wwasi::p1_close_all(files);
     if store.wasi_exited {
         exit(store.wasi_exit_code);
     }

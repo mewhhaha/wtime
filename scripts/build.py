@@ -243,12 +243,15 @@ def main() -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
-    native_stdio = (args.backend == "x64" and sys.platform == "linux"
-                    and platform.machine() == "x86_64" and (not args.target or "wtime-run" in args.target))
+    native_hosts = {"wtime-wasi", "wtime-run"}
+    if args.backend != "x64" or sys.platform != "linux" or platform.machine() != "x86_64":
+        native_hosts.clear()
+    if args.target:
+        native_hosts.intersection_update(args.target)
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
-        if native_stdio:
+        if native_hosts:
             wanted.add("wtime-aot")
         selected = [t for t in TARGETS if t[0] in wanted]
         if not selected:
@@ -259,8 +262,10 @@ def main() -> int:
     if args.check_only:
         for _, src in selected:
             build_goose(goosew, src, ["--check"])
-        if native_stdio:
-            build_linux_host(goosew, ["--check"])
+        if native_hosts:
+            for name, src in selected:
+                if name in native_hosts:
+                    build_linux_host(goosew, ["--check"], Path(src).name)
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
@@ -300,13 +305,13 @@ def main() -> int:
         if name == "wtime-conformance":
             write_conformance_manifest(elf_path)
         # Keep the direct bootstrap artifact. The previous compiler has no
-        # readiness import, so the Linux launcher uses a second-stage host.
-        if name == "wtime-run" and native_stdio:
-            host_wasm = out_dir / "wtime-run.host.wasm"
+        # readiness or descriptor imports, so Linux uses second-stage hosts.
+        if name in native_hosts:
+            host_wasm = out_dir / f"{name}.host.wasm"
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                              "--wasm-max-pages", "262144", "--cache-dir", str(cache_dir),
-                             args.opt, "-o", str(host_wasm)])
-            elf_path = out_dir / "wtime-run.host.elf"
+                             args.opt, "-o", str(host_wasm)], Path(src).name)
+            elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
         write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0

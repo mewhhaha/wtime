@@ -130,6 +130,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_pread" { process_syscall(a, 17, 4, 2); }
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
+    else if name == "sys_lseek" { process_syscall(a, 8, 3, 0); }
     else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
     else if name == "sys_fdatasync" { process_syscall(a, 75, 1, 0); }
     else if name == "sys_utimensat" { process_syscall(a, 280, 4, 6); }

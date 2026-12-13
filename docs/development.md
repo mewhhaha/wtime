@@ -280,7 +280,7 @@ Two of the three large Rust components previously stopped at the missing filesys
 | `real_wasip2.rs` | Environment and stdin, clocks and random data, 6,000 bytes on stdout, append, seek, timestamps, truncate, 80,000-byte round trip, nested directories, copy, rename, read-only mount, traversal denial, internal and escaping symlinks, and separate exits 0, 1 and 42 |
 | `v070_ecosystem_e2e.rs` | Unicode round trip, read-only mount, 131,072-byte round trip with FNV-1a checksum `de3723a22eaee325`, rename, directory iteration, deletion, and prime sum 5,736,396 |
 
-Of six larger programs in the TLS capture, four now run. The two remaining first failures are the sockets network and HTTP types imports. Additional gaps include Preview 1 file descriptors, other platforms, CLI error text, mixed numeric joins and spilled canonical arguments.
+Of six larger programs in the TLS capture, four now run. The two remaining first failures are the sockets network and HTTP types imports. Additional gaps include other platforms, CLI error text, mixed numeric joins and spilled canonical arguments.
 
 
 ## Binding generator
@@ -361,7 +361,22 @@ The [WASI harness](../src/test_wasi.goose) uses the [two-page module](../tests/f
 
 After instantiation, `wwasi::wasi_attach_instance` binds the exported `memory` in the Store. An embedder can supply `wasi_add_env`, `wasi_stdin_bytes`, `wasi_deterministic_clock` and `wasi_deterministic_random`. The current Store holds one WASI context. Inherited stdin polling returns an event with `ENOSYS`. Captured input reports its remaining length or hangup. The system clock wait uses millisecond sleep slices.
 
-Import availability alone does not establish WASI parity. The bootstrap exposes path-based operations. Directory mutations are restricted to direct children of an explicit preopen. Nested paths, file handles, descriptor rights, file metadata and link semantics remain incomplete. Unsupported operations such as `path_open` and `fd_pread` return `ENOSYS`. The Rust filesystem and native worker tests remain separate requirements.
+### Preview 1 files on Linux x64
+
+The Linux x64 launchers run `wtime-wasi.host.elf` and `wtime-run.host.elf`. Both accept `--dir HOST`. The latter also accepts `--dir HOST::GUEST` and `--ro-dir HOST::GUEST` with either a component or a core module. Both use the same private native operations as Preview 2. Guest file numbers are separate from host descriptors. A file opened for append keeps a separate OS append handle so positional writes can still overwrite existing data. The Preview 1 standalone tests expect `ENOTSUP` for timestamp changes on a symlink with following disabled. The Preview 2 host updates the symlink itself in that case.
+
+Embedders with the native imports can create a [`Preview1Files`](../src/wasi/preview1_files.goose) per Store. Call `p1_mount` for each host path and guest name, pass the table to `wasi_dispatch_files` for all callbacks, then call `p1_close_all` on teardown. The direct bootstrap host has only path operations, restricts directory mutations to direct children and returns `ENOSYS` for operations requiring file handles.
+
+Run the [filesystem comparison](../scripts/check_wasip1_files.py) against a Rust v0.15.0 checkout with the same bootstrap tools as above.
+
+```sh
+python3 -B scripts/check_wasip1_files.py "$RUST"
+```
+
+All seven filesystem tests in `tools/wtime-wasi/tests/wasi_preview1.rs` passed on Rust and Goose, up from zero on Goose. The script runs the Rust tests first. In a temporary copy it replaces the test harness and mount builder with a pipe to a [Goose test process](../src/test_preview1_files.goose). It reads the virtual clock from that process. The original guest bytes, memory operations, expected values, external writes and thread interleavings stay in the comparison. The tests cover the full file lifecycle, sorted and paginated directory entries, rights reduction, rename, path traversal, symlinks, timestamps, create and truncate flags, concurrent append and positional writes.
+
+A second module adds five imports missing from the original guest. Both hosts pass the extra case for file timestamps, hard and symbolic links, short readlink buffers, renumbering standard streams and polling an open file after moving it to descriptor 1024. The comparison targets the standalone Rust library on Linux x64. Other operating systems, every combination of errors and rights, and the separate native worker tests still need verification.
+
 
 ## Guest heap and explicit collection
 
