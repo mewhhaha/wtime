@@ -3248,6 +3248,9 @@ pub(super) fn split_live_ranges_for_regalloc(
                         })
                         .count();
                     let gp_pressure_across_cold = hdr_gp_params + outside_gp_used;
+                    let high_gp_pressure = gp_pressure_across_cold >= 4;
+                    let split_single_use =
+                        high_gp_pressure && body_blocks.len() <= 8 && cold_exit_blks.len() == 1;
 
                     let mut candidates: Vec<(u32, u32)> = Vec::new();
                     for &v in &body_used_vals {
@@ -3267,13 +3270,15 @@ pub(super) fn split_live_ranges_for_regalloc(
                             // lightweight preheader split below if `v` crosses an outside call.
                             continue;
                         }
-                        // A single scalar use rarely pays for an extra loop
-                        // parameter plus copies on each cold re-entry edge.
-                        // FP and traced values still need their own priority.
+                        // An invariant used once per iteration can still cost a reload
+                        // on every trip around a tight loop. Split it when GP registers
+                        // are scarce and there is only one cold block to reload from.
+                        // Keep the two-use threshold for larger loops, where extending
+                        // the live range through more blocks can displace other values.
                         let priority_tier = if is_fp || (is_traced && loop_has_full_call) {
                             0u32
-                        } else if body_use_cnt[vi] >= 2
-                            && (gp_pressure_across_cold >= 4
+                        } else if (body_use_cnt[vi] >= 2 || split_single_use)
+                            && (high_gp_pressure
                                 || crosses_clobber(
                                     db,
                                     def_slot[vi],
