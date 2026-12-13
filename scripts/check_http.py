@@ -250,6 +250,10 @@ def check_execution_limits(runner):
             for path, error in requests:
                 started = time.monotonic()
                 with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                    # The 100k-fuel boundary checks count guest work. A busy
+                    # interpreter can take over five seconds to reach it.
+                    if path == b"/burn":
+                        conn.settimeout(20)
                     request(conn, b"GET", path, b"Connection: close\r\n")
                     response = stream.read()
                 if path in (b"/hang", b"/slow"):
