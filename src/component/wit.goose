@@ -124,7 +124,8 @@ fn wit_read_ident(src: const u8[:], pos: i64&) -> WitSpan {
     wit_skip_ws(src, pos);
     let st = pos;
     while pos < src.len && is_wit_ident(src[pos]) { pos += 1; }
-    return WitSpan { start: st, len: pos - st };
+    let name = if pos > st+1 && src[st] == '%' { st+1 } else { st };
+    return WitSpan { start: name, len: pos-name };
 }
 
 fn wit_read_type_expr(src: const u8[:], pos: i64&) -> WitSpan {

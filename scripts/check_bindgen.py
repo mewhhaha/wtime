@@ -98,6 +98,43 @@ def main():
             export update: func(crate: u8, super: s8, async: u16) -> s16;
         }""",
     }
+    programs["aggregates"] = """package demo:host@1.2.3;
+        interface data {
+            record point { x: s32, y: s32 }
+            enum status { ok, bad }
+            flags perms { view, edit }
+            variant event { idle, moved(point), error(status), text(string) }
+            record batch { items: list<point>, raw: list<u8>, limit: option<u32> }
+        }
+        interface api {
+            use data.{point, status, event, batch};
+            perform: func(p: point, b: batch) -> result<event, status>;
+        }
+        world app { use data.{point, status}; import api; export api; export echo: func(v: point) -> list<point>; }
+    """
+    programs["alias-values"] = """interface blobs {
+        type data = list<u8>;
+        type number = u32;
+        get: func(idx: number) -> data;
+    } world demo { import blobs; export blobs; }"""
+    programs["resources"] = """interface channels {
+        resource channel {
+            constructor(capacity: u32);
+            close: func();
+            read: async func() -> result<list<u8>, error-context>;
+            open: static func() -> channel;
+        }
+        send: func(ch: borrow<channel>, data: list<u8>);
+    } world app { import channels; export channels; }"""
+    programs["streams"] = """world app {
+        import receive: func(input: stream) -> future<result<string, error-context>>;
+        export send: func(input: future, out: stream<u8>) -> future<stream<string>>;
+    }"""
+    programs["tuples"] = """world tuples {
+        import send: func(x: tuple<bool, string>) -> result<u32, string>;
+        export decode: func(b: list<u8>) -> result<tuple<u32, bool>, u32>;
+        export nested: func(x: option<tuple<u32, bool>>) -> list<option<string>>;
+    }"""
     guest = {
         "inline": """package example:multi@0.1.0;
             world a {
@@ -173,6 +210,12 @@ def main():
              ["async-interface.wit", "--guest"], ["async-export.wit", "--guest"],
              ["scalar.wit", "--module-prefix", "  "],
              *[[name + ".wit"] for name in programs]]
+    cases.extend([[name + ".wit"] for name in
+                  ("flags8", "flags33", "flags65", "records", "aliases", "options", "roundtrip", "ordered")])
+    cases.extend([["packages"], ["streams.wit", "--module-prefix", "crate::demo::api"],
+                  ["resources.wit", "--async-imports", "--async-exports"],
+                  ["aggregates.wit", "--async-imports", "--async-exports"],
+                  ["aggregates.wit", "--module-prefix", "crate::demo::api"], ["aggregates.wit", "--derive-serde"]])
     cases.extend([[name + ".wit", "--guest"] for name in
                   (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
     cases.extend([[name + ".wit", "--guest", "--derive-serde"]
@@ -206,7 +249,7 @@ def main():
             if rust == goose and rust[0] in (0, 1, 2):
                 if args.guest_execution and argv == ["roundtrip.wit", "--guest"]:
                     execute_guest(tmp, goose[1])
-                if args.component_host and goose[0] == 0 and "--guest" not in argv and argv[0].endswith(".wit"):
+                if args.component_host and goose[0] == 0 and "--guest" not in argv and "--derive-serde" not in argv and not argv[0].startswith("-"):
                     library = args.component_host.resolve(strict=True)
                     source = tmp / "bindings.rs"
                     code = goose[3] or goose[1]

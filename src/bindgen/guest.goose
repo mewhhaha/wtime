@@ -4,6 +4,7 @@ import std;
 import component.wit;
 import bindgen.ident;
 import bindgen.world;
+import bindgen.types;
 import bindgen.guest_types;
 import bindgen.flags;
 import component.layout;
@@ -82,7 +83,7 @@ fn guest_core_signature(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitF
 }
 
 fn guest_lift(out: u8[>..]&, rt: const u8[:], ty: const u8[:], raw: const u8[:]) {
-    if guest_handle(ty) {
+    if async_handle(ty) {
         out.push('<');
         guest_scalar_type(out, ty, rt != "_rt");
         format(out, ">::new((", raw, ") as u32)");
@@ -96,7 +97,7 @@ fn guest_lift(out: u8[>..]&, rt: const u8[:], ty: const u8[:], raw: const u8[:])
 }
 
 fn guest_lower(out: u8[>..]&, ty: const u8[:], value: const u8[:]) {
-    if guest_handle(ty) { format(out, "(", value, ").raw() as i32"); }
+    if async_handle(ty) { format(out, "(", value, ").raw() as i32"); }
     else if ty == "f32" || ty == "f64" { out.append(value); }
     else if ty == "bool" { format(out, "i32::from(", value, ")"); }
     else if ty == "char" { format(out, "(", value, ") as u32 as i32"); }
@@ -343,8 +344,8 @@ fn generate_guest(doc: const wcomp::WitDoc&, opts: Options, order: const i64[:],
     out.append("// Do not edit by hand.\n\n");
     out.append(GUEST_RUNTIME);
     out.push('\n');
-    guest_handles(out, doc, order);
-    guest_world_types(out, doc, order, err);
+    async_handles(out, doc, order);
+    world_types(out, doc, order, err);
     if err.len > 0 { return; }
     var names = Names {};
     var modules: GuestModule[>..] = [];
@@ -390,22 +391,7 @@ fn generate_guest(doc: const wcomp::WitDoc&, opts: Options, order: const i64[:],
         guest_functions(out, shims, doc, imports, exports, name, "", i == 0, err);
         if err.len > 0 { return; }
         var ordered: i64[>..] = [];
-        for j in w.exports_start..w.exports_start+w.exports_len {
-            let item = doc.world_items[j];
-            if item.iface < 0 { continue; }
-            var key: u8[>..] = [];
-            interface_id(doc, doc.interfaces[item.iface], key);
-            var k = ordered.len;
-            ordered.push(item.iface);
-            while k > 0 {
-                var prev: u8[>..] = [];
-                interface_id(doc, doc.interfaces[ordered[k-1]], prev);
-                if !earlier(key, prev) { break; }
-                ordered[k] = ordered[k-1];
-                k -= 1;
-            }
-            ordered[k] = item.iface;
-        }
+        export_order(doc, w, ordered);
         for id in ordered {
             let m = modules[id];
             shims.append(interface_shims[m.start..m.end]);
@@ -490,7 +476,7 @@ fn guest_read(out: u8[>..]&, rt: const u8[:], ty: const u8[:], src: i64) {
         format(out, "unsafe { ", rt, "::lift_string(", rt, "::read_u32(__wtime_src_", src, ") as i32, ", rt, "::read_u32(__wtime_src_", src, ".add(4)) as i32) }");
         return;
     }
-    let handle = guest_handle(ty);
+    let handle = async_handle(ty);
     if handle {
         out.push('<');
         guest_scalar_type(out, ty, rt != "_rt");
@@ -591,7 +577,7 @@ fn guest_write(out: u8[>..]&, rt: const u8[:], field: const u8[:], raw: const u8
     } else {
         let bits = wcomp::canon_prim_size(field)*8;
         format(out, indent, "unsafe { ", rt, "::write_u", bits, "(__wtime_dst_", t, ", ");
-        if guest_handle(field) { format(out, "(", raw, ").raw()"); }
+        if async_handle(field) { format(out, "(", raw, ").raw()"); }
         else if field == "bool" { format(out, "u8::from(", raw, ")"); }
         else if field[0] == 'f' { format(out, field, "::to_bits(", raw, ")"); }
         else { format(out, "(", raw, ") as u", bits); }
