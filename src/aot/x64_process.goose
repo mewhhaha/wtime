@@ -31,7 +31,7 @@ fn process_import(name: const u8[:]) -> bool {
 // Bind only named imports of the compiler's own trusted support module.
 // ptrs selects which Linux syscall arguments are offsets into private memory.
 fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {
-    let regs: u8[4] = [RDI, RSI, RDX, R10];
+    let regs: u8[5] = [RDI, RSI, RDX, R10, R8];
     for i in argc {
         x64_mov_rm(a, true, regs[i], RSP, (argc - (i as i32)) * 8);
         if ((ptrs >> (i as u32)) & 1) != 0 { x64_add_rr(a, true, regs[i], R12); }
@@ -125,12 +125,14 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_read" { process_syscall(a, 0, 3, 2); }
     else if name == "sys_poll" { process_syscall(a, 7, 3, 1); }
     else if name == "sys_tcgets" { process_syscall(a, 16, 3, 4); }
+    else if name == "sys_linkat" { process_syscall(a, 265, 5, 10); }
+    else if name == "sys_symlinkat" { process_syscall(a, 266, 3, 5); }
     else if name == "sys_pread" { process_syscall(a, 17, 4, 2); }
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
     else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
     else if name == "sys_fdatasync" { process_syscall(a, 75, 1, 0); }
-    else if name == "sys_utimensat" { process_syscall(a, 280, 4, 4); }
+    else if name == "sys_utimensat" { process_syscall(a, 280, 4, 6); }
     else if name == "sys_readlinkat" { process_syscall(a, 267, 4, 6); }
     else if name == "sys_write" { process_syscall(a, 1, 3, 2); }
     else if name == "sys_mkdirat" { process_syscall(a, 258, 3, 2); }

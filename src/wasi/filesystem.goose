@@ -8,6 +8,8 @@ import component.linker;
 import component.resource;
 import component.indirect;
 import component.error;
+import runtime.store;
+import wasi.clock;
 import wasi.native;
 import wasi.context;
 import wasi.fs_types;
@@ -90,10 +92,10 @@ fn file_result(inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&, ty
     return wcomp::ComponentError {};
 }
 
-fn file_handle(ctx: Preview2&, inst: wcomp::ComponentInstance&, fd: i64, flags: u64, out: wcomp::ComponentVal&, ty: i64) -> wcomp::ComponentError {
+fn file_handle(ctx: Preview2&, inst: wcomp::ComponentInstance&, fd: i64, access: FileAccess, out: wcomp::ComponentVal&, ty: i64) -> wcomp::ComponentError {
     let e = p2_handle(inst, out, ctx.descriptor, ty, fd as u64);
     if e.kind != wcomp::ComponentErrorKind.None { close_file(fd); return e; }
-    let _ = ctx.descriptors.insert(fd as u64, flags);
+    let _ = ctx.descriptors.insert(fd as u64, access);
     return e;
 }
 
@@ -122,7 +124,8 @@ fn directories(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::C
             return wcomp::resource_error("failed to duplicate preopen");
         }
         var handle = wcomp::ComponentVal {};
-        let e = file_handle(ctx, inst, fd, m.flags, handle, own);
+        let access = FileAccess { flags: m.flags, directory: true, writable_mount: (m.flags & 32) != 0 };
+        let e = file_handle(ctx, inst, fd, access, handle, own);
         if e.kind != wcomp::ComponentErrorKind.None {
             rollback_directories(ctx, inst, result.first, i, bytes);
             return e;
@@ -197,31 +200,39 @@ fn file_stat(inst: wcomp::ComponentInstance&, fd: i64, id: u32, out: wcomp::Comp
     return 0;
 }
 
-fn file_times(inst: const wcomp::ComponentInstance&, fd: i64, args: const wcomp::ComponentVal[:]) -> i64 {
+fn file_times(inst: const wcomp::ComponentInstance&, fd: i64, args: const wcomp::ComponentVal[:], now: u64) -> i64 {
     var buf: u8[>..] = [];
-    for i in 1..3 {
-        let stamp = args[i];
+    for stamp in args {
         if stamp.bits == 2 {
             let date = inst.children[stamp.first];
             let secs = inst.children[date.first].bits;
             let nanos = inst.children[date.first+1].bits;
-            if secs > 0x7fffffffffffffff || nanos >= 1000000000 { return -22; }
-            binary::write_u64le(buf, secs);
-            binary::write_u64le(buf, nanos);
+            let ns: u64 = if secs > 18446744073 { 0xffffffffffffffff } else { advance_ns(secs*1000000000, nanos) };
+            binary::write_u64le(buf, ns/1000000000);
+            binary::write_u64le(buf, ns%1000000000);
+        } else if stamp.bits == 1 {
+            binary::write_u64le(buf, now/1000000000);
+            binary::write_u64le(buf, now%1000000000);
         } else {
             binary::write_u64le(buf, 0);
-            binary::write_u64le(buf, if stamp.bits == 0 { 1073741822 } else { 1073741823 });
+            binary::write_u64le(buf, 1073741822); // UTIME_OMIT
         }
     }
     return native_write(buf, fd, 0, 2);
 }
 
-fn open_file(fd: i64, rights: u64, path: const u8[:], follow: bool, open: u64, flags: u64) -> i64 {
-    if (rights & 1) == 0 { return -13; }
-    if ((flags & 34) != 0 || (open & 9) != 0) && (rights & 32) == 0 { return -13; }
+fn open_file(fd: i64, parent: FileAccess, path: const u8[:], follow: bool, open: u64, flags: u64) -> i64 {
+    let want_dir = (open & 2) != 0;
+    if want_dir && (open & 13) != 0 { return -22; }
+    if !parent.directory { return -20; }
+    if (parent.flags & 33) == 0 { return -1; }
+    if (open & 9) != 0 && (parent.flags & 32) == 0 { return -1; }
+    if !want_dir && (flags & 34) != 0 && !parent.writable_mount { return -1; }
     var mode: i64 = 0x800;
     if !follow { mode |= 0x20000; }
-    if (flags & 2) != 0 { mode |= if (flags & 1) != 0 { 2 } else { 1 }; }
+    if !want_dir && ((flags & 34) != 0 || (open & 9) != 0) {
+        mode |= if (flags & 1) != 0 { 2 } else { 1 };
+    }
     if (flags & 20) != 0 { mode |= 0x101000; }
     if (flags & 8) != 0 { mode |= 4096; }
     if (open & 1) != 0 { mode |= 64; }
@@ -231,9 +242,79 @@ fn open_file(fd: i64, rights: u64, path: const u8[:], follow: bool, open: u64, f
     return native_open(path, fd, mode);
 }
 
-fn file_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
+fn file_identity(fd: i64) -> u64, u64, u64, i64 {
+    var data: u8[144] = [0; 144];
+    let rc = native_read(data, fd, 0, 3);
+    if rc < 0 { return 0, 0, 0, rc; }
+    let dev, _ = binary::read_u64le(data, 0);
+    let ino, _ = binary::read_u64le(data, 8);
+    let mode, _ = binary::read_u64le(data, 24);
+    return dev, ino, file_kind(mode >> 12), 0;
+}
+
+fn same_file(ctx: Preview2&, inst: wcomp::ComponentInstance&, args: const wcomp::ComponentVal[:],
+    result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    let a, ea = wcomp::get_payload(inst.resources, ctx.descriptor, args[0].bits as u32, ctx.descriptor);
+    if ea.kind != wcomp::ComponentErrorKind.None { return ea; }
+    let b, eb = wcomp::get_payload(inst.resources, ctx.descriptor, args[1].bits as u32, ctx.descriptor);
+    if eb.kind != wcomp::ComponentErrorKind.None { return eb; }
+    result.ty = wcomp::BOOL;
+    if !ctx.descriptors.contains(a) || !ctx.descriptors.contains(b) {
+        return wcomp::resource_error("unknown file descriptor");
+    }
+    if a == b { result.bits = 1; return wcomp::ComponentError {}; }
+    let dev, ino, _, rc = file_identity(a as i64);
+    let other_dev, other_ino, _, err = file_identity(b as i64);
+    if rc == 0 && err == 0 && dev == other_dev && ino == other_ino { result.bits = 1; }
+    return wcomp::ComponentError {};
+}
+
+fn file_io(inst: wcomp::ComponentInstance&, fd: i64, access: FileAccess, id: u32,
+    args: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> i64 {
+    let rights = access.flags;
+    if id == FS_ADVISE {
+        // Like Preview 1, advice is a hint and may be ignored on files.
+        if args[3].bits > 5 { return -22; }
+        if access.directory || (rights & 1) == 0 { return -1; }
+        return 0;
+    }
+    if access.directory { return -21; }
+    var stream = FileStream { fd: fd, offset: args[2].bits, .. };
+    if id == FS_PWRITE {
+        if (rights & 2) == 0 { return -1; }
+        let status = write_file_stream(stream, wcomp::byte_contents(inst, args[1]));
+        if status == 0 { out.bits = args[1].length as u64; }
+        return status;
+    }
+    if (rights & 1) == 0 { return -1; }
+    let want: i64 = if args[1].bits > 65536 { 65536 } else { args[1].bits as i64 };
+    let start = inst.bytes.len;
+    inst.bytes.resize(start+want, 0);
+    let n = read_file_stream(stream, inst.bytes[start..]);
+    inst.bytes.resize(if n > 0 { start+n } else { start }, 0);
+    if n < 0 { return n; }
+    out.length = 2;
+    out.first = inst.children.len;
+    let bytes = field_type(inst, out.ty, 0);
+    inst.children.push(wcomp::ComponentVal { ty: bytes, bits: start as u64, length: n, .. });
+    inst.children.push(wcomp::ComponentVal { ty: wcomp::BOOL, bits: if want > 0 && n == 0 { 1 } else { 0 }, .. });
+    return 0;
+}
+
+fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstance&, id: u32,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if id == FS_DIRS { return directories(ctx, inst, result); }
+    if id == FS_SAME { return same_file(ctx, inst, args, result); }
+    if id == FS_ERROR {
+        let code, err = wcomp::get_payload(inst.resources, ctx.error_id, args[0].bits as u32, ctx.error_id);
+        if err.kind != wcomp::ComponentErrorKind.None { return err; }
+        result.ty = ctx.fs_error_option;
+        if code != 0 {
+            let item = wcomp::ComponentVal { ty: field_type(inst, result.ty, 0), bits: file_error(0-(code as i64)), .. };
+            result = wcomp::variant_value(inst, result.ty, 1, item);
+        }
+        return wcomp::ComponentError {};
+    }
     let ty = ctx.fs_results[id-FS_DIRS];
     var value = wcomp::ComponentVal { ty: field_type(inst, ty, 0), .. };
     let kind = if id == FS_NEXT { ctx.dir_stream } else { ctx.descriptor };
@@ -247,23 +328,37 @@ fn file_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
         return file_result(inst, result, ty, rc, value);
     }
     let found = ctx.descriptors.get(key);
-    var rights: u64 = 0;
-    if found { rights = found; } else { return file_result(inst, result, ty, rc, value); }
+    var access = FileAccess { flags: 0, directory: false, writable_mount: false };
+    if found { access = found; } else { return file_result(inst, result, ty, rc, value); }
+    let rights = access.flags;
     if id == FS_FLAGS { value.bits = rights; rc = 0; }
-    else if id == FS_OPEN {
+    else if id == FS_PREAD || id == FS_PWRITE || id == FS_ADVISE {
+        rc = file_io(inst, fd, access, id, args, value);
+    } else if id == FS_OPEN {
         let flags = args[4].bits;
-        rc = open_file(fd, rights, wcomp::byte_contents(inst, args[2]), args[1].bits != 0, args[3].bits, flags);
+        rc = open_file(fd, access, wcomp::byte_contents(inst, args[2]), args[1].bits != 0, args[3].bits, flags);
         if rc >= 0 {
-            let made = file_handle(ctx, inst, rc, flags, value, value.ty);
+            let _, _, file_type, status = file_identity(rc);
+            if status < 0 { close_file(rc); return file_result(inst, result, ty, status, value); }
+            let directory = file_type == 3;
+            var actual = flags & (if directory { 61 } else { 31 });
+            if directory && (flags & 32) != 0 {
+                actual |= 1;
+                if !access.writable_mount { actual &= 31; }
+            }
+            let child = FileAccess { flags: actual, directory: directory, writable_mount: access.writable_mount };
+            let made = file_handle(ctx, inst, rc, child, value, value.ty);
             if made.kind != wcomp::ComponentErrorKind.None { return made; }
         }
     } else if id == FS_READ || id == FS_WRITE || id == FS_APPEND {
         let input = id == FS_READ;
         let need: u64 = if input { 1 } else { 2 };
-        if (rights & need) == 0 { return file_result(inst, result, ty, -13, value); }
-        rc = native_ctl(fd, if id == FS_APPEND { 5 } else { 1 }, 0);
+        // Creation retains the descriptor. Rust reports an access failure
+        // through the stream error resource only on the first actual IO.
+        let denied: i64 = if access.directory { -21 } else if (rights & need) == 0 { -1 } else { 0 };
+        rc = native_ctl(fd, if id == FS_APPEND && denied == 0 { 5 } else { 1 }, 0);
         if rc >= 0 {
-            let stream = FileStream { fd: rc, offset: if id == FS_APPEND { 0 } else { args[1].bits }, append: id == FS_APPEND };
+            let stream = FileStream { fd: rc, offset: if id == FS_APPEND { 0 } else { args[1].bits }, append: id == FS_APPEND, denied: denied };
             if input { ctx.next_input += 1; } else { ctx.next_output += 1; }
             let serial = if input { ctx.next_input } else { ctx.next_output };
             let made = p2_handle(inst, value, if input { ctx.input } else { ctx.output }, value.ty, serial);
@@ -276,7 +371,8 @@ fn file_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     } else if id == FS_STAT_AT || id == FS_HASH_AT || id == FS_READLINK {
         let index: i64 = if id == FS_READLINK { 1 } else { 2 };
         let follow = id != FS_READLINK && args[1].bits != 0;
-        if (rights & 1) == 0 { return file_result(inst, result, ty, -13, value); }
+        if !access.directory { return file_result(inst, result, ty, -20, value); }
+        if (rights & 1) == 0 { return file_result(inst, result, ty, -1, value); }
         let tmp = native_open(wcomp::byte_contents(inst, args[index]), fd, if follow { 0x200000 } else { 0x220000 });
         rc = tmp;
         if tmp >= 0 {
@@ -286,34 +382,57 @@ fn file_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
                 rc = native_read(inst.bytes[start..], tmp, 0, 2);
                 if rc >= 0 {
                     inst.bytes.resize(start+rc, 0);
-                    if !wdec::is_valid_utf8(inst.bytes[start..]) { rc = -84; }
-                    value.bits = start as u64;
-                    value.length = rc;
+                    if rc > 0 && inst.bytes[start] == '/' { rc = -1; }
+                    else if !wdec::is_valid_utf8(inst.bytes[start..]) { rc = -84; }
+                    else {
+                        value.bits = start as u64;
+                        value.length = rc;
+                    }
                 }
+                if rc < 0 { inst.bytes.resize(start, 0); }
             } else { rc = file_stat(inst, tmp, id, value); }
             close_file(tmp);
         }
-    } else if id == FS_SYNC || id == FS_SYNC_DATA { rc = native_ctl(fd, if id == FS_SYNC { 3 } else { 4 }, 0); }
-    else if id == FS_SIZE || id == FS_TIMES {
-        if (rights & 2) == 0 { rc = -13; }
+    } else if id == FS_SYNC || id == FS_SYNC_DATA {
+        rc = if (rights & 2) == 0 { -1 } else { native_ctl(fd, if id == FS_SYNC { 3 } else { 4 }, 0) };
+    } else if id == FS_SIZE || id == FS_TIMES {
+        let need: u64 = if access.directory && id == FS_TIMES { 32 } else { 2 };
+        if (rights & need) == 0 { rc = -1; }
         else if id == FS_SIZE { rc = native_ctl(fd, 2, args[1].bits as! i64); }
-        else { rc = file_times(inst, fd, args); }
+        else { rc = file_times(inst, fd, args[1..], wasi_peek_time(s, 0)); }
     } else if id == FS_LIST {
-        if (rights & 1) == 0 { return file_result(inst, result, ty, -13, value); }
+        if !access.directory { return file_result(inst, result, ty, -20, value); }
+        if (rights & 1) == 0 { return file_result(inst, result, ty, -1, value); }
         rc = native_open(".", fd, 65536);
         if rc >= 0 {
             let made = p2_handle(inst, value, ctx.dir_stream, value.ty, rc as u64);
             if made.kind != wcomp::ComponentErrorKind.None { close_file(rc); return made; }
             let _ = ctx.directories.insert(rc as u64, DirectoryCursor {});
         }
-    } else if (rights & 32) == 0 { rc = -13; }
-    else if id == FS_RENAME {
-        let other, err = wcomp::get_payload(inst.resources, kind, args[2].bits as u32, kind);
+    } else if !access.directory { rc = -20; }
+    else if (rights & 32) == 0 { rc = -1; }
+    else if id == FS_TIMES_AT {
+        let follow = args[1].bits != 0;
+        let tmp = native_open(wcomp::byte_contents(inst, args[2]), fd, if follow { 0x200000 } else { 0x220000 });
+        if tmp < 0 { rc = tmp; }
+        else {
+            rc = file_times(inst, tmp, args[3..], wasi_peek_time(s, 0));
+            close_file(tmp);
+        }
+    } else if id == FS_SYMLINK {
+        rc = native_mutate(wcomp::byte_contents(inst, args[1]), wcomp::byte_contents(inst, args[2]), fd, fd, 6);
+    } else if id == FS_RENAME || id == FS_LINK {
+        let pos: i64 = if id == FS_RENAME { 2 } else { 3 };
+        let other, err = wcomp::get_payload(inst.resources, kind, args[pos].bits as u32, kind);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
         let target = ctx.descriptors.get(other);
         if target {
-            if (target & 32) == 0 { rc = -13; }
-            else { rc = native_mutate(wcomp::byte_contents(inst, args[1]), wcomp::byte_contents(inst, args[3]), fd, other as i64, 3); }
+            if !target.directory { rc = -20; }
+            else if (target.flags & 32) == 0 { rc = -1; }
+            else {
+                let op: i64 = if id == FS_RENAME { 3 } else if args[1].bits == 0 { 4 } else { 5 };
+                rc = native_mutate(wcomp::byte_contents(inst, args[pos-1]), wcomp::byte_contents(inst, args[pos+1]), fd, other as i64, op);
+            }
         }
     } else if id == FS_MKDIR || id == FS_RMDIR || id == FS_UNLINK {
         rc = native_mutate(wcomp::byte_contents(inst, args[1]), "", fd, -1, if id == FS_MKDIR { 0 } else if id == FS_RMDIR { 1 } else { 2 });
@@ -322,6 +441,7 @@ fn file_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
 }
 
 fn read_file_stream(stream: FileStream&, buf: u8[:]) -> i64 {
+    if stream.denied != 0 && buf.len != 0 { return stream.denied; }
     var pos: i64 = 0;
     while pos < buf.len {
         let n = native_read(buf[pos..], stream.fd, stream.offset as! i64, 0);
@@ -334,6 +454,7 @@ fn read_file_stream(stream: FileStream&, buf: u8[:]) -> i64 {
 }
 
 fn write_file_stream(stream: FileStream&, buf: const u8[:]) -> i64 {
+    if stream.denied != 0 && buf.len != 0 { return stream.denied; }
     var pos: i64 = 0;
     while pos < buf.len {
         let n = native_write(buf[pos..], stream.fd, stream.offset as! i64, if stream.append { 1 } else { 0 });

@@ -429,7 +429,7 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         return wcomp::ComponentError {};
     }
     let id = event.id;
-    if id >= FS_DIRS && id <= FS_TYPE { return file_call(ctx, inst, id, args, result); }
+    if id >= FS_DIRS && id <= FS_ERROR { return file_call(ctx, s, inst, id, args, result); }
     if id >= P2_RANDOM_BYTES && id <= P2_INSECURE_SEED {
         return p2_random(s, inst, ctx.bytes_ty, ctx.seed_ty, id, args, result);
     }

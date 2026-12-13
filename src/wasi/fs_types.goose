@@ -28,6 +28,14 @@ let FS_HASH_AT: u32 = 82;
 let FS_NEXT: u32 = 83;
 let FS_SYNC_DATA: u32 = 84;
 let FS_TYPE: u32 = 85;
+let FS_ADVISE: u32 = 86;
+let FS_PREAD: u32 = 87;
+let FS_PWRITE: u32 = 88;
+let FS_TIMES_AT: u32 = 89;
+let FS_LINK: u32 = 90;
+let FS_SYMLINK: u32 = 91;
+let FS_SAME: u32 = 92;
+let FS_ERROR: u32 = 93;
 
 fn named_type(l: wcomp::ComponentLinker&, group: i64, name: const u8[:], tag: u8,
     names: const u8[:], fields: const i64[:]) -> i64 {
@@ -90,27 +98,43 @@ fn add_filesystem(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::Componen
     let entry = named_type(l, g, "directory-entry", 0x72, "type name", [kind, wcomp::STRING]);
     let hash = named_type(l, g, "metadata-hash-value", 0x72, "lower upper", [wcomp::U64, wcomp::U64]);
     let next = unary_type(l, 0x6b, entry);
+    let advice = named_type(l, g, "advice", 0x6d, "normal sequential random will-need dont-need no-reuse", unit);
+    let read_start = l.fields.len;
+    l.fields.push(wcomp::TypeField { ty: ctx.bytes_ty, .. });
+    l.fields.push(wcomp::TypeField { ty: wcomp::BOOL, .. });
+    let read = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x6f, first: read_start, end: l.fields.len, .. });
     let methods = ["read-via-stream", "write-via-stream", "append-via-stream", "get-flags", "set-size",
         "set-times", "read-directory", "sync", "create-directory-at", "stat", "stat-at", "open-at", "readlink-at",
         "remove-directory-at", "rename-at", "unlink-file-at", "metadata-hash", "metadata-hash-at",
-        "read-directory-entry", "sync-data", "get-type"];
-    let ok: i64[21] = [ctx.own_input, ctx.own_output, ctx.own_output, flags, 0, 0, own_dir, 0, 0, stat, stat, own,
-        wcomp::STRING, 0, 0, 0, hash, hash, next, 0, kind];
+        "read-directory-entry", "sync-data", "get-type", "advise", "read", "write", "set-times-at", "link-at", "symlink-at"];
+    let ok: i64[27] = [ctx.own_input, ctx.own_output, ctx.own_output, flags, 0, 0, own_dir, 0, 0, stat, stat, own,
+        wcomp::STRING, 0, 0, 0, hash, hash, next, 0, kind, 0, read, wcomp::U64, 0, 0, 0];
     for i in methods.len {
         let id = FS_READ+(i as u32);
         var params: i64[..5] = [];
         params.push(if id == FS_NEXT { dir } else { fd });
         if id == FS_READ || id == FS_WRITE || id == FS_SIZE { params.push(wcomp::U64); }
-        if id == FS_TIMES { params.push(stamp); params.push(stamp); }
-        if id == FS_STAT_AT || id == FS_OPEN || id == FS_HASH_AT { params.push(path); params.push(wcomp::STRING); }
+        if id == FS_ADVISE || id == FS_PREAD { params.push(wcomp::U64); params.push(wcomp::U64); }
+        if id == FS_ADVISE { params.push(advice); }
+        if id == FS_PWRITE { params.push(ctx.bytes_ty); params.push(wcomp::U64); }
+        if id == FS_STAT_AT || id == FS_OPEN || id == FS_HASH_AT || id == FS_TIMES_AT || id == FS_LINK {
+            params.push(path);
+            params.push(wcomp::STRING);
+        }
+        if id == FS_TIMES || id == FS_TIMES_AT { params.push(stamp); params.push(stamp); }
+        if id == FS_SYMLINK { params.push(wcomp::STRING); params.push(wcomp::STRING); }
         if id == FS_OPEN { params.push(open); params.push(flags); }
         if id == FS_READLINK || id == FS_MKDIR || id == FS_RMDIR || id == FS_RENAME || id == FS_UNLINK { params.push(wcomp::STRING); }
-        if id == FS_RENAME { params.push(fd); params.push(wcomp::STRING); }
+        if id == FS_RENAME || id == FS_LINK { params.push(fd); params.push(wcomp::STRING); }
         var method: u8[..96] = "";
         format(method, if id == FS_NEXT { "[method]directory-entry-stream." } else { "[method]descriptor." }, methods[i]);
         ctx.fs_results[i+1] = result_type(l, ok[i], err);
         let f = wcomp::linker_func(l, g, method, params, ctx.fs_results[i+1], id);
         if f.kind != wcomp::ComponentErrorKind.None { return f; }
     }
-    return wcomp::ComponentError {};
+    let same = wcomp::linker_func(l, g, "[method]descriptor.is-same-object", [fd, fd], wcomp::BOOL, FS_SAME);
+    if same.kind != wcomp::ComponentErrorKind.None { return same; }
+    let io_error = wcomp::handle_type(l, ctx.error_id, false);
+    ctx.fs_error_option = unary_type(l, 0x6b, err);
+    return wcomp::linker_func(l, g, "filesystem-error-code", [io_error], ctx.fs_error_option, FS_ERROR);
 }

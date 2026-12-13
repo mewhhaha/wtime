@@ -41,10 +41,17 @@ let P2_IN_SUBSCRIBE: u32 = 30;
 let P2_TERM_ERR: u32 = 31;
 let ZEROES_LIMIT: u64 = 16777216;
 
+struct FileAccess {
+    flags: u64,
+    directory: bool,
+    writable_mount: bool,
+}
+
 struct FileStream {
     fd: i64 = -1,
     offset: u64 = 0,
     append: bool = false,
+    denied: i64 = 0,
 }
 
 struct DirectoryCursor {
@@ -69,12 +76,13 @@ struct Output {
 root struct Preview2 {
     mounts: Mount[>..] = [],
     mount_names: u8[>..] = [],
-    descriptors: dictionary<u64, u64> = dictionary<u64, u64> {},
+    descriptors: dictionary<u64, FileAccess> = dictionary<u64, FileAccess> {},
     directories: dictionary<u64, DirectoryCursor> = dictionary<u64, DirectoryCursor> {},
     file_inputs: dictionary<u64, FileStream> = dictionary<u64, FileStream> {},
     descriptor: u32 = 0,
     dir_stream: u32 = 0,
-    fs_results: i64[22] = [0; 22],
+    fs_results: i64[28] = [0; 28],
+    fs_error_option: i64 = 0,
     input: u32 = 0,
     own_input: i64 = 0,
     next_input: u64 = 0,

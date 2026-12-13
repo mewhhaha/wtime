@@ -41,13 +41,16 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
-def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> None:
+def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     import build
     import resource
 
     root = tmp / "mount"
     (root / "sub").mkdir(parents=True)
     (root / "a.txt").write_bytes(b"Hello, refcounted stream!")
+    (root / "orig.txt").write_bytes(b"hardlink-data")
+    (root / "absolute").symlink_to(root / "orig.txt")
+    shutil.copyfile(ROOT / "tests/fixtures/wasi/filesystem.wasm", root / "filesystem.wasm")
     for name in ("one.txt", "two.txt"):
         (root / "sub" / name).touch()
     wasm = tmp / "preview2-files.wasm"
@@ -63,11 +66,21 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> None:
         # create the derived streams, even if the table count is correct.
         resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12))
 
-    subprocess.run([elf, "--allow-files", root, "--", root], check=True,
-                   preexec_fn=limit_descriptors, timeout=30)
+    proc = subprocess.run([elf, "--allow-files", root, "--", root], text=True, stdout=subprocess.PIPE,
+                          preexec_fn=limit_descriptors, timeout=30)
+    if proc.returncode:
+        raise AssertionError(f"Preview 2 embedding failed ({proc.returncode})\n{proc.stdout}")
     assert (root / "out.txt").read_bytes() == b"first-second"
     assert (root / "zeroes.bin").read_bytes() == bytes(70000)
-    print("  [PASS] Preview 2 preopen rollback, descriptor lifetimes and file zero-fill")
+    assert (root / "linked.txt").read_bytes() == b"harXYZnk-data"
+    assert (root / "orig.txt").samefile(root / "via") and not (root / "via").is_symlink()
+    assert (root / "sym").readlink() == Path("orig.txt")
+    assert not (tmp / "escape_link.txt").exists()
+    lines = proc.stdout.splitlines()
+    count = len({line for line in lines if line.startswith("called ")})
+    assert count == 30, f"only {count} Preview 2 filesystem functions exercised"
+    print(f"  [PASS] {count} Preview 2 filesystem functions, descriptor lifetimes, positional IO, links and timestamps")
+    return lines
 
 
 def test_validation_access(tmp: Path, goosew: str) -> None:
