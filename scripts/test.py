@@ -226,6 +226,8 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/scalar.wast"),
             str(ROOT / "tests/fixtures/conformance/core_suite.wast"),
             str(ROOT / "tests/fixtures/conformance/store_calls.wast"),
+            str(ROOT / "tests/fixtures/conformance/thread.wast"),
+            str(ROOT / "tests/fixtures/conformance/worker_notify.wast"),
             str(ROOT / "tests/fixtures/conformance/literals.wast"),
             str(ROOT / "tests/fixtures/conformance/vectors_tables.wast"),
             str(ROOT / "tests/fixtures/conformance/type_identity.wast"),
@@ -237,6 +239,14 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout
+    # Worker failures must be merged even without an explicit join.
+    worker = tmp / "failed_worker.wast"
+    worker.write_text("""(module)
+      (thread $t (module (func (export "x") (result i32) i32.const 1))
+        (assert_return (invoke "x") (i32.const 2)))
+    """)
+    result = run([conf, "run", str(worker)], expect=1)
+    assert "total: passed=0 failed=1 unsupported=0" in result.stdout, result.stdout
     # MVP index-form elements are legal even though explicit ref.func is
     # unavailable. Only the historical corpus enables mutable exports.
     strict = tmp / "strict.wast"

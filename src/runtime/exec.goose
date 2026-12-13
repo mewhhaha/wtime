@@ -1,6 +1,7 @@
 namespace wrt;
 
 import std;
+import os;
 import math;
 import binary;
 import types.error;
@@ -724,7 +725,18 @@ fn invoke_func_with_host<H>(
         return RunOutcome { kind: OutcomeKind.Error, err: epush, .. };
     }
 
+    return run_active_frames(eng, s, start_stack, start_frames, start_locals, start_labels) { k, id => H(k, id) };
+}
+
+// Run until the invocation completes or its scheduler needs the stacks.
+// A zero quantum is the normal uninterrupted invocation path.
+fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
+    var remaining = s.quantum;
     while s.frames.len > start_frames {
+        if s.quantum > 0 {
+            if remaining == 0 { return RunOutcome { kind: OutcomeKind.Paused, .. }; }
+            remaining -= 1;
+        }
         if s.wasi_exited {
             s.frames.resize(start_frames, CallFrame {});
             s.locals.resize(start_locals, wtype::Value {});
@@ -1972,7 +1984,7 @@ fn invoke_func_with_host<H>(
                 s.stack.push(wtype::val_v128(rlo, rhi));
             }
         } else if op >= 0xFE00 && op <= 0xFEFF {
-            // Atomics (sequentially consistent single-thread semantics + alignment & bounds traps)
+            // Atomics execute within a single scheduling step, including RMW and wait admission.
             let sub = op & 0xFF;
             if sub == 3 {
                 // atomic.fence (no-op on single thread)
@@ -1981,16 +1993,32 @@ fn invoke_func_with_host<H>(
                 let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
                 if sub == 0 {
                     // memory.atomic.notify
-                    let _ = s.stack.pop();
+                    let count = wtype::val_as_u32(s.stack.pop());
                     let bv = s.stack.pop();
                     let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                     let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
                     if !ok || !mem_check_range(s, mem_addr, ea, 4) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.notify"); }
                     else if (ea & 3) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
-                    else { s.stack.push(wtype::val_u32(0)); }
+                    else {
+                        var woken: u32 = 0;
+                        for i in s.waiters.len {
+                            if woken == count { break; }
+                            let w = s.waiters[i];
+                            if w.blocked && w.memory == mem_addr && w.address == ea {
+                                s.waiters[i].blocked = false;
+                                if w.deadline >= 0 && clock_ns() >= w.deadline {
+                                    s.waiters[i].result = 2;
+                                } else {
+                                    s.waiters[i].result = 0;
+                                    woken += 1;
+                                }
+                            }
+                        }
+                        s.stack.push(wtype::val_u32(woken));
+                    }
                 } else if sub == 1 || sub == 2 {
                     // memory.atomic.wait32 / wait64
-                    let _timeout = s.stack.pop();
+                    let timeout = wtype::val_as_u64(s.stack.pop()) as! i64;
                     let exp = s.stack.pop();
                     let bv = s.stack.pop();
                     let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
@@ -1999,12 +2027,29 @@ fn invoke_func_with_host<H>(
                     if !s.mems[mem_addr].ty.shared { step_err = wtype::err_trap(wtype::TrapCode.Other, "expected shared memory"); }
                     else if !ok || !mem_check_range(s, mem_addr, ea, width) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.wait"); }
                     else if (ea & (width - 1)) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
-                    else if sub == 1 {
-                        let cur, _ = mem_load_u32(s, mem_addr, ea);
-                        s.stack.push(wtype::val_u32(if cur != wtype::val_as_u32(exp) { 1 } else { 2 }));
-                    } else {
-                        let cur, _ = mem_load_u64(s, mem_addr, ea);
-                        s.stack.push(wtype::val_u32(if cur != wtype::val_as_u64(exp) { 1 } else { 2 }));
+                    else {
+                        var equal = false;
+                        if sub == 1 {
+                            let cur, _ = mem_load_u32(s, mem_addr, ea);
+                            equal = cur == wtype::val_as_u32(exp);
+                        } else {
+                            let cur, _ = mem_load_u64(s, mem_addr, ea);
+                            equal = cur == wtype::val_as_u64(exp);
+                        }
+                        if !equal { s.stack.push(wtype::val_u32(1)); }
+                        else if timeout == 0 { s.stack.push(wtype::val_u32(2)); }
+                        else if s.quantum > 0 {
+                            var deadline: i64 = -1;
+                            let now = clock_ns();
+                            if timeout > 0 && timeout <= 0x7fffffffffffffff - now { deadline = now + timeout; }
+                            s.waiters[s.scope] = AtomicWaiter { blocked: true, memory: mem_addr, address: ea, deadline: deadline, .. };
+                            return RunOutcome { kind: OutcomeKind.Paused, .. };
+                        } else if timeout < 0 {
+                            step_err = wtype::err_new(wtype::ErrorKind.Host, "indefinite atomic wait requires a worker scheduler");
+                        } else {
+                            sleep_ms(timeout / 1000000 + (if timeout % 1000000 == 0 { 0 } else { 1 }));
+                            s.stack.push(wtype::val_u32(2));
+                        }
                     }
                 } else {
                     // Atomic load / store / rmw / cmpxchg

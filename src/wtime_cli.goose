@@ -293,6 +293,7 @@ fn main() {
             format(msg, "uncaught guest exception: exn[", outcome.exn_idx, "]");
             fail_cli(4, msg);
         },
+        Paused => { fail_cli(4, "unexpected worker pause outside the scheduler"); },
         Suspended => {
             var msg: u8[>..] = [];
             format(msg, "guest suspended at tag[", outcome.suspend_tag, "]");

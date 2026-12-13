@@ -9,6 +9,7 @@ import types.types;
 import runtime.store;
 import runtime.exec;
 import conformance.sexpr;
+import conformance.workers;
 import conformance.compatibility;
 import conformance.literals;
 import conformance.vectors;
@@ -202,33 +203,27 @@ fn trap_matches(err: const wtype::Error&, message: const u8[:]) -> bool {
     err.kind == wtype::ErrorKind.Trap && trap_category(err.msg) == trap_category(message)
 }
 
-fn named_instance(name: const u8[:], names: const u8[:], starts: const i64[:], lengths: const i64[:], ids: const i64[:]) -> i64 {
-    var i = ids.len;
-    while i > 0 {
-        i -= 1;
-        if names[starts[i]..starts[i] + lengths[i]] == name { return ids[i]; }
-    }
-    return -1;
-}
-
 fn run_wast_invoke(
     doc: const SExprDoc&,
     eng: wrt::Engine&,
     s: wrt::Store&,
     inv_node: i64,
-    last_inst: i64,
-    named_bytes: const u8[:],
-    named_starts: const i64[:],
-    named_lens: const i64[:],
-    named_insts: const i64[:],
+    sc: Script&,
 ) -> wrt::RunOutcome {
+    if sc.workers[s.scope].frame_count > 0 {
+        restore_worker(sc, s);
+        s.quantum = 2048;
+        let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => spectest_dispatch(s, hk, hid) };
+        s.quantum = 0;
+        return result;
+    }
     if !snode_head_atom(doc, inv_node, "invoke") && !snode_head_atom(doc, inv_node, "get") {
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "unsupported action"), .. };
     }
     var a = snode_child(doc, inv_node, 1);
-    var target_inst = last_inst;
+    var target_inst = sc.workers[s.scope].last_inst;
     if a >= 0 && doc.nodes[a].kind == SNodeKind.Atom && starts_with(snode_text(doc, a), "$") {
-        target_inst = named_instance(snode_text(doc, a), named_bytes, named_starts, named_lens, named_insts);
+        target_inst = lookup_binding(doc, sc, s.scope, a, false);
         a = doc.nodes[a].next_sibling;
     }
     if a < 0 || target_inst < 0 {
@@ -255,7 +250,10 @@ fn run_wast_invoke(
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "export not found"), .. };
     }
     s.fuel_remaining = s.limits.fuel;
-    return wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid) };
+    if sc.workers.len > 1 { s.quantum = 2048; }
+    let result = wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid) };
+    s.quantum = 0;
+    return result;
 }
 
 fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&) -> WastResult {
@@ -275,28 +273,62 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
     wrt::store_init(s, eng);
     register_spectest(s, cfg.features.memory64);
     wrap_inline_module(doc);
-    var last_definition: i64 = -1;
-    var def_bytes: u8[>..] = [];
-    var def_starts: i64[>..] = [];
-    var def_lens: i64[>..] = [];
-    var def_ids: i64[>..] = [];
-
-    var last_inst: i64 = -1;
-    var named_bytes: u8[>..] = [];
-    var named_starts: i64[>..] = [];
-    var named_lens: i64[>..] = [];
-    var named_insts: i64[>..] = [];
+    if doc.roots.len == 0 { return res; }
+    for i in 1..doc.roots.len { doc.nodes[doc.roots[i - 1]].next_sibling = doc.roots[i]; }
+    var sc = Script {};
+    sc.workers.push(Worker { next: doc.roots[0], .. });
+    s.waiters.push(wrt::AtomicWaiter {});
 
     var hash: u8[>..] = [];
     if legacy || cfg.features.stack_switching { script_sha256(src, hash); }
-    for root in doc.roots {
+    while true {
+        let root = select_worker(sc, s);
+        if root == -1 { break; }
+        if root < 0 {
+            format(report, "FAIL deadlock waiting for worker notification\n");
+            res.failed += 1;
+            break;
+        }
+        let scope = s.scope;
+        sc.workers[scope].next = doc.nodes[root].next_sibling;
+        if snode_head_atom(doc, root, "thread") {
+            if !spawn_worker(doc, sc, s, root) {
+                format(report, "FAIL line ", doc.nodes[root].line, ": invalid worker or shared module\n");
+                res.failed += 1;
+                continue;
+            }
+            s.scope = sc.workers.len - 1;
+            register_spectest(s, cfg.features.memory64);
+            s.scope = scope;
+            // All workers, including the parent, must yield even in an infinite loop.
+            if !s.fuel_active {
+                s.fuel_active = true;
+                s.limits.fuel = 10000000;
+            }
+            res.setup += 1;
+            continue;
+        }
+        if snode_head_atom(doc, root, "wait") {
+            let name = snode_child(doc, root, 1);
+            let child = if name < 0 { -1 } else { script_child(doc, sc, scope, name) };
+            if child < 0 || snode_child_count(doc, root) != 2 {
+                format(report, "FAIL line ", doc.nodes[root].line, ": unknown worker\n");
+                res.failed += 1;
+            } else {
+                sc.workers[child].joined = true;
+                sc.workers[scope].joining = child;
+                res.setup += 1;
+            }
+            continue;
+        }
         let head = doc.nodes[root].first_child;
         let offset = if head < 0 { -1 } else { doc.nodes[head].source_offset };
         let expectation = current_expectation(hash, offset, legacy, cfg.features.stack_switching);
-        if expectation != Expectation.Original { res.compatibility += 1; }
+        if expectation != Expectation.Original && sc.workers[scope].frame_count == 0 { res.compatibility += 1; }
         if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {
             let act = snode_child(doc, root, 1);
-            let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
+            let out = run_wast_invoke(doc, eng, s, act, sc);
+            if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             let expected: u32 = if expectation == Expectation.TableWrite { 0 } else { 97 };
             if out.kind == wrt::OutcomeKind.Returned && out.results_len == 1
                 && s.last_results[out.results_start].kind == wtype::ValKind.I32
@@ -315,14 +347,14 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if first >= 0 && doc.nodes[first].kind == SNodeKind.Atom && starts_with(snode_text(doc, first), "$") {
                 mname_node = first;
             }
-            if !definition { last_inst = -1; }
+            if !definition { sc.workers[scope].last_inst = -1; }
             var mid: i64 = -1;
             if instance {
                 let key = if mname_node >= 0 { doc.nodes[mname_node].next_sibling } else { first };
                 if key < 0 {
-                    mid = last_definition;
+                    mid = sc.workers[scope].last_definition;
                 } else if doc.nodes[key].next_sibling < 0 {
-                    mid = named_instance(snode_text(doc, key), def_bytes, def_starts, def_lens, def_ids);
+                    mid = lookup_binding(doc, sc, scope, key, true);
                 }
                 if mid < 0 {
                     format(report, "FAIL line ", doc.nodes[root].line, ": unknown module definition\n");
@@ -347,13 +379,9 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 }
                 mid = compiled;
                 if definition {
-                    last_definition = mid;
+                    sc.workers[scope].last_definition = mid;
                     if mname_node >= 0 {
-                        let name = snode_text(doc, mname_node);
-                        def_starts.push(def_bytes.len);
-                        def_lens.push(name.len);
-                        def_bytes.append(name);
-                        def_ids.push(mid);
+                        sc.bindings.push(ScriptBinding { scope: scope, name: mname_node, id: mid, definition: true });
                     }
                     res.setup += 1;
                     continue;
@@ -368,17 +396,15 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.failed += 1;
                 continue;
             }
-            last_inst = iid;
+            sc.workers[scope].last_inst = iid;
             if mname_node >= 0 {
-                let mname = snode_text(doc, mname_node);
-                let ns = named_bytes.len; named_bytes.append(mname);
-                named_starts.push(ns); named_lens.push(mname.len); named_insts.push(iid);
+                sc.bindings.push(ScriptBinding { scope: scope, name: mname_node, id: iid, .. });
             }
             res.setup += 1;
         } else if snode_head_atom(doc, root, "register") {
             let n1 = snode_child(doc, root, 1);
             let name = snode_child(doc, root, 2);
-            let id = if name < 0 { last_inst } else { named_instance(snode_text(doc, name), named_bytes, named_starts, named_lens, named_insts) };
+            let id = if name < 0 { sc.workers[scope].last_inst } else { lookup_binding(doc, sc, scope, name, false) };
             if n1 >= 0 && id >= 0 {
                 wrt::store_register_instance(s, id, snode_text(doc, n1));
                 res.setup += 1;
@@ -387,7 +413,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "invoke") {
-            let out = run_wast_invoke(doc, eng, s, root, last_inst, named_bytes, named_starts, named_lens, named_insts);
+            let out = run_wast_invoke(doc, eng, s, root, sc);
+            if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind == wrt::OutcomeKind.Returned { res.passed += 1; }
             else {
                 format(report, "FAIL line ", doc.nodes[root].line, ": invoke failed\n");
@@ -398,7 +425,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 || snode_head_atom(doc, root, "assert_return_arithmetic_nan"))) {
             let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
             if act < 0 { res.failed += 1; continue; }
-            let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
+            let out = run_wast_invoke(doc, eng, s, act, sc);
+            if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind != wrt::OutcomeKind.Returned {
                 format(report, "FAIL line ", doc.nodes[root].line, ": assert_return trapped/errored: ");
                 wtype::format_error(report, out.err);
@@ -451,7 +479,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                     res.failed += 1;
                 }
             } else {
-                let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
+                let out = run_wast_invoke(doc, eng, s, act, sc);
+                if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
                 let exhaustion = snode_head_atom(doc, root, "assert_exhaustion");
                 let matches = if exhaustion { out.err.kind == wtype::ErrorKind.ResourceLimit } else { trap_matches(out.err, expected) };
                 if out.kind == wrt::OutcomeKind.Error && matches {
@@ -512,7 +541,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
         } else if snode_head_atom(doc, root, "assert_exception") || snode_head_atom(doc, root, "assert_suspension") {
             let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
             if act < 0 { res.failed += 1; continue; }
-            let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
+            let out = run_wast_invoke(doc, eng, s, act, sc);
+            if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             let kind = if snode_head_atom(doc, root, "assert_exception") { wrt::OutcomeKind.Exception } else { wrt::OutcomeKind.Suspended };
             if out.kind == kind { res.passed += 1; }
             else {

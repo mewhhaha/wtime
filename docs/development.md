@@ -44,13 +44,20 @@ Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-f
 The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from `main` (v0.15.0 at `2fe6f48`). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.
 
 ```sh
-python3 -B scripts/conformance.py --suite core3 --fetch --oracle /path/to/rust/wtime-conformance
+for suite in mvp core3 phase3 interactions; do
+  python3 -B scripts/conformance.py --suite "$suite" --fetch --oracle /path/to/rust/wtime-conformance
+done
+python3 -B scripts/check_corpus_counts.py
 python3 -B scripts/conformance.py --suite core3 --filter f32 --filter f64 --oracle /path/to/rust/wtime-conformance --report build/float-checks.json
 ```
 
 Use `--cache DIR` to reuse an existing corpus checkout. The script checks selected file hashes against `docs/architecture/corpus-lock.json`. It runs files separately with a timeout and records diagnostics in `build/<suite>.json`. A failure, unsupported directive, missing result or count mismatch fails the comparison. Without `--oracle` the script only checks Goose results.
 
 `matched_in_clean_files` includes only assertions from files where Goose reported no problems and matched the reference count. Setup directives are counted separately. This metric cannot prove that the two implementations reject every input for the same reason. The historical Rust reports also include execution instrumentation. The Goose comparison measures outcomes and counts.
+
+CI runs all four suites and compares each file with [the pinned Rust results](../tests/fixtures/conformance/rust-counts.json). The baseline records the decoded runner's selected assertions and compatibility counts from the per-file oracle reports. Core and Phase 3 share 258 inputs. Their profiles differ on two expectations in `exceptions/tag.wast`. Together with MVP and the interaction fixtures there are 370 distinct scripts.
+
+The script runner interleaves worker invocations in 2,048-instruction slices. Each worker has its own names, registrations, operand stack and fuel. Workers share memory through explicitly exported shared memories. A matching atomic wait parks the invocation until notification or timeout. This tests a deterministic schedule. Native parallel execution, cancellation during a module start function and races under other schedules need separate coverage. The descriptor interaction uses the fixture's empty `collect` function, so forced collection during suspension remains an embedding check.
 
 Each explicit profile uses the Rust conformance limits of 10 million fuel per invocation, 512 guest call frames and 64 MiB per memory. The runner recognizes the historical wg-1.0 corpus by the `mvp` path component, as Rust does. It supports the old NaN directives and segment syntax, permits mutable global imports and exports, and checks current instantiation traps for out-of-range segments. Ordinary scripts retain strict MVP settings.
 

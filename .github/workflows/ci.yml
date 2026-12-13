@@ -41,16 +41,9 @@ jobs:
           --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           --rust-oracle "$HOME/.local/opt/prev-wtime/wtime-cli"
 
-      - name: Run locked MVP and Core 3.0 suites
+      - name: Compare all locked suites with per-file Rust v0.15.0 counts
         run: |
-          python3 -B scripts/conformance.py --suite mvp --fetch
-          python3 -B scripts/conformance.py --suite core3 --fetch
-          python3 -B - <<'PY'
-          import json
-          from pathlib import Path
-
-          for suite, expected, revised in [("mvp", 18480, 60), ("core3", 62968, 0)]:
-              report = json.loads(Path(f"build/{suite}.json").read_bytes())
-              assert report["reported_passes"] == expected, suite
-              assert report["compatibility_assertions"] == revised, suite
-          PY
+          for suite in mvp core3 phase3 interactions; do
+            python3 -B scripts/conformance.py --suite "$suite" --fetch
+          done
+          python3 -B scripts/check_corpus_counts.py

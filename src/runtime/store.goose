@@ -390,7 +390,16 @@ struct InstanceRec {
     exports_len: i64 = 0,
 }
 
+struct AtomicWaiter {
+    blocked: bool = false,
+    memory: u32 = 0,
+    address: u64 = 0,
+    deadline: i64 = -1,
+    result: u32 = 0,
+}
+
 struct LinkEntry {
+    scope: i64 = 0,
     mod_start: i64 = 0,
     mod_len: i64 = 0,
     name_start: i64 = 0,
@@ -465,6 +474,7 @@ enum OutcomeKind {
     Returned,
     Exception,
     Suspended,
+    Paused,
     Error,
 }
 
@@ -512,6 +522,11 @@ root struct Store {
     inst_exports: InstExport[>..] = [],
     name_bytes: u8[>..] = [],
 
+    // Cooperative workers have private link scopes and operand stacks.
+    // Memory addresses stay stable when a shared export crosses scopes.
+    scope: i64 = 0,
+    quantum: i64 = 0,
+    waiters: AtomicWaiter[>..] = [],
     links: LinkEntry[>..] = [],
     link_bytes: u8[>..] = [],
 
@@ -979,6 +994,7 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
     // Overwrite existing entry if present
     for i in s.links.len {
         let l = s.links[i];
+        if l.scope != s.scope { continue; }
         let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
         let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
         if em == mod_name && en == item_name {
@@ -991,6 +1007,7 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
     let ns = s.link_bytes.len;
     s.link_bytes.append(item_name);
     s.links.push(LinkEntry {
+        scope: s.scope,
         mod_start: ms,
         mod_len: mod_name.len,
         name_start: ns,
@@ -1002,6 +1019,7 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
 fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:]) -> ExternVal, bool {
     for i in s.links.len {
         let l = s.links[i];
+        if l.scope != s.scope { continue; }
         let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
         let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
         if em == mod_name && en == item_name {
