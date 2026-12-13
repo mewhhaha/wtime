@@ -279,6 +279,9 @@ fn main() {
         } else if argv[2] == "expect" {
             ctx.max_http_body_bytes = 64;
             options.max_requests = 3;
+        } else if argv[2] == "framing" {
+            ctx.max_http_body_bytes = 16;
+            options.max_requests = 6;
         } else if argv[2] == "headers" {
             ctx.max_http_headers = 300;
             ctx.max_http_header_bytes = 131072;

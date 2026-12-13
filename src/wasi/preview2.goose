@@ -17,6 +17,7 @@ import wasi.fs_types;
 import wasi.http_types;
 import wasi.http_fields;
 import wasi.http;
+import wasi.http_send;
 import wasi.http_client;
 import wasi.net_types;
 import wasi.sockets;
@@ -92,6 +93,12 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
         let read = wcomp::linker_func(l, streams, reads[i], read_args,
             if i < 2 { ctx.read_result } else { ctx.check_result }, P2_READ+(i as u32));
         if read.kind != wcomp::ComponentErrorKind.None { return read; }
+    }
+    let splice_args: i64[3] = [borrowed, read_args[0], wcomp::U64];
+    let splices = ["[method]output-stream.splice", "[method]output-stream.blocking-splice"];
+    for i in splices.len {
+        let e = wcomp::linker_func(l, streams, splices[i], splice_args, ctx.check_result, P2_SPLICE+(i as u32));
+        if e.kind != wcomp::ComponentErrorKind.None { return e; }
     }
     let subscribe = wcomp::linker_func(l, streams, "[method]input-stream.subscribe", read_args[..1], ctx.own_poll, P2_IN_SUBSCRIBE);
     if subscribe.kind != wcomp::ComponentErrorKind.None { return subscribe; }
@@ -247,6 +254,15 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
         if entry.http != 0 {
             let msg = ctx.messages.get(entry.http);
             if msg {
+                if !msg.finished && id == P2_CHECK_WRITE {
+                    let left = http_remaining(ctx,entry.http,msg);
+                    entry.permit = if left <= 0 { 0 } else if left > 65536 { 65536 } else { left as u64 };
+                    if ctx.transport.key == entry.http && (left <= 0 || ctx.transport.failed) {
+                        return stream_failed(ctx,inst,result,ctx.check_result,if left <= 0 { -27 } else { -32 });
+                    }
+                    result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, bits: entry.permit, .. });
+                    return wcomp::ComponentError {};
+                }
                 if msg.finished {
                     let ty = if id == P2_CHECK_WRITE { ctx.check_result } else { ctx.write_result };
                     entry.permit = 0;
@@ -264,7 +280,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                 return wcomp::ComponentError {};
             }
             let bit: i64 = 1 << entry.stream;
-            let ready = if entry.file.fd >= 0 || entry.http != 0 { 1 } else { stdio_poll(bit, 0) };
+            let ready = if entry.file.fd >= 0 { 1 } else { stdio_poll(bit, 0) };
             if ready > 0 && (ready & (bit << 3)) != 0 {
                 entry.permit = 0;
                 result = wcomp::variant_value(inst, ctx.check_result, 1, wcomp::ComponentVal { ty: ctx.stream_error, bits: 1, .. });
@@ -277,6 +293,10 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
         let blocking = id == P2_WRITE_FLUSH || id == P2_ZEROES_FLUSH || id == P2_FLUSH;
         if id == P2_FLUSH || id == P2_ASYNC_FLUSH {
             entry.permit = 0;
+            if blocking && entry.http != 0 {
+                let rc = http_flush(ctx,entry.http);
+                if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc); }
+            }
             if socket != 0 {
                 let rc = tcp_write(ctx, socket, "", blocking, true);
                 if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
@@ -314,6 +334,10 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
         } else if !zeroes && size > 0 {
             let rc = p2_emit(ctx, entry, socket, blocking, wcomp::byte_contents(inst, args[1]));
             if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
+        }
+        if blocking && entry.http != 0 {
+            let rc = http_flush(ctx,entry.http);
+            if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc); }
         }
         result.ty = ctx.write_result;
         return wcomp::ComponentError {};
@@ -397,6 +421,70 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         result = wcomp::variant_value(inst, ty, 0, value);
     }
     return wcomp::ComponentError {};
+}
+
+// Reserve destination capacity before touching the source. Never leave
+// a permit behind on EOF, an error, a zero-length transfer or a short read.
+fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, blocking: bool,
+    args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    let key, found = wcomp::get_payload(inst.resources,ctx.output,args[0].bits as u32,ctx.output);
+    if found.kind != wcomp::ComponentErrorKind.None { return found; }
+    let dst = ctx.outputs.get(key);
+    if dst {
+        var want = args[2].bits;
+        if blocking && want == 0 && dst.http != 0 {
+            let msg = ctx.messages.get(dst.http);
+            if msg {
+                if !msg.finished && !ctx.transport.failed {
+                    dst.permit = 0;
+                    result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, .. });
+                    return wcomp::ComponentError {};
+                }
+            }
+        }
+        let target = ctx.socket_outputs.get(key);
+        var socket: u64 = 0;
+        if target { socket = target.key; }
+        loop {
+            let start = inst.children.len;
+            let e = p2_output(ctx,inst,P2_CHECK_WRITE,args[..1],result);
+            let permit = dst.permit;
+            dst.permit = 0;
+            if e.kind != wcomp::ComponentErrorKind.None || result.bits != 0 { return e; }
+            // The permit is internal. Do not retain its payload on retries.
+            inst.children.resize(start,wcomp::ComponentVal {});
+            if permit > 0 || want == 0 || !blocking || dst.http != 0 {
+                if want > permit { want = permit; }
+                break;
+            }
+            if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"execution cancelled during splice"); }
+            if socket != 0 {
+                let rc = tcp_write(ctx,socket,"",true,true);
+                if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc); }
+            } else { let _ = stdio_poll(1 << dst.stream,10); }
+        }
+        if want == 0 {
+            result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, .. });
+            return wcomp::ComponentError {};
+        }
+        let read_args = [args[1],wcomp::ComponentVal { ty: wcomp::U64, bits: want, .. }];
+        var read = wcomp::ComponentVal {};
+        let e = p2_read(ctx,s,inst,if blocking { P2_BLOCK_READ } else { P2_READ },read_args,read);
+        if e.kind != wcomp::ComponentErrorKind.None { return e; }
+        if read.bits != 0 {
+            read.ty = ctx.check_result;
+            result = read;
+            return wcomp::ComponentError {};
+        }
+        let bytes = wcomp::byte_contents(inst,inst.children[read.first]);
+        if bytes.len > 0 {
+            let rc = p2_emit(ctx,dst,socket,blocking,bytes);
+            if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc); }
+        }
+        result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, bits: bytes.len as u64, .. });
+        return wcomp::ComponentError {};
+    }
+    return wcomp::resource_error("unknown splice destination");
 }
 
 struct Subscription {
@@ -525,6 +613,7 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if id == P2_SPLICE || id == P2_BLOCK_SPLICE { return p2_splice(ctx,s,inst,id == P2_BLOCK_SPLICE,args,result); }
     if id >= HTTP_ERR && id <= HTTP_HANDLE { return http_call(ctx, inst, id, args, result); }
     if id >= NET_INSTANCE && id <= NET_SUBSCRIBE { return socket_call(ctx, inst, id, args, result); }
     if id >= FS_DIRS && id <= FS_ERROR { return file_call(ctx, s, inst, id, args, result); }

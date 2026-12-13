@@ -48,7 +48,7 @@ def check_command(runner):
 
 
 @contextmanager
-def serve(runner, guest, mode=None):
+def serve(runner, guest, mode=None, expected_stdout=None):
     if mode:
         cmd = [runner, "--allow-files", GUESTS, "--", GUESTS / guest, mode]
     else:
@@ -65,6 +65,9 @@ def serve(runner, guest, mode=None):
             yield addr
             if mode:
                 assert proc.wait(timeout=10) == 0
+                if expected_stdout is not None:
+                    actual = proc.stdout.read()
+                    assert actual == expected_stdout, actual
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -195,6 +198,81 @@ def check_continue(addr):
         read_echo(stream, b"/after-expect||tr=0", close=True)
 
 
+def check_streaming(runner):
+    with serve(runner, "http-sse.wasm") as addr:
+        for old in (False, True):
+            with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
+                if old:
+                    conn.sendall(b"GET /sse HTTP/1.0\r\n\r\n")
+                else:
+                    request(conn, b"GET", b"/sse")
+                assert stream.readline() == b"HTTP/1.1 200 OK\r\n"
+                fields = {}
+                while (line := stream.readline()) != b"\r\n":
+                    assert line and b":" in line, line
+                    k, v = line.split(b":", 1)
+                    fields[k.lower()] = v.strip().lower()
+                assert fields[b"content-type"] == b"text/event-stream", fields
+                assert fields[b"connection"] == (b"close" if old else b"keep-alive"), fields
+                assert fields.get(b"transfer-encoding") == (None if old else b"chunked"), fields
+                arrivals = []
+                for item in (b"data: tick-1\n\n", b"data: tick-2\n\n"):
+                    if not old:
+                        assert int(stream.readline(), 16) == len(item)
+                    assert stream.read(len(item)) == item
+                    if not old:
+                        assert stream.read(2) == b"\r\n"
+                    arrivals.append(time.monotonic())
+                # The guest waits 240 ms between blocking flushes.
+                assert arrivals[1] - arrivals[0] >= 0.120, arrivals
+                if not old:
+                    assert stream.readline() == b"0\r\n"
+                    assert stream.readline().lower() == b"x-stream-done: yes\r\n"
+                    assert stream.readline() == b"\r\n"
+                    request(conn, b"GET", b"/after-sse", b"Connection: close\r\n")
+                    reply = stream.read()
+                    assert reply.startswith(b"HTTP/1.1 200 OK\r\n"), reply
+                    assert b"connection: close\r\n" in reply.lower(), reply
+                    assert reply.endswith(b"\r\n\r\nhttp|/after-sse||tr=0"), reply
+                assert stream.read(1) == b""
+
+
+def framing_request(addr, path):
+    with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
+        close = b"Connection: close\r\n"
+        if path == b"/s":
+            request(conn, b"POST", path, close + b"Content-Length: 16\r\n", b"0123456789abcdef")
+        elif path == b"/i":
+            request(conn, b"POST", path, close + b"Transfer-Encoding: chunked\r\n",
+                    b"11\r\n0123456789abcdefg\r\n0\r\n\r\n")
+        else:
+            request(conn, b"HEAD" if path == b"/n" else b"GET", path, close)
+        return stream.read()
+
+
+def check_framing(runner):
+    with serve(runner, "http-framing.wasm") as addr:
+        for path in (b"/u", b"/p", b"/n"):
+            reply = framing_request(addr, path)
+            msg = (b"component incoming-handler::handle returned without setting response-outparam"
+                   if path == b"/n" else b"outgoing-body dropped or handler returned without calling outgoing-body.finish")
+            diag = b"component error: " + msg
+            expected = (b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: "
+                        + str(len(diag)).encode() + b"\r\nconnection: close\r\n\r\n" + (b"" if path == b"/n" else diag))
+            assert reply == expected, (path, reply)
+        ok = b"HTTP/1.1 200 OK\r\n"
+        chunks = b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        for path, tail in (
+            (b"/d", chunks + b"6\r\nchunk1\r\n"),
+            (b"/c", b"content-length: 5\r\nconnection: close\r\n\r\nhello"),
+            (b"/t", b"trailer: x-check\r\n" + chunks + b"5\r\nhello\r\n0\r\nx-check: ok\r\n\r\n"),
+            (b"/m", b"content-length: 16\r\nconnection: close\r\n\r\n0123456789abcdef"),
+            (b"/s", chunks + b"6\r\nchunk1\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"),
+        ):
+            reply = framing_request(addr, path)
+            assert reply == ok + tail, (path, reply)
+
+
 def check_options(harness):
     from contextlib import ExitStack
 
@@ -225,6 +303,19 @@ def check_options(harness):
             request(conn, b"GET", b"/many-headers", headers)
             raw = stream.read()
             assert raw.startswith(b"HTTP/1.1 200 OK\r\n") and raw.endswith(b"headers-ok"), raw
+    diagnostics = b"fin_err=1cl_err=1cw=1:0;fl=0;fn=0s1=0a;s2=1;rem=06"
+    with serve(harness, "http-framing.wasm", mode="framing", expected_stdout=diagnostics) as addr:
+        for path, status, suffix in (
+            (b"/p", 500, b"outgoing-body.finish"),
+            (b"/c", 200, b"\r\n\r\nhello"),
+            (b"/t", 200, b"5\r\nhello\r\n0\r\nx-check: ok\r\n\r\n"),
+            (b"/m", 200, b"\r\n\r\n0123456789abcdef"),
+            (b"/s", 200, b"6\r\nchunk1\r\na\r\n0123456789\r\n0\r\n\r\n"),
+            (b"/i", 413, b""),
+        ):
+            reply = framing_request(addr, path)
+            assert reply.startswith(f"HTTP/1.1 {status} ".encode()) and reply.endswith(suffix), (path, reply)
+    print("  [PASS] HTTP streaming trailers, write quota and destination-first splice")
     print("  [PASS] HTTP concurrent clients, per-connection and total caps, Expect and header quotas")
 
 
@@ -317,7 +408,9 @@ def main():
         check_server(runner)
         check_server(runner, regression=True)
         check_persistent(runner)
-        print(f"{runner}: 1 timer and HTTP command, 21 HTTP/1.x server exchanges matched", flush=True)
+        check_streaming(runner)
+        check_framing(runner)
+        print(f"{runner}: 1 timer and HTTP command, 32 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

@@ -24,34 +24,12 @@ import wasi.socket_io;
 import wasi.http_fields;
 import wasi.http_wire;
 import wasi.http_dispatch;
-
-fn http_reason(status: u64) -> const u8[:] {
-    match status {
-        200 => "OK", 201 => "Created", 204 => "No Content", 301 => "Moved Permanently", 302 => "Found",
-        304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
-        404 => "Not Found", 405 => "Method Not Allowed", 413 => "Payload Too Large", 417 => "Expectation Failed",
-        500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Status",
-    }
-}
+import wasi.http_send;
 
 fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, keep: bool) {
     let code = resp.status;
-    format(out,"HTTP/1.1 ",code," ",http_reason(code),"\r\n");
-    var length = false;
-    each_header(resp.headers) { k,v =>
-        if k == "content-length" {
-            if !length && code != 204 && (head || code == 304) {
-                format(out,"content-length: ",v,"\r\n");
-                length = true;
-            }
-        } else if k != "transfer-encoding" && k != "connection" { format(out,k,": ",v,"\r\n"); }
-    };
     let chunked = !head && !old && resp.trailers.len > 0;
-    if code != 204 && code != 304 && !length {
-        if chunked { out.append("transfer-encoding: chunked\r\n"); }
-        else { format(out,"content-length: ",resp.body.len,"\r\n"); }
-    }
-    out.append(if keep { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" });
+    http_response_head(out,code,resp.headers,head,keep,resp.body.len,chunked);
     if code == 204 || code == 304 || head { return; }
     if chunked { http_chunk(out,resp.body,resp.trailers); }
     else { out.append(resp.body); }
@@ -127,7 +105,7 @@ fn http_configure(ctx: Preview2&, config: const Preview2&) {
 // guest can consume a handle, retain a stream or trap without affecting
 // another client or a subsequent request on the same connection.
 fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], config: const Preview2&,
-    env: const wrt::Store&, status: u64) {
+    env: const wrt::Store&, status: u64, timeout_ns: i64) {
     var ctx = Preview2 {};
     http_configure(ctx,config);
     let req = peer.request;
@@ -135,6 +113,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
     let old = req.exchange.http10;
     var code = status;
     var response = HttpResponse {};
+    var failure: u8[>..] = [];
     if code == 0 {
         peer.keep = peer.keep && !old && http_persistent(http_bytes(arena,req.headers),old);
         ctx.mount_names.append(config.mount_names);
@@ -154,8 +133,15 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
         http_put(ctx,request.headers,http_bytes(arena,req.headers));
         http_put(ctx,request.body,http_bytes(arena,req.body));
         http_put(ctx,request.trailers,http_bytes(arena,req.trailers));
+        ctx.transport = HttpTransport { fd: peer.fd, head: head, old: old, keep: peer.keep, timeout_ns: timeout_ns, .. };
         let err = http_respond(ctx,env,raw,request,response);
-        if err.kind != wcomp::ComponentErrorKind.None || response.status < 200 { code = 500; }
+        if err.kind != wcomp::ComponentErrorKind.None {
+            code = 500;
+            format(failure,"component error: ",err.message);
+        } else if response.status < 200 {
+            code = 500;
+            format(failure,"invalid informational/final HTTP response status: ",response.status);
+        }
     }
     if code != 0 {
         peer.keep = false;
@@ -163,13 +149,28 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
         response.headers.clear();
         response.body.clear();
         response.trailers.clear();
-        response.body.append(http_reason(code));
+        if failure.len > 0 {
+            var count: i64 = 0;
+            let _ = add_header(ctx,response.headers,count,"content-type","text/plain");
+            response.body.append(failure);
+        } else { response.body.append(http_reason(code)); }
     }
     close_sockets(ctx);
     close_files(ctx);
     peer.keep = peer.keep && http_persistent(response.headers,false);
     var data: u8[>..] = [];
-    http_reply(data,response,head,old,peer.keep);
+    let tx = ctx.transport;
+    if !tx.committed {
+        http_reply(data,response,head,old,peer.keep);
+    } else if code != 0 || tx.failed || (tx.fixed >= 0 && tx.written+response.body.len != tx.fixed) {
+        // A second status line or a terminating zero chunk would falsely
+        // signal successful completion after a guest trap or dropped body.
+        peer.keep = false;
+    } else if tx.old || tx.fixed >= 0 {
+        data.append(response.body);
+    } else {
+        http_chunk(data,response.body,response.trailers);
+    }
     http_put(arena,peer.output,data);
     recycle_message(arena,peer.request);
     peer.request = HttpMessage {};
@@ -226,7 +227,12 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], config: c
         peer.keep = peer.requests < options.max_requests_per_connection &&
             (options.max_requests < 0 || served < options.max_requests);
         let status: u64 = if rc == -2 { 0 } else if rc == -4 { 417 } else if rc == 28 { 413 } else { 400 };
-        http_dispatch_request(arena,peer,raw,config,env,status);
+        http_dispatch_request(arena,peer,raw,config,env,status,options.write_timeout_ns);
+        if peer.output.len == 0 {
+            peer.idle = true;
+            peer.deadline = clock_ns()+options.keep_alive_ns;
+            return peer.keep;
+        }
     }
     peer.deadline = clock_ns()+options.write_timeout_ns;
     return true;

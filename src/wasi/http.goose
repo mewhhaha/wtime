@@ -13,11 +13,16 @@ import wasi.http_client;
 import wasi.http_wire;
 import wasi.filesystem;
 
+fn http_remaining(ctx: const Preview2&, key: u64, m: const HttpMessage&) -> i64 {
+    let sent = if ctx.transport.key == key { ctx.transport.written } else { 0 };
+    return ctx.max_http_body_bytes-sent-m.body.len;
+}
+
 fn http_write(ctx: Preview2&, key: u64, data: const u8[:]) -> i64 {
     let m = ctx.messages.get(key);
     if m {
         if m.finished { return -32; }
-        if data.len > ctx.max_http_body_bytes-m.body.len { return -27; }
+        if data.len > http_remaining(ctx,key,m) { return -27; }
         http_put(ctx,m.body,data,true);
         return 0;
     }
@@ -126,7 +131,7 @@ fn http_future(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: Htt
     return wcomp::ComponentError {};
 }
 
-fn http_end(ctx: Preview2&, inst: wcomp::ComponentInstance&, m: HttpMessage&, opt: wcomp::ComponentVal,
+fn http_end(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: HttpMessage&, opt: wcomp::ComponentVal,
     out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     m.finished = true;
     if opt.bits == 0 { return wcomp::ComponentError {}; }
@@ -134,7 +139,7 @@ fn http_end(ctx: Preview2&, inst: wcomp::ComponentInstance&, m: HttpMessage&, op
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
     let fields = ctx.messages.get(tr);
     if fields {
-        var ok = true;
+        var ok = !(ctx.transport.key == key && ctx.transport.committed && ctx.transport.fixed >= 0);
         let data = http_bytes(ctx,fields.headers);
         each_header(data) { k, v => let _ = v; if !http_trailer(k) { ok = false; } };
         if ok { http_put(ctx,m.trailers,data); }
@@ -185,6 +190,7 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                 let sent, err = http_key(ctx,inst,v,HR_OUTGOING,true);
                 if err.kind != wcomp::ComponentErrorKind.None { unref_message(ctx,key); return err; }
                 m.response = sent;
+                if ctx.transport.fd >= 0 { ctx.transport.key = sent; }
             } else { m.error = v.bits as i64; }
             unref_message(ctx,key);
         } else if id == HTTP_HEADERS || id == HTTP_REQ_HEADERS || id == HTTP_RES_HEADERS || id == HTTP_OUT_HEADERS {
@@ -216,7 +222,7 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             m.stream_taken = true;
             out = wcomp::variant_value(inst,out.ty,0,stream);
         } else if id == HTTP_END {
-            let err = http_end(ctx,inst,m,args[1],out);
+            let err = http_end(ctx,inst,key,m,args[1],out);
             unref_message(ctx,key);
             return err;
         } else if id == HTTP_FINISH {

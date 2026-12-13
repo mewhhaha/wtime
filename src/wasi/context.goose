@@ -40,6 +40,8 @@ let P2_BLOCK_SKIP: u32 = 29;
 let P2_IN_SUBSCRIBE: u32 = 30;
 let P2_TERM_ERR: u32 = 31;
 let P2_ASYNC_FLUSH: u32 = 37;
+let P2_SPLICE: u32 = 38;
+let P2_BLOCK_SPLICE: u32 = 39;
 let ZEROES_LIMIT: u64 = 16777216;
 
 struct FileAccess {
@@ -209,7 +211,23 @@ struct HttpMessage {
     response: u64 = 0,
 }
 
+// Set only while handling a live HTTP/1.x request. Once the first
+// blocking flush commits the response, its framing cannot be changed.
+struct HttpTransport {
+    fd: i64 = -1,
+    key: u64 = 0,
+    timeout_ns: i64 = 0,
+    head: bool = false,
+    old: bool = false,
+    keep: bool = false,
+    committed: bool = false,
+    failed: bool = false,
+    fixed: i64 = -1,
+    written: i64 = 0,
+}
+
 root struct Preview2 {
+    transport: HttpTransport = HttpTransport {},
     http: HttpTypes = HttpTypes {},
     max_http_headers: i64 = 256,
     max_http_header_bytes: i64 = 65536,

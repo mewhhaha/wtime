@@ -50,6 +50,10 @@ fn invoke_http_message(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::Component
     }
     let sent = ctx.messages.get(key);
     if sent {
+        if ctx.transport.fd >= 0 && (sent.error >= 0 || (sent.body_taken && !sent.finished)) {
+            unref_message(ctx,key);
+            return wcomp::canon_error("outgoing-body dropped or handler returned without calling outgoing-body.finish");
+        }
         response.status = sent.status;
         response.headers.clear();
         response.headers.append(http_bytes(ctx,sent.headers));

@@ -86,7 +86,7 @@ fn http_authority(raw: const u8[:]) -> const u8[:], i64 {
     return host,port;
 }
 
-fn http_chunk(out: u8[>..]&, body: const u8[:], trailers: const u8[:]) {
+fn http_chunk_data(out: u8[>..]&, body: const u8[:]) {
     if body.len != 0 {
         var hex: u8[16] = [0;16];
         var i: i64 = 16;
@@ -101,6 +101,10 @@ fn http_chunk(out: u8[>..]&, body: const u8[:], trailers: const u8[:]) {
         out.append(body);
         out.append("\r\n");
     }
+}
+
+fn http_chunk(out: u8[>..]&, body: const u8[:], trailers: const u8[:]) {
+    http_chunk_data(out,body);
     out.append("0\r\n");
     each_header(trailers) { k,v => format(out,k,": ",v,"\r\n"); };
     out.append("\r\n");
