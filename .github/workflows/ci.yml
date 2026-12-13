@@ -88,13 +88,15 @@ jobs:
           python3 -B scripts/check_http_errors.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
-      - name: Compare Preview 3 HTTP and HPACK with Rust v0.15.0
+      - name: Compare HTTP, HPACK and precompiled artifacts with Rust v0.15.0
         run: |
           reference=.cache/rust-oracle/tools/wtime-component-host
           (cd "$reference" && cargo build --locked --lib --bin wtime-run)
           python3 -B scripts/check_wasip3.py --oracle "$reference/target/debug/wtime-run"
           python3 -B scripts/check_http3.py --oracle "$reference/target/debug/wtime-run"
           python3 -B scripts/check_h2c.py --oracle "$reference/target/debug/wtime-run"
+          python3 -B scripts/check_precompiled.py .cache/rust-oracle \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_hpack.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 

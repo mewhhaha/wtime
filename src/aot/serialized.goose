@@ -1,0 +1,275 @@
+namespace waot;
+
+import std;
+import binary;
+import runtime.digest;
+
+enum PrecompiledKind { None, CoreModule, Component }
+
+let BUNDLE_MAGIC: const u8[:] = "WTCMP01\x00";
+let SOURCE_TAG: const u8[:] = "\x00WTSRC32";
+let MAX_VERSION: i64 = 1064;
+let MAX_BUNDLE: i64 = 536870912;
+let MAX_MODULES: i64 = 4096;
+
+// Match the Rust host's dispatch before inspecting any serialized data.
+// An ELF with a stray trailer marker is insufficient. Real Wasm can carry
+// arbitrary data in custom sections and must still follow the Wasm path.
+fn detect_precompiled_kind(data: const u8[:]) -> PrecompiledKind {
+    if starts_with(data,BUNDLE_MAGIC) { return PrecompiledKind.Component; }
+    if starts_with(data,"WTMS0001") { return PrecompiledKind.CoreModule; }
+    if !starts_with(data,"\x7fELF\x02\x01\x01") { return PrecompiledKind.None; }
+    let trailer: i64 = if ends_with(data,"WTMS0003") { 24 } else if ends_with(data,"WTMS0002") { 20 } else { 0 };
+    if trailer == 0 || data.len < 64+trailer { return PrecompiledKind.None; }
+    let version = binary::u32le(data,data.len-20) as i64;
+    let size = binary::u64le(data,data.len-16);
+    if version <= MAX_VERSION && data.len-trailer-version >= 64 && size == ((data.len-trailer-version) as u64) {
+        return PrecompiledKind.CoreModule;
+    }
+    return PrecompiledKind.None;
+}
+
+// The Linux x64 CLI uses the default runtime features and collector. The
+// native Store version is independent of the public cdylib ABI.
+struct StoreProfile {
+    fuel: bool = false,
+    epoch: bool = false,
+    spectre: bool = false,
+    isa: u32 = 0,
+}
+
+fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
+    binary::write_u64le(bytes,tag.len as u64);
+    bytes.append(tag);
+}
+
+fn store_compatibility(profile: StoreProfile) -> u64 {
+    var bytes: u8[>..] = [];
+    version_tag(bytes,"x86_64");
+    binary::write_u32le(bytes,5);
+    binary::write_u64le(bytes,1); // Some(Copying)
+    bytes.push(3);
+    for i in 13 { bytes.push(1); } // GC support, then reference types through memory64
+    bytes.push(if profile.fuel { 1 } else { 0 });
+    if profile.fuel { version_tag(bytes,"store-fuel-v2"); }
+    if profile.spectre { version_tag(bytes,"spectre-mitigations-v1"); }
+    bytes.push(0); // Default module version
+    var hash: u64 = 0xcbf29ce484222325;
+    for b in bytes { hash = (hash ^ (b as u64)) * 1099511628211; }
+    return hash;
+}
+
+fn store_version(profile: StoreProfile, out: u8[>..]&) {
+    binary::write_u64le(out,store_compatibility(profile));
+    out.append("wtime-store-x86_64-v5");
+}
+
+// A build identity is supplied by the embedding. Never infer compatibility
+// from the fingerprint made by the artifact's producer.
+fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&) {
+    var b: u8[>..] = [];
+    b.append("WTIME-AOT-BUNDLE-FP-V1\x00");
+    binary::write_u32le(b,5);
+    b.append("0.15.0\x00");
+    b.append(build_id);
+    binary::write_u32le(b,12);
+    b.append("x86_64-linux");
+    binary::write_u64le(b,store_compatibility(profile));
+    b.append("x64-isa-v2");
+    binary::write_u32le(b,profile.isa);
+    b.append([1,0,0,3,1]); // Speed, backtracking, no inlining, copying collector, GC
+    for i in 17 { b.push(if i == 6 || i == 16 { 0 } else { 1 }); } // no memory views or debug info
+    b.push(if profile.spectre { 1 } else { 0 });
+    b.push(if profile.fuel { 1 } else { 0 });
+    b.push(if profile.epoch { 1 } else { 0 });
+    b.append([0,0]); // No incremental marking or protection keys
+    binary::write_u64le(b,256);
+    binary::write_u64le(b,4294967296);
+    binary::write_u64le(b,33554432);
+    binary::write_u64le(b,4194304);
+    binary::write_u64le(b,3221225472);
+    binary::write_u64le(b,33554432);
+    b.append([0,0,0,0,0,0]); // Default version, no profile, no cross-module inlining
+    wrt::sha256(b,out);
+}
+
+struct ModuleImage {
+    start: i64 = 0,
+    length: i64 = 0,
+    identity: i64 = -1,
+    isa: u32 = 0,
+}
+
+fn module_envelope(data: const u8[:], version: const u8[:], image: ModuleImage&) -> const u8[:] {
+    let bad = "invalid serialized wtime-aot-host module magic";
+    if data.len < 20 { return bad; }
+    let v3 = data.len >= 24 && ends_with(data,"WTMS0003");
+    let trailer: i64 = if v3 { 24 } else if ends_with(data,"WTMS0002") { 20 } else { 0 };
+    if trailer == 0 && !starts_with(data,"WTMS0001") { return bad; }
+    let n = binary::u32le(data,if trailer == 0 { 8 } else { data.len-20 }) as i64;
+    if n > MAX_VERSION { return "corrupt serialized module version length"; }
+    var start: i64 = 0;
+    var at: i64 = 12;
+    if trailer == 0 {
+        start = 20+n;
+        if data.len < start { return "truncated serialized module header"; }
+    } else {
+        let size = binary::u64le(data,data.len-16);
+        if size > 0xffffffffffffffff-((n+trailer) as u64) { return "corrupt serialized module trailer"; }
+        if n+trailer > data.len || size != ((data.len-n-trailer) as u64) { return "serialized module payload length mismatch"; }
+        at = size as i64;
+    }
+    let ver = data[at..at+n];
+    let mismatch = "serialized module version mismatch with Engine";
+    if !starts_with(ver,version) { return mismatch; }
+    var identity: i64 = -1;
+    if ver.len != version.len {
+        if ver.len != version.len+40 || ver[version.len..version.len+8] != SOURCE_TAG { return mismatch; }
+        identity = at+version.len+8;
+    }
+    if trailer == 0 && binary::u64le(data,12+n) != ((data.len-start) as u64) {
+        return "serialized module payload length mismatch";
+    }
+    image = ModuleImage { start: start, length: if trailer == 0 { data.len-start } else { at },
+        identity: identity, isa: if v3 { binary::u32le(data,data.len-24) } else { 0 } };
+    return "";
+}
+
+root struct ComponentBundle {
+    component_end: i64 = 0,
+    entries: ModuleImage[>..] = [],
+}
+
+// Validate every range before examining the module envelopes. All offsets
+// in the result are relative to the original bundle. This is a read-only
+// format check, and makes no decision about trusting native code.
+fn inspect_bundle(data: const u8[:], version: const u8[:], fingerprint: const u8[:],
+    out: ComponentBundle&, error: u8[>..]&) -> bool {
+    if data.len > MAX_BUNDLE { format(error,"precompiled bundle size ",data.len," exceeds limit ",MAX_BUNDLE); return false; }
+    if data.len < 96 { error.append("truncated or invalid precompiled component bundle header"); return false; }
+    if !starts_with(data,BUNDLE_MAGIC) { error.append("invalid precompiled component bundle magic (expected WTCMP01)"); return false; }
+    let format_version = binary::u32le(data,8);
+    if format_version != 1 {
+        format(error,"unsupported precompiled component bundle version ",format_version," (expected 1)");
+        return false;
+    }
+    if version.len < 8 || data[12..20] != version[..8] {
+        error.append("precompiled component bundle compatibility hash mismatch with Engine");
+        return false;
+    }
+    if data[20..52] != fingerprint {
+        error.append("precompiled component bundle configuration fingerprint mismatch with Engine");
+        return false;
+    }
+    var digest: u8[>..] = [];
+    wrt::sha256(data[84..],digest);
+    if data[52..84] != digest {
+        error.append("precompiled component bundle SHA-256 integrity check failed");
+        return false;
+    }
+    let n = binary::u64le(data,84);
+    let count = binary::u32le(data,92) as i64;
+    if count > MAX_MODULES {
+        format(error,"precompiled component bundle module count ",count," exceeds limit ",MAX_MODULES);
+        return false;
+    }
+    if n > 0xffffffffffffffff-96 { error.append("precompiled component byte range overflow"); return false; }
+    if n > ((data.len-96) as u64) {
+        error.append("precompiled component bundle truncated in component payload");
+        return false;
+    }
+    let end = 96+(n as i64);
+    var pos = end;
+    var entries: ModuleImage[>..] = [];
+    for i in count {
+        if data.len-pos < 40 { error.append("precompiled component bundle truncated in module entry header"); return false; }
+        let length = binary::u64le(data,pos+32);
+        pos += 40;
+        if length > 0xffffffffffffffff-(pos as u64) {
+            error.append("precompiled bundle module artifact offset overflow");
+            return false;
+        }
+        if length > ((data.len-pos) as u64) {
+            error.append("precompiled component bundle truncated in module artifact payload");
+            return false;
+        }
+        entries.push(ModuleImage { start: pos, length: length as i64, .. });
+        pos += length as i64;
+    }
+    if pos != data.len {
+        error.append("precompiled component bundle contains trailing bytes after last module entry");
+        return false;
+    }
+    for i in entries.len {
+        let start = entries[i].start;
+        var image = ModuleImage {};
+        let msg = module_envelope(data[start..start+entries[i].length],version,image);
+        if msg.len != 0 { error.append(msg); return false; }
+        if image.identity < 0 {
+            error.append("precompiled component bundle core Module artifact lacks source Wasm SHA-256 identity");
+            return false;
+        }
+        image.identity += start;
+        image.start += start;
+        if data[image.identity..image.identity+32] != data[start-40..start-8] {
+            error.append("precompiled component bundle core Module artifact source Wasm SHA-256 mismatch with entry digest");
+            return false;
+        }
+        entries[i] = image;
+    }
+    out.component_end = end;
+    out.entries.clear();
+    out.entries.append(entries);
+    return true;
+}
+
+fn write_module_image(out: u8[>..]&, data: const u8[:], version: const u8[:], identity: const u8[:], isa: u32) -> bool {
+    if identity.len != 0 && identity.len != 32 { return false; }
+    let n = if identity.len == 0 { version.len } else { version.len+40 };
+    if n > MAX_VERSION { return false; }
+    out.append(data);
+    out.append(version);
+    if identity.len != 0 {
+        out.append(SOURCE_TAG);
+        out.append(identity);
+    }
+    binary::write_u32le(out,isa);
+    binary::write_u32le(out,n as u32);
+    binary::write_u64le(out,data.len as u64);
+    out.append("WTMS0003");
+    return true;
+}
+
+// Write a v1 component bundle around v3 module images. Image offsets
+// refer to the supplied backing store. Pass an empty output buffer.
+fn write_bundle(out: u8[>..]&, component: const u8[:], data: const u8[:], entries: const ModuleImage[:],
+    version: const u8[:], fingerprint: const u8[:]) -> bool {
+    if out.len != 0 || version.len < 8 || version.len > MAX_VERSION-40 || fingerprint.len != 32 ||
+        component.len > MAX_BUNDLE-96 || entries.len > MAX_MODULES { return false; }
+    var size = 96+component.len;
+    for entry in entries {
+        if entry.start < 0 || entry.length < 0 || entry.start > data.len-entry.length ||
+            entry.identity < 0 || entry.identity > data.len-32 { return false; }
+        size += 40+version.len+40+24;
+        if entry.length > MAX_BUNDLE-size { return false; }
+        size += entry.length;
+    }
+    out.append(BUNDLE_MAGIC);
+    binary::write_u32le(out,1);
+    out.append(version[..8]);
+    out.append(fingerprint);
+    out.resize(84,0);
+    binary::write_u64le(out,component.len as u64);
+    binary::write_u32le(out,entries.len as u32);
+    out.append(component);
+    for entry in entries {
+        let hash = data[entry.identity..entry.identity+32];
+        out.append(hash);
+        binary::write_u64le(out,(entry.length+version.len+40+24) as u64);
+        if !write_module_image(out,data[entry.start..entry.start+entry.length],version,hash,entry.isa) { return false; }
+    }
+    var digest: u8[>..] = [];
+    wrt::sha256(out[84..],digest);
+    out[52..84].move_from(digest);
+    return true;
+}

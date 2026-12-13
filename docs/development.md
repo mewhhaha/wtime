@@ -440,7 +440,7 @@ The [async guest checks](../src/test_component_async.goose) use six additional d
 
 The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
 
-The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 17 are in the Preview 3 fixture set, including the missing-import check shared with Preview 2. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 23 of 28 distinct binaries. The remaining five inputs involve the precompiled CLI server and four TLS tests. The scanner can also find names in embedded data. Neither count measures assertions passed.
+The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 17 are in the Preview 3 fixture set, including the missing-import check shared with Preview 2. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 24 of 28 distinct binaries, including the 10 ms variant used by the precompiled CLI server test. The four remaining inputs involve TLS. The scanner can also find names in embedded data. Neither count measures assertions passed.
 
 [Preview 3 sockets](../src/wasi/p3_sockets.goose) share address handling, resource accounting and Linux x64 I/O with Preview 2. The default policy denies network operations. The tests grant loopback only. They use the original client component plus a second binary re-exporting the socket API from four Rust tests. The Goose harness combines their cases. It uses two in-process client sockets alongside the three slots in the Rust listener quota test. After dropping the unread stream and listener, all three slots can be allocated again.
 
@@ -494,6 +494,19 @@ python3 -B scripts/check_h2c.py --runner build/wtime-run --oracle "$RUST/tools/w
 The [independent client](../scripts/h2.mjs) sends four concurrent requests to `http-h2c.wasm` and three to `p3-h2c.wasm`, both from Rust’s `v070_integration.rs`. [The comparison](../scripts/check_h2c.py) also checks HTTP/1.1 on both ports, byte counts and responses to a disabled preface. A raw client checks SETTINGS, the connection window, a 100 response before sending DATA, two cancelled streams, 413 and 417 responses, and a graceful GOAWAY. A Preview 3 upload stays open while a second stream is cancelled after its first chunk and a third request completes. A separate pooled run uses `http-hash.wasm` to verify a 256 KiB upload, a trailer and a seven-byte response window. Both servers passed locally. The error cases use the default 16 MiB cap and an oversized declaration. The Rust embedding test uses a 32-byte cap.
 
 The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, outgoing HTTP/2 and TLS with ALPN. The CLI checks do not cover the precompiled component server.
+
+### Precompiled artifact metadata on Linux x64
+
+The [Store metadata reader](../src/aot/serialized.goose) recognizes three generations of core module envelopes and version 1 component bundles. The Store ABI version is 5. The public cdylib interface has its own ABI version 8. The reader checks the engine version, config fingerprint, SHA-256 digest, lengths and entry boundaries. The [component check](../src/component/precompiled.goose) decodes and validates the component and compares each embedded Wasm module with its entry in depth-first order, including nested components.
+
+```sh
+cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --locked --lib --bin wtime-run
+python3 -B scripts/check_precompiled.py "$RUST"
+```
+
+[The fixtures](../tests/fixtures/precompiled/) are the uncompiled Wasm inputs from `wtime_run_compile_and_allow_precompiled_e2e_core_component_and_serve` in `v070_integration.rs` at `2fe6f48`. They use `build_wasi_p1_hello_wasm("hello-cwasm-p1\n", 7)`, `build_wasi_p2_hello_component("hello-cwasm-p2\n")` and `build_p3_http_handler_component(10)`. The [comparison](../scripts/check_precompiled.py) also constructs a component with two nested children. Rust compiles all four inputs with default settings, fuel, epoch interruption and Spectre mitigations. The Goose test uses the reference compiler build ID and target ISA mask to reproduce the headers, preserving the original native payloads. All 16 files matched byte for byte. Two constructed legacy headers normalized to version 3 and 14 format, configuration and integrity checks passed.
+
+This check never loads native code. Matching metadata does not establish that an image is trusted or that the machine can execute its instructions. Generating native Store images, runtime CPU checks and executing the `.cwasm` CLI workload remain open.
 
 ## Binding generator
 
