@@ -926,7 +926,7 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
                 else { hi = mid; }
             }
             let idx = eng.fast_body_order[lo] - me.bodies_start + me.imported_funcs;
-            s.trap_funcs.push(store_inst_func(s, inst_id, idx as u32));
+            s.trap_funcs.push(s.funcs[store_inst_func(s, inst_id, idx as u32)]);
             depth -= 1;
         }
     }

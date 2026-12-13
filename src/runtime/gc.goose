@@ -34,7 +34,7 @@ fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
     if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
         || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
         || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
-        || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len)) {
+        || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len || r.gen != s.funcs[r.idx].generation)) {
         return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
     }
     return wtype::err_ok();
@@ -221,6 +221,14 @@ fn sweep_exceptions(s: Store&, marked: const u8[:]) {
 // Trace exceptions and the heap together so cycles across the two arenas
 // can die. All marks are temporary until the whole walk has succeeded.
 fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
+    var escaped = false;
+    return trace_store(s, InstantiationCheckpoint {}, escaped);
+}
+
+// During rollback only roots that existed before instantiation and values
+// visible to the host count. Stop at an escaped function, tag or frame.
+// This walk never sweeps or changes any registrations in rollback mode.
+fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> CollectionStats, wtype::Error {
     var objects: u8[>..] = [];
     var exceptions: u8[>..] = [];
     var continuations: u8[>..] = [];
@@ -236,33 +244,37 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
     var registrations = cap;
     fn charge(work: i64) {
         if work > remaining {
-            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC mark work limit") from store_collect;
+            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC mark work limit") from trace_store;
         }
         remaining -= work;
     }
     fn enqueue(r: wtype::RefVal) {
+        if cp.exposed && r.kind == wtype::RefKind.Func && r.idx >= cp.funcs {
+            escaped = true;
+            return CollectionStats {}, wtype::err_ok() from trace_store;
+        }
         if r.kind == wtype::RefKind.Extern {
             if !external_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from store_collect;
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from trace_store;
             }
             external[r.idx] = 1;
             return;
         }
         if gc_ref(r) {
             let valid = gc_check(s, r);
-            if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from store_collect; }
+            if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from trace_store; }
             if objects[r.idx] != 0 { return; }
             charge(1);
             objects[r.idx] = 1;
         } else if r.kind == wtype::RefKind.Exn {
             if !exception_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from store_collect;
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from trace_store;
             }
             if exceptions[r.idx] != 0 { return; }
             exceptions[r.idx] = 1;
         } else if r.kind == wtype::RefKind.Cont {
             if !continuation_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "stale continuation") from store_collect;
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "stale continuation") from trace_store;
             }
             if continuations[r.idx] != 0 { return; }
             charge(1);
@@ -274,7 +286,7 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
     fn provider(v: wtype::Value) {
         if v.kind != wtype::ValKind.Ref { return; }
         if providers == 0 {
-            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit") from store_collect;
+            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit") from trace_store;
         }
         providers -= 1;
         enqueue(v.ref_val);
@@ -284,16 +296,21 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
     for root in s.roots {
         if root.object_only {
             if registrations == 0 {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root work limit") from store_collect;
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root work limit") from trace_store;
             }
             registrations -= 1;
         } else { provider(root.value); }
     }
-    for g in s.globals { provider(g.val); }
-    for t in s.tables {
+    let globals = if cp.exposed { cp.globals } else { s.globals.len };
+    let tables = if cp.exposed { cp.tables } else { s.tables.len };
+    let elems = if cp.exposed { cp.elems } else { s.elems.len };
+    for i in globals { provider(s.globals[i].val); }
+    for i in tables {
+        let t = s.tables[i];
         for j in 0..t.cur_len as i64 { provider(wtype::val_ref(s.table_slots[t.slots_start + j])); }
     }
-    for e in s.elems {
+    for i in elems {
+        let e = s.elems[i];
         if e.dropped { continue; }
         for j in e.len { provider(wtype::val_ref(s.elem_vals[e.start + j])); }
     }
@@ -309,6 +326,10 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
         let r = pending.pop();
         if r.kind == wtype::RefKind.Exn {
             let ex = s.exns[r.idx];
+            if cp.exposed && (ex.serial > cp.exceptions || ex.tag_addr >= cp.tags) {
+                escaped = true;
+                return CollectionStats {}, wtype::err_ok();
+            }
             for j in ex.vals_len {
                 let v = s.exn_vals[ex.vals_start + j];
                 if v.kind == wtype::ValKind.Ref { enqueue(v.ref_val); }
@@ -316,6 +337,17 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
         } else if r.kind == wtype::RefKind.Cont {
             let c = s.conts[r.idx];
             if c.used { continue; }
+            if cp.exposed {
+                if c.func_addr >= cp.funcs { escaped = true; return CollectionStats {}, wtype::err_ok(); }
+                charge(c.saved_frames_len);
+                for i in c.saved_frames_len {
+                    let f = s.cont_frames[c.saved_frames_start + i];
+                    if f.inst_id >= cp.instances || f.func_addr >= cp.funcs {
+                        escaped = true;
+                        return CollectionStats {}, wtype::err_ok();
+                    }
+                }
+            }
             let roots = s.gc_objs[c.gc_slot];
             charge(roots.fields_len);
             for j in roots.fields_len {
@@ -336,6 +368,7 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
             if obj.has_desc { charge(1); enqueue(obj.desc_ref); }
         }
     }
+    if cp.exposed { return CollectionStats {}, wtype::err_ok(); }
     for i in s.externs.len {
         if s.externs[i].alive && external[i] == 0 { retire_external(s, i); }
     }

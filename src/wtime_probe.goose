@@ -129,7 +129,6 @@ fn probe_module(out: u8[>..]&, profile: const u8[:], path: const u8[:], invoke: 
         let f, found = wrt::store_instance_export(s, inst, name);
         if !found { probe_error(out, wtype::err_new(wtype::ErrorKind.Link, "unknown export"), ""); return; }
         if f.kind != wtype::ExternalKind.Func { probe_host_error(out, "export is not a function"); return; }
-        s.fuel_remaining = s.limits.fuel;
         let r = wrt::invoke_func(eng, s, f.addr, empty);
         if r.kind == wrt::OutcomeKind.Error {
             if r.err.kind == wtype::ErrorKind.Trap { wrt::format_backtrace(eng, s, trace); }

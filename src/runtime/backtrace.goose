@@ -57,7 +57,7 @@ fn capture_backtrace(eng: const Engine&, s: const Store&, frames: wtype::Backtra
     var module_name = wtype::Span {};
     var names: wtype::Span[>..] = [];
     for i in s.trap_funcs.len {
-        let f = s.funcs[s.trap_funcs[i]];
+        let f = s.trap_funcs[i];
         let mid = f.mod_id;
         if prev != mid {
             module_name = resolve_names(eng, mid, names);

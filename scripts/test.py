@@ -671,6 +671,12 @@ def main() -> int:
              str(ROOT / "tests/fixtures/continuations/boundary.wat"), "-o", str(boundary)])
         run([str(continuations), "--allow-files", "/", "--", str(boundary)])
         print("  [PASS] continuation fixtures, suspension, fuel, cancellation and collection")
+        rollback = build_test(tmp, "rollback", goosew, bootstrap)
+        growth = tmp / "growth.wasm"
+        run([str(build_dir / "wtime-conformance"), "encode",
+             str(ROOT / "tests/fixtures/rollback/growth.wat"), "-o", str(growth)])
+        run([str(rollback), "--allow-files", "/", "--", str(growth)])
+        print("  [PASS] failed instantiation, escape through imports and retained growth")
         test_decoder(build_dir, tmp, goosew, bootstrap)
         profiles = build_test(tmp, "profiles", goosew, bootstrap)
         run([str(profiles), "--allow-files", "/", "--"])

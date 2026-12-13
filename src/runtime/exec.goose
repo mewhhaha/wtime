@@ -13,6 +13,7 @@ import runtime.numeric;
 import runtime.v128;
 import runtime.store;
 import runtime.gc;
+import runtime.rollback;
 import runtime.canonical;
 import runtime.fast;
 
@@ -458,7 +459,8 @@ fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: con
     if s.exn_free.len > 0 { idx = s.exn_free.pop(); }
     else { s.exns.push(ExnRec {}); }
     let gen = s.exns[idx].gen;
-    s.exns[idx] = ExnRec { gen: gen, tag_addr: tag_addr, vals_start: vstart, vals_len: ty.len1, .. };
+    s.exn_serial += 1;
+    s.exns[idx] = ExnRec { serial: s.exn_serial, gen: gen, tag_addr: tag_addr, vals_start: vstart, vals_len: ty.len1, .. };
     s.exn_order.push(idx);
     return idx, wtype::err_ok();
 }
@@ -802,12 +804,29 @@ fn invoke_func_with_outcome<H>(
     func_addr: u32,
     args: const wtype::Value[:],
 ) -> RunOutcome {
+    // Each embedding invocation gets a fresh allowance. A reentrant
+    // callback must leave the caller's remaining fuel untouched. Parked
+    // workers resume directly in run_active_frames with their saved fuel.
+    let nested = s.frames.len != 0;
+    let active = s.fuel_active;
+    let remaining = s.fuel_remaining;
+    s.fuel_active = s.limits.has_fuel;
+    s.fuel_remaining = s.limits.fuel;
+    let out = invoke_inner(eng, s, func_addr, args) { k, id => H(k, id) };
+    if nested {
+        s.fuel_active = active;
+        s.fuel_remaining = remaining;
+    }
+    return out;
+}
+
+fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
     let start_stack = s.stack.len;
     let start_frames = s.frames.len;
     let start_locals = s.locals.len;
     let start_labels = s.labels.len;
 
-    s.trap_funcs.resize(0, 0);
+    s.trap_funcs.clear();
     if s.cancelled {
         return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
     }
@@ -2373,7 +2392,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 var depth = s.frames.len;
                 while depth > start_frames {
                     depth -= 1;
-                    s.trap_funcs.push(s.frames[depth].func_addr);
+                    s.trap_funcs.push(s.funcs[s.frames[depth].func_addr]);
                 }
             }
             s.frames.resize(start_frames, CallFrame {});
@@ -2408,6 +2427,14 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
     let me = eng.modules[mod_id];
     let limit = reserve_objects(s, 1 + me.functions_len + me.memories_len + me.tables_len + me.globals_len + me.tags_len);
     if !wtype::err_is_ok(limit) { return -1, limit; }
+    var cp = checkpoint(s);
+    let inst, err = instantiate_inner(eng, s, mod_id, cp) { k, id => H(k, id) };
+    if !wtype::err_is_ok(err) { rollback_instance(s, cp); }
+    return inst, err;
+}
+
+fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCheckpoint&) -> i64, wtype::Error {
+    let me = eng.modules[mod_id];
     let inst_id = s.instances.len;
 
     var f_addrs: u32[>..] = [];
@@ -2494,6 +2521,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
         let tidx = eng.pool.functions[me.functions_start + i];
         let faddr = s.funcs.len as u32;
         s.funcs.push(FuncInst {
+            generation: s.function_generation,
             is_host: false,
             mod_id: mod_id,
             inst_id: inst_id,
@@ -2627,6 +2655,12 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
     s.instances[inst_id].exports_start = ex_start;
     s.instances[inst_id].exports_len = me.exports_len;
 
+    cp.end_funcs = s.funcs.len;
+    cp.end_mems = s.mems.len;
+    cp.end_tables = s.tables.len;
+    cp.end_globals = s.globals.len;
+    cp.end_tags = s.tags.len;
+
     // 9. Apply active element segments
     for i in 0..me.elements_len {
         let el = eng.pool.elements[me.elements_start + i];
@@ -2641,6 +2675,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             if off > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - off {
                 return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access in element segment");
             }
+            if taddr < cp.tables && n != 0 { cp.exposed = true; }
             var k: u64 = 0;
             while k < n {
                 let _ = table_set(s, taddr, off + k, s.elem_vals[ei.start + (k as i64)]);
@@ -2668,12 +2703,14 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
 
     // 11. Run start function if present
     if me.has_start {
+        cp.exposed = true;
         let sf = store_inst_func(s, inst_id, me.start_func);
         var empty_args: wtype::Value[>..] = [];
         let outcome = invoke_func_with_host(eng, s, sf, empty_args) { k, id => H(k, id) };
         if outcome.kind == OutcomeKind.Error {
             return -1, outcome.err;
         }
+        if outcome.kind == OutcomeKind.Suspended { return -1, wtype::err_new(wtype::ErrorKind.Host, "start function suspended"); }
         if outcome.kind == OutcomeKind.Exception {
             return -1, wtype::err_trap(wtype::TrapCode.Other, "uncaught exception in start function");
         }

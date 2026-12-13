@@ -244,7 +244,33 @@ let HOST_WASI: u32 = 2;
 let HOST_GOOSE: u32 = 3;
 let HOST_COMPONENT: u32 = 4;
 
+struct InstantiationCheckpoint {
+    exposed: bool = false,
+    link_revision: u64 = 0,
+    funcs: i64 = 0,
+    mems: i64 = 0,
+    tables: i64 = 0,
+    globals: i64 = 0,
+    tags: i64 = 0,
+    instances: i64 = 0,
+    exceptions: u64 = 0,
+    elems: i64 = 0,
+    elem_vals: i64 = 0,
+    datas: i64 = 0,
+    exports: i64 = 0,
+    names: i64 = 0,
+    addresses: i64 = 0,
+    slots: i64 = 0,
+    chunks: i64 = 0,
+    end_funcs: i64 = 0,
+    end_mems: i64 = 0,
+    end_tables: i64 = 0,
+    end_globals: i64 = 0,
+    end_tags: i64 = 0,
+}
+
 struct FuncInst {
+    generation: u64 = 1,
     is_host: bool = false,
     mod_id: i64 = 0,
     inst_id: i64 = 0,
@@ -383,6 +409,7 @@ struct RootEntry {
 }
 
 struct ExnRec {
+    serial: u64 = 0,
     gen: u64 = 1,
     alive: bool = true,
     tag_addr: u32 = 0,
@@ -486,6 +513,7 @@ root struct Store {
     engine_id: u64 = 0,
     limits: wtype::ResourceLimits = wtype::ResourceLimits {},
 
+    function_generation: u64 = 1,
     funcs: FuncInst[>..] = [],
     host_val_types: wtype::ValType[>..] = [],
     mems: MemInst[>..] = [],
@@ -520,6 +548,7 @@ root struct Store {
     quantum: i64 = 0,
     waiters: AtomicWaiter[>..] = [],
     parked_values: wtype::Value[>..] = [],
+    link_revision: u64 = 0,
     links: LinkEntry[>..] = [],
     link_bytes: u8[>..] = [],
 
@@ -537,6 +566,7 @@ root struct Store {
     extern_free: u32[>..] = [],
     extern_live: i64 = 0,
     released_externs: ReleasedExternal[>..] = [],
+    exn_serial: u64 = 0,
     exns: ExnRec[>..] = [],
     exn_order: u32[>..] = [],
     exn_free: u32[>..] = [],
@@ -552,7 +582,7 @@ root struct Store {
     locals: wtype::Value[>..<] = [],
     frames: CallFrame[>..<] = [],
     labels: LabelFrame[>..<] = [],
-    trap_funcs: u32[>..] = [],
+    trap_funcs: FuncInst[>..] = [],
     last_results: wtype::Value[>..] = [],
 
     // Fast register-bytecode execution stacks
@@ -1005,6 +1035,7 @@ fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> 
 // ---- Linker & Export helpers ----
 
 fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
+    s.link_revision += 1;
     // Overwrite existing entry if present
     for i in s.links.len {
         let l = s.links[i];
@@ -1055,6 +1086,7 @@ fn reserve_objects(s: const Store&, count: i64) -> wtype::Error {
 fn append_host_func(s: Store&, fi: FuncInst, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> u32 {
     var host = fi;
     host.is_host = true;
+    host.generation = s.function_generation;
     host.host_params_start = s.host_val_types.len;
     host.host_params_len = params.len;
     s.host_val_types.append(params);
@@ -1158,6 +1190,7 @@ fn store_inst_elem(s: const Store&, inst_id: i64, idx: u32) -> u32 {
 fn store_func_ref(s: const Store&, addr: u32) -> wtype::RefVal {
     var r = wtype::ref_func(addr);
     r.owner = s.store_id;
+    if addr < s.funcs.len { r.gen = s.funcs[addr].generation; }
     return r;
 }
 

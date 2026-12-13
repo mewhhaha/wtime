@@ -113,11 +113,11 @@ fn release_cycles(eng: wrt::Engine&) {
 fn resume_fuel(eng: wrt::Engine&) {
     var s = wrt::Store {};
     let i = instantiate(eng, s, "unhandled");
-    s.fuel_active = true;
-    s.fuel_remaining = 2;
+    s.limits.has_fuel = true;
+    s.limits.fuel = 2;
     let out = invoke(eng, s, i, "run");
     require(out.kind == wrt::OutcomeKind.Suspended, "suspend with fuel");
-    s.fuel_remaining = 100;
+    s.limits.fuel = 100;
     let resume, ok = wrt::store_instance_export(s, i, "resume");
     require(ok, "resume export");
     let ret = wrt::invoke_func(eng, s, resume.addr, [wtype::val_ref(out.continuation)]);
@@ -280,6 +280,8 @@ fn nested_host(eng: wrt::Engine&) {
     let guest = forward(eng, s, f.addr, thrown);
     require(direct.kind == wrt::OutcomeKind.Exception && direct.exception == ex
         && guest.kind == wrt::OutcomeKind.Exception && guest.exception == ex, "host throw");
+    s.limits.has_fuel = true;
+    s.limits.fuel = 2;
     let handled = wrt::invoke_func_with_outcome(eng, s, f.addr, args) { k, id =>
         let _ = k; let _ = id;
         let inner = forward(eng, s, f.addr, thrown);

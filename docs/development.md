@@ -13,7 +13,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | `src/types/{error,features,types}.goose` | `wtype` | Value/heap/composite types, `FeatureSet`, `ResourceLimits`, fixed-size `Error` |
 | `src/decode/{reader,module,decoder}.goose` | `wdec` | Bounded LEB128/UTF-8 decoder, flat-arena `Module`, branch-hint inspection |
 | `src/validate/{subtype,validator,streaming}.goose` | `wval` | Recursive type group subtyping, constant expression checks, polymorphic body validator |
-| `src/runtime/{numeric,v128,store,engine,canonical,host,gc,externals,exec,fast}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, flat or sparse memory, GC, exceptions, continuations, stack and register interpreters |
+| `src/runtime/{numeric,v128,store,engine,canonical,host,gc,externals,rollback,exec,fast}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, flat or sparse memory, GC, exceptions, continuations, stack and register interpreters |
 | `src/aot/{elf,x64_asm,x64_codegen,x64_loops,x64_scalar,a64_codegen,c_codegen,rust_codegen}.goose` | `waot` | Direct x86-64 & AArch64 ELF64 (`ET_EXEC` + `ET_DYN` ABI 8) compilers, plus C99 & safe-Rust backends |
 | `src/wasi/preview1.goose` | `wwasi` | WASI Preview 1 host functions |
 | `src/goose_host/host.goose` | `wgoose` | Goose-to-Wasm host imports (`goose.*`, `env.gs_os_*`, timing JSON) |
@@ -88,7 +88,7 @@ python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
 
-The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 186 comparisons include metadata on unlinked modules, feature and fuel overrides, errors, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility. The standalone bootstrap lacks the ranged file read import. Goose currently enforces the module byte limit after reading the file, so the oversized input check only establishes the visible diagnostic and exit code.
+The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 209 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility. The standalone bootstrap lacks the ranged file read import. Goose currently enforces the module byte limit after reading the file, so the oversized input check only establishes the visible diagnostic and exit code.
 
 The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the nine generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
 
@@ -155,6 +155,14 @@ For callbacks that forward another invocation, use `invoke_func_with_outcome`. R
 The CLI follows Rust v0.15.0's actual default configuration, which enables all Phase 3 features. Both CLIs still describe stable core as the default in their help text. Specify `--profile stable-core` for that feature set. `scripts/check_cli.py` compares both profiles and the default, including the payload and reference representations on stdout and stderr.
 
 The harness exercises repeated capture, rooting, cancellation, reset and collection over 64 cycles. `store_cancel` is cooperative. It takes effect on entry or between source instructions. The standalone bootstrap does not provide an asynchronous interrupt for a running register loop.
+
+## Failed instantiation
+
+[The rollback tests](../src/test_rollback.goose) port two T043 cases and the pre-escape, imported table, suspended continuation, exception, passive element and active callback cases from Rust v0.15.0's runtime `lib.rs`. [The binary fixtures](../tests/fixtures/rollback) preserve the Rust test inputs, including a separate externalized GC object round trip. A growth test interleaves imported and private memory writes before a start trap.
+
+Private allocations made before any possible escape can be discarded without scanning existing roots. Once an element has been written to an imported table or a start function has run, the runtime traces preexisting and host-visible roots before reclaiming the new instance. This preserves a function, continuation or tag reachable from the caller. A failed trace, a changed link or new host allocations during the callback can conservatively retain the instance. Imported memory and table writes and growth survive. Failed start backtraces retain function metadata independently of the reclaimed slots. Raw numeric function addresses are still local indices. Store-bound function references check ownership and generation.
+
+A start function and a subsequent export each receive the configured fuel allowance. Reentrant guest invocations restore the caller's remaining fuel. A resumed worker continues with the remaining fuel from its previous slice.
 
 ## Automatic optimization
 

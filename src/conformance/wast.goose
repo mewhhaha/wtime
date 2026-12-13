@@ -269,7 +269,6 @@ fn run_wast_invoke(
     if !found || ext.kind != wtype::ExternalKind.Func || !snode_head_atom(doc, inv_node, "invoke") {
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "unknown export"), .. };
     }
-    s.fuel_remaining = s.limits.fuel;
     if sc.workers.len > 1 { s.quantum = 2048; }
     let result = wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid) };
     s.quantum = 0;
@@ -356,8 +355,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             }
             s.scope = scope;
             // All workers, including the parent, must yield even in an infinite loop.
-            if !s.fuel_active {
-                s.fuel_active = true;
+            if !s.limits.has_fuel {
+                s.limits.has_fuel = true;
                 s.limits.fuel = 10000000;
             }
             res.setup += 1;
@@ -446,7 +445,6 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                     continue;
                 }
             }
-            s.fuel_remaining = s.limits.fuel;
             let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
             if !wtype::err_is_ok(ei) {
                 format(report, "FAIL line ", doc.nodes[root].line, ": instantiate module: ");
@@ -543,7 +541,6 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 if eok {
                     let mid, ec = wrt::engine_compile_module(eng, wasm);
                     if wtype::err_is_ok(ec) {
-                        s.fuel_remaining = s.limits.fuel;
                         let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
                         trapped = trap_matches(ei, expected);
                     }
@@ -623,7 +620,6 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if eok {
                 let mid, ec = wrt::engine_compile_module(eng, wasm);
                 if wtype::err_is_ok(ec) {
-                    s.fuel_remaining = s.limits.fuel;
                     let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
                     let msg = doc.nodes[mod_n].next_sibling;
                     unlinkable = ei.kind == wtype::ErrorKind.Link;

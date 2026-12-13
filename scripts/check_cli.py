@@ -59,6 +59,14 @@ def cases(oracle, tmp):
         (try_table (catch_all_ref $b) (throw $a)) unreachable)))""")
     for name in ("ex", "sus", "ref", "i31", "gc", "caught"):
         yield ["run", outcomes, name]
+    start = tmp / "start.wasm"
+    encode(oracle, start, '(module (func $init (nop)) (start $init) (func (export "f") (result i32) (i32.const 77)))')
+    for fuel in range(1, 5):
+        yield ["--fuel", str(fuel), "run", start, "f"]
+    encode(oracle, start, '(module (tag $a) (func $init (suspend $a)) (start $init) (func (export "f")))')
+    yield ["run", start, "f"]
+    encode(oracle, start, '(module (func $init unreachable) (start $init) (func (export "f")))')
+    yield ["run", start, "f"]
     # Original cli_smoke.py fixtures and the invalid-header path.
     for stem in ("add", "trap", "import"):
         fixture = tmp / f"{stem}.wasm"
