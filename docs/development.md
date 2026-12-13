@@ -119,8 +119,10 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
-| wtime-types | 15 | Public type contracts and diagnostics need separate checks. |
+| wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
 | wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
+
+Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap. The canonical type and GC mark budgets are present in the configuration. Their runtime enforcement is still pending.
 
 The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
 

@@ -646,6 +646,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="wtime-goose-test-") as td:
         tmp = Path(td)
         bootstrap = build_mod.find_prev_wtime_aot(args.wtime_aot)
+        types = build_test(tmp, "types", goosew, bootstrap)
+        run([str(types), "--allow-files", "/", "--"])
+        print("  [PASS] source types, error contexts, structured frames and resource policies")
         test_decoder(build_dir, tmp, goosew, bootstrap)
         profiles = build_test(tmp, "profiles", goosew, bootstrap)
         run([str(profiles), "--allow-files", "/", "--"])

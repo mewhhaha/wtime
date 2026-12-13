@@ -27,12 +27,35 @@ enum TrapCode {
     Other,
 }
 
+enum ErrorContext {
+    None,
+    Function,
+    Type,
+    Memory,
+    Table,
+    Global,
+}
+
+struct BacktraceFrame {
+    func_index: u32,
+    instance: i64,
+    func_name: const u8[:] = "",
+    module_name: const u8[:] = "",
+    has_func_name: bool = false,
+    has_module_name: bool = false,
+}
+
+let EMPTY_TRACE: BacktraceFrame[0] = [];
+
 struct Error {
     kind: ErrorKind = ErrorKind.None,
     trap_code: TrapCode = TrapCode.None,
     has_offset: bool = false,
     offset: i64 = 0,
     msg: u8[..256] = "",
+    context: ErrorContext = ErrorContext.None,
+    context_index: u32 = 0,
+    frames: const BacktraceFrame[:] = EMPTY_TRACE,
 }
 
 fn err_ok() -> Error {
@@ -50,6 +73,7 @@ fn err_new(kind: ErrorKind, message: const u8[:]) -> Error {
         has_offset: false,
         offset: 0,
         msg: "",
+        ..
     };
     let n = if message.len > 256 { 256 } else { message.len };
     e.msg.append(message[..n]);
@@ -70,6 +94,7 @@ fn err_trap(code: TrapCode, message: const u8[:]) -> Error {
         has_offset: false,
         offset: 0,
         msg: "",
+        ..
     };
     let n = if message.len > 256 { 256 } else { message.len };
     e.msg.append(message[..n]);
@@ -89,10 +114,44 @@ fn error_kind_name(kind: ErrorKind) -> const u8[:] {
     }
 }
 
+fn err_in_context(e: Error, context: ErrorContext, index: u32) -> Error {
+    var result = e;
+    result.context = context;
+    result.context_index = index;
+    return result;
+}
+
+fn err_with_backtrace(e: Error, frames: const BacktraceFrame[:]) -> Error {
+    var result = e;
+    result.frames = frames;
+    return result;
+}
+
+fn format_frame(out: u8[>..]&, depth: i64, f: BacktraceFrame) {
+    format(out, "\n  ", depth, ": ");
+    if f.has_module_name { format(out, f.module_name, "::"); }
+    if f.has_func_name {
+        format(out, f.func_name, " (func ", f.func_index, ", instance ", f.instance, ")");
+    } else {
+        format(out, "func[", f.func_index, "] (instance ", f.instance, ")");
+    }
+}
+
 fn format_error(out: u8[>..]&, e: const Error&) {
     format(out, error_kind_name(e.kind), ": ", e.msg);
     if e.has_offset {
         format(out, " at byte ", e.offset);
+    }
+    if e.context != ErrorContext.None {
+        let entity = match e.context {
+            Function => "Function", Type => "Type", Memory => "Memory",
+            Table => "Table", Global => "Global", None => "",
+        };
+        format(out, " (", entity, "(", e.context_index, "))");
+    }
+    if e.frames.len > 0 {
+        out.append("\nwasm backtrace:");
+        for i in e.frames.len { format_frame(out, i, e.frames[i]); }
     }
 }
 

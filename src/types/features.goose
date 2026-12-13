@@ -126,6 +126,9 @@ struct ResourceLimits {
     max_store_table_elements: u64 = 10000000,
     max_store_objects: i64 = 1000000,
     max_table_elements: u64 = 10000000,
+    max_canonical_types: i64 = 1000000,
+    max_canonical_type_bytes: i64 = 268435456,
+    max_gc_mark_work: i64 = 10000000,
     max_gc_bytes: i64 = 268435456,
     max_continuation_bytes: i64 = 268435456,
     max_type_work: i64 = 10000000,
@@ -135,6 +138,15 @@ struct ResourceLimits {
     max_instructions: i64 = 10000000,
     has_fuel: bool = false,
     fuel: u64 = 0,
+    compile_threads: i64 = 0,
+}
+
+// The standalone bootstrap has a single calling thread. Hosts that
+// provide a parallel compiler can supply their available worker count.
+fn body_threads(limits: const ResourceLimits&, section_bytes: i64, available: i64 = 1) -> i64 {
+    if limits.compile_threads > 0 { return limits.compile_threads; }
+    if section_bytes < 524288 || available <= 1 { return 1; }
+    return if available > 8 { 8 } else { available };
 }
 
 fn limits_default() -> ResourceLimits {
@@ -160,6 +172,9 @@ fn limits_untrusted_worker() -> ResourceLimits {
         max_store_table_elements: 65536,
         max_store_objects: 65536,
         max_table_elements: 65536,
+        max_canonical_types: 65536,
+        max_canonical_type_bytes: 16777216,
+        max_gc_mark_work: 1000000,
         max_gc_bytes: 33554432,
         max_continuation_bytes: 16777216,
         max_type_work: 1000000,
@@ -169,6 +184,7 @@ fn limits_untrusted_worker() -> ResourceLimits {
         max_instructions: 1000000,
         has_fuel: true,
         fuel: 10000000,
+        compile_threads: 1,
     }
 }
 

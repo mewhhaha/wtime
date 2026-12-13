@@ -49,9 +49,10 @@ fn resolve_names(eng: const Engine&, mod_id: i64, names: wtype::Span[>..]&) -> w
     return module_name;
 }
 
-fn format_backtrace(eng: const Engine&, s: const Store&, out: u8[>..]&) {
-    if s.trap_funcs.len == 0 { return; }
-    out.append("\nwasm backtrace:");
+// Frame names borrow the module bytes from the Engine. The caller owns
+// the frame list, so another invocation cannot overwrite a captured trace.
+fn capture_backtrace(eng: const Engine&, s: const Store&, frames: wtype::BacktraceFrame[>..]&) {
+    frames.clear();
     var prev: i64 = -1;
     var module_name = wtype::Span {};
     var names: wtype::Span[>..] = [];
@@ -63,12 +64,21 @@ fn format_backtrace(eng: const Engine&, s: const Store&, out: u8[>..]&) {
             prev = mid;
         }
         let idx = f.local_idx + eng.modules[mid].imported_funcs;
-        format(out, "\n  ", i, ": ");
-        if module_name.start >= 0 { format(out, eng_mod_slice(eng, mid, module_name), "::"); }
-        if names[idx].start >= 0 {
-            format(out, eng_mod_slice(eng, mid, names[idx]), " (func ", idx, ", instance ", f.inst_id, ")");
-        } else {
-            format(out, "func[", idx, "] (instance ", f.inst_id, ")");
-        }
+        frames.push(wtype::BacktraceFrame {
+            func_index: idx as u32,
+            instance: f.inst_id,
+            func_name: if names[idx].start >= 0 { eng_mod_slice(eng, mid, names[idx]) } else { "" },
+            module_name: if module_name.start >= 0 { eng_mod_slice(eng, mid, module_name) } else { "" },
+            has_func_name: names[idx].start >= 0,
+            has_module_name: module_name.start >= 0,
+        });
     }
+}
+
+fn format_backtrace(eng: const Engine&, s: const Store&, out: u8[>..]&) {
+    if s.trap_funcs.len == 0 { return; }
+    var frames: wtype::BacktraceFrame[>..] = [];
+    capture_backtrace(eng, s, frames);
+    out.append("\nwasm backtrace:");
+    for i in frames.len { wtype::format_frame(out, i, frames[i]); }
 }
