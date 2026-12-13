@@ -1,0 +1,477 @@
+namespace waot;
+
+import std;
+import aot.x64_asm;
+
+// Standalone process context. Guest clocks share one policy and origin.
+// The timing report uses raw monotonic time independently of that policy.
+let CLOCK_STEP: i32 = 56;
+let CLOCK_ORIGIN: i32 = 64;
+let TIMING_PATH: i32 = 72;
+let START_NS: i32 = 80;
+let END_NS: i32 = 88;
+
+fn host_return(a: X64Asm&, argc: i32, result: bool) {
+    x64_pop(a, R11);
+    if argc > 0 { x64_add_ri(a, true, RSP, argc * 8); }
+    if result { x64_push(a, RAX); }
+    x64_push(a, R11);
+    x64_ret(a);
+}
+
+// Linux clock_gettime. Input RDI is the clock ID, result RAX is nanoseconds.
+// Also clobbers RSI, RCX, RDX, R11.
+fn host_clock(a: X64Asm&) {
+    x64_sub_ri(a, true, RSP, 16);
+    x64_mov_rr(a, true, RSI, RSP);
+    x64_mov_ri32(a, RAX, 228);
+    x64_syscall(a);
+    x64_mov_rm(a, true, RAX, RSP, 0);
+    x64_mov_ri32(a, RDX, 1000000000);
+    x64_imul_rr(a, true, RAX, RDX);
+    x64_mov_rm(a, true, RDX, RSP, 8);
+    x64_add_rr(a, true, RAX, RDX);
+    x64_add_ri(a, true, RSP, 16);
+}
+
+fn host_timestamp(a: X64Asm&, slot: i32) {
+    x64_mov_ri32(a, RDI, 1);
+    host_clock(a);
+    x64_mov_mr(a, true, R15, slot, RAX);
+}
+
+fn host_guest_clock(a: X64Asm&, wasi: bool, wall: bool) {
+    let finish = x64_new_label(a);
+    let absolute = x64_new_label(a);
+    let ready = x64_new_label(a);
+    x64_mov_rm(a, true, R8, R15, CLOCK_STEP);
+    x64_mov_ri32(a, RAX, if wasi { 2 } else { 0 });
+    x64_cmp_ri(a, true, R8, -1);
+    x64_jcc(a, CC_E, finish);
+    if wasi {
+        x64_mov_rm(a, false, R9, RSP, 8);
+        x64_mov_rr(a, true, RDX, R9);
+        x64_add_ri(a, true, RDX, 8);
+        x64_mov_ri32(a, RAX, 21);
+        x64_cmp_rr(a, true, RDX, R13);
+        x64_jcc(a, CC_A, finish);
+        x64_mov_rm(a, false, RDI, RSP, 24);
+        x64_mov_ri32(a, RAX, 28);
+        x64_cmp_ri(a, false, RDI, 1);
+        x64_jcc(a, CC_A, finish);
+    } else {
+        x64_mov_ri32(a, RDI, if wall { 0 } else { 1 });
+    }
+    host_clock(a);
+    x64_test_rr(a, false, RDI, RDI);
+    x64_jcc(a, CC_E, absolute);
+    x64_mov_rm(a, true, RDX, R15, CLOCK_ORIGIN);
+    x64_sub_rr(a, true, RAX, RDX);
+    x64_bind(a, absolute);
+    x64_cmp_ri(a, true, R8, 1);
+    x64_jcc(a, CC_BE, ready);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_div(a, true, R8);
+    x64_imul_rr(a, true, RAX, R8);
+    x64_bind(a, ready);
+    if wasi {
+        x64_store_idx64(a, R12, R9, RAX);
+        x64_xor_rr(a, false, RAX, RAX);
+    }
+    x64_bind(a, finish);
+    host_return(a, if wasi { 3 } else { 0 }, true);
+}
+
+// Compare the NUL-terminated option at RSI without reading past a short argument.
+fn host_option(a: X64Asm&, name: const u8[:], mismatch: i64) {
+    let pos = x64_add_rodata(a, name);
+    a.rodata.push(0);
+    x64_mov_rodata_addr(a, RDI, pos);
+    x64_mov_ri32(a, RCX, (name.len + 1) as u32);
+    a.code.push(0xf3); a.code.push(0xa6); // repe cmpsb
+    x64_jcc(a, CC_NE, mismatch);
+}
+
+fn host_next_arg(a: X64Asm&, missing: i64) {
+    x64_test_rr(a, true, R8, R8);
+    x64_jcc(a, CC_E, missing);
+    x64_mov_rm(a, true, RSI, R9, 0);
+    x64_add_ri(a, true, R9, 8);
+    x64_sub_ri(a, true, R8, 1);
+}
+
+// Read a nonempty unsigned decimal argument at RSI into RAX.
+fn host_parse_number(a: X64Asm&, invalid: i64) {
+    let digit = x64_new_label(a);
+    let multiply = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_xor_rr(a, false, RCX, RCX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_ri32(a, RDI, 10);
+    x64_mov_ri64(a, R10, 1844674407370955161);
+    x64_bind(a, digit);
+    x64_load_idx8_zx(a, RDX, RSI, RCX);
+    x64_test_rr(a, false, RDX, RDX);
+    x64_jcc(a, CC_E, done);
+    x64_sub_ri(a, false, RDX, 48);
+    x64_cmp_ri(a, false, RDX, 9);
+    x64_jcc(a, CC_A, invalid);
+    x64_cmp_rr(a, true, RAX, R10);
+    x64_jcc(a, CC_A, invalid);
+    x64_jcc(a, CC_B, multiply);
+    x64_cmp_ri(a, false, RDX, 5);
+    x64_jcc(a, CC_A, invalid);
+    x64_bind(a, multiply);
+    x64_imul_rr(a, true, RAX, RDI);
+    x64_add_rr(a, true, RAX, RDX);
+    x64_add_ri(a, true, RCX, 1);
+    x64_jmp(a, digit);
+    x64_bind(a, done);
+    x64_test_rr(a, true, RCX, RCX);
+    x64_jcc(a, CC_E, invalid);
+}
+
+fn host_options(a: X64Asm&) {
+    let next = x64_new_label(a);
+    let timing = x64_new_label(a);
+    let deny = x64_new_label(a);
+    let coarsen = x64_new_label(a);
+    let rest = x64_new_label(a);
+    let invalid = x64_new_label(a);
+    let done = x64_new_label(a);
+    host_timestamp(a, CLOCK_ORIGIN);
+    x64_mov_mr(a, true, R15, START_NS, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
+    host_next_arg(a, done); // program name
+    x64_bind(a, next);
+    host_next_arg(a, done);
+    host_option(a, "--", timing);
+    x64_jmp(a, done);
+    x64_bind(a, timing);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--timing-json", deny);
+    host_next_arg(a, invalid);
+    x64_mov_mr(a, true, R15, TIMING_PATH, RSI);
+    x64_jmp(a, next);
+    x64_bind(a, deny);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--no-clock", coarsen);
+    x64_mov_ri64(a, RAX, 0xffffffffffffffff);
+    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_jmp(a, next);
+    x64_bind(a, coarsen);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--clock-coarsen-ns", rest);
+    host_next_arg(a, invalid);
+    host_parse_number(a, invalid);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_E, invalid);
+    x64_cmp_ri(a, true, RAX, -1);
+    x64_jcc(a, CC_E, invalid);
+    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_jmp(a, next);
+    x64_bind(a, invalid);
+    x64_mov_ri32(a, RDI, 2);
+    x64_mov_ri32(a, RAX, 231);
+    x64_syscall(a);
+    x64_bind(a, rest);
+    x64_sub_ri(a, true, R9, 8);
+    x64_add_ri(a, true, R8, 1);
+    x64_bind(a, done);
+    x64_mov_mr(a, true, R15, 16, R8);
+    x64_mov_mr(a, true, R15, 24, R9);
+}
+
+// Write to RDI. An interrupted or short write can leave a suffix to retry.
+fn host_write(a: X64Asm&) {
+    let again = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_bind(a, again);
+    x64_mov_ri32(a, RAX, 1);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4);
+    x64_jcc(a, CC_E, again);
+    x64_cmp_ri(a, true, RAX, 0);
+    x64_jcc(a, CC_LE, done);
+    x64_add_rr(a, true, RSI, RAX);
+    x64_sub_rr(a, true, RDX, RAX);
+    x64_jcc(a, CC_NE, again);
+    x64_bind(a, done);
+}
+
+fn host_literal(a: X64Asm&, text: const u8[:]) {
+    let off = x64_add_rodata(a, text);
+    x64_mov_rodata_addr(a, RSI, off);
+    x64_mov_ri32(a, RDX, text.len as u32);
+    host_write(a);
+}
+
+// Format RAX backwards into a private stack buffer. Use unsigned division
+// even for signed inputs so INT64_MIN has a representable magnitude.
+fn host_decimal(a: X64Asm&, signed: bool) {
+    let digits = x64_new_label(a);
+    let positive = x64_new_label(a);
+    x64_mov_rr(a, true, RSI, RSP);
+    x64_sub_ri(a, true, RSP, 32);
+    x64_xor_rr(a, false, R8, R8);
+    if signed {
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_GE, positive);
+        x64_sub_rr(a, true, R8, RAX);
+        x64_mov_rr(a, true, RAX, R8);
+        x64_mov_ri32(a, R8, 1);
+    }
+    x64_bind(a, positive);
+    x64_mov_ri32(a, R10, 10);
+    x64_xor_rr(a, false, RCX, RCX);
+    x64_bind(a, digits);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_div(a, true, R10);
+    x64_add_ri(a, false, RDX, 48);
+    x64_sub_ri(a, true, RSI, 1);
+    x64_store_idx8(a, RSI, RCX, RDX);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, digits);
+    if signed {
+        let ready = x64_new_label(a);
+        x64_test_rr(a, false, R8, R8);
+        x64_jcc(a, CC_E, ready);
+        x64_sub_ri(a, true, RSI, 1);
+        x64_mov_ri32(a, RDX, 45);
+        x64_store_idx8(a, RSI, RCX, RDX);
+        x64_bind(a, ready);
+    }
+    x64_mov_rr(a, true, RDX, RSP);
+    x64_add_ri(a, true, RDX, 32);
+    x64_sub_rr(a, true, RDX, RSI);
+    host_write(a);
+    x64_add_ri(a, true, RSP, 32);
+}
+
+fn host_duration(a: X64Asm&, begin: i32, end: i32) {
+    x64_mov_rm(a, true, RAX, R15, end);
+    x64_mov_rm(a, true, RDX, R15, begin);
+    x64_sub_rr(a, true, RAX, RDX);
+    host_decimal(a, false);
+}
+
+// Shared normal return, proc_exit and guest trap epilogue. RDI = exit code.
+fn host_exit(a: X64Asm&, standalone: bool) -> i64 {
+    let lbl = x64_new_label(a);
+    x64_bind(a, lbl);
+    if standalone {
+        let done = x64_new_label(a);
+        x64_push(a, RDI);
+        x64_mov_rm(a, true, RSI, R15, TIMING_PATH);
+        x64_test_rr(a, true, RSI, RSI);
+        x64_jcc(a, CC_E, done);
+        host_timestamp(a, END_NS);
+        x64_mov_rm(a, true, RDI, R15, TIMING_PATH);
+        x64_mov_ri32(a, RSI, 0x241);
+        x64_mov_ri32(a, RDX, 420);
+        x64_mov_ri32(a, RAX, 2); // open
+        x64_syscall(a);
+        x64_cmp_ri(a, true, RAX, 0);
+        x64_jcc(a, CC_L, done);
+        x64_mov_rr(a, true, RDI, RAX);
+        host_literal(a, "{\n  \"engine\": \"wtime-aot\",\n  \"compile_instantiate_ns\": ");
+        host_duration(a, CLOCK_ORIGIN, START_NS);
+        host_literal(a, ",\n  \"compile_ns\": 0,\n  \"start_function_ns\": ");
+        host_duration(a, START_NS, END_NS);
+        host_literal(a, ",\n  \"engine_total_ns\": ");
+        host_duration(a, CLOCK_ORIGIN, END_NS);
+        host_literal(a, "\n}\n");
+        x64_mov_ri32(a, RAX, 3); // close
+        x64_syscall(a);
+        x64_bind(a, done);
+        x64_pop(a, RDI);
+    }
+    x64_mov_ri32(a, RAX, 231);
+    x64_syscall(a);
+    x64_ud2(a);
+    return lbl;
+}
+
+fn host_print(a: X64Asm&, name: const u8[:]) {
+    x64_mov_ri32(a, RDI, 1);
+    if name == "newline" {
+        host_literal(a, "\n");
+        host_return(a, 0, false);
+        return;
+    }
+    x64_mov_rm(a, true, RAX, RSP, 8);
+    if name == "print_bool" {
+        let no = x64_new_label(a);
+        let done = x64_new_label(a);
+        x64_test_rr(a, false, RAX, RAX);
+        x64_jcc(a, CC_E, no);
+        host_literal(a, "true");
+        x64_jmp(a, done);
+        x64_bind(a, no);
+        host_literal(a, "false");
+        x64_bind(a, done);
+    } else {
+        host_decimal(a, name == "print_i64");
+    }
+    host_return(a, 1, false);
+}
+
+// Validate a guest slice before converting its byte offset to a host pointer.
+fn host_range(a: X64Asm&, base: u8, size: u8, fault: i64) {
+    x64_mov_rr(a, true, RAX, base);
+    x64_add_rr(a, true, RAX, size);
+    x64_jcc(a, CC_B, fault);
+    x64_cmp_rr(a, true, RAX, R13);
+    x64_jcc(a, CC_A, fault);
+}
+
+fn host_wasi_io(a: X64Asm&, write: bool, wide: bool) {
+    let bad_fd = x64_new_label(a);
+    let fault = x64_new_label(a);
+    let loop_lbl = x64_new_label(a);
+    let retry = x64_new_label(a);
+    let next = x64_new_label(a);
+    let done = x64_new_label(a);
+    let finish = x64_new_label(a);
+    let width: i32 = if wide { 8 } else { 4 };
+    x64_mov_rm(a, false, RDI, RSP, 32);
+    if write {
+        x64_cmp_ri(a, false, RDI, 1);
+        x64_jcc(a, CC_B, bad_fd);
+        x64_cmp_ri(a, false, RDI, 2);
+        x64_jcc(a, CC_A, bad_fd);
+    } else {
+        x64_test_rr(a, false, RDI, RDI);
+        x64_jcc(a, CC_NE, bad_fd);
+    }
+    x64_mov_rm(a, wide, R8, RSP, 8);
+    x64_mov_ri32(a, RDX, width as u32);
+    host_range(a, R8, RDX, fault);
+    x64_mov_rm(a, wide, R8, RSP, 24); // current iovec
+    x64_mov_rm(a, wide, R9, RSP, 16); // remaining count
+    x64_xor_rr(a, false, R10, R10); // total
+    x64_bind(a, loop_lbl);
+    x64_test_rr(a, true, R9, R9);
+    x64_jcc(a, CC_E, done);
+    x64_mov_ri32(a, RDX, (width * 2) as u32);
+    host_range(a, R8, RDX, fault);
+    x64_mov_rr(a, true, RCX, R12);
+    x64_add_rr(a, true, RCX, R8);
+    x64_mov_rm(a, wide, RSI, RCX, 0);
+    x64_mov_rm(a, wide, RDX, RCX, width);
+    host_range(a, RSI, RDX, fault);
+    x64_add_rr(a, true, RSI, R12);
+    x64_bind(a, retry);
+    x64_test_rr(a, true, RDX, RDX);
+    x64_jcc(a, CC_E, next);
+    x64_mov_ri32(a, RAX, if write { 1 } else { 0 });
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4);
+    x64_jcc(a, CC_E, retry);
+    x64_cmp_ri(a, true, RAX, 0);
+    x64_jcc(a, CC_LE, done);
+    x64_add_rr(a, true, R10, RAX);
+    if write {
+        x64_add_rr(a, true, RSI, RAX);
+        x64_sub_rr(a, true, RDX, RAX);
+        x64_jmp(a, retry);
+    } else {
+        x64_jmp(a, done);
+    }
+    x64_bind(a, next);
+    x64_add_ri(a, true, R8, 2 * width);
+    x64_sub_ri(a, true, R9, 1);
+    x64_jmp(a, loop_lbl);
+    x64_bind(a, done);
+    x64_mov_rm(a, wide, R8, RSP, 8);
+    x64_add_rr(a, true, R8, R12);
+    x64_mov_mr(a, wide, R8, 0, R10);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_jmp(a, finish);
+    x64_bind(a, bad_fd);
+    x64_mov_ri32(a, RAX, 8);
+    x64_jmp(a, finish);
+    x64_bind(a, fault);
+    x64_mov_ri32(a, RAX, 21);
+    x64_bind(a, finish);
+    host_return(a, 4, true);
+}
+
+fn host_wasi_args(a: X64Asm&, sizes: bool, wide: bool) {
+    let fault = x64_new_label(a);
+    let next = x64_new_label(a);
+    let scan = x64_new_label(a);
+    let done = x64_new_label(a);
+    let finish = x64_new_label(a);
+    let width: i32 = if wide { 8 } else { 4 };
+    x64_mov_rm(a, wide, R8, RSP, 16);
+    x64_mov_rm(a, wide, R9, RSP, 8);
+    x64_mov_rm(a, true, R10, R15, 16);
+    x64_mov_rm(a, true, R11, R15, 24);
+    if sizes {
+        x64_mov_ri32(a, RDX, width as u32);
+        host_range(a, R8, RDX, fault);
+        host_range(a, R9, RDX, fault);
+        x64_add_rr(a, true, R8, R12);
+        x64_mov_mr(a, wide, R8, 0, R10);
+        x64_xor_rr(a, false, RDI, RDI);
+    } else {
+        x64_mov_rr(a, true, RDX, R10);
+        x64_shift_imm(a, true, 4, RDX, if wide { 3 } else { 2 });
+        host_range(a, R8, RDX, fault);
+        x64_add_rr(a, true, R8, R12);
+        x64_mov_rr(a, true, RDI, R9);
+    }
+    x64_bind(a, next);
+    x64_test_rr(a, true, R10, R10);
+    x64_jcc(a, CC_E, done);
+    if !sizes {
+        x64_mov_mr(a, wide, R8, 0, RDI);
+        x64_add_ri(a, true, R8, width);
+    }
+    x64_mov_rm(a, true, RSI, R11, 0);
+    x64_xor_rr(a, false, RCX, RCX);
+    x64_bind(a, scan);
+    x64_load_idx8_zx(a, RDX, RSI, RCX);
+    if !sizes {
+        x64_cmp_rr(a, true, RDI, R13);
+        x64_jcc(a, CC_AE, fault);
+        x64_store_idx8(a, R12, RDI, RDX);
+    }
+    x64_add_ri(a, true, RDI, 1);
+    x64_add_ri(a, true, RCX, 1);
+    x64_test_rr(a, false, RDX, RDX);
+    x64_jcc(a, CC_NE, scan);
+    x64_add_ri(a, true, R11, 8);
+    x64_sub_ri(a, true, R10, 1);
+    x64_jmp(a, next);
+    x64_bind(a, done);
+    if sizes {
+        x64_add_rr(a, true, R9, R12);
+        x64_mov_mr(a, wide, R9, 0, RDI);
+    }
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_jmp(a, finish);
+    x64_bind(a, fault);
+    x64_mov_ri32(a, RAX, 21);
+    x64_bind(a, finish);
+    host_return(a, 2, true);
+}
+
+fn host_abort(a: X64Asm&, wide: bool, trap_lbl: i64, exit_lbl: i64) {
+    x64_mov_ri32(a, RDI, 2);
+    host_literal(a, "goose runtime error: ");
+    x64_mov_rm(a, wide, RSI, RSP, 24);
+    x64_mov_rm(a, wide, RDX, RSP, 16);
+    host_range(a, RSI, RDX, trap_lbl);
+    x64_add_rr(a, true, RSI, R12);
+    host_write(a);
+    host_literal(a, " (line ");
+    x64_mov_rm(a, false, RAX, RSP, 8);
+    host_decimal(a, false);
+    host_literal(a, ")\n");
+    x64_mov_ri32(a, RDI, 1);
+    x64_jmp(a, exit_lbl);
+}

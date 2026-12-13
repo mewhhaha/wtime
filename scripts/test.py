@@ -491,6 +491,34 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     r_hello = run([str(wasi_elf)], expect=0)
     assert r_hello.stdout == "hello from goose wtime-aot!\n", repr(r_hello.stdout)
 
+    # A vector crosses a Wasm call, local slots and a three-slot return.
+    # Trap exit must flush timing data even when guest clocks are denied.
+    standalone_wat = tmp / "standalone.wat"
+    standalone_wasm = tmp / "standalone.wasm"
+    standalone = tmp / "standalone"
+    timing = tmp / "timing data.json"
+    standalone_wat.write_text("""(module
+      (import "goose" "print_i64" (func $print (param i64)))
+      (import "goose" "newline" (func $nl))
+      (import "env" "gs_os_clock_ns" (func $clock (result i64)))
+      (func $sum (param i64 v128 i64) (result v128 i64)
+        (local v128)
+        local.get 1 local.get 2 i64x2.splat i64x2.add local.set 3
+        local.get 3 local.get 0)
+      (func (export "_start")
+        i64.const -1 v128.const i64x2 11 31 i64.const 11 call $sum
+        call $print call $nl
+        i64x2.extract_lane 1 call $print call $nl
+        call $clock call $print call $nl
+        i32.const 5 i32.const 0 i32.div_u drop))""")
+    run([conf, "encode", str(standalone_wat), "-o", str(standalone_wasm)])
+    run([aot, str(standalone_wasm), "-o", str(standalone)])
+    result = run([str(standalone), "--no-clock", "--timing-json", str(timing)], expect=1)
+    assert result.stdout == "-1\n42\n0\n", result.stdout
+    assert result.stderr == "Trap: integer divide by zero\n", result.stderr
+    report = json.loads(timing.read_text())
+    assert report["engine_total_ns"] == report["compile_instantiate_ns"] + report["start_function_ns"]
+
     # 4. Compile --backend x64 --cdylib (.so) and dlopen it in-process with ctypes!
     # Also verifies persistent globals, linear memory, and active data segments across calls.
     add_so_wat = tmp / "add_so.wat"
@@ -690,7 +718,28 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     clib.wtime_abi_version.restype = ctypes.c_int32
     assert clib.wtime_aot_abi_version() == 8
     assert clib.wtime_abi_version() == 1
-    print("  [PASS] wtime-bindgen & wtime-c-api (dlopen ABI 8 + wtime_abi_version=1)")
+    # Exercise the scalar embedding interface beyond the version symbols.
+    add = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    clib.wtime_module_compile.restype = ctypes.c_int64
+    clib.wtime_instance_new.argtypes = [ctypes.c_int64]
+    clib.wtime_instance_new.restype = ctypes.c_int64
+    clib.wtime_call_i32_2.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
+    clib.wtime_buf_len.restype = ctypes.c_int64
+    clib.wtime_buf_clear()
+    for b in add:
+        clib.wtime_buf_push(b)
+    assert clib.wtime_buf_len() == len(add)
+    assert clib.wtime_module_validate() == 0
+    module = clib.wtime_module_compile()
+    assert module >= 0
+    instance = clib.wtime_instance_new(module)
+    assert instance >= 0
+    clib.wtime_name_clear()
+    for b in b"add":
+        clib.wtime_name_push(b)
+    assert clib.wtime_call_i32_2(instance, 21, 21) == 42
+    assert clib.wtime_call_i32_2(instance, -2, 1) == -1
+    print("  [PASS] wtime-bindgen & wtime-c-api (dlopen, compile, instantiate and call)")
 
 
 def main() -> int:

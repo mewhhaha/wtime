@@ -17,7 +17,7 @@ import aot.rust_codegen;
 let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
 
 let AOT_HELP: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\n";
+    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib] [--init-export NAME]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\n";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -49,6 +49,7 @@ fn main() {
     var backend: u8[>..] = [];
     backend.append("x64");
     var cdylib = false;
+    var init_export: u8[>..] = [];
 
     while idx < argv.len {
         let a = argv[idx];
@@ -74,6 +75,11 @@ fn main() {
             if idx + 1 >= argv.len { fail_aot(1, "missing value for --backend"); }
             backend.clear();
             backend.append(argv[idx + 1]);
+            idx += 2;
+        } else if a == "--init-export" {
+            if idx + 1 >= argv.len || argv[idx + 1].len == 0 { fail_aot(1, "missing --init-export name"); }
+            init_export.clear();
+            init_export.append(argv[idx + 1]);
             idx += 2;
         } else if a == "--cdylib" || a == "--blot-cdylib" {
             cdylib = true;
@@ -104,6 +110,9 @@ fn main() {
 
     if input_path.len == 0 { fail_aot(1, "missing input .wasm module"); }
 
+    if init_export.len > 0 && (backend != "x64" || !cdylib) {
+        fail_aot(1, "--init-export requires --backend x64 --cdylib");
+    }
     let native = backend == "x64" || backend == "aarch64";
     if !native && backend != "c" && backend != "rust" {
         fail_aot(1, "backend must be x64, aarch64, c, or rust");
@@ -129,8 +138,8 @@ fn main() {
         let _ = make_dir(cache_dir);
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        format(tag, WTIME_AOT_VERSION, "/2/", backend, "/", profile, "/", cdylib,
-            "/", guards, "/", spectre, "/", flat, "/");
+        format(tag, WTIME_AOT_VERSION, "/3/", backend, "/", profile, "/", cdylib,
+            "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         tag.append(raw);
         wrt::sha256_hex(tag, key);
         out_path.clear();
@@ -156,6 +165,19 @@ fn main() {
         var msg: u8[>..] = [];
         wtype::format_error(msg, ed);
         fail_aot(1, msg);
+    }
+    // A Goose library needs its initializer before the first exported call.
+    // Install it before validation so the normal Wasm start signature rule applies.
+    if init_export.len > 0 {
+        if m.has_start { fail_aot(1, "module already has a start function"); }
+        for ex in m.exports {
+            if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m, ex.name) == init_export {
+                m.has_start = true;
+                m.start_func = ex.index;
+                break;
+            }
+        }
+        if !m.has_start { fail_aot(1, "initializer function not found"); }
     }
     let ev = wval::validate_module(m, feats, lims);
     if !wtype::err_is_ok(ev) {

@@ -7,6 +7,7 @@ import types.types;
 import decode.module;
 import aot.elf;
 import aot.x64_asm;
+import aot.x64_host;
 import aot.x64_loops;
 import aot.x64_scalar;
 
@@ -20,17 +21,14 @@ import aot.x64_scalar;
 //         [R15 + 8]  = max memory pages (or 0xFFFFFFFFFFFFFFFF)
 //         [R15 + 16] = argc
 //         [R15 + 24] = argv pointer
-//         [R15 + 32] = memory page_size_log2
+//         [R15 + 32..55] = cdylib memory and initialization state
+//         [R15 + 56..95] = clock policy and timestamps
 //   RBP = frame pointer; locals at [RBP - 8*(i+1)]
 //   RSP = Wasm operand stack (8-byte slots; top at [RSP])
 //
-// Internal calling convention:
-//   Caller pushes args on RSP (arg 0 deepest, arg N-1 at [RSP]).
-//   CALL pushes return address -> callee saves RBP, sets RBP = RSP + 8 (so ret addr at [RBP - 8],
-//   last arg at [RBP + 0], arg 0 at [RBP + 8*(N-1)]).
-//   Callee copies args into [RBP - 8*(i+1)], executes body, places results back in caller's
-//   stack slots [RBP + 8*(N - 1 - r)], restores RBP, pops ret addr, and adjusts RSP so results
-//   sit cleanly on top of the operand stack!
+// Callees save RBP below the return address. Arguments start at RBP+16,
+// last argument first. A v128 uses two contiguous slots, low half first.
+// Locals grow down from RBP. The epilogue replaces arguments with results.
 
 struct X64Block {
     opcode: u16 = 0,
@@ -41,100 +39,22 @@ struct X64Block {
     is_loop: bool = false,
 }
 
-fn x64_emit_trap_stub(a: X64Asm&) -> i64 {
+fn x64_emit_trap_stub(a: X64Asm&, exit_lbl: i64, text: const u8[:]) -> i64 {
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
-    let msg_off = x64_add_rodata(a, "wtime-aot: guest trap\n");
-    // write(2, msg, 22)
-    x64_mov_ri32(a, RAX, 1);   // SYS_write
-    x64_mov_ri32(a, RDI, 2);   // stderr
-    x64_mov_rodata_addr(a, RSI, msg_off);
-    x64_mov_ri32(a, RDX, 22);
-    x64_syscall(a);
-    // exit_group(3)
-    x64_mov_ri32(a, RAX, 231); // SYS_exit_group
-    x64_mov_ri32(a, RDI, 3);
-    x64_syscall(a);
-    x64_ud2(a);
-    return lbl;
-}
-
-// Helper: emit WASI fd_write(fd, iovs, iovs_len, nwritten) -> errno
-// Args on stack at [RSP + 8] = nwritten, [RSP + 16] = iovs_len, [RSP + 24] = iovs, [RSP + 32] = fd
-fn x64_emit_wasi_fd_write(a: X64Asm&, trap_lbl: i64) -> i64 {
-    let lbl = x64_new_label(a);
-    x64_bind(a, lbl);
-    x64_push(a, RBP);
-    x64_mov_rr(a, true, RBP, RSP);
-    // [RBP + 16] = nwritten_ptr, [RBP + 24] = iovs_len, [RBP + 32] = iovs_ptr, [RBP + 40] = fd
-    x64_push(a, RBX);
-    x64_mov_rm(a, false, R8, RBP, 32);  // iovs_ptr (u32)
-    x64_mov_rm(a, false, R9, RBP, 24);  // iovs_len (u32)
-    x64_xor_rr(a, false, RBX, RBX);     // total written = 0
-
-    let loop_lbl = x64_new_label(a);
-    let done_lbl = x64_new_label(a);
-    x64_bind(a, loop_lbl);
-    x64_test_rr(a, false, R9, R9);
-    x64_jcc(a, CC_E, done_lbl);
-    // Load iov.buf = mem[R8], iov.len = mem[R8 + 4]
-    x64_mov_rr(a, true, R10, R8);
-    x64_add_ri(a, true, R10, 8);
-    x64_cmp_rr(a, true, R10, R13);
-    x64_jcc(a, CC_A, trap_lbl);
-    x64_load_idx32(a, RSI, R12, R8);   // buf_off
-    x64_mov_rr(a, true, R10, R8);
-    x64_add_ri(a, true, R10, 4);
-    x64_load_idx32(a, RDX, R12, R10);  // buf_len
-    // Bounds check buf_off + buf_len <= R13
-    x64_mov_rr(a, true, R10, RSI);
-    x64_add_rr(a, true, R10, RDX);
-    x64_cmp_rr(a, true, R10, R13);
-    x64_jcc(a, CC_A, trap_lbl);
-    // SYS_write(fd, R12 + buf_off, buf_len)
-    x64_add_rr(a, true, RSI, R12);
-    x64_mov_rm(a, false, RDI, RBP, 40); // fd
-    x64_mov_ri32(a, RAX, 1);
-    x64_push(a, R8);
-    x64_push(a, R9);
-    x64_syscall(a);
-    x64_pop(a, R9);
-    x64_pop(a, R8);
-    x64_cmp_ri(a, true, RAX, 0);
-    x64_jcc(a, CC_L, done_lbl);
-    x64_add_rr(a, true, RBX, RAX);
-    x64_add_ri(a, true, R8, 8);
-    x64_sub_ri(a, false, R9, 1);
-    x64_jmp(a, loop_lbl);
-
-    x64_bind(a, done_lbl);
-    // Store total written into mem[nwritten_ptr]
-    x64_mov_rm(a, false, R8, RBP, 16);
-    x64_mov_rr(a, true, R10, R8);
-    x64_add_ri(a, true, R10, 4);
-    x64_cmp_rr(a, true, R10, R13);
-    x64_jcc(a, CC_A, trap_lbl);
-    x64_store_idx32(a, R12, R8, RBX);
-    x64_pop(a, RBX);
-    x64_pop(a, RBP);
-    // Replace 4 args with 1 result (errno = 0)
-    x64_pop(a, R11); // ret addr
-    x64_add_ri(a, true, RSP, 32);
-    x64_xor_rr(a, false, RAX, RAX);
-    x64_push(a, RAX);
-    x64_push(a, R11);
-    x64_ret(a);
+    x64_mov_ri32(a, RDI, 2);
+    host_literal(a, text);
+    x64_mov_ri32(a, RDI, 1);
+    x64_jmp(a, exit_lbl);
     return lbl;
 }
 
 // Helper: emit WASI proc_exit(code)
-fn x64_emit_wasi_proc_exit(a: X64Asm&) -> i64 {
+fn x64_emit_wasi_proc_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
     x64_mov_rm(a, false, RDI, RSP, 8);
-    x64_mov_ri32(a, RAX, 231);
-    x64_syscall(a);
-    x64_ud2(a);
+    x64_jmp(a, exit_lbl);
     return lbl;
 }
 
@@ -145,18 +65,11 @@ fn x64_emit_goose_write(a: X64Asm&, fd: u32, trap_lbl: i64) -> i64 {
     // [RSP+8] = len, [RSP+16] = ptr
     x64_mov_rm(a, true, RDX, RSP, 8);
     x64_mov_rm(a, true, RSI, RSP, 16);
-    x64_mov_rr(a, true, R10, RSI);
-    x64_add_rr(a, true, R10, RDX);
-    x64_cmp_rr(a, true, R10, R13);
-    x64_jcc(a, CC_A, trap_lbl);
+    host_range(a, RSI, RDX, trap_lbl);
     x64_add_rr(a, true, RSI, R12);
     x64_mov_ri32(a, RDI, fd);
-    x64_mov_ri32(a, RAX, 1);
-    x64_syscall(a);
-    x64_pop(a, R11);
-    x64_add_ri(a, true, RSP, 16);
-    x64_push(a, R11);
-    x64_ret(a);
+    host_write(a);
+    host_return(a, 2, false);
     return lbl;
 }
 
@@ -165,7 +78,7 @@ fn x64_emit_import_stub(
     m: const wdec::Module&,
     imp: wdec::ImportRec,
     trap_lbl: i64,
-    wasi_write_lbl: i64,
+    exit_lbl: i64,
     wasi_exit_lbl: i64,
     goose_stdout_lbl: i64,
     goose_stderr_lbl: i64,
@@ -173,17 +86,48 @@ fn x64_emit_import_stub(
     let mname = wdec::mod_slice(m, imp.module_span);
     let iname = wdec::mod_slice(m, imp.name_span);
     if mname == "wasi_snapshot_preview1" {
-        if iname == "fd_write" { return wasi_write_lbl; }
         if iname == "proc_exit" { return wasi_exit_lbl; }
     }
     if mname == "env" {
         if iname == "gs_os_write_stdout" { return goose_stdout_lbl; }
         if iname == "gs_os_write_stderr" { return goose_stderr_lbl; }
     }
-    // Generic stub: pop params, push zero results
+    let st = m.subtypes[imp.type_idx];
+    if mname == "goose" && iname == "write" && st.len1 == 2 && st.len2 == 0 { return goose_stdout_lbl; }
+    if mname == "goose" && iname == "exit" && st.len1 == 1 && st.len2 == 0 { return wasi_exit_lbl; }
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
-    let st = m.subtypes[imp.type_idx];
+    let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    if mname == "wasi_snapshot_preview1" && st.len2 == 1 {
+        if st.len1 == 4 && (iname == "fd_write" || iname == "fd_read") {
+            host_wasi_io(a, iname == "fd_write", wide);
+            return lbl;
+        }
+        if st.len1 == 2 && (iname == "args_sizes_get" || iname == "args_get") {
+            host_wasi_args(a, iname == "args_sizes_get", wide);
+            return lbl;
+        }
+    }
+    if mname == "goose" && iname == "abort" && st.len1 == 3 && st.len2 == 0 {
+        host_abort(a, wide, trap_lbl, exit_lbl);
+        return lbl;
+    }
+    if mname == "goose" && st.len2 == 0 &&
+        ((st.len1 == 0 && iname == "newline") ||
+        (st.len1 == 1 && (iname == "print_i64" || iname == "print_u64" || iname == "print_bool"))) {
+        host_print(a, iname);
+        return lbl;
+    }
+    if mname == "wasi_snapshot_preview1" && iname == "clock_time_get" && st.len1 == 3 && st.len2 == 1 {
+        host_guest_clock(a, true, false);
+        return lbl;
+    }
+    if mname == "env" && st.len1 == 0 && st.len2 == 1 &&
+        (iname == "gs_os_clock_ns" || iname == "gs_os_time_ns" || iname == "bench_clock") {
+        host_guest_clock(a, false, iname == "gs_os_time_ns");
+        return lbl;
+    }
+    // Generic stub: pop params, push zero results
     x64_pop(a, R11);
     if st.len1 > 0 {
         x64_add_ri(a, true, RSP, (st.len1 * 8) as! i32);
@@ -215,19 +159,117 @@ fn x64_emit_mem_bounds(a: X64Asm&, is64: bool, offset: u64, width: u64, trap_lbl
     x64_jcc(a, CC_A, trap_lbl);
 }
 
+// Two adjacent operand slots hold a transient v128, low half first in memory.
+// Use unaligned SSE2 loads and stores because the Wasm stack is 8-byte aligned.
+fn x64_vec_stack(a: X64Asm&, store: bool, xmm: u8, offset: i32) {
+    a.code.push(0xf3);
+    a.code.push(0x0f);
+    a.code.push(if store { 0x7f } else { 0x6f });
+    x64_modrm_disp(a, xmm, RSP, offset);
+}
+
+fn x64_vec_binary(sub: u16) -> u8 {
+    if sub == 78 { return 0xdb; } // pand
+    if sub == 80 { return 0xeb; } // por
+    if sub == 81 { return 0xef; } // pxor
+    if sub == 110 { return 0xfc; } // paddb
+    if sub == 111 { return 0xec; }
+    if sub == 112 { return 0xdc; }
+    if sub == 113 { return 0xf8; }
+    if sub == 114 { return 0xe8; }
+    if sub == 115 { return 0xd8; }
+    if sub == 142 { return 0xfd; } // paddw
+    if sub == 143 { return 0xed; }
+    if sub == 144 { return 0xdd; }
+    if sub == 145 { return 0xf9; }
+    if sub == 146 { return 0xe9; }
+    if sub == 147 { return 0xd9; }
+    if sub == 149 { return 0xd5; } // pmullw
+    if sub == 174 { return 0xfe; } // paddd
+    if sub == 177 { return 0xfa; }
+    if sub == 206 { return 0xd4; } // paddq
+    if sub == 209 { return 0xfb; }
+    return 0;
+}
+
+fn x64_vector(a: X64Asm&, ins: wdec::Instruction, wide: bool, trap_lbl: i64) -> bool {
+    let sub = ins.opcode - 0xfd00;
+    if sub == 12 {
+        x64_mov_ri64(a, RAX, ins.u64_val2);
+        x64_push(a, RAX);
+        x64_mov_ri64(a, RAX, ins.u64_val);
+        x64_push(a, RAX);
+    } else if sub == 0 || sub == 11 {
+        if sub == 11 {
+            x64_pop(a, R8);
+            x64_pop(a, R9);
+        }
+        x64_pop(a, RAX);
+        x64_emit_mem_bounds(a, wide, ins.u64_val, 16, trap_lbl);
+        x64_add_rr(a, true, RAX, R12);
+        if sub == 11 {
+            x64_mov_mr(a, true, RAX, 0, R8);
+            x64_mov_mr(a, true, RAX, 8, R9);
+        } else {
+            x64_mov_rm(a, true, R8, RAX, 8);
+            x64_push(a, R8);
+            x64_mov_rm(a, true, R8, RAX, 0);
+            x64_push(a, R8);
+        }
+    } else if sub == 18 || sub == 20 {
+        x64_pop(a, RAX);
+        x64_push(a, RAX);
+        x64_push(a, RAX);
+    } else if sub == 30 || sub == 34 {
+        x64_pop(a, RAX);
+        x64_mov_mr(a, true, RSP, (ins.a * 8) as i32, RAX);
+    } else if sub == 21 || sub == 22 || sub == 24 || sub == 25 ||
+        sub == 27 || sub == 29 || sub == 31 || sub == 33 {
+        let lane = ins.a as i32;
+        if sub == 21 || sub == 22 || sub == 24 || sub == 25 {
+            x64_mov_ri32(a, RCX, if sub <= 22 { ins.a } else { 2 * ins.a });
+            if sub == 21 { x64_load_idx8_sx(a, false, RAX, RSP, RCX); }
+            if sub == 22 { x64_load_idx8_zx(a, RAX, RSP, RCX); }
+            if sub == 24 { x64_load_idx16_sx(a, false, RAX, RSP, RCX); }
+            if sub == 25 { x64_load_idx16_zx(a, RAX, RSP, RCX); }
+        } else {
+            let full = sub == 29 || sub == 33;
+            x64_mov_rm(a, full, RAX, RSP, if full { lane * 8 } else { lane * 4 });
+        }
+        x64_add_ri(a, true, RSP, 16);
+        x64_push(a, RAX);
+    } else {
+        let op = x64_vec_binary(sub);
+        if op == 0 { return false; }
+        x64_vec_stack(a, false, 1, 0);
+        x64_vec_stack(a, false, 0, 16);
+        x64_add_ri(a, true, RSP, 16);
+        x64_sse_op(a, 0x66, op, 0, 1);
+        x64_vec_stack(a, true, 0, 0);
+    }
+    return true;
+}
+
+struct X64Traps {
+    bounds: i64,
+    overflow: i64,
+    divide: i64,
+    unreachable: i64,
+}
+
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
     body_idx: i64,
     func_lbls: const i64[:],
-    trap_lbl: i64,
+    traps: X64Traps,
     guards: bool,
 ) -> wtype::Error {
+    let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
     let body = m.bodies[body_idx];
     let total_locs = fn_ty.len1 + body.locals_len;
-    let frame_bytes = (total_locs * 8) as! i32;
 
     let mem0_is64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
 
@@ -235,15 +277,28 @@ fn x64_compile_func(
     x64_bind(a, fn_lbl);
     if x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
+    var offsets: i32[>..] = [];
+    offsets.push(0);
+    for i in total_locs {
+        let kind = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i].kind }
+            else { m.local_types[body.locals_start + i - fn_ty.len1].kind };
+        offsets.push(offsets[i] + (if kind == wtype::ValKind.V128 { 16 } else { 8 }));
+    }
+    let frame_bytes = offsets[total_locs];
+    let param_bytes = offsets[fn_ty.len1];
+    var result_slots = fn_ty.len2;
+    for i in fn_ty.len2 {
+        if m.val_types[fn_ty.start2 + i].kind == wtype::ValKind.V128 { result_slots += 1; }
+    }
     // Prologue: save RBP, set RBP = RSP, allocate local slots
     x64_push(a, RBP);
     x64_mov_rr(a, true, RBP, RSP);
     if frame_bytes > 0 {
         x64_sub_ri(a, true, RSP, frame_bytes);
     }
-    // Copy arguments from caller stack [RBP + 16 + 8*(len1 - 1 - i)] into [RBP - 8*(i+1)]
-    for i in 0..fn_ty.len1 {
-        let src_disp = (16 + (fn_ty.len1 - 1 - i) * 8) as! i32;
+    // Caller and local slots have the same ordering, including vector halves.
+    for i in 0..(param_bytes / 8) {
+        let src_disp = 16 + param_bytes - ((i + 1) * 8) as i32;
         let dst_disp = (0 - (i + 1) * 8) as! i32;
         x64_mov_rm(a, true, RAX, RBP, src_disp);
         x64_mov_mr(a, true, RBP, dst_disp, RAX);
@@ -251,7 +306,7 @@ fn x64_compile_func(
     // Zero-initialize declared locals
     if body.locals_len > 0 {
         x64_xor_rr(a, false, RAX, RAX);
-        for i in fn_ty.len1..total_locs {
+        for i in (param_bytes / 8)..(frame_bytes / 8) {
             let dst_disp = (0 - (i + 1) * 8) as! i32;
             x64_mov_mr(a, true, RBP, dst_disp, RAX);
         }
@@ -271,7 +326,7 @@ fn x64_compile_func(
     var skip_until: i64 = 0;
     for ip in body.insns_start..body.insns_start + body.insns_len {
         if ip < skip_until { continue; }
-        if m.insns[ip].opcode == 0x03 {
+        if m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
             if skip_until > ip { continue; }
         }
@@ -279,7 +334,11 @@ fn x64_compile_func(
         let op = ins.opcode;
 
         if op == 0x00 {
-            x64_jmp(a, trap_lbl);
+            x64_jmp(a, traps.unreachable);
+        } else if op >= 0xfd00 && op <= 0xfdff {
+            if !x64_vector(a, ins, mem0_is64, trap_lbl) {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 SIMD operation");
+            }
         } else if op == 0x01 {
             // nop
         } else if op == 0x02 || op == 0x03 {
@@ -342,18 +401,25 @@ fn x64_compile_func(
             x64_mov_rr(a, true, RDX, RCX);
             x64_bind(a, l_keep);
             x64_push(a, RDX);
-        } else if op == 0x20 {
-            let disp = (0 - ((ins.a as i64) + 1) * 8) as! i32;
-            x64_mov_rm(a, true, RAX, RBP, disp);
-            x64_push(a, RAX);
-        } else if op == 0x21 {
-            let disp = (0 - ((ins.a as i64) + 1) * 8) as! i32;
-            x64_pop(a, RAX);
-            x64_mov_mr(a, true, RBP, disp, RAX);
-        } else if op == 0x22 {
-            let disp = (0 - ((ins.a as i64) + 1) * 8) as! i32;
-            x64_mov_rm(a, true, RAX, RSP, 0);
-            x64_mov_mr(a, true, RBP, disp, RAX);
+        } else if op >= 0x20 && op <= 0x22 {
+            let disp = 0 - offsets[ins.a + 1];
+            let vector = offsets[ins.a + 1] - offsets[ins.a] == 16;
+            if op == 0x20 {
+                if vector {
+                    x64_mov_rm(a, true, RAX, RBP, disp + 8);
+                    x64_push(a, RAX);
+                }
+                x64_mov_rm(a, true, RAX, RBP, disp);
+                x64_push(a, RAX);
+            } else {
+                x64_mov_rm(a, true, RAX, RSP, 0);
+                x64_mov_mr(a, true, RBP, disp, RAX);
+                if vector {
+                    x64_mov_rm(a, true, RAX, RSP, 8);
+                    x64_mov_mr(a, true, RBP, disp + 8, RAX);
+                }
+                if op == 0x21 { x64_add_ri(a, true, RSP, if vector { 16 } else { 8 }); }
+            }
         } else if op == 0x23 {
             let disp = ((ins.a as i64) * 8) as! i32;
             x64_mov_rm(a, true, RAX, R14, disp);
@@ -545,7 +611,7 @@ fn x64_compile_func(
             else if k == 3 || k == 5 {
                 // div_s / rem_s with div-by-zero & MIN/-1 checks
                 x64_test_rr(a, w64, RCX, RCX);
-                x64_jcc(a, CC_E, trap_lbl);
+                x64_jcc(a, CC_E, traps.divide);
                 let l_go = x64_new_label(a);
                 let l_done = x64_new_label(a);
                 x64_cmp_ri(a, w64, RCX, -1);
@@ -554,7 +620,7 @@ fn x64_compile_func(
                 else { x64_mov_ri32(a, RDX, 0x80000000); }
                 x64_cmp_rr(a, w64, RAX, RDX);
                 x64_jcc(a, CC_NE, l_go);
-                if k == 3 { x64_jmp(a, trap_lbl); }
+                if k == 3 { x64_jmp(a, traps.overflow); }
                 else { x64_xor_rr(a, false, RAX, RAX); x64_jmp(a, l_done); }
                 x64_bind(a, l_go);
                 if w64 { x64_cqo(a); } else { x64_cdq(a); }
@@ -564,7 +630,7 @@ fn x64_compile_func(
             } else if k == 4 || k == 6 {
                 // div_u / rem_u
                 x64_test_rr(a, w64, RCX, RCX);
-                x64_jcc(a, CC_E, trap_lbl);
+                x64_jcc(a, CC_E, traps.divide);
                 x64_xor_rr(a, false, RDX, RDX);
                 x64_div(a, w64, RCX);
                 if k == 6 { x64_mov_rr(a, w64, RAX, RDX); }
@@ -701,31 +767,28 @@ fn x64_compile_func(
         }
     }
 
-    // Epilogue: collect fn_ty.len2 results from top of stack into R8.. (up to 4) or temp stack,
-    // unwind frame, pop caller's args, push results, return!
     x64_bind(a, epilogue_lbl);
-    // Pop results into R8, R9, R10, R11 (or RAX for 1 result)
-    if fn_ty.len2 == 1 {
-        x64_pop(a, RAX);
-    } else if fn_ty.len2 >= 2 {
-        // Save up to 2 results in R8, R9 (top in R9, first in R8)
-        x64_pop(a, R9);
-        x64_pop(a, R8);
+    if result_slots <= 1 {
+        if result_slots == 1 { x64_pop(a, RAX); }
+        x64_mov_rr(a, true, RSP, RBP);
+        x64_pop(a, RBP);
+        host_return(a, param_bytes / 8, result_slots == 1);
+    } else {
+        // Copy from high to low addresses in case results overlap the frame.
+        x64_mov_rm(a, true, R11, RBP, 8);
+        x64_mov_rm(a, true, R10, RBP, 0);
+        let dest = 16 + param_bytes - (result_slots * 8) as i32;
+        for i in result_slots {
+            let off = ((result_slots - 1 - i) * 8) as i32;
+            x64_mov_rm(a, true, RAX, RSP, off);
+            x64_mov_mr(a, true, RBP, dest + off, RAX);
+        }
+        x64_mov_rr(a, true, RSP, RBP);
+        x64_add_ri(a, true, RSP, dest);
+        x64_mov_rr(a, true, RBP, R10);
+        x64_push(a, R11);
+        x64_ret(a);
     }
-    x64_mov_rr(a, true, RSP, RBP);
-    x64_pop(a, RBP);
-    x64_pop(a, R11); // return address
-    if fn_ty.len1 > 0 {
-        x64_add_ri(a, true, RSP, (fn_ty.len1 * 8) as! i32);
-    }
-    if fn_ty.len2 == 1 {
-        x64_push(a, RAX);
-    } else if fn_ty.len2 >= 2 {
-        x64_push(a, R8);
-        x64_push(a, R9);
-    }
-    x64_push(a, R11);
-    x64_ret(a);
     return wtype::err_ok();
 }
 
@@ -753,8 +816,12 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     var max_pages: u64 = 1024;
     if m.memories.len > 0 {
         init_pages = m.memories[0].limits.min;
-        if m.memories[0].limits.has_max && m.memories[0].limits.max < max_pages {
+        // The Goose compiler partitions memory64 into regions across its
+        // declared virtual address range. Reserve up to the bootstrap's
+        // 16 GiB build limit, committing pages on demand for guarded builds.
+        if m.memories[0].limits.has_max {
             max_pages = m.memories[0].limits.max;
+            if max_pages > 262144 { max_pages = 262144; }
         }
         if init_pages > max_pages { max_pages = init_pages; }
     }
@@ -796,9 +863,15 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     }
 
     let entry_lbl = x64_new_label(a);
-    let trap_lbl = x64_emit_trap_stub(a);
-    let wasi_write_lbl = x64_emit_wasi_fd_write(a, trap_lbl);
-    let wasi_exit_lbl = x64_emit_wasi_proc_exit(a);
+    let exit_lbl = host_exit(a, !cdylib);
+    let trap_lbl = x64_emit_trap_stub(a, exit_lbl, "Trap: out of bounds\n");
+    let traps = X64Traps {
+        bounds: trap_lbl,
+        overflow: x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n"),
+        divide: x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n"),
+        unreachable: x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n"),
+    };
+    let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
     let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
 
@@ -806,7 +879,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     var imp_f_idx: i64 = 0;
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            let stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, wasi_write_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl);
+            let stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl);
             x64_bind(a, func_lbls[imp_f_idx]);
             x64_jmp(a, stub_lbl);
             imp_f_idx += 1;
@@ -815,7 +888,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
 
     // Compile all defined functions
     for bi in m.bodies.len {
-        let e = x64_compile_func(a, m, bi, func_lbls, trap_lbl, guards);
+        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards);
         if !wtype::err_is_ok(e) { return e; }
     }
 
@@ -936,8 +1009,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     x64_mov_rr(a, true, R15, RSP);       // ctx at R15
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 128);       // globals at R14
-    x64_mov_mr(a, true, R15, 16, R8);
-    x64_mov_mr(a, true, R15, 24, R9);
+    host_options(a);
 
     x64_init_memory(a, m, guards, trap_lbl);
 
@@ -975,6 +1047,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     }
 
     // Find entry function: `start` section, or `_start` export, or `main` export, or first 0-arg export
+    host_timestamp(a, START_NS);
     if m.has_start {
         x64_call(a, func_lbls[m.start_func]);
     }
@@ -1017,9 +1090,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     } else {
         x64_xor_rr(a, false, RDI, RDI);
     }
-    x64_mov_ri32(a, RAX, 231); // SYS_exit_group
-    x64_syscall(a);
-    x64_ud2(a);
+    x64_jmp(a, exit_lbl);
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let ro_off = align_up(ELF_CODE_OFFSET + (a.code.len as u64), 0x1000);

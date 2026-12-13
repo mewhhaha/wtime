@@ -244,7 +244,9 @@ def main() -> int:
     needs_library = any(name in {"wtime-aot", "wtime-c-api"} for name, _ in selected)
     if needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
-        run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend, "--cdylib", "-o", str(so_path)])
+        init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []
+        run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend,
+             "--cdylib", *init, "-o", str(so_path)])
         print(f"built {display_path(so_path)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
 
     total_s = time.monotonic() - t_all
