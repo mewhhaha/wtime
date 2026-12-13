@@ -214,3 +214,21 @@ fn parse_wat_f32_bits(s: const u8[:]) -> u32, bool {
     let bits, ok = parse_wat_float(s, 23, 127);
     return bits as! u32, ok;
 }
+
+// Decimal CLI and host syntax, including leading points and Infinity.
+fn parse_decimal_float(s: const u8[:], width: i64, bias: i64) -> u64, bool {
+    if s.len == 0 { return 0, false; }
+    let first: i64 = if s[0] == '+' || s[0] == '-' { 1 } else { 0 };
+    var normalized: u8[>..] = [];
+    for i in s.len {
+        let c = s[i];
+        if c == '_' || c == ':' || c == 'x' || c == 'X' { return 0, false; }
+        if i == first && c == '.' {
+            if i + 1 >= s.len || s[i + 1] < '0' || s[i + 1] > '9' { return 0, false; }
+            normalized.push('0');
+        }
+        normalized.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c });
+    }
+    if normalized[first..] == "infinity" { normalized.resize(first + 3, 0); }
+    return parse_wat_float(normalized, width, bias, true);
+}

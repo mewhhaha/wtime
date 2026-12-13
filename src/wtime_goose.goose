@@ -55,21 +55,21 @@ struct Phases {
     ready: i64 = 0,
 }
 
-fn run_module(eng: wrt::Engine&, store: wrt::Store&, raw: const u8[:], phases: Phases&, msg: u8[>..]&) {
+fn run_module(eng: wrt::Engine&, store: wrt::Store&, host: wgoose::Host&, raw: const u8[:], phases: Phases&, msg: u8[>..]&) {
     let mod_id, ec = wrt::engine_compile_single(eng, raw);
     if !wtype::err_is_ok(ec) { wtype::format_error(msg, ec); return; }
     phases.compiled = clock_ns();
-    let hosts = wgoose::goose_bind_module_imports(eng, mod_id, store);
-    if !wtype::err_is_ok(hosts) { msg.append(hosts.msg); return; }
-    var failure: u8[>..] = [];
+    let hosts = wgoose::goose_bind_module_imports(eng, mod_id, store, host);
+    if hosts.kind == wtype::ErrorKind.Host { msg.append(hosts.msg); return; }
+    if !wtype::err_is_ok(hosts) { wtype::format_error(msg, hosts); return; }
     let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid =>
-        let err = wgoose::goose_dispatch(store, hk, hid);
-        if err.kind == wtype::ErrorKind.Host { failure.append(err.msg); }
-        err
+        wgoose::goose_dispatch(eng, store, host, hid)
     };
-    if failure.len != 0 { msg.append(failure); return; }
+    if host.failure.len != 0 { msg.append(host.failure); return; }
     if !wtype::err_is_ok(ei) { wtype::format_error(msg, ei); return; }
     let _ = wwasi::wasi_attach_instance(store, inst_id);
+    let reserve, has_reserve = wrt::store_instance_export(store, inst_id, "goose.reserve");
+    if has_reserve && reserve.kind == wtype::ExternalKind.Func { host.reserve = reserve.addr; }
     let _, emscripten = wrt::store_instance_export(store, inst_id, "__set_stack_limits");
     if emscripten { msg.append("emscripten standalone modules are not supported by this host"); return; }
     let ext, found = wrt::store_instance_export(store, inst_id, "_start");
@@ -78,12 +78,10 @@ fn run_module(eng: wrt::Engine&, store: wrt::Store&, raw: const u8[:], phases: P
     phases.ready = clock_ns();
     var no_args: wtype::Value[>..] = [];
     let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid =>
-        let err = wgoose::goose_dispatch(store, hk, hid);
-        if err.kind == wtype::ErrorKind.Host { failure.append(err.msg); }
-        err
+        wgoose::goose_dispatch(eng, store, host, hid)
     };
     if store.wasi_exited { return; }
-    if failure.len != 0 { msg.append(failure); return; }
+    if host.failure.len != 0 { msg.append(host.failure); return; }
     match out.kind {
         Returned => {},
         Error => {
@@ -161,18 +159,24 @@ fn main() {
         for i in end + 1..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
     }
     var msg: u8[>..] = [];
+    var host = wgoose::Host {};
+    read_stdin(host.input);
+    host.origin = clock_ns();
     let start = clock_ns();
     var phases = Phases { compiled: start, ready: start };
-    run_module(eng, store, raw, phases, msg);
+    run_module(eng, store, host, raw, phases, msg);
     let finish = clock_ns();
     var memory_flag: u8[>..] = [];
     if store.wasi_memory >= 0 && env("WTIME_GOOSE_MEMORY", memory_flag) {
-        var line: u8[>..] = [];
-        format(line, "wtime memory bytes: ", store.mems[store.wasi_memory].cur_pages * 65536, "\n");
-        if msg.len == 0 || store.wasi_exited { line.push('\n'); }
-        write_stderr(line);
+        format(host.stderr, "wtime memory bytes: ", store.mems[store.wasi_memory].cur_pages * 65536, "\n");
     }
-    if msg.len != 0 && !store.wasi_exited { msg.push('\n'); write_stderr(msg); }
+    if !store.wasi_exited { host.stderr.append(msg); }
+    if host.stderr.len != 0 {
+        var text: u8[>..] = [];
+        each_utf8(host.stderr) { cp => push_utf8(text, cp); };
+        text.push(10);
+        write_stderr(text);
+    }
     if timing >= 0 {
         var report: u8[>..] = [];
         format(report, "{\n  \"engine\": \"wtime\",\n  \"tier\": \"decoded\",\n  \"compile_instantiate_ns\": ",

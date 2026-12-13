@@ -158,7 +158,9 @@ def build_goose(goosew: str, src: str, flags: list[str]) -> None:
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
         for library in ("numbers", "process"):
-            run([goosew, f"src/aot/support/{library}.goose", "--library", "--target", "wasm-direct",
+            source = stage / f"{library}.goose"
+            shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
+            run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
         run([goosew, str(entry), *flags])
 

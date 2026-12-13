@@ -37,23 +37,6 @@ fn fail_wtime(e: wtype::Error) {
 // CLI numbers allow a leading decimal point, signed infinity and NaN.
 // WAT also accepts hex, digit separators and NaN payloads, which must
 // stay confined to the text-format reader.
-fn cli_float_bits(s: const u8[:], width: i64, bias: i64) -> u64, bool {
-    if s.len == 0 { return 0, false; }
-    let first: i64 = if s[0] == '+' || s[0] == '-' { 1 } else { 0 };
-    var normalized: u8[>..] = [];
-    for i in s.len {
-        let c = s[i];
-        if c == '_' || c == ':' || c == 'x' || c == 'X' { return 0, false; }
-        if i == first && c == '.' {
-            if i + 1 >= s.len || s[i + 1] < '0' || s[i + 1] > '9' { return 0, false; }
-            normalized.push('0');
-        }
-        normalized.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c });
-    }
-    if normalized[first..] == "infinity" { normalized.resize(first + 3, 0); }
-    return wconf::parse_wat_float(normalized, width, bias, true);
-}
-
 fn parse_cli_value(s: const u8[:]) -> wtype::Value, bool {
     var colon: i64 = -1;
     for i in s.len {
@@ -76,11 +59,11 @@ fn parse_cli_value(s: const u8[:]) -> wtype::Value, bool {
         return wtype::val_i64(v), true;
     }
     if kind == "f32" {
-        let v, ok = cli_float_bits(data, 23, 127);
+        let v, ok = wconf::parse_decimal_float(data, 23, 127);
         return wtype::val_f32_bits(v as! u32), ok;
     }
     if kind == "f64" {
-        let v, ok = cli_float_bits(data, 52, 1023);
+        let v, ok = wconf::parse_decimal_float(data, 52, 1023);
         return wtype::val_f64_bits(v), ok;
     }
     return wtype::Value {}, false;

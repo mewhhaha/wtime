@@ -50,6 +50,21 @@ jobs:
       - name: Exchange native profiles with the bootstrap compiler
         run: python3 -B scripts/check_aot_profiles.py --oracle "$HOME/.local/opt/prev-wtime/wtime-aot"
 
+      - name: Check out the Rust reference for host comparisons
+        uses: actions/checkout@v4
+        with:
+          ref: 2fe6f4850de0eab6749ca071e729f93364f92e9d
+          path: .cache/rust-oracle
+          persist-credentials: false
+
+      - name: Compare direct guest imports and CLI behavior against Rust v0.15.0
+        run: |
+          reference=.cache/rust-oracle/tools/wtime-goose
+          cargo build --locked --manifest-path "$reference/Cargo.toml"
+          oracle="$reference/target/debug/wtime-goose"
+          python3 -B scripts/check_goose_host.py --oracle "$oracle"
+          python3 -B scripts/check_goose_imports.py --oracle "$oracle"
+
       - name: Check release inputs, profiles and generated execution vectors
         run: |
           python3 -B -m unittest discover -s tools/checks/tests
