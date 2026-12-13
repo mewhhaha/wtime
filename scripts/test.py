@@ -877,6 +877,9 @@ def main() -> int:
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
         test_component_execution(tmp, goosew, bootstrap)
+        command = run([sys.executable, "-B", "scripts/check_component_commands.py",
+                       "--runner", str(build_dir / "wtime-run")])
+        print("  [P2] " + command.stdout.strip())
         resources = build_test(tmp, "resources", goosew, bootstrap)
         destructor = tmp / "destructor.wasm"
         run([str(build_dir / "wtime-conformance"), "encode",

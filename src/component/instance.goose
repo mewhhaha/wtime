@@ -278,6 +278,7 @@ fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const Compon
         return e;
     }
     inst.store_id = s.store_id;
+    inst.limits = limits;
     inst.resources.max_handles = limits.max_resource_handles;
     copy_linker(src, inst.bindings);
     for r in src.resources {

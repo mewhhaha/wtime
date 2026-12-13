@@ -110,7 +110,7 @@ fn exercise_resources(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentI
                 };
                 success(dropped);
             } else {
-                let argv: wcomp::ComponentVal[1] = [wcomp::ComponentVal { ty: state.own, bits: parent.table_id as u64 }];
+                let argv: wcomp::ComponentVal[1] = [wcomp::ComponentVal { ty: state.own, bits: parent.table_id as u64, .. }];
                 let e = wcomp::call_interface(eng, s, inst, "", "drop-via-guest", argv, result) { event, params, out =>
                     resources_host(state, inst.resources, event, params, out)
                 };
@@ -222,10 +222,10 @@ fn main() {
     let name = if test == "add" { "add" } else if test == "semver" { "compute" } else if test == "inc" { "inc" }
         else if test == "kind" { "call" } else { "op" };
     if test == "inc" || test == "chain" || test == "diamond" {
-        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: if test == "inc" { 41 } else { 25 } });
+        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: if test == "inc" { 41 } else { 25 }, .. });
     } else {
-        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: 19 });
-        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: 23 });
+        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: 19, .. });
+        argv.push(wcomp::ComponentVal { ty: wcomp::U32, bits: 23, .. });
     }
     if test == "semver" {
         let _, err = wcomp::get_func(inst, name, "demo:calc/out@0.3.0");

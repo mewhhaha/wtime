@@ -6,6 +6,7 @@ import types.types;
 import runtime.store;
 import runtime.exec;
 import component.linker;
+import component.indirect;
 import component.resource;
 import component.transfers;
 import component.error;
@@ -40,17 +41,30 @@ fn valid_char(bits: u64) -> bool {
     return bits <= 0x10ffff && (bits < 0xd800 || bits > 0xdfff);
 }
 
-fn lift_scalar(ty: i64, core: wtype::Value) -> ComponentVal, ComponentError {
+fn lift_scalar(l: const ComponentLinker&, ty: i64, core: wtype::Value) -> ComponentVal, ComponentError {
     if core.kind != core_type(ty).kind { return ComponentVal {}, canon_error("unexpected core result type"); }
     if ty == CHAR && !valid_char(core.lo) { return ComponentVal {}, canon_error("invalid Unicode scalar value"); }
-    return ComponentVal { ty: ty, bits: scalar_bits(ty, core.lo) }, ComponentError {};
+    let n = discriminants(l, ty);
+    if n > 0 && core.lo >= (n as u64) {
+        let tag = l.types[ty-128].tag;
+        let label = if tag == 0x6a { "result" } else if tag == 0x6b { "option" } else if tag == 0x6d { "enum" } else { "variant" };
+        var msg: u8[>..] = [];
+        format(msg, label, " discriminant ", core.lo, " out of bounds");
+        if tag == 0x6a || tag == 0x6b { msg.append(" (expected 0 or 1)"); }
+        return ComponentVal {}, canon_error(msg);
+    }
+    return ComponentVal { ty: ty, bits: scalar_bits(ty, core.lo), .. }, ComponentError {};
+}
+
+fn direct_value(l: const ComponentLinker&, ty: i64) -> bool {
+    if (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 { return true; }
+    return discriminants(l, ty) > 0 && abi_layout(l, ty).flat == 1;
 }
 
 fn direct_signature(l: const ComponentLinker&, sig: RuntimeType) -> bool {
-    if sig.end-sig.first > 16 || (sig.result != 0 && (sig.result < CHAR || sig.result > BOOL) && handle_kind(l, sig.result) == 0) { return false; }
+    if sig.end-sig.first > 16 || (sig.result != 0 && !direct_value(l, sig.result)) { return false; }
     for i in sig.first..sig.end {
-        let p = l.fields[i].ty;
-        if (p < CHAR || p > BOOL) && handle_kind(l, p) == 0 { return false; }
+        if !direct_value(l, l.fields[i].ty) { return false; }
     }
     return true;
 }
@@ -94,14 +108,26 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
     }
     let target = lookup(v, 1, it.index);
     let sig = l.types[l.funcs[target].signature-128];
-    if !direct_signature(l, sig) { return canon_error("canonical lowering requires indirect or aggregate values"); }
     var params: wtype::ValType[>..] = [];
     var results: wtype::ValType[>..] = [];
-    for i in sig.first..sig.end { params.push(core_type(l.fields[i].ty)); }
-    if sig.result != 0 { results.push(core_type(sig.result)); }
+    for i in sig.first..sig.end {
+        let p = l.fields[i].ty;
+        if byte_list(l, p) {
+            params.push(wtype::vt_i32());
+            params.push(wtype::vt_i32());
+        } else if direct_value(l, p) { params.push(core_type(p)); }
+        else { return canon_error("unsupported canonical parameter type"); }
+    }
+    if params.len > 16 { return canon_error("canonical lowering requires spilled arguments"); }
+    let indirect = abi_layout(l, sig.result).flat > 1;
+    if indirect { params.push(wtype::vt_i32()); }
+    else if sig.result != 0 {
+        if !direct_value(l, sig.result) { return canon_error("unsupported canonical result type"); }
+        results.push(core_type(sig.result));
+    }
     let addr, err = wrt::store_create_host_func(eng, s, wrt::HOST_COMPONENT, s.funcs.len as u32, params, results);
     if !wtype::err_is_ok(err) { return runtime_error(err); }
-    inst.adapters.push(Adapter { target: target, address: addr, options: opts, .. });
+    inst.adapters.push(Adapter { target: target, address: addr, inputs: params.len, indirect_result: indirect, options: opts, .. });
     push_index(v, CORE_FUNC, addr as i64);
     return ComponentError {};
 }
@@ -160,7 +186,7 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     if out.results_len != count { return canon_error("unexpected core result count"); }
     if count > 0 {
         raw[0] = s.last_results[out.results_start];
-        let val, err = lift_scalar(sig.result, raw[0]);
+        let val, err = lift_scalar(inst.bindings, sig.result, raw[0]);
         if err.kind != ComponentErrorKind.None { return err; }
         result = val;
         if handle_kind(inst.bindings, sig.result) != 0 {
@@ -220,52 +246,73 @@ recursive fn resource_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
 
 fn adapter_failure(inst: ComponentInstance&, e: ComponentError) -> wtype::Error {
     inst.error = e;
-    return wtype::err_new(wtype::ErrorKind.Host, e.message);
+    // Unwind through the normal guest trap path to capture the calling
+    // Wasm frames. Preserve the component error category for the embedding.
+    return wtype::err_trap(wtype::TrapCode.Other, e.message);
 }
 
 // Canonical lower adapters live in the core Store. Re-entering a different
 // lifted component must leave the outer guest's frame and operand stack intact.
 recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, kind: u32, addr: u32) -> wtype::Error {
     if kind != wrt::HOST_COMPONENT { return wtype::err_new(wtype::ErrorKind.Host, "unhandled host import"); }
-    var target: i64 = -1;
-    for adapter in inst.adapters {
+    var selected: i64 = -1;
+    for idx in inst.adapters.len {
+        let adapter = inst.adapters[idx];
         if adapter.address != addr { continue; }
         if adapter.op != 1 {
             let err = resource_builtin(eng, s, inst, adapter, H);
             if err.kind != ComponentErrorKind.None { return adapter_failure(inst, err); }
             return wtype::err_ok();
         }
-        target = adapter.target;
+        selected = idx;
         break;
     }
-    if target < 0 { return wtype::err_new(wtype::ErrorKind.Host, "foreign component adapter"); }
+    if selected < 0 { return wtype::err_new(wtype::ErrorKind.Host, "foreign component adapter"); }
+    let adapter = inst.adapters[selected];
+    let target = adapter.target;
     let sig = inst.bindings.types[inst.bindings.funcs[target].signature-128];
     let n = sig.end-sig.first;
     var args: ComponentVal[16];
-    let base = s.stack.len-n;
+    let base = s.stack.len-adapter.inputs;
     let mark = inst.transfers.len;
+    let start = inst.bytes.len;
+    var cursor = base;
     for i in n {
-        let arg, err = lift_scalar(inst.bindings.fields[sig.first+i].ty, s.stack[base+i]);
+        let ty = inst.bindings.fields[sig.first+i].ty;
+        var err = ComponentError {};
+        if byte_list(inst.bindings, ty) {
+            let bytes, lifted = lift_bytes(inst, s, adapter.options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
+            cursor += 2;
+            err = lifted;
+            args[i] = bytes;
+        } else {
+            let arg, lifted = lift_scalar(inst.bindings, ty, s.stack[cursor]);
+            cursor += 1;
+            err = lifted;
+            args[i] = arg;
+            if err.kind == ComponentErrorKind.None && handle_kind(inst.bindings, ty) != 0 {
+                let value, moved = pass_handle(inst, ty, arg.bits as! u32, false);
+                err = moved;
+                args[i].bits = value as u64;
+            }
+        }
         if err.kind != ComponentErrorKind.None {
             finish_transfers(inst, mark, true);
+            inst.bytes.resize(start, 0);
             return adapter_failure(inst, err);
         }
-        args[i] = arg;
-        if handle_kind(inst.bindings, arg.ty) != 0 {
-            let value, e = pass_handle(inst, arg.ty, arg.bits as! u32, false);
-            if e.kind != ComponentErrorKind.None {
-                finish_transfers(inst, mark, true);
-                return adapter_failure(inst, e);
-            }
-            args[i].bits = value as u64;
-        }
     }
+    let retptr: u64 = if adapter.indirect_result { s.stack[cursor].lo } else { 0 };
     s.stack.resize(base, wtype::Value {});
     var result = ComponentVal {};
     let e = invoke_component(eng, s, inst, target, args[..n], result, H);
     finish_transfers(inst, mark, false);
+    inst.bytes.resize(start, 0);
     if e.kind != ComponentErrorKind.None { return adapter_failure(inst, e); }
-    if handle_kind(inst.bindings, sig.result) != 0 {
+    if adapter.indirect_result {
+        let stored = store_empty_case(s, inst.bindings, adapter.options.memory, retptr, result);
+        if stored.kind != ComponentErrorKind.None { return adapter_failure(inst, stored); }
+    } else if handle_kind(inst.bindings, sig.result) != 0 {
         let value, moved = pass_handle(inst, sig.result, result.bits as! u32, true);
         if moved.kind != ComponentErrorKind.None { return adapter_failure(inst, moved); }
         finish_transfers(inst, mark, false);

@@ -7,8 +7,11 @@ import decode.module;
 import decode.decoder;
 import validate.validator;
 import runtime.store;
+import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
+import wasi.preview2;
+import component.error;
 import component.wit;
 import component.binary;
 
@@ -101,15 +104,29 @@ fn main() {
         write_stdout(out);
         exit(0);
     }
-    if cmd == "run" {
-        if argv.len < 3 { write_stderr("wtime-run: missing module path\n"); exit(1); }
+    if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
+    if cmd == "run" || (cmd.len > 0 && cmd[0] != '-') {
+        let path: i64 = if cmd == "run" { 2 } else { 1 };
+        if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
-        if !read_file(argv[2], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
+        if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
         var module_pool = wdec::Module {};
         var eng = wrt::Engine { pool: module_pool, .. };
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
         var store = wrt::Store {};
         wrt::store_init(store, eng);
+        if wcomp::is_component_binary(raw) {
+            let code, linked, err = wwasi::run_preview2(eng, store, raw);
+            if err.kind != wcomp::ComponentErrorKind.None {
+                var msg: u8[>..] = [];
+                format(msg, "wtime-run: ", if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
+                    ": ", wcomp::component_error_name(err.kind), ": ", err.message);
+                wrt::format_backtrace(eng, store, msg);
+                msg.push('\n');
+                write_stderr(msg);
+            }
+            exit(code);
+        }
         let hosts = wwasi::wasi_register_imports(eng, store);
         if !wtype::err_is_ok(hosts) {
             write_stderr("wtime-run: ");
@@ -117,8 +134,8 @@ fn main() {
             write_stderr("\n");
             exit(wtype::cli_exit_code(hosts.kind));
         }
-        wwasi::wasi_add_arg(store, argv[2]);
-        for i in 3..argv.len {
+        wwasi::wasi_add_arg(store, argv[path]);
+        for i in path+1..argv.len {
             if argv[i] != "--" { wwasi::wasi_add_arg(store, argv[i]); }
         }
         let mod_id, ec = wrt::engine_compile_single(eng, raw);

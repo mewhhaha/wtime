@@ -27,3 +27,17 @@ fn runtime_error(err: wtype::Error) -> ComponentError {
     if err.has_offset { e.offset = err.offset; }
     return e;
 }
+
+fn component_error_name(kind: ComponentErrorKind) -> const u8[:] {
+    match kind {
+        None => "None",
+        Decode => "Decode",
+        Validation => "Validation",
+        LimitExceeded => "LimitExceeded",
+        Link => "Link",
+        CanonicalAbi => "CanonicalAbi",
+        Resource => "Resource",
+        WitParse => "WitParse",
+        Runtime => "Runtime",
+    }
+}

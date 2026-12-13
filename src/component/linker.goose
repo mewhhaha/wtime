@@ -28,6 +28,14 @@ let STRING: i64 = 0x73;
 struct ComponentVal {
     ty: i64 = 0,
     bits: u64 = 0,
+    length: i64 = 0,
+}
+
+struct AbiLayout {
+    size: i64 = 0,
+    alignment: i64 = 1,
+    flat: i64 = 0,
+    payload: i64 = 0,
 }
 
 struct RuntimeType {
@@ -71,6 +79,8 @@ struct ResourceBinding {
 
 struct Adapter {
     op: u8 = 1,
+    inputs: i64 = 0,
+    indirect_result: bool = false,
     address: u32,
     target: i64,
     options: CanonOptions,
@@ -84,6 +94,7 @@ root struct ComponentLinker {
     members: Binding[>..] = [],
     groups: i64 = 0,
     types: RuntimeType[>..] = [],
+    layouts: AbiLayout[>..] = [],
     fields: TypeField[>..] = [],
     funcs: ComponentFunc[>..] = [],
     values: ComponentVal[>..] = [],
@@ -103,6 +114,8 @@ struct Transfer {
 
 root struct ComponentInstance {
     transfers: Transfer[>..] = [],
+    bytes: u8[>..] = [],
+    limits: ComponentLimits = ComponentLimits {},
     bindings: ComponentLinker&,
     resources: ResourceTable&,
     store_id: u64 = 0,
@@ -125,6 +138,7 @@ fn copy_linker(src: const ComponentLinker&, dst: ComponentLinker&) {
     dst.names.append(src.names);
     dst.members.append(src.members);
     dst.types.append(src.types);
+    dst.layouts.append(src.layouts);
     dst.fields.append(src.fields);
     dst.funcs.append(src.funcs);
     dst.values.append(src.values);
@@ -197,7 +211,9 @@ fn intern_type(l: ComponentLinker&, ty: RuntimeType) -> i64 {
             return 128+i;
         }
     }
+    let layout = compute_layout(l, ty);
     l.types.push(ty);
+    l.layouts.push(layout);
     return 127+l.types.len;
 }
 
@@ -249,4 +265,72 @@ fn linker_resource(l: ComponentLinker&, group: i64, name: const u8[:], id: u32,
 
 fn handle_type(l: ComponentLinker&, resource: u32, owned: bool) -> i64 {
     return intern_type(l, RuntimeType { tag: if owned { 0x69 } else { 0x68 }, resource: resource, .. });
+}
+
+fn align_to(n: i64, alignment: i64) -> i64 {
+    return (n+alignment-1) & (0-alignment);
+}
+
+fn abi_layout(l: const ComponentLinker&, ty: i64) -> AbiLayout {
+    if ty >= 128 && ty-128 < l.layouts.len { return l.layouts[ty-128]; }
+    if ty == 0 { return AbiLayout {}; }
+    if ty == STRING { return AbiLayout { size: 8, alignment: 4, flat: 2, .. }; }
+    let size: i64 = if ty >= U8 { 1 } else if ty >= U16 { 2 }
+        else if ty >= F64 && ty <= S64 { 8 } else { 4 };
+    return AbiLayout { size: size, alignment: size, flat: 1, .. };
+}
+
+fn discriminant_size(count: i64) -> i64 {
+    return if count <= 256 { 1 } else if count <= 65536 { 2 } else { 4 };
+}
+
+// Children are interned before their parents. Cache layouts once per
+// structural type so repeated references never expand a type tree.
+fn compute_layout(l: const ComponentLinker&, ty: RuntimeType) -> AbiLayout {
+    let count = ty.end-ty.first;
+    if ty.tag == 0x70 { return AbiLayout { size: 8, alignment: 4, flat: 2, .. }; }
+    if ty.tag == 0x6e {
+        let words = (count+31)/32;
+        let size: i64 = if count <= 8 { 1 } else if count <= 16 { 2 } else { words*4 };
+        return AbiLayout { size: size, alignment: if size < 4 { size } else { 4 }, flat: words, .. };
+    }
+    let variant = ty.tag == 0x71 || ty.tag == 0x6a || ty.tag == 0x6b || ty.tag == 0x6d;
+    if !variant && ty.tag != 0x72 && ty.tag != 0x6f {
+        return AbiLayout { size: 4, alignment: 4, flat: 1, .. };
+    }
+    var out = AbiLayout {};
+    for i in ty.first..ty.end {
+        let child = abi_layout(l, l.fields[i].ty);
+        if child.alignment > out.alignment { out.alignment = child.alignment; }
+        if variant {
+            if child.size > out.size { out.size = child.size; }
+            if child.flat > out.flat { out.flat = child.flat; }
+        } else {
+            if out.size <= 4294967295 { out.size = align_to(out.size, child.alignment)+child.size; }
+            if out.flat <= 4294967295 { out.flat += child.flat; }
+        }
+    }
+    if variant {
+        let tag = discriminant_size(count);
+        out.payload = align_to(tag, out.alignment);
+        if tag > out.alignment { out.alignment = tag; }
+        out.size += out.payload;
+        out.flat += 1;
+    }
+    out.size = align_to(out.size, out.alignment);
+    return out;
+}
+
+fn byte_list(l: const ComponentLinker&, ty: i64) -> bool {
+    if ty < 128 || ty-128 >= l.types.len { return false; }
+    let t = l.types[ty-128];
+    return t.tag == 0x70 && t.end-t.first == 1 && l.fields[t.first].ty == U8;
+}
+
+fn discriminants(l: const ComponentLinker&, ty: i64) -> i64 {
+    if ty < 128 || ty-128 >= l.types.len { return 0; }
+    let t = l.types[ty-128];
+    if t.tag == 0x6a || t.tag == 0x6b { return 2; }
+    if t.tag == 0x71 || t.tag == 0x6d { return t.end-t.first; }
+    return 0;
 }

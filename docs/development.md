@@ -227,7 +227,19 @@ The [linker](../src/component/linker.goose) stores host definitions and typed fu
 
 Use `call_interface` with an empty interface name for top-level functions. The caller supplies a callback for both instantiation and invocation. It receives the registered callback ID, any pending destructor, the arguments and an output slot. The [canonical adapters](../src/component/canonical.goose) cross core Store boundaries using reentrant guest calls, support scalar and resource arguments, and restore temporary loans on return. They also invoke guest or host destructors after removing the handle. The separate table helper `invoke_dtor` uses a core call without imports.
 
-The [execution tests](../src/test_instance.goose) run 17 scenarios using 15 binaries captured from Rust component tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. They consume existing composition output. Building compositions, aggregate or indirect canonical calls, async builtins and the Preview 2 and 3 hosts remain open.
+The [execution tests](../src/test_instance.goose) run 17 scenarios using 15 binaries captured from Rust component tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. They consume existing composition output. Building compositions, general aggregate and indirect calls, async builtins and Preview 3 remain open.
+
+`wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. Indirect results currently support cases with no payload.
+
+Run the [command comparison](../scripts/check_component_commands.py) against the reference CLI built from the same revision as the host capture.
+
+```sh
+python3 -B scripts/check_component_commands.py --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
+```
+
+Add `--capture` to regenerate the fixture from a fresh TLS host test run, or also pass `--records DIR` to reuse its recorded binaries. The comparison covers all 11 distinct valid commands smaller than 1,000 bytes containing `wasi:cli/run@0.2` and seven variations. Exact matches went from 0/11 to 11/11 for the original commands. Five variations match exactly. For unaligned and out-of-bounds pointers the exit status, output, error and guest function match. Rust prints native code offsets and Goose prints the interpreter instance. The comparison checks both trace formats and reports the differences. Add `--strict-traces` to make both differences fail the check.
+
+Six larger programs in the same capture remain outside these counts. Four first fail to link `wasi:io/poll@0.2.12`, one needs `wasi:cli/stdin@0.2.0` and one needs `wasi:clocks/monotonic-clock@0.2.0`. These first failures do not enumerate every missing import.
 
 ## Binding generator
 
