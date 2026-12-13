@@ -9,6 +9,8 @@ import wasi.socket_io;
 import wasi.filesystem;
 
 struct HttpServerConfig {
+    trusted_bundle: bool = false,
+    spectre: bool = false,
     enable_http2: bool = true,
     workers: u64 = 1,
     pooling_max_instances: u32 = 0,

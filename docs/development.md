@@ -493,7 +493,7 @@ python3 -B scripts/check_h2c.py --runner build/wtime-run --oracle "$RUST/tools/w
 
 The [independent client](../scripts/h2.mjs) sends four concurrent requests to `http-h2c.wasm` and three to `p3-h2c.wasm`, both from Rust’s `v070_integration.rs`. [The comparison](../scripts/check_h2c.py) also checks HTTP/1.1 on both ports, byte counts and responses to a disabled preface. A raw client checks SETTINGS, the connection window, a 100 response before sending DATA, two cancelled streams, 413 and 417 responses, and a graceful GOAWAY. A Preview 3 upload stays open while a second stream is cancelled after its first chunk and a third request completes. A separate pooled run uses `http-hash.wasm` to verify a 256 KiB upload, a trailer and a seven-byte response window. Both servers passed locally. The error cases use the default 16 MiB cap and an oversized declaration. The Rust embedding test uses a 32-byte cap.
 
-The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, outgoing HTTP/2 and TLS with ALPN. The CLI checks do not cover the precompiled component server.
+The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, outgoing HTTP/2 and TLS with ALPN. The [native bundle checks](#running-trusted-native-core-modules-on-linux-x64) cover a separate Preview 3 server.
 
 ### Precompiled artifact metadata on Linux x64
 
@@ -517,6 +517,11 @@ RUST_RUN="$RUST/tools/wtime-component-host/target/debug/wtime-run"
 "$RUST_RUN" compile tests/fixtures/precompiled/p1.wasm -o build/p1.cwasm
 build/wtime-run --allow-precompiled build/p1.cwasm
 # The fixture prints hello-cwasm-p1 and returns exit status 7.
+"$RUST_RUN" compile tests/fixtures/precompiled/p2.wasm -o build/p2.cwasm
+build/wtime-run --allow-precompiled build/p2.cwasm
+"$RUST_RUN" compile tests/fixtures/precompiled/p3.wasm -o build/p3.cwasm
+build/wtime-run serve --allow-precompiled --addr 127.0.0.1:8080 build/p3.cwasm
+# Stop the server before running the comparisons.
 python3 -B scripts/check_precompiled.py "$RUST" --bin-dir build
 ```
 
@@ -524,7 +529,13 @@ The [ELF reader](../src/aot/store_elf.goose) accepts the Store emitter's positio
 
 With `--bin-dir`, the comparison also loads pristine images produced locally by the Rust reference. It checks refusal and profile errors, the original Preview 1 command, both sides of 37 fuel thresholds, start functions, memory growth, callbacks, traps and import errors. The test compares stdout, stderr and exit status, including native entry frames. Edited artifacts from the metadata tests never enter this path.
 
-The first loader supports a single core instance with integer WASI imports and at most one private memory with 64 KiB pages. It mirrors up to 256 MiB into the Goose Store on WASI calls. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery and deeper native backtraces remain open. Component bundle execution and generating Store ABI 5 code with Goose are separate work.
+### Running trusted native component bundles
+
+The runner accepts component bundles from the Rust compiler at `2fe6f48`. It verifies the bundle fingerprint against that producer and the selected CPU and execution profile. This compatibility check cannot authenticate a file. Use the same trust precautions as for native core modules. The [native component linker](../src/component/native.goose) maps each core image and gives each instance its own context and stack. Calls from native code to component imports pass through the existing canonical ABI. HTTP workers create fresh instances per request and release their mappings on completion.
+
+The same comparison checks 25 Preview 2 command results, including the default, fuel and Spectre profiles, and serves the original Preview 3 handler with HTTP/2 disabled and enabled. A Node client runs three concurrent streams on a pooled server with two workers. The checks include HTTP/1.1, request echo, streamed output, a trailer, access logs and graceful shutdown.
+
+The loader supports integer function signatures and one private memory with 64 KiB pages, which other core instances in the component may import. It mirrors up to 256 MiB into the Goose Store on callbacks. Component instances have a combined 256 MiB limit on native frames and cannot use core start sections. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery, deeper native backtraces and generating Store ABI 5 code with Goose remain open.
 
 ## Binding generator
 

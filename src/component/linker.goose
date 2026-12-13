@@ -1,6 +1,7 @@
 namespace wcomp;
 
 import std;
+import aot.store_elf;
 import types.types;
 import component.error;
 import component.resource;
@@ -184,7 +185,34 @@ struct Transfer {
     resident: bool,
 }
 
+struct NativeModule {
+    start: i64,
+    base: i64,
+    length: i64,
+    elf: waot::StoreElf,
+}
+
+struct NativeExport {
+    index: i64,
+    module_id: i64,
+    func_index: u32,
+    offset: u64,
+    name: wtype::Span,
+    handle: u32,
+    trampoline: u64,
+    code: u64,
+    memory: i64,
+}
+
 root struct ComponentInstance {
+    native_modules: NativeModule[>..] = [],
+    native_funcs: NativeExport[>..] = [],
+    native_data: u8[>..] = [],
+    native_frames: u8[>..] = [],
+    native_busy: bool[>..] = [],
+    native_memory: i64 = 0,
+    native_stride: i64 = 0,
+    native_count: i64 = 0,
     declaring_scope: i64 = 0,
     backpressure: u32 = 0,
     objects: AsyncObject[>..] = [],

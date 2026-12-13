@@ -14,6 +14,8 @@ import component.linker;
 import component.resource;
 import component.error;
 import component.instance;
+import component.native;
+import wasi.store_component;
 import component.sections;
 import component.binary;
 import component.semver;
@@ -76,10 +78,14 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&,
     let linked = wcomp::instantiate_prepared(eng,store,plan,inst) { event, params, out =>
         host_call(ctx,store,inst,event,params,out)
     };
-    if linked.kind != wcomp::ComponentErrorKind.None { return wcomp::component_error(linked.kind,linked.message); }
+    if linked.kind != wcomp::ComponentErrorKind.None {
+        wcomp::release_native(inst);
+        return wcomp::component_error(linked.kind,linked.message);
+    }
     let called = invoke_http_message(eng,store,inst,ctx,req,response) { event, params, out =>
         host_call(ctx,store,inst,event,params,out)
     };
+    wcomp::release_native(inst);
     return wcomp::component_error(called.kind,called.message);
 }
 
@@ -799,7 +805,7 @@ fn http_listen_with_metrics<H>(address: const u8[:], path: const u8[:], raw: con
 fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], path: const u8[:],
     raw: const u8[:], config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, observe: bool) -> i32 {
     var msg: u8[>..] = [];
-    if bind && !wcomp::is_component_binary(raw) {
+    if bind && !options.trusted_bundle && !wcomp::is_component_binary(raw) {
         format(msg,"wtime-run: `",path,"` is not a WebAssembly Component Model binary\n");
         write_stderr(msg);
         return 1;
@@ -810,7 +816,15 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
     var component = wcomp::Component {};
     var host = wcomp::ComponentLinker {};
     var plan = wcomp::ComponentPre { component: component, host: host, .. };
-    let compiled = wcomp::compile_component(eng,raw,plan);
+    var compiled = wcomp::ComponentError {};
+    if options.trusted_bundle {
+        var error: u8[>..] = [];
+        if !load_trusted_component(eng,raw,options.limits,options.spectre,plan,error) {
+            format(msg,"wtime-run: failed to deserialize precompiled component \x60",path,"\x60: ",error,"\n");
+            write_stderr(msg);
+            return 1;
+        }
+    } else { compiled = wcomp::compile_component(eng,raw,plan); }
     if compiled.kind != wcomp::ComponentErrorKind.None {
         if bind { format(msg,"wtime-run: failed to compile `",path,"`: "); }
         else { msg.append("wtime-run: HTTP server failed: "); }

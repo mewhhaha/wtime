@@ -220,6 +220,8 @@ fn main() {
             exit(1);
         }
         if serve {
+            options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
+            options.spectre = spectre;
             if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
             options.shutdown_fd = wwasi::native_shutdown_fd();
             if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
@@ -237,11 +239,17 @@ fn main() {
         var arg = path+1;
         if arg < argv.len && argv[arg] == "--" { arg += 1; }
         for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
-        if wcomp::is_component_binary(raw) {
-            let code, linked, err = wwasi::run_preview2_with_context(eng, store, raw, ctx, options.limits);
+        let bundle = trusted && kind == waot::PrecompiledKind.Component;
+        if bundle || wcomp::is_component_binary(raw) {
+            let code, linked, err = wwasi::run_component_command(eng,store,raw,ctx,options.limits,bundle,spectre);
             wwasi::close_files(ctx);
             if err.kind != wcomp::ComponentErrorKind.None {
                 var msg: u8[>..] = [];
+                if bundle && err.kind == wcomp::ComponentErrorKind.Decode {
+                    format(msg,"wtime-run: failed to deserialize precompiled component \x60",argv[path],"\x60: ",err.message,"\n");
+                    write_stderr(msg);
+                    exit(code);
+                }
                 format(msg, "wtime-run: ", if linked && ctx.preview3 { "WASI Preview 3 execution failed" } else if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
                     ": ");
                 if err.kind != wcomp::ComponentErrorKind.Runtime { format(msg,wcomp::component_error_name(err.kind),": "); }
@@ -312,10 +320,6 @@ fn check_trust(path: const u8[:], kind: waot::PrecompiledKind, serve: bool, trus
         write_stderr(msg);
         exit(1);
     }
-    if !core {
-        write_stderr("wtime-run: native component execution is unavailable\n");
-        exit(1);
-    }
 }
 
 fn command_error(eng: const wrt::Engine&, store: const wrt::Store&, label: const u8[:], err: wtype::Error) {
@@ -369,5 +373,5 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }

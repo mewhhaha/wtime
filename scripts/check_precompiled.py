@@ -201,6 +201,64 @@ def compare_cli(tmp, rust, runner, conf):
     print(f"{comparisons} CLI comparisons passed in total, including growth, start, callbacks, traps and linking")
 
 
+def compare_components(tmp, rust, runner):
+    import socket
+    from check_http import server_process, shutdown_log
+
+    image = tmp / "component.cwasm"
+
+    def compile_image(name, *flags):
+        image.unlink(missing_ok=True)
+        subprocess.run([rust, "compile", *flags, INPUTS / f"{name}.wasm", "-o", image],
+                       check=True, timeout=30)
+
+    def call(exe, flags):
+        result = subprocess.run([exe, "--allow-precompiled", *flags, image],
+                                capture_output=True, timeout=15)
+        return result.returncode, result.stdout, result.stderr
+
+    count = 0
+    for option in ("", "--spectre", "--fuel"):
+        compile_image("p2", *([option] if option else []))
+        cases = [(), ("--spectre",), ("--fuel", "100000")]
+        if option == "--fuel":
+            cases.extend([("--fuel", str(n)) for n in range(16)])
+        for flags in cases:
+            oracle = call(rust, flags)
+            actual = call(runner, flags)
+            if (flags[0] if flags else "") == option and (option != "--fuel" or flags[1] == "100000"):
+                assert oracle == (0, b"hello-cwasm-p2\n", b""), oracle
+            assert actual == oracle, (option, flags, oracle, actual)
+            count += 1
+    print(f"{count} native Preview 2 CLI results matched, including profiles and fuel boundaries")
+
+    compile_image("p3")
+    for h2 in (False, True):
+        for exe in (rust, runner):
+            flags = ("--allow-precompiled",)
+            if h2:
+                flags += ("--pooling", "--pooling-max-instances", "16", "--workers", "2",
+                          "--shutdown-timeout-ms", "3000", "--access-log")
+            with server_process(exe, image, flags=flags, http2=h2) as (addr, proc):
+                with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
+                    conn.sendall(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    data = stream.read()
+                    assert data.startswith(b"HTTP/1.1 200 OK\r\n") and data.endswith(b"hello-p3"), (exe, data)
+                if h2:
+                    subprocess.run(["node", Path(__file__).with_name("h2.mjs"), f"http://127.0.0.1:{addr[1]}", "3"],
+                                   check=True, timeout=20)
+                proc.terminate()
+                log = shutdown_log(proc)
+                if h2:
+                    assert len(log) == 4, log
+                    for event in (b"HTTP/1.1 method=GET path=/hello status=200", b"HTTP/2 method=GET path=/hello status=200",
+                                  b"HTTP/2 method=GET path=/stream status=200", b"HTTP/2 method=POST path=/echo status=201"):
+                        assert any(event in line for line in log), log
+                else:
+                    assert not log, log
+    print("Native Preview 3 serving matched for HTTP/1.1, pooled multiplexed HTTP/2, trailers, access logs and shutdown")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_checkout", type=Path)
@@ -214,3 +272,4 @@ if __name__ == "__main__":
         check(tmp, debug, build_test(tmp, "serialized", args.goosew, args.wtime_aot))
         if args.bin_dir:
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
+            compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")

@@ -1,6 +1,9 @@
 namespace wwasi;
 
 import os;
+import std;
+import wasi.store_component;
+import component.native;
 import runtime.exec;
 import runtime.budget;
 import runtime.store;
@@ -52,12 +55,26 @@ fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, boo
 }
 
 fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&, limits: wrt::ExecutionLimits = wrt::ExecutionLimits {}) -> i32, bool, wcomp::ComponentError {
+    return run_component_command(eng,s,raw,ctx,limits,false,false);
+}
+
+fn run_component_command(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&, limits: wrt::ExecutionLimits,
+    trusted: bool, spectre: bool) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var l = wcomp::ComponentLinker {};
     var c = wcomp::Component {};
     let policy = wcomp::ComponentLimits {};
-    let decoded = wcomp::read_component(raw, c, policy);
-    if decoded.kind != wcomp::ComponentErrorKind.None { return 1, false, decoded; }
+    var host = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: c, host: host, .. };
+    if trusted {
+        var msg: u8[>..] = [];
+        if !load_trusted_component(eng,raw,limits,spectre,plan,msg) {
+            return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Decode,msg);
+        }
+    } else {
+        let decoded = wcomp::compile_component(eng,raw,plan,policy);
+        if decoded.kind != wcomp::ComponentErrorKind.None { return 1,false,decoded; }
+    }
     ctx.preview3 = uses_preview3(c);
     let registered = if ctx.preview3 { add_preview3(l, ctx) } else { add_preview2(l, ctx) };
     if registered.kind != wcomp::ComponentErrorKind.None { return 1, false, registered; }
@@ -67,9 +84,19 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
     wrt::set_execution_limits(s,limits);
     ctx.epoch_deadline = s.epoch_deadline;
     ctx.epoch_expired = false;
-    let linked = wcomp::instantiate_decoded(eng, s, l, c, inst, policy) { event, params, out =>
-        host_call(ctx, s, inst, event, params, out)
+    let status, linked, result = execute_component_command(eng,s,ctx,l,inst,plan) { event, params, out =>
+        host_call(ctx,s,inst,event,params,out)
     };
+    if trusted { wcomp::release_native(inst); }
+    return status,linked,result;
+}
+
+fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, l: wcomp::ComponentLinker&,
+    inst: wcomp::ComponentInstance&, plan: wcomp::ComponentPre&) -> i32, bool, wcomp::ComponentError {
+    var linked = wcomp::prelink_component(eng,l,plan);
+    if linked.kind == wcomp::ComponentErrorKind.None {
+        linked = wcomp::instantiate_prepared(eng,s,plan,inst,H);
+    }
     if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
     let argv: wcomp::ComponentVal[0] = [];
     var result = wcomp::ComponentVal {};
@@ -83,15 +110,13 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
             interface = "";
         }
     }
-    let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result) { event, params, out =>
-        host_call(ctx, s, inst, event, params, out)
-    };
+    let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result,H);
     close_sockets(ctx);
     if ctx.exited { return ctx.code, true, wcomp::ComponentError {}; }
     if err.kind != wcomp::ComponentErrorKind.None { return 1, true, wcomp::component_error(err.kind, err.message); }
     if result.ty == 0 { return 0, true, wcomp::ComponentError {}; }
     if ctx.preview3 {
-        if result.ty >= 128 && bindings.types[result.ty-128].tag == 0x6a { return result.bits as i32, true, wcomp::ComponentError {}; }
+        if result.ty >= 128 && inst.bindings.types[result.ty-128].tag == 0x6a { return result.bits as i32, true, wcomp::ComponentError {}; }
         return 1, true, wcomp::canon_error("unexpected return value from wasi:cli/run@0.3.0::run");
     }
     if result.ty == ctx.unit_result { return result.bits as i32, true, wcomp::ComponentError {}; }

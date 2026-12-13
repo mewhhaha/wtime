@@ -7,6 +7,7 @@ import runtime.store;
 import decode.reader;
 import runtime.exec;
 import component.linker;
+import component.native;
 import component.indirect;
 import component.channels;
 import component.waitables;
@@ -1053,6 +1054,9 @@ recursive fn lower_list<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
 // Canonical lower adapters live in the core Store. Re-entering a different
 // lifted component must leave the outer guest's frame and operand stack intact.
 recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, kind: u32, addr: u32) -> wtype::Error {
+    if kind == HOST_NATIVE {
+        return native_export(s,inst,addr) { k,id => dispatch_component(eng,s,inst,k,id,H) };
+    }
     if kind == wrt::HOST_INTERRUPT {
         let empty: ComponentVal[0] = [];
         var ignored = ComponentVal {};
