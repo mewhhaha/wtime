@@ -133,7 +133,6 @@ pub use cfg::{
     rebuild_cfg_and_prune_into,
 };
 pub use gvn::Stage2Scratch;
-pub(in crate::x64) use gvn::{PureExpressions, memory64_displacement};
 pub use inline::{
     CROSS_MODULE_INLINE_MAX_INSTS, InlineMode, InlineTrack, PreInlineSummary,
     append_post_stage2_direct_callees, assign_pgo_v2_edges, collect_pre_inline_callees,
@@ -157,16 +156,16 @@ pub use interprocedural::{
     run_stack_and_trap_elision_from_summaries, try_call_graph_sccs_from_edges,
     try_call_graph_sccs_from_pair_lookup, try_call_graph_sccs_from_u32_lookup,
     try_compute_context_switching_flags_from_lookup, try_compute_fn_elide_input,
-    try_compute_fn_own_effects, try_compute_module_effects_from_lookup,
-    try_compute_module_effects_from_summaries, try_compute_module_effects_subset_from_lookup,
-    try_extract_ctx_switch_info, try_run_stack_and_trap_elision_from_lookup,
-    try_run_stack_and_trap_elision_from_summaries,
+    try_compute_fn_own_effects, try_compute_fn_own_effects_and_ctx,
+    try_compute_module_effects_from_lookup, try_compute_module_effects_from_summaries,
+    try_compute_module_effects_subset_from_lookup, try_extract_ctx_switch_info,
+    try_run_stack_and_trap_elision_from_lookup, try_run_stack_and_trap_elision_from_summaries,
 };
 pub use loop_scalar::run_licm;
 #[cfg(test)]
 pub(crate) use loop_scalar::schedule_loop_block_list as schedule_loop_block_list_for_test;
 pub(super) use slp::schedule_paired_roots;
-pub(super) use stage2::optimize_short_run;
+pub(super) use stage2::optimize_store_body;
 #[cfg(test)]
 pub use stage2::{optimize_func_stage2, optimize_func_stage2_with_scratch};
 pub use stage2::{

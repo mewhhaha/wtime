@@ -130,25 +130,34 @@ pub(in crate::x64::opt) fn if_convert_two_ptr_merge_loops(ir: &mut IrFunc, dom: 
         )
     };
 
-    let n_vals = ir.val_tys.len();
-    let mut def_op: Vec<Option<Op>> = vec![None; n_vals];
-    let mut def_block: Vec<u32> = vec![u32::MAX; n_vals];
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        for &p in &bb.params {
-            def_block[p.0 as usize] = bi as u32;
-        }
-        for ins in &bb.insts {
-            if let Some(r) = ins.res {
-                def_op[r.0 as usize] = Some(ins.op);
-                def_block[r.0 as usize] = bi as u32;
-            }
-            if let Op::Call { rets, .. } | Op::CallIndirect { rets, .. } = ins.op {
-                for &rv in ir.pool_slice(rets) {
-                    def_block[rv.0 as usize] = bi as u32;
-                }
-            }
-        }
+    // Pre-check whether any loop header even has the structural shape (`params >= 3`,
+    // `insts <= 16`, integer `CmpBranch` with empty arm args) before scanning all blocks/vals.
+    let has_cand_hdr = (1..orig_blocks).any(|bi| {
+        let bb = &ir.blocks[bi];
+        bb.is_loop_header
+            && bb.params.len() >= 3
+            && bb.insts.len() <= 16
+            && matches!(
+                bb.term,
+                Term::CmpBranch {
+                    kind: CmpBranchKind::I32(_)
+                        | CmpBranchKind::I32Imm(..)
+                        | CmpBranchKind::I64(_)
+                        | CmpBranchKind::I64Imm(..),
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } if then_bb != else_bb && then_args.len == 0 && else_args.len == 0
+            )
+    });
+    if !has_cand_hdr {
+        return false;
     }
+
+    // Lazily populate `def_op` and `def_block` only if a loop header passes both arm checks.
+    let mut def_tables: Option<(Vec<Option<Op>>, Vec<u32>)> = None;
 
     // Exact incoming edge counts per block.
     let mut edge_in = vec![0u32; orig_blocks];
@@ -429,7 +438,32 @@ pub(in crate::x64::opt) fn if_convert_two_ptr_merge_loops(ir: &mut IrFunc, dom: 
             || arm_t.store_checked != arm_e.store_checked
             || !ir.val_tys[arm_t.store_val.0 as usize].is_gp()
             || ir.val_tys[arm_t.store_val.0 as usize] != ir.val_tys[arm_e.store_val.0 as usize]
-            || def_block[arm_t.store_addr.0 as usize] == arm_t.store_bb
+        {
+            continue;
+        }
+        let (def_op, def_block) = def_tables.get_or_insert_with(|| {
+            let n_vals = ir.val_tys.len();
+            let mut d_op: Vec<Option<Op>> = vec![None; n_vals];
+            let mut d_blk: Vec<u32> = vec![u32::MAX; n_vals];
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                for &p in &bb.params {
+                    d_blk[p.0 as usize] = bi as u32;
+                }
+                for ins in &bb.insts {
+                    if let Some(r) = ins.res {
+                        d_op[r.0 as usize] = Some(ins.op);
+                        d_blk[r.0 as usize] = bi as u32;
+                    }
+                    if let Op::Call { rets, .. } | Op::CallIndirect { rets, .. } = ins.op {
+                        for &rv in ir.pool_slice(rets) {
+                            d_blk[rv.0 as usize] = bi as u32;
+                        }
+                    }
+                }
+            }
+            (d_op, d_blk)
+        });
+        if def_block[arm_t.store_addr.0 as usize] == arm_t.store_bb
             || def_block[arm_t.store_addr.0 as usize] == arm_e.store_bb
         {
             continue;
@@ -628,7 +662,7 @@ pub(in crate::x64::opt) fn if_convert_two_ptr_merge_loops(ir: &mut IrFunc, dom: 
         let Some((_pk_pos, pk, pi_init, lim_i, pj_init, lim_j)) = merge_k_match else {
             continue;
         };
-        let Some(u_bound) = static_u32_upper_bound(lim_j, &def_op) else {
+        let Some(u_bound) = static_u32_upper_bound(lim_j, def_op) else {
             continue;
         };
         if u_bound < 2 {

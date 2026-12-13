@@ -119,19 +119,23 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     asm.suppress_loop_alignment = optimize_for_size;
     asm.use_vex = isa.has_avx2;
     asm.guard_legacy_sse_vzeroupper = isa.has_avx2
-        && ir.blocks.iter().any(|bb| {
-            bb.insts
-                .windows(2)
-                .any(|pair| paired_root_inputs(pair[0], pair[1]).is_some())
-                || bb.insts.iter().any(|ins| {
-                    matches!(
-                        ins.op,
-                        Op::SlpWideChain { .. }
-                            | Op::SimdOuterLoop { .. }
-                            | Op::F64x4BinMem { .. }
-                            | Op::Avx2ByteMask32 { .. }
-                    )
-                })
+        && alloc.block_order.iter().any(|&bid| {
+            let insts = &ir.blocks[bid as usize].insts;
+            let mut prev = None;
+            for &ins in insts {
+                if matches!(
+                    ins.op,
+                    Op::SlpWideChain { .. }
+                        | Op::SimdOuterLoop { .. }
+                        | Op::F64x4BinMem { .. }
+                        | Op::Avx2ByteMask32 { .. }
+                ) || prev.is_some_and(|p| paired_root_inputs(p, ins).is_some())
+                {
+                    return true;
+                }
+                prev = Some(ins);
+            }
+            false
         });
     let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
 
@@ -139,10 +143,19 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     let mut frame_size = alloc.frame_size;
     let mut hoisted_callee_int_reg: Option<Gp> = None;
     let mut loop_constants = None;
-    let has_polled_loop_hdr = layout.is_store
-        && ir.blocks.iter().enumerate().any(|(bi, bb)| {
-            bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bi as u32, &mut loop_constants)
-        });
+    let mut elided_loop_hdrs: Vec<u32> = Vec::new();
+    let mut has_polled_loop_hdr = false;
+    if layout.is_store {
+        for &bid in &alloc.block_order {
+            if ir.blocks[bid as usize].is_loop_header {
+                if is_small_bounded_leaf_loop(ir, bid, &mut loop_constants) {
+                    elided_loop_hdrs.push(bid);
+                } else {
+                    has_polled_loop_hdr = true;
+                }
+            }
+        }
+    }
     let has_clobbering_call_or_helper = has_polled_loop_hdr && fn_has_clobbering_call_or_helper(ir);
     if has_polled_loop_hdr && ir.needs_stack_check {
         // Prefer the zero-push caller-saved fast path (`R9`/`R8`) when the function has no
@@ -542,25 +555,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         Ok(())
     };
 
-    // Count SSA uses once so adjacent single-use checked scalar loads can fold directly into
-    // x86-64 memory-source ALU/FP/Cmp instructions (skipped under `--spectre-mitigations`).
-    let mut use_cnt = if !layout.spectre_mitigations {
-        let mut counts = vec![0u32; ir.val_tys.len()];
-        for &bid in &alloc.block_order {
-            let bb = &ir.blocks[bid as usize];
-            for inst in &bb.insts {
-                inst.op.for_each_use(&ir.val_pool, |v| {
-                    counts[v.0 as usize] = counts[v.0 as usize].saturating_add(1);
-                });
-            }
-            bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                counts[v.0 as usize] = counts[v.0 as usize].saturating_add(1);
-            });
-        }
-        counts
-    } else {
-        Vec::new()
-    };
+    // Single-use SSA bitmap was precomputed by `regalloc` over `alloc.block_order`
+    // (skipped under `--spectre-mitigations` so loads never fold into ALU/Cmp operands).
+    let allow_single_use_fold = !layout.spectre_mitigations;
 
     let hoisted_int_reg = hoisted_callee_int_reg.or_else(|| {
         if has_polled_loop_hdr && alloc.safepoints.is_empty() && !has_clobbering_call_or_helper {
@@ -743,10 +740,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             l.asm.mark_align16(l.bb_labels[bid as usize]);
         }
         l.asm.bind(l.bb_labels[bid as usize]);
-        if layout.is_store
-            && bb.is_loop_header
-            && !is_small_bounded_leaf_loop(ir, bid, &mut loop_constants)
-        {
+        if layout.is_store && bb.is_loop_header && !elided_loop_hdrs.contains(&bid) {
             let trap_int = l.trap_interrupt_lbl();
             if let Some(reg) = hoisted_int_reg {
                 l.asm.cmp_mi8(false, Mem::base(reg), 0);
@@ -824,10 +818,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                     continue;
                 }
             }
-            if !use_cnt.is_empty()
+            if allow_single_use_fold
                 && ii + 1 == bb.insts.len()
                 && let Some(ev) = inst.res
-                && use_cnt[ev.0 as usize] == 1
+                && alloc.is_single_use(ev)
                 && let Term::BranchIf {
                     cond,
                     then_bb,
@@ -864,9 +858,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                     break;
                 }
             }
-            if !use_cnt.is_empty()
+            if allow_single_use_fold
                 && let Some(lv) = inst.res
-                && use_cnt[lv.0 as usize] == 1
+                && alloc.is_single_use(lv)
                 && let Some((lty, ag, mem)) = l.foldable_mem_load(inst.op)
             {
                 if ii + 1 < bb.insts.len() {
@@ -985,7 +979,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         }
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
-    let _ = &mut use_cnt;
+    let _ = &elided_loop_hdrs;
     if outline.is_some() {
         l.asm.end_outline_frame();
     }

@@ -3,9 +3,8 @@
 use wtime_aot_host::{Config, Engine, Linker, Module, OptLevel, Store, Trap};
 
 #[test]
-fn fast_compile_validates_all_bodies_and_respects_disabled_features() {
+fn speed_validates_all_bodies_and_respects_disabled_features() {
     let mut config = Config::new();
-    config.opt_level(OptLevel::FastCompile);
     let engine = Engine::new(&config).unwrap();
     // Even the unexported function must be checked.
     let bad =
@@ -18,7 +17,7 @@ fn fast_compile_validates_all_bodies_and_respects_disabled_features() {
 }
 
 #[test]
-fn fast_compile_keeps_memory64_addresses_and_instance_state() {
+fn speed_keeps_memory64_addresses_and_instance_state() {
     let wasm = wat::parse_str(
         r#"(module
         (import "env" "inc" (func $inc (param i32) (result i32)))
@@ -33,9 +32,7 @@ fn fast_compile_keeps_memory64_addresses_and_instance_state() {
           i32.load))"#,
     )
     .unwrap();
-    let mut config = Config::new();
-    config.opt_level(OptLevel::FastCompile);
-    let engine = Engine::new(&config).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
     let module = Module::new(&engine, wasm).unwrap();
     let mut linker = Linker::new(&engine);
     linker
@@ -57,7 +54,7 @@ fn fast_compile_keeps_memory64_addresses_and_instance_state() {
 }
 
 #[test]
-fn fast_compile_preserves_checks_on_sibling_paths_and_wider_accesses() {
+fn speed_preserves_checks_on_sibling_paths_and_wider_accesses() {
     for ty in ["i32", "i64"] {
         let wasm = wat::parse_str(format!(
             r#"(module
@@ -77,9 +74,7 @@ fn fast_compile_preserves_checks_on_sibling_paths_and_wider_accesses() {
             }
         ))
         .unwrap();
-        let mut config = Config::new();
-        config.opt_level(OptLevel::FastCompile);
-        let engine = Engine::new(&config).unwrap();
+        let engine = Engine::new(&Config::new()).unwrap();
         let module = Module::new(&engine, wasm).unwrap();
         let mut store = Store::new(&engine, ());
         let instance = Linker::new(&engine)
@@ -97,7 +92,7 @@ fn fast_compile_preserves_checks_on_sibling_paths_and_wider_accesses() {
 }
 
 #[test]
-fn fast_compile_nested_loops_keep_helper_traps_and_store_effects() {
+fn speed_nested_loops_keep_helper_traps_and_store_effects() {
     // The exported wrapper reaches the kernel through a direct call. A
     // trapping load in the inner loop must leave all prior stores visible.
     let wasm = wat::parse_str(
@@ -123,9 +118,7 @@ fn fast_compile_nested_loops_keep_helper_traps_and_store_effects() {
         (func (export "count") (result i32) (i32.load (i64.const 0))))"#,
     )
     .unwrap();
-    let mut config = Config::new();
-    config.opt_level(OptLevel::FastCompile);
-    let engine = Engine::new(&config).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
     let module = Module::new(&engine, wasm).unwrap();
     let mut store = Store::new(&engine, ());
     let instance = Linker::new(&engine)
@@ -166,9 +159,9 @@ fn repeated_addresses_respect_control_flow_and_wrapping() {
           (i32.load (i64.add (local.get $base) (i64.const 8)))))"#,
     )
     .unwrap();
-    for level in [OptLevel::FastCompile, OptLevel::Speed] {
+    for cached in [false, true] {
         let mut config = Config::new();
-        config.opt_level(level);
+        config.enable_resident_incremental_cache(cached);
         let engine = Engine::new(&config).unwrap();
         let module = Module::new(&engine, &wasm).unwrap();
         let mut store = Store::new(&engine, ());
@@ -202,7 +195,7 @@ fn repeated_addresses_respect_control_flow_and_wrapping() {
 }
 
 #[test]
-fn fast_compile_table_loop_observes_memory_growth_after_a_local_call() {
+fn speed_table_loop_observes_memory_growth_after_a_local_call() {
     // The local callee cannot switch instances, but it can change the
     // memory base and length used by the next iteration.
     let wasm = wat::parse_str(
@@ -222,7 +215,7 @@ fn fast_compile_table_loop_observes_memory_growth_after_a_local_call() {
           (call_indirect (type $sig) (i32.const 0))))"#,
     )
     .unwrap();
-    let engine = Engine::new(Config::new().opt_level(OptLevel::FastCompile)).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
     let module = Module::new(&engine, wasm).unwrap();
     let mut store = Store::new(&engine, ());
     let instance = Linker::new(&engine)
@@ -232,4 +225,114 @@ fn fast_compile_table_loop_observes_memory_growth_after_a_local_call() {
         .get_typed_func::<(), i32>(&mut store, "run")
         .unwrap();
     assert_eq!(run.call(&mut store, ()).unwrap(), 1);
+}
+
+#[test]
+fn rotated_loops_share_the_updated_exit_value_in_either_order() {
+    use wtime_aot::x64::{X64CompileOptions, compile_wasm_to_x64_baseline, module::X64Target};
+
+    // The second loop tests a value produced by the first. Rotation starts
+    // with the smaller loop. An extra branch reverses their processing order.
+    for extra in [
+        "",
+        "(if (i32.and (local.get $n) (i32.const 1)) (then (global.set $out (local.get $n))))",
+    ] {
+        let wasm = wat::parse_str(format!(
+            r#"(module (global $out (mut i32) (i32.const 0))
+            (func (export "run") (param $n i32) (result i32) (local $end i32) (local $i i32)
+              (block $done (loop $first
+                (br_if $done (i32.eqz (local.get $n)))
+                {extra}
+                (local.set $end (i32.add (local.get $end) (i32.const 2)))
+                (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                (br $first)))
+              (if (i32.eqz (local.get $end)) (then (return (i32.const 0))))
+              (block $exit (loop $second
+                (br_if $exit (i32.ge_u (local.get $i) (local.get $end)))
+                (global.set $out (local.get $i))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $second)))
+              (local.get $i)))"#
+        ))
+        .unwrap();
+        compile_wasm_to_x64_baseline(
+            &wasm,
+            &X64CompileOptions {
+                target: X64Target::StoreCdylib,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for cached in [false, true] {
+            let mut config = Config::new();
+            config.enable_resident_incremental_cache(cached);
+            let engine = Engine::new(&config).unwrap();
+            let module = Module::new(&engine, &wasm).unwrap();
+            let mut store = Store::new(&engine, ());
+            let instance = Linker::new(&engine)
+                .instantiate(&mut store, &module)
+                .unwrap();
+            let run = instance
+                .get_typed_func::<i32, i32>(&mut store, "run")
+                .unwrap();
+            for n in [0, 1, 23] {
+                assert_eq!(run.call(&mut store, n).unwrap(), n * 2);
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn old_levels_use_speed_for_both_config_apis() {
+    let wasm =
+        wat::parse_str("(module (func (export \"run\") (result i32) i32.const 42))").unwrap();
+    let default = Engine::new(&Config::new()).unwrap();
+    assert_eq!(default.get_opt_level(), Some(OptLevel::Speed));
+    let image = default.precompile_module(&wasm).unwrap();
+    for level in [OptLevel::ShortRun, OptLevel::FastCompile] {
+        for set in [Config::opt_level, Config::cranelift_opt_level] {
+            let engine = Engine::new(set(&mut Config::new(), level)).unwrap();
+            assert_eq!(engine.get_opt_level(), Some(OptLevel::Speed));
+            assert_eq!(engine.precompile_module(&wasm).unwrap(), image);
+        }
+    }
+}
+
+#[test]
+fn speed_with_fuel_memory64_preserves_loop_values_and_traps() {
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory i64 1 1)
+            (func (export "sum") (param $n i64) (result i64)
+              (local $sum i64)
+              (loop $again
+                (i64.store (local.get $n) (local.get $n))
+                (local.set $sum (i64.add (local.get $sum) (i64.load (local.get $n))))
+                (local.set $n (i64.sub (local.get $n) (i64.const 1)))
+                (br_if $again (i64.gt_s (local.get $n) (i64.const 0))))
+              local.get $sum))"#,
+    )
+    .unwrap();
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(&engine, wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(10_000).unwrap();
+    let instance = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .unwrap();
+    let sum = instance
+        .get_typed_func::<i64, i64>(&mut store, "sum")
+        .unwrap();
+    assert_eq!(sum.call(&mut store, 100).unwrap(), 5050);
+    // An eight-byte store at 65529 crosses the end of the only page.
+    let err = sum.call(&mut store, 65529).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+
+    store.set_fuel(50).unwrap();
+    let err = sum.call(&mut store, 10_000).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
 }

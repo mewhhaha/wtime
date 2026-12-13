@@ -122,11 +122,11 @@ fn tail_argument_area_can_grow_on_each_trip_through_a_cycle() {
 fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
     let engine = default_engine();
     #[cfg(target_arch = "x86_64")]
-    let fast = Engine::new(Config::new().opt_level(wtime_aot_host::OptLevel::FastCompile)).unwrap();
+    let cached = Engine::new(Config::new().enable_resident_incremental_cache(true)).unwrap();
     for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
         check_suspended_caller(&engine, policy);
         #[cfg(target_arch = "x86_64")]
-        check_suspended_caller(&fast, policy);
+        check_suspended_caller(&cached, policy);
     }
 }
 
@@ -1400,18 +1400,19 @@ fn store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged() {
     let wasm_v1 = make_wat(7);
     let wasm_v2 = make_wat(42);
 
-    // Uncached engine (cold ground truth for v2)
-    let cold_engine = Engine::new(&Config::new()).unwrap();
+    let cached_engine = |path: &std::path::Path| {
+        let mut ccfg = CacheConfig::new();
+        ccfg.with_directory(path);
+        let mut cfg = Config::new();
+        cfg.cache(Some(Cache::new(ccfg).unwrap()));
+        Engine::new(&cfg).unwrap()
+    };
+    // Compare the same optimizer with a fresh cache and a cache populated
+    // by v1. Disabling caching selects per-function Speed, checked below.
+    let cold_engine = cached_engine(&dir.join("cold"));
     let cold_v2 = Module::new(&cold_engine, &wasm_v2).unwrap();
     let cold_v2_bytes = cold_v2.serialize().unwrap();
-
-    // Cached engine (populate on v1, incremental compile on v2)
-    let mut ccfg = CacheConfig::new();
-    ccfg.with_directory(&dir);
-    let mut cfg = Config::new();
-    cfg.cache(Some(Cache::new(ccfg).unwrap()));
-    let inc_engine = Engine::new(&cfg).unwrap();
-
+    let inc_engine = cached_engine(&dir);
     let inc_v1 = Module::new(&inc_engine, &wasm_v1).unwrap();
     let inc_dir = dir.join("x64-inc");
     assert!(
@@ -1433,8 +1434,8 @@ fn store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged() {
 
     // Execute both v1 and incremental v2 and verify host imports + indirect calls + globals.
     let eval = |m: &Module| -> i32 {
-        let mut store = Store::new(&inc_engine, ());
-        let mut linker = Linker::new(&inc_engine);
+        let mut store = Store::new(m.engine(), ());
+        let mut linker = Linker::new(m.engine());
         linker
             .func_wrap("env", "bump", |x: i32| -> i32 { x + 100 })
             .unwrap();
@@ -1469,6 +1470,11 @@ fn store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged() {
         assert_eq!(cached_inline.serialize().unwrap(), cold_v2_bytes);
         assert_eq!(eval(&cached_inline), 177);
     }
+
+    let uncached = Engine::new(&Config::new()).unwrap();
+    assert_eq!(eval(&Module::new(&uncached, &wasm_v1).unwrap()), 142);
+    assert_eq!(eval(&Module::new(&uncached, &wasm_v2).unwrap()), 177);
+    assert_eq!(eval(&shared(&uncached)), 177);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

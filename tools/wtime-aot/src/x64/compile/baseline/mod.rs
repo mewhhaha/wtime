@@ -60,7 +60,6 @@ fn standard_options(opts: &X64CompileOptions) -> bool {
 struct Scratch {
     program: Program,
     lowering: OptIrScratch,
-    store: store::Scratch,
     opt: opt::Stage2Scratch,
     alloc: RegallocScratch,
 }
@@ -84,6 +83,63 @@ pub(super) struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    fn prepare_leaves(
+        &self,
+        candidates: impl IntoIterator<Item = usize>,
+        scratch: &mut OptIrScratch,
+    ) -> Result<std::collections::BTreeMap<u32, crate::x64::ir::IrFunc>, String> {
+        let budget = self.budget;
+        let module = self.module;
+        let store = self.opts.target == crate::x64::module::X64Target::StoreCdylib;
+        // A selected loop can have many local.get/set instructions that
+        // disappear in SSA. The same IR size limits apply after lowering.
+        let max_leaf = if store {
+            store::MAX_HELPER
+        } else {
+            MAX_LEAF_INSTRUCTIONS
+        };
+        let mut wrappers = Vec::new();
+        let mut leaves = std::collections::BTreeMap::new();
+        for i in candidates {
+            if self.instruction_count(i) > max_leaf {
+                continue;
+            }
+            budget.check_deadline()?;
+            let body = self.body(i)?;
+            if body.locals.len() > 64 {
+                continue;
+            }
+            let fi = module.imports.len() + i;
+            let ir = crate::x64::ir::lower_body(&body, module, fi, true, Some(budget), scratch)?;
+            if opt::same_module_leaf(&ir, store) {
+                leaves.insert(fi as u32, ir);
+            } else if store
+                && ir.val_tys.len() <= opt::CROSS_MODULE_INLINE_MAX_VALS
+                && body
+                    .instructions
+                    .iter()
+                    .filter(|op| op.opcode == 0x10)
+                    .count()
+                    == 1
+            {
+                wrappers.push((fi as u32, ir));
+            }
+        }
+        // Try one level of wrappers, independent of definition order. Only
+        // publish the new leaves after verifying the expanded bodies.
+        let mut expanded = Vec::new();
+        for (fi, mut ir) in wrappers {
+            budget.check_deadline()?;
+            if opt::inline_verified_leaves(&mut ir, &leaves, Some(budget))? == 1
+                && opt::same_module_leaf(&ir, store)
+            {
+                expanded.push((fi, ir));
+            }
+        }
+        leaves.extend(expanded);
+        Ok(leaves)
+    }
+
     fn instruction_count(&self, index: usize) -> usize {
         match self.validated {
             ValidatedBacking::Projected(p) => p.instruction_counts()[index],
@@ -118,6 +174,7 @@ struct Plan {
     leaves: std::collections::BTreeMap<u32, crate::x64::ir::IrFunc>,
     context_switching_funcs: Option<std::sync::Arc<[u8]>>,
     hot: Vec<bool>,
+    optimize_store: bool,
 }
 
 const MAX_LEAF_INSTRUCTIONS: usize = 64;
@@ -130,7 +187,6 @@ impl Plan {
     ) -> Result<(), String> {
         let n = compiler.validated.decoded().code.len();
         let budget = compiler.budget;
-        let module = compiler.module;
         let profile = compiler.opts.effective_pgo_profile();
         let mut hot = match entries {
             Some(entries) => entries,
@@ -138,53 +194,9 @@ impl Plan {
                 .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
                 .collect(),
         };
-        // Only inline small, verified helpers from the selected set.
-        // An online sample may use projected validation, so request full
-        // instructions only for the selected bodies.
-        let mut scratch = OptIrScratch::default();
-        let store = compiler.opts.target == crate::x64::module::X64Target::StoreCdylib;
-        // A selected loop can have many local.get/set instructions that
-        // disappear in SSA. The same IR size limits apply after lowering.
-        let max_leaf = if store { 128 } else { MAX_LEAF_INSTRUCTIONS };
-        let mut wrappers = Vec::new();
-        for (i, &selected) in hot.iter().enumerate() {
-            if !selected || compiler.instruction_count(i) > max_leaf {
-                continue;
-            }
-            budget.check_deadline()?;
-            let body = compiler.body(i)?;
-            if body.locals.len() > 64 {
-                continue;
-            }
-            let fi = module.imports.len() + i;
-            let ir =
-                crate::x64::ir::lower_body(&body, module, fi, true, Some(budget), &mut scratch)?;
-            if opt::same_module_leaf(&ir, store) {
-                self.leaves.insert(fi as u32, ir);
-            } else if store
-                && ir.val_tys.len() <= opt::CROSS_MODULE_INLINE_MAX_VALS
-                && body
-                    .instructions
-                    .iter()
-                    .filter(|op| op.opcode == 0x10)
-                    .count()
-                    == 1
-            {
-                wrappers.push((fi as u32, ir));
-            }
-        }
-        // Try one level of wrappers, independent of definition order. Only
-        // publish the new leaves after verifying the expanded bodies.
-        let mut expanded = Vec::new();
-        for (fi, mut ir) in wrappers {
-            budget.check_deadline()?;
-            if opt::inline_verified_leaves(&mut ir, &self.leaves, Some(budget))? == 1
-                && opt::same_module_leaf(&ir, store)
-            {
-                expanded.push((fi, ir));
-            }
-        }
-        self.leaves.extend(expanded);
+        // A projected validation may only have instructions for selected bodies.
+        self.leaves =
+            compiler.prepare_leaves((0..n).filter(|&i| hot[i]), &mut OptIrScratch::default())?;
         // Offline profiles also record hot loops with few function entries.
         if let Some(p) = profile {
             for (i, (&(bi, _, _), &count)) in p.edge_counts.iter().enumerate() {
@@ -257,12 +269,20 @@ impl Plan {
                 Some(budget),
                 &mut scratch.lowering,
             )?;
-            if optimize_hot {
+            if optimize_hot && self.optimize_store {
+                let targets = store::inline_targets(
+                    &body,
+                    &compiler.validated.decoded().code,
+                    module.imports.len(),
+                );
+                let leaves = compiler.prepare_leaves(targets, &mut scratch.lowering)?;
+                opt::inline_verified_leaves(&mut ir, &leaves, Some(budget))?;
+            } else if optimize_hot {
                 opt::inline_verified_leaves(&mut ir, &self.leaves, Some(budget))?;
             }
             ir
         };
-        if optimize_hot {
+        if optimize_hot || self.optimize_store {
             let eff = self
                 .effects
                 .get_or_init(|| {
@@ -288,33 +308,29 @@ impl Plan {
                 .map_err(Clone::clone)?
                 .as_ref()
                 .ok_or("x64: cannot allocate baseline effect summary")?;
-            // Selection is per function. Do not feed edge IDs from a
-            // different inlining plan into loop expansion or block placement.
-            opt::optimize_func_stage2_with_pgo(
-                &mut ir,
-                module,
-                eff,
-                false,
-                false,
-                false,
-                None,
-                bi,
-                Some(budget),
-                &mut scratch.opt,
-            )?;
-            if opts.isa.has_avx2 {
-                opt::schedule_paired_roots(&mut ir);
+            if optimize_hot {
+                // Selection is per function. Do not feed edge IDs from a
+                // different inlining plan into loop expansion or block placement.
+                opt::optimize_func_stage2_with_pgo(
+                    &mut ir,
+                    module,
+                    eff,
+                    false,
+                    false,
+                    false,
+                    None,
+                    bi,
+                    Some(budget),
+                    &mut scratch.opt,
+                )?;
+                if opts.isa.has_avx2 {
+                    opt::schedule_paired_roots(&mut ir);
+                }
+            } else {
+                opt::optimize_store_body(&mut ir, module, eff, budget, &mut scratch.opt)?;
             }
         } else {
-            // Fallback bodies still need coherent control flow and SSA,
-            // but do not pay for speculative loop expansion or scheduling.
-            if opts.target == crate::x64::module::X64Target::StoreCdylib {
-                scratch
-                    .store
-                    .prune(&mut ir, module, budget, &mut scratch.lowering)?;
-            } else {
-                opt::prune_early_block_params(&mut ir, Some(budget))?;
-            }
+            opt::prune_early_block_params(&mut ir, Some(budget))?;
         }
         ir.context_switching_funcs = self.context_switching_funcs.clone();
         if opts.verify {
@@ -427,10 +443,14 @@ impl Compiler<'_> {
         };
         if self.opts.effective_pgo_profile().is_some() {
             plan.prepare_optimization(self, None)?;
-        } else if self.opts.target == crate::x64::module::X64Target::StoreCdylib
-            && let Some(entries) = store::select_kernels(&decoded.code, self.module, self.budget)?
-        {
-            plan.prepare_optimization(self, Some(entries))?;
+        } else if self.opts.target == crate::x64::module::X64Target::StoreCdylib {
+            // Keep the optional per-function global-write table within 8 MiB.
+            let functions = self.module.imports.len() + decoded.code.len();
+            plan.optimize_store =
+                functions.saturating_mul(self.module.globals.len().div_ceil(64)) <= 1 << 20;
+            if plan.optimize_store {
+                plan.hot = store::select_kernels(&decoded.code, self.module, self.budget)?;
+            }
         }
         if self.opts.target == crate::x64::module::X64Target::StoreCdylib
             && let ValidatedBacking::Full(full) = self.validated

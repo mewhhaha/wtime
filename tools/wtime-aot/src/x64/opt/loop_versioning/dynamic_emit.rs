@@ -1,6 +1,6 @@
 //! Fast-loop cloning, exit promotion, and runtime `MemSize << 16` guard-chain emission.
 
-use super::super::cfg::{remap_op_uses_map, rewrite_op_uses, rewrite_term_uses};
+use super::super::cfg::{LoopMembers, remap_op_uses_map, rewrite_op_uses, rewrite_term_uses};
 use super::super::{CfgDom, HashMap, HashSet, Res, fx_map_cap};
 use super::dynamic::{DynBound, DynProvenOp, LimitSpec};
 use crate::x64::ir::{
@@ -13,7 +13,7 @@ use crate::x64::module::{
 pub(super) struct DynLoopPlan<'a> {
     pub(super) hdr: u32,
     pub(super) body: &'a [u32],
-    pub(super) body_set: &'a HashSet<u32>,
+    pub(super) body_set: &'a LoopMembers,
     pub(super) pre: u32,
     pub(super) entry_args: ValRange,
     pub(super) entry_args_vec: &'a [Val],

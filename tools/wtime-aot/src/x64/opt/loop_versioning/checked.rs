@@ -110,28 +110,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
         return Ok(false);
     }
 
-    let mut def_block = vec![u32::MAX; ir.val_tys.len()];
-    let mut def_inst: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        for &p in &bb.params {
-            def_block[p.0 as usize] = bi as u32;
-        }
-        for inst in &bb.insts {
-            if let Some(r) = inst.res {
-                def_block[r.0 as usize] = bi as u32;
-                def_inst[r.0 as usize] = Some(inst.op);
-            }
-            match inst.op {
-                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                    for &rv in ir.pool_slice(rets) {
-                        def_block[rv.0 as usize] = bi as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let mut def_tables: Option<(Vec<u32>, Vec<Option<Op>>)> = None;
     let mut versioned_any = false;
     let mut versioned_count = 0usize;
     let mut versioned_body_blocks: HashSet<u32> = fx_set();
@@ -292,6 +271,31 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
         if !body_clean {
             continue;
         }
+
+        let (def_block, def_inst) = def_tables.get_or_insert_with(|| {
+            let mut db = vec![u32::MAX; ir.val_tys.len()];
+            let mut di: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                for &p in &bb.params {
+                    db[p.0 as usize] = bi as u32;
+                }
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        db[r.0 as usize] = bi as u32;
+                        di[r.0 as usize] = Some(inst.op);
+                    }
+                    match inst.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                            for &rv in ir.pool_slice(rets) {
+                                db[rv.0 as usize] = bi as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (db, di)
+        });
         let can_promote_exit = single_exit_bb && !has_inner_exit;
 
         let const_of = |v: Val, def_inst: &[Option<Op>]| -> Option<u64> {
@@ -350,11 +354,11 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                                 Some(s as u32)
                             }
                             Some(Op::I32Bin(IntBinOp::Add, x, y)) if x == cand_idx => {
-                                const_of(y, &def_inst)
+                                const_of(y, def_inst)
                                     .and_then(|c| (1..=65_536).contains(&c).then_some(c as u32))
                             }
                             Some(Op::I32Bin(IntBinOp::Add, x, y)) if y == cand_idx => {
-                                const_of(x, &def_inst)
+                                const_of(x, def_inst)
                                     .and_then(|c| (1..=65_536).contains(&c).then_some(c as u32))
                             }
                             _ => None,
@@ -442,7 +446,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                     true
                 }
                 Some(Op::I32Bin(IntBinOp::Sub, x, y))
-                    if x == limit && const_of(y, &def_inst) == Some(1) =>
+                    if x == limit && const_of(y, def_inst) == Some(1) =>
                 {
                     true
                 }
@@ -458,7 +462,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                     true
                 }
                 Some(Op::I32Bin(IntBinOp::Sub, a0, b0))
-                    if a0 == x && const_of(b0, &def_inst) == Some(1) =>
+                    if a0 == x && const_of(b0, def_inst) == Some(1) =>
                 {
                     true
                 }
@@ -472,7 +476,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
             if v == idx || is_limit_minus_1(v) {
                 return Some(LoopBound::ScaleAdd { shift: 0, add: 0 });
             }
-            const_of(v, &def_inst).map(LoopBound::Const)
+            const_of(v, def_inst).map(LoopBound::Const)
         };
 
         // Check whether edge `pred -> succ` proves `x <u limit` via an unsigned `CmpBranch`.
@@ -579,7 +583,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                     && cand_ind.len() < 4
                 {
                     let ev = entry_args_vec_scan[pi];
-                    let entry_known_lt = const_of(ev, &def_inst) == Some(0) || is_limit_minus_1(ev);
+                    let entry_known_lt = const_of(ev, def_inst) == Some(0) || is_limit_minus_1(ev);
                     let entry_dom_pre = {
                         let eb = def_block[ev.0 as usize];
                         eb != u32::MAX
@@ -623,16 +627,16 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
             let eq_zero: Option<(Val, bool)> = match kind {
                 CmpBranchKind::I32Imm(CmpOp::Eq, 0) => Some((ca, true)),
                 CmpBranchKind::I32Imm(CmpOp::Ne, 0) => Some((ca, false)),
-                CmpBranchKind::I32(CmpOp::Eq) if const_of(cb, &def_inst) == Some(0) => {
+                CmpBranchKind::I32(CmpOp::Eq) if const_of(cb, def_inst) == Some(0) => {
                     Some((ca, true))
                 }
-                CmpBranchKind::I32(CmpOp::Eq) if const_of(ca, &def_inst) == Some(0) => {
+                CmpBranchKind::I32(CmpOp::Eq) if const_of(ca, def_inst) == Some(0) => {
                     Some((cb, true))
                 }
-                CmpBranchKind::I32(CmpOp::Ne) if const_of(cb, &def_inst) == Some(0) => {
+                CmpBranchKind::I32(CmpOp::Ne) if const_of(cb, def_inst) == Some(0) => {
                     Some((ca, false))
                 }
-                CmpBranchKind::I32(CmpOp::Ne) if const_of(ca, &def_inst) == Some(0) => {
+                CmpBranchKind::I32(CmpOp::Ne) if const_of(ca, def_inst) == Some(0) => {
                     Some((cb, false))
                 }
                 _ => None,
@@ -841,11 +845,11 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                                 }
                             }
                             Op::I32Bin(IntBinOp::Add, x, y) => {
-                                let pair = if let Some(k) = const_of(y, &def_inst)
+                                let pair = if let Some(k) = const_of(y, def_inst)
                                     && k <= i32::MAX as u64
                                 {
                                     Some((x, k))
-                                } else if let Some(k) = const_of(x, &def_inst)
+                                } else if let Some(k) = const_of(x, def_inst)
                                     && k <= i32::MAX as u64
                                 {
                                     Some((y, k))
@@ -941,8 +945,8 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                             Op::I32BinImm(IntBinOp::And, _, mask) => {
                                 Some(LoopBound::Const(u64::from(mask as u32)))
                             }
-                            Op::I32Bin(IntBinOp::And, x, y) => const_of(y, &def_inst)
-                                .or_else(|| const_of(x, &def_inst))
+                            Op::I32Bin(IntBinOp::And, x, y) => const_of(y, def_inst)
+                                .or_else(|| const_of(x, def_inst))
                                 .map(LoopBound::Const),
                             Op::CmpSelect {
                                 kind,
@@ -1152,7 +1156,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
             let mut need_guards: Vec<usize> = Vec::new();
             for &pi in &cand_ind {
                 let ev = entry_args_vec_scan[pi];
-                if const_of(ev, &def_inst) != Some(0) && !is_limit_minus_1(ev) {
+                if const_of(ev, def_inst) != Some(0) && !is_limit_minus_1(ev) {
                     need_guards.push(pi);
                 }
             }
@@ -1199,8 +1203,8 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
                 ir,
                 dom,
                 budget,
-                def_block: &mut def_block,
-                def_inst: &mut def_inst,
+                def_block,
+                def_inst,
                 ver_steps: &mut ver_steps,
                 non_wrap_scaled,
                 versioned_body_blocks: &mut versioned_body_blocks,

@@ -31,6 +31,8 @@ pub struct CfgScratch {
     bt_remap: Vec<u32>,
     loop_hdrs: Vec<bool>,
     rpo_tmp: Vec<u32>,
+    succ_offs_tmp: Vec<u32>,
+    succ_data_tmp: Vec<u32>,
 }
 
 /// Stage 2's worker-local analysis. Invalidating it preserves the backing buffers.
@@ -259,55 +261,136 @@ pub struct CfgDom {
     natural_loops: std::sync::OnceLock<Vec<NaturalLoop>>,
 }
 
+pub(super) enum LoopMembers {
+    /// Small natural loops (`<= 16` blocks): inline linear scan with zero heap allocation.
+    Small { len: u8, elems: [u32; 16] },
+    /// Larger natural loops: sorted block IDs queried via binary search.
+    Sorted(Vec<u32>),
+}
+
+impl LoopMembers {
+    #[inline]
+    pub(super) fn contains(&self, b: &u32) -> bool {
+        match self {
+            LoopMembers::Small { len, elems } => elems[..*len as usize].contains(b),
+            LoopMembers::Sorted(v) => v.binary_search(b).is_ok(),
+        }
+    }
+}
+
 pub(super) struct NaturalLoop {
     pub header: u32,
     pub body: Vec<u32>,
-    pub members: HashSet<u32>,
+    pub members: LoopMembers,
 }
 
 impl CfgDom {
-    /// Loop bodies in RPO, ordered innermost first with a header-ID tie-breaker.
-    pub(super) fn natural_loops(&self) -> &[NaturalLoop] {
-        self.natural_loops.get_or_init(|| {
-            let mut by_header: HashMap<u32, HashSet<u32>> = fx_map();
-            let mut work = Vec::new();
-            for &latch in &self.rpo {
-                for &header in self.succs(latch) {
-                    if self.rpo_pos[header as usize] > self.rpo_pos[latch as usize]
-                        || !self.dominates(header, latch)
-                    {
-                        continue;
-                    }
-                    let members = by_header.entry(header).or_insert_with(fx_set);
-                    members.insert(header);
-                    if members.insert(latch) {
+    /// Marks every block belonging to any natural loop without allocating `NaturalLoop` bodies.
+    pub(super) fn mark_loop_blocks(&self, out: &mut [bool]) {
+        if self.rpo.is_empty() {
+            return;
+        }
+        let mut work = Vec::new();
+        for &latch in &self.rpo {
+            let l_rpo = self.rpo_pos[latch as usize];
+            for &header in self.succs(latch) {
+                if self.rpo_pos[header as usize] <= l_rpo && self.dominates(header, latch) {
+                    out[header as usize] = true;
+                    if !out[latch as usize] {
+                        out[latch as usize] = true;
                         work.push(latch);
                     }
                     while let Some(block) = work.pop() {
+                        if block == header {
+                            continue;
+                        }
                         for &pred in self.preds(block) {
-                            if members.insert(pred) {
+                            if !out[pred as usize] && self.dominates(header, pred) {
+                                out[pred as usize] = true;
                                 work.push(pred);
                             }
                         }
                     }
                 }
             }
-            let mut loops: Vec<_> = by_header
-                .into_iter()
-                .map(|(header, members)| {
-                    let mut keyed: Vec<(u32, u32)> = members
-                        .iter()
-                        .map(|&b| (self.rpo_pos[b as usize], b))
-                        .collect();
-                    crate::x64::sort::sort_u32_pairs(&mut keyed);
-                    let body: Vec<_> = keyed.into_iter().map(|(_, b)| b).collect();
-                    NaturalLoop {
-                        header,
-                        body,
-                        members,
+        }
+    }
+
+    /// Loop bodies in RPO, ordered innermost first with a header-ID tie-breaker.
+    pub(super) fn natural_loops(&self) -> &[NaturalLoop] {
+        self.natural_loops.get_or_init(|| {
+            let mut backedges: Vec<(u32, u32)> = Vec::new();
+            for &latch in &self.rpo {
+                let l_rpo = self.rpo_pos[latch as usize];
+                for &header in self.succs(latch) {
+                    if self.rpo_pos[header as usize] <= l_rpo && self.dominates(header, latch) {
+                        backedges.push((header, latch));
                     }
-                })
-                .collect();
+                }
+            }
+            if backedges.is_empty() {
+                return Vec::new();
+            }
+            crate::x64::sort::sort_u32_pairs(&mut backedges);
+            let n_blocks = self.rpo_pos.len();
+            let mut stamp = vec![0u32; n_blocks];
+            let mut cur_stamp = 0u32;
+            let mut work = Vec::new();
+            let mut raw_body = Vec::new();
+            let mut keyed: Vec<(u32, u32)> = Vec::new();
+            let mut loops: Vec<NaturalLoop> = Vec::new();
+            let mut i = 0usize;
+            while i < backedges.len() {
+                let header = backedges[i].0;
+                cur_stamp += 1;
+                raw_body.clear();
+                work.clear();
+                stamp[header as usize] = cur_stamp;
+                raw_body.push(header);
+                while i < backedges.len() && backedges[i].0 == header {
+                    let latch = backedges[i].1;
+                    i += 1;
+                    if stamp[latch as usize] != cur_stamp {
+                        stamp[latch as usize] = cur_stamp;
+                        raw_body.push(latch);
+                        work.push(latch);
+                    }
+                }
+                while let Some(block) = work.pop() {
+                    for &pred in self.preds(block) {
+                        if stamp[pred as usize] != cur_stamp {
+                            stamp[pred as usize] = cur_stamp;
+                            raw_body.push(pred);
+                            work.push(pred);
+                        }
+                    }
+                }
+                let body = if raw_body.len() == 1 {
+                    vec![header]
+                } else {
+                    keyed.clear();
+                    keyed.extend(raw_body.iter().map(|&b| (self.rpo_pos[b as usize], b)));
+                    crate::x64::sort::sort_u32_pairs(&mut keyed);
+                    keyed.iter().map(|&(_, b)| b).collect()
+                };
+                let members = if raw_body.len() <= 16 {
+                    let mut elems = [0u32; 16];
+                    elems[..raw_body.len()].copy_from_slice(&raw_body);
+                    LoopMembers::Small {
+                        len: raw_body.len() as u8,
+                        elems,
+                    }
+                } else {
+                    let mut sorted = raw_body.clone();
+                    crate::x64::sort::sort_u32(&mut sorted);
+                    LoopMembers::Sorted(sorted)
+                };
+                loops.push(NaturalLoop {
+                    header,
+                    body,
+                    members,
+                });
+            }
             crate::x64::sort::sort_by_u64_u64_key(&mut loops, |lp| {
                 (lp.body.len() as u64, u64::from(lp.header))
             });
@@ -450,7 +533,15 @@ impl CfgDom {
         for (oi, &b) in self.rpo.iter().enumerate() {
             self.rpo_pos[b as usize] = oi as u32;
         }
+        self.compute_dom_from_succs_and_rpo(n, budget, sc)
+    }
 
+    fn compute_dom_from_succs_and_rpo(
+        &mut self,
+        n: usize,
+        budget: Option<&CompileBudget>,
+        sc: &mut CfgScratch,
+    ) -> Res<()> {
         // 3. Build flat CSR predecessor list over reachable blocks + detect backedges.
         sc.pred_counts.clear();
         sc.pred_counts.resize(n, 0);
@@ -1459,6 +1550,7 @@ pub fn rebuild_cfg_and_prune_into(
         dom.compute_into(ir, budget, sc)?;
         return Ok(());
     }
+    let mut compacted = false;
     if n > 1 {
         // Step 1: Count exact incoming edge occurrences and merge linear `A -> Jump(B)` chains.
         // A merge removes only the incoming edge to B. B's outgoing edges are moved to A,
@@ -1580,7 +1672,6 @@ pub fn rebuild_cfg_and_prune_into(
         // Step 2: Check if any block is unreachable or merged away; if so, compute lightweight RPO
         // ONCE and compact dead blocks BEFORE computing full dominators (avoiding double CHK!).
         let need_compact = any_merged || sc.reachable.iter().any(|&r| !r);
-        let mut compacted = false;
         if need_compact {
             // Lightweight deduplicated successor + DFS RPO matching `CfgDom` order identically.
             dom.succ_offs.clear();
@@ -1737,8 +1828,39 @@ pub fn rebuild_cfg_and_prune_into(
     }
 
     // Step 3: Compute exact dominators on the compacted CFG and identify loop headers.
-    dom.compute_into(ir, budget, sc)?;
+    // When Step 2 compacted reachable blocks into RPO order, reuse its remapped `succ_offs`/
+    // `succ_data` and identity RPO `[0..nb)` directly instead of repeating edge extraction + DFS!
     let nb = ir.blocks.len();
+    if compacted && nb > 1 {
+        dom.natural_loops.take();
+        sc.succ_offs_tmp.clear();
+        sc.succ_offs_tmp.reserve(nb + 1);
+        sc.succ_data_tmp.clear();
+        sc.succ_data_tmp.reserve(dom.succ_data.len());
+        sc.succ_offs_tmp.push(0);
+        for &old_id in &sc.rpo_tmp {
+            let s_start = dom.succ_offs[old_id as usize] as usize;
+            let s_end = dom.succ_offs[old_id as usize + 1] as usize;
+            for &old_s in &dom.succ_data[s_start..s_end] {
+                sc.succ_data_tmp.push(sc.remap[old_s as usize]);
+            }
+            sc.succ_offs_tmp.push(sc.succ_data_tmp.len() as u32);
+        }
+        std::mem::swap(&mut dom.succ_offs, &mut sc.succ_offs_tmp);
+        std::mem::swap(&mut dom.succ_data, &mut sc.succ_data_tmp);
+        dom.rpo.clear();
+        dom.rpo.extend(0..nb as u32);
+        dom.rpo_pos.clear();
+        dom.rpo_pos.extend(0..nb as u32);
+        dom.pred_offs.clear();
+        dom.pred_data.clear();
+        dom.idom.clear();
+        dom.dom_child_offs.clear();
+        dom.dom_child_data.clear();
+        dom.compute_dom_from_succs_and_rpo(nb, budget, sc)?;
+    } else {
+        dom.compute_into(ir, budget, sc)?;
+    }
     sc.loop_hdrs.clear();
     sc.loop_hdrs.resize(nb, false);
     for &b in &dom.rpo {
@@ -1931,116 +2053,18 @@ fn prune_block_params_impl(
             }
         }
 
-        // Part A: Redundant block-param elimination (`bi > 0` only; never touch entry ABI `bb0.params`).
-        let mut any_subst = false;
-        let mut retry = false;
+        // Single combined function scan: build `def_block` (when needed), `def_site`, `inst_base`,
+        // AND pre-seed mark-sweep `live_inst` / `live_val` / `worklist` so the common `!any_subst`
+        // path performs ONE instruction scan instead of THREE!
+        let total_insts: usize = ir.blocks.iter().map(|b| b.insts.len()).sum();
         if has_non_entry_params {
             sc.def_block.clear();
             sc.def_block.resize(n_vals, u32::MAX);
-            for (bi, bb) in ir.blocks.iter().enumerate() {
-                let b = bi as u32;
-                for &p in &bb.params {
-                    sc.def_block[p.0 as usize] = b;
-                }
-                for inst in &bb.insts {
-                    if let Some(r) = inst.res {
-                        sc.def_block[r.0 as usize] = b;
-                    }
-                    match inst.op {
-                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                            for &rv in ir.pool_slice(rets) {
-                                sc.def_block[rv.0 as usize] = b;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            sc.subst.clear();
-            sc.subst.extend((0..n_vals as u32).map(Val));
-            let mut steps = 0usize;
-            for _sweep in 0..4 {
-                let mut sweep_changed = false;
-                for bi in 1..n_blocks {
-                    let params = &ir.blocks[bi].params;
-                    let es = sc.in_edge_offs[bi] as usize;
-                    let ee = sc.in_edge_offs[bi + 1] as usize;
-                    if params.is_empty() || es == ee {
-                        continue;
-                    }
-                    let edges = &sc.in_edge_data[es..ee];
-                    for (k, &p) in params.iter().enumerate() {
-                        steps += 1;
-                        if let Some(bg) = budget
-                            && (steps & 4095) == 0
-                        {
-                            bg.check_deadline()?;
-                        }
-                        if sc.subst[p.0 as usize] != p {
-                            continue;
-                        }
-                        let mut unique: Option<Val> = None;
-                        let mut conflict = false;
-                        for &r in edges {
-                            let raw = ir.val_pool[r.start as usize + k];
-                            let a = resolve_subst(&sc.subst, raw);
-                            if a == p {
-                                continue;
-                            }
-                            match unique {
-                                None => unique = Some(a),
-                                Some(u) if u == a => {}
-                                Some(_) => {
-                                    conflict = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !conflict
-                            && let Some(u) = unique
-                            && u != p
-                            && sc.def_block[u.0 as usize] != u32::MAX
-                            && dom.dominates(sc.def_block[u.0 as usize], bi as u32)
-                        {
-                            sc.subst[p.0 as usize] = u;
-                            any_subst = true;
-                            sweep_changed = true;
-                        }
-                    }
-                }
-                retry = sweep_changed;
-                if !sweep_changed {
-                    break;
-                }
-            }
-            if any_subst {
-                flatten_subst(&mut sc.subst);
-                apply_subst_to_func(ir, &sc.subst);
-                changed_any = true;
-            }
         }
-
-        // Part B: Exact O(V + E) global mark-sweep liveness over instructions + block params
-        // (breaks arbitrary dead loop-carried phi cycles!).
         sc.def_site.clear();
         sc.def_site.resize(n_vals, PruneDefSite::None);
         sc.inst_base.clear();
-        let mut total_insts = 0usize;
-        for (bi, bb) in ir.blocks.iter().enumerate() {
-            sc.inst_base.push(total_insts);
-            total_insts += bb.insts.len();
-            if bi > 0 {
-                for (k, &p) in bb.params.iter().enumerate() {
-                    sc.def_site[p.0 as usize] = PruneDefSite::BlockParam(bi as u32, k as u32);
-                }
-            }
-            for (ii, inst) in bb.insts.iter().enumerate() {
-                if let Some(r) = inst.res {
-                    sc.def_site[r.0 as usize] = PruneDefSite::Inst(bi as u32, ii as u32);
-                }
-            }
-        }
-
+        sc.inst_base.reserve(n_blocks);
         sc.live_val.clear();
         sc.live_val.resize(n_vals, false);
         sc.live_inst.clear();
@@ -2053,22 +2077,49 @@ fn prune_block_params_impl(
                 worklist.push(v);
             }
         };
-
-        // Entry ABI params stay live.
         for &p in &ir.blocks[0].params {
             sc.live_val[p.0 as usize] = true;
         }
-        // Seed side-effecting instructions and terminator control/return operands (NOT edge args).
+        let mut cur_inst_base = 0usize;
         for (bi, bb) in ir.blocks.iter().enumerate() {
-            let base = sc.inst_base[bi];
+            let b = bi as u32;
+            sc.inst_base.push(cur_inst_base);
+            if has_non_entry_params {
+                for &p in &bb.params {
+                    sc.def_block[p.0 as usize] = b;
+                }
+            }
+            if bi > 0 {
+                for (k, &p) in bb.params.iter().enumerate() {
+                    sc.def_site[p.0 as usize] = PruneDefSite::BlockParam(b, k as u32);
+                }
+            }
             for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(r) = inst.res {
+                    let ri = r.0 as usize;
+                    if has_non_entry_params {
+                        sc.def_block[ri] = b;
+                    }
+                    sc.def_site[ri] = PruneDefSite::Inst(b, ii as u32);
+                }
+                if has_non_entry_params {
+                    match inst.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                            for &rv in ir.pool_slice(rets) {
+                                sc.def_block[rv.0 as usize] = b;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if inst.op.has_side_effect() {
-                    sc.live_inst[base + ii] = true;
+                    sc.live_inst[cur_inst_base + ii] = true;
                     inst.op.for_each_use(&ir.val_pool, |v| {
                         mark(v, &mut sc.live_val, &mut sc.worklist)
                     });
                 }
             }
+            cur_inst_base += bb.insts.len();
             match bb.term {
                 Term::Jump { .. } | Term::ThrowActive | Term::Unreachable => {}
                 Term::BranchIf { cond, .. } => mark(cond, &mut sc.live_val, &mut sc.worklist),
@@ -2119,6 +2170,152 @@ fn prune_block_params_impl(
                 }
             }
         }
+
+        // Part A: Redundant block-param elimination (`bi > 0` only; never touch entry ABI `bb0.params`).
+        let mut any_subst = false;
+        let mut retry = false;
+        if has_non_entry_params {
+            sc.subst.clear();
+            let mut steps = 0usize;
+            for _sweep in 0..4 {
+                let mut sweep_changed = false;
+                for bi in 1..n_blocks {
+                    let params = &ir.blocks[bi].params;
+                    let es = sc.in_edge_offs[bi] as usize;
+                    let ee = sc.in_edge_offs[bi + 1] as usize;
+                    if params.is_empty() || es == ee {
+                        continue;
+                    }
+                    let edges = &sc.in_edge_data[es..ee];
+                    for (k, &p) in params.iter().enumerate() {
+                        steps += 1;
+                        if let Some(bg) = budget
+                            && (steps & 4095) == 0
+                        {
+                            bg.check_deadline()?;
+                        }
+                        if any_subst && sc.subst[p.0 as usize] != p {
+                            continue;
+                        }
+                        let mut unique: Option<Val> = None;
+                        let mut conflict = false;
+                        for &r in edges {
+                            let raw = ir.val_pool[r.start as usize + k];
+                            let a = if any_subst {
+                                resolve_subst(&sc.subst, raw)
+                            } else {
+                                raw
+                            };
+                            if a == p {
+                                continue;
+                            }
+                            match unique {
+                                None => unique = Some(a),
+                                Some(u) if u == a => {}
+                                Some(_) => {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !conflict
+                            && let Some(u) = unique
+                            && u != p
+                            && sc.def_block[u.0 as usize] != u32::MAX
+                            && dom.dominates(sc.def_block[u.0 as usize], bi as u32)
+                        {
+                            if !any_subst {
+                                sc.subst.extend((0..n_vals as u32).map(Val));
+                                any_subst = true;
+                            }
+                            sc.subst[p.0 as usize] = u;
+                            sweep_changed = true;
+                        }
+                    }
+                }
+                retry = sweep_changed;
+                if !sweep_changed {
+                    break;
+                }
+            }
+            if any_subst {
+                flatten_subst(&mut sc.subst);
+                apply_subst_to_func(ir, &sc.subst);
+                changed_any = true;
+                // Re-seed mark-sweep from rewritten side-effecting ops & terminators.
+                sc.live_val.fill(false);
+                sc.live_inst.fill(false);
+                sc.worklist.clear();
+                for &p in &ir.blocks[0].params {
+                    sc.live_val[p.0 as usize] = true;
+                }
+                for (bi, bb) in ir.blocks.iter().enumerate() {
+                    let base = sc.inst_base[bi];
+                    for (ii, inst) in bb.insts.iter().enumerate() {
+                        if inst.op.has_side_effect() {
+                            sc.live_inst[base + ii] = true;
+                            inst.op.for_each_use(&ir.val_pool, |v| {
+                                mark(v, &mut sc.live_val, &mut sc.worklist)
+                            });
+                        }
+                    }
+                    match bb.term {
+                        Term::Jump { .. } | Term::ThrowActive | Term::Unreachable => {}
+                        Term::BranchIf { cond, .. } => {
+                            mark(cond, &mut sc.live_val, &mut sc.worklist)
+                        }
+                        Term::CmpBranch { kind, a, b, .. } => {
+                            mark(a, &mut sc.live_val, &mut sc.worklist);
+                            if !matches!(
+                                kind,
+                                CmpBranchKind::I32Imm(_, _) | CmpBranchKind::I64Imm(_, _)
+                            ) {
+                                mark(b, &mut sc.live_val, &mut sc.worklist);
+                            }
+                        }
+                        Term::BrTable { idx, .. } => mark(idx, &mut sc.live_val, &mut sc.worklist),
+                        Term::Return { vals } => {
+                            for &rv in ir.pool_slice(vals) {
+                                mark(rv, &mut sc.live_val, &mut sc.worklist);
+                            }
+                        }
+                        Term::ReturnCall { args, .. } => {
+                            for &av in ir.pool_slice(args) {
+                                mark(av, &mut sc.live_val, &mut sc.worklist);
+                            }
+                        }
+                        Term::ReturnCallIndirect { idx, args, .. } => {
+                            mark(idx, &mut sc.live_val, &mut sc.worklist);
+                            for &av in ir.pool_slice(args) {
+                                mark(av, &mut sc.live_val, &mut sc.worklist);
+                            }
+                        }
+                        Term::CallCatch { args, ok_bb, .. } => {
+                            for &av in ir.pool_slice(args) {
+                                mark(av, &mut sc.live_val, &mut sc.worklist);
+                            }
+                            for &p in &ir.blocks[ok_bb.0 as usize].params {
+                                sc.live_val[p.0 as usize] = true;
+                            }
+                        }
+                        Term::CallIndirectCatch {
+                            idx, args, ok_bb, ..
+                        } => {
+                            mark(idx, &mut sc.live_val, &mut sc.worklist);
+                            for &av in ir.pool_slice(args) {
+                                mark(av, &mut sc.live_val, &mut sc.worklist);
+                            }
+                            for &p in &ir.blocks[ok_bb.0 as usize].params {
+                                sc.live_val[p.0 as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Part B: Exact O(V + E) global mark-sweep liveness over instructions + block params
+        // (breaks arbitrary dead loop-carried phi cycles!).
 
         let mut wl_steps = 0usize;
         while let Some(v) = sc.worklist.pop() {
@@ -2790,6 +2987,19 @@ fn if_convert_trivial_diamonds(ir: &mut IrFunc, edge_in: &[u32]) -> bool {
 /// conditional branches so `optimize_ir_with_budget` fuses both directly into `CmpBranch`
 /// (eliminating `setcc + movzx + or/and + test` in hot inner loops).
 pub(super) fn split_short_circuit_branches(ir: &mut IrFunc) -> bool {
+    let is_bool_cmp_op = |op: Op| -> bool {
+        matches!(
+            op,
+            Op::I32Cmp(..)
+                | Op::I32CmpImm(..)
+                | Op::I64Cmp(..)
+                | Op::I64CmpImm(..)
+                | Op::F32Cmp(..)
+                | Op::F64Cmp(..)
+                | Op::I32Eqz(_)
+                | Op::I64Eqz(_)
+        )
+    };
     let has_cand = ir.blocks.iter().any(|b| {
         let Term::BranchIf {
             cond,
@@ -2800,14 +3010,40 @@ pub(super) fn split_short_circuit_branches(ir: &mut IrFunc) -> bool {
         else {
             return false;
         };
-        then_bb != else_bb
-            && b.insts.iter().rev().any(|ins| {
-                ins.res == Some(cond)
-                    && matches!(
-                        ins.op,
-                        Op::I32Bin(IntBinOp::Or | IntBinOp::And, l, r) if l != r
-                    )
-            })
+        if then_bb == else_bb {
+            return false;
+        }
+        let Some((cond_idx, l, r)) = b.insts.iter().enumerate().rev().find_map(|(i, ins)| {
+            if ins.res != Some(cond) {
+                return None;
+            }
+            match ins.op {
+                Op::I32Bin(IntBinOp::Or | IntBinOp::And, l, r) if l != r => Some((i, l, r)),
+                _ => None,
+            }
+        }) else {
+            return false;
+        };
+        // Reject obvious bitwise-mask false positives before allocating whole-function arrays:
+        // at least one of `l`/`r` must be defined in `b.insts[..cond_idx]` as a boolean cmp,
+        // and neither may be defined in `b.insts[..cond_idx]` as a non-boolean op.
+        let mut l_local: Option<bool> = None;
+        let mut r_local: Option<bool> = None;
+        for ins in b.insts[..cond_idx].iter().rev() {
+            if ins.res == Some(l) && l_local.is_none() {
+                l_local = Some(is_bool_cmp_op(ins.op));
+                if r_local.is_some() {
+                    break;
+                }
+            } else if ins.res == Some(r) && r_local.is_none() {
+                r_local = Some(is_bool_cmp_op(ins.op));
+                if l_local.is_some() {
+                    break;
+                }
+            }
+        }
+        (l_local == Some(true) && r_local != Some(false))
+            || (r_local == Some(true) && l_local != Some(false))
     });
     if !has_cand {
         return false;

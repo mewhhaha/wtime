@@ -5,8 +5,9 @@ use super::cfg::{
     thread_short_circuit_joins,
 };
 use super::gvn::{
-    OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT,
-    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
+    OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F32_ARITH, OP_FLAG_F32_MEM,
+    OP_FLAG_F64_ARITH, OP_FLAG_F64_LOAD, OP_FLAG_INT_STORE, OP_FLAG_SDIV, OP_FLAG_SELECT,
+    OP_FLAG_SREM, OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
     run_dom_gvn_and_bce_with_scratch,
 };
 use super::inline::devirtualize_direct_indirect_calls_in_func;
@@ -41,36 +42,36 @@ use crate::x64::ir::{
 };
 use crate::x64::module::{CompileBudget, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module};
 
-/// Keep the post-inlining cleanup and value numbering that also reduce
-/// register allocation work. Skip loop expansion and vectorization.
-pub(in crate::x64) fn optimize_short_run(
+/// Optimize an independent Store function without retaining module-wide IR.
+/// Rotate before splitting branches so both GVN and loop analysis can use the
+/// original dominator tree. Batch the remaining edits into one cleanup.
+pub(in crate::x64) fn optimize_store_body(
     ir: &mut IrFunc,
     module: &X64Module,
     effects: &ModuleEffects,
-    spectre_mitigations: bool,
     budget: &CompileBudget,
     scratch: &mut Stage2Scratch,
 ) -> Res<()> {
-    budget.check_deadline()?;
+    let budget = Some(budget);
     let mut cfg = std::mem::take(&mut scratch.cfg);
-    let early = ir.early_pruned;
-    cfg.reset(early == 0);
-    cfg.prune(ir, Some(budget))?;
-    if early == 0 {
-        cfg.prune_params(ir, Some(budget))?;
+    cfg.reset(true);
+    cfg.prune(ir, budget)?;
+    cfg.prune_nonempty_params(ir, budget)?;
+    let gvn = run_gvn(ir, &mut cfg, module, effects, true, budget, scratch)?;
+    if !gvn.changed_cfg
+        && ir.blocks.len() <= 16_384
+        && ir.blocks.iter().any(|b| b.is_loop_header)
+        && rotate_counted_loops(ir, cfg.analysis(ir, budget)?, budget)?.0
+    {
+        cfg.invalidate_cfg();
     }
-    let gvn = run_gvn(
-        ir,
-        &mut cfg,
-        module,
-        effects,
-        !spectre_mitigations,
-        Some(budget),
-        scratch,
-    )?;
-    if early != 2 || gvn.changed_ir || gvn.changed_cfg {
-        cfg.optimize_ir(ir, Some(budget), &mut scratch.opt_ir)?;
+    if split_short_circuit_branches(ir) {
+        cfg.invalidate_cfg();
     }
+    fold_add_scaled(ir, scratch);
+    cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+    cfg.thread_empty_trampolines(ir);
+    cfg.prune(ir, budget)?;
     scratch.cfg = cfg;
     Ok(())
 }
@@ -279,6 +280,7 @@ pub fn optimize_func_stage2_with_pgo(
         }
         // 2. Convert trivial pure `if/else` diamonds into branchless `CmpSelect` and re-compact if any converted.
         let mut cfg_or_ir_mutated = early_state != 2;
+        let mut post_init_ir_mut = false;
         if cfg.if_convert_diamonds(ir) {
             cfg_or_ir_mutated = true;
             let _ = fold_euclidean_pow2_rem(ir, scratch);
@@ -322,6 +324,7 @@ pub fn optimize_func_stage2_with_pgo(
             cfg.prune_params(ir, budget)?;
         } else if fold_euclidean_pow2_rem(ir, scratch) {
             cfg_or_ir_mutated = true;
+            post_init_ir_mut = true;
         }
         // 3. LICM (only when natural loops exist) + Dominator GVN/BCE/Store-to-Load + peephole/DCE.
         let mut has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
@@ -361,6 +364,7 @@ pub fn optimize_func_stage2_with_pgo(
         let mut folded_branch = gvn.changed_cfg;
         if sra_changed {
             let gvn2 = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
+            op_flags |= scratch.op_flags;
             folded_branch |= gvn2.changed_cfg;
             if gvn2.changed_ir {
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
@@ -372,7 +376,11 @@ pub fn optimize_func_stage2_with_pgo(
         }
         // 4. Prune redundant/dead phis (and dead cross-block vals if CFG rebuilt) exposed by GVN/branch folding.
         if cfg_rebuilt
-            || ((cfg_or_ir_mutated || gvn.changed_ir)
+            || ((post_init_ir_mut
+                || gvn.changed_ir
+                || arr_fixed_changed
+                || sra_changed
+                || split_sc)
                 && ir.blocks.iter().skip(1).any(|b| !b.params.is_empty()))
         {
             cfg.prune_params(ir, budget)?;
@@ -415,6 +423,7 @@ pub fn optimize_func_stage2_with_pgo(
         // 5-7. Loop-only passes (BCE versioning, loop rotation, constant-trip unrolling, boundary-clamp peeling, SIMD):
         //      skip completely on acyclic functions, and gate specialty passes in O(1) via `op_flags`!
         let mut non_wrap_scaled: HashSet<Val> = fx_set();
+        let mut trampolines_clean = false;
         if has_loops {
             let mut versioned_diamond = false;
             let mut versioned_slow_addrs: HashSet<Val> = fx_set();
@@ -446,11 +455,19 @@ pub fn optimize_func_stage2_with_pgo(
                     }
                 }
             }
-            if expand_loops && rotate_counted_loops(ir, cfg.analysis(ir, budget)?, budget)? {
-                cfg.invalidate_cfg();
-                cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
-                cfg.prune(ir, budget)?;
-                cfg.prune_nonempty_params(ir, budget)?;
+            if expand_loops {
+                let (rotated, rot_need_opt, rot_need_pp) =
+                    rotate_counted_loops(ir, cfg.analysis(ir, budget)?, budget)?;
+                if rotated {
+                    cfg.invalidate_cfg();
+                    if rot_need_opt {
+                        cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                    }
+                    cfg.prune(ir, budget)?;
+                    if rot_need_pp {
+                        cfg.prune_nonempty_params(ir, budget)?;
+                    }
+                }
             }
             if expand_loops && if_convert_two_ptr_merge_loops(ir, cfg.analysis(ir, budget)?) {
                 cfg.invalidate_cfg();
@@ -470,6 +487,7 @@ pub fn optimize_func_stage2_with_pgo(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
                 let gvn = run_gvn(ir, &mut cfg, module, effects, allow_bce, budget, scratch)?;
+                op_flags |= scratch.op_flags;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 let mut u_mut = gvn.changed_ir;
                 if ir.uses_gc {
@@ -510,11 +528,17 @@ pub fn optimize_func_stage2_with_pgo(
                         cfg.invalidate_cfg();
                         cfg.prune(ir, budget)?;
                     }
-                    if rotate_counted_loops(ir, cfg.analysis(ir, budget)?, budget)? {
+                    let (rotated, rot_need_opt, rot_need_pp) =
+                        rotate_counted_loops(ir, cfg.analysis(ir, budget)?, budget)?;
+                    if rotated {
                         cfg.invalidate_cfg();
-                        cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                        if rot_need_opt {
+                            cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+                        }
                         cfg.prune(ir, budget)?;
-                        cfg.prune_nonempty_params(ir, budget)?;
+                        if rot_need_pp {
+                            cfg.prune_nonempty_params(ir, budget)?;
+                        }
                     }
                 } else if ir.blocks.iter().any(|b| b.is_loop_header)
                     && run_licm_with_guarded_preheader(
@@ -587,7 +611,11 @@ pub fn optimize_func_stage2_with_pgo(
                 if cfg.thread_empty_trampolines(ir) {
                     cfg.prune(ir, budget)?;
                 }
-                if vectorize_pure_outer_loops(ir, cfg.analysis(ir, budget)?)? {
+                trampolines_clean = true;
+                if (op_flags & OP_FLAG_F32_ARITH) != 0
+                    && vectorize_pure_outer_loops(ir, cfg.analysis(ir, budget)?)?
+                {
+                    trampolines_clean = false;
                     cfg.invalidate_cfg();
                     cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                     cfg.prune(ir, budget)?;
@@ -606,6 +634,7 @@ pub fn optimize_func_stage2_with_pgo(
                     &versioned_slow_addrs,
                 )?
             {
+                trampolines_clean = false;
                 cfg.invalidate_cfg();
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 cfg.prune(ir, budget)?;
@@ -617,9 +646,11 @@ pub fn optimize_func_stage2_with_pgo(
                 Default::default()
             };
             if unroll.changed_cfg {
+                trampolines_clean = false;
                 cfg.invalidate_cfg();
             }
             if unroll.changed_ir {
+                trampolines_clean = false;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
@@ -630,6 +661,7 @@ pub fn optimize_func_stage2_with_pgo(
             if (op_flags & OP_FLAG_DIV_REM) != 0
                 && lower_loop_magic_div_i32(ir, cfg.analysis(ir, budget)?)
             {
+                trampolines_clean = false;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 if run_licm_with_guarded_preheader(
                     ir,
@@ -649,6 +681,7 @@ pub fn optimize_func_stage2_with_pgo(
         if pack_slp {
             let packed = pack_slp_loads(ir, &mut cfg, op_flags, module, budget)?;
             if packed {
+                trampolines_clean = false;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
@@ -656,21 +689,26 @@ pub fn optimize_func_stage2_with_pgo(
             if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
                 && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir) | slp_fuse_byte_mask32(ir, module))
             {
+                trampolines_clean = false;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
             }
         } else if (op_flags & OP_FLAG_V128_MEM) != 0 && slp_fuse_byte_mask32(ir, module) {
+            trampolines_clean = false;
             cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
         }
         let scaled_folded =
             allow_bce && !module.memory64 && fold_scaled_mem_addrs(ir, &non_wrap_scaled);
         let mut late_folded = scaled_folded;
-        if share_const_div_rem(ir, cfg.analysis(ir, budget)?) {
+        if (op_flags & (OP_FLAG_SDIV | OP_FLAG_SREM)) == (OP_FLAG_SDIV | OP_FLAG_SREM)
+            && share_const_div_rem(ir, cfg.analysis(ir, budget)?)
+        {
             late_folded = true;
         }
         if scaled_folded {
             let forwarded =
                 forward_loop_carried_scaled_loads(ir, cfg.analysis(ir, budget)?, module);
             if forwarded.changed_cfg {
+                trampolines_clean = false;
                 cfg.invalidate_cfg();
                 cfg.prune(ir, budget)?;
             }
@@ -683,6 +721,7 @@ pub fn optimize_func_stage2_with_pgo(
             }
         }
         if late_folded {
+            trampolines_clean = false;
             cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
         }
         let has_host_reads = !module.extra_memories.is_empty()
@@ -691,12 +730,13 @@ pub fn optimize_func_stage2_with_pgo(
                     && module.extra_memories[mem as usize - 1].host_ro)
             });
         if has_host_reads && thread_short_circuit_joins(ir)? {
+            trampolines_clean = false;
             cfg.invalidate_cfg();
             cfg.prune(ir, budget)?;
             cfg.prune_params(ir, budget)?;
             cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
         }
-        if cfg.thread_empty_trampolines(ir) {
+        if !trampolines_clean && cfg.thread_empty_trampolines(ir) {
             cfg.prune(ir, budget)?;
         }
         if expand_loops
@@ -707,7 +747,9 @@ pub fn optimize_func_stage2_with_pgo(
             cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
             cfg.prune(ir, budget)?;
         }
-        let _ = schedule_loop_fp_chains(ir, cfg.analysis(ir, budget)?);
+        if (op_flags & (OP_FLAG_F32_ARITH | OP_FLAG_F64_ARITH)) != 0 {
+            let _ = schedule_loop_fp_chains(ir, cfg.analysis(ir, budget)?);
+        }
         if expand_loops {
             let _ = schedule_loop_block_list(ir, cfg.analysis(ir, budget)?);
         }
@@ -761,7 +803,7 @@ fn run_gvn(
 fn pack_slp_loads(
     ir: &mut IrFunc,
     cfg: &mut CfgCache,
-    op_flags: u8,
+    op_flags: u16,
     module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Res<bool> {
@@ -773,9 +815,13 @@ fn pack_slp_loads(
         }
         packed = result.changed_ir;
     }
-    packed |= slp_vectorize_f32_packs(ir);
+    if (op_flags & OP_FLAG_F32_MEM) != 0 {
+        packed |= slp_vectorize_f32_packs(ir);
+    }
     packed |= (op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir);
-    packed |= slp_vectorize_int(ir, cfg.analysis(ir, budget)?, module);
+    if (op_flags & OP_FLAG_INT_STORE) != 0 {
+        packed |= slp_vectorize_int(ir, cfg.analysis(ir, budget)?, module);
+    }
     Ok(packed)
 }
 
@@ -2685,12 +2731,16 @@ fn sink_partially_escaping_gc_allocs(
 fn fold_add_scaled(ir: &mut IrFunc, scratch: &mut Stage2Scratch) -> bool {
     let mut has_add = false;
     let mut has_scale = false;
-    for bb in &ir.blocks {
+    'scan: for bb in &ir.blocks {
         for inst in &bb.insts {
             match inst.op {
-                Op::I32Bin(IntBinOp::Add, ..)
-                | Op::I64Bin(IntBinOp::Add, ..)
-                | Op::I32BinImm(IntBinOp::Add | IntBinOp::Sub, ..)
+                Op::I32Bin(IntBinOp::Add, a, b) | Op::I64Bin(IntBinOp::Add, a, b) => {
+                    has_add = true;
+                    if a == b {
+                        has_scale = true;
+                    }
+                }
+                Op::I32BinImm(IntBinOp::Add | IntBinOp::Sub, ..)
                 | Op::I64BinImm(IntBinOp::Add | IntBinOp::Sub, ..) => has_add = true,
                 Op::I32BinImm(IntBinOp::Shl, _, imm) if (1..=3).contains(&((imm as u32) & 31)) => {
                     has_scale = true;
@@ -2701,6 +2751,9 @@ fn fold_add_scaled(ir: &mut IrFunc, scratch: &mut Stage2Scratch) -> bool {
                 Op::I32BinImm(IntBinOp::Mul, _, 2 | 4 | 8)
                 | Op::I64BinImm(IntBinOp::Mul, _, 2 | 4 | 8) => has_scale = true,
                 _ => {}
+            }
+            if has_add && has_scale {
+                break 'scan;
             }
         }
     }

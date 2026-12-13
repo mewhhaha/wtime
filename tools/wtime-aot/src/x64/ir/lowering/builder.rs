@@ -27,9 +27,12 @@ impl Builder {
         needs_stack_check: bool,
         const_fold: bool,
         wasm_insns_hint: usize,
+        est_blocks_hint: usize,
         fn_limits: X64FunctionLimits,
     ) -> Self {
-        let est_vals = wasm_insns_hint.clamp(16, 4096);
+        let est_vals = wasm_insns_hint.clamp(16, 16_384);
+        let mut blocks = Vec::with_capacity(est_blocks_hint.clamp(1, 4096));
+        blocks.push(Block::new(false));
         let mut ir = IrFunc {
             func_index,
             memory64,
@@ -43,7 +46,7 @@ impl Builder {
             } else {
                 Vec::new()
             },
-            blocks: vec![Block::new(false)],
+            blocks,
             val_pool: Vec::with_capacity(est_vals / 2),
             v128_consts: Vec::new(),
             br_tables: Vec::new(),

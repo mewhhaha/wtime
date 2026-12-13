@@ -1,7 +1,7 @@
 //! Branch edge facts, pure-op non-wrap bound propagation, and join block-param bound refinement.
 
 use super::super::CfgDom;
-use super::state::GvnState;
+use super::state::{GvnDefOp, GvnState};
 use crate::x64::ir::{
     BlockId, CmpBranchKind, CmpOp, IntBinOp, IrFunc, Op, Term, Ty, Val, ValRange,
 };
@@ -26,12 +26,12 @@ pub(super) fn apply_edge_fact(edge_fact: EdgeFact, val_tys: &[Ty], st: &mut GvnS
             st.mark_non_zero(y);
             st.push_rel_fact(x, y, true);
             if val_tys[x.0 as usize] == Ty::I32 {
-                if let Some(by) = st.non_wrap_bound[y.0 as usize]
+                if let Some(by) = st.bound(y)
                     && by > 0
                 {
                     st.tighten_bound(x, by - 1);
                 }
-                if let Some(cy) = st.checked_max[y.0 as usize] {
+                if let Some(cy) = st.checked_end(y) {
                     st.record_checked(x, cy.saturating_add(1));
                 }
             }
@@ -39,10 +39,10 @@ pub(super) fn apply_edge_fact(edge_fact: EdgeFact, val_tys: &[Ty], st: &mut GvnS
         EdgeFact::LeU(x, y) => {
             st.push_rel_fact(x, y, false);
             if val_tys[x.0 as usize] == Ty::I32 {
-                if let Some(by) = st.non_wrap_bound[y.0 as usize] {
+                if let Some(by) = st.bound(y) {
                     st.tighten_bound(x, by);
                 }
-                if let Some(cy) = st.checked_max[y.0 as usize] {
+                if let Some(cy) = st.checked_end(y) {
                     st.record_checked(x, cy);
                 }
             }
@@ -90,7 +90,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             if m != 0 {
                 st.mark_non_zero(res);
             }
-            if let Some(b) = st.non_wrap_bound[base.0 as usize] {
+            if let Some(b) = st.bound(base) {
                 let mu = u64::from(m as u32);
                 let hi = b.saturating_add(mu).min(bit_mask_u64(b | mu));
                 if hi <= u64::from(u32::MAX) {
@@ -102,14 +102,14 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             if m != 0 {
                 st.mark_non_zero(res);
             }
-            if let Some(b) = st.non_wrap_bound[base.0 as usize] {
+            if let Some(b) = st.bound(base) {
                 let mu = m as i64 as u64;
                 let hi = b.saturating_add(mu).min(bit_mask_u64(b | mu));
                 st.tighten_bound(res, hi);
             }
         }
         Op::I32BinImm(IntBinOp::Xor, base, m) => {
-            if let Some(b) = st.non_wrap_bound[base.0 as usize] {
+            if let Some(b) = st.bound(base) {
                 let mu = u64::from(m as u32);
                 let hi = b.saturating_add(mu).min(bit_mask_u64(b | mu));
                 if hi <= u64::from(u32::MAX) {
@@ -119,7 +119,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
         }
         Op::I32BinImm(IntBinOp::Add, base, k) if k > 0 => {
             st.insert_add_const(res, base, k as u32);
-            if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            if let Some(b) = st.bound(base)
                 && b.saturating_add(u64::from(k as u32)) <= u32::MAX as u64
             {
                 st.tighten_bound(res, b + u64::from(k as u32));
@@ -127,7 +127,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             }
         }
         Op::I64BinImm(IntBinOp::Add, base, k) if k > 0 => {
-            if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            if let Some(b) = st.bound(base)
                 && let Some(hi) = b.checked_add(k as u64)
             {
                 st.tighten_bound(res, hi);
@@ -138,7 +138,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             let ku = u64::from(k as u32);
             if ku == 0 {
                 st.tighten_bound(res, 0);
-            } else if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            } else if let Some(b) = st.bound(base)
                 && let Some(hi) = b.checked_mul(ku)
                 && hi <= u64::from(u32::MAX)
             {
@@ -149,7 +149,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             let ku = k as u64;
             if ku == 0 {
                 st.tighten_bound(res, 0);
-            } else if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            } else if let Some(b) = st.bound(base)
                 && let Some(hi) = b.checked_mul(ku)
             {
                 st.tighten_bound(res, hi);
@@ -157,34 +157,35 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
         }
         Op::I32BinImm(IntBinOp::And, base, m) => {
             let mu = u64::from(m as u32);
-            let b = st.non_wrap_bound[base.0 as usize].map_or(mu, |x| x.min(mu));
+            let b = st.non_wrap_bound[base.0 as usize].min(mu);
             st.tighten_bound(res, b);
         }
         Op::I64BinImm(IntBinOp::And, base, m) => {
             let mu = m as i64 as u64;
-            let b = st.non_wrap_bound[base.0 as usize].map_or(mu, |x| x.min(mu));
+            let b = st.non_wrap_bound[base.0 as usize].min(mu);
             st.tighten_bound(res, b);
         }
         Op::I32BinImm(IntBinOp::ShrU, base, sh) if (1..32).contains(&sh) => {
             let sh_u = sh as u32;
-            let hi = st.non_wrap_bound[base.0 as usize]
+            let hi = st
+                .bound(base)
                 .map_or(u64::from(u32::MAX >> sh_u), |b| b >> sh_u);
             st.tighten_bound(res, hi);
         }
         Op::I64BinImm(IntBinOp::ShrU, base, sh) if (1..64).contains(&sh) => {
             let sh_u = sh as u32;
-            let hi = st.non_wrap_bound[base.0 as usize].map_or(u64::MAX >> sh_u, |b| b >> sh_u);
+            let hi = st.non_wrap_bound[base.0 as usize] >> sh_u;
             st.tighten_bound(res, hi);
         }
         Op::I32BinImm(IntBinOp::Shl, base, sh) if (1..32).contains(&sh) => {
-            if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            if let Some(b) = st.bound(base)
                 && b <= u64::from(u32::MAX >> (sh as u32))
             {
                 st.tighten_bound(res, b << (sh as u32));
             }
         }
         Op::I64BinImm(IntBinOp::Shl, base, sh) if (1..64).contains(&sh) => {
-            if let Some(b) = st.non_wrap_bound[base.0 as usize]
+            if let Some(b) = st.bound(base)
                 && b <= (u64::MAX >> (sh as u32))
             {
                 st.tighten_bound(res, b << (sh as u32));
@@ -196,77 +197,44 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
         Op::I64BinImm(IntBinOp::RemU, _, d) if d != 0 => {
             st.tighten_bound(res, (d as i64 as u64) - 1);
         }
-        Op::I32Bin(IntBinOp::And, a, b) => {
-            let hi = match (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) {
-                (Some(ba), Some(bb)) => Some(ba.min(bb)),
-                (Some(ba), None) => Some(ba),
-                (None, Some(bb)) => Some(bb),
-                (None, None) => None,
-            };
-            if let Some(h) = hi {
-                st.tighten_bound(res, h);
-            }
-        }
-        Op::I64Bin(IntBinOp::And, a, b) => {
-            let hi = match (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) {
-                (Some(ba), Some(bb)) => Some(ba.min(bb)),
-                (Some(ba), None) => Some(ba),
-                (None, Some(bb)) => Some(bb),
-                (None, None) => None,
-            };
-            if let Some(h) = hi {
-                st.tighten_bound(res, h);
+        Op::I32Bin(IntBinOp::And, a, b) | Op::I64Bin(IntBinOp::And, a, b) => {
+            let hi = st.non_wrap_bound[a.0 as usize].min(st.non_wrap_bound[b.0 as usize]);
+            if hi != u64::MAX {
+                st.tighten_bound(res, hi);
             }
         }
         Op::I32Bin(IntBinOp::Add, a, b) => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) && let Some(hi) = ba.checked_add(bb)
+            if let (Some(ba), Some(bb)) = (st.bound(a), st.bound(b))
+                && let Some(hi) = ba.checked_add(bb)
                 && hi <= u64::from(u32::MAX)
             {
                 st.tighten_bound(res, hi);
             }
         }
         Op::I64Bin(IntBinOp::Add, a, b) => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) && let Some(hi) = ba.checked_add(bb)
+            if let (Some(ba), Some(bb)) = (st.bound(a), st.bound(b))
+                && let Some(hi) = ba.checked_add(bb)
             {
                 st.tighten_bound(res, hi);
             }
         }
         Op::I32Bin(IntBinOp::Mul, a, b) => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) && let Some(hi) = ba.checked_mul(bb)
+            if let (Some(ba), Some(bb)) = (st.bound(a), st.bound(b))
+                && let Some(hi) = ba.checked_mul(bb)
                 && hi <= u64::from(u32::MAX)
             {
                 st.tighten_bound(res, hi);
             }
         }
         Op::I64Bin(IntBinOp::Mul, a, b) => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) && let Some(hi) = ba.checked_mul(bb)
+            if let (Some(ba), Some(bb)) = (st.bound(a), st.bound(b))
+                && let Some(hi) = ba.checked_mul(bb)
             {
                 st.tighten_bound(res, hi);
             }
         }
         Op::I32Bin(IntBinOp::Or | IntBinOp::Xor, a, b) => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) {
+            if let (Some(ba), Some(bb)) = (st.bound(a), st.bound(b)) {
                 let hi = ba.saturating_add(bb).min(bit_mask_u64(ba | bb));
                 if hi <= u64::from(u32::MAX) {
                     st.tighten_bound(res, hi);
@@ -274,13 +242,13 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             }
         }
         Op::I32Bin(IntBinOp::ShrU, a, _) | Op::I64Bin(IntBinOp::ShrU, a, _) => {
-            if let Some(ba) = st.non_wrap_bound[a.0 as usize] {
+            if let Some(ba) = st.bound(a) {
                 st.tighten_bound(res, ba);
             }
         }
         Op::I32Bin(IntBinOp::RemU | IntBinOp::RemUNz, _, d)
         | Op::I64Bin(IntBinOp::RemU | IntBinOp::RemUNz, _, d) => {
-            if let Some(bd) = st.non_wrap_bound[d.0 as usize]
+            if let Some(bd) = st.bound(d)
                 && bd > 0
             {
                 st.tighten_bound(res, bd - 1);
@@ -288,7 +256,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
         }
         Op::I32Bin(IntBinOp::DivU | IntBinOp::DivUNz, a, _)
         | Op::I64Bin(IntBinOp::DivU | IntBinOp::DivUNz, a, _) => {
-            if let Some(ba) = st.non_wrap_bound[a.0 as usize] {
+            if let Some(ba) = st.bound(a) {
                 st.tighten_bound(res, ba);
             }
         }
@@ -309,7 +277,7 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
         Op::I64ExtendI32U(a) => {
             st.tighten_bound(
                 res,
-                st.non_wrap_bound[a.0 as usize].unwrap_or(u64::from(u32::MAX)),
+                st.non_wrap_bound[a.0 as usize].min(u64::from(u32::MAX)),
             );
         }
         Op::AddScaled {
@@ -319,10 +287,8 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             disp,
             is64,
         } if disp >= 0 && shift < 64 => {
-            if let (Some(bb), Some(bi)) = (
-                st.non_wrap_bound[base.0 as usize],
-                st.non_wrap_bound[idx.0 as usize],
-            ) && let Some(scaled) = bi.checked_mul(1u64 << shift)
+            if let (Some(bb), Some(bi)) = (st.bound(base), st.bound(idx))
+                && let Some(scaled) = bi.checked_mul(1u64 << shift)
                 && let Some(s1) = bb.checked_add(scaled)
                 && let Some(hi) = s1.checked_add(disp as u64)
                 && (is64 || hi <= u64::from(u32::MAX))
@@ -331,11 +297,9 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             }
         }
         Op::Select { a, b, .. } => {
-            if let (Some(ba), Some(bb)) = (
-                st.non_wrap_bound[a.0 as usize],
-                st.non_wrap_bound[b.0 as usize],
-            ) {
-                st.tighten_bound(res, ba.max(bb));
+            let hi = st.non_wrap_bound[a.0 as usize].max(st.non_wrap_bound[b.0 as usize]);
+            if hi != u64::MAX {
+                st.tighten_bound(res, hi);
             }
         }
         Op::CmpSelect { kind, a, b, tv, fv } => {
@@ -346,108 +310,77 @@ pub(super) fn record_pure_op_bounds(op: Op, res: Val, st: &mut GvnState<'_>) {
             let fv_b = st.non_wrap_bound[fv.0 as usize];
             let refined_tv = match kind {
                 CmpBranchKind::I32Imm(CmpOp::LtU, imm) if tv == a => {
-                    let lim = u64::from(imm as u32).saturating_sub(1);
-                    Some(tv_b.map_or(lim, |x| x.min(lim)))
+                    tv_b.min(u64::from(imm as u32).saturating_sub(1))
                 }
                 CmpBranchKind::I32Imm(CmpOp::LeU, imm) if tv == a => {
-                    let lim = u64::from(imm as u32);
-                    Some(tv_b.map_or(lim, |x| x.min(lim)))
+                    tv_b.min(u64::from(imm as u32))
                 }
                 CmpBranchKind::I64Imm(CmpOp::LtU, imm) if tv == a => {
-                    let lim = (imm as i64 as u64).saturating_sub(1);
-                    Some(tv_b.map_or(lim, |x| x.min(lim)))
+                    tv_b.min((imm as i64 as u64).saturating_sub(1))
                 }
-                CmpBranchKind::I64Imm(CmpOp::LeU, imm) if tv == a => {
-                    let lim = imm as i64 as u64;
-                    Some(tv_b.map_or(lim, |x| x.min(lim)))
-                }
+                CmpBranchKind::I64Imm(CmpOp::LeU, imm) if tv == a => tv_b.min(imm as i64 as u64),
                 CmpBranchKind::I32(CmpOp::LtU) | CmpBranchKind::I64(CmpOp::LtU) if tv == a => {
-                    match (tv_b, st.non_wrap_bound[b.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y.saturating_sub(1))),
-                        (None, Some(y)) => Some(y.saturating_sub(1)),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
+                    let yb = st.non_wrap_bound[b.0 as usize];
+                    if yb != u64::MAX {
+                        tv_b.min(yb.saturating_sub(1))
+                    } else {
+                        tv_b
                     }
                 }
                 CmpBranchKind::I32(CmpOp::LeU) | CmpBranchKind::I64(CmpOp::LeU) if tv == a => {
-                    match (tv_b, st.non_wrap_bound[b.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (None, Some(y)) => Some(y),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
-                    }
+                    tv_b.min(st.non_wrap_bound[b.0 as usize])
                 }
                 CmpBranchKind::I32(CmpOp::GtU) | CmpBranchKind::I64(CmpOp::GtU) if tv == b => {
-                    match (tv_b, st.non_wrap_bound[a.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y.saturating_sub(1))),
-                        (None, Some(y)) => Some(y.saturating_sub(1)),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
+                    let yb = st.non_wrap_bound[a.0 as usize];
+                    if yb != u64::MAX {
+                        tv_b.min(yb.saturating_sub(1))
+                    } else {
+                        tv_b
                     }
                 }
                 CmpBranchKind::I32(CmpOp::GeU) | CmpBranchKind::I64(CmpOp::GeU) if tv == b => {
-                    match (tv_b, st.non_wrap_bound[a.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (None, Some(y)) => Some(y),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
-                    }
+                    tv_b.min(st.non_wrap_bound[a.0 as usize])
                 }
                 _ => tv_b,
             };
             let refined_fv = match kind {
                 CmpBranchKind::I32Imm(CmpOp::GeU, imm) if fv == a => {
-                    let lim = u64::from(imm as u32).saturating_sub(1);
-                    Some(fv_b.map_or(lim, |x| x.min(lim)))
+                    fv_b.min(u64::from(imm as u32).saturating_sub(1))
                 }
                 CmpBranchKind::I32Imm(CmpOp::GtU, imm) if fv == a => {
-                    let lim = u64::from(imm as u32);
-                    Some(fv_b.map_or(lim, |x| x.min(lim)))
+                    fv_b.min(u64::from(imm as u32))
                 }
                 CmpBranchKind::I64Imm(CmpOp::GeU, imm) if fv == a => {
-                    let lim = (imm as i64 as u64).saturating_sub(1);
-                    Some(fv_b.map_or(lim, |x| x.min(lim)))
+                    fv_b.min((imm as i64 as u64).saturating_sub(1))
                 }
-                CmpBranchKind::I64Imm(CmpOp::GtU, imm) if fv == a => {
-                    let lim = imm as i64 as u64;
-                    Some(fv_b.map_or(lim, |x| x.min(lim)))
-                }
+                CmpBranchKind::I64Imm(CmpOp::GtU, imm) if fv == a => fv_b.min(imm as i64 as u64),
                 CmpBranchKind::I32(CmpOp::GeU) | CmpBranchKind::I64(CmpOp::GeU) if fv == a => {
-                    match (fv_b, st.non_wrap_bound[b.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y.saturating_sub(1))),
-                        (None, Some(y)) => Some(y.saturating_sub(1)),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
+                    let yb = st.non_wrap_bound[b.0 as usize];
+                    if yb != u64::MAX {
+                        fv_b.min(yb.saturating_sub(1))
+                    } else {
+                        fv_b
                     }
                 }
                 CmpBranchKind::I32(CmpOp::GtU) | CmpBranchKind::I64(CmpOp::GtU) if fv == a => {
-                    match (fv_b, st.non_wrap_bound[b.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (None, Some(y)) => Some(y),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
-                    }
+                    fv_b.min(st.non_wrap_bound[b.0 as usize])
                 }
                 CmpBranchKind::I32(CmpOp::LeU) | CmpBranchKind::I64(CmpOp::LeU) if fv == b => {
-                    match (fv_b, st.non_wrap_bound[a.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y.saturating_sub(1))),
-                        (None, Some(y)) => Some(y.saturating_sub(1)),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
+                    let yb = st.non_wrap_bound[a.0 as usize];
+                    if yb != u64::MAX {
+                        fv_b.min(yb.saturating_sub(1))
+                    } else {
+                        fv_b
                     }
                 }
                 CmpBranchKind::I32(CmpOp::LtU) | CmpBranchKind::I64(CmpOp::LtU) if fv == b => {
-                    match (fv_b, st.non_wrap_bound[a.0 as usize]) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (None, Some(y)) => Some(y),
-                        (Some(x), None) => Some(x),
-                        (None, None) => None,
-                    }
+                    fv_b.min(st.non_wrap_bound[a.0 as usize])
                 }
                 _ => fv_b,
             };
-            if let (Some(ba), Some(bb)) = (refined_tv, refined_fv) {
-                st.tighten_bound(res, ba.max(bb));
+            let combined = refined_tv.max(refined_fv);
+            if combined != u64::MAX {
+                st.tighten_bound(res, combined);
             }
         }
         _ => {}
@@ -483,27 +416,26 @@ pub(super) fn compute_child_edge_fact(
                             let ku = imm as u32;
                             if uses_gc && imm == 0 && matches!(eff, CmpOp::Eq | CmpOp::Ne) {
                                 let (eff_cond, inverted) = match st.def_op[a.0 as usize] {
-                                    Some(Op::I32Eqz(inner)) => (inner, true),
+                                    GvnDefOp::I32Eqz(inner) => (inner, true),
                                     _ => (a, false),
                                 };
                                 let truth = matches!(eff, CmpOp::Ne) ^ inverted;
                                 match st.def_op[eff_cond.0 as usize] {
-                                    Some(Op::RefTest {
+                                    GvnDefOp::RefTest {
                                         val,
                                         nullable,
                                         heap,
-                                    }) => {
+                                    } => {
                                         ef = EdgeFact::RefTest(val, nullable, heap, truth);
                                     }
-                                    Some(Op::RefTestDescEq {
+                                    GvnDefOp::RefTestDescEq {
                                         val,
                                         nullable,
                                         heap,
-                                        ..
-                                    }) if truth => {
+                                    } if truth => {
                                         ef = EdgeFact::RefTest(val, nullable, heap, true);
                                     }
-                                    Some(Op::I64Eqz(val)) if !truth => {
+                                    GvnDefOp::I64Eqz(val) if !truth => {
                                         ef = EdgeFact::NonZero(val);
                                     }
                                     _ => {}
@@ -549,10 +481,8 @@ pub(super) fn compute_child_edge_fact(
                         }
                         CmpBranchKind::I32(cop) => {
                             let eff = if on_then { cop } else { cop.invert_int() };
-                            let non_neg = |v: Val| {
-                                st.non_wrap_bound[v.0 as usize]
-                                    .is_some_and(|ub| ub <= i32::MAX as u64)
-                            };
+                            let non_neg =
+                                |v: Val| st.non_wrap_bound[v.0 as usize] <= i32::MAX as u64;
                             match eff {
                                 CmpOp::LtU => ef = EdgeFact::LtU(a, b),
                                 CmpOp::GtU => ef = EdgeFact::LtU(b, a),
@@ -608,27 +538,26 @@ pub(super) fn compute_child_edge_fact(
                 let on_else = child == else_bb.0;
                 if on_then || on_else {
                     let (eff_cond, inverted) = match st.def_op[cond.0 as usize] {
-                        Some(Op::I32Eqz(inner)) => (inner, true),
+                        GvnDefOp::I32Eqz(inner) => (inner, true),
                         _ => (cond, false),
                     };
                     let truth = on_then ^ inverted;
                     match st.def_op[eff_cond.0 as usize] {
-                        Some(Op::RefTest {
+                        GvnDefOp::RefTest {
                             val,
                             nullable,
                             heap,
-                        }) => {
+                        } => {
                             ef = EdgeFact::RefTest(val, nullable, heap, truth);
                         }
-                        Some(Op::RefTestDescEq {
+                        GvnDefOp::RefTestDescEq {
                             val,
                             nullable,
                             heap,
-                            ..
-                        }) if truth => {
+                        } if truth => {
                             ef = EdgeFact::RefTest(val, nullable, heap, true);
                         }
-                        Some(Op::I64Eqz(val)) if !truth => {
+                        GvnDefOp::I64Eqz(val) if !truth => {
                             ef = EdgeFact::NonZero(val);
                         }
                         _ => {}
@@ -643,35 +572,22 @@ pub(super) fn compute_child_edge_fact(
 }
 
 /// Returns `x` if `v` is defined by an unsigned minimum `CmpSelect` clamping `x` (`min_u(x, _) <=u x`).
-fn unwrap_min_u_src(v: Val, def_op: &[Option<Op>], const32: &[Option<i32>]) -> Option<Val> {
-    let op = def_op.get(v.0 as usize).copied().flatten()?;
-    let Op::CmpSelect { kind, a, b, tv, fv } = op else {
-        return None;
-    };
-    let const_u32 = |val: Val| -> Option<u32> {
-        const32
-            .get(val.0 as usize)
-            .copied()
-            .flatten()
-            .or_else(|| match def_op.get(val.0 as usize).copied().flatten() {
-                Some(Op::ConstI32(c)) => Some(c),
-                _ => None,
-            })
-            .map(|c| c as u32)
-    };
-    match kind {
-        CmpBranchKind::I32Imm(CmpOp::LtU | CmpOp::LeU, imm)
-            if tv == a && const_u32(fv).is_some_and(|c| c <= (imm as u32)) =>
-        {
-            Some(a)
+fn unwrap_min_u_src(v: Val, def_op: &[GvnDefOp], const32: &[Option<i32>]) -> Option<Val> {
+    let op = def_op.get(v.0 as usize).copied()?;
+    match op {
+        GvnDefOp::CmpSelectMinU(a) => Some(a),
+        GvnDefOp::CmpSelectMinUImm { a, other, imm } => {
+            let c = const32
+                .get(other.0 as usize)
+                .copied()
+                .flatten()
+                .or_else(|| match def_op.get(other.0 as usize).copied() {
+                    Some(GvnDefOp::ConstI32(c)) => Some(c),
+                    _ => None,
+                })
+                .map(|c| c as u32)?;
+            (c <= imm).then_some(a)
         }
-        CmpBranchKind::I32Imm(CmpOp::GtU | CmpOp::GeU, imm)
-            if fv == a && const_u32(tv).is_some_and(|c| c <= (imm as u32)) =>
-        {
-            Some(a)
-        }
-        CmpBranchKind::I32(CmpOp::LtU | CmpOp::LeU) if tv == a && fv == b => Some(a),
-        CmpBranchKind::I32(CmpOp::GtU | CmpOp::GeU) if tv == b && fv == a => Some(a),
         _ => None,
     }
 }
@@ -682,7 +598,7 @@ fn extract_term_i32_cmp(
     cur_bb: u32,
     ir: &IrFunc,
     dom: &CfgDom,
-    def_op: &[Option<Op>],
+    def_op: &[GvnDefOp],
 ) -> Option<(CmpBranchKind, Val, Val, BlockId, BlockId)> {
     let pred_bb = &ir.blocks[cur_bb as usize];
     match pred_bb.term {
@@ -700,33 +616,41 @@ fn extract_term_i32_cmp(
             else_bb,
             ..
         } if then_bb != else_bb => {
-            let op = def_op.get(cond.0 as usize).copied().flatten().or_else(|| {
-                let mut b = cur_bb;
-                for _ in 0..16 {
-                    if let Some(found) = ir.blocks[b as usize]
-                        .insts
-                        .iter()
-                        .rev()
-                        .find(|ins| ins.res == Some(cond))
-                        .map(|ins| ins.op)
-                    {
-                        return Some(found);
-                    }
-                    let parent = dom.idom[b as usize];
-                    if parent == b || parent == u32::MAX {
-                        break;
-                    }
-                    b = parent;
+            match def_op.get(cond.0 as usize).copied() {
+                Some(GvnDefOp::I32Cmp(cop, a, b)) => {
+                    return Some((CmpBranchKind::I32(cop), a, b, then_bb, else_bb));
                 }
-                None
-            })?;
-            match op {
-                Op::I32Cmp(cop, a, b) => Some((CmpBranchKind::I32(cop), a, b, then_bb, else_bb)),
-                Op::I32CmpImm(cop, a, imm) => {
-                    Some((CmpBranchKind::I32Imm(cop, imm), a, a, then_bb, else_bb))
+                Some(GvnDefOp::I32CmpImm(cop, a, imm)) => {
+                    return Some((CmpBranchKind::I32Imm(cop, imm), a, a, then_bb, else_bb));
                 }
-                _ => None,
+                _ => {}
             }
+            let mut b = cur_bb;
+            for _ in 0..16 {
+                if let Some(found) = ir.blocks[b as usize]
+                    .insts
+                    .iter()
+                    .rev()
+                    .find(|ins| ins.res == Some(cond))
+                    .map(|ins| ins.op)
+                {
+                    return match found {
+                        Op::I32Cmp(cop, a, b) => {
+                            Some((CmpBranchKind::I32(cop), a, b, then_bb, else_bb))
+                        }
+                        Op::I32CmpImm(cop, a, imm) => {
+                            Some((CmpBranchKind::I32Imm(cop, imm), a, a, then_bb, else_bb))
+                        }
+                        _ => None,
+                    };
+                }
+                let parent = dom.idom[b as usize];
+                if parent == b || parent == u32::MAX {
+                    break;
+                }
+                b = parent;
+            }
+            None
         }
         _ => None,
     }
@@ -795,7 +719,7 @@ pub(super) fn refine_join_param_bounds(
         let mut tighten = |b: u64| {
             best = Some(best.map_or(b, |old| old.min(b)));
         };
-        if let Some(b) = st.non_wrap_bound[arg.0 as usize] {
+        if let Some(b) = st.bound(arg) {
             tighten(b);
         }
         if let Some(c) = st.const32[arg.0 as usize] {
@@ -814,7 +738,7 @@ pub(super) fn refine_join_param_bounds(
         // `arg <=u min_src` when `arg = min_u(min_src, C)` (always true for unsigned u32).
         let min_src = unwrap_min_u_src(arg, &st.def_op, &st.const32);
         if let Some(ms) = min_src
-            && let Some(b) = st.non_wrap_bound[ms.0 as usize]
+            && let Some(b) = st.bound(ms)
         {
             tighten(b);
         }
@@ -846,7 +770,7 @@ pub(super) fn refine_join_param_bounds(
                                     if bb.params.contains(&lim) {
                                         return;
                                     }
-                                    if let Some(bl) = st.non_wrap_bound[lim.0 as usize] {
+                                    if let Some(bl) = st.bound(lim) {
                                         if strict {
                                             if bl > 0 {
                                                 tighten(bl - 1);

@@ -60,8 +60,8 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
         return Ok(false);
     }
 
-    let has_unchecked_mem = |set: &HashSet<u32>| -> bool {
-        set.iter().any(|&b| {
+    let has_unchecked_mem = |body: &[u32]| -> bool {
+        body.iter().any(|&b| {
             ir.blocks[b as usize].insts.iter().any(|ins| {
                 matches!(
                     ins.op,
@@ -94,35 +94,14 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                     .map(|&b| ir.blocks[b as usize].insts.len())
                     .sum::<usize>()
                     <= DYN_VER_MAX_INSTS
-                && has_unchecked_mem(&lp.members)
+                && has_unchecked_mem(&lp.body)
         })
         .collect();
     if loops.is_empty() {
         return Ok(false);
     }
 
-    let mut def_block = vec![u32::MAX; ir.val_tys.len()];
-    let mut def_inst: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        for &p in &bb.params {
-            def_block[p.0 as usize] = bi as u32;
-        }
-        for inst in &bb.insts {
-            if let Some(r) = inst.res {
-                def_block[r.0 as usize] = bi as u32;
-                def_inst[r.0 as usize] = Some(inst.op);
-            }
-            match inst.op {
-                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                    for &rv in ir.pool_slice(rets) {
-                        def_block[rv.0 as usize] = bi as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let mut def_tables: Option<(Vec<u32>, Vec<Option<Op>>)> = None;
     let mut versioned_any = false;
     let mut versioned_count = 0usize;
     let mut versioned_body_blocks: HashSet<u32> = fx_set();
@@ -244,6 +223,31 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
         if !body_clean {
             continue;
         }
+
+        let (def_block, def_inst) = def_tables.get_or_insert_with(|| {
+            let mut db = vec![u32::MAX; ir.val_tys.len()];
+            let mut di: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                for &p in &bb.params {
+                    db[p.0 as usize] = bi as u32;
+                }
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        db[r.0 as usize] = bi as u32;
+                        di[r.0 as usize] = Some(inst.op);
+                    }
+                    match inst.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                            for &rv in ir.pool_slice(rets) {
+                                db[rv.0 as usize] = bi as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (db, di)
+        });
 
         // Collect all backedges `(src_bb, args)` into `hdr`.
         let mut backedges: Vec<(u32, ValRange)> = Vec::new();
@@ -376,7 +380,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                 };
                 if let Some((idx_next, lim, signed, inclusive)) = parsed {
                     let lim_ok = match lim {
-                        LimitSpec::Val(lv) => is_inv_i32(lv, &def_block),
+                        LimitSpec::Val(lv) => is_inv_i32(lv, def_block),
                         LimitSpec::Const(c) => {
                             (inclusive || c >= 1) && (!signed || c <= i32::MAX as u32)
                         }
@@ -390,7 +394,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                         {
                             let cand_idx = ir.blocks[hdr as usize].params[pos];
                             if ir.val_tys[cand_idx.0 as usize] == Ty::I32 {
-                                let step_opt = const_step_of(idx_next, cand_idx, &def_inst);
+                                let step_opt = const_step_of(idx_next, cand_idx, def_inst);
                                 if !signed || step_opt.is_some() {
                                     is_bottom_tested = true;
                                     ctrl_bb = latch;
@@ -472,7 +476,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                     };
                     if let Some((cand_idx, lim, signed, inclusive)) = parsed {
                         let lim_ok = match lim {
-                            LimitSpec::Val(lv) => is_inv_i32(lv, &def_block),
+                            LimitSpec::Val(lv) => is_inv_i32(lv, def_block),
                             LimitSpec::Const(c) => {
                                 (inclusive || c >= 1) && (!signed || c <= i32::MAX as u32)
                             }
@@ -491,7 +495,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                             for &(_, be_args) in &backedges {
                                 let sl = ir.pool_slice(be_args);
                                 let st = (pos < sl.len())
-                                    .then(|| const_step_of(sl[pos], cand_idx, &def_inst))
+                                    .then(|| const_step_of(sl[pos], cand_idx, def_inst))
                                     .flatten();
                                 match (same_step, st) {
                                     (None, Some(s)) => same_step = Some(s),
@@ -556,7 +560,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                 for &(_, be_args) in &backedges {
                     let sl = ir.pool_slice(be_args);
                     let st = (pi < sl.len())
-                        .then(|| const_step_of(sl[pi], hp, &def_inst))
+                        .then(|| const_step_of(sl[pi], hp, def_inst))
                         .flatten();
                     match (same_stride, st) {
                         (None, Some(s)) if s % step == 0 => same_stride = Some(s),
@@ -570,7 +574,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                 if ok && let Some(stride_p) = same_stride {
                     let m = u64::from(stride_p / step);
                     if (1..=65_536).contains(&m) {
-                        if let Some(c) = const_of(p_init, &def_inst) {
+                        if let Some(c) = const_of(p_init, def_inst) {
                             bounds.insert(
                                 hp,
                                 DynBound::Affine {
@@ -580,7 +584,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                                 },
                             );
                             co_ind_vals.insert(hp);
-                        } else if is_inv_i32(p_init, &def_block) {
+                        } else if is_inv_i32(p_init, def_block) {
                             bounds.insert(
                                 hp,
                                 DynBound::Affine {
@@ -607,7 +611,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
             if let Some(&b) = bmap.get(&v) {
                 return Some(b);
             }
-            const_of(v, &def_inst).map(DynBound::Const)
+            const_of(v, def_inst).map(DynBound::Const)
         };
 
         let mut record_req = |bnd: DynBound, end_off: u64, uses_co: bool| -> bool {
@@ -670,7 +674,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                                         scale,
                                         add: na,
                                     }),
-                                None if is_inv_i32(x, &def_block) => Some(DynBound::Affine {
+                                None if is_inv_i32(x, def_block) => Some(DynBound::Affine {
                                     base: Some(x),
                                     scale: 0,
                                     add: k,
@@ -680,7 +684,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                             (b, co)
                         }
                         Op::I32Bin(IntBinOp::Add, x, y) => {
-                            if let Some(k) = const_of(y, &def_inst)
+                            if let Some(k) = const_of(y, def_inst)
                                 && k <= i32::MAX as u64
                             {
                                 let co = depends_on_co_ind.contains(&x);
@@ -700,7 +704,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                                     None => None,
                                 };
                                 (b, co)
-                            } else if let Some(k) = const_of(x, &def_inst)
+                            } else if let Some(k) = const_of(x, def_inst)
                                 && k <= i32::MAX as u64
                             {
                                 let co = depends_on_co_ind.contains(&y);
@@ -725,7 +729,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                                 scale,
                                 add,
                             }) = get_dyn_bound(y, &bounds)
-                                && is_inv_i32(x, &def_block)
+                                && is_inv_i32(x, def_block)
                             {
                                 (
                                     Some(DynBound::Affine {
@@ -740,7 +744,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                                 scale,
                                 add,
                             }) = get_dyn_bound(x, &bounds)
-                                && is_inv_i32(y, &def_block)
+                                && is_inv_i32(y, def_block)
                             {
                                 (
                                     Some(DynBound::Affine {
@@ -819,8 +823,8 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                             (Some(DynBound::Const(u64::from(mask as u32))), false)
                         }
                         Op::I32Bin(IntBinOp::And, x, y) => (
-                            const_of(y, &def_inst)
-                                .or_else(|| const_of(x, &def_inst))
+                            const_of(y, def_inst)
+                                .or_else(|| const_of(x, def_inst))
                                 .map(DynBound::Const),
                             false,
                         ),
@@ -991,8 +995,8 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                 dom,
                 mem_page_size_log2: module.memory_page_size_log2,
                 budget,
-                def_block: &mut def_block,
-                def_inst: &mut def_inst,
+                def_block,
+                def_inst,
                 ver_steps: &mut ver_steps,
                 non_wrap_scaled,
                 versioned_body_blocks: &mut versioned_body_blocks,

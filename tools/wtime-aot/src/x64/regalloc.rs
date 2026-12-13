@@ -21,7 +21,7 @@
 mod coalesce;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 
 use super::asm::{Gp, Xmm};
 use super::ir::{IntBinOp, IrFunc, Op, Term, Ty, Val, ValRefKind};
@@ -563,9 +563,21 @@ pub struct AllocResult {
     pub block_live_in_xmm: Vec<u32>,
     /// Sorted by `(block_id, inst_idx)` precise GC safepoint root plans (empty when `!ir.uses_gc`).
     pub safepoints: Vec<SafepointPlan>,
+    /// Compact 1-bit-per-value bitmap of SSA values with exact use count `== 1` across `block_order`,
+    /// reused by x64 emission for single-use load/branch folding without rescanning the IR.
+    pub single_use_bits: Vec<u64>,
 }
 
 impl AllocResult {
+    /// Returns `true` iff `v` has exact use count `1` across reachable `block_order`.
+    #[inline]
+    pub fn is_single_use(&self, v: Val) -> bool {
+        let idx = v.0 as usize;
+        self.single_use_bits
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
     /// Looks up the precise GC safepoint plan for `(block_id, inst_idx)` (`u32::MAX` for terminator).
     pub fn safepoint_for(&self, block_id: u32, inst_idx: u32) -> Option<&SafepointPlan> {
         self.safepoints
@@ -605,14 +617,61 @@ struct Interval {
 struct ActiveEntry {
     start: u32,
     end: u32,
+    cur_start: u32,
+    cur_end: u32,
     seg_off: u32,
     seg_len: u16,
-    reg_idx: u8,
+    cur_seg: u16,
     val: u32,
     score: u64,
     remat: Option<RematConst>,
     remat_addr: Option<(u32, i32, bool)>,
     pinned_by_remat: bool,
+}
+
+impl ActiveEntry {
+    #[inline]
+    fn from_interval(iv: &Interval, pool: &[(u32, u32)], with_remat_addr: bool) -> Self {
+        let (cur_start, cur_end) = if iv.seg_len == 0 {
+            (iv.start, iv.end)
+        } else {
+            pool[iv.seg_off as usize]
+        };
+        Self {
+            start: iv.start,
+            end: iv.end,
+            cur_start,
+            cur_end,
+            seg_off: iv.seg_off,
+            seg_len: iv.seg_len,
+            cur_seg: 0,
+            val: iv.val,
+            score: iv.score,
+            remat: iv.remat,
+            remat_addr: if with_remat_addr { iv.remat_addr } else { None },
+            pinned_by_remat: false,
+        }
+    }
+
+    /// Advance `cur_seg`/`cur_start`/`cur_end` to the first live segment with `seg.1 > pos`.
+    /// Caller guarantees `self.end > pos`.
+    #[inline]
+    fn advance_to(&mut self, pos: u32, pool: &[(u32, u32)]) {
+        if self.cur_end > pos {
+            return;
+        }
+        debug_assert!(self.seg_len > 0);
+        let base = self.seg_off as usize;
+        let slice = &pool[base..base + self.seg_len as usize];
+        let mut idx = self.cur_seg as usize + 1;
+        if idx < slice.len() && slice[idx].1 <= pos {
+            idx += slice[idx..].partition_point(|&(_, end)| end <= pos);
+        }
+        let (s, e) = slice[idx];
+        self.cur_seg = idx as u16;
+        self.cur_start = s;
+        self.cur_end = e;
+    }
 }
 
 #[inline]
@@ -633,31 +692,70 @@ fn segs_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
     false
 }
 
+/// Checks whether an inactive entry (whose current segment satisfies `a.cur_start > iv.start`)
+/// overlaps `iv`.
 #[inline]
-fn active_overlaps_iv(a: &ActiveEntry, iv: &Interval, pool: &[(u32, u32)]) -> bool {
-    if a.end <= iv.start || iv.end <= a.start {
+fn inactive_overlaps_iv(a: &ActiveEntry, iv: &Interval, pool: &[(u32, u32)]) -> bool {
+    if a.cur_start >= iv.end {
         return false;
     }
-    // Linear scan visits intervals in start order. A contiguous active
-    // value necessarily covers the incoming interval's first live tick.
-    if a.seg_len == 0 {
+    if iv.seg_len == 0 {
         return true;
     }
-    let off = a.seg_off as usize;
-    let sa = &pool[off..off + a.seg_len as usize];
-    // Skip holes before the incoming interval, which can be a large
-    // prefix on a long-lived value in a branch-heavy function.
-    let first = if sa[0].1 > iv.start {
-        0
-    } else {
-        sa.partition_point(|&(_, end)| end <= iv.start)
-    };
-    let sa = &sa[first..];
-    if iv.seg_len == 0 {
-        return sa.first().is_some_and(|&(start, _)| start < iv.end);
+    let sa =
+        &pool[a.seg_off as usize + a.cur_seg as usize..a.seg_off as usize + a.seg_len as usize];
+    let sb = &pool[iv.seg_off as usize..iv.seg_off as usize + iv.seg_len as usize];
+    segs_overlap(sa, sb)
+}
+
+#[inline]
+fn advance_reg_slot(
+    covering: &mut Option<ActiveEntry>,
+    inactive: &mut Vec<ActiveEntry>,
+    min_inact: &mut u32,
+    pos: u32,
+    pool: &[(u32, u32)],
+) {
+    if let Some(mut a) = *covering
+        && a.cur_end <= pos
+    {
+        *covering = None;
+        if a.end > pos {
+            a.advance_to(pos, pool);
+            if a.cur_start <= pos {
+                *covering = Some(a);
+            } else {
+                if a.cur_start < *min_inact {
+                    *min_inact = a.cur_start;
+                }
+                inactive.push(a);
+            }
+        }
     }
-    let off = iv.seg_off as usize;
-    segs_overlap(sa, &pool[off..off + iv.seg_len as usize])
+    if pos >= *min_inact {
+        let mut new_min = u32::MAX;
+        let mut i = 0usize;
+        while i < inactive.len() {
+            if inactive[i].end <= pos {
+                inactive.swap_remove(i);
+                continue;
+            }
+            if inactive[i].cur_start <= pos {
+                inactive[i].advance_to(pos, pool);
+                if inactive[i].cur_start <= pos {
+                    let a = inactive.swap_remove(i);
+                    debug_assert!(covering.is_none());
+                    *covering = Some(a);
+                    continue;
+                }
+            }
+            if inactive[i].cur_start < new_min {
+                new_min = inactive[i].cur_start;
+            }
+            i += 1;
+        }
+        *min_inact = new_min;
+    }
 }
 
 // During the register scans, spills are assigned values without a physical slot yet.
@@ -668,41 +766,79 @@ struct SpillColor {
     end: u32,
     offset: i32,
     width: i32,
-    // Empty for a single contiguous live range. Once a color has holes, keep a
-    // disjoint set of exact segments so checking a hole never scans its history.
-    occupied: BTreeMap<u32, u32>,
+    // Empty (`head == occupied.len()`) for a single contiguous live range. Once a
+    // color has holes, keep sorted disjoint segments in `occupied[head..]` so hole
+    // queries and retirements avoid per-node B-tree heap allocations.
+    head: usize,
+    occupied: Vec<(u32, u32)>,
 }
 
 impl SpillColor {
+    #[inline]
     fn fits(&self, start: u32, ranges: &[(u32, u32)]) -> bool {
+        if self.end <= start {
+            return true;
+        }
+        let occ = &self.occupied[self.head..];
+        if occ.is_empty() {
+            return false;
+        }
         // Of the disjoint occupied ranges, only the one starting last before
-        // the candidate's end needs to be checked for overlap.
-        self.end <= start
-            || (!self.occupied.is_empty()
-                && ranges.iter().all(|&(start, end)| {
-                    self.occupied
-                        .range(..end)
-                        .next_back()
-                        .is_none_or(|(_, &prev_end)| prev_end <= start)
-                }))
+        // each candidate range's end needs to be checked for overlap.
+        let mut lo = 0usize;
+        for &(s, e) in ranges {
+            let idx = lo + occ[lo..].partition_point(|&(os, _)| os < e);
+            if idx > 0 && occ[idx - 1].1 > s {
+                return false;
+            }
+            lo = idx;
+        }
+        true
     }
 
     fn occupy(&mut self, iv: &Interval, ranges: &[(u32, u32)]) {
         if self.end <= iv.start {
             self.occupied.clear();
+            self.head = 0;
         } else {
             // A long-lived color may lend the same hole to many short-lived
             // values. Retire their segments as the scan moves past them.
-            while self
-                .occupied
-                .first_key_value()
-                .is_some_and(|(_, &end)| end <= iv.start)
-            {
-                self.occupied.pop_first();
+            while self.head < self.occupied.len() && self.occupied[self.head].1 <= iv.start {
+                self.head += 1;
+            }
+            if self.head > 0 && (self.head >= 64 || self.head * 2 >= self.occupied.len()) {
+                self.occupied.drain(..self.head);
+                self.head = 0;
             }
         }
-        if iv.seg_len != 0 || !self.occupied.is_empty() {
-            self.occupied.extend(ranges.iter().copied());
+        if iv.seg_len != 0 || self.head < self.occupied.len() {
+            if self.head == self.occupied.len()
+                || ranges[0].0 >= self.occupied[self.occupied.len() - 1].1
+            {
+                self.occupied.extend_from_slice(ranges);
+            } else if ranges.len() == 1 {
+                let seg = ranges[0];
+                let pos =
+                    self.head + self.occupied[self.head..].partition_point(|&(os, _)| os < seg.0);
+                self.occupied.insert(pos, seg);
+            } else {
+                let occ = &self.occupied[self.head..];
+                let mut merged = Vec::with_capacity(occ.len() + ranges.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < occ.len() && j < ranges.len() {
+                    if occ[i].0 < ranges[j].0 {
+                        merged.push(occ[i]);
+                        i += 1;
+                    } else {
+                        merged.push(ranges[j]);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&occ[i..]);
+                merged.extend_from_slice(&ranges[j..]);
+                self.occupied = merged;
+                self.head = 0;
+            }
         }
         self.end = self.end.max(iv.end);
     }
@@ -950,26 +1086,40 @@ pub struct RegallocScratch {
     loop_seen: Vec<u32>,
     loop_wl: Vec<u32>,
     cb_hull: Vec<(u32, u32)>,
-    last_use_in_blk: Vec<(u32, u32)>,
+    cb_seg_span: Vec<(u32, u16)>,
+    val_use_head: Vec<u32>,
+    val_use_nodes: Vec<(u32, u32, u32)>,
+    ord_pred_counts: Vec<u32>,
+    ord_pred_offs: Vec<u32>,
+    ord_pred_data: Vec<u32>,
+    live_in_stamp: Vec<u32>,
+    live_out_stamp: Vec<u32>,
+    live_use_stamp: Vec<u32>,
+    live_blk_tick: Vec<u32>,
+    live_dfs_wl: Vec<u32>,
+    live_blks: Vec<u32>,
+    live_val_segs: Vec<(u32, u32)>,
+    wide_vals: Vec<u32>,
+    ord_rpo: Vec<u32>,
+    ord_succ_offs: Vec<u32>,
+    ord_succ_data: Vec<u32>,
+    tile_in: Vec<[u64; 4]>,
+    tile_out: Vec<[u64; 4]>,
+    tile_def: Vec<[u64; 4]>,
+    tile_uses: Vec<(u32, u16, u32)>,
+    tile_segs: Vec<Vec<(u32, u32)>>,
     def_pos: Vec<u32>,
     def_block: Vec<u32>,
     last_use: Vec<u32>,
-    cross_block: Vec<bool>,
     val_remat: Vec<Option<RematConst>>,
     val_remat_addr: Vec<Option<(u32, i32, bool)>>,
     val_iv_span: Vec<(u32, u32, u16)>,
     clobbers: Vec<Clobber>,
     clob_seg: Vec<(u16, u32)>,
-    live_use: Vec<u64>,
-    live_def: Vec<u64>,
-    live_in: Vec<u64>,
-    live_out: Vec<u64>,
-    cb_seg_first: Vec<(u32, u32)>,
-    cb_seg_extra_idx: Vec<u32>,
-    cb_seg_overflow: Vec<bool>,
     segs_pool: Vec<(u32, u32)>,
     cb_id: Vec<u32>,
     cb_vals: Vec<u32>,
+    val_uses: Vec<u32>,
     val_weight: Vec<u32>,
     max_use_loop_depth: Vec<u8>,
     val_non_trap: Vec<bool>,
@@ -977,13 +1127,15 @@ pub struct RegallocScratch {
     hint_xmm: Vec<Option<Xmm>>,
     hint_peers: Vec<[u32; 4]>,
     first_edge_arg: Vec<u32>,
+    join_edges: coalesce::JoinEdges,
+    coalesce: coalesce::CoalesceScratch,
     assigned: Vec<bool>,
     val_clob_gp: Vec<u16>,
     val_clob_xmm: Vec<u32>,
     gp_intervals: Vec<Interval>,
     fp_intervals: Vec<Interval>,
-    active_gp: Vec<ActiveEntry>,
-    active_fp: Vec<ActiveEntry>,
+    inact_gp: [Vec<ActiveEntry>; 12],
+    inact_fp: [Vec<ActiveEntry>; 30],
     gc_safepoint_pos: Vec<u32>,
     gc_call_safepoint_pos: Vec<u32>,
     gc_safepoint_blocks: Vec<bool>,
@@ -1499,7 +1651,21 @@ pub fn allocate_with_config_pgo_and_scratch(
     };
     let n_ord = scratch.postorder.len();
 
-    // 2. Assign linear program positions (2 ticks per instruction: even=use, odd=def).
+    // 2. Single fused pass over reachable blocks: assign linear program positions (2 ticks per
+    //    instruction: even=use, odd=def), record cross-block use blocks for Up-and-Mark liveness,
+    //    collect clobbers/safepoints/ABI stack sizing, and populate loop-weighted priority,
+    //    ABI/copy/two-address hints, join-coalescing edges, and host-ro loop weights.
+    reset_fill(&mut scratch.loop_depth, n_ord, 0u8);
+    if !scratch.backedges.is_empty() {
+        for (ri, &bid) in scratch.postorder.iter().enumerate() {
+            let oi = scratch.block_pos_in_order[bid as usize] as usize;
+            scratch.loop_depth[oi] = scratch.rpo_depth[ri];
+        }
+    }
+    let loop_depth = &scratch.loop_depth;
+    let check_host_ro = cfg.host_ro_mem_mask != 0 && !scratch.backedges.is_empty();
+    let mut host_ro_weights = [0u32; 64];
+
     reset_fill(&mut scratch.block_start, n_ord, 0u32);
     reset_fill(&mut scratch.block_end, n_ord, 0u32);
     let block_start = &mut scratch.block_start;
@@ -1507,18 +1673,92 @@ pub fn allocate_with_config_pgo_and_scratch(
     reset_fill(&mut scratch.def_pos, n_vals, u32::MAX);
     reset_fill(&mut scratch.def_block, n_vals, u32::MAX);
     reset_fill(&mut scratch.last_use, n_vals, 0u32);
-    reset_fill(&mut scratch.cross_block, n_vals, false);
+    reset_fill(&mut scratch.val_use_head, n_vals, u32::MAX);
+    scratch.val_use_nodes.clear();
     reset_fill(&mut scratch.val_remat, n_vals, None);
     reset_fill(&mut scratch.val_remat_addr, n_vals, None);
     scratch.clobbers.clear();
+    reset_fill(&mut scratch.val_uses, n_vals, 0u32);
+    reset_fill(&mut scratch.val_weight, n_vals, 0u32);
+    reset_fill(&mut scratch.max_use_loop_depth, n_vals, 0u8);
+    reset_fill(&mut scratch.val_non_trap, n_vals, false);
+    reset_fill(&mut scratch.hint_gp, n_vals, None);
+    reset_fill(&mut scratch.hint_xmm, n_vals, None);
+    reset_fill(&mut scratch.hint_peers, n_vals, [u32::MAX; 4]);
+    reset_fill(&mut scratch.first_edge_arg, n_vals, u32::MAX);
+    scratch.join_edges.reset(cfg.coalesce_joins, n_vals);
+
     let def_pos = &mut scratch.def_pos;
     let def_block = &mut scratch.def_block;
     let last_use = &mut scratch.last_use;
-    let cross_block = &mut scratch.cross_block;
+    let val_use_head = &mut scratch.val_use_head;
+    let val_use_nodes = &mut scratch.val_use_nodes;
     let val_remat = &mut scratch.val_remat;
     let val_remat_addr = &mut scratch.val_remat_addr;
     let clobbers = &mut scratch.clobbers;
+    let val_uses = &mut scratch.val_uses;
+    let val_weight = &mut scratch.val_weight;
+    let max_use_loop_depth = &mut scratch.max_use_loop_depth;
+    let val_non_trap = &mut scratch.val_non_trap;
+    let hint_gp = &mut scratch.hint_gp;
+    let hint_xmm = &mut scratch.hint_xmm;
+    let hint_peers = &mut scratch.hint_peers;
+    let first_edge_arg = &mut scratch.first_edge_arg;
+    let join_edges = &mut scratch.join_edges;
+    let is_trap_blk_ref = &scratch.is_trap_blk;
+
+    let add_peer = |peers: &mut Vec<[u32; 4]>, a: u32, b: u32| {
+        if a == b {
+            return;
+        }
+        let slot = &mut peers[a as usize];
+        for entry in slot.iter_mut() {
+            if *entry == b {
+                return;
+            }
+            if *entry == u32::MAX {
+                *entry = b;
+                return;
+            }
+        }
+    };
+    // Priority peer insertion for SSA phi / loop-backedge copies: if `b` is already present
+    // (e.g., from a commutative binop operand), append a second vote into any free slot so the
+    // combined operand+phi peer beats a single-vote temporary; otherwise place `b` at slot 0.
+    let add_phi_peer = |peers: &mut Vec<[u32; 4]>, a: u32, b: u32| {
+        if a == b {
+            return;
+        }
+        let slot = &mut peers[a as usize];
+        if slot.contains(&b) {
+            if let Some(free) = slot.iter_mut().find(|e| **e == u32::MAX) {
+                *free = b;
+            }
+            return;
+        }
+        slot[3] = slot[2];
+        slot[2] = slot[1];
+        slot[1] = slot[0];
+        slot[0] = b;
+    };
+
+    // Hint entry params with their incoming ABI registers (zero heap allocation).
+    if !ir.params.is_empty() {
+        let _ = for_each_arg_slot(
+            ir.params.iter().map(|&pv| ir.val_tys[pv.0 as usize]),
+            |idx, slot| {
+                let pv = ir.params[idx];
+                match slot {
+                    AbiSlot::Gp(g) => hint_gp[pv.0 as usize] = Some(g),
+                    AbiSlot::Xmm(x) => hint_xmm[pv.0 as usize] = Some(x),
+                    AbiSlot::Stack(_) => {}
+                }
+            },
+        );
+    }
+
     let mut slp_bcast_avoid_xmm0: Vec<u32> = Vec::new();
+    let mut has_simd_outer_loop = false;
     scratch.gc_safepoint_pos.clear();
     scratch.gc_call_safepoint_pos.clear();
     let gc_safepoint_pos = &mut scratch.gc_safepoint_pos;
@@ -1539,15 +1779,34 @@ pub fn allocate_with_config_pgo_and_scratch(
     let mut tick = 0u32;
     let mut scan_steps: usize = 0;
     for (oi, &bid) in block_order.iter().enumerate() {
+        let oi_u32 = oi as u32;
         let bb = &ir.blocks[bid as usize];
+        let cur_ld = loop_depth[oi];
+        let is_cold_trap =
+            n_blocks > 1 && is_trap_blk_ref.get(bid as usize).copied().unwrap_or(false);
+        let w = if is_cold_trap {
+            1u32
+        } else {
+            match cur_ld {
+                0 => 4u32,
+                1 => 64,
+                2 => 1024,
+                3 => 16_384,
+                _ => 131_072,
+            }
+        };
         block_start[oi] = tick;
         for &p in &bb.params {
             let vi = p.0 as usize;
             def_pos[vi] = tick;
-            def_block[vi] = oi as u32;
+            def_block[vi] = oi_u32;
             // Ensure all params of the same block overlap on `[tick, tick + 1]` so they get distinct locations.
             if last_use[vi] < tick + 1 {
                 last_use[vi] = tick + 1;
+            }
+            val_weight[vi] = val_weight[vi].saturating_add(w);
+            if !is_cold_trap {
+                val_non_trap[vi] = true;
             }
         }
         tick += 2;
@@ -1563,6 +1822,36 @@ pub fn allocate_with_config_pgo_and_scratch(
                 gc_safepoint_blocks[oi] = true;
             }
         }
+        macro_rules! record_use {
+            ($v:expr, $use_tick:expr) => {{
+                let vi = $v.0 as usize;
+                let ut: u32 = $use_tick;
+                val_uses[vi] = val_uses[vi].saturating_add(1);
+                val_weight[vi] = val_weight[vi].saturating_add(w);
+                if !is_cold_trap {
+                    val_non_trap[vi] = true;
+                    if cur_ld > max_use_loop_depth[vi] {
+                        max_use_loop_depth[vi] = cur_ld;
+                    }
+                }
+                if def_block[vi] == oi_u32 {
+                    if ut > last_use[vi] {
+                        last_use[vi] = ut;
+                    }
+                } else {
+                    let h = val_use_head[vi];
+                    if h != u32::MAX && val_use_nodes[h as usize].0 == oi_u32 {
+                        if ut > val_use_nodes[h as usize].1 {
+                            val_use_nodes[h as usize].1 = ut;
+                        }
+                    } else {
+                        let idx = val_use_nodes.len() as u32;
+                        val_use_nodes.push((oi_u32, ut, h));
+                        val_use_head[vi] = idx;
+                    }
+                }
+            }};
+        }
         for inst in &bb.insts {
             scan_steps += 1;
             if let Some(bg) = budget
@@ -1573,20 +1862,22 @@ pub fn allocate_with_config_pgo_and_scratch(
             let pos_use = tick;
             let pos_def = tick + 1;
             let is_gc_alloc = ir.uses_gc && inst.op.is_gc_alloc();
-            inst.op.for_each_use(&ir.val_pool, |v| {
-                let vi = v.0 as usize;
-                if def_block[vi] != oi as u32 {
-                    cross_block[vi] = true;
-                }
-                if pos_use > last_use[vi] {
-                    last_use[vi] = pos_use;
-                }
-            });
+            inst.op
+                .for_each_use(&ir.val_pool, |v| record_use!(v, pos_use));
             if is_gc_alloc {
                 gc_safepoint_pos.push(pos_use);
                 gc_safepoint_blocks[oi] = true;
             }
             match inst.op {
+                Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } => {
+                    if check_host_ro
+                        && cur_ld > 0
+                        && mem != 0
+                        && (cfg.host_ro_mem_mask & (1u64 << (mem - 1))) != 0
+                    {
+                        host_ro_weights[mem as usize - 1] += 1 << cur_ld;
+                    }
+                }
                 Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
                     if cfg.is_store
                         && match inst.op {
@@ -1607,25 +1898,46 @@ pub fn allocate_with_config_pgo_and_scratch(
                         gp_mask: MASK_GP_CALLER,
                         xmm_mask: MASK_XMM_CALLER,
                     });
-                    let arg_stack_bytes = layout_args_stack_bytes(
-                        ir.pool_slice(args)
-                            .iter()
-                            .map(|&av| ir.val_tys[av.0 as usize]),
+                    let arg_slice = ir.pool_slice(args);
+                    let arg_stack_bytes = for_each_arg_slot(
+                        arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
+                        |idx, slot| {
+                            let av = arg_slice[idx];
+                            match slot {
+                                AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
+                                    hint_gp[av.0 as usize] = Some(g);
+                                }
+                                AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
+                                    hint_xmm[av.0 as usize] = Some(x);
+                                }
+                                _ => {}
+                            }
+                        },
                     )?;
                     if arg_stack_bytes > max_outgoing_arg_bytes {
                         max_outgoing_arg_bytes = arg_stack_bytes;
                     }
                     let ret_slice = ir.pool_slice(rets);
-                    for &rv in ret_slice {
-                        let vi = rv.0 as usize;
-                        def_pos[vi] = pos_def;
-                        def_block[vi] = oi as u32;
-                        if last_use[vi] < pos_def + 1 {
-                            last_use[vi] = pos_def + 1;
-                        }
-                    }
-                    let ret_stack_bytes = layout_rets_stack_bytes(
+                    let ret_stack_bytes = for_each_ret_slot(
                         ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
+                        |idx, slot| {
+                            let rv = ret_slice[idx];
+                            let vi = rv.0 as usize;
+                            def_pos[vi] = pos_def;
+                            def_block[vi] = oi_u32;
+                            if last_use[vi] < pos_def + 1 {
+                                last_use[vi] = pos_def + 1;
+                            }
+                            val_weight[vi] = val_weight[vi].saturating_add(w);
+                            if !is_cold_trap {
+                                val_non_trap[vi] = true;
+                            }
+                            match slot {
+                                AbiSlot::Gp(g) => hint_gp[vi] = Some(g),
+                                AbiSlot::Xmm(x) => hint_xmm[vi] = Some(x),
+                                AbiSlot::Stack(_) => {}
+                            }
+                        },
                     )?;
                     if ret_stack_bytes > max_ret_buf_bytes {
                         max_ret_buf_bytes = ret_stack_bytes;
@@ -1783,6 +2095,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                     });
                 }
                 Op::SimdOuterLoop { .. } => {
+                    has_simd_outer_loop = true;
                     clobbers.push(Clobber {
                         pos: pos_use,
                         gp_mask: MASK_RAX_RDX
@@ -1823,64 +2136,242 @@ pub fn allocate_with_config_pgo_and_scratch(
             if let Some(res) = inst.res {
                 let vi = res.0 as usize;
                 def_pos[vi] = pos_def;
-                def_block[vi] = oi as u32;
+                def_block[vi] = oi_u32;
                 if last_use[vi] < pos_def {
                     last_use[vi] = pos_def;
                 }
-                val_remat[vi] = match inst.op {
-                    Op::ConstI32(c) => Some(RematConst::I32(c)),
-                    Op::ConstI64(c) => Some(RematConst::I64(c)),
-                    Op::ConstF32(b) => Some(RematConst::F32(b)),
-                    Op::ConstF64(b) => Some(RematConst::F64(b)),
-                    Op::GcNull | Op::ExternNull => Some(RematConst::I64(0)),
-                    Op::GcConstI31(enc) => Some(RematConst::I64(i64::from(enc))),
+                val_weight[vi] = val_weight[vi].saturating_add(w);
+                if !is_cold_trap {
+                    val_non_trap[vi] = true;
+                }
+                match inst.op {
+                    Op::ConstI32(c) => val_remat[vi] = Some(RematConst::I32(c)),
+                    Op::ConstI64(c) => val_remat[vi] = Some(RematConst::I64(c)),
+                    Op::ConstF32(b) => val_remat[vi] = Some(RematConst::F32(b)),
+                    Op::ConstF64(b) => val_remat[vi] = Some(RematConst::F64(b)),
+                    Op::GcNull | Op::ExternNull => val_remat[vi] = Some(RematConst::I64(0)),
+                    Op::GcConstI31(enc) => val_remat[vi] = Some(RematConst::I64(i64::from(enc))),
                     Op::ExternConstI31(enc) => {
-                        Some(RematConst::I64((GC_EXT_I31_TAG_HI | u64::from(enc)) as i64))
+                        val_remat[vi] =
+                            Some(RematConst::I64((GC_EXT_I31_TAG_HI | u64::from(enc)) as i64));
                     }
-                    _ => None,
-                };
-                val_remat_addr[vi] = match inst.op {
-                    Op::I32BinImm(IntBinOp::Add, base, disp) if disp != 0 => {
-                        Some((base.0, disp, false))
+                    Op::Copy(a) => {
+                        join_edges.add(res.0, a.0, w);
+                        add_peer(hint_peers, res.0, a.0);
+                        add_peer(hint_peers, a.0, res.0);
                     }
-                    Op::I64BinImm(IntBinOp::Add, base, disp) if disp != 0 => {
-                        Some((base.0, disp, true))
+                    Op::I32Bin(bop, a, b) | Op::I64Bin(bop, a, b) => {
+                        add_peer(hint_peers, res.0, a.0);
+                        let tie_w = (w >> 1).max(1);
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Sub
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            join_edges.add_tie(res.0, a.0, tie_w);
+                        }
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            add_peer(hint_peers, res.0, b.0);
+                            join_edges.add_tie(res.0, b.0, tie_w);
+                        }
                     }
-                    _ => None,
-                };
+                    Op::I32BinImm(bop, a, disp) => {
+                        if bop == IntBinOp::Add && disp != 0 {
+                            val_remat_addr[vi] = Some((a.0, disp, false));
+                        }
+                        add_peer(hint_peers, res.0, a.0);
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Sub
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            join_edges.add_tie(res.0, a.0, (w >> 1).max(1));
+                        }
+                    }
+                    Op::I64BinImm(bop, a, disp) => {
+                        if bop == IntBinOp::Add && disp != 0 {
+                            val_remat_addr[vi] = Some((a.0, disp, true));
+                        }
+                        add_peer(hint_peers, res.0, a.0);
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Sub
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            join_edges.add_tie(res.0, a.0, (w >> 1).max(1));
+                        }
+                    }
+                    Op::I32WrapI64(a) | Op::I64ExtendI32U(a) => {
+                        add_peer(hint_peers, res.0, a.0);
+                        join_edges.add_tie(res.0, a.0, (w >> 1).max(1));
+                    }
+                    Op::V128ExtractLane {
+                        kind: super::ir::SimdLaneKind::F64x2 | super::ir::SimdLaneKind::F32x4,
+                        v,
+                        lane: 0,
+                    } => {
+                        add_peer(hint_peers, res.0, v.0);
+                        join_edges.add_tie(res.0, v.0, (w >> 1).max(1));
+                    }
+                    Op::F32Bin(bop, a, b) | Op::F64Bin(bop, a, b) => {
+                        add_peer(hint_peers, res.0, a.0);
+                        let tie_w = (w >> 1).max(1);
+                        join_edges.add_tie(res.0, a.0, tie_w);
+                        if matches!(bop, super::ir::FloatBinOp::Add | super::ir::FloatBinOp::Mul) {
+                            add_peer(hint_peers, res.0, b.0);
+                            join_edges.add_tie(res.0, b.0, tie_w);
+                        }
+                    }
+                    Op::Select { a, b, .. } => {
+                        add_peer(hint_peers, res.0, a.0);
+                        add_peer(hint_peers, res.0, b.0);
+                    }
+                    Op::CmpSelect { tv, fv, .. } => {
+                        add_peer(hint_peers, res.0, fv.0);
+                        add_peer(hint_peers, res.0, tv.0);
+                    }
+                    _ => {}
+                }
             }
             tick += 2;
         }
         let pos_term = tick;
+        let mut wire_edge = |target_bb: u32, args: super::ir::ValRange| {
+            let params = &ir.blocks[target_bb as usize].params;
+            let avals = ir.pool_slice(args);
+            for (&p, &a) in params.iter().zip(avals) {
+                join_edges.add(p.0, a.0, w);
+                add_phi_peer(hint_peers, p.0, a.0);
+                add_phi_peer(hint_peers, a.0, p.0);
+                if a != p {
+                    let prev = first_edge_arg[p.0 as usize];
+                    if prev == u32::MAX {
+                        first_edge_arg[p.0 as usize] = a.0;
+                    } else if prev != a.0 {
+                        add_peer(hint_peers, a.0, prev);
+                        add_peer(hint_peers, prev, a.0);
+                    }
+                }
+            }
+        };
         match bb.term {
+            Term::Jump { target, args } => {
+                for &v in ir.pool_slice(args) {
+                    record_use!(v, pos_term);
+                }
+                wire_edge(target.0, args);
+            }
+            Term::BranchIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                record_use!(cond, pos_term);
+                for &v in ir.pool_slice(then_args) {
+                    record_use!(v, pos_term);
+                }
+                for &v in ir.pool_slice(else_args) {
+                    record_use!(v, pos_term);
+                }
+                wire_edge(then_bb.0, then_args);
+                wire_edge(else_bb.0, else_args);
+            }
+            Term::CmpBranch {
+                kind,
+                a,
+                b,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                record_use!(a, pos_term);
+                if !matches!(
+                    kind,
+                    super::ir::CmpBranchKind::I32Imm(_, _) | super::ir::CmpBranchKind::I64Imm(_, _)
+                ) {
+                    record_use!(b, pos_term);
+                }
+                for &v in ir.pool_slice(then_args) {
+                    record_use!(v, pos_term);
+                }
+                for &v in ir.pool_slice(else_args) {
+                    record_use!(v, pos_term);
+                }
+                wire_edge(then_bb.0, then_args);
+                wire_edge(else_bb.0, else_args);
+            }
+            Term::BrTable { idx, table_idx } => {
+                record_use!(idx, pos_term);
+                let td = &ir.br_tables[table_idx as usize];
+                for &(t, a) in &td.unique_edges {
+                    for &v in ir.pool_slice(a) {
+                        record_use!(v, pos_term);
+                    }
+                    wire_edge(t.0, a);
+                }
+            }
+            Term::Return { vals } => {
+                let ret_slice = ir.pool_slice(vals);
+                for &v in ret_slice {
+                    record_use!(v, pos_term);
+                }
+                let _ = for_each_ret_slot(
+                    ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
+                    |idx, slot| {
+                        let rv = ret_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) if hint_gp[rv.0 as usize].is_none() => {
+                                hint_gp[rv.0 as usize] = Some(g);
+                            }
+                            AbiSlot::Xmm(x) if hint_xmm[rv.0 as usize].is_none() => {
+                                hint_xmm[rv.0 as usize] = Some(x);
+                            }
+                            _ => {}
+                        }
+                    },
+                );
+            }
             Term::CallCatch {
                 func,
                 args,
                 ok_bb,
+                catch_bb,
                 catch_args,
                 ..
             } => {
                 if cfg.is_store && ir.callee_may_switch_context(func) {
                     needs_store_saved_r15 = true;
                 }
-                for &v in ir.pool_slice(args) {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term > last_use[vi] {
-                        last_use[vi] = pos_term;
-                    }
+                let arg_slice = ir.pool_slice(args);
+                for &v in arg_slice {
+                    record_use!(v, pos_term);
                 }
                 for &v in ir.pool_slice(catch_args) {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term + 1 > last_use[vi] {
-                        last_use[vi] = pos_term + 1;
-                    }
+                    record_use!(v, pos_term + 1);
                 }
+                wire_edge(catch_bb.0, catch_args);
                 clobbers.push(Clobber {
                     pos: pos_term,
                     gp_mask: MASK_GP_CALLER,
@@ -1891,19 +2382,35 @@ pub fn allocate_with_config_pgo_and_scratch(
                     gc_call_safepoint_pos.push(pos_term);
                     gc_safepoint_blocks[oi] = true;
                 }
-                let arg_stack_bytes = layout_args_stack_bytes(
-                    ir.pool_slice(args)
-                        .iter()
-                        .map(|&av| ir.val_tys[av.0 as usize]),
+                let arg_stack_bytes = for_each_arg_slot(
+                    arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
+                    |idx, slot| {
+                        let av = arg_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
+                                hint_gp[av.0 as usize] = Some(g);
+                            }
+                            AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
+                                hint_xmm[av.0 as usize] = Some(x);
+                            }
+                            _ => {}
+                        }
+                    },
                 )?;
                 if arg_stack_bytes > max_outgoing_arg_bytes {
                     max_outgoing_arg_bytes = arg_stack_bytes;
                 }
-                let ret_stack_bytes = layout_rets_stack_bytes(
-                    ir.blocks[ok_bb.0 as usize]
-                        .params
-                        .iter()
-                        .map(|&rv| ir.val_tys[rv.0 as usize]),
+                let ret_slice = &ir.blocks[ok_bb.0 as usize].params;
+                let ret_stack_bytes = for_each_ret_slot(
+                    ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
+                    |idx, slot| {
+                        let rv = ret_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) => hint_gp[rv.0 as usize] = Some(g),
+                            AbiSlot::Xmm(x) => hint_xmm[rv.0 as usize] = Some(x),
+                            AbiSlot::Stack(_) => {}
+                        }
+                    },
                 )?;
                 if ret_stack_bytes > max_ret_buf_bytes {
                     max_ret_buf_bytes = ret_stack_bytes;
@@ -1913,39 +2420,22 @@ pub fn allocate_with_config_pgo_and_scratch(
                 idx,
                 args,
                 ok_bb,
+                catch_bb,
                 catch_args,
                 ..
             } => {
                 if cfg.is_store {
                     needs_store_saved_r15 = true;
                 }
-                {
-                    let vi = idx.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term > last_use[vi] {
-                        last_use[vi] = pos_term;
-                    }
-                }
-                for &v in ir.pool_slice(args) {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term > last_use[vi] {
-                        last_use[vi] = pos_term;
-                    }
+                record_use!(idx, pos_term);
+                let arg_slice = ir.pool_slice(args);
+                for &v in arg_slice {
+                    record_use!(v, pos_term);
                 }
                 for &v in ir.pool_slice(catch_args) {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term + 1 > last_use[vi] {
-                        last_use[vi] = pos_term + 1;
-                    }
+                    record_use!(v, pos_term + 1);
                 }
+                wire_edge(catch_bb.0, catch_args);
                 clobbers.push(Clobber {
                     pos: pos_term,
                     gp_mask: MASK_GP_CALLER,
@@ -1956,38 +2446,58 @@ pub fn allocate_with_config_pgo_and_scratch(
                     gc_call_safepoint_pos.push(pos_term);
                     gc_safepoint_blocks[oi] = true;
                 }
-                let arg_stack_bytes = layout_args_stack_bytes(
-                    ir.pool_slice(args)
-                        .iter()
-                        .map(|&av| ir.val_tys[av.0 as usize]),
+                let arg_stack_bytes = for_each_arg_slot(
+                    arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
+                    |idx, slot| {
+                        let av = arg_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
+                                hint_gp[av.0 as usize] = Some(g);
+                            }
+                            AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
+                                hint_xmm[av.0 as usize] = Some(x);
+                            }
+                            _ => {}
+                        }
+                    },
                 )?;
                 if arg_stack_bytes > max_outgoing_arg_bytes {
                     max_outgoing_arg_bytes = arg_stack_bytes;
                 }
-                let ret_stack_bytes = layout_rets_stack_bytes(
-                    ir.blocks[ok_bb.0 as usize]
-                        .params
-                        .iter()
-                        .map(|&rv| ir.val_tys[rv.0 as usize]),
+                let ret_slice = &ir.blocks[ok_bb.0 as usize].params;
+                let ret_stack_bytes = for_each_ret_slot(
+                    ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
+                    |idx, slot| {
+                        let rv = ret_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) => hint_gp[rv.0 as usize] = Some(g),
+                            AbiSlot::Xmm(x) => hint_xmm[rv.0 as usize] = Some(x),
+                            AbiSlot::Stack(_) => {}
+                        }
+                    },
                 )?;
                 if ret_stack_bytes > max_ret_buf_bytes {
                     max_ret_buf_bytes = ret_stack_bytes;
                 }
             }
             Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
-                bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term > last_use[vi] {
-                        last_use[vi] = pos_term;
-                    }
-                });
-                let arg_stack_bytes = layout_args_stack_bytes(
-                    ir.pool_slice(args)
-                        .iter()
-                        .map(|&av| ir.val_tys[av.0 as usize]),
+                bb.term
+                    .for_each_use(&ir.val_pool, &ir.br_tables, |v| record_use!(v, pos_term));
+                let arg_slice = ir.pool_slice(args);
+                let arg_stack_bytes = for_each_arg_slot(
+                    arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
+                    |idx, slot| {
+                        let av = arg_slice[idx];
+                        match slot {
+                            AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
+                                hint_gp[av.0 as usize] = Some(g);
+                            }
+                            AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
+                                hint_xmm[av.0 as usize] = Some(x);
+                            }
+                            _ => {}
+                        }
+                    },
                 )?;
                 if cfg.is_store {
                     max_outgoing_arg_bytes = max_outgoing_arg_bytes.max(arg_stack_bytes);
@@ -2007,17 +2517,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                     }
                 }
             }
-            _ => {
-                bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                    let vi = v.0 as usize;
-                    if def_block[vi] != oi as u32 {
-                        cross_block[vi] = true;
-                    }
-                    if pos_term > last_use[vi] {
-                        last_use[vi] = pos_term;
-                    }
-                });
-            }
+            Term::ThrowActive | Term::Unreachable => {}
         }
         block_end[oi] = if matches!(
             bb.term,
@@ -2030,767 +2530,665 @@ pub fn allocate_with_config_pgo_and_scratch(
         tick += 2;
     }
 
-    // 3. Exact cross-block liveness ONLY for values with `cross_block[v] == true`.
+    // Reserve registers only if there are host reads inside a loop. Cache the
+    // memory with the most loop reads, weighting nested loops more heavily.
+    let cached_host_ro = if check_host_ro {
+        host_ro_weights
+            .into_iter()
+            .enumerate()
+            .max_by_key(|&(idx, weight)| (weight, Reverse(idx)))
+            .filter(|&(_, weight)| weight != 0)
+            .map(|(idx, _)| idx as u32 + 1)
+    } else {
+        None
+    };
+    let mut gp_alloc_buf = [Gp::Rax; 12];
+    gp_alloc_buf[..GP_CALLER_SAVED.len()].copy_from_slice(&GP_CALLER_SAVED);
+    let mut gp_alloc_len = GP_CALLER_SAVED.len();
+    for &reg in gp_callee {
+        if cached_host_ro.is_none() || !matches!(reg, HOST_RO_BASE | HOST_RO_LEN) {
+            gp_alloc_buf[gp_alloc_len] = reg;
+            gp_alloc_len += 1;
+        }
+    }
+    let gp_alloc = &gp_alloc_buf[..gp_alloc_len];
+
+    // 3. Exact SSA cross-block liveness: hybrid per-value backward Up-and-Mark DFS
+    //    (Brandner / Boissinot Algorithm 6) for narrow live ranges (`<= 32` blocks) with
+    //    automatic spillover to L2-resident 256-wide (`[u64; 4]`) postorder bitset dataflow
+    //    for wide values on large CFGs, avoiding O(|wide| * |E|) per-value DFS traversals.
     reset_fill(&mut scratch.cb_id, n_vals, u32::MAX);
     scratch.cb_vals.clear();
     let cb_id = &mut scratch.cb_id;
     let cb_vals = &mut scratch.cb_vals;
+    let val_use_head = &scratch.val_use_head;
+    let val_use_nodes = &scratch.val_use_nodes;
+    let def_pos = &scratch.def_pos;
+    let def_block = &scratch.def_block;
+    let last_use = &scratch.last_use;
+    let block_start = &scratch.block_start;
+    let block_end = &scratch.block_end;
+    let gc_safepoint_pos = &scratch.gc_safepoint_pos;
+    let gc_call_safepoint_pos = &scratch.gc_call_safepoint_pos;
+    let gc_safepoint_blocks = &scratch.gc_safepoint_blocks;
     for vi in 0..n_vals {
-        if cross_block[vi] && def_pos[vi] != u32::MAX {
+        if val_use_head[vi] != u32::MAX && def_pos[vi] != u32::MAX {
             cb_id[vi] = cb_vals.len() as u32;
             cb_vals.push(vi as u32);
         }
     }
     let n_cb = cb_vals.len();
-    let rpo = &scratch.postorder;
-    let rpo_pos = &scratch.rpo_pos;
     let block_pos_in_order = &scratch.block_pos_in_order;
     let succ_offs = &scratch.succ_offs;
     let succ_data = &scratch.succ_data;
-    let has_backedge = n_cb > 0
-        && rpo.iter().enumerate().any(|(ri, &bid)| {
-            let ss = succ_offs[bid as usize] as usize;
-            let se = succ_offs[bid as usize + 1] as usize;
-            succ_data[ss..se].iter().any(|&sid| {
-                let sri = rpo_pos[sid as usize];
-                sri != u32::MAX && sri <= ri as u32
-            })
-        });
     const MAX_SEGS_PER_VAL: usize = 64;
     const MAX_SEG_SLOTS_PER_FN: usize = 65_536;
     const SCRATCH_RECYCLE_CAP: usize = 4096;
-    // Declare `_liveness_guard` BEFORE `cb_*` and `segs_pool` so Rust's LIFO drop order
-    // guarantees all liveness buffers drop BEFORE releasing the reservation even on early return.
+    const WIDE_LIVE_BLK_CAP: usize = 32;
     let mut _liveness_guard = None;
-    let mut cb_seg_first: Vec<(u32, u32)> = Vec::new();
-    let mut cb_seg_extra_idx: Vec<u32> = Vec::new();
-    let mut cb_extra_vecs: Vec<Vec<(u32, u32)>> = Vec::new();
-    let mut cb_seg_overflow: Vec<bool> = Vec::new();
-    let mut saved_live_in: Vec<u64> = Vec::new();
-    let mut saved_live_out: Vec<u64> = Vec::new();
-    let mut saved_live_words: usize = 0;
-    let mut saved_sparse_live_in: Vec<Vec<u32>> = Vec::new();
+    let mut segs_pool = std::mem::take(&mut scratch.segs_pool);
+    segs_pool.clear();
     let mut saved_sparse_live_out: Vec<Vec<u32>> = Vec::new();
-    let mut has_exact_segs = false;
+    let track_gc_out = ir.uses_gc && !gc_safepoint_pos.is_empty();
     if n_cb > 0 {
-        let words = n_cb.div_ceil(64);
-        let matrix_words = n_ord
-            .checked_mul(words)
-            .ok_or("x64: liveness table size overflow")?;
-        let matrix_bytes = matrix_words
-            .checked_mul(4 * 8)
-            .ok_or("x64: liveness table size overflow")?;
-        // Account for BOTH `cb_hull` (8 B/val) and `last_use_in_blk` scratch (8 B/val).
-        let hull_and_scratch_bytes = n_cb
-            .checked_mul(2 * std::mem::size_of::<(u32, u32)>())
-            .ok_or("x64: liveness hull size overflow")?;
-        let base_bytes = matrix_bytes
-            .checked_add(hull_and_scratch_bytes)
-            .ok_or("x64: liveness memory size overflow")?;
-        if base_bytes > MAX_LIVENESS_BYTES {
-            // Giant functions (e.g., multi-MB Wasm-GC runtime dispatchers with tens of thousands
-            // of blocks and SSA values, where only a few dozen values are live at any block edge):
-            // solve exact cross-block liveness using a sparse sorted-Vec<u32> predecessor worklist!
-            let mut s_use: Vec<Vec<u32>> = (0..n_ord).map(|_| Vec::new()).collect();
-            let mut s_def: Vec<Vec<u32>> = (0..n_ord).map(|_| Vec::new()).collect();
-            let mut def_stamp: Vec<u32> = vec![0u32; n_cb];
-            let mut use_stamp: Vec<u32> = vec![0u32; n_cb];
-            let mut stamp: u32 = 0;
-            let mut def_use_steps: usize = 0;
-            for (oi, &bid) in block_order.iter().enumerate() {
-                stamp = stamp.wrapping_add(1);
-                if stamp == 0 {
-                    def_stamp.fill(0);
-                    use_stamp.fill(0);
-                    stamp = 1;
+        // Reserve before building the predecessor lists or allocating the dataflow
+        // matrices. Charge logical entries, including the worst-case segment pool.
+        // Tiling is optional. Fall back to the bounded DFS if its scratch won't fit.
+        let segment_slots = n_cb
+            .saturating_mul(MAX_SEGS_PER_VAL)
+            .min(MAX_SEG_SLOTS_PER_FN);
+        let mut bytes = n_ord
+            .saturating_mul(32) // counts, offsets, four stamps and two worklists
+            .saturating_add(size_of::<u32>())
+            .saturating_add(succ_data.len().saturating_mul(size_of::<u32>()))
+            .saturating_add(n_cb.saturating_mul(20)) // hull, segment span and wide-value index
+            .saturating_add(size_of_val(val_use_nodes.as_slice()))
+            .saturating_add(segment_slots.saturating_mul(size_of::<(u32, u32)>()));
+        if track_gc_out {
+            bytes = bytes.saturating_add(n_ord.saturating_mul(size_of::<Vec<u32>>()));
+        }
+        let tiled_bytes = bytes
+            .saturating_add(n_ord.saturating_mul(3 * size_of::<[u64; 4]>() + 2 * size_of::<u32>()))
+            .saturating_add(size_of::<u32>())
+            .saturating_add(size_of_val(succ_data.as_slice()))
+            .saturating_add(size_of_val(val_use_nodes.as_slice()))
+            .saturating_add(n_cb.min(256) * (MAX_SEGS_PER_VAL + 1) * size_of::<(u32, u32)>());
+        let allow_tiled = (65..=65_536).contains(&n_ord) && tiled_bytes <= MAX_LIVENESS_BYTES;
+        if allow_tiled {
+            bytes = tiled_bytes;
+        }
+        if bytes > MAX_LIVENESS_BYTES {
+            return Err(format!(
+                "x64: liveness matrix ({bytes} B) exceeds cap {MAX_LIVENESS_BYTES} B"
+            ));
+        }
+        let mut max_sparse_elems = budget
+            .map_or(crate::x64::module::MAX_SPARSE_LIVENESS_ELEMS, |b| {
+                b.fn_limits().max_sparse_liveness_elems
+            });
+        if track_gc_out {
+            // Reserve room for GC live-outs up front so workers never wait for
+            // additional memory while holding a partial reservation.
+            let sites = gc_safepoint_blocks.iter().filter(|&&b| b).count();
+            max_sparse_elems = max_sparse_elems
+                .min(sites.saturating_mul(n_cb))
+                .min((MAX_LIVENESS_BYTES - bytes) / size_of::<u32>());
+            bytes += max_sparse_elems * size_of::<u32>();
+        }
+        _liveness_guard = budget.map(|b| b.reserve_liveness(bytes)).transpose()?;
+
+        // Build flat CSR predecessors in `block_order` space.
+        reset_fill(&mut scratch.ord_pred_counts, n_ord, 0u32);
+        let mut total_ord_preds = 0usize;
+        for &bid in &block_order {
+            let ss = succ_offs[bid as usize] as usize;
+            let se = succ_offs[bid as usize + 1] as usize;
+            for &sid in &succ_data[ss..se] {
+                let soi = block_pos_in_order[sid as usize];
+                if soi != u32::MAX {
+                    scratch.ord_pred_counts[soi as usize] += 1;
+                    total_ord_preds += 1;
                 }
-                let bb = &ir.blocks[bid as usize];
-                for &p in &bb.params {
-                    let c = cb_id[p.0 as usize];
-                    if c != u32::MAX && def_stamp[c as usize] != stamp {
-                        def_stamp[c as usize] = stamp;
-                        s_def[oi].push(c);
-                    }
+            }
+        }
+        scratch.ord_pred_offs.clear();
+        scratch.ord_pred_offs.reserve(n_ord + 1);
+        let mut off = 0u32;
+        for oi in 0..n_ord {
+            scratch.ord_pred_offs.push(off);
+            off += scratch.ord_pred_counts[oi];
+            scratch.ord_pred_counts[oi] = scratch.ord_pred_offs[oi];
+        }
+        scratch.ord_pred_offs.push(off);
+        reset_fill(&mut scratch.ord_pred_data, total_ord_preds, 0u32);
+        for (oi, &bid) in block_order.iter().enumerate() {
+            let ss = succ_offs[bid as usize] as usize;
+            let se = succ_offs[bid as usize + 1] as usize;
+            for &sid in &succ_data[ss..se] {
+                let soi = block_pos_in_order[sid as usize];
+                if soi != u32::MAX {
+                    let pos = scratch.ord_pred_counts[soi as usize] as usize;
+                    scratch.ord_pred_counts[soi as usize] = (pos + 1) as u32;
+                    scratch.ord_pred_data[pos] = oi as u32;
                 }
-                for inst in &bb.insts {
-                    def_use_steps += 1;
-                    if let Some(bg) = budget
-                        && (def_use_steps & 4095) == 0
-                    {
-                        bg.check_deadline()?;
-                    }
-                    inst.op.for_each_use(&ir.val_pool, |v| {
-                        let c = cb_id[v.0 as usize];
-                        if c != u32::MAX
-                            && def_stamp[c as usize] != stamp
-                            && use_stamp[c as usize] != stamp
+            }
+        }
+
+        if track_gc_out {
+            saved_sparse_live_out = vec![Vec::new(); n_ord];
+        }
+        reset_fill(&mut scratch.cb_hull, n_cb, (u32::MAX, 0u32));
+        reset_fill(&mut scratch.cb_seg_span, n_cb, (0u32, 0u16));
+        reset_fill(&mut scratch.live_in_stamp, n_ord, 0u32);
+        reset_fill(&mut scratch.live_out_stamp, n_ord, 0u32);
+        reset_fill(&mut scratch.live_use_stamp, n_ord, 0u32);
+        reset_fill(&mut scratch.live_blk_tick, n_ord, 0u32);
+        let ord_pred_offs = &scratch.ord_pred_offs;
+        let ord_pred_data = &scratch.ord_pred_data;
+        let cb_hull = &mut scratch.cb_hull;
+        let cb_seg_span = &mut scratch.cb_seg_span;
+        let in_stamp = &mut scratch.live_in_stamp;
+        let out_stamp = &mut scratch.live_out_stamp;
+        let use_stamp = &mut scratch.live_use_stamp;
+        let blk_tick = &mut scratch.live_blk_tick;
+        let dfs_wl = &mut scratch.live_dfs_wl;
+        let live_blks = &mut scratch.live_blks;
+        let val_segs = &mut scratch.live_val_segs;
+
+        let max_liveness_work = budget.map_or(MAX_LIVENESS_WORK_UNITS, |b| {
+            b.fn_limits().max_liveness_work_units
+        });
+        // Charge every use block, including those handled by the single-edge fast path.
+        let mut work_units = val_use_nodes.len();
+        let check_work = |units: usize| {
+            if units > max_liveness_work {
+                Err(format!(
+                    "x64: function {} liveness work ({units}) exceeds cap {max_liveness_work}",
+                    ir.func_index
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_work(work_units)?;
+        let mut gc_out_elems: usize = 0;
+        let mut stamp: u32 = 0;
+        let allow_holes = n_ord > 2;
+        scratch.wide_vals.clear();
+        let wide_vals = &mut scratch.wide_vals;
+
+        for c in 0..n_cb {
+            if let Some(bg) = budget
+                && (c & 255) == 0
+            {
+                bg.check_deadline()?;
+            }
+            let vi = cb_vals[c] as usize;
+            let def_oi = def_block[vi];
+            let def_t = def_pos[vi];
+            let first_node = val_use_head[vi];
+            // O(1) fast path for the common case: single cross-block use block `u_oi` whose
+            // unique predecessor is `def_oi` (no DFS, no stamp writes, no sorting).
+            if !track_gc_out {
+                let (u_oi, u_tick, next) = val_use_nodes[first_node as usize];
+                if next == u32::MAX {
+                    let ps = ord_pred_offs[u_oi as usize] as usize;
+                    let pe = ord_pred_offs[u_oi as usize + 1] as usize;
+                    if pe - ps == 1 && ord_pred_data[ps] == def_oi {
+                        let s0 = def_t;
+                        let e0 = block_end[def_oi as usize];
+                        let s1 = block_start[u_oi as usize];
+                        let e1 = u_tick.max(s1 + 1);
+                        let ((a_s, a_e), (b_s, b_e)) = if def_oi < u_oi {
+                            ((s0, e0), (s1, e1))
+                        } else {
+                            ((s1, e1), (s0, e0))
+                        };
+                        cb_hull[c] = (a_s, a_e.max(b_e));
+                        if allow_holes
+                            && b_s > a_e + 1
+                            && segs_pool.len().saturating_add(2) <= MAX_SEG_SLOTS_PER_FN
                         {
-                            use_stamp[c as usize] = stamp;
-                            s_use[oi].push(c);
+                            let off = segs_pool.len() as u32;
+                            segs_pool.push((a_s, a_e));
+                            segs_pool.push((b_s, b_e));
+                            cb_seg_span[c] = (off, 2);
                         }
-                    });
-                    if let Some(r) = inst.res {
-                        let c = cb_id[r.0 as usize];
-                        if c != u32::MAX && def_stamp[c as usize] != stamp {
-                            def_stamp[c as usize] = stamp;
-                            s_def[oi].push(c);
-                        }
-                    }
-                    match inst.op {
-                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                            for &r in ir.pool_slice(rets) {
-                                let c = cb_id[r.0 as usize];
-                                if c != u32::MAX && def_stamp[c as usize] != stamp {
-                                    def_stamp[c as usize] = stamp;
-                                    s_def[oi].push(c);
-                                }
-                            }
-                        }
-                        _ => {}
+                        continue;
                     }
                 }
-                bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                    let c = cb_id[v.0 as usize];
-                    if c != u32::MAX
-                        && def_stamp[c as usize] != stamp
-                        && use_stamp[c as usize] != stamp
-                    {
-                        use_stamp[c as usize] = stamp;
-                        s_use[oi].push(c);
+            }
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                in_stamp.fill(0);
+                out_stamp.fill(0);
+                use_stamp.fill(0);
+                stamp = 1;
+            }
+            dfs_wl.clear();
+            live_blks.clear();
+            live_blks.push(def_oi);
+
+            let mut node = first_node;
+            let mut spilled_wide = false;
+            while node != u32::MAX {
+                let (u_oi, u_tick, next) = val_use_nodes[node as usize];
+                let uu = u_oi as usize;
+                use_stamp[uu] = stamp;
+                blk_tick[uu] = u_tick;
+                if in_stamp[uu] != stamp {
+                    in_stamp[uu] = stamp;
+                    live_blks.push(u_oi);
+                    dfs_wl.push(u_oi);
+                    if allow_tiled && live_blks.len() > WIDE_LIVE_BLK_CAP {
+                        spilled_wide = true;
+                        break;
                     }
-                });
-                super::sort::sort_u32(&mut s_use[oi]);
-                super::sort::sort_u32(&mut s_def[oi]);
+                }
+                node = next;
+            }
+            if spilled_wide {
+                wide_vals.push(c as u32);
+                continue;
             }
 
-            // Build predecessor adjacency in `block_order` space.
-            let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n_ord];
-            for (oi, &bid) in block_order.iter().enumerate() {
+            while let Some(b) = dfs_wl.pop() {
+                let ps = ord_pred_offs[b as usize] as usize;
+                let pe = ord_pred_offs[b as usize + 1] as usize;
+                work_units = work_units.saturating_add(pe - ps + 1);
+                check_work(work_units)?;
+                if (work_units & 4095) < (pe - ps + 1)
+                    && let Some(bg) = budget
+                {
+                    bg.check_deadline()?;
+                }
+                for &p in &ord_pred_data[ps..pe] {
+                    let pu = p as usize;
+                    if out_stamp[pu] != stamp {
+                        out_stamp[pu] = stamp;
+                        if p != def_oi && in_stamp[pu] != stamp {
+                            in_stamp[pu] = stamp;
+                            live_blks.push(p);
+                            dfs_wl.push(p);
+                            if allow_tiled && live_blks.len() > WIDE_LIVE_BLK_CAP {
+                                spilled_wide = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if spilled_wide {
+                    break;
+                }
+            }
+            if spilled_wide {
+                wide_vals.push(c as u32);
+                continue;
+            }
+
+            if track_gc_out {
+                for &oi in live_blks.iter() {
+                    let oiu = oi as usize;
+                    if out_stamp[oiu] == stamp && gc_safepoint_blocks[oiu] {
+                        gc_out_elems += 1;
+                        if gc_out_elems > max_sparse_elems {
+                            return Err(format!(
+                                "x64: function {} sparse liveness ({gc_out_elems} elems) exceeds cap {max_sparse_elems}",
+                                ir.func_index
+                            ));
+                        }
+                        saved_sparse_live_out[oiu].push(c as u32);
+                    }
+                }
+            }
+
+            val_segs.clear();
+            let mut hull_s = u32::MAX;
+            let mut hull_e = 0u32;
+            let mut push_blk_range = |oi: u32| {
+                let oiu = oi as usize;
+                let s = if oi == def_oi {
+                    def_t
+                } else {
+                    block_start[oiu]
+                };
+                let e = if out_stamp[oiu] == stamp {
+                    block_end[oiu]
+                } else if oi == def_oi {
+                    last_use[vi].max(s + 1)
+                } else if use_stamp[oiu] == stamp {
+                    blk_tick[oiu].max(s + 1)
+                } else {
+                    s + 1
+                };
+                if s < hull_s {
+                    hull_s = s;
+                }
+                if e > hull_e {
+                    hull_e = e;
+                }
+                if allow_holes {
+                    if let Some(last) = val_segs.last_mut() {
+                        if s <= last.1 + 1 {
+                            if e > last.1 {
+                                last.1 = e;
+                            }
+                        } else if val_segs.len() <= MAX_SEGS_PER_VAL {
+                            val_segs.push((s, e));
+                        }
+                    } else {
+                        val_segs.push((s, e));
+                    }
+                }
+            };
+
+            let n_live = live_blks.len();
+            if n_live > (n_ord >> 2) && n_ord > 64 {
+                for (oi, &ist) in in_stamp.iter().enumerate().take(n_ord) {
+                    if ist == stamp || oi as u32 == def_oi {
+                        push_blk_range(oi as u32);
+                    }
+                }
+            } else {
+                if n_live == 2 {
+                    if live_blks[0] > live_blks[1] {
+                        live_blks.swap(0, 1);
+                    }
+                } else if n_live <= 32 {
+                    for i in 1..n_live {
+                        let key = live_blks[i];
+                        let mut j = i;
+                        while j > 0 && live_blks[j - 1] > key {
+                            live_blks[j] = live_blks[j - 1];
+                            j -= 1;
+                        }
+                        live_blks[j] = key;
+                    }
+                } else {
+                    super::sort::sort_u32(live_blks);
+                }
+                for &oi in live_blks.iter() {
+                    push_blk_range(oi);
+                }
+            }
+
+            cb_hull[c] = (hull_s, hull_e);
+            if allow_holes
+                && val_segs.len() > 1
+                && val_segs.len() <= MAX_SEGS_PER_VAL
+                && segs_pool.len().saturating_add(val_segs.len()) <= MAX_SEG_SLOTS_PER_FN
+            {
+                let off = segs_pool.len() as u32;
+                segs_pool.extend_from_slice(val_segs);
+                cb_seg_span[c] = (off, val_segs.len() as u16);
+            }
+        }
+
+        // Process wide values (`> 32` live blocks) in L2-resident 256-wide (`[u64; 4]`) tiles
+        // using postorder backward bitset dataflow and bit-diff segment extraction.
+        if !wide_vals.is_empty() {
+            let ord_rpo = &mut scratch.ord_rpo;
+            ord_rpo.clear();
+            ord_rpo.reserve(n_ord);
+            for &bid in &scratch.postorder {
+                ord_rpo.push(block_pos_in_order[bid as usize]);
+            }
+            let ord_succ_offs = &mut scratch.ord_succ_offs;
+            let ord_succ_data = &mut scratch.ord_succ_data;
+            ord_succ_offs.clear();
+            ord_succ_offs.reserve(n_ord + 1);
+            ord_succ_data.clear();
+            ord_succ_data.reserve(total_ord_preds);
+            for &bid in &block_order {
+                ord_succ_offs.push(ord_succ_data.len() as u32);
                 let ss = succ_offs[bid as usize] as usize;
                 let se = succ_offs[bid as usize + 1] as usize;
                 for &sid in &succ_data[ss..se] {
                     let soi = block_pos_in_order[sid as usize];
                     if soi != u32::MAX {
-                        preds[soi as usize].push(oi as u32);
+                        ord_succ_data.push(soi);
                     }
                 }
             }
+            ord_succ_offs.push(ord_succ_data.len() as u32);
 
-            // Seed worklist in reverse RPO order (exact 1-pass convergence on DAGs).
-            let mut s_live_in: Vec<Vec<u32>> = vec![Vec::new(); n_ord];
-            let mut s_live_out: Vec<Vec<u32>> = vec![Vec::new(); n_ord];
-            let mut wl: std::collections::VecDeque<u32> =
-                std::collections::VecDeque::with_capacity(n_ord);
-            let mut in_wl = vec![false; n_ord];
-            for &bid_u32 in rpo.iter().rev() {
-                let oi = block_pos_in_order[bid_u32 as usize];
-                if oi != u32::MAX && !in_wl[oi as usize] {
-                    in_wl[oi as usize] = true;
-                    wl.push_back(oi);
-                }
+            let tile_in = &mut scratch.tile_in;
+            let tile_out = &mut scratch.tile_out;
+            let tile_def = &mut scratch.tile_def;
+            reset_fill(tile_in, n_ord, [0u64; 4]);
+            reset_fill(tile_out, n_ord, [0u64; 4]);
+            reset_fill(tile_def, n_ord, [0u64; 4]);
+            let tile_uses = &mut scratch.tile_uses;
+            let tile_segs = &mut scratch.tile_segs;
+            if tile_segs.len() < 256 {
+                tile_segs.resize_with(256, Vec::new);
             }
-            let mut tmp_out: Vec<u32> = Vec::new();
-            let mut tmp_in: Vec<u32> = Vec::new();
-            let mut tmp_merge: Vec<u32> = Vec::new();
-            let mut steps: usize = 0;
-            let mut total_elems: usize = 0;
-            let max_sparse_elems = budget
-                .map_or(crate::x64::module::MAX_SPARSE_LIVENESS_ELEMS, |b| {
-                    b.fn_limits().max_sparse_liveness_elems
-                });
-            while let Some(oi_u32) = wl.pop_front() {
-                steps += 1;
-                if let Some(bg) = budget
-                    && (steps & 1023) == 0
-                {
-                    bg.check_deadline()?;
-                }
-                let oi = oi_u32 as usize;
-                in_wl[oi] = false;
-                let bid = block_order[oi] as usize;
-                let ss = succ_offs[bid] as usize;
-                let se = succ_offs[bid + 1] as usize;
-                tmp_out.clear();
-                for &sid in &succ_data[ss..se] {
-                    let soi = block_pos_in_order[sid as usize];
-                    if soi == u32::MAX {
-                        continue;
-                    }
-                    let sin = &s_live_in[soi as usize];
-                    if sin.is_empty() {
-                        continue;
-                    }
-                    if tmp_out.is_empty() {
-                        tmp_out.extend_from_slice(sin);
-                    } else {
-                        tmp_merge.clear();
-                        let (mut a, mut b) = (0usize, 0usize);
-                        while a < tmp_out.len() && b < sin.len() {
-                            match tmp_out[a].cmp(&sin[b]) {
-                                std::cmp::Ordering::Less => {
-                                    tmp_merge.push(tmp_out[a]);
-                                    a += 1;
-                                }
-                                std::cmp::Ordering::Greater => {
-                                    tmp_merge.push(sin[b]);
-                                    b += 1;
-                                }
-                                std::cmp::Ordering::Equal => {
-                                    tmp_merge.push(tmp_out[a]);
-                                    a += 1;
-                                    b += 1;
-                                }
-                            }
-                        }
-                        tmp_merge.extend_from_slice(&tmp_out[a..]);
-                        tmp_merge.extend_from_slice(&sin[b..]);
-                        std::mem::swap(&mut tmp_out, &mut tmp_merge);
-                    }
-                }
-                // tmp_in = s_use[oi] ∪ (tmp_out \ s_def[oi])
-                tmp_in.clear();
-                let u = &s_use[oi];
-                let d = &s_def[oi];
-                let (mut iu, mut io, mut id) = (0usize, 0usize, 0usize);
-                while iu < u.len() || io < tmp_out.len() {
-                    // Advance `io` past elements in `d`.
-                    while io < tmp_out.len() {
-                        while id < d.len() && d[id] < tmp_out[io] {
-                            id += 1;
-                        }
-                        if id < d.len() && d[id] == tmp_out[io] {
-                            io += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    match (u.get(iu).copied(), tmp_out.get(io).copied()) {
-                        (Some(uv), Some(ov)) => match uv.cmp(&ov) {
-                            std::cmp::Ordering::Less => {
-                                tmp_in.push(uv);
-                                iu += 1;
-                            }
-                            std::cmp::Ordering::Greater => {
-                                tmp_in.push(ov);
-                                io += 1;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                tmp_in.push(uv);
-                                iu += 1;
-                                io += 1;
-                            }
-                        },
-                        (Some(uv), None) => {
-                            tmp_in.push(uv);
-                            iu += 1;
-                        }
-                        (None, Some(ov)) => {
-                            tmp_in.push(ov);
-                            io += 1;
-                        }
-                        (None, None) => break,
-                    }
-                }
-                if tmp_out != s_live_out[oi] {
-                    total_elems = total_elems
-                        .saturating_sub(s_live_out[oi].len())
-                        .saturating_add(tmp_out.len());
-                    s_live_out[oi].clear();
-                    s_live_out[oi].extend_from_slice(&tmp_out);
-                }
-                if tmp_in != s_live_in[oi] {
-                    total_elems = total_elems
-                        .saturating_sub(s_live_in[oi].len())
-                        .saturating_add(tmp_in.len());
-                    if total_elems > max_sparse_elems {
-                        return Err(format!(
-                            "x64: function {} sparse liveness ({total_elems} elems) exceeds cap {max_sparse_elems}",
-                            ir.func_index
-                        ));
-                    }
-                    s_live_in[oi].clear();
-                    s_live_in[oi].extend_from_slice(&tmp_in);
-                    for &p_oi in &preds[oi] {
-                        if !in_wl[p_oi as usize] {
-                            in_wl[p_oi as usize] = true;
-                            wl.push_back(p_oi);
-                        }
-                    }
-                }
-            }
+            let mut hull_s = [u32::MAX; 256];
+            let mut hull_e = [0u32; 256];
+            let mut open_s = [0u32; 256];
+            let mut use_oi_cur = [u32::MAX; 256];
+            let mut use_tick_cur = [0u32; 256];
+            let mut chunk_vi = [0usize; 256];
+            let mut chunk_def_t = [0u32; 256];
 
-            // Compute exact `cb_hull` from sparse `s_live_in`, `s_live_out`, and `s_def`.
-            reset_fill(&mut scratch.cb_hull, n_cb, (u32::MAX, 0u32));
-            reset_fill(&mut scratch.last_use_in_blk, n_cb, (u32::MAX, 0u32));
-            let cb_hull = &mut scratch.cb_hull;
-            let last_use_in_blk = &mut scratch.last_use_in_blk;
-            let mut out_stamp = vec![0u32; n_cb];
-            let mut seen_stamp = vec![0u32; n_cb];
-            let mut blk_stamp: u32 = 0;
-            for (oi, &bid) in block_order.iter().enumerate() {
-                let oi_u32 = oi as u32;
-                let bb = &ir.blocks[bid as usize];
-                let bs = block_start[oi];
-                let be = block_end[oi];
-                let mut t = bs + 2;
-                for inst in &bb.insts {
-                    inst.op.for_each_use(&ir.val_pool, |v| {
-                        let c = cb_id[v.0 as usize];
-                        if c != u32::MAX {
-                            last_use_in_blk[c as usize] = (oi_u32, t);
-                        }
-                    });
-                    t += 2;
+            for (chunk_idx, chunk) in wide_vals.chunks(256).enumerate() {
+                let k = chunk.len();
+                let words = k.div_ceil(64);
+                if chunk_idx > 0 {
+                    tile_in.fill([0u64; 4]);
+                    tile_out.fill([0u64; 4]);
+                    tile_def.fill([0u64; 4]);
                 }
-                let pos_term = t;
-                match bb.term {
-                    Term::CallCatch {
-                        args, catch_args, ..
-                    } => {
-                        for &v in ir.pool_slice(args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
-                        }
-                        for &v in ir.pool_slice(catch_args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term + 1);
-                            }
-                        }
-                    }
-                    Term::CallIndirectCatch {
-                        idx,
-                        args,
-                        catch_args,
-                        ..
-                    } => {
-                        let ci = cb_id[idx.0 as usize];
-                        if ci != u32::MAX {
-                            last_use_in_blk[ci as usize] = (oi_u32, pos_term);
-                        }
-                        for &v in ir.pool_slice(args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
-                        }
-                        for &v in ir.pool_slice(catch_args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term + 1);
-                            }
-                        }
-                    }
-                    _ => {
-                        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
-                        });
+                tile_uses.clear();
+                for j in 0..k {
+                    let c = chunk[j] as usize;
+                    let vi = cb_vals[c] as usize;
+                    chunk_vi[j] = vi;
+                    chunk_def_t[j] = def_pos[vi];
+                    hull_s[j] = u32::MAX;
+                    hull_e[j] = 0;
+                    open_s[j] = 0;
+                    use_oi_cur[j] = u32::MAX;
+                    tile_segs[j].clear();
+                    let w = j >> 6;
+                    let bit = 1u64 << (j & 63);
+                    tile_def[def_block[vi] as usize][w] |= bit;
+                    let mut node = val_use_head[vi];
+                    while node != u32::MAX {
+                        let (u_oi, u_tick, next) = val_use_nodes[node as usize];
+                        tile_in[u_oi as usize][w] |= bit;
+                        tile_uses.push((u_oi, j as u16, u_tick));
+                        node = next;
                     }
                 }
-                blk_stamp = blk_stamp.wrapping_add(1);
-                if blk_stamp == 0 {
-                    out_stamp.fill(0);
-                    seen_stamp.fill(0);
-                    blk_stamp = 1;
-                }
-                for &c in &s_live_out[oi] {
-                    out_stamp[c as usize] = blk_stamp;
-                }
-                for list in [&s_live_in[oi], &s_live_out[oi], &s_def[oi]] {
-                    for &c_u32 in list {
-                        let c = c_u32 as usize;
-                        if seen_stamp[c] == blk_stamp {
-                            continue;
-                        }
-                        seen_stamp[c] = blk_stamp;
-                        let vi = cb_vals[c] as usize;
-                        let s = if def_block[vi] == oi_u32 {
-                            def_pos[vi]
-                        } else {
-                            bs
-                        };
-                        let is_out = out_stamp[c] == blk_stamp;
-                        let e = if is_out {
-                            be
-                        } else if last_use_in_blk[c].0 == oi_u32 {
-                            last_use_in_blk[c].1.max(s + 1)
-                        } else {
-                            s + 1
-                        };
-                        if s < cb_hull[c].0 {
-                            cb_hull[c].0 = s;
-                        }
-                        if e > cb_hull[c].1 {
-                            cb_hull[c].1 = e;
-                        }
-                    }
-                }
-            }
-            saved_sparse_live_in = s_live_in;
-            if ir.uses_gc && !gc_safepoint_pos.is_empty() {
-                for (oi, out_v) in s_live_out.iter_mut().enumerate() {
-                    if !gc_safepoint_blocks[oi] {
-                        *out_v = Vec::new();
-                    }
-                }
-                saved_sparse_live_out = s_live_out;
-            }
-        } else {
-            // Budget exact live-range hole storage strictly inside the remaining `MAX_LIVENESS_BYTES`
-            // headroom (at most 2 MiB) so parallel workers can never exceed the documented 16 MiB/fn
-            // or 256 MiB aggregate liveness caps. First segment lives inline in `cb_seg_first` (zero
-            // per-value heap allocation for contiguous live ranges!); only multi-segment values with
-            // real live-range holes allocate an entry in `cb_extra_vecs`.
-            // For `n_ord <= 2`, disjoint multi-block holes cannot exist, so skip exact segments completely!
-            let flat_hdr_bytes = n_cb
-                .saturating_mul(std::mem::size_of::<(u32, u32)>() + std::mem::size_of::<u32>() + 1);
-            let remaining_cap = MAX_LIVENESS_BYTES.saturating_sub(base_bytes).min(2 << 20);
-            let max_cap_per_val = n_ord.min(MAX_SEGS_PER_VAL).next_power_of_two().max(4);
-            let seg_cap_slots = if n_ord > 2 && remaining_cap > flat_hdr_bytes {
-                // 24 B per slot conservatively covers 8 B in `cb_extra_vecs` + Vec header share + 8 B in `segs_pool`.
-                ((remaining_cap - flat_hdr_bytes) / 24)
-                    .min(n_cb.saturating_mul(max_cap_per_val))
-                    .min(MAX_SEG_SLOTS_PER_FN)
-            } else {
-                0
-            };
-            let seg_reserve_bytes = if seg_cap_slots > 0 {
-                flat_hdr_bytes.saturating_add(seg_cap_slots.saturating_mul(24))
-            } else {
-                0
-            };
-            let total_liveness_bytes = base_bytes.saturating_add(seg_reserve_bytes);
-            _liveness_guard = match budget {
-                Some(b) => Some(b.reserve_liveness(total_liveness_bytes)?),
-                None => None,
-            };
-            let mut live_use = std::mem::take(&mut scratch.live_use);
-            let mut live_def = std::mem::take(&mut scratch.live_def);
-            let mut live_in = std::mem::take(&mut scratch.live_in);
-            let mut live_out = std::mem::take(&mut scratch.live_out);
-            live_use.clear();
-            live_use.resize(matrix_words, 0u64);
-            live_def.clear();
-            live_def.resize(matrix_words, 0u64);
-            live_in.clear();
-            live_in.resize(matrix_words, 0u64);
-            live_out.clear();
-            live_out.resize(matrix_words, 0u64);
+                tile_uses.sort_unstable_by_key(|&(oi, _, _)| oi);
 
-            let set_bit = |buf: &mut [u64], oi: usize, bit: usize| {
-                buf[oi * words + (bit >> 6)] |= 1u64 << (bit & 63);
-            };
-            let has_bit = |buf: &[u64], oi: usize, bit: usize| -> bool {
-                (buf[oi * words + (bit >> 6)] & (1u64 << (bit & 63))) != 0
-            };
-
-            let mut def_use_steps: usize = 0;
-            for (oi, &bid) in block_order.iter().enumerate() {
-                let bb = &ir.blocks[bid as usize];
-                for &p in &bb.params {
-                    let c = cb_id[p.0 as usize];
-                    if c != u32::MAX {
-                        set_bit(&mut live_def, oi, c as usize);
-                    }
-                }
-                for inst in &bb.insts {
-                    def_use_steps += 1;
-                    if let Some(bg) = budget
-                        && (def_use_steps & 4095) == 0
-                    {
+                // Backward postorder bitset dataflow until fixed point.
+                loop {
+                    if let Some(bg) = budget {
                         bg.check_deadline()?;
                     }
-                    inst.op.for_each_use(&ir.val_pool, |v| {
-                        let c = cb_id[v.0 as usize];
-                        if c != u32::MAX && !has_bit(&live_def, oi, c as usize) {
-                            set_bit(&mut live_use, oi, c as usize);
-                        }
-                    });
-                    if let Some(r) = inst.res {
-                        let c = cb_id[r.0 as usize];
-                        if c != u32::MAX {
-                            set_bit(&mut live_def, oi, c as usize);
-                        }
-                    }
-                    match inst.op {
-                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                            for &r in ir.pool_slice(rets) {
-                                let c = cb_id[r.0 as usize];
-                                if c != u32::MAX {
-                                    set_bit(&mut live_def, oi, c as usize);
-                                }
+                    work_units = work_units.saturating_add(n_ord.saturating_mul(words));
+                    check_work(work_units)?;
+                    let mut changed = false;
+                    for &oi in ord_rpo.iter().rev() {
+                        let oiu = oi as usize;
+                        let ss = ord_succ_offs[oiu] as usize;
+                        let se = ord_succ_offs[oiu + 1] as usize;
+                        let mut out = [0u64; 4];
+                        for &s in &ord_succ_data[ss..se] {
+                            let si = &tile_in[s as usize];
+                            for w in 0..words {
+                                out[w] |= si[w];
                             }
                         }
-                        _ => {}
-                    }
-                }
-                bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                    let c = cb_id[v.0 as usize];
-                    if c != u32::MAX && !has_bit(&live_def, oi, c as usize) {
-                        set_bit(&mut live_use, oi, c as usize);
-                    }
-                });
-            }
-
-            let mut work_units: usize = 0;
-            let mut changed = true;
-            // Walk blocks in reverse RPO (exact topological order on acyclic CFGs):
-            // DAGs converge in 1 single pass with zero verification pass, and cyclic CFGs converge in
-            // minimum loop-depth iterations while producing bit-identical `live_in`/`live_out`.
-            while changed {
-                if let Some(b) = budget {
-                    b.check_deadline()?;
-                }
-                changed = false;
-                for &bid_u32 in rpo.iter().rev() {
-                    let bid = bid_u32 as usize;
-                    let oi = block_pos_in_order[bid] as usize;
-                    let ss = succ_offs[bid] as usize;
-                    let se = succ_offs[bid + 1] as usize;
-                    for &sid in &succ_data[ss..se] {
-                        let soi = block_pos_in_order[sid as usize];
-                        if soi == u32::MAX {
-                            continue;
-                        }
-                        let soi = soi as usize;
-                        work_units = work_units.saturating_add(words);
-                        let max_liveness_work = budget.map_or(MAX_LIVENESS_WORK_UNITS, |b| {
-                            b.fn_limits().max_liveness_work_units
-                        });
-                        if work_units > max_liveness_work {
-                            return Err(format!(
-                                "x64: function {} liveness work ({work_units}) exceeds cap {max_liveness_work}",
-                                ir.func_index
-                            ));
-                        }
+                        tile_out[oiu] = out;
+                        let dm = &tile_def[oiu];
+                        let li = &mut tile_in[oiu];
                         for w in 0..words {
-                            let old = live_out[oi * words + w];
-                            let nv = old | live_in[soi * words + w];
-                            if nv != old {
-                                live_out[oi * words + w] = nv;
+                            let next = li[w] | (out[w] & !dm[w]);
+                            if next != li[w] {
+                                li[w] = next;
                                 changed = true;
                             }
                         }
                     }
-                    work_units = work_units.saturating_add(words);
-                    let max_liveness_work = budget.map_or(MAX_LIVENESS_WORK_UNITS, |b| {
-                        b.fn_limits().max_liveness_work_units
-                    });
-                    if work_units > max_liveness_work {
-                        return Err(format!(
-                            "x64: function {} liveness work ({work_units}) exceeds cap {max_liveness_work}",
-                            ir.func_index
-                        ));
-                    }
-                    for w in 0..words {
-                        let nv = live_use[oi * words + w]
-                            | (live_out[oi * words + w] & !live_def[oi * words + w]);
-                        if nv != live_in[oi * words + w] {
-                            live_in[oi * words + w] = nv;
-                            changed = true;
-                        }
+                    if !changed {
+                        break;
                     }
                 }
-                if !has_backedge {
-                    break;
-                }
-            }
 
-            // Build exact sorted, merged per-block live-range segments within the budgeted `seg_cap_slots`
-            // (preserving live-range holes while falling back any overflowing value to its exact hull).
-            reset_fill(&mut scratch.cb_hull, n_cb, (u32::MAX, 0u32));
-            if seg_cap_slots > 0 {
-                has_exact_segs = true;
-                cb_seg_first = std::mem::take(&mut scratch.cb_seg_first);
-                cb_seg_first.clear();
-                cb_seg_first.resize(n_cb, (u32::MAX, 0u32));
-                cb_seg_extra_idx = std::mem::take(&mut scratch.cb_seg_extra_idx);
-                cb_seg_extra_idx.clear();
-                cb_seg_extra_idx.resize(n_cb, u32::MAX);
-                cb_seg_overflow = std::mem::take(&mut scratch.cb_seg_overflow);
-                cb_seg_overflow.clear();
-                cb_seg_overflow.resize(n_cb, false);
-            }
-            let mut total_seg_cap_slots = 0usize;
-            reset_fill(&mut scratch.last_use_in_blk, n_cb, (u32::MAX, 0u32));
-            let cb_hull = &mut scratch.cb_hull;
-            let last_use_in_blk = &mut scratch.last_use_in_blk;
-            for (oi, &bid) in block_order.iter().enumerate() {
-                if let Some(bg) = budget
-                    && (oi & 4095) == 4095
-                {
-                    bg.check_deadline()?;
-                }
-                let oi_u32 = oi as u32;
-                let bb = &ir.blocks[bid as usize];
-                let bs = block_start[oi];
-                let be = block_end[oi];
-                let mut t = bs + 2;
-                for inst in &bb.insts {
-                    inst.op.for_each_use(&ir.val_pool, |v| {
-                        let c = cb_id[v.0 as usize];
-                        if c != u32::MAX {
-                            last_use_in_blk[c as usize] = (oi_u32, t);
+                // Extract exact hulls and multi-segment intervals in O(n_ord + segment_edges)
+                // by skipping pass-through blocks (`cont & in & out`) via word bitmasks.
+                let mut cont = [0u64; 4];
+                let mut use_idx = 0usize;
+                let mut prev_be = 0u32;
+                macro_rules! emit_tile_range {
+                    ($j:expr, $s:expr, $e:expr) => {{
+                        let j = $j;
+                        let s = $s;
+                        let e = $e;
+                        if s < hull_s[j] {
+                            hull_s[j] = s;
                         }
-                    });
-                    t += 2;
-                }
-                let pos_term = t;
-                match bb.term {
-                    Term::CallCatch {
-                        args, catch_args, ..
-                    } => {
-                        for &v in ir.pool_slice(args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
+                        if e > hull_e[j] {
+                            hull_e[j] = e;
                         }
-                        for &v in ir.pool_slice(catch_args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term + 1);
-                            }
-                        }
-                    }
-                    Term::CallIndirectCatch {
-                        idx,
-                        args,
-                        catch_args,
-                        ..
-                    } => {
-                        let ci = cb_id[idx.0 as usize];
-                        if ci != u32::MAX {
-                            last_use_in_blk[ci as usize] = (oi_u32, pos_term);
-                        }
-                        for &v in ir.pool_slice(args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
-                        }
-                        for &v in ir.pool_slice(catch_args) {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term + 1);
-                            }
-                        }
-                    }
-                    _ => {
-                        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                            let c = cb_id[v.0 as usize];
-                            if c != u32::MAX {
-                                last_use_in_blk[c as usize] = (oi_u32, pos_term);
-                            }
-                        });
-                    }
-                }
-                for w in 0..words {
-                    let mut bits = live_in[oi * words + w]
-                        | live_out[oi * words + w]
-                        | live_def[oi * words + w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let c = (w << 6) + tz;
-                        let vi = cb_vals[c] as usize;
-                        let s = if def_block[vi] == oi_u32 {
-                            def_pos[vi]
-                        } else {
-                            bs
-                        };
-                        let is_out = (live_out[oi * words + w] & (1u64 << tz)) != 0;
-                        let e = if is_out {
-                            be
-                        } else if last_use_in_blk[c].0 == oi_u32 {
-                            last_use_in_blk[c].1.max(s + 1)
-                        } else {
-                            s + 1
-                        };
-                        if s < cb_hull[c].0 {
-                            cb_hull[c].0 = s;
-                        }
-                        if e > cb_hull[c].1 {
-                            cb_hull[c].1 = e;
-                        }
-                        if !has_exact_segs || cb_seg_overflow[c] {
-                            continue;
-                        }
-                        let first = &mut cb_seg_first[c];
-                        if first.0 == u32::MAX {
-                            *first = (s, e);
-                        } else if cb_seg_extra_idx[c] == u32::MAX {
-                            if s <= first.1 + 1 {
-                                if e > first.1 {
-                                    first.1 = e;
-                                }
-                            } else if 4 > MAX_SEGS_PER_VAL
-                                || total_seg_cap_slots.saturating_add(4) > seg_cap_slots
-                            {
-                                cb_seg_overflow[c] = true;
-                            } else {
-                                let mut v = Vec::new();
-                                v.reserve_exact(4);
-                                v.push(*first);
-                                v.push((s, e));
-                                total_seg_cap_slots += 4;
-                                cb_seg_extra_idx[c] = cb_extra_vecs.len() as u32;
-                                cb_extra_vecs.push(v);
-                            }
-                        } else {
-                            let segs = &mut cb_extra_vecs[cb_seg_extra_idx[c] as usize];
-                            let last = segs.last_mut().unwrap();
-                            if s <= last.1 + 1 {
-                                if e > last.1 {
-                                    last.1 = e;
-                                }
-                            } else {
-                                if segs.len() == segs.capacity() {
-                                    let next_cap = segs.capacity().saturating_mul(2);
-                                    let add_slots = next_cap.saturating_sub(segs.capacity());
-                                    if next_cap > MAX_SEGS_PER_VAL
-                                        || total_seg_cap_slots.saturating_add(add_slots)
-                                            > seg_cap_slots
-                                    {
-                                        cb_seg_overflow[c] = true;
-                                        total_seg_cap_slots =
-                                            total_seg_cap_slots.saturating_sub(segs.capacity());
-                                        segs.clear();
-                                        segs.shrink_to_fit();
-                                        continue;
+                        if allow_holes {
+                            let vs = &mut tile_segs[j];
+                            if let Some(last) = vs.last_mut() {
+                                if s <= last.1 + 1 {
+                                    if e > last.1 {
+                                        last.1 = e;
                                     }
-                                    segs.reserve_exact(add_slots);
-                                    total_seg_cap_slots += add_slots;
+                                } else if vs.len() <= MAX_SEGS_PER_VAL {
+                                    vs.push((s, e));
                                 }
-                                segs.push((s, e));
+                            } else {
+                                vs.push((s, e));
+                            }
+                        }
+                    }};
+                }
+                for oi in 0..n_ord {
+                    let oi_u32 = oi as u32;
+                    while use_idx < tile_uses.len() && tile_uses[use_idx].0 == oi_u32 {
+                        let (_, j, u_tick) = tile_uses[use_idx];
+                        use_oi_cur[j as usize] = oi_u32;
+                        use_tick_cur[j as usize] = u_tick;
+                        use_idx += 1;
+                    }
+                    if track_gc_out && gc_safepoint_blocks[oi] {
+                        let lo_arr = tile_out[oi];
+                        for w in 0..words {
+                            let mut m = lo_arr[w];
+                            while m != 0 {
+                                let b = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                gc_out_elems += 1;
+                                if gc_out_elems > max_sparse_elems {
+                                    return Err(format!(
+                                        "x64: function {} sparse liveness ({gc_out_elems} elems) exceeds cap {max_sparse_elems}",
+                                        ir.func_index
+                                    ));
+                                }
+                                saved_sparse_live_out[oi].push(chunk[(w << 6) | b]);
                             }
                         }
                     }
+                    let bs = block_start[oi];
+                    let be = block_end[oi];
+                    let li_arr = tile_in[oi];
+                    let lo_arr = tile_out[oi];
+                    let dm_arr = tile_def[oi];
+                    for w in 0..words {
+                        let li = li_arr[w];
+                        let lo = lo_arr[w];
+                        let dm = dm_arr[w];
+                        let active = li | dm;
+                        let c_prev = cont[w];
+                        let mut ended = c_prev & !active;
+                        while ended != 0 {
+                            let b = ended.trailing_zeros() as usize;
+                            ended &= ended - 1;
+                            let j = (w << 6) | b;
+                            emit_tile_range!(j, open_s[j], prev_be);
+                        }
+                        let pass = c_prev & li & lo;
+                        let mut ev = active & !pass;
+                        while ev != 0 {
+                            let b = ev.trailing_zeros() as usize;
+                            let bit = 1u64 << b;
+                            ev &= ev - 1;
+                            let j = (w << 6) | b;
+                            let is_def = (dm & bit) != 0;
+                            let is_out = (lo & bit) != 0;
+                            let was_cont = (c_prev & bit) != 0;
+                            let s = if is_def { chunk_def_t[j] } else { bs };
+                            let eff_s = if was_cont {
+                                if s <= prev_be + 1 {
+                                    open_s[j]
+                                } else {
+                                    emit_tile_range!(j, open_s[j], prev_be);
+                                    s
+                                }
+                            } else {
+                                s
+                            };
+                            if is_out {
+                                open_s[j] = eff_s;
+                            } else {
+                                let e = if is_def {
+                                    last_use[chunk_vi[j]].max(s + 1)
+                                } else if use_oi_cur[j] == oi_u32 {
+                                    use_tick_cur[j].max(s + 1)
+                                } else {
+                                    s + 1
+                                };
+                                emit_tile_range!(j, eff_s, e);
+                            }
+                        }
+                        cont[w] = lo & active;
+                    }
+                    prev_be = be;
+                }
+                for (w, &cw) in cont.iter().enumerate().take(words) {
+                    let mut rem = cw;
+                    while rem != 0 {
+                        let b = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let j = (w << 6) | b;
+                        emit_tile_range!(j, open_s[j], prev_be);
+                    }
+                }
+                for j in 0..k {
+                    let c = chunk[j] as usize;
+                    cb_hull[c] = (hull_s[j], hull_e[j]);
+                    let vs = &tile_segs[j];
+                    if allow_holes
+                        && vs.len() > 1
+                        && vs.len() <= MAX_SEGS_PER_VAL
+                        && segs_pool.len().saturating_add(vs.len()) <= MAX_SEG_SLOTS_PER_FN
+                    {
+                        let off = segs_pool.len() as u32;
+                        segs_pool.extend_from_slice(vs);
+                        cb_seg_span[c] = (off, vs.len() as u16);
+                    }
                 }
             }
-            // Recycle small scratch matrices immediately; oversized ones drop here before `_liveness_guard`.
-            if live_use.capacity() <= SCRATCH_RECYCLE_CAP {
-                scratch.live_use = live_use;
+            if tile_in.capacity() > SCRATCH_RECYCLE_CAP {
+                *tile_in = Vec::new();
+                *tile_out = Vec::new();
+                *tile_def = Vec::new();
             }
-            if live_def.capacity() <= SCRATCH_RECYCLE_CAP {
-                scratch.live_def = live_def;
+            if tile_uses.capacity() > 16_384 {
+                *tile_uses = Vec::new();
             }
-            if ir.uses_gc && !gc_safepoint_pos.is_empty() {
-                saved_live_out = live_out;
-            } else if live_out.capacity() <= SCRATCH_RECYCLE_CAP {
-                scratch.live_out = live_out;
-            }
-            saved_live_in = live_in;
-            saved_live_words = words;
         }
     }
 
     // 4. Build O(log C) segment tree over clobbers and build exact intervals.
+    let clobbers = &scratch.clobbers;
     let n_clob = clobbers.len();
     reset_fill(&mut scratch.clob_seg, n_clob * 2, (0u16, 0u32));
     let clob_seg = &mut scratch.clob_seg;
@@ -2826,439 +3224,10 @@ pub fn allocate_with_config_pgo_and_scratch(
         (gp, xmm)
     };
 
-    // 4b. Map precomputed RPO loop-depth weighting onto the trace block order (strictly in RPO so
-    // hot-fallthrough block layout never turns a cold rejoin edge into a false backedge) and ABI /
-    // phi / two-address hints.
-    reset_fill(&mut scratch.loop_depth, n_ord, 0u8);
-    if !scratch.backedges.is_empty() {
-        for (ri, &bid) in scratch.postorder.iter().enumerate() {
-            let oi = scratch.block_pos_in_order[bid as usize] as usize;
-            scratch.loop_depth[oi] = scratch.rpo_depth[ri];
-        }
-    }
-    let loop_depth = &scratch.loop_depth;
-
-    // Reserve registers only if there are host reads inside a loop. Cache the
-    // memory with the most loop reads, weighting nested loops more heavily.
-    let cached_host_ro = if cfg.host_ro_mem_mask != 0 && !scratch.backedges.is_empty() {
-        let mut weights = [0u32; 64];
-        for (&bid, &depth) in block_order.iter().zip(loop_depth) {
-            if depth == 0 {
-                continue;
-            }
-            for ins in &ir.blocks[bid as usize].insts {
-                let mem = match ins.op {
-                    Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } => mem,
-                    _ => continue,
-                };
-                if mem != 0 && (cfg.host_ro_mem_mask & (1u64 << (mem - 1))) != 0 {
-                    weights[mem as usize - 1] += 1 << depth;
-                }
-            }
-        }
-        weights
-            .into_iter()
-            .enumerate()
-            .max_by_key(|&(idx, weight)| (weight, Reverse(idx)))
-            .filter(|&(_, weight)| weight != 0)
-            .map(|(idx, _)| idx as u32 + 1)
-    } else {
-        None
-    };
-    let mut gp_alloc_buf = [Gp::Rax; 12];
-    gp_alloc_buf[..GP_CALLER_SAVED.len()].copy_from_slice(&GP_CALLER_SAVED);
-    let mut gp_alloc_len = GP_CALLER_SAVED.len();
-    for &reg in gp_callee {
-        if cached_host_ro.is_none() || !matches!(reg, HOST_RO_BASE | HOST_RO_LEN) {
-            gp_alloc_buf[gp_alloc_len] = reg;
-            gp_alloc_len += 1;
-        }
-    }
-    let gp_alloc = &gp_alloc_buf[..gp_alloc_len];
-
-    reset_fill(&mut scratch.val_weight, n_vals, 0u32);
-    reset_fill(&mut scratch.max_use_loop_depth, n_vals, 0u8);
-    reset_fill(&mut scratch.hint_gp, n_vals, None);
-    reset_fill(&mut scratch.hint_xmm, n_vals, None);
-    reset_fill(&mut scratch.hint_peers, n_vals, [u32::MAX; 4]);
-    reset_fill(&mut scratch.first_edge_arg, n_vals, u32::MAX);
-    let val_weight = &mut scratch.val_weight;
-    let max_use_loop_depth = &mut scratch.max_use_loop_depth;
-    let hint_gp = &mut scratch.hint_gp;
-    let hint_xmm = &mut scratch.hint_xmm;
-    let hint_peers = &mut scratch.hint_peers;
-    let first_edge_arg = &mut scratch.first_edge_arg;
-    let add_peer = |peers: &mut Vec<[u32; 4]>, a: u32, b: u32| {
-        if a == b {
-            return;
-        }
-        let slot = &mut peers[a as usize];
-        for entry in slot.iter_mut() {
-            if *entry == b {
-                return;
-            }
-            if *entry == u32::MAX {
-                *entry = b;
-                return;
-            }
-        }
-    };
-    // Priority peer insertion for SSA phi / loop-backedge copies: if `b` is already present
-    // (e.g., from a commutative binop operand), append a second vote into any free slot so the
-    // combined operand+phi peer beats a single-vote temporary; otherwise place `b` at slot 0.
-    let add_phi_peer = |peers: &mut Vec<[u32; 4]>, a: u32, b: u32| {
-        if a == b {
-            return;
-        }
-        let slot = &mut peers[a as usize];
-        if slot.contains(&b) {
-            if let Some(free) = slot.iter_mut().find(|e| **e == u32::MAX) {
-                *free = b;
-            }
-            return;
-        }
-        slot[3] = slot[2];
-        slot[2] = slot[1];
-        slot[1] = slot[0];
-        slot[0] = b;
-    };
-
-    // Hint entry params with their incoming ABI registers (zero heap allocation).
-    if !ir.params.is_empty() {
-        let _ = for_each_arg_slot(
-            ir.params.iter().map(|&pv| ir.val_tys[pv.0 as usize]),
-            |idx, slot| {
-                let pv = ir.params[idx];
-                match slot {
-                    AbiSlot::Gp(g) => hint_gp[pv.0 as usize] = Some(g),
-                    AbiSlot::Xmm(x) => hint_xmm[pv.0 as usize] = Some(x),
-                    AbiSlot::Stack(_) => {}
-                }
-            },
-        );
-    }
-
-    let mut hint_steps: usize = 0;
-    let is_trap_blk_ref = &scratch.is_trap_blk;
-    reset_fill(&mut scratch.val_non_trap, n_vals, false);
-    let val_non_trap = &mut scratch.val_non_trap;
-    let mut val_uses = vec![0u32; n_vals];
-    let mut join_edges = coalesce::JoinEdges::new(cfg.coalesce_joins, n_vals);
-    for (oi, &bid) in block_order.iter().enumerate() {
-        let bb = &ir.blocks[bid as usize];
-        let is_cold_trap =
-            n_blocks > 1 && is_trap_blk_ref.get(bid as usize).copied().unwrap_or(false);
-        let w = if is_cold_trap {
-            1u32
-        } else {
-            match loop_depth[oi] {
-                0 => 4u32,
-                1 => 64,
-                2 => 1024,
-                3 => 16_384,
-                _ => 131_072,
-            }
-        };
-        for &p in &bb.params {
-            val_weight[p.0 as usize] = val_weight[p.0 as usize].saturating_add(w);
-            if !is_cold_trap {
-                val_non_trap[p.0 as usize] = true;
-            }
-        }
-        for inst in &bb.insts {
-            hint_steps += 1;
-            if let Some(bg) = budget
-                && (hint_steps & 4095) == 0
-            {
-                bg.check_deadline()?;
-            }
-            let cur_ld = loop_depth[oi];
-            inst.op.for_each_use(&ir.val_pool, |v| {
-                let vu = v.0 as usize;
-                val_uses[vu] = val_uses[vu].saturating_add(1);
-                val_weight[vu] = val_weight[vu].saturating_add(w);
-                if !is_cold_trap && cur_ld > max_use_loop_depth[vu] {
-                    max_use_loop_depth[vu] = cur_ld;
-                }
-                if !is_cold_trap {
-                    val_non_trap[vu] = true;
-                }
-            });
-            if let Some(r) = inst.res {
-                val_weight[r.0 as usize] = val_weight[r.0 as usize].saturating_add(w);
-                if !is_cold_trap {
-                    val_non_trap[r.0 as usize] = true;
-                }
-                match inst.op {
-                    Op::Copy(a) => {
-                        join_edges.add(r.0, a.0, w);
-                        add_peer(hint_peers, r.0, a.0);
-                        add_peer(hint_peers, a.0, r.0);
-                    }
-                    Op::I32Bin(bop, a, b) | Op::I64Bin(bop, a, b) => {
-                        add_peer(hint_peers, r.0, a.0);
-                        let tie_w = (w >> 1).max(1);
-                        if matches!(
-                            bop,
-                            IntBinOp::Add
-                                | IntBinOp::Sub
-                                | IntBinOp::Mul
-                                | IntBinOp::And
-                                | IntBinOp::Or
-                                | IntBinOp::Xor
-                        ) {
-                            join_edges.add_tie(r.0, a.0, tie_w);
-                        }
-                        if matches!(
-                            bop,
-                            IntBinOp::Add
-                                | IntBinOp::Mul
-                                | IntBinOp::And
-                                | IntBinOp::Or
-                                | IntBinOp::Xor
-                        ) {
-                            add_peer(hint_peers, r.0, b.0);
-                            join_edges.add_tie(r.0, b.0, tie_w);
-                        }
-                    }
-                    Op::I32BinImm(bop, a, _) | Op::I64BinImm(bop, a, _) => {
-                        add_peer(hint_peers, r.0, a.0);
-                        if matches!(
-                            bop,
-                            IntBinOp::Add
-                                | IntBinOp::Sub
-                                | IntBinOp::Mul
-                                | IntBinOp::And
-                                | IntBinOp::Or
-                                | IntBinOp::Xor
-                        ) {
-                            join_edges.add_tie(r.0, a.0, (w >> 1).max(1));
-                        }
-                    }
-                    Op::I32WrapI64(a) | Op::I64ExtendI32U(a) => {
-                        add_peer(hint_peers, r.0, a.0);
-                        join_edges.add_tie(r.0, a.0, (w >> 1).max(1));
-                    }
-                    Op::V128ExtractLane {
-                        kind: super::ir::SimdLaneKind::F64x2 | super::ir::SimdLaneKind::F32x4,
-                        v,
-                        lane: 0,
-                    } => {
-                        add_peer(hint_peers, r.0, v.0);
-                        join_edges.add_tie(r.0, v.0, (w >> 1).max(1));
-                    }
-                    Op::F32Bin(bop, a, b) | Op::F64Bin(bop, a, b) => {
-                        add_peer(hint_peers, r.0, a.0);
-                        let tie_w = (w >> 1).max(1);
-                        join_edges.add_tie(r.0, a.0, tie_w);
-                        if matches!(bop, super::ir::FloatBinOp::Add | super::ir::FloatBinOp::Mul) {
-                            add_peer(hint_peers, r.0, b.0);
-                            join_edges.add_tie(r.0, b.0, tie_w);
-                        }
-                    }
-                    Op::Select { a, b, .. } => {
-                        add_peer(hint_peers, r.0, a.0);
-                        add_peer(hint_peers, r.0, b.0);
-                    }
-                    Op::CmpSelect { tv, fv, .. } => {
-                        add_peer(hint_peers, r.0, fv.0);
-                        add_peer(hint_peers, r.0, tv.0);
-                    }
-                    _ => {}
-                }
-            }
-            match inst.op {
-                Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
-                    let arg_slice = ir.pool_slice(args);
-                    let _ = for_each_arg_slot(
-                        arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
-                        |idx, slot| {
-                            let av = arg_slice[idx];
-                            match slot {
-                                AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
-                                    hint_gp[av.0 as usize] = Some(g);
-                                }
-                                AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
-                                    hint_xmm[av.0 as usize] = Some(x);
-                                }
-                                _ => {}
-                            }
-                        },
-                    );
-                    let ret_slice = ir.pool_slice(rets);
-                    for &rv in ret_slice {
-                        val_weight[rv.0 as usize] = val_weight[rv.0 as usize].saturating_add(w);
-                        if !is_cold_trap {
-                            val_non_trap[rv.0 as usize] = true;
-                        }
-                    }
-                    let _ = for_each_ret_slot(
-                        ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
-                        |idx, slot| {
-                            let rv = ret_slice[idx];
-                            match slot {
-                                AbiSlot::Gp(g) => hint_gp[rv.0 as usize] = Some(g),
-                                AbiSlot::Xmm(x) => hint_xmm[rv.0 as usize] = Some(x),
-                                AbiSlot::Stack(_) => {}
-                            }
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-        let cur_ld = loop_depth[oi];
-        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-            let vu = v.0 as usize;
-            val_uses[vu] = val_uses[vu].saturating_add(1);
-            val_weight[vu] = val_weight[vu].saturating_add(w);
-            if !is_cold_trap && cur_ld > max_use_loop_depth[vu] {
-                max_use_loop_depth[vu] = cur_ld;
-            }
-            if !is_cold_trap {
-                val_non_trap[vu] = true;
-            }
-        });
-        let mut wire_edge = |target_bb: u32, args: super::ir::ValRange| {
-            let params = &ir.blocks[target_bb as usize].params;
-            let avals = ir.pool_slice(args);
-            for (&p, &a) in params.iter().zip(avals) {
-                join_edges.add(p.0, a.0, w);
-                add_phi_peer(hint_peers, p.0, a.0);
-                add_phi_peer(hint_peers, a.0, p.0);
-                if a != p {
-                    let prev = first_edge_arg[p.0 as usize];
-                    if prev == u32::MAX {
-                        first_edge_arg[p.0 as usize] = a.0;
-                    } else if prev != a.0 {
-                        add_peer(hint_peers, a.0, prev);
-                        add_peer(hint_peers, prev, a.0);
-                    }
-                }
-            }
-        };
-        match bb.term {
-            Term::Jump { target, args } => wire_edge(target.0, args),
-            Term::BranchIf {
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-                ..
-            }
-            | Term::CmpBranch {
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-                ..
-            } => {
-                wire_edge(then_bb.0, then_args);
-                wire_edge(else_bb.0, else_args);
-            }
-            Term::BrTable { table_idx, .. } => {
-                let td = &ir.br_tables[table_idx as usize];
-                for &(t, a) in &td.unique_edges {
-                    wire_edge(t.0, a);
-                }
-            }
-            Term::Return { vals } => {
-                let ret_slice = ir.pool_slice(vals);
-                let _ = for_each_ret_slot(
-                    ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
-                    |idx, slot| {
-                        let rv = ret_slice[idx];
-                        match slot {
-                            AbiSlot::Gp(g) if hint_gp[rv.0 as usize].is_none() => {
-                                hint_gp[rv.0 as usize] = Some(g);
-                            }
-                            AbiSlot::Xmm(x) if hint_xmm[rv.0 as usize].is_none() => {
-                                hint_xmm[rv.0 as usize] = Some(x);
-                            }
-                            _ => {}
-                        }
-                    },
-                );
-            }
-            Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
-                let arg_slice = ir.pool_slice(args);
-                let _ = for_each_arg_slot(
-                    arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
-                    |idx, slot| {
-                        let av = arg_slice[idx];
-                        match slot {
-                            AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
-                                hint_gp[av.0 as usize] = Some(g);
-                            }
-                            AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
-                                hint_xmm[av.0 as usize] = Some(x);
-                            }
-                            _ => {}
-                        }
-                    },
-                );
-            }
-            Term::CallCatch {
-                args,
-                ok_bb,
-                catch_bb,
-                catch_args,
-                ..
-            }
-            | Term::CallIndirectCatch {
-                args,
-                ok_bb,
-                catch_bb,
-                catch_args,
-                ..
-            } => {
-                wire_edge(catch_bb.0, catch_args);
-                let arg_slice = ir.pool_slice(args);
-                let _ = for_each_arg_slot(
-                    arg_slice.iter().map(|&av| ir.val_tys[av.0 as usize]),
-                    |idx, slot| {
-                        let av = arg_slice[idx];
-                        match slot {
-                            AbiSlot::Gp(g) if hint_gp[av.0 as usize].is_none() => {
-                                hint_gp[av.0 as usize] = Some(g);
-                            }
-                            AbiSlot::Xmm(x) if hint_xmm[av.0 as usize].is_none() => {
-                                hint_xmm[av.0 as usize] = Some(x);
-                            }
-                            _ => {}
-                        }
-                    },
-                );
-                let ret_slice = &ir.blocks[ok_bb.0 as usize].params;
-                let _ = for_each_ret_slot(
-                    ret_slice.iter().map(|&rv| ir.val_tys[rv.0 as usize]),
-                    |idx, slot| {
-                        let rv = ret_slice[idx];
-                        match slot {
-                            AbiSlot::Gp(g) => hint_gp[rv.0 as usize] = Some(g),
-                            AbiSlot::Xmm(x) => hint_xmm[rv.0 as usize] = Some(x),
-                            AbiSlot::Stack(_) => {}
-                        }
-                    },
-                );
-            }
-            Term::ThrowActive | Term::Unreachable => {}
-        }
-    }
-
     let mut locs = vec![Loc::Spill(0); n_vals];
     reset_fill(&mut scratch.assigned, n_vals, false);
     let assigned = &mut scratch.assigned;
-    let total_exact_seg_pairs: usize = cb_extra_vecs
-        .iter()
-        .filter(|s| s.len() > 1 && s.len() <= u16::MAX as usize)
-        .map(Vec::len)
-        .sum();
-    let mut segs_pool = std::mem::take(&mut scratch.segs_pool);
-    segs_pool.clear();
-    if segs_pool.capacity() < total_exact_seg_pairs {
-        segs_pool.reserve_exact(total_exact_seg_pairs - segs_pool.len());
-    }
+    let cb_seg_span = &scratch.cb_seg_span;
     reset_fill(&mut scratch.val_clob_gp, n_vals, 0u16);
     reset_fill(&mut scratch.val_clob_xmm, n_vals, 0u32);
     for &bv in &slp_bcast_avoid_xmm0 {
@@ -3282,6 +3251,11 @@ pub fn allocate_with_config_pgo_and_scratch(
     let val_weight = &scratch.val_weight;
     let max_use_loop_depth = &scratch.max_use_loop_depth;
     let val_non_trap = &scratch.val_non_trap;
+    let loop_depth = &scratch.loop_depth;
+    let hint_gp = &scratch.hint_gp;
+    let hint_xmm = &scratch.hint_xmm;
+    let hint_peers = &scratch.hint_peers;
+    let val_uses = &scratch.val_uses;
     let clobbers = &scratch.clobbers;
     for vi in 0..n_vals {
         if let Some(bg) = budget
@@ -3293,74 +3267,76 @@ pub fn allocate_with_config_pgo_and_scratch(
         if dp == u32::MAX {
             continue;
         }
+        let query_range_clobbers = |s: u32, e: u32| -> (u16, u32) {
+            if n_clob == 0 || e <= s + 1 {
+                return (0, 0);
+            }
+            let lo = clobbers.partition_point(|cl| cl.pos <= s);
+            if lo == n_clob || clobbers[lo].pos >= e {
+                return (0, 0);
+            }
+            if lo + 1 == n_clob || clobbers[lo + 1].pos >= e {
+                return (clobbers[lo].gp_mask, clobbers[lo].xmm_mask);
+            }
+            let hi = lo + 2 + clobbers[lo + 2..].partition_point(|cl| cl.pos < e);
+            query_clobbers(lo, hi)
+        };
         let c = cb_id[vi];
-        let (start, end, seg_off, seg_len, active_len, clob_gp, clob_xmm) =
-            if c != u32::MAX && cb_hull[c as usize].0 != u32::MAX {
-                let ci = c as usize;
-                if has_exact_segs && !cb_seg_overflow[ci] && cb_seg_first[ci].0 != u32::MAX {
-                    let ex_idx = cb_seg_extra_idx[ci];
-                    if ex_idx == u32::MAX {
-                        let (s0, e_last) = cb_seg_first[ci];
-                        let lo = clobbers.partition_point(|cl| cl.pos <= s0);
-                        let hi = clobbers.partition_point(|cl| cl.pos < e_last);
-                        let (cg, cx) = query_clobbers(lo, hi);
-                        (
-                            s0,
-                            e_last,
-                            0,
-                            0,
-                            u64::from(e_last.saturating_sub(s0).max(1)),
-                            cg,
-                            cx,
-                        )
-                    } else {
-                        let segs = &cb_extra_vecs[ex_idx as usize];
-                        let s0 = segs[0].0;
-                        let e_last = segs[segs.len() - 1].1;
-                        let (mut cg, mut cx) = (0u16, 0u32);
-                        let mut act = 0u64;
-                        for &(s, e) in segs {
-                            act += u64::from(e.saturating_sub(s).max(1));
-                            let lo = clobbers.partition_point(|cl| cl.pos <= s);
-                            let hi = clobbers.partition_point(|cl| cl.pos < e);
-                            let (g, x) = query_clobbers(lo, hi);
-                            cg |= g;
-                            cx |= x;
-                        }
-                        let (so, sl) = if segs.len() > 1 && segs.len() <= u16::MAX as usize {
-                            let off = segs_pool.len() as u32;
-                            segs_pool.extend_from_slice(segs);
-                            (off, segs.len() as u16)
+        let (start, end, seg_off, seg_len, active_len, clob_gp, clob_xmm) = if c != u32::MAX
+            && cb_hull[c as usize].0 != u32::MAX
+        {
+            let ci = c as usize;
+            let (so, sl) = cb_seg_span[ci];
+            if sl > 0 {
+                let segs = &segs_pool[so as usize..so as usize + sl as usize];
+                let s0 = segs[0].0;
+                let e_last = segs[segs.len() - 1].1;
+                let (mut cg, mut cx) = (0u16, 0u32);
+                let mut act = 0u64;
+                let mut cur_lo = 0usize;
+                for &(s, e) in segs {
+                    act += u64::from(e.saturating_sub(s).max(1));
+                    if n_clob > 0 && e > s + 1 && cur_lo < n_clob {
+                        let lo = cur_lo + clobbers[cur_lo..].partition_point(|cl| cl.pos <= s);
+                        if lo < n_clob && clobbers[lo].pos < e {
+                            if lo + 1 == n_clob || clobbers[lo + 1].pos >= e {
+                                cg |= clobbers[lo].gp_mask;
+                                cx |= clobbers[lo].xmm_mask;
+                                cur_lo = lo + 1;
+                            } else {
+                                let hi =
+                                    lo + 2 + clobbers[lo + 2..].partition_point(|cl| cl.pos < e);
+                                let (g, x) = query_clobbers(lo, hi);
+                                cg |= g;
+                                cx |= x;
+                                cur_lo = hi;
+                            }
                         } else {
-                            (0, 0)
-                        };
-                        (s0, e_last, so, sl, act.max(1), cg, cx)
+                            cur_lo = lo;
+                        }
                     }
-                } else {
-                    // Conservative exact hull fallback when segment budget is exceeded.
-                    let (s0, e_last) = cb_hull[ci];
-                    let lo = clobbers.partition_point(|cl| cl.pos <= s0);
-                    let hi = clobbers.partition_point(|cl| cl.pos < e_last);
-                    let (cg, cx) = query_clobbers(lo, hi);
-                    (
-                        s0,
-                        e_last,
-                        0,
-                        0,
-                        u64::from(e_last.saturating_sub(s0).max(1)),
-                        cg,
-                        cx,
-                    )
                 }
+                (s0, e_last, so, sl, act.max(1), cg, cx)
             } else {
-                let s = dp;
-                let e = last_use[vi].max(s + 1);
-                let clob_end = last_use[vi].max(s);
-                let lo = clobbers.partition_point(|cl| cl.pos <= s);
-                let hi = clobbers.partition_point(|cl| cl.pos < clob_end);
-                let (cg, cx) = query_clobbers(lo, hi);
-                (s, e, 0, 0, u64::from((e - s).max(1)), cg, cx)
-            };
+                let (s0, e_last) = cb_hull[ci];
+                let (cg, cx) = query_range_clobbers(s0, e_last);
+                (
+                    s0,
+                    e_last,
+                    0,
+                    0,
+                    u64::from(e_last.saturating_sub(s0).max(1)),
+                    cg,
+                    cx,
+                )
+            }
+        } else {
+            let s = dp;
+            let e = last_use[vi].max(s + 1);
+            let clob_end = last_use[vi].max(s);
+            let (cg, cx) = query_range_clobbers(s, clob_end);
+            (s, e, 0, 0, u64::from((e - s).max(1)), cg, cx)
+        };
         let has_gc_call_safepoints = ir.uses_gc && !gc_call_safepoint_pos.is_empty();
         let range_crosses_call_sp = |s: u32, e: u32| -> bool {
             let lo = gc_call_safepoint_pos.partition_point(|&p| p <= s);
@@ -3470,22 +3446,6 @@ pub fn allocate_with_config_pgo_and_scratch(
             gp_intervals.push(iv);
         }
     }
-    drop(cb_extra_vecs);
-    if cb_seg_first.capacity() <= SCRATCH_RECYCLE_CAP {
-        scratch.cb_seg_first = cb_seg_first;
-    } else {
-        drop(cb_seg_first);
-    }
-    if cb_seg_extra_idx.capacity() <= SCRATCH_RECYCLE_CAP {
-        scratch.cb_seg_extra_idx = cb_seg_extra_idx;
-    } else {
-        drop(cb_seg_extra_idx);
-    }
-    if cb_seg_overflow.capacity() <= SCRATCH_RECYCLE_CAP {
-        scratch.cb_seg_overflow = cb_seg_overflow;
-    } else {
-        drop(cb_seg_overflow);
-    }
 
     if let Some(bg) = budget {
         bg.check_deadline()?;
@@ -3518,10 +3478,20 @@ pub fn allocate_with_config_pgo_and_scratch(
         });
     }
 
-    // 5a. Linear scan for GP intervals with exact live-range holes, dynamic R12/R13, remat,
-    // forward peer clobber avoidance, and register coalescing.
-    scratch.active_gp.clear();
-    let active_gp = &mut scratch.active_gp;
+    // 5a. Linear scan for GP intervals with per-register covering + inactive-in-hole tracking.
+    //     At any tick `iv.start`, at most one interval covers a register; inactive entries
+    //     track `min_inact_gp[ri]`, so short intervals with `iv.end <= min_inact_gp[ri]` check
+    //     availability in O(1) without scanning hole-bearing histories.
+    let mut cov_gp: [Option<ActiveEntry>; 12] = [None; 12];
+    let mut min_inact_gp: [u32; 12] = [u32::MAX; 12];
+    for v in &mut scratch.inact_gp {
+        v.clear();
+    }
+    let inact_gp = &mut scratch.inact_gp;
+    let mut gp_id_to_ri = [u8::MAX; 16];
+    for (ri, &g) in gp_alloc.iter().enumerate() {
+        gp_id_to_ri[g.id() as usize] = ri as u8;
+    }
     const GP_CALLER_COUNT: usize = 7;
     // Preferred free-reg order (indices into `gp_alloc`): non-fixed caller-saved first (`R8, R9, Rsi, Rdi`),
     // then `Rcx, Rdx, Rax`, then callee-saved (`Rbx, Rbp, R12, R13`).
@@ -3533,11 +3503,22 @@ pub fn allocate_with_config_pgo_and_scratch(
         {
             bg.check_deadline()?;
         }
-        active_gp.retain(|a| a.end > iv.start);
         let mut used_regs = 0u16;
-        for a in active_gp.iter() {
-            if active_overlaps_iv(a, iv, &segs_pool) {
-                used_regs |= 1 << gp_alloc[a.reg_idx as usize].id();
+        for (ri, &g) in gp_alloc.iter().enumerate() {
+            advance_reg_slot(
+                &mut cov_gp[ri],
+                &mut inact_gp[ri],
+                &mut min_inact_gp[ri],
+                iv.start,
+                &segs_pool,
+            );
+            let blocked = cov_gp[ri].is_some()
+                || (iv.end > min_inact_gp[ri]
+                    && inact_gp[ri]
+                        .iter()
+                        .any(|a| inactive_overlaps_iv(a, iv, &segs_pool)));
+            if blocked {
+                used_regs |= 1 << g.id();
             }
         }
         let forbidden = used_regs | iv.clob_gp;
@@ -3548,8 +3529,6 @@ pub fn allocate_with_config_pgo_and_scratch(
         };
 
         // 1. Coalescing peer already assigned a non-interfering register.
-        //    Vote-count across all peer slots so a register backed by both a phi target and an
-        //    operand (e.g. `CmpSelect` feeding a merge phi) beats a single-vote operand register.
         let mut chosen: Option<(usize, Gp)> = None;
         {
             let mut cands: [(usize, Gp, u8); 4] = [(0, Gp::Rax, 0); 4];
@@ -3559,13 +3538,15 @@ pub fn allocate_with_config_pgo_and_scratch(
                     && assigned[peer as usize]
                     && let Loc::Gp(g) = locs[peer as usize]
                     && (forbidden & (1 << g.id())) == 0
-                    && let Some(ri) = gp_alloc[..max_ri].iter().position(|&x| x == g)
                 {
-                    if let Some(slot) = cands[..n_cands].iter_mut().find(|c| c.0 == ri) {
-                        slot.2 += 1;
-                    } else if n_cands < 4 {
-                        cands[n_cands] = (ri, g, 1);
-                        n_cands += 1;
+                    let ri = gp_id_to_ri[g.id() as usize] as usize;
+                    if ri < max_ri {
+                        if let Some(slot) = cands[..n_cands].iter_mut().find(|c| c.0 == ri) {
+                            slot.2 += 1;
+                        } else if n_cands < 4 {
+                            cands[n_cands] = (ri, g, 1);
+                            n_cands += 1;
+                        }
                     }
                 }
             }
@@ -3581,9 +3562,11 @@ pub fn allocate_with_config_pgo_and_scratch(
         if chosen.is_none()
             && let Some(g) = hint_gp[iv.val as usize]
             && (forbidden & (1 << g.id())) == 0
-            && let Some(ri) = gp_alloc[..max_ri].iter().position(|&x| x == g)
         {
-            chosen = Some((ri, g));
+            let ri = gp_id_to_ri[g.id() as usize] as usize;
+            if ri < max_ri {
+                chosen = Some((ri, g));
+            }
         }
         // 3. Forward peer ABI hint & peer clobber avoidance (so loop header params avoid regs clobbered by latch).
         if chosen.is_none() {
@@ -3599,9 +3582,11 @@ pub fn allocate_with_config_pgo_and_scratch(
             }
             if let Some(g) = peer_hint
                 && ((forbidden | peer_avoid) & (1 << g.id())) == 0
-                && let Some(ri) = gp_alloc[..max_ri].iter().position(|&x| x == g)
             {
-                chosen = Some((ri, g));
+                let ri = gp_id_to_ri[g.id() as usize] as usize;
+                if ri < max_ri {
+                    chosen = Some((ri, g));
+                }
             }
             if chosen.is_none() && peer_avoid != 0 {
                 let avoid_mask = forbidden | peer_avoid;
@@ -3625,31 +3610,21 @@ pub fn allocate_with_config_pgo_and_scratch(
         if let Some((ri, g)) = chosen {
             locs[iv.val as usize] = Loc::Gp(g);
             assigned[iv.val as usize] = true;
-            active_gp.push(ActiveEntry {
-                start: iv.start,
-                end: iv.end,
-                seg_off: iv.seg_off,
-                seg_len: iv.seg_len,
-                reg_idx: ri as u8,
-                val: iv.val,
-                score: iv.score,
-                remat: iv.remat,
-                remat_addr: iv.remat_addr,
-                pinned_by_remat: false,
-            });
+            debug_assert!(cov_gp[ri].is_none());
+            cov_gp[ri] = Some(ActiveEntry::from_interval(iv, &segs_pool, true));
         } else if let Some(rc) = iv.remat {
             locs[iv.val as usize] = Loc::Remat(rc);
             assigned[iv.val as usize] = true;
         } else {
             // Helper: try rematerializing `base + disp` via 1-cycle `lea` instead of spilling,
-            // pinning `base` in `active_gp` so no later interval can evict it.
+            // pinning `base` in `cov_gp` so no later interval can evict it.
             let try_remat_addr = |cand_start: u32,
                                   cand_end: u32,
                                   cand_clob_gp: u16,
                                   ra: Option<(u32, i32, bool)>,
                                   locs: &[Loc],
                                   assigned: &[bool],
-                                  active: &mut [ActiveEntry]|
+                                  cov: &mut [Option<ActiveEntry>; 12]|
              -> Option<Loc> {
                 let (base_u, disp, is64) = ra?;
                 let bi = base_u as usize;
@@ -3666,14 +3641,20 @@ pub fn allocate_with_config_pgo_and_scratch(
                 if bseg != 0 || bs > cand_start || cand_end > be {
                     return None;
                 }
-                let entry = active.iter_mut().find(|a| a.val == base_u)?;
-                entry.pinned_by_remat = true;
-                Some(Loc::RematAddr {
-                    base_val: Val(base_u),
-                    base_reg: bg,
-                    disp,
-                    is64,
-                })
+                let bri = gp_id_to_ri[bg.id() as usize] as usize;
+                if bri < 12
+                    && let Some(entry) = cov[bri].as_mut()
+                    && entry.val == base_u
+                {
+                    entry.pinned_by_remat = true;
+                    return Some(Loc::RematAddr {
+                        base_val: Val(base_u),
+                        base_reg: bg,
+                        disp,
+                        is64,
+                    });
+                }
+                None
             };
             // Find the lowest-cost evictable register (evicting ALL active entries on `ri` overlapping `iv`).
             let mut best_ri: Option<(usize, u64, usize, u32)> = None;
@@ -3683,22 +3664,29 @@ pub fn allocate_with_config_pgo_and_scratch(
                 }
                 let (mut cnt, mut max_sc, mut max_end) = (0usize, 0u64, 0u32);
                 let mut ok = true;
-                for a in active_gp.iter() {
-                    if a.reg_idx as usize == ri && active_overlaps_iv(a, iv, &segs_pool) {
-                        if a.pinned_by_remat {
-                            ok = false;
-                            break;
-                        }
-                        cnt += 1;
-                        if a.score > max_sc {
-                            max_sc = a.score;
-                        }
-                        if a.end > max_end {
-                            max_end = a.end;
-                        }
-                        if a.score > iv.score {
-                            ok = false;
-                            break;
+                if let Some(a) = cov_gp[ri] {
+                    if a.pinned_by_remat || a.score > iv.score {
+                        ok = false;
+                    } else {
+                        cnt = 1;
+                        max_sc = a.score;
+                        max_end = a.end;
+                    }
+                }
+                if ok && iv.end > min_inact_gp[ri] {
+                    for a in inact_gp[ri].iter() {
+                        if inactive_overlaps_iv(a, iv, &segs_pool) {
+                            if a.pinned_by_remat || a.score > iv.score {
+                                ok = false;
+                                break;
+                            }
+                            cnt += 1;
+                            if a.score > max_sc {
+                                max_sc = a.score;
+                            }
+                            if a.end > max_end {
+                                max_end = a.end;
+                            }
                         }
                     }
                 }
@@ -3728,7 +3716,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                     iv.remat_addr,
                     &locs,
                     assigned,
-                    active_gp,
+                    &mut cov_gp,
                 )
             {
                 locs[iv.val as usize] = ra_loc;
@@ -3736,14 +3724,19 @@ pub fn allocate_with_config_pgo_and_scratch(
             } else if let Some((ri, _, _, _)) = best_ri {
                 let g = gp_alloc[ri];
                 let mut evicted: Vec<ActiveEntry> = Vec::new();
-                let mut i = active_gp.len();
-                while i > 0 {
-                    i -= 1;
-                    if active_gp[i].reg_idx as usize == ri
-                        && active_overlaps_iv(&active_gp[i], iv, &segs_pool)
-                    {
-                        evicted.push(active_gp.swap_remove(i));
+                if let Some(ev) = cov_gp[ri].take() {
+                    evicted.push(ev);
+                }
+                if iv.end > min_inact_gp[ri] {
+                    let list = &mut inact_gp[ri];
+                    let mut i = list.len();
+                    while i > 0 {
+                        i -= 1;
+                        if inactive_overlaps_iv(&list[i], iv, &segs_pool) {
+                            evicted.push(list.swap_remove(i));
+                        }
                     }
+                    min_inact_gp[ri] = list.iter().map(|a| a.cur_start).min().unwrap_or(u32::MAX);
                 }
                 for ev in evicted {
                     if let Some(rc) = ev.remat {
@@ -3755,7 +3748,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                         ev.remat_addr,
                         &locs,
                         assigned,
-                        active_gp,
+                        &mut cov_gp,
                     ) {
                         locs[ev.val as usize] = ra_loc;
                     } else {
@@ -3764,18 +3757,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                 }
                 locs[iv.val as usize] = Loc::Gp(g);
                 assigned[iv.val as usize] = true;
-                active_gp.push(ActiveEntry {
-                    start: iv.start,
-                    end: iv.end,
-                    seg_off: iv.seg_off,
-                    seg_len: iv.seg_len,
-                    reg_idx: ri as u8,
-                    val: iv.val,
-                    score: iv.score,
-                    remat: iv.remat,
-                    remat_addr: iv.remat_addr,
-                    pinned_by_remat: false,
-                });
+                cov_gp[ri] = Some(ActiveEntry::from_interval(iv, &segs_pool, true));
             } else {
                 locs[iv.val as usize] = Loc::Spill(PENDING_SPILL);
                 assigned[iv.val as usize] = true;
@@ -3784,8 +3766,12 @@ pub fn allocate_with_config_pgo_and_scratch(
     }
 
     // 5b. Linear scan for FP/V128 intervals (caller-saved Xmm0..Xmm7 + callee-saved Xmm8..Xmm13).
-    scratch.active_fp.clear();
-    let active_fp = &mut scratch.active_fp;
+    let mut cov_fp: [Option<ActiveEntry>; 30] = [None; 30];
+    let mut min_inact_fp: [u32; 30] = [u32::MAX; 30];
+    for v in &mut scratch.inact_fp {
+        v.clear();
+    }
+    let inact_fp = &mut scratch.inact_fp;
     const XMM_PREF_ORDER_14: [usize; 14] = [7, 6, 5, 4, 3, 2, 1, 0, 8, 9, 10, 11, 12, 13];
     // On `x64-v4`, prefer caller-saved `Xmm0..Xmm7`, then caller-saved `Xmm16..Xmm31` (zero prologue save cost!),
     // and finally callee-saved `Xmm8..Xmm13` (indices 8..14).
@@ -3803,6 +3789,10 @@ pub fn allocate_with_config_pgo_and_scratch(
     } else {
         &XMM_PREF_ORDER_14
     };
+    let mut xmm_id_to_ri = [u8::MAX; 32];
+    for (ri, &x) in xmm_pool.iter().enumerate() {
+        xmm_id_to_ri[x.id() as usize] = ri as u8;
+    }
 
     for (idx, iv) in fp_intervals.iter().enumerate() {
         if let Some(bg) = budget
@@ -3810,11 +3800,22 @@ pub fn allocate_with_config_pgo_and_scratch(
         {
             bg.check_deadline()?;
         }
-        active_fp.retain(|a| a.end > iv.start);
         let mut used_regs = 0u32;
-        for a in active_fp.iter() {
-            if active_overlaps_iv(a, iv, &segs_pool) {
-                used_regs |= 1u32 << xmm_pool[a.reg_idx as usize].id();
+        for (ri, &x) in xmm_pool.iter().enumerate() {
+            advance_reg_slot(
+                &mut cov_fp[ri],
+                &mut inact_fp[ri],
+                &mut min_inact_fp[ri],
+                iv.start,
+                &segs_pool,
+            );
+            let blocked = cov_fp[ri].is_some()
+                || (iv.end > min_inact_fp[ri]
+                    && inact_fp[ri]
+                        .iter()
+                        .any(|a| inactive_overlaps_iv(a, iv, &segs_pool)));
+            if blocked {
+                used_regs |= 1u32 << x.id();
             }
         }
         let forbidden = used_regs | iv.clob_xmm;
@@ -3830,14 +3831,15 @@ pub fn allocate_with_config_pgo_and_scratch(
                     && assigned[peer as usize]
                     && let Loc::Xmm(x) = locs[peer as usize]
                     && (forbidden & (1u32 << x.id())) == 0
-                    && let Some(ri) = xmm_pool.iter().position(|&r| r == x)
-                    && xmm_allowed(ri)
                 {
-                    if let Some(slot) = cands[..n_cands].iter_mut().find(|c| c.0 == ri) {
-                        slot.2 += 1;
-                    } else if n_cands < 4 {
-                        cands[n_cands] = (ri, x, 1);
-                        n_cands += 1;
+                    let ri = xmm_id_to_ri[x.id() as usize] as usize;
+                    if ri < xmm_pool.len() && xmm_allowed(ri) {
+                        if let Some(slot) = cands[..n_cands].iter_mut().find(|c| c.0 == ri) {
+                            slot.2 += 1;
+                        } else if n_cands < 4 {
+                            cands[n_cands] = (ri, x, 1);
+                            n_cands += 1;
+                        }
                     }
                 }
             }
@@ -3852,10 +3854,11 @@ pub fn allocate_with_config_pgo_and_scratch(
         if chosen.is_none()
             && let Some(x) = hint_xmm[iv.val as usize]
             && (forbidden & (1u32 << x.id())) == 0
-            && let Some(ri) = xmm_pool.iter().position(|&r| r == x)
-            && xmm_allowed(ri)
         {
-            chosen = Some((ri, x));
+            let ri = xmm_id_to_ri[x.id() as usize] as usize;
+            if ri < xmm_pool.len() && xmm_allowed(ri) {
+                chosen = Some((ri, x));
+            }
         }
         if chosen.is_none() {
             let mut peer_avoid = 0u32;
@@ -3870,10 +3873,11 @@ pub fn allocate_with_config_pgo_and_scratch(
             }
             if let Some(x) = peer_hint
                 && ((forbidden | peer_avoid) & (1u32 << x.id())) == 0
-                && let Some(ri) = xmm_pool.iter().position(|&r| r == x)
-                && xmm_allowed(ri)
             {
-                chosen = Some((ri, x));
+                let ri = xmm_id_to_ri[x.id() as usize] as usize;
+                if ri < xmm_pool.len() && xmm_allowed(ri) {
+                    chosen = Some((ri, x));
+                }
             }
             if chosen.is_none() && peer_avoid != 0 {
                 let avoid_mask = forbidden | peer_avoid;
@@ -3897,18 +3901,8 @@ pub fn allocate_with_config_pgo_and_scratch(
         if let Some((ri, x)) = chosen {
             locs[iv.val as usize] = Loc::Xmm(x);
             assigned[iv.val as usize] = true;
-            active_fp.push(ActiveEntry {
-                start: iv.start,
-                end: iv.end,
-                seg_off: iv.seg_off,
-                seg_len: iv.seg_len,
-                reg_idx: ri as u8,
-                val: iv.val,
-                score: iv.score,
-                remat: iv.remat,
-                remat_addr: None,
-                pinned_by_remat: false,
-            });
+            debug_assert!(cov_fp[ri].is_none());
+            cov_fp[ri] = Some(ActiveEntry::from_interval(iv, &segs_pool, false));
         } else if let Some(rc) = iv.remat {
             locs[iv.val as usize] = Loc::Remat(rc);
             assigned[iv.val as usize] = true;
@@ -3920,18 +3914,29 @@ pub fn allocate_with_config_pgo_and_scratch(
                 }
                 let (mut cnt, mut max_sc, mut max_end) = (0usize, 0u64, 0u32);
                 let mut ok = true;
-                for a in active_fp.iter() {
-                    if a.reg_idx as usize == ri && active_overlaps_iv(a, iv, &segs_pool) {
-                        cnt += 1;
-                        if a.score > max_sc {
-                            max_sc = a.score;
-                        }
-                        if a.end > max_end {
-                            max_end = a.end;
-                        }
-                        if a.score > iv.score {
-                            ok = false;
-                            break;
+                if let Some(a) = cov_fp[ri] {
+                    if a.score > iv.score {
+                        ok = false;
+                    } else {
+                        cnt = 1;
+                        max_sc = a.score;
+                        max_end = a.end;
+                    }
+                }
+                if ok && iv.end > min_inact_fp[ri] {
+                    for a in inact_fp[ri].iter() {
+                        if inactive_overlaps_iv(a, iv, &segs_pool) {
+                            if a.score > iv.score {
+                                ok = false;
+                                break;
+                            }
+                            cnt += 1;
+                            if a.score > max_sc {
+                                max_sc = a.score;
+                            }
+                            if a.end > max_end {
+                                max_end = a.end;
+                            }
                         }
                     }
                 }
@@ -3953,34 +3958,32 @@ pub fn allocate_with_config_pgo_and_scratch(
             }
             if let Some((ri, _, _, _)) = best_ri {
                 let x = xmm_pool[ri];
-                let mut i = active_fp.len();
-                while i > 0 {
-                    i -= 1;
-                    if active_fp[i].reg_idx as usize == ri
-                        && active_overlaps_iv(&active_fp[i], iv, &segs_pool)
-                    {
-                        let ev = active_fp.swap_remove(i);
-                        if let Some(rc) = ev.remat {
-                            locs[ev.val as usize] = Loc::Remat(rc);
-                        } else {
-                            locs[ev.val as usize] = Loc::Spill(PENDING_SPILL);
+                if let Some(ev) = cov_fp[ri].take() {
+                    if let Some(rc) = ev.remat {
+                        locs[ev.val as usize] = Loc::Remat(rc);
+                    } else {
+                        locs[ev.val as usize] = Loc::Spill(PENDING_SPILL);
+                    }
+                }
+                if iv.end > min_inact_fp[ri] {
+                    let list = &mut inact_fp[ri];
+                    let mut i = list.len();
+                    while i > 0 {
+                        i -= 1;
+                        if inactive_overlaps_iv(&list[i], iv, &segs_pool) {
+                            let ev = list.swap_remove(i);
+                            if let Some(rc) = ev.remat {
+                                locs[ev.val as usize] = Loc::Remat(rc);
+                            } else {
+                                locs[ev.val as usize] = Loc::Spill(PENDING_SPILL);
+                            }
                         }
                     }
+                    min_inact_fp[ri] = list.iter().map(|a| a.cur_start).min().unwrap_or(u32::MAX);
                 }
                 locs[iv.val as usize] = Loc::Xmm(x);
                 assigned[iv.val as usize] = true;
-                active_fp.push(ActiveEntry {
-                    start: iv.start,
-                    end: iv.end,
-                    seg_off: iv.seg_off,
-                    seg_len: iv.seg_len,
-                    reg_idx: ri as u8,
-                    val: iv.val,
-                    score: iv.score,
-                    remat: iv.remat,
-                    remat_addr: None,
-                    pinned_by_remat: false,
-                });
+                cov_fp[ri] = Some(ActiveEntry::from_interval(iv, &segs_pool, false));
             } else {
                 locs[iv.val as usize] = Loc::Spill(PENDING_SPILL);
                 assigned[iv.val as usize] = true;
@@ -4020,13 +4023,13 @@ pub fn allocate_with_config_pgo_and_scratch(
         3 * 15 + 16 * XMM_CALLEE_SAVED.len() as i64 + 2 * 8 + i64::from(cont_buf_bytes);
     let spill_limit = frame_cap.min(incoming_limit) - i64::from(spill_base) - max_frame_tail;
     let gp_callee_mask = gp_callee.iter().fold(0u16, |m, g| m | (1u16 << g.id()));
-    coalesce::apply(
-        join_edges,
+    coalesce::apply_with_scratch(
+        &scratch.join_edges,
         gp_intervals,
         fp_intervals,
         &segs_pool,
         &mut locs,
-        &val_uses,
+        val_uses,
         gp_alloc,
         gp_callee_mask,
         hint_gp,
@@ -4034,6 +4037,7 @@ pub fn allocate_with_config_pgo_and_scratch(
         hint_xmm,
         spill_limit,
         &mut next_spill_off,
+        &mut scratch.coalesce,
     );
     if let Some(budget) = budget {
         budget.check_deadline()?;
@@ -4053,11 +4057,7 @@ pub fn allocate_with_config_pgo_and_scratch(
         0
     };
     let mut used_callee_xmm_mask = 0u16;
-    if ir.blocks.iter().any(|bb| {
-        bb.insts
-            .iter()
-            .any(|ins| matches!(ins.op, Op::SimdOuterLoop { .. }))
-    }) {
+    if has_simd_outer_loop {
         used_callee_xmm_mask |= 0x3f00; // Xmm8..Xmm13
     }
     for (vi, &loc) in locs.iter().enumerate() {
@@ -4177,48 +4177,40 @@ pub fn allocate_with_config_pgo_and_scratch(
 
     let mut block_live_in_gp = vec![0u16; n_blocks];
     let mut block_live_in_xmm = vec![0u32; n_blocks];
-    if saved_live_words > 0 {
-        for (oi, &bid) in block_order.iter().enumerate() {
-            let mut gp_m = 0u16;
-            let mut xmm_m = 0u32;
-            let base = oi * saved_live_words;
-            for w in 0..saved_live_words {
-                let mut bits = saved_live_in[base + w];
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let c = (w << 6) + tz;
-                    let vi = cb_vals[c] as usize;
-                    if assigned[vi] {
-                        match locs[vi] {
-                            Loc::Gp(g) => gp_m |= 1u16 << g.id(),
-                            Loc::Xmm(x) => xmm_m |= 1u32 << x.id(),
-                            Loc::RematAddr { base_reg, .. } => gp_m |= 1u16 << base_reg.id(),
-                            Loc::Spill(_) | Loc::Remat(_) => {}
-                        }
+    if n_cb > 0 {
+        for (c, &vi_u32) in cb_vals.iter().enumerate() {
+            let vi = vi_u32 as usize;
+            if !assigned[vi] {
+                continue;
+            }
+            let (gp_bit, xmm_bit) = match locs[vi] {
+                Loc::Gp(g) => (1u16 << g.id(), 0u32),
+                Loc::Xmm(x) => (0u16, 1u32 << x.id()),
+                Loc::RematAddr { base_reg, .. } => (1u16 << base_reg.id(), 0u32),
+                Loc::Spill(_) | Loc::Remat(_) => continue,
+            };
+            let (so, sl) = cb_seg_span[c];
+            let single = [cb_hull[c]];
+            let segs: &[(u32, u32)] = if sl > 0 {
+                &segs_pool[so as usize..so as usize + sl as usize]
+            } else if single[0].0 != u32::MAX {
+                &single
+            } else {
+                continue;
+            };
+            let def_oi = def_block[vi] as usize;
+            let mut oi = 0usize;
+            for &(s, e) in segs {
+                oi += block_start[oi..].partition_point(|&bs| bs < s);
+                while oi < n_ord && block_start[oi] < e {
+                    if oi != def_oi {
+                        let bid = block_order[oi] as usize;
+                        block_live_in_gp[bid] |= gp_bit;
+                        block_live_in_xmm[bid] |= xmm_bit;
                     }
+                    oi += 1;
                 }
             }
-            block_live_in_gp[bid as usize] = gp_m;
-            block_live_in_xmm[bid as usize] = xmm_m;
-        }
-    } else if !saved_sparse_live_in.is_empty() {
-        for (oi, &bid) in block_order.iter().enumerate() {
-            let mut gp_m = 0u16;
-            let mut xmm_m = 0u32;
-            for &c in &saved_sparse_live_in[oi] {
-                let vi = cb_vals[c as usize] as usize;
-                if assigned[vi] {
-                    match locs[vi] {
-                        Loc::Gp(g) => gp_m |= 1u16 << g.id(),
-                        Loc::Xmm(x) => xmm_m |= 1u32 << x.id(),
-                        Loc::RematAddr { base_reg, .. } => gp_m |= 1u16 << base_reg.id(),
-                        Loc::Spill(_) | Loc::Remat(_) => {}
-                    }
-                }
-            }
-            block_live_in_gp[bid as usize] = gp_m;
-            block_live_in_xmm[bid as usize] = xmm_m;
         }
     }
     // 6b. Build exact per-safepoint GC stack maps via reverse intra-block liveness from exact `saved_live_out`.
@@ -4308,19 +4300,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                 stamp = 1;
             }
             live_vals.clear();
-            if saved_live_words > 0 {
-                let base = oi * saved_live_words;
-                for w in 0..saved_live_words {
-                    let mut bits = saved_live_out[base + w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let c = (w << 6) + tz;
-                        let vi = cb_vals[c];
-                        insert_traced(Val(vi), live_stamp, stamp, live_vals);
-                    }
-                }
-            } else if !saved_sparse_live_out.is_empty() {
+            if !saved_sparse_live_out.is_empty() {
                 for &c in &saved_sparse_live_out[oi] {
                     let vi = cb_vals[c as usize];
                     insert_traced(Val(vi), live_stamp, stamp, live_vals);
@@ -4471,12 +4451,14 @@ pub fn allocate_with_config_pgo_and_scratch(
             ((u64::from(sp.block_id) << 32) | u64::from(sp.inst_idx), 0)
         });
     }
-    if saved_live_in.capacity() <= SCRATCH_RECYCLE_CAP {
-        scratch.live_in = saved_live_in;
+
+    let mut single_use_bits = vec![0u64; n_vals.div_ceil(64)];
+    for (vi, &cnt) in val_uses.iter().enumerate() {
+        if cnt == 1 {
+            single_use_bits[vi >> 6] |= 1u64 << (vi & 63);
+        }
     }
-    if !saved_live_out.is_empty() && saved_live_out.capacity() <= SCRATCH_RECYCLE_CAP {
-        scratch.live_out = saved_live_out;
-    }
+
     if segs_pool.capacity() <= SCRATCH_RECYCLE_CAP {
         scratch.segs_pool = segs_pool;
     }
@@ -4499,6 +4481,7 @@ pub fn allocate_with_config_pgo_and_scratch(
         block_live_in_gp,
         block_live_in_xmm,
         safepoints,
+        single_use_bits,
     })
 }
 

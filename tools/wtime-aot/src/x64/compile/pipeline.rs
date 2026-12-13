@@ -33,9 +33,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     mut precomputed: Option<inc_cache::PrecomputedWasmScan>,
     mode: Mode<'_>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
-    let short_run = matches!(mode, Mode::ShortRun);
     let (baseline, session, tiering) = match mode {
-        Mode::ShortRun => (false, None, None),
         Mode::Baseline => (true, None, None),
         Mode::Tiering(pass) => (true, None, Some(pass)),
         Mode::Optimizing(session) => (false, session, None),
@@ -76,7 +74,6 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             || (precomputed.is_some()
                 && super::baseline::eligible_options(opts)
                 && opts.effective_pgo_profile().is_none()))
-        && !short_run
         && opts.opt
         && default_hooks
         && opts.pgo_gen_path.is_none();
@@ -291,7 +288,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     // admission facts and decode individual bodies on demand.
     let mut programs = Vec::new();
     let compact = wasm.len() <= 12 * 1024 * 1024;
-    let projected = if (baseline || (compact && !short_run && !capture_blocks))
+    let projected = if (baseline || (compact && !capture_blocks))
         && pre_vidx.is_none()
         && wasm.len() >= 256 * 1024
         && super::baseline::eligible_options(opts)
@@ -1074,6 +1071,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
         let mut inline_track: Option<opt::InlineTrack> = None;
         let mut own_effects_vec: Vec<opt::FnOwnEffects> = Vec::new();
+        let mut cold_ctx_info: Vec<(u8, Vec<u32>)> = Vec::new();
+        let mut precomputed_ctx_flags: Option<std::sync::Arc<[u8]>> = None;
         let mut cold_topo_cycle: Option<(Vec<usize>, Vec<bool>)> = None;
         let (effects, deferred_hashes_res) = std::thread::scope(|s_5b| {
             let h_hashes = if need_deferred_hashes {
@@ -1160,18 +1159,47 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                         let n_total = n_imports + n_defs;
                         let mut eff_opt: Option<opt::ModuleEffects> = None;
                         if capture_cache
-                            && let Some(own_eff) = parallel_try_map(n_defs, n_workers, |bi| {
-                                opt::try_compute_fn_own_effects(&irs[bi], &module, n_total)
+                            && let Some(own_and_ctx) = parallel_try_map(n_defs, n_workers, |bi| {
+                                opt::try_compute_fn_own_effects_and_ctx(
+                                    &irs[bi],
+                                    &module,
+                                    n_total,
+                                    layout.is_store,
+                                )
                             })
                             && let Some(eff) = opt::try_compute_module_effects_from_lookup(
-                                own_eff.len(),
-                                |i| own_eff[i].as_ref(),
+                                own_and_ctx.len(),
+                                |i| own_and_ctx[i].0.as_ref(),
                                 Some(&topo),
                                 &module,
                                 Some(&budget),
                             )
                             .map_err(map_worker_err)?
                         {
+                            if layout.is_store {
+                                precomputed_ctx_flags =
+                                    opt::try_compute_context_switching_flags_from_lookup(
+                                        n_imports,
+                                        n_defs,
+                                        |bi| {
+                                            (
+                                                own_and_ctx[bi].1.0,
+                                                &own_and_ctx[bi].1.1,
+                                                &own_and_ctx[bi].0.direct_callees,
+                                            )
+                                        },
+                                    );
+                            }
+                            let mut own_eff = Vec::with_capacity(own_and_ctx.len());
+                            if layout.is_store {
+                                cold_ctx_info.reserve(own_and_ctx.len());
+                            }
+                            for (e, c) in own_and_ctx {
+                                own_eff.push(e);
+                                if layout.is_store {
+                                    cold_ctx_info.push(c);
+                                }
+                            }
                             own_effects_vec = own_eff;
                             eff_opt = Some(eff);
                         }
@@ -1235,19 +1263,38 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             .map_err(map_worker_err)?;
                             irs = opt_irs.into_iter().map(|o| o.unwrap()).collect();
                             let n_total = n_imports + n_defs;
-                            let own_eff = parallel_try_map(n_defs, n_workers, |bi| {
-                                opt::try_compute_fn_own_effects(&irs[bi], &module, n_total)
+                            let own_and_ctx = parallel_try_map(n_defs, n_workers, |bi| {
+                                opt::try_compute_fn_own_effects_and_ctx(
+                                    &irs[bi],
+                                    &module,
+                                    n_total,
+                                    layout.is_store,
+                                )
                             });
-                            let eff = if let Some(ref own_eff) = own_eff
+                            let eff = if let Some(ref own_and_ctx) = own_and_ctx
                                 && let Some(e) = opt::try_compute_module_effects_from_lookup(
-                                    own_eff.len(),
-                                    |i| own_eff[i].as_ref(),
+                                    own_and_ctx.len(),
+                                    |i| own_and_ctx[i].0.as_ref(),
                                     Some(&topo),
                                     &module,
                                     Some(&budget),
                                 )
                                 .map_err(map_worker_err)?
                             {
+                                if layout.is_store {
+                                    precomputed_ctx_flags =
+                                        opt::try_compute_context_switching_flags_from_lookup(
+                                            n_imports,
+                                            n_defs,
+                                            |bi| {
+                                                (
+                                                    own_and_ctx[bi].1.0,
+                                                    &own_and_ctx[bi].1.1,
+                                                    &own_and_ctx[bi].0.direct_callees,
+                                                )
+                                            },
+                                        );
+                                }
                                 e
                             } else {
                                 opt::compute_module_effects(&irs, &module, Some(&budget))
@@ -1296,8 +1343,14 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         check_dl()?;
 
         if layout.is_store {
-            opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
-                .map_err(X64CompileError::Failed)?;
+            if let Some(flags) = precomputed_ctx_flags.take() {
+                for ir in &mut irs {
+                    ir.context_switching_funcs = Some(flags.clone());
+                }
+            } else {
+                opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
+                    .map_err(X64CompileError::Failed)?;
+            }
         }
         let ctx_switch_flags_cold: Option<std::sync::Arc<[u8]>> = if layout.is_store {
             irs.first()
@@ -1305,8 +1358,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         } else {
             None
         };
-        let mut cold_ctx_info: Vec<(u8, Vec<u32>)> = Vec::new();
-        if layout.is_store && inc_ctx.is_some() {
+        if layout.is_store && inc_ctx.is_some() && cold_ctx_info.len() != n_defs {
             let n_total = n_imports + n_defs;
             if let Some(info) = parallel_try_map(n_defs, n_workers, |bi| {
                 opt::try_extract_ctx_switch_info(&irs[bi], n_total)
@@ -1318,7 +1370,12 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
 
         // Phase 5c (parallel, LPT-ordered + chunked batching for small fns): per-function Stage 2 IR opt,
-        // optional `verify_ir`, register allocation, and optional `verify_alloc`.
+        // optional `verify_ir`, register allocation, optional `verify_alloc`, and — for compile-once
+        // `StoreCdylib` modules where Step 8a/8b elision is a guaranteed no-op (`cannot_elide.fill(true)`)
+        // — fused L1-hot x64 emission with immediate `IrFunc`/`AllocResult` deallocation!
+        let fuse_emit_5c = module.target == module::X64Target::StoreCdylib
+            && !capture_cache
+            && layout.pgo_gen.is_none();
         // Sort ascending by SSA value count so `.pop()` pops the largest functions FIRST (LPT).
         let mut order_5c: Vec<(u32, u32)> = irs
             .iter()
@@ -1342,14 +1399,18 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
         type Phase5cItem = (usize, IrFunc, AllocResult, Option<opt::FnElideInput>);
         let worker_allocs: Mutex<Vec<Vec<Phase5cItem>>> = Mutex::new(Vec::with_capacity(n_workers));
-        let want_elide_in = opts.opt;
+        let worker_fused_asms: Mutex<Vec<Vec<(usize, Asm)>>> =
+            Mutex::new(Vec::with_capacity(n_workers));
+        let want_elide_in = opts.opt && !fuse_emit_5c;
         let run_5c = || {
             let mut local_out: Vec<Phase5cItem> = Vec::new();
+            let mut local_asms: Vec<(usize, Asm)> = Vec::new();
             let mut local_batch: Vec<(usize, IrFunc)> = Vec::with_capacity(16);
             let mut scratch = opt::Stage2Scratch::default();
             let mut ra_scratch = RegallocScratch::default();
             let mut loc_ssa = 0u64;
             let mut loc_ra = 0u64;
+            let mut loc_em = 0u64;
             'outer: loop {
                 if failed.load(Ordering::Acquire) {
                     break;
@@ -1372,63 +1433,81 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                     if failed.load(Ordering::Acquire) {
                         break 'outer;
                     }
-                    let step_res: Result<(AllocResult, Option<opt::FnElideInput>), String> =
-                        (|| {
-                            if let Some(ref eff) = effects {
-                                let ts = Instant::now();
-                                if short_run {
-                                    opt::optimize_short_run(
-                                        &mut ir,
-                                        &module,
-                                        eff,
-                                        opts.spectre_mitigations,
-                                        &budget,
-                                        &mut scratch,
-                                    )?;
-                                } else {
-                                    opt::optimize_func_stage2_with_pgo(
-                                        &mut ir,
-                                        &module,
-                                        eff,
-                                        opts.spectre_mitigations,
-                                        optimize_for_size,
-                                        layout.consume_fuel,
-                                        opts.effective_pgo_profile(),
-                                        bi as u32,
-                                        Some(&budget),
-                                        &mut scratch,
-                                    )?;
-                                }
-                                loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);
-                            }
-                            if opts.opt && opts.isa.has_avx2 {
-                                opt::schedule_paired_roots(&mut ir);
-                            }
-                            if opts.verify {
-                                verify_ir(&ir, &module)?;
-                            }
-                            let tr = Instant::now();
-                            let alloc_cfg = alloc_cfg.for_function(&ir);
-                            let alloc = allocate_with_config_pgo_and_scratch(
-                                &ir,
-                                alloc_cfg,
+                    type Phase5cStepOut = (
+                        Option<Asm>,
+                        Option<(AllocResult, Option<opt::FnElideInput>)>,
+                    );
+                    let step_res: Result<Phase5cStepOut, String> = (|| {
+                        if let Some(ref eff) = effects {
+                            let ts = Instant::now();
+                            opt::optimize_func_stage2_with_pgo(
+                                &mut ir,
+                                &module,
+                                eff,
+                                opts.spectre_mitigations,
+                                optimize_for_size,
+                                layout.consume_fuel,
                                 opts.effective_pgo_profile(),
+                                bi as u32,
                                 Some(&budget),
-                                &mut ra_scratch,
+                                &mut scratch,
                             )?;
-                            loc_ra = loc_ra.saturating_add(tr.elapsed().as_nanos() as u64);
-                            if opts.verify {
-                                verify_alloc_with_config(&ir, &alloc, alloc_cfg)?;
-                            }
+                            loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);
+                        }
+                        if opts.opt && opts.isa.has_avx2 {
+                            opt::schedule_paired_roots(&mut ir);
+                        }
+                        if opts.verify {
+                            verify_ir(&ir, &module)?;
+                        }
+                        let tr = Instant::now();
+                        let alloc_cfg = alloc_cfg.for_function(&ir);
+                        let alloc = allocate_with_config_pgo_and_scratch(
+                            &ir,
+                            alloc_cfg,
+                            opts.effective_pgo_profile(),
+                            Some(&budget),
+                            &mut ra_scratch,
+                        )?;
+                        loc_ra = loc_ra.saturating_add(tr.elapsed().as_nanos() as u64);
+                        if opts.verify {
+                            verify_alloc_with_config(&ir, &alloc, alloc_cfg)?;
+                        }
+                        if fuse_emit_5c {
+                            ir.needs_stack_check = true;
+                            ir.elided_callee_stack_bytes = 0;
+                            let te = Instant::now();
+                            let asm = lower_ir_to_x64_with_outline(
+                                &ir,
+                                &alloc,
+                                &module,
+                                &layout,
+                                &ro,
+                                opts.isa,
+                                None,
+                                Some(&budget),
+                                outline.function(bi).map(|f| (f, first_outline_helper)),
+                                plan.and_then(|p| p.function(bi)),
+                                capture_blocks,
+                                optimize_for_size,
+                            )?;
+                            loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
+                            Ok((Some(asm), None))
+                        } else {
                             let elide_in = if want_elide_in {
                                 opt::try_compute_fn_elide_input(&ir, &alloc, n_imports, n_defs)
                             } else {
                                 None
                             };
-                            Ok((alloc, elide_in))
-                        })();
+                            Ok((None, Some((alloc, elide_in))))
+                        }
+                    })();
                     match step_res {
-                        Ok((alloc, elide_in)) => local_out.push((bi, ir, alloc, elide_in)),
+                        Ok((Some(asm), _)) => local_asms.push((bi, asm)),
+                        Ok((_, Some((alloc, elide_in)))) => {
+                            local_out.push((bi, ir, alloc, elide_in));
+                        }
+                        Ok((None, None)) => unreachable!(),
                         Err(e) => {
                             failed.store(true, Ordering::Release);
                             let mut guard = first_err.lock().unwrap_or_else(|g| g.into_inner());
@@ -1442,10 +1521,18 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             }
             ns_opt5c.fetch_add(loc_ssa, Ordering::Relaxed);
             ns_regalloc.fetch_add(loc_ra, Ordering::Relaxed);
-            worker_allocs
-                .lock()
-                .unwrap_or_else(|g| g.into_inner())
-                .push(local_out);
+            if fuse_emit_5c {
+                ns_emit.fetch_add(loc_em, Ordering::Relaxed);
+                worker_fused_asms
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_asms);
+            } else {
+                worker_allocs
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_out);
+            }
         };
         std::thread::scope(|s| {
             for _ in 1..n_workers {
@@ -1456,384 +1543,404 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
             return Err(map_worker_err(err));
         }
-        let mut ir_slots: Vec<Option<IrFunc>> = (0..n_defs).map(|_| None).collect();
-        let mut alloc_slots: Vec<Option<AllocResult>> = (0..n_defs).map(|_| None).collect();
-        let mut elide_slots: Vec<Option<opt::FnElideInput>> = if want_elide_in {
-            (0..n_defs).map(|_| None).collect()
+        if fuse_emit_5c {
+            for batch in worker_fused_asms
+                .into_inner()
+                .unwrap_or_else(|g| g.into_inner())
+            {
+                for (bi, asm) in batch {
+                    compiled[bi] = Some(asm);
+                }
+            }
+            if n_defs >= 256 {
+                deferred_extra_drop = Some((pre_inline_callees, effects));
+            }
         } else {
-            Vec::new()
-        };
-        let mut all_elide_ok = want_elide_in;
-        for batch in worker_allocs
-            .into_inner()
-            .unwrap_or_else(|g| g.into_inner())
-        {
-            for (bi, ir, alloc, elide_in) in batch {
-                ir_slots[bi] = Some(ir);
-                alloc_slots[bi] = Some(alloc);
-                if want_elide_in {
-                    if let Some(ei) = elide_in {
-                        elide_slots[bi] = Some(ei);
-                    } else {
-                        all_elide_ok = false;
-                    }
-                }
-            }
-        }
-        let mut irs: Vec<IrFunc> = ir_slots
-            .into_iter()
-            .enumerate()
-            .map(|(bi, o)| {
-                o.ok_or_else(|| X64CompileError::Failed(format!("x64: missing opt IR {bi}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !own_effects_vec.is_empty() {
-            for (bi, own_eff) in own_effects_vec.iter_mut().enumerate() {
-                opt::append_post_stage2_direct_callees(&irs[bi], &mut own_eff.direct_callees);
-            }
-        }
-        let allocs: Vec<AllocResult> = alloc_slots
-            .into_iter()
-            .enumerate()
-            .map(|(bi, o)| {
-                o.ok_or_else(|| X64CompileError::Failed(format!("x64: missing alloc {bi}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        check_dl()?;
-
-        // Phase 5d (module-wide, only when `opts.opt`): coupled Step 8a stack-check elision -> Step 8b trap-check elision.
-        let mut elide_inputs_vec: Vec<opt::FnElideInput> = Vec::new();
-        let fn_can_trap: Option<Vec<bool>> = if opts.opt {
-            let te = Instant::now();
-            let mut cached_elide: Option<Vec<bool>> = None;
-            if all_elide_ok {
-                let elide_in: Vec<opt::FnElideInput> =
-                    elide_slots.into_iter().map(|o| o.unwrap()).collect();
-                if let Some(out) = opt::try_run_stack_and_trap_elision_from_summaries(
-                    &elide_in,
-                    &module,
-                    Some(&budget),
-                )
-                .map_err(map_worker_err)?
-                {
-                    elide_inputs_vec = elide_in;
-                    for (bi, ir) in irs.iter_mut().enumerate() {
-                        ir.needs_stack_check = out.needs_stack_check[bi];
-                        ir.elided_callee_stack_bytes = out.elided_callee_stack_bytes[bi];
-                    }
-                    cached_elide = Some(out.fn_can_trap);
-                }
-            }
-            let res = if let Some(v) = cached_elide {
-                v
+            let mut ir_slots: Vec<Option<IrFunc>> = (0..n_defs).map(|_| None).collect();
+            let mut alloc_slots: Vec<Option<AllocResult>> = (0..n_defs).map(|_| None).collect();
+            let mut elide_slots: Vec<Option<opt::FnElideInput>> = if want_elide_in {
+                (0..n_defs).map(|_| None).collect()
             } else {
-                inc_ctx = None;
-                opt::run_stack_and_trap_elision(&mut irs, &allocs, &module, Some(&budget))
+                Vec::new()
+            };
+            let mut all_elide_ok = want_elide_in;
+            for batch in worker_allocs
+                .into_inner()
+                .unwrap_or_else(|g| g.into_inner())
+            {
+                for (bi, ir, alloc, elide_in) in batch {
+                    ir_slots[bi] = Some(ir);
+                    alloc_slots[bi] = Some(alloc);
+                    if want_elide_in {
+                        if let Some(ei) = elide_in {
+                            elide_slots[bi] = Some(ei);
+                        } else {
+                            all_elide_ok = false;
+                        }
+                    }
+                }
+            }
+            let mut irs: Vec<IrFunc> = ir_slots
+                .into_iter()
+                .enumerate()
+                .map(|(bi, o)| {
+                    o.ok_or_else(|| X64CompileError::Failed(format!("x64: missing opt IR {bi}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !own_effects_vec.is_empty() {
+                for (bi, own_eff) in own_effects_vec.iter_mut().enumerate() {
+                    opt::append_post_stage2_direct_callees(&irs[bi], &mut own_eff.direct_callees);
+                }
+            }
+            let allocs: Vec<AllocResult> = alloc_slots
+                .into_iter()
+                .enumerate()
+                .map(|(bi, o)| {
+                    o.ok_or_else(|| X64CompileError::Failed(format!("x64: missing alloc {bi}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            check_dl()?;
+
+            // Phase 5d (module-wide, only when `opts.opt`): coupled Step 8a stack-check elision -> Step 8b trap-check elision.
+            let mut elide_inputs_vec: Vec<opt::FnElideInput> = Vec::new();
+            let fn_can_trap: Option<Vec<bool>> = if opts.opt {
+                let te = Instant::now();
+                let mut cached_elide: Option<Vec<bool>> = None;
+                if all_elide_ok {
+                    let elide_in: Vec<opt::FnElideInput> =
+                        elide_slots.into_iter().map(|o| o.unwrap()).collect();
+                    if let Some(out) = opt::try_run_stack_and_trap_elision_from_summaries(
+                        &elide_in,
+                        &module,
+                        Some(&budget),
+                    )
                     .map_err(map_worker_err)?
-            };
-            d_elide = te.elapsed();
-            Some(res)
-        } else {
-            None
-        };
-        check_dl()?;
-
-        // Finalize live `WTPGO2` conditional-branch edge counters right before lowering so
-        // recorded `(func_bi, src_bb, dst_bb)` triples match post-Stage-2 CFG block IDs 1:1.
-        if let Some(ref pgo_init) = layout.pgo_gen {
-            let max_edges = crate::pgo::max_pgo_gen_edges_for(pgo_init.n_defs, pgo_init.n_ci_sites)
-                .map_err(X64CompileError::AdmissionRejected)?;
-            let (edges_meta, func_cond_edges) = opt::assign_pgo_v2_edges(&irs, max_edges);
-            let n_edges = u32::try_from(edges_meta.len()).map_err(|_| {
-                X64CompileError::Failed("x64: WTPGO2 edge count exceeds u32".into())
-            })?;
-            let edge_meta_ro_off = if !edges_meta.is_empty() {
-                let pad = (4 - (image.rodata.len() & 3)) & 3;
-                let extra = pad + edges_meta.len() * 12;
-                budget
-                    .charge_rodata(extra)
-                    .map_err(X64CompileError::Failed)?;
-                image.rodata.resize(image.rodata.len() + pad, 0);
-                let off = u32::try_from(image.rodata.len()).map_err(|_| {
-                    X64CompileError::Failed("x64: .rodata offset exceeds u32".into())
-                })?;
-                for &(fbi, sbb, dbb) in &edges_meta {
-                    image.rodata.extend_from_slice(&fbi.to_le_bytes());
-                    image.rodata.extend_from_slice(&sbb.to_le_bytes());
-                    image.rodata.extend_from_slice(&dbb.to_le_bytes());
-                }
-                off
-            } else {
-                0
-            };
-            layout
-                .finalize_pgo_v2_edges(n_edges, edge_meta_ro_off, func_cond_edges)
-                .map_err(X64CompileError::AdmissionRejected)?;
-            if let Some(ref tables) = pgo_tables {
-                match opts.target {
-                    module::X64Target::Cdylib => {
-                        image.export_asms = crate::x64::runtime::emit_all_exports(
-                            &module, &layout, &ro, tables, opts.isa, opts.hooks,
-                        )
-                        .map_err(X64CompileError::Failed)?;
+                    {
+                        elide_inputs_vec = elide_in;
+                        for (bi, ir) in irs.iter_mut().enumerate() {
+                            ir.needs_stack_check = out.needs_stack_check[bi];
+                            ir.elided_callee_stack_bytes = out.elided_callee_stack_bytes[bi];
+                        }
+                        cached_elide = Some(out.fn_can_trap);
                     }
-                    module::X64Target::StandaloneExec => {
-                        image.export_asms = vec![
-                            crate::x64::standalone_rt::emit_standalone_entry(
+                }
+                let res = if let Some(v) = cached_elide {
+                    v
+                } else {
+                    inc_ctx = None;
+                    opt::run_stack_and_trap_elision(&mut irs, &allocs, &module, Some(&budget))
+                        .map_err(map_worker_err)?
+                };
+                d_elide = te.elapsed();
+                Some(res)
+            } else {
+                None
+            };
+            check_dl()?;
+
+            // Finalize live `WTPGO2` conditional-branch edge counters right before lowering so
+            // recorded `(func_bi, src_bb, dst_bb)` triples match post-Stage-2 CFG block IDs 1:1.
+            if let Some(ref pgo_init) = layout.pgo_gen {
+                let max_edges =
+                    crate::pgo::max_pgo_gen_edges_for(pgo_init.n_defs, pgo_init.n_ci_sites)
+                        .map_err(X64CompileError::AdmissionRejected)?;
+                let (edges_meta, func_cond_edges) = opt::assign_pgo_v2_edges(&irs, max_edges);
+                let n_edges = u32::try_from(edges_meta.len()).map_err(|_| {
+                    X64CompileError::Failed("x64: WTPGO2 edge count exceeds u32".into())
+                })?;
+                let edge_meta_ro_off = if !edges_meta.is_empty() {
+                    let pad = (4 - (image.rodata.len() & 3)) & 3;
+                    let extra = pad + edges_meta.len() * 12;
+                    budget
+                        .charge_rodata(extra)
+                        .map_err(X64CompileError::Failed)?;
+                    image.rodata.resize(image.rodata.len() + pad, 0);
+                    let off = u32::try_from(image.rodata.len()).map_err(|_| {
+                        X64CompileError::Failed("x64: .rodata offset exceeds u32".into())
+                    })?;
+                    for &(fbi, sbb, dbb) in &edges_meta {
+                        image.rodata.extend_from_slice(&fbi.to_le_bytes());
+                        image.rodata.extend_from_slice(&sbb.to_le_bytes());
+                        image.rodata.extend_from_slice(&dbb.to_le_bytes());
+                    }
+                    off
+                } else {
+                    0
+                };
+                layout
+                    .finalize_pgo_v2_edges(n_edges, edge_meta_ro_off, func_cond_edges)
+                    .map_err(X64CompileError::AdmissionRejected)?;
+                if let Some(ref tables) = pgo_tables {
+                    match opts.target {
+                        module::X64Target::Cdylib => {
+                            image.export_asms = crate::x64::runtime::emit_all_exports(
                                 &module, &layout, &ro, tables, opts.isa, opts.hooks,
                             )
-                            .map_err(X64CompileError::Failed)?,
-                        ];
+                            .map_err(X64CompileError::Failed)?;
+                        }
+                        module::X64Target::StandaloneExec => {
+                            image.export_asms = vec![
+                                crate::x64::standalone_rt::emit_standalone_entry(
+                                    &module, &layout, &ro, tables, opts.isa, opts.hooks,
+                                )
+                                .map_err(X64CompileError::Failed)?,
+                            ];
+                        }
+                        module::X64Target::StoreCdylib => {}
                     }
-                    module::X64Target::StoreCdylib => {}
                 }
             }
-        }
 
-        // Phase 5e (parallel, LPT-ordered): x86-64 machine code lowering fused with L1-hot
-        // incremental metadata hashing when capturing `IncCacheData`.
-        let mut order_5e: Vec<(u32, u32)> = (0..n_defs)
-            .map(|i| {
-                (
-                    u32::MAX - irs[i].val_tys.len().min(u32::MAX as usize) as u32,
-                    i as u32,
-                )
-            })
-            .collect();
-        super::super::sort::sort_u32_pairs(&mut order_5e);
-        let next_pos = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
-        type MetaSnap = (Vec<(u32, u32, u32)>, [u8; 32], [u8; 32], u32);
-        type EmitWorkerBatch = Vec<(usize, Asm, Option<MetaSnap>)>;
-        let worker_results: Mutex<Vec<EmitWorkerBatch>> = Mutex::new(Vec::with_capacity(n_workers));
-        let fn_can_trap_ref = fn_can_trap.as_deref();
-        let lower_fn_can_trap = if layout.consume_fuel {
-            None
-        } else {
-            fn_can_trap_ref
-        };
-        let want_meta_snap = inc_ctx.is_some()
-            && inline_track.is_some()
-            && effects.is_some()
-            && fn_can_trap.is_some();
-        let eff_ref = effects.as_ref();
-        let ctx_flags_ref = ctx_switch_flags_cold.as_deref();
-        let own_ref = &own_effects_vec;
-        let elide_ref = &elide_inputs_vec;
-        let run_5e = || {
-            let mut local_out: Vec<(usize, Asm, Option<MetaSnap>)> = Vec::new();
-            let mut loc_em = 0u64;
-            loop {
-                if failed.load(Ordering::Acquire) {
-                    break;
-                }
-                let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-                if pos >= n_defs {
-                    break;
-                }
-                let bi = order_5e[pos].1 as usize;
-                let te = Instant::now();
-                let res = lower_ir_to_x64_with_outline(
-                    &irs[bi],
-                    &allocs[bi],
-                    &module,
-                    &layout,
-                    &ro,
-                    opts.isa,
-                    lower_fn_can_trap,
-                    Some(&budget),
-                    outline.function(bi).map(|f| (f, first_outline_helper)),
-                    plan.and_then(|p| p.function(bi)),
-                    capture_blocks,
-                    optimize_for_size,
-                );
-                loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
-                match res {
-                    Ok(asm) => {
-                        let snap = if want_meta_snap
-                            && let (Some(eff), Some(can_trap)) = (eff_ref, fn_can_trap_ref)
-                        {
-                            asm.try_export_jt_entries().map(|jt_entries| {
-                                let callee_effects_hash = inc_cache::hash_callee_effects_with_ctx(
-                                    &own_ref[bi].direct_callees,
-                                    eff,
-                                    ctx_flags_ref,
-                                );
-                                let callee_trap_hash = inc_cache::hash_callee_traps(
-                                    &elide_ref[bi].direct_def_callees,
-                                    n_imports,
-                                    can_trap,
-                                );
-                                let pre_relax_code_len =
-                                    asm.pre_relax_code_len.max(asm.code.len() as u32);
-                                (
-                                    jt_entries,
-                                    callee_effects_hash,
-                                    callee_trap_hash,
-                                    pre_relax_code_len,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        local_out.push((bi, asm, snap));
-                    }
-                    Err(e) => {
-                        failed.store(true, Ordering::Release);
-                        let mut guard = first_err.lock().unwrap_or_else(|g| g.into_inner());
-                        if guard.as_ref().is_none_or(|(prev_bi, _)| bi < *prev_bi) {
-                            *guard = Some((bi, e));
-                        }
+            // Phase 5e (parallel, LPT-ordered): x86-64 machine code lowering fused with L1-hot
+            // incremental metadata hashing when capturing `IncCacheData`.
+            let mut order_5e: Vec<(u32, u32)> = (0..n_defs)
+                .map(|i| {
+                    (
+                        u32::MAX - irs[i].val_tys.len().min(u32::MAX as usize) as u32,
+                        i as u32,
+                    )
+                })
+                .collect();
+            super::super::sort::sort_u32_pairs(&mut order_5e);
+            let next_pos = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+            type MetaSnap = (Vec<(u32, u32, u32)>, [u8; 32], [u8; 32], u32);
+            type EmitWorkerBatch = Vec<(usize, Asm, Option<MetaSnap>)>;
+            let worker_results: Mutex<Vec<EmitWorkerBatch>> =
+                Mutex::new(Vec::with_capacity(n_workers));
+            let fn_can_trap_ref = fn_can_trap.as_deref();
+            let lower_fn_can_trap = if layout.consume_fuel {
+                None
+            } else {
+                fn_can_trap_ref
+            };
+            let want_meta_snap = inc_ctx.is_some()
+                && inline_track.is_some()
+                && effects.is_some()
+                && fn_can_trap.is_some();
+            let eff_ref = effects.as_ref();
+            let ctx_flags_ref = ctx_switch_flags_cold.as_deref();
+            let own_ref = &own_effects_vec;
+            let elide_ref = &elide_inputs_vec;
+            let run_5e = || {
+                let mut local_out: Vec<(usize, Asm, Option<MetaSnap>)> = Vec::new();
+                let mut loc_em = 0u64;
+                loop {
+                    if failed.load(Ordering::Acquire) {
                         break;
                     }
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    if pos >= n_defs {
+                        break;
+                    }
+                    let bi = order_5e[pos].1 as usize;
+                    let te = Instant::now();
+                    let res = lower_ir_to_x64_with_outline(
+                        &irs[bi],
+                        &allocs[bi],
+                        &module,
+                        &layout,
+                        &ro,
+                        opts.isa,
+                        lower_fn_can_trap,
+                        Some(&budget),
+                        outline.function(bi).map(|f| (f, first_outline_helper)),
+                        plan.and_then(|p| p.function(bi)),
+                        capture_blocks,
+                        optimize_for_size,
+                    );
+                    loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
+                    match res {
+                        Ok(asm) => {
+                            let snap = if want_meta_snap
+                                && let (Some(eff), Some(can_trap)) = (eff_ref, fn_can_trap_ref)
+                            {
+                                asm.try_export_jt_entries().map(|jt_entries| {
+                                    let callee_effects_hash =
+                                        inc_cache::hash_callee_effects_with_ctx(
+                                            &own_ref[bi].direct_callees,
+                                            eff,
+                                            ctx_flags_ref,
+                                        );
+                                    let callee_trap_hash = inc_cache::hash_callee_traps(
+                                        &elide_ref[bi].direct_def_callees,
+                                        n_imports,
+                                        can_trap,
+                                    );
+                                    let pre_relax_code_len =
+                                        asm.pre_relax_code_len.max(asm.code.len() as u32);
+                                    (
+                                        jt_entries,
+                                        callee_effects_hash,
+                                        callee_trap_hash,
+                                        pre_relax_code_len,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            local_out.push((bi, asm, snap));
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Release);
+                            let mut guard = first_err.lock().unwrap_or_else(|g| g.into_inner());
+                            if guard.as_ref().is_none_or(|(prev_bi, _)| bi < *prev_bi) {
+                                *guard = Some((bi, e));
+                            }
+                            break;
+                        }
+                    }
                 }
+                ns_emit.fetch_add(loc_em, Ordering::Relaxed);
+                worker_results
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_out);
+            };
+            std::thread::scope(|s| {
+                for _ in 1..n_workers {
+                    let _ = std::thread::Builder::new().spawn_scoped(s, run_5e);
+                }
+                run_5e();
+            });
+            if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
+                return Err(map_worker_err(err));
             }
-            ns_emit.fetch_add(loc_em, Ordering::Relaxed);
-            worker_results
-                .lock()
+            let mut meta_slots: Vec<Option<MetaSnap>> = if want_meta_snap {
+                (0..n_defs).map(|_| None).collect()
+            } else {
+                Vec::new()
+            };
+            let mut all_meta_ok = want_meta_snap;
+            for batch in worker_results
+                .into_inner()
                 .unwrap_or_else(|g| g.into_inner())
-                .push(local_out);
-        };
-        std::thread::scope(|s| {
-            for _ in 1..n_workers {
-                let _ = std::thread::Builder::new().spawn_scoped(s, run_5e);
-            }
-            run_5e();
-        });
-        if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
-            return Err(map_worker_err(err));
-        }
-        let mut meta_slots: Vec<Option<MetaSnap>> = if want_meta_snap {
-            (0..n_defs).map(|_| None).collect()
-        } else {
-            Vec::new()
-        };
-        let mut all_meta_ok = want_meta_snap;
-        for batch in worker_results
-            .into_inner()
-            .unwrap_or_else(|g| g.into_inner())
-        {
-            for (bi, asm, snap) in batch {
-                compiled[bi] = Some(asm);
-                if want_meta_snap {
-                    if let Some(sn) = snap {
-                        meta_slots[bi] = Some(sn);
-                    } else {
-                        all_meta_ok = false;
+            {
+                for (bi, asm, snap) in batch {
+                    compiled[bi] = Some(asm);
+                    if want_meta_snap {
+                        if let Some(sn) = snap {
+                            meta_slots[bi] = Some(sn);
+                        } else {
+                            all_meta_ok = false;
+                        }
                     }
                 }
             }
-        }
 
-        // Build zero-copy `Arc<IncCacheData>` by moving `code`/`relocs`/`local_rodata` straight
-        // out of `compiled` (zero 7+ MiB cloning!), so Phase 6 linking and background
-        // `save_inc_cache` share the exact same immutable `Arc<IncCacheData>`.
-        let mut bg_val_index_inputs: Option<DeferredValIndex> = None;
-        if all_meta_ok
-            && let (Some((abi_hash, Some(body_hashes), _)), Some(mut track)) =
-                (&inc_ctx, inline_track)
-            && let Some(mut cached_funcs) = inc_cache::try_vec_with_capacity(n_defs)
-        {
-            for (bi, ((own_eff, elide_in), snap_opt)) in own_effects_vec
-                .into_iter()
-                .zip(elide_inputs_vec)
-                .zip(meta_slots)
-                .enumerate()
+            // Build zero-copy `Arc<IncCacheData>` by moving `code`/`relocs`/`local_rodata` straight
+            // out of `compiled` (zero 7+ MiB cloning!), so Phase 6 linking and background
+            // `save_inc_cache` share the exact same immutable `Arc<IncCacheData>`.
+            let mut bg_val_index_inputs: Option<DeferredValIndex> = None;
+            if all_meta_ok
+                && let (Some((abi_hash, Some(body_hashes), _)), Some(mut track)) =
+                    (&inc_ctx, inline_track)
+                && let Some(mut cached_funcs) = inc_cache::try_vec_with_capacity(n_defs)
             {
-                let (jt_entries, callee_effects_hash, callee_trap_hash, pre_relax_code_len) =
-                    snap_opt.unwrap();
-                let asm = compiled[bi].take().unwrap();
-                let (ctx_local_flags, tail_callees) = if bi < cold_ctx_info.len() {
-                    let (fl, tcs) = std::mem::take(&mut cold_ctx_info[bi]);
-                    (fl, inc_cache::CachedSlice::Owned(tcs))
-                } else {
-                    (0u8, inc_cache::CachedSlice::empty())
-                };
-                let cached_safepoints = if asm.safepoints.is_empty() {
-                    inc_cache::CachedSlice::empty()
-                } else {
-                    inc_cache::CachedSlice::Owned(
-                        asm.safepoints
-                            .into_iter()
-                            .map(inc_cache::CachedSafepoint::from_record)
-                            .collect(),
-                    )
-                };
-                cached_funcs.push(inc_cache::CachedFn {
-                    raw_body_hash: body_hashes[bi],
-                    was_inlinable: track.was_inlinable[bi],
-                    ctx_local_flags,
-                    pre_inline_callees: inc_cache::CachedSlice::Owned(std::mem::take(
-                        &mut pre_inline_callees[bi],
-                    )),
-                    inlined_callees: inc_cache::CachedSlice::Owned(std::mem::take(
-                        &mut track.inlined_callees[bi],
-                    )),
-                    inline_added_insts: track.added_insts[bi],
-                    writes_mem: own_eff.writes_mem,
-                    grows_mem: own_eff.grows_mem,
-                    writes_all_globals: own_eff.writes_all_globals,
-                    written_globals: inc_cache::CachedSlice::Owned(own_eff.written_globals),
-                    writes_all_tables: own_eff.writes_all_tables,
-                    written_tables: own_eff.written_tables,
-                    writes_gc: own_eff.writes_gc,
-                    allocs_gc: own_eff.allocs_gc,
-                    direct_callees: inc_cache::CachedSlice::Owned(own_eff.direct_callees),
-                    own_stack_bytes: elide_in.own_stack_bytes,
-                    local_may_trap: elide_in.local_may_trap,
-                    calls_import_or_indirect: elide_in.calls_import_or_indirect,
-                    max_helper_bytes: elide_in.max_helper_bytes,
-                    direct_def_callees: inc_cache::CachedSlice::Owned(elide_in.direct_def_callees),
-                    tail_callees,
-                    callee_effects_hash,
-                    needs_stack_check: irs[bi].needs_stack_check,
-                    elided_callee_stack_bytes: irs[bi].elided_callee_stack_bytes,
-                    callee_trap_hash,
-                    pre_relax_code_len,
-                    code: inc_cache::CachedBytes::Owned(asm.code),
-                    relocs: inc_cache::CachedSlice::Owned(asm.relocs),
-                    local_rodata: inc_cache::CachedBytes::Owned(asm.local_rodata),
-                    jt_entries: inc_cache::CachedSlice::Owned(jt_entries),
-                    safepoints: cached_safepoints,
-                    debug_info: asm.debug_info,
-                    jt_labels: Vec::new(),
-                    jt_patches: Vec::new(),
-                });
+                for (bi, ((own_eff, elide_in), snap_opt)) in own_effects_vec
+                    .into_iter()
+                    .zip(elide_inputs_vec)
+                    .zip(meta_slots)
+                    .enumerate()
+                {
+                    let (jt_entries, callee_effects_hash, callee_trap_hash, pre_relax_code_len) =
+                        snap_opt.unwrap();
+                    let asm = compiled[bi].take().unwrap();
+                    let (ctx_local_flags, tail_callees) = if bi < cold_ctx_info.len() {
+                        let (fl, tcs) = std::mem::take(&mut cold_ctx_info[bi]);
+                        (fl, inc_cache::CachedSlice::Owned(tcs))
+                    } else {
+                        (0u8, inc_cache::CachedSlice::empty())
+                    };
+                    let cached_safepoints = if asm.safepoints.is_empty() {
+                        inc_cache::CachedSlice::empty()
+                    } else {
+                        inc_cache::CachedSlice::Owned(
+                            asm.safepoints
+                                .into_iter()
+                                .map(inc_cache::CachedSafepoint::from_record)
+                                .collect(),
+                        )
+                    };
+                    cached_funcs.push(inc_cache::CachedFn {
+                        raw_body_hash: body_hashes[bi],
+                        was_inlinable: track.was_inlinable[bi],
+                        ctx_local_flags,
+                        pre_inline_callees: inc_cache::CachedSlice::Owned(std::mem::take(
+                            &mut pre_inline_callees[bi],
+                        )),
+                        inlined_callees: inc_cache::CachedSlice::Owned(std::mem::take(
+                            &mut track.inlined_callees[bi],
+                        )),
+                        inline_added_insts: track.added_insts[bi],
+                        writes_mem: own_eff.writes_mem,
+                        grows_mem: own_eff.grows_mem,
+                        writes_all_globals: own_eff.writes_all_globals,
+                        written_globals: inc_cache::CachedSlice::Owned(own_eff.written_globals),
+                        writes_all_tables: own_eff.writes_all_tables,
+                        written_tables: own_eff.written_tables,
+                        writes_gc: own_eff.writes_gc,
+                        allocs_gc: own_eff.allocs_gc,
+                        direct_callees: inc_cache::CachedSlice::Owned(own_eff.direct_callees),
+                        own_stack_bytes: elide_in.own_stack_bytes,
+                        local_may_trap: elide_in.local_may_trap,
+                        calls_import_or_indirect: elide_in.calls_import_or_indirect,
+                        max_helper_bytes: elide_in.max_helper_bytes,
+                        direct_def_callees: inc_cache::CachedSlice::Owned(
+                            elide_in.direct_def_callees,
+                        ),
+                        tail_callees,
+                        callee_effects_hash,
+                        needs_stack_check: irs[bi].needs_stack_check,
+                        elided_callee_stack_bytes: irs[bi].elided_callee_stack_bytes,
+                        callee_trap_hash,
+                        pre_relax_code_len,
+                        code: inc_cache::CachedBytes::Owned(asm.code),
+                        relocs: inc_cache::CachedSlice::Owned(asm.relocs),
+                        local_rodata: inc_cache::CachedBytes::Owned(asm.local_rodata),
+                        jt_entries: inc_cache::CachedSlice::Owned(jt_entries),
+                        safepoints: cached_safepoints,
+                        debug_info: asm.debug_info,
+                        jt_labels: Vec::new(),
+                        jt_patches: Vec::new(),
+                    });
+                }
+                if let (Some(sh), Some((topo_bu, in_cyc))) =
+                    (shell_hash_opt, cold_topo_cycle.take())
+                    && admit_summaries.len() == n_defs
+                {
+                    // Assemble `X64ValIndexData` off the critical path in the background save thread!
+                    bg_val_index_inputs = Some((
+                        sh,
+                        *abi_hash,
+                        topo_bu,
+                        in_cyc,
+                        std::mem::take(&mut admit_summaries),
+                        std::sync::Arc::clone(body_hashes),
+                    ));
+                }
+                new_inc_cache = Some(std::sync::Arc::new(inc_cache::IncCacheData {
+                    abi_hash: *abi_hash,
+                    global_words: module.globals.len().div_ceil(64),
+                    hit_inline_cap: track.hit_module_cap,
+                    funcs: cached_funcs,
+                    pools: inc_cache::IncCachePools::default(),
+                    backing: None,
+                    base_checksum: None,
+                    delta_dirty: Vec::new(),
+                }));
             }
-            if let (Some(sh), Some((topo_bu, in_cyc))) = (shell_hash_opt, cold_topo_cycle.take())
-                && admit_summaries.len() == n_defs
-            {
-                // Assemble `X64ValIndexData` off the critical path in the background save thread!
-                bg_val_index_inputs = Some((
-                    sh,
-                    *abi_hash,
-                    topo_bu,
-                    in_cyc,
-                    std::mem::take(&mut admit_summaries),
-                    std::sync::Arc::clone(body_hashes),
-                ));
+            if n_defs >= 256 {
+                deferred_cold_drop = Some((irs, allocs));
             }
-            new_inc_cache = Some(std::sync::Arc::new(inc_cache::IncCacheData {
-                abi_hash: *abi_hash,
-                global_words: module.globals.len().div_ceil(64),
-                hit_inline_cap: track.hit_module_cap,
-                funcs: cached_funcs,
-                pools: inc_cache::IncCachePools::default(),
-                backing: None,
-                base_checksum: None,
-                delta_dirty: Vec::new(),
-            }));
-        }
-        if n_defs >= 256 {
-            deferred_cold_drop = Some((irs, allocs));
-        }
-        // Pass deferred `ValIndexData` build inputs into Phase 6 background save.
-        if let Some((sh, abi_h, topo_bu, in_cyc, sums, bhs)) = bg_val_index_inputs {
-            deferred_val_index = Some((sh, abi_h, topo_bu, in_cyc, sums, bhs));
-        }
-        if n_defs >= 256 {
-            deferred_extra_drop = Some((pre_inline_callees, effects));
+            // Pass deferred `ValIndexData` build inputs into Phase 6 background save.
+            if let Some((sh, abi_h, topo_bu, in_cyc, sums, bhs)) = bg_val_index_inputs {
+                deferred_val_index = Some((sh, abi_h, topo_bu, in_cyc, sums, bhs));
+            }
+            if n_defs >= 256 {
+                deferred_extra_drop = Some((pre_inline_callees, effects));
+            }
         }
     }
     check_dl()?;

@@ -200,10 +200,11 @@ read the same module's linear memory. The optimizer carries their bounds
 checks into the caller. Cross-module inlining still requires pure helpers.
 Selection happens at build time. Execution never triggers recompilation.
 
-Store targets, GC, exceptions, continuations, threads, shared memory, memory64,
-profile generation, debug info, fuel metering, size optimization, Spectre mitigations, and
-custom IR limits use the regular pipeline. IR and register allocation
-verification apply to functions that use SSA.
+For standalone targets, GC, exceptions, continuations, threads, shared
+memory, memory64, profile generation, debug info, fuel metering, size
+optimization, Spectre mitigations and custom IR limits use the regular
+pipeline. [Store modules](#store-optimization-levels) always use SSA.
+IR and register allocation verification apply to functions that use SSA.
 
 The baseline caches whole artifacts by default. For repeated small edits,
 `build --backend x64 --baseline --incremental` also saves verified validation
@@ -222,50 +223,54 @@ the same input and options as `x64::compile_wasm_to_x64_so`.
 Linux x64 also has an opt-in [tiering host and Pen integration](host/examples/auto_tier/README.md).
 It starts with counting baseline code and optimizes frequently entered functions
 in the background. The guest thread installs completed batches between calls or
-while suspended in a synchronous host callback. The compiler CLI and Store keep
-their existing defaults. Use the fully optimized compiler for smaller images
-and predictable steady-state performance.
+while suspended in a synchronous host callback. Tiering is separate from
+the compiler CLI and Store defaults.
 
-### Short-lived x64 Store modules
+<a id="short-lived-x64-store-modules"></a>
 
-For uncached x64 Store modules, including Memory64, choose an optimization
-level based on how often you expect to run the compiled code.
+### Store optimization levels
 
-| Mode | When to use it | Compilation work |
-| --- | --- | --- |
-| `OptLevel::Speed` (default) | Repeated calls or compute-heavy loops | Full optimization |
-| `OptLevel::ShortRun` | Short runs with meaningful guest computation | Keeps inlining, control-flow cleanup and global value numbering, skips expensive loop and vector passes |
-| `OptLevel::FastCompile` | One-off runs dominated by compilation | Uses per-function SSA and selectively optimizes loops and small helpers |
+Rust hosts can leave `Config::new()` unchanged for the default `Speed` policy.
 
-```rust
-use wtime_aot_host::{Config, Engine, Module, OptLevel};
+| `OptLevel` | Behavior |
+| --- | --- |
+| `Speed` (default) | Optimizes one function at a time on eligible uncached x64 Store builds. Uses whole-module optimization otherwise. |
+| `SpeedAndSize` | Uses the size-conscious optimizer. |
+| `None` | Disables optimization. |
 
-let mut config = Config::new();
-config.opt_level(OptLevel::FastCompile);
-let engine = Engine::new(&config)?;
-let module = Module::new(&engine, wasm_bytes)?;
-```
+`ShortRun` and `FastCompile` are deprecated. Remove either setting or replace
+it with `OptLevel::Speed`. Both `Config::opt_level` and `Config::cranelift_opt_level`
+accept the old names. Engine getters and cache keys use `Speed` for both.
 
-All three modes validate the entire module and compile every function up
-front. Measure `Module::new`, execution time and serialized size separately.
-`FastCompile` follows direct calls from exports and the start function
-within a fixed search budget. It uses any remaining budget to look for
-small loops in modules with function tables. Selected loops get full loop
-optimization and can inline small helpers, including one level of wrappers.
-Other functions reuse pure calculations and memory checks across blocks
-where an earlier access guarantees safety. Large dispatch functions and
-loops outside the budget can still run more slowly than with `Speed`.
-The Store does not promote functions
-at runtime. See the [Store benchmarks](../../docs/benchmarks.md#fastcompile-for-x64-store-modules)
-for compile time, execution time and image size.
+On eligible x64 builds, the compiler validates the entire module, including
+Memory64, and compiles every function up front. Each worker optimizes and
+emits one function at a time. Calls conservatively invalidate facts about
+mutable state. The Store does not promote functions at runtime.
 
-Both short-lived modes use the regular pipeline with configured caches,
-profiles, custom function ordering or outlining, or a different engine
-feature set. Other architectures also use the regular pipeline.
-`FastCompile` additionally falls back for fuel metering, debug information,
-Spectre mitigations, custom function limits, and unsupported module features
-such as multiple memories, shared memory and GC. The CLI and Store ABI are
-unchanged.
+The compiler applies full loop optimization to functions with up to 256
+Wasm instructions and to all loops in modules of up to 8,192 instructions.
+It also follows up to eight direct calls from each export and the start
+function, visiting functions with up to 8,192 instructions. Export order
+does not affect selection. Each selected function can inspect up to eight
+small helpers for inlining, including one level of wrappers. The compiler
+skips this optimization plan if its global-write table would exceed 8 MiB.
+
+Modules dominated by loops may cost as much to compile as with
+whole-module optimization. Large loops reached through indirect calls or
+deep call chains can still run more slowly. See the
+[Store benchmarks](../../docs/benchmarks.md#default-speed-for-x64-store-modules).
+
+Enabling a cache selects whole-module optimization. An empty cache and a
+warm cache produce identical images for the same configuration. Disabling
+caching can change the serialized bytes. Hosts that compare image hashes
+should keep cache settings consistent.
+
+The compiler also uses whole-module optimization for profiles, custom
+function ordering or outlining, cross-module inlining, non-default
+validation features, fuel metering, debug information, Spectre mitigations,
+custom function limits, and module features such as multiple memories,
+shared memory and GC. Other architectures, the compiler CLI and the Store
+ABI are unchanged.
 
 ## Supported Features by Target
 

@@ -7,8 +7,9 @@ mod state;
 
 pub use state::Stage2Scratch;
 pub(super) use state::{
-    OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT,
-    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
+    OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F32_ARITH, OP_FLAG_F32_MEM,
+    OP_FLAG_F64_ARITH, OP_FLAG_F64_LOAD, OP_FLAG_INT_STORE, OP_FLAG_SDIV, OP_FLAG_SELECT,
+    OP_FLAG_SREM, OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, eval_gc_concrete_ref_test,
 };
 
 use super::cfg::{rewrite_op_uses, rewrite_term_uses};
@@ -23,95 +24,17 @@ use fold::{fold_branch_term, fold_pure_inst};
 use mem_gc::{
     FnEffectSummary, invalidate_catching_call_term, process_mem_gc_inst, scan_fn_effects,
 };
-use state::{GvnState, canonical_gvn_key};
+use state::{GvnDefOp, GvnState, NO_ADD_CONST, canonical_gvn_key};
 
 /// A Wasm i64.add wraps, but a memory offset traps on overflow. A
 /// dominating access proves the base is within memory. Even at maximum
 /// growth the addition must fit, and the final displacement must fit x64.
-pub(in crate::x64) fn memory64_displacement(
-    max_bytes: u64,
-    checked_end: u64,
-    add: i32,
-    offset: u64,
-) -> Option<u64> {
+fn memory64_displacement(max_bytes: u64, checked_end: u64, add: i32, offset: u64) -> Option<u64> {
     if add <= 0 || checked_end == 0 || max_bytes > u64::MAX - add as u64 {
         return None;
     }
     let displacement = offset.checked_add(add as u64)?;
     (displacement <= i32::MAX as u64).then_some(displacement)
-}
-
-/// Pure expressions on the current dominator path. FastCompile can reuse
-/// these without computing module effects or tracking mutable memory.
-#[derive(Default)]
-pub(in crate::x64) struct PureExpressions {
-    values: super::HashMap<state::GvnKey, Val>,
-    inserted: Vec<state::GvnKey>,
-    subst: Vec<Val>,
-}
-
-impl PureExpressions {
-    pub(in crate::x64) fn reset(&mut self) {
-        self.values.clear();
-        self.inserted.clear();
-        self.subst.clear();
-    }
-
-    /// Return the mark to restore after visiting this block's children.
-    pub(in crate::x64) fn enter(
-        &mut self,
-        ir: &mut IrFunc,
-        block: u32,
-        budget: &CompileBudget,
-    ) -> Res<usize> {
-        use std::collections::hash_map::Entry;
-        let mark = self.inserted.len();
-        let bb = &mut ir.blocks[block as usize];
-        let mut kept = 0;
-        for i in 0..bb.insts.len() {
-            if i & 4095 == 4095 {
-                budget.check_deadline()?;
-            }
-            let inst = &mut bb.insts[i];
-            if !self.subst.is_empty() {
-                rewrite_op_uses(&mut inst.op, &mut ir.val_pool, &self.subst);
-            }
-            if let Some(result) = inst.res
-                && let Some(key) = canonical_gvn_key(inst.op)
-            {
-                match self.values.entry(key) {
-                    Entry::Occupied(entry) => {
-                        // SSA definitions are unique. All uses are dominated
-                        // by the definition, so replacements need no rollback.
-                        if self.subst.is_empty() {
-                            self.subst.extend((0..ir.val_tys.len() as u32).map(Val));
-                        }
-                        self.subst[result.0 as usize] = *entry.get();
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(result);
-                        self.inserted.push(key);
-                    }
-                }
-            }
-            if kept != i {
-                bb.insts[kept] = bb.insts[i];
-            }
-            kept += 1;
-        }
-        bb.insts.truncate(kept);
-        if !self.subst.is_empty() {
-            rewrite_term_uses(&mut bb.term, &mut ir.val_pool, &ir.br_tables, &self.subst);
-        }
-        Ok(mark)
-    }
-
-    pub(in crate::x64) fn leave(&mut self, mark: usize) {
-        for key in self.inserted.drain(mark..) {
-            self.values.remove(&key);
-        }
-    }
 }
 
 /// Runs dominator-tree scoped GVN/CSE, post-inlining `const32` folding, `GlobalGet`/`MemSize`/`TableGet`/
@@ -152,6 +75,7 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         module,
         effects,
         std::mem::take(&mut scratch.fn_written_globals),
+        std::mem::take(&mut scratch.block_writes_mem),
     );
 
     scratch.op_flags = op_flags;
@@ -186,22 +110,24 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     scratch.reduced_div_rem = false;
     let mut add_const = std::mem::take(&mut scratch.add_const);
     add_const.clear();
-    if add_const.capacity() > 16_384 && n_vals <= 4096 {
-        add_const.shrink_to(4096);
+    if !module.memory64 {
+        if add_const.capacity() > 16_384 && n_vals <= 4096 {
+            add_const.shrink_to(4096);
+        }
+        add_const.resize(n_vals, NO_ADD_CONST);
     }
-    add_const.resize(n_vals, None);
     let mut non_wrap_bound = std::mem::take(&mut scratch.non_wrap_bound);
     non_wrap_bound.clear();
     if non_wrap_bound.capacity() > 16_384 && n_vals <= 4096 {
         non_wrap_bound.shrink_to(4096);
     }
-    non_wrap_bound.resize(n_vals, None);
+    non_wrap_bound.resize(n_vals, u64::MAX);
     let mut checked_max = std::mem::take(&mut scratch.checked_max);
     checked_max.clear();
     if checked_max.capacity() > 16_384 && n_vals <= 4096 {
         checked_max.shrink_to(4096);
     }
-    checked_max.resize(n_vals, None);
+    checked_max.resize(n_vals, 0);
     let mut non_zero = std::mem::take(&mut scratch.non_zero);
     non_zero.clear();
     if non_zero.capacity() > 16_384 && n_vals <= 4096 {
@@ -227,18 +153,34 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     mem_facts.clear();
     let mut rel_facts = std::mem::take(&mut scratch.rel_facts);
     rel_facts.clear();
+    let mut gc_exprs = std::mem::take(&mut scratch.gc_exprs);
+    if ir.uses_gc {
+        if gc_exprs.capacity() > 1024 && n_vals <= 512 {
+            gc_exprs = fx_map();
+        } else {
+            gc_exprs.clear();
+        }
+    } else if !gc_exprs.is_empty() {
+        gc_exprs.clear();
+    }
     let mut gc_exact_types = std::mem::take(&mut scratch.gc_exact_types);
     gc_exact_types.clear();
-    if gc_exact_types.capacity() > 16_384 && n_vals <= 4096 {
-        gc_exact_types.shrink_to(4096);
+    if ir.uses_gc {
+        if gc_exact_types.capacity() > 16_384 && n_vals <= 4096 {
+            gc_exact_types.shrink_to(4096);
+        }
+        gc_exact_types.resize(n_vals, None);
     }
-    gc_exact_types.resize(n_vals, None);
     let mut gc_type_facts = std::mem::take(&mut scratch.gc_type_facts);
     gc_type_facts.clear();
     let mut gc_field_epochs = std::mem::take(&mut scratch.gc_field_epochs);
-    if gc_field_epochs.capacity() > 1024 && n_vals <= 512 {
-        gc_field_epochs = fx_map();
-    } else {
+    if ir.uses_gc {
+        if gc_field_epochs.capacity() > 1024 && n_vals <= 512 {
+            gc_field_epochs = fx_map();
+        } else {
+            gc_field_epochs.clear();
+        }
+    } else if !gc_field_epochs.is_empty() {
         gc_field_epochs.clear();
     }
     let mut undo = std::mem::take(&mut scratch.undo);
@@ -246,12 +188,23 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     if undo.capacity() > 16_384 && n_vals <= 4096 {
         undo.shrink_to(4096);
     }
+    let mut undo_exprs = std::mem::take(&mut scratch.undo_exprs);
+    undo_exprs.clear();
+    if undo_exprs.capacity() > 16_384 && n_vals <= 4096 {
+        undo_exprs.shrink_to(4096);
+    }
+    let mut undo_gc_exprs = std::mem::take(&mut scratch.undo_gc_exprs);
+    undo_gc_exprs.clear();
+    let mut undo_mem_facts = std::mem::take(&mut scratch.undo_mem_facts);
+    undo_mem_facts.clear();
+    let mut undo_mem_clears = std::mem::take(&mut scratch.undo_mem_clears);
+    undo_mem_clears.clear();
     let mut def_op = std::mem::take(&mut scratch.gvn_def_op);
     def_op.clear();
     if def_op.capacity() > 16_384 && n_vals <= 4096 {
         def_op.shrink_to(4096);
     }
-    def_op.resize(n_vals, None);
+    def_op.resize(n_vals, GvnDefOp::None);
 
     if ir.uses_gc
         && let Some(fty) = module.func_type(ir.func_index)
@@ -280,6 +233,7 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         any_subst: false,
         record_undo: false,
         exprs,
+        gc_exprs,
         const32,
         const64,
         add_const,
@@ -296,6 +250,10 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         gc_type_facts,
         gc_field_epochs,
         undo,
+        undo_exprs,
+        undo_gc_exprs,
+        undo_mem_facts,
+        undo_mem_clears,
         def_op,
         grow_epoch: 1,
         glob_epoch: 1,
@@ -312,6 +270,8 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
         Enter(u32, EdgeFact),
         Exit {
             mark: usize,
+            expr_mark: usize,
+            gc_expr_mark: usize,
             epochs: (u32, u32, u32, u32, u32),
         },
     }
@@ -331,8 +291,13 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
             pool = std::mem::take(&mut ir.val_pool);
         }
         match act {
-            DfsAction::Exit { mark, epochs } => {
-                st.rollback(mark);
+            DfsAction::Exit {
+                mark,
+                expr_mark,
+                gc_expr_mark,
+                epochs,
+            } => {
+                st.rollback(mark, expr_mark, gc_expr_mark);
                 st.grow_epoch = epochs.0;
                 st.glob_epoch = epochs.1;
                 st.tbl_epoch = epochs.2;
@@ -345,6 +310,8 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
                 st.record_undo = need_undo;
                 if need_undo {
                     let mark = st.undo.len();
+                    let expr_mark = st.undo_exprs.len();
+                    let gc_expr_mark = st.undo_gc_exprs.len();
                     let saved_epochs = (
                         st.grow_epoch,
                         st.glob_epoch,
@@ -354,6 +321,8 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
                     );
                     stack.push(DfsAction::Exit {
                         mark,
+                        expr_mark,
+                        gc_expr_mark,
                         epochs: saved_epochs,
                     });
                 }
@@ -363,8 +332,11 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
                 // For multi-predecessor joins / loop headers, prove inductive `u32` upper bounds
                 // on `Ty::I32` block parameters when EVERY non-self incoming edge proves an upper
                 // bound (via dominating bounds, constants, or up to 4 single-pred branch guards).
+                // Block params of `bid` are freshly defined here and never visible to sibling subtrees.
                 if dom.preds(bid).len() > 1 && !ir.blocks[bid as usize].params.is_empty() {
+                    st.record_undo = false;
                     refine_join_param_bounds(bid, ir, &pool, dom, &mut st);
+                    st.record_undo = need_undo;
                 }
 
                 // At multi-predecessor joins/loops, conservatively invalidate mutable state (read-only facts persist!).
@@ -436,16 +408,31 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
                     // Pure expression GVN + constant / non-wrap-bound tracking.
                     if let Some(res) = inst.res {
                         if let Some(key) = canonical_gvn_key(inst.op) {
-                            if let Some(&prev_v) = st.exprs.get(&key) {
-                                st.set_subst(res, prev_v);
-                                continue;
+                            use std::collections::hash_map::Entry;
+                            match st.exprs.entry(key) {
+                                Entry::Occupied(entry) => {
+                                    let prev_v = *entry.get();
+                                    st.set_subst(res, prev_v);
+                                    continue;
+                                }
+                                Entry::Vacant(entry) => {
+                                    entry.insert(res);
+                                    if st.record_undo {
+                                        st.undo_exprs.push(key);
+                                    }
+                                }
                             }
-                            st.insert_expr(key, res);
                         }
+                        // Facts recorded by `record_pure_op_bounds` apply strictly to the newly
+                        // defined SSA value `res`, which cannot be referenced outside `bid`'s
+                        // dominator subtree, so skip recording undo entries for them.
+                        st.record_undo = false;
                         record_pure_op_bounds(inst.op, res, &mut st);
-                    }
-                    if let Some(res) = inst.res {
-                        st.def_op[res.0 as usize] = Some(inst.op);
+                        st.record_undo = need_undo;
+                        let dop = GvnDefOp::from_op(inst.op);
+                        if !matches!(dop, GvnDefOp::None) {
+                            st.def_op[res.0 as usize] = dop;
+                        }
                     }
                     out_insts.push(inst);
                 }
@@ -493,6 +480,7 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     // Return scratch buffers for reuse across functions on this worker thread.
     scratch.subst = st.subst;
     scratch.exprs = st.exprs;
+    scratch.gc_exprs = st.gc_exprs;
     scratch.const32 = st.const32;
     scratch.const64 = st.const64;
     scratch.add_const = st.add_const;
@@ -508,8 +496,13 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     scratch.gc_type_facts = st.gc_type_facts;
     scratch.gc_field_epochs = st.gc_field_epochs;
     scratch.undo = st.undo;
+    scratch.undo_exprs = st.undo_exprs;
+    scratch.undo_gc_exprs = st.undo_gc_exprs;
+    scratch.undo_mem_facts = st.undo_mem_facts;
+    scratch.undo_mem_clears = st.undo_mem_clears;
     scratch.gvn_def_op = st.def_op;
     scratch.fn_written_globals = st.fn_written_globals;
+    scratch.block_writes_mem = block_writes_mem;
     scratch.out_insts = out_insts;
     Ok(PassResult {
         changed_cfg: folded_any_branch,

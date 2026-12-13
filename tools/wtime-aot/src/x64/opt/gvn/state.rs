@@ -3,8 +3,8 @@
 use super::super::cfg::CfgCache;
 use super::super::{HashMap, ModuleEffects, fx_map};
 use crate::x64::ir::{
-    CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp, LoadKind, Op, OptIrScratch, SimdLaneKind,
-    SimdSplatKind, StoreKind, TruncOp, Ty, Val,
+    CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp, LoadKind, Op, OptIrScratch,
+    SimdLaneKind, SimdSplatKind, StoreKind, TruncOp, Ty, Val,
 };
 use crate::x64::module::X64Module;
 
@@ -67,16 +67,165 @@ pub(super) enum GvnKey {
     V128Un(u16, Val),
     RefEq(Val, Val),
     RefTest(Val, bool, crate::x64::ir::GcHeapTarget),
-    RefCast(Val, bool, crate::x64::ir::GcHeapTarget),
     I31GetS(Val),
     I31GetU(Val),
     ArrayLen(Val),
+    FuncRef(u32),
+}
+
+/// Separate GC-only GVN keys so `GvnKey` stays compact (`<= 16` bytes) for scalar/SIMD GVN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum GcGvnKey {
+    RefCast(Val, bool, crate::x64::ir::GcHeapTarget),
     ImmArrayGet(u32, crate::x64::ir::GcFieldLoadKind, Val, Val, u32),
     ImmArrayGetConst(u32, crate::x64::ir::GcFieldLoadKind, Val, i32, u32),
     ImmStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val),
     MutStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val, u64, u32),
     RefGetDesc(Val, u32),
-    FuncRef(u32),
+}
+
+const _: () = assert!(std::mem::size_of::<GvnKey>() <= 16);
+
+/// Compact summary of defining instructions actually inspected by GVN pattern matchers
+/// (`<= 16` bytes vs 48 bytes for `Option<Op>`).
+#[derive(Clone, Copy, Default)]
+pub(super) enum GvnDefOp {
+    #[default]
+    None,
+    ConstI32(i32),
+    I32Eqz(Val),
+    I64Eqz(Val),
+    I32WrapI64(Val),
+    I64ExtendI32U(Val),
+    I64ExtendI32S(Val),
+    I32BinImm(IntBinOp, Val, i32),
+    I64BinImm(IntBinOp, Val, i32),
+    I64Bin(IntBinOp, Val, Val),
+    I32Cmp(CmpOp, Val, Val),
+    I32CmpImm(CmpOp, Val, i32),
+    Load8U,
+    Load16U,
+    /// `CmpSelect` clamping `a` with register `b` (`min_u(a, b) <=u a`).
+    CmpSelectMinU(Val),
+    /// `CmpSelect` clamping `a` against `imm` with fallback `other` (`const(other) <= imm`).
+    CmpSelectMinUImm {
+        a: Val,
+        other: Val,
+        imm: u32,
+    },
+    V128UnExtend8To16Low(Val),
+    V128ReplaceLaneI32x4 {
+        v: Val,
+        x: Val,
+        lane: u8,
+    },
+    V128SplatI32x4(Val),
+    V128ExtractLaneI8x16U {
+        v: Val,
+        lane: u8,
+    },
+    StructNewDefault,
+    ArrayNewFixed(u32),
+    RefTest {
+        val: Val,
+        nullable: bool,
+        heap: crate::x64::ir::GcHeapTarget,
+    },
+    RefTestDescEq {
+        val: Val,
+        nullable: bool,
+        heap: crate::x64::ir::GcHeapTarget,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<GvnDefOp>() <= 16);
+
+impl GvnDefOp {
+    #[inline]
+    pub(super) fn from_op(op: Op) -> Self {
+        match op {
+            Op::ConstI32(c) => Self::ConstI32(c),
+            Op::I32Eqz(v) => Self::I32Eqz(v),
+            Op::I64Eqz(v) => Self::I64Eqz(v),
+            Op::I32WrapI64(v) => Self::I32WrapI64(v),
+            Op::I64ExtendI32U(v) => Self::I64ExtendI32U(v),
+            Op::I64ExtendI32S(v) => Self::I64ExtendI32S(v),
+            Op::I32BinImm(bop, a, imm) => Self::I32BinImm(bop, a, imm),
+            Op::I64BinImm(bop, a, imm) => Self::I64BinImm(bop, a, imm),
+            Op::I64Bin(bop, a, b) => Self::I64Bin(bop, a, b),
+            Op::I32Cmp(cop, a, b) => Self::I32Cmp(cop, a, b),
+            Op::I32CmpImm(cop, a, imm) => Self::I32CmpImm(cop, a, imm),
+            Op::Load {
+                kind: LoadKind::I32Load8U,
+                ..
+            } => Self::Load8U,
+            Op::Load {
+                kind: LoadKind::I32Load16U,
+                ..
+            } => Self::Load16U,
+            Op::CmpSelect { kind, a, b, tv, fv } => match kind {
+                CmpBranchKind::I32Imm(CmpOp::LtU | CmpOp::LeU, imm) if tv == a => {
+                    Self::CmpSelectMinUImm {
+                        a,
+                        other: fv,
+                        imm: imm as u32,
+                    }
+                }
+                CmpBranchKind::I32Imm(CmpOp::GtU | CmpOp::GeU, imm) if fv == a => {
+                    Self::CmpSelectMinUImm {
+                        a,
+                        other: tv,
+                        imm: imm as u32,
+                    }
+                }
+                CmpBranchKind::I32(CmpOp::LtU | CmpOp::LeU) if tv == a && fv == b => {
+                    Self::CmpSelectMinU(a)
+                }
+                CmpBranchKind::I32(CmpOp::GtU | CmpOp::GeU) if tv == b && fv == a => {
+                    Self::CmpSelectMinU(a)
+                }
+                _ => Self::None,
+            },
+            Op::V128Un { op: 0xfd89, a } => Self::V128UnExtend8To16Low(a),
+            Op::V128ReplaceLane {
+                kind: SimdLaneKind::I32x4,
+                v,
+                x,
+                lane,
+            } => Self::V128ReplaceLaneI32x4 { v, x, lane },
+            Op::V128Splat {
+                kind: SimdSplatKind::I32x4,
+                val,
+            } => Self::V128SplatI32x4(val),
+            Op::V128ExtractLane {
+                kind: SimdLaneKind::I8x16U,
+                v,
+                lane,
+            } => Self::V128ExtractLaneI8x16U { v, lane },
+            Op::StructNewDefault(_) | Op::StructNewDefaultDesc { .. } => Self::StructNewDefault,
+            Op::ArrayNewFixed { elems, .. } => Self::ArrayNewFixed(elems.len),
+            Op::RefTest {
+                val,
+                nullable,
+                heap,
+            } => Self::RefTest {
+                val,
+                nullable,
+                heap,
+            },
+            Op::RefTestDescEq {
+                val,
+                nullable,
+                heap,
+                ..
+            } => Self::RefTestDescEq {
+                val,
+                nullable,
+                heap,
+            },
+            _ => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -463,32 +612,37 @@ fn ranges_disjoint(off1: u64, sz1: u64, off2: u64, sz2: u64) -> bool {
 }
 
 pub(super) enum UndoEntry {
-    Expr(GvnKey, Option<Val>),
-    Const32(Val, Option<i32>),
-    Const64(Val, Option<i64>),
-    AddConst(Val, Option<(Val, u32)>),
-    Bound(Val, Option<u64>),
-    CheckedMax(Val, Option<u64>),
+    Bound(Val, u64),
+    CheckedMax(Val, u64),
     NonZero(Val, bool),
     MinU(Val, Option<u32>),
     Global(u32, Option<(u32, Val)>),
     MemSize(Option<(u32, Val)>),
     Table((u32, Val), Option<(u32, Val)>),
     MemPush,
-    MemRemove(usize, MemFact),
-    MemClear(Vec<MemFact>),
+    MemRemove,
+    MemClear,
     RelPush,
     GcTypePush,
     GcFieldEpoch((u32, u32), Option<u32>),
 }
 
-pub(in crate::x64::opt) const OP_FLAG_F64_LOAD: u8 = 1 << 0;
-pub(in crate::x64::opt) const OP_FLAG_V128_MEM: u8 = 1 << 1;
-pub(in crate::x64::opt) const OP_FLAG_BYTE_LOAD: u8 = 1 << 2;
-pub(in crate::x64::opt) const OP_FLAG_BYTE_STORE: u8 = 1 << 3;
-pub(in crate::x64::opt) const OP_FLAG_DIV_REM: u8 = 1 << 4;
-pub(in crate::x64::opt) const OP_FLAG_SELECT: u8 = 1 << 5;
-pub(in crate::x64::opt) const OP_FLAG_UNCHECKED_MEM: u8 = 1 << 6;
+const _: () = assert!(std::mem::size_of::<UndoEntry>() <= 24);
+pub(super) const NO_ADD_CONST: (Val, u32) = (Val(u32::MAX), u32::MAX);
+
+pub(in crate::x64::opt) const OP_FLAG_F64_LOAD: u16 = 1 << 0;
+pub(in crate::x64::opt) const OP_FLAG_V128_MEM: u16 = 1 << 1;
+pub(in crate::x64::opt) const OP_FLAG_BYTE_LOAD: u16 = 1 << 2;
+pub(in crate::x64::opt) const OP_FLAG_BYTE_STORE: u16 = 1 << 3;
+pub(in crate::x64::opt) const OP_FLAG_DIV_REM: u16 = 1 << 4;
+pub(in crate::x64::opt) const OP_FLAG_SELECT: u16 = 1 << 5;
+pub(in crate::x64::opt) const OP_FLAG_UNCHECKED_MEM: u16 = 1 << 6;
+pub(in crate::x64::opt) const OP_FLAG_F32_ARITH: u16 = 1 << 7;
+pub(in crate::x64::opt) const OP_FLAG_F64_ARITH: u16 = 1 << 8;
+pub(in crate::x64::opt) const OP_FLAG_F32_MEM: u16 = 1 << 9;
+pub(in crate::x64::opt) const OP_FLAG_INT_STORE: u16 = 1 << 10;
+pub(in crate::x64::opt) const OP_FLAG_SDIV: u16 = 1 << 11;
+pub(in crate::x64::opt) const OP_FLAG_SREM: u16 = 1 << 12;
 
 /// Worker-local reusable scratch buffers for `optimize_func_stage2_with_scratch`, eliminating
 /// per-function `HashMap`/`Vec` heap churn across parallel compilation threads.
@@ -496,11 +650,12 @@ pub struct Stage2Scratch {
     pub(in crate::x64::opt) cfg: CfgCache,
     pub(in crate::x64::opt) subst: Vec<Val>,
     pub(super) exprs: HashMap<GvnKey, Val>,
+    pub(super) gc_exprs: HashMap<GcGvnKey, Val>,
     pub(super) const32: Vec<Option<i32>>,
     pub(super) const64: HashMap<Val, i64>,
-    pub(super) add_const: Vec<Option<(Val, u32)>>,
-    pub(super) non_wrap_bound: Vec<Option<u64>>,
-    pub(super) checked_max: Vec<Option<u64>>,
+    pub(super) add_const: Vec<(Val, u32)>,
+    pub(super) non_wrap_bound: Vec<u64>,
+    pub(super) checked_max: Vec<u64>,
     pub(super) non_zero: Vec<bool>,
     pub(super) min_u: HashMap<Val, u32>,
     pub(super) globals: Vec<Option<(u32, Val)>>,
@@ -511,10 +666,15 @@ pub struct Stage2Scratch {
     pub(super) gc_type_facts: Vec<(Val, bool, crate::x64::ir::GcHeapTarget, bool)>,
     pub(super) gc_field_epochs: HashMap<(u32, u32), u32>,
     pub(super) undo: Vec<UndoEntry>,
+    pub(super) undo_exprs: Vec<GvnKey>,
+    pub(super) undo_gc_exprs: Vec<(GcGvnKey, Option<Val>)>,
+    pub(super) undo_mem_facts: Vec<(usize, MemFact)>,
+    pub(super) undo_mem_clears: Vec<Vec<MemFact>>,
     pub(super) fn_written_globals: Vec<u64>,
+    pub(super) block_writes_mem: Vec<bool>,
     pub(super) out_insts: Vec<Inst>,
     pub(in crate::x64::opt) opt_ir: OptIrScratch,
-    pub(in crate::x64::opt) op_flags: u8,
+    pub(in crate::x64::opt) op_flags: u16,
     pub(in crate::x64::opt) reduced_div_rem: bool,
     pub(in crate::x64::opt) as_def_wrap: Vec<Option<Val>>,
     pub(in crate::x64::opt) as_scaled_def: Vec<Option<(bool, Val, u8)>>,
@@ -522,7 +682,7 @@ pub struct Stage2Scratch {
     pub(in crate::x64::opt) as_add_fold_uses: Vec<u32>,
     pub(in crate::x64::opt) bool01_stamp: Vec<u32>,
     pub(in crate::x64::opt) bool01_epoch: u32,
-    pub(super) gvn_def_op: Vec<Option<Op>>,
+    pub(super) gvn_def_op: Vec<GvnDefOp>,
 }
 
 impl Default for Stage2Scratch {
@@ -531,6 +691,7 @@ impl Default for Stage2Scratch {
             cfg: CfgCache::default(),
             subst: Vec::new(),
             exprs: fx_map(),
+            gc_exprs: fx_map(),
             const32: Vec::new(),
             const64: fx_map(),
             add_const: Vec::new(),
@@ -546,7 +707,12 @@ impl Default for Stage2Scratch {
             gc_type_facts: Vec::new(),
             gc_field_epochs: fx_map(),
             undo: Vec::new(),
+            undo_exprs: Vec::new(),
+            undo_gc_exprs: Vec::new(),
+            undo_mem_facts: Vec::new(),
+            undo_mem_clears: Vec::new(),
             fn_written_globals: Vec::new(),
+            block_writes_mem: Vec::new(),
             out_insts: Vec::new(),
             opt_ir: OptIrScratch::default(),
             op_flags: 0,
@@ -580,11 +746,12 @@ pub(super) struct GvnState<'a> {
     pub(super) any_subst: bool,
     pub(super) record_undo: bool,
     pub(super) exprs: HashMap<GvnKey, Val>,
+    pub(super) gc_exprs: HashMap<GcGvnKey, Val>,
     pub(super) const32: Vec<Option<i32>>,
     pub(super) const64: HashMap<Val, i64>,
-    pub(super) add_const: Vec<Option<(Val, u32)>>,
-    pub(super) non_wrap_bound: Vec<Option<u64>>,
-    pub(super) checked_max: Vec<Option<u64>>,
+    pub(super) add_const: Vec<(Val, u32)>,
+    pub(super) non_wrap_bound: Vec<u64>,
+    pub(super) checked_max: Vec<u64>,
     pub(super) non_zero: Vec<bool>,
     pub(super) min_u: HashMap<Val, u32>,
     pub(super) globals: Vec<Option<(u32, Val)>>,
@@ -596,7 +763,11 @@ pub(super) struct GvnState<'a> {
     pub(super) gc_type_facts: Vec<(Val, bool, crate::x64::ir::GcHeapTarget, bool)>,
     pub(super) gc_field_epochs: HashMap<(u32, u32), u32>,
     pub(super) undo: Vec<UndoEntry>,
-    pub(super) def_op: Vec<Option<Op>>,
+    pub(super) undo_exprs: Vec<GvnKey>,
+    pub(super) undo_gc_exprs: Vec<(GcGvnKey, Option<Val>)>,
+    pub(super) undo_mem_facts: Vec<(usize, MemFact)>,
+    pub(super) undo_mem_clears: Vec<Vec<MemFact>>,
+    pub(super) def_op: Vec<GvnDefOp>,
 
     pub(super) grow_epoch: u32,
     pub(super) glob_epoch: u32,
@@ -631,27 +802,34 @@ impl<'a> GvnState<'a> {
     }
 
     #[inline]
-    pub(super) fn insert_expr(&mut self, k: GvnKey, v: Val) {
-        let prev = self.exprs.insert(k, v);
+    pub(super) fn insert_expr_vacant(&mut self, k: GvnKey, v: Val) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(e) = self.exprs.entry(k) {
+            e.insert(v);
+            if self.record_undo {
+                self.undo_exprs.push(k);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert_gc_expr(&mut self, k: GcGvnKey, v: Val) {
+        let prev = self.gc_exprs.insert(k, v);
         if self.record_undo {
-            self.undo.push(UndoEntry::Expr(k, prev));
+            self.undo_gc_exprs.push((k, prev));
         }
     }
 
     #[inline]
     pub(super) fn insert_const32(&mut self, v: Val, c: i32) {
-        let prev = self.const32[v.0 as usize].replace(c);
-        if self.record_undo {
-            self.undo.push(UndoEntry::Const32(v, prev));
-        }
+        // Only called on freshly-defined SSA `res`, which cannot be referenced in sibling subtrees.
+        self.const32[v.0 as usize] = Some(c);
     }
 
     #[inline]
     pub(super) fn insert_const64(&mut self, v: Val, c: i64) {
-        let prev = self.const64.insert(v, c);
-        if self.record_undo {
-            self.undo.push(UndoEntry::Const64(v, prev));
-        }
+        // Only called on freshly-defined SSA `res`, which cannot be referenced in sibling subtrees.
+        self.const64.insert(v, c);
     }
 
     #[inline]
@@ -664,18 +842,31 @@ impl<'a> GvnState<'a> {
     }
 
     #[inline]
+    pub(super) fn bound(&self, v: Val) -> Option<u64> {
+        let b = self.non_wrap_bound[v.0 as usize];
+        (b != u64::MAX).then_some(b)
+    }
+
+    #[inline]
+    pub(super) fn checked_end(&self, v: Val) -> Option<u64> {
+        let c = self.checked_max[v.0 as usize];
+        (c != 0).then_some(c)
+    }
+
+    #[inline]
     pub(super) fn insert_add_const(&mut self, v: Val, base: Val, k: u32) {
-        let prev = self.add_const[v.0 as usize].replace((base, k));
-        if self.record_undo {
-            self.undo.push(UndoEntry::AddConst(v, prev));
+        // Only called on freshly-defined SSA `res` in memory32 mode.
+        if !self.module.memory64 {
+            self.add_const[v.0 as usize] = (base, k);
         }
     }
 
     #[inline]
     pub(super) fn tighten_bound(&mut self, v: Val, b: u64) {
         let slot = &mut self.non_wrap_bound[v.0 as usize];
-        if slot.is_none_or(|old| b < old) {
-            let prev = slot.replace(b);
+        if b < *slot {
+            let prev = *slot;
+            *slot = b;
             if self.record_undo {
                 self.undo.push(UndoEntry::Bound(v, prev));
             }
@@ -774,7 +965,7 @@ impl<'a> GvnState<'a> {
     ) -> Option<bool> {
         use crate::x64::ir::GcHeapTarget;
         let known_nn = self.non_zero[val.0 as usize];
-        if let Some(exact) = self.gc_exact_types[val.0 as usize] {
+        if let Some(exact) = self.gc_exact_types.get(val.0 as usize).copied().flatten() {
             return Some(match exact {
                 GcExactType::Null => req_null,
                 GcExactType::I31 => {
@@ -862,7 +1053,7 @@ impl<'a> GvnState<'a> {
 
     #[inline]
     pub(super) fn eval_bound_i32(&self, cop: CmpOp, a: Val, imm: i32) -> Option<bool> {
-        let ba = self.non_wrap_bound[a.0 as usize]?;
+        let ba = self.bound(a)?;
         let ku = u64::from(imm as u32);
         match cop {
             CmpOp::LtU | CmpOp::LeU | CmpOp::GtU | CmpOp::GeU | CmpOp::Eq | CmpOp::Ne => {
@@ -917,8 +1108,9 @@ impl<'a> GvnState<'a> {
         // Wasm linear memory can only grow, never shrink, so `checked_max` stays valid
         // across the entire dominator subtree regardless of `MemGrow` or calls.
         let slot = &mut self.checked_max[addr.0 as usize];
-        if slot.is_none_or(|cm| end_off > cm) {
-            let prev = slot.replace(end_off);
+        if end_off > *slot {
+            let prev = *slot;
+            *slot = end_off;
             if self.record_undo {
                 self.undo.push(UndoEntry::CheckedMax(addr, prev));
             }
@@ -934,10 +1126,11 @@ impl<'a> GvnState<'a> {
     }
 
     pub(super) fn is_checked(&self, addr: Val, end_off: u64) -> bool {
-        if self.checked_max[addr.0 as usize].is_some_and(|cm| cm >= end_off) {
+        if self.checked_max[addr.0 as usize] >= end_off && end_off > 0 {
             return true;
         }
-        if let Some(b) = self.non_wrap_bound[addr.0 as usize]
+        let b = self.non_wrap_bound[addr.0 as usize];
+        if b != u64::MAX
             && b.checked_add(end_off)
                 .is_some_and(|hi| hi <= self.mem_min_bytes)
         {
@@ -950,7 +1143,8 @@ impl<'a> GvnState<'a> {
         if !self.mem_facts.is_empty() {
             if self.record_undo {
                 let old = std::mem::take(&mut self.mem_facts);
-                self.undo.push(UndoEntry::MemClear(old));
+                self.undo_mem_clears.push(old);
+                self.undo.push(UndoEntry::MemClear);
             } else {
                 self.mem_facts.clear();
             }
@@ -994,14 +1188,13 @@ impl<'a> GvnState<'a> {
                 }
                 (MemFactKind::Store(StoreKind::I8), LoadKind::I32Load8U)
                     if fact.val_ty == Ty::I32
-                        && self.non_wrap_bound[fact.val.0 as usize].is_some_and(|b| b <= 255) =>
+                        && self.non_wrap_bound[fact.val.0 as usize] <= 255 =>
                 {
                     return Some(fact.val);
                 }
                 (MemFactKind::Store(StoreKind::I16), LoadKind::I32Load16U)
                     if fact.val_ty == Ty::I32
-                        && self.non_wrap_bound[fact.val.0 as usize]
-                            .is_some_and(|b| b <= 65_535) =>
+                        && self.non_wrap_bound[fact.val.0 as usize] <= 65_535 =>
                 {
                     return Some(fact.val);
                 }
@@ -1066,7 +1259,8 @@ impl<'a> GvnState<'a> {
             if !disjoint {
                 let removed = self.mem_facts.remove(i);
                 if self.record_undo {
-                    self.undo.push(UndoEntry::MemRemove(i, removed));
+                    self.undo_mem_facts.push((i, removed));
+                    self.undo.push(UndoEntry::MemRemove);
                 }
             }
         }
@@ -1074,8 +1268,8 @@ impl<'a> GvnState<'a> {
 
     pub(super) fn try_fold_addr(&self, addr: Val, offset: u64) -> (Val, u64) {
         if self.module.memory64 {
-            if let Some(Op::I64BinImm(IntBinOp::Add, base, k)) = self.def_op[addr.0 as usize]
-                && let Some(end) = self.checked_max[base.0 as usize]
+            if let GvnDefOp::I64BinImm(IntBinOp::Add, base, k) = self.def_op[addr.0 as usize]
+                && let Some(end) = self.checked_end(base)
                 && let Some(displacement) =
                     super::memory64_displacement(self.mem_max_bytes, end, k, offset)
             {
@@ -1083,8 +1277,9 @@ impl<'a> GvnState<'a> {
             }
             return (addr, offset);
         }
-        if let Some((base, k)) = self.add_const[addr.0 as usize]
-            && let Some(bound) = self.non_wrap_bound[base.0 as usize]
+        let (base, k) = self.add_const[addr.0 as usize];
+        if base != Val(u32::MAX)
+            && let Some(bound) = self.bound(base)
             && bound.saturating_add(u64::from(k)) <= u32::MAX as u64
             && offset.saturating_add(u64::from(k)) <= i32::MAX as u64
         {
@@ -1093,27 +1288,23 @@ impl<'a> GvnState<'a> {
         (addr, offset)
     }
 
-    pub(super) fn rollback(&mut self, mark: usize) {
+    pub(super) fn rollback(&mut self, mark: usize, expr_mark: usize, gc_expr_mark: usize) {
+        while self.undo_exprs.len() > expr_mark {
+            let k = self.undo_exprs.pop().unwrap();
+            self.exprs.remove(&k);
+        }
+        while self.undo_gc_exprs.len() > gc_expr_mark {
+            match self.undo_gc_exprs.pop().unwrap() {
+                (k, Some(v)) => {
+                    self.gc_exprs.insert(k, v);
+                }
+                (k, None) => {
+                    self.gc_exprs.remove(&k);
+                }
+            }
+        }
         while self.undo.len() > mark {
             match self.undo.pop().unwrap() {
-                UndoEntry::Expr(k, Some(v)) => {
-                    self.exprs.insert(k, v);
-                }
-                UndoEntry::Expr(k, None) => {
-                    self.exprs.remove(&k);
-                }
-                UndoEntry::Const32(k, prev) => {
-                    self.const32[k.0 as usize] = prev;
-                }
-                UndoEntry::Const64(k, Some(prev)) => {
-                    self.const64.insert(k, prev);
-                }
-                UndoEntry::Const64(k, None) => {
-                    self.const64.remove(&k);
-                }
-                UndoEntry::AddConst(k, prev) => {
-                    self.add_const[k.0 as usize] = prev;
-                }
                 UndoEntry::Bound(k, prev) => {
                     self.non_wrap_bound[k.0 as usize] = prev;
                 }
@@ -1144,11 +1335,12 @@ impl<'a> GvnState<'a> {
                 UndoEntry::MemPush => {
                     self.mem_facts.pop();
                 }
-                UndoEntry::MemRemove(idx, fact) => {
+                UndoEntry::MemRemove => {
+                    let (idx, fact) = self.undo_mem_facts.pop().unwrap();
                     self.mem_facts.insert(idx, fact);
                 }
-                UndoEntry::MemClear(old) => {
-                    self.mem_facts = old;
+                UndoEntry::MemClear => {
+                    self.mem_facts = self.undo_mem_clears.pop().unwrap();
                 }
                 UndoEntry::RelPush => {
                     self.rel_facts.pop();

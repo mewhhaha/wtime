@@ -605,6 +605,17 @@ pub fn try_compute_fn_own_effects(
     module: &X64Module,
     n_total: usize,
 ) -> Option<FnOwnEffects> {
+    try_compute_fn_own_effects_and_ctx(ir, module, n_total, false).map(|(eff, _)| eff)
+}
+
+/// Computes [`FnOwnEffects`] and, when `want_ctx` is true, Store context-switch inputs
+/// (`(ctx_local_flags, tail_callees)`) in a single IR scan.
+pub fn try_compute_fn_own_effects_and_ctx(
+    ir: &IrFunc,
+    module: &X64Module,
+    n_total: usize,
+    want_ctx: bool,
+) -> Option<(FnOwnEffects, (u8, Vec<u32>))> {
     let global_words = module.globals.len().div_ceil(64);
     let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
     let mut writes_mem = false;
@@ -618,6 +629,8 @@ pub fn try_compute_fn_own_effects(
     let mut writes_gc = false;
     let mut allocs_gc = false;
     let mut direct_callees: Vec<u32> = Vec::new();
+    let mut ctx_local_flags = 0u8;
+    let mut tail_callees: Vec<u32> = Vec::new();
     for bb in &ir.blocks {
         for inst in &bb.insts {
             match inst.op {
@@ -701,6 +714,9 @@ pub fn try_compute_fn_own_effects(
                     writes_all_tables = true;
                     writes_gc = true;
                     allocs_gc = true;
+                    if want_ctx {
+                        ctx_local_flags |= 2;
+                    }
                 }
                 Op::Call { func, .. } if (func as usize) < n_total => {
                     if direct_callees.len() == direct_callees.capacity() {
@@ -712,38 +728,69 @@ pub fn try_compute_fn_own_effects(
             }
         }
         match bb.term {
-            Term::ReturnCall { func, .. } | Term::CallCatch { func, .. }
-                if (func as usize) < n_total =>
-            {
+            Term::ReturnCall { func, .. } if (func as usize) < n_total => {
+                if direct_callees.len() == direct_callees.capacity() {
+                    direct_callees.try_reserve(1).ok()?;
+                }
+                direct_callees.push(func);
+                if want_ctx {
+                    if tail_callees.len() == tail_callees.capacity() {
+                        tail_callees.try_reserve(1).ok()?;
+                    }
+                    tail_callees.push(func);
+                }
+            }
+            Term::CallCatch { func, .. } if (func as usize) < n_total => {
                 if direct_callees.len() == direct_callees.capacity() {
                     direct_callees.try_reserve(1).ok()?;
                 }
                 direct_callees.push(func);
             }
-            Term::ReturnCallIndirect { .. } | Term::CallIndirectCatch { .. } => {
+            Term::ReturnCallIndirect { .. } => {
                 writes_mem = true;
                 grows_mem = any_mem_can_grow;
                 writes_all_globals = true;
                 writes_all_tables = true;
                 writes_gc = true;
                 allocs_gc = true;
+                if want_ctx {
+                    ctx_local_flags |= 3;
+                }
+            }
+            Term::CallIndirectCatch { .. } => {
+                writes_mem = true;
+                grows_mem = any_mem_can_grow;
+                writes_all_globals = true;
+                writes_all_tables = true;
+                writes_gc = true;
+                allocs_gc = true;
+                if want_ctx {
+                    ctx_local_flags |= 2;
+                }
             }
             _ => {}
         }
     }
     crate::x64::sort::sort_u32(&mut direct_callees);
     direct_callees.dedup();
-    Some(FnOwnEffects {
-        writes_mem,
-        grows_mem,
-        writes_all_globals,
-        written_globals,
-        writes_all_tables,
-        written_tables,
-        writes_gc,
-        allocs_gc,
-        direct_callees,
-    })
+    if want_ctx && tail_callees.len() > 1 {
+        crate::x64::sort::sort_u32(&mut tail_callees);
+        tail_callees.dedup();
+    }
+    Some((
+        FnOwnEffects {
+            writes_mem,
+            grows_mem,
+            writes_all_globals,
+            written_globals,
+            writes_all_tables,
+            written_tables,
+            writes_gc,
+            allocs_gc,
+            direct_callees,
+        },
+        (ctx_local_flags, tail_callees),
+    ))
 }
 
 pub struct ModuleEffects {

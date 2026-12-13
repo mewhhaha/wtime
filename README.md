@@ -54,18 +54,19 @@ The [cold-build measurements](docs/benchmarks.md#x64-cold-builds) cover compile
 time, compiler memory, and output size. The default optimizer generally produces
 smaller, faster code and supports incremental function reuse.
 
-Rust hosts can use [`OptLevel::FastCompile`](tools/wtime-aot/README.md#short-lived-x64-store-modules)
-for one-off uncached x64 Store modules. It cut median compile and load time
-by 40–50% on [two workloads](docs/benchmarks.md#fastcompile-for-x64-store-modules)
-compared with the default `Speed` mode. Its image was 1% larger on Goose
-and 6% smaller on Gdev. Prefer `Speed` for repeated execution because
-`FastCompile` can miss hot loops in large modules.
+For Rust hosts, the default [`OptLevel::Speed`](tools/wtime-aot/README.md#store-optimization-levels)
+now compiles eligible uncached x64 Store modules one function at a time.
+On [Goose and Gdev](docs/benchmarks.md#default-speed-for-x64-store-modules)
+it used 21–33% fewer compiler instructions than the previous whole-module
+optimizer and produced 4–10% smaller images. Large loops deep in the call
+graph can still run more slowly. Existing callers can remove the deprecated
+`FastCompile` or `ShortRun` setting.
 
 The Linux x86-64 AOT archive now includes an optional
 [online tiering library](tools/wtime-aot/host/examples/auto_tier/README.md).
 It lets Pen start with baseline code and optimize frequently called functions
-during gameplay. Full optimization remains the default for smaller code,
-steady-state performance and cached loads.
+during gameplay. The standalone CLI still defaults to full
+optimization.
 
 On a 4,572-function (`6.39 MiB`) Wasm app, pure-Rust `--backend x64` compiles **2.44× faster cold** (`178 ms`), rebuilds 1-function edits **18.0× faster** (`24 ms`), and loads **60× faster** (`0.033 ms`) than Wasmtime.
 

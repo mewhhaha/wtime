@@ -74,31 +74,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
         return Ok(false);
     }
 
-    let n_vals = ir.val_tys.len();
-    let mut def_block: Vec<u32> = vec![u32::MAX; n_vals];
-    let mut def_op: Vec<Option<Op>> = vec![None; n_vals];
-    for &p in &ir.params {
-        def_block[p.0 as usize] = 0;
-    }
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        for &p in &bb.params {
-            def_block[p.0 as usize] = bi as u32;
-        }
-        for inst in &bb.insts {
-            if let Some(r) = inst.res {
-                def_block[r.0 as usize] = bi as u32;
-                def_op[r.0 as usize] = Some(inst.op);
-            }
-            match inst.op {
-                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                    for &rv in ir.pool_slice(rets) {
-                        def_block[rv.0 as usize] = bi as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let mut def_tables: Option<(Vec<u32>, Vec<Option<Op>>)> = None;
 
     let mut changed = false;
     let mut touched: HashSet<u32> = fx_set();
@@ -168,14 +144,42 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
         if ir.val_tys[res_it_p.0 as usize] != Ty::I32 {
             continue;
         }
+        let (def_block, def_op) = def_tables.get_or_insert_with(|| {
+            let n_vals = ir.val_tys.len();
+            let mut db: Vec<u32> = vec![u32::MAX; n_vals];
+            let mut dop: Vec<Option<Op>> = vec![None; n_vals];
+            for &p in &ir.params {
+                db[p.0 as usize] = 0;
+            }
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                for &p in &bb.params {
+                    db[p.0 as usize] = bi as u32;
+                }
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        db[r.0 as usize] = bi as u32;
+                        dop[r.0 as usize] = Some(inst.op);
+                    }
+                    match inst.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                            for &rv in ir.pool_slice(rets) {
+                                db[rv.0 as usize] = bi as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (db, dop)
+        });
         let mut total_pos_opt: Option<(usize, Val)> = None; // (pos in outer_hdr.params, total_next)
         let mut latch_px_next: Option<(usize, Val)> = None;
         let mut latch_ok = true;
         for inst in &ir.blocks[outer_latch as usize].insts {
             match (inst.res, inst.op) {
                 (Some(r), Op::I32Bin(IntBinOp::Add, a, b)) if total_pos_opt.is_none() => {
-                    let ra = resolve_copy(a, &def_op);
-                    let rb = resolve_copy(b, &def_op);
+                    let ra = resolve_copy(a, def_op);
+                    let rb = resolve_copy(b, def_op);
                     if (ra == res_it_p && rb == p0) || (rb == res_it_p && ra == p0) {
                         total_pos_opt = Some((0, r));
                     } else if (ra == res_it_p && rb == p1) || (rb == res_it_p && ra == p1) {
@@ -186,7 +190,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                     }
                 }
                 (Some(r), Op::I32BinImm(IntBinOp::Add, a, 1)) if latch_px_next.is_none() => {
-                    let ra = resolve_copy(a, &def_op);
+                    let ra = resolve_copy(a, def_op);
                     if ra == p0 {
                         latch_px_next = Some((0, r));
                     } else if ra == p1 {
@@ -197,14 +201,14 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                     }
                 }
                 (Some(r), Op::I32Bin(IntBinOp::Add, a, b)) if latch_px_next.is_none() => {
-                    let ra = resolve_copy(a, &def_op);
-                    let rb = resolve_copy(b, &def_op);
-                    if (ra == p0 && const_i32(rb, &def_op) == Some(1))
-                        || (rb == p0 && const_i32(ra, &def_op) == Some(1))
+                    let ra = resolve_copy(a, def_op);
+                    let rb = resolve_copy(b, def_op);
+                    if (ra == p0 && const_i32(rb, def_op) == Some(1))
+                        || (rb == p0 && const_i32(ra, def_op) == Some(1))
                     {
                         latch_px_next = Some((0, r));
-                    } else if (ra == p1 && const_i32(rb, &def_op) == Some(1))
-                        || (rb == p1 && const_i32(ra, &def_op) == Some(1))
+                    } else if (ra == p1 && const_i32(rb, def_op) == Some(1))
+                        || (rb == p1 && const_i32(ra, def_op) == Some(1))
                     {
                         latch_px_next = Some((1, r));
                     } else {
@@ -235,21 +239,20 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
         for inst in &ir.blocks[outer_hdr as usize].insts {
             match (inst.res, inst.op) {
                 (Some(r), Op::I32BinImm(IntBinOp::Add, a, 1))
-                    if resolve_copy(a, &def_op) == px_p =>
+                    if resolve_copy(a, def_op) == px_p =>
                 {
                     px_next_opt = Some(r);
                 }
                 (Some(r), Op::I32Bin(IntBinOp::Add, a, b))
-                    if (resolve_copy(a, &def_op) == px_p && const_i32(b, &def_op) == Some(1))
-                        || (resolve_copy(b, &def_op) == px_p
-                            && const_i32(a, &def_op) == Some(1)) =>
+                    if (resolve_copy(a, def_op) == px_p && const_i32(b, def_op) == Some(1))
+                        || (resolve_copy(b, def_op) == px_p && const_i32(a, def_op) == Some(1)) =>
                 {
                     px_next_opt = Some(r);
                 }
-                (Some(_), Op::F32ConvertI32U(a)) if resolve_copy(a, &def_op) == px_p => {
+                (Some(_), Op::F32ConvertI32U(a)) if resolve_copy(a, def_op) == px_p => {
                     uses_unsigned_cvt = true;
                 }
-                (Some(_), Op::F32ConvertI32S(a)) if resolve_copy(a, &def_op) == px_p => {}
+                (Some(_), Op::F32ConvertI32S(a)) if resolve_copy(a, def_op) == px_p => {}
                 (
                     Some(_),
                     Op::F32Bin(
@@ -296,29 +299,29 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
             continue;
         }
         let back_sl = ir.pool_slice(back_args);
-        if resolve_copy(back_sl[total_pos], &def_op) != total_next
-            || resolve_copy(back_sl[px_pos], &def_op) != px_next
+        if resolve_copy(back_sl[total_pos], def_op) != total_next
+            || resolve_copy(back_sl[px_pos], def_op) != px_next
         {
             continue;
         }
         let end_px_opt: Option<(CmpOp, EndPx)> = match lkind {
-            CmpBranchKind::I32Imm(cop, imm) if resolve_copy(la, &def_op) == px_next => {
+            CmpBranchKind::I32Imm(cop, imm) if resolve_copy(la, def_op) == px_next => {
                 let sc = if stay_on_then { cop } else { cop.invert_int() };
                 Some((sc, EndPx::Const(imm)))
             }
             CmpBranchKind::I32(cop) => {
                 let sc = if stay_on_then { cop } else { cop.invert_int() };
-                let rla = resolve_copy(la, &def_op);
-                let rlb = resolve_copy(lb, &def_op);
+                let rla = resolve_copy(la, def_op);
+                let rlb = resolve_copy(lb, def_op);
                 if rla == px_next {
                     Some((
                         sc,
-                        const_i32(rlb, &def_op).map_or(EndPx::Val(rlb), EndPx::Const),
+                        const_i32(rlb, def_op).map_or(EndPx::Val(rlb), EndPx::Const),
                     ))
                 } else if rlb == px_next {
                     Some((
                         sc.swap(),
-                        const_i32(rla, &def_op).map_or(EndPx::Val(rla), EndPx::Const),
+                        const_i32(rla, def_op).map_or(EndPx::Val(rla), EndPx::Const),
                     ))
                 } else {
                     None
@@ -386,7 +389,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
             continue;
         }
         let it_p = inner_params[it_pos];
-        let Some(c_init_it) = const_i32(inner_init_sl[it_pos], &def_op) else {
+        let Some(c_init_it) = const_i32(inner_init_sl[it_pos], def_op) else {
             continue;
         };
 
@@ -401,25 +404,25 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
         let match_break_arm =
             |cur_b: u32, tgt: BlockId, targs: ValRange| -> Option<(Option<u32>, i32)> {
                 let off_of_val = |v: Val, allowed_bb: u32| -> Option<i32> {
-                    let rv = resolve_copy(v, &def_op);
+                    let rv = resolve_copy(v, def_op);
                     if rv == it_p {
                         return Some(0);
                     }
                     if def_block[rv.0 as usize] == allowed_bb {
                         match def_op[rv.0 as usize] {
                             Some(Op::I32BinImm(IntBinOp::Add, a, k))
-                                if resolve_copy(a, &def_op) == it_p =>
+                                if resolve_copy(a, def_op) == it_p =>
                             {
                                 return Some(k);
                             }
                             Some(Op::I32Bin(IntBinOp::Add, a, b)) => {
-                                let ra = resolve_copy(a, &def_op);
-                                let rb = resolve_copy(b, &def_op);
+                                let ra = resolve_copy(a, def_op);
+                                let rb = resolve_copy(b, def_op);
                                 if ra == it_p {
-                                    return const_i32(rb, &def_op);
+                                    return const_i32(rb, def_op);
                                 }
                                 if rb == it_p {
-                                    return const_i32(ra, &def_op);
+                                    return const_i32(ra, def_op);
                                 }
                             }
                             _ => {}
@@ -444,7 +447,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                     for ins in &ir.blocks[tgt.0 as usize].insts {
                         match (ins.res, ins.op) {
                             (Some(_), Op::I32BinImm(IntBinOp::Add, a, _))
-                                if resolve_copy(a, &def_op) == it_p => {}
+                                if resolve_copy(a, def_op) == it_p => {}
                             (Some(_), Op::ConstI32(_)) => {}
                             _ => {
                                 tramp_ok = false;
@@ -489,7 +492,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                         | Op::Copy(_),
                     ) => {}
                     (Some(r), Op::I32BinImm(IntBinOp::Add, a, k))
-                        if resolve_copy(a, &def_op) == it_p && (1..=16).contains(&k) =>
+                        if resolve_copy(a, def_op) == it_p && (1..=16).contains(&k) =>
                     {
                         it_next_opt = Some((r, k));
                     }
@@ -523,8 +526,8 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                             checks.push(InnerCheck {
                                 cop,
                                 break_on_true: true,
-                                a: resolve_copy(a, &def_op),
-                                b: resolve_copy(b, &def_op),
+                                a: resolve_copy(a, def_op),
+                                b: resolve_copy(b, def_op),
                                 off,
                             });
                             let nxt = else_bb.0;
@@ -543,8 +546,8 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                             checks.push(InnerCheck {
                                 cop,
                                 break_on_true: false,
-                                a: resolve_copy(a, &def_op),
-                                b: resolve_copy(b, &def_op),
+                                a: resolve_copy(a, def_op),
+                                b: resolve_copy(b, def_op),
                                 off,
                             });
                             let nxt = then_bb.0;
@@ -620,18 +623,18 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
                         break_tramps.push(tbb);
                     }
                     let cmp_info = match kind {
-                        CmpBranchKind::I32Imm(cop, imm) if resolve_copy(a, &def_op) == it_next => {
+                        CmpBranchKind::I32Imm(cop, imm) if resolve_copy(a, def_op) == it_next => {
                             let sc = if back_on_then { cop } else { cop.invert_int() };
                             Some((sc, imm))
                         }
                         CmpBranchKind::I32(cop) => {
                             let sc = if back_on_then { cop } else { cop.invert_int() };
-                            let ra = resolve_copy(a, &def_op);
-                            let rb = resolve_copy(b, &def_op);
+                            let ra = resolve_copy(a, def_op);
+                            let rb = resolve_copy(b, def_op);
                             if ra == it_next {
-                                const_i32(rb, &def_op).map(|m| (sc, m))
+                                const_i32(rb, def_op).map(|m| (sc, m))
                             } else if rb == it_next {
-                                const_i32(ra, &def_op).map(|m| (sc.swap(), m))
+                                const_i32(ra, def_op).map(|m| (sc.swap(), m))
                             } else {
                                 None
                             }
@@ -666,7 +669,7 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
             continue;
         }
         let inner_back_sl = ir.pool_slice(inner_back_args);
-        if resolve_copy(inner_back_sl[it_pos], &def_op) != it_next {
+        if resolve_copy(inner_back_sl[it_pos], def_op) != it_next {
             continue;
         }
 
@@ -701,10 +704,10 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
         }
         deltas.push(step_it.wrapping_sub(checks[checks.len() - 1].off.wrapping_sub(checks[0].off)));
         let expected_nat = base_it.wrapping_add((inner_trips as i32).wrapping_mul(step_it));
-        let actual_nat_opt = if resolve_copy(nat_out, &def_op) == it_next {
+        let actual_nat_opt = if resolve_copy(nat_out, def_op) == it_next {
             Some(c_init_it.wrapping_add((inner_trips as i32).wrapping_mul(step_it)))
         } else {
-            const_i32(nat_out, &def_op)
+            const_i32(nat_out, def_op)
         };
         if actual_nat_opt != Some(expected_nat) {
             continue;
@@ -808,8 +811,8 @@ pub(in crate::x64::opt) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &Cfg
             PureOuterLowerCtx {
                 ir,
                 dom,
-                def_block: &mut def_block,
-                def_op: &mut def_op,
+                def_block,
+                def_op,
                 touched: &mut touched,
             },
         )?;

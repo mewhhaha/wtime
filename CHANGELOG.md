@@ -2,6 +2,15 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## Unreleased
+
+- The default `OptLevel::Speed` now compiles eligible uncached x64 Store
+  modules one function at a time. `ShortRun` and `FastCompile` are deprecated.
+  Remove those settings or use `Speed`. Both configuration setters accept
+  the old names and the engine reports `Speed`.
+- Loop optimization no longer depends on the order of Store exports.
+  The compiler CLI, other architectures and cdylib ABI 8 are unchanged.
+
 ## [0.14.0] - 2026-12-12
 
 ### Faster compilation for short-lived x64 Store modules

@@ -2,9 +2,10 @@
 
 use super::super::{CfgDom, ModuleEffects};
 use super::state::{
-    GcExactType, GvnKey, GvnState, MemFact, MemFactKind, OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE,
-    OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT, OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM,
-    UndoEntry,
+    GcExactType, GcGvnKey, GvnDefOp, GvnKey, GvnState, MemFact, MemFactKind, OP_FLAG_BYTE_LOAD,
+    OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F32_ARITH, OP_FLAG_F32_MEM, OP_FLAG_F64_ARITH,
+    OP_FLAG_F64_LOAD, OP_FLAG_INT_STORE, OP_FLAG_SDIV, OP_FLAG_SELECT, OP_FLAG_SREM,
+    OP_FLAG_UNCHECKED_MEM, OP_FLAG_V128_MEM, UndoEntry,
 };
 use crate::x64::ir::{CmpOp, Inst, IntBinOp, IrFunc, LoadKind, Op, StoreKind, Term, Ty, Val};
 use crate::x64::module::X64Module;
@@ -18,7 +19,7 @@ pub(super) struct FnEffectSummary {
     pub(super) fn_written_globals: Vec<u64>,
     pub(super) fn_writes_all_tables: bool,
     pub(super) fn_written_tables: u64,
-    pub(super) op_flags: u8,
+    pub(super) op_flags: u16,
 }
 
 pub(super) fn scan_fn_effects(
@@ -27,13 +28,15 @@ pub(super) fn scan_fn_effects(
     module: &X64Module,
     effects: &ModuleEffects,
     mut fn_written_globals: Vec<u64>,
+    mut block_writes_mem: Vec<bool>,
 ) -> FnEffectSummary {
     let fixed_mem = module.fixed32.is_some();
     // Precompute exact function-level write/grow flags (so read-only globals, fixed memories, and
     // non-mutating functions keep facts valid across the ENTIRE dominator tree including joins & loops!).
     let mut fn_may_grow = false;
     let mut fn_writes_mem = false;
-    let mut block_writes_mem = vec![false; ir.blocks.len()];
+    block_writes_mem.clear();
+    block_writes_mem.resize(ir.blocks.len(), false);
     let mut fn_writes_all_globals = false;
     let mut fn_writes_any_global = false;
     // Reuse caller-supplied `fn_written_globals` scratch buffer.
@@ -41,7 +44,7 @@ pub(super) fn scan_fn_effects(
     fn_written_globals.resize(effects.global_words, 0u64);
     let mut fn_writes_all_tables = false;
     let mut fn_written_tables = 0u64;
-    let mut op_flags = 0u8;
+    let mut op_flags = 0u16;
     for &b in &dom.rpo {
         let mut blk_writes_mem = false;
         for inst in &ir.blocks[b as usize].insts {
@@ -52,6 +55,7 @@ pub(super) fn scan_fn_effects(
                     }
                     match kind {
                         LoadKind::F64 => op_flags |= OP_FLAG_F64_LOAD,
+                        LoadKind::F32 => op_flags |= OP_FLAG_F32_MEM,
                         LoadKind::V128 => op_flags |= OP_FLAG_V128_MEM,
                         LoadKind::I32Load8U => op_flags |= OP_FLAG_BYTE_LOAD,
                         _ => {}
@@ -72,6 +76,8 @@ pub(super) fn scan_fn_effects(
                     match kind {
                         StoreKind::V128 => op_flags |= OP_FLAG_V128_MEM,
                         StoreKind::I8 => op_flags |= OP_FLAG_BYTE_STORE,
+                        StoreKind::F32 => op_flags |= OP_FLAG_F32_MEM,
+                        StoreKind::I32 | StoreKind::I64 => op_flags |= OP_FLAG_INT_STORE,
                         _ => {}
                     }
                 }
@@ -132,6 +138,24 @@ pub(super) fn scan_fn_effects(
                 Op::I32Bin(IntBinOp::DivU | IntBinOp::RemU, ..)
                 | Op::I32BinImm(IntBinOp::DivU | IntBinOp::RemU, ..) => {
                     op_flags |= OP_FLAG_DIV_REM;
+                }
+                Op::I32Bin(IntBinOp::DivS, ..)
+                | Op::I64Bin(IntBinOp::DivS, ..)
+                | Op::I32BinImm(IntBinOp::DivS, ..)
+                | Op::I64BinImm(IntBinOp::DivS, ..) => {
+                    op_flags |= OP_FLAG_SDIV;
+                }
+                Op::I32Bin(IntBinOp::RemS, ..)
+                | Op::I64Bin(IntBinOp::RemS, ..)
+                | Op::I32BinImm(IntBinOp::RemS, ..)
+                | Op::I64BinImm(IntBinOp::RemS, ..) => {
+                    op_flags |= OP_FLAG_SREM;
+                }
+                Op::F32Bin(..) | Op::F32Un(..) | Op::F32Cmp(..) => {
+                    op_flags |= OP_FLAG_F32_ARITH;
+                }
+                Op::F64Bin(..) | Op::F64Un(..) => {
+                    op_flags |= OP_FLAG_F64_ARITH;
                 }
                 Op::Select { .. } | Op::CmpSelect { .. } => {
                     op_flags |= OP_FLAG_SELECT;
@@ -326,9 +350,6 @@ pub(super) fn process_mem_gc_inst(
                 return None;
             }
             st.record_checked(*addr, *end_off);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -376,14 +397,19 @@ pub(super) fn process_mem_gc_inst(
                     val_ty: val_tys[res.0 as usize],
                 });
                 match *kind {
-                    LoadKind::I32Load8U | LoadKind::I64Load8U => st.tighten_bound(res, 255),
-                    LoadKind::I32Load16U | LoadKind::I64Load16U => st.tighten_bound(res, 65_535),
+                    LoadKind::I32Load8U => {
+                        st.tighten_bound(res, 255);
+                        st.def_op[res.0 as usize] = GvnDefOp::Load8U;
+                    }
+                    LoadKind::I64Load8U => st.tighten_bound(res, 255),
+                    LoadKind::I32Load16U => {
+                        st.tighten_bound(res, 65_535);
+                        st.def_op[res.0 as usize] = GvnDefOp::Load16U;
+                    }
+                    LoadKind::I64Load16U => st.tighten_bound(res, 65_535),
                     LoadKind::I64Load32U => st.tighten_bound(res, u64::from(u32::MAX)),
                     _ => {}
                 }
-            }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -398,7 +424,7 @@ pub(super) fn process_mem_gc_inst(
             // Narrow stores (`i32.store8`, `i32.store16`) already truncate to 8/16 bits.
             match *kind {
                 StoreKind::I8 => {
-                    if let Some(Op::I32BinImm(IntBinOp::And, x, m)) = st.def_op[val.0 as usize]
+                    if let GvnDefOp::I32BinImm(IntBinOp::And, x, m) = st.def_op[val.0 as usize]
                         && (m & 0xff) == 0xff
                     {
                         *val = x;
@@ -406,7 +432,7 @@ pub(super) fn process_mem_gc_inst(
                     }
                 }
                 StoreKind::I16 => {
-                    if let Some(Op::I32BinImm(IntBinOp::And, x, m)) = st.def_op[val.0 as usize]
+                    if let GvnDefOp::I32BinImm(IntBinOp::And, x, m) = st.def_op[val.0 as usize]
                         && (m & 0xffff) == 0xffff
                     {
                         *val = x;
@@ -442,9 +468,6 @@ pub(super) fn process_mem_gc_inst(
                 val: *val,
                 val_ty: val_tys[val.0 as usize],
             });
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -466,9 +489,6 @@ pub(super) fn process_mem_gc_inst(
                 *checked = true;
             }
             st.record_checked(*addr, end);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -497,9 +517,6 @@ pub(super) fn process_mem_gc_inst(
                 st.const32[addr.0 as usize].map(|c| u64::from(c as u32).saturating_add(*offset))
             };
             st.kill_aliasing_mem_facts(*addr, const_addr, *offset, sz);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -634,9 +651,6 @@ pub(super) fn process_mem_gc_inst(
             st.record_checked(*dst, end);
             st.record_checked(*src, end);
             st.clear_mem_facts();
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -649,9 +663,6 @@ pub(super) fn process_mem_gc_inst(
             }
             st.record_checked(*dst, end);
             st.clear_mem_facts();
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -675,9 +686,6 @@ pub(super) fn process_mem_gc_inst(
         | Op::F64AxpyLoop { .. }
         | Op::VecElemLoop { .. } => {
             st.clear_mem_facts();
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -722,7 +730,7 @@ pub(super) fn process_mem_gc_inst(
                         if let Some(lk) = exact_kind {
                             let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
                             let key = if !sf.mutable && !is_traced {
-                                GvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
+                                GcGvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
                             } else {
                                 let w_ep = if sf.mutable {
                                     st.gc_struct_write_epoch(ty_u, fi as u32)
@@ -730,13 +738,12 @@ pub(super) fn process_mem_gc_inst(
                                     0
                                 };
                                 let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
-                                GvnKey::MutStructGet(ty_u, fi as u32, lk, res, w_ep, a_ep)
+                                GcGvnKey::MutStructGet(ty_u, fi as u32, lk, res, w_ep, a_ep)
                             };
-                            st.insert_expr(key, fv);
+                            st.insert_gc_expr(key, fv);
                         }
                     }
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -747,7 +754,7 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
                 st.mark_non_zero(res);
-                st.def_op[res.0 as usize] = Some(inst.op);
+                st.def_op[res.0 as usize] = GvnDefOp::StructNewDefault;
             }
             out_insts.push(inst);
             return None;
@@ -762,7 +769,7 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[ty_u as usize]));
                 st.mark_non_zero(res);
-                st.insert_expr(GvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
+                st.insert_gc_expr(GcGvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
                 if let crate::x64::module::GcCompositeInfo::Struct {
                     fields: ref sfields,
                     ..
@@ -796,7 +803,7 @@ pub(super) fn process_mem_gc_inst(
                         if let Some(lk) = exact_kind {
                             let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
                             let key = if !sf.mutable && !is_traced {
-                                GvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
+                                GcGvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
                             } else {
                                 let w_ep = if sf.mutable {
                                     st.gc_struct_write_epoch(ty_u, fi as u32)
@@ -804,13 +811,12 @@ pub(super) fn process_mem_gc_inst(
                                     0
                                 };
                                 let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
-                                GvnKey::MutStructGet(ty_u, fi as u32, lk, res, w_ep, a_ep)
+                                GcGvnKey::MutStructGet(ty_u, fi as u32, lk, res, w_ep, a_ep)
                             };
-                            st.insert_expr(key, fv);
+                            st.insert_gc_expr(key, fv);
                         }
                     }
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -823,8 +829,8 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
                 st.mark_non_zero(res);
-                st.insert_expr(GvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
-                st.def_op[res.0 as usize] = Some(inst.op);
+                st.insert_gc_expr(GcGvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
+                st.def_op[res.0 as usize] = GvnDefOp::StructNewDefault;
             }
             out_insts.push(inst);
             return None;
@@ -833,23 +839,32 @@ pub(super) fn process_mem_gc_inst(
             let obj_v = *obj;
             st.mark_non_zero(obj_v);
             if let Some(res) = inst.res {
-                let key = GvnKey::RefGetDesc(obj_v, st.gc_alloc_epoch);
-                if let Some(&prev_v) = st.exprs.get(&key) {
+                let key = GcGvnKey::RefGetDesc(obj_v, st.gc_alloc_epoch);
+                if let Some(&prev_v) = st.gc_exprs.get(&key) {
                     st.set_subst(res, prev_v);
                     *ir_mutated = true;
                     return None;
                 }
-                st.insert_expr(key, res);
+                st.insert_gc_expr(key, res);
                 st.mark_non_zero(res);
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
         }
-        Op::RefTestDescEq { desc, .. } => {
+        Op::RefTestDescEq {
+            val,
+            desc,
+            nullable,
+            heap,
+        } => {
+            let (val_v, null_b, heap_t) = (*val, *nullable, *heap);
             st.mark_non_zero(*desc);
             if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
+                st.def_op[res.0 as usize] = GvnDefOp::RefTestDescEq {
+                    val: val_v,
+                    nullable: null_b,
+                    heap: heap_t,
+                };
             }
             out_insts.push(inst);
             return None;
@@ -875,7 +890,6 @@ pub(super) fn process_mem_gc_inst(
                 if let Some(ex) = st.gc_exact_types[val_v.0 as usize] {
                     st.gc_exact_types[res.0 as usize] = Some(ex);
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -890,28 +904,25 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
                 st.mark_non_zero(res);
-                st.insert_expr(GvnKey::ArrayLen(res), len_v);
-                st.def_op[res.0 as usize] = Some(inst.op);
+                st.insert_expr_vacant(GvnKey::ArrayLen(res), len_v);
             }
             out_insts.push(inst);
             return None;
         }
-        Op::ArrayNewFixed { ty, .. } => {
+        Op::ArrayNewFixed { ty, elems } => {
+            let n_elems = elems.len;
             st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
             if let Some(res) = inst.res {
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
                 st.mark_non_zero(res);
-                st.def_op[res.0 as usize] = Some(inst.op);
+                st.def_op[res.0 as usize] = GvnDefOp::ArrayNewFixed(n_elems);
             }
             out_insts.push(inst);
             return None;
         }
         Op::AnyConvertExtern(_) => {
             st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -983,8 +994,8 @@ pub(super) fn process_mem_gc_inst(
                     let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
                     let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
                     let w_ep = st.gc_struct_write_epoch(ty_u, field_u);
-                    st.insert_expr(
-                        GvnKey::MutStructGet(ty_u, field_u, lk, obj_v, w_ep, a_ep),
+                    st.insert_gc_expr(
+                        GcGvnKey::MutStructGet(ty_u, field_u, lk, obj_v, w_ep, a_ep),
                         val_v,
                     );
                 }
@@ -1009,10 +1020,7 @@ pub(super) fn process_mem_gc_inst(
                     && let Some(sf) = fields.get(field_u as usize)
                 {
                     if !sf.mutable
-                        && matches!(
-                            st.def_op[obj_v.0 as usize],
-                            Some(Op::StructNewDefault(_) | Op::StructNewDefaultDesc { .. })
-                        )
+                        && matches!(st.def_op[obj_v.0 as usize], GvnDefOp::StructNewDefault)
                     {
                         let zero_op = match sf.storage {
                             crate::x64::module::GcStorageKind::I8
@@ -1031,7 +1039,7 @@ pub(super) fn process_mem_gc_inst(
                     }
                     let is_traced = X64Module::storage_ref_kind(sf.storage).is_traced();
                     let key = if !sf.mutable && !is_traced {
-                        GvnKey::ImmStructGet(ty_u, field_u, kind_v, obj_v)
+                        GcGvnKey::ImmStructGet(ty_u, field_u, kind_v, obj_v)
                     } else {
                         let w_ep = if sf.mutable {
                             st.gc_struct_write_epoch(ty_u, field_u)
@@ -1039,9 +1047,9 @@ pub(super) fn process_mem_gc_inst(
                             0
                         };
                         let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
-                        GvnKey::MutStructGet(ty_u, field_u, kind_v, obj_v, w_ep, a_ep)
+                        GcGvnKey::MutStructGet(ty_u, field_u, kind_v, obj_v, w_ep, a_ep)
                     };
-                    if let Some(&prev_v) = st.exprs.get(&key) {
+                    if let Some(&prev_v) = st.gc_exprs.get(&key) {
                         st.set_subst(res, prev_v);
                         *ir_mutated = true;
                         return None;
@@ -1049,9 +1057,8 @@ pub(super) fn process_mem_gc_inst(
                     if sf.non_null {
                         st.mark_non_zero(res);
                     }
-                    st.insert_expr(key, res);
+                    st.insert_gc_expr(key, res);
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -1059,8 +1066,8 @@ pub(super) fn process_mem_gc_inst(
         Op::ArrayLen(arr) => {
             let arr_v = *arr;
             st.mark_non_zero(arr_v);
-            if let Some(Op::ArrayNewFixed { elems, .. }) = st.def_op[arr_v.0 as usize] {
-                inst.op = Op::ConstI32(elems.len as i32);
+            if let GvnDefOp::ArrayNewFixed(n_elems) = st.def_op[arr_v.0 as usize] {
+                inst.op = Op::ConstI32(n_elems as i32);
                 *ir_mutated = true;
             }
         }
@@ -1084,17 +1091,15 @@ pub(super) fn process_mem_gc_inst(
                                 || st.min_u.get(&len_v).is_some_and(|&min_len| {
                                     st.const32[idx_v.0 as usize]
                                         .is_some_and(|c| (c as u32) < min_len)
-                                        || st.non_wrap_bound[idx_v.0 as usize]
-                                            .is_some_and(|b| b < u64::from(min_len))
+                                        || st.non_wrap_bound[idx_v.0 as usize] < u64::from(min_len)
                                 })
                         })
                         || matches!(
                             st.def_op[arr_v.0 as usize],
-                            Some(Op::ArrayNewFixed { elems, .. })
+                            GvnDefOp::ArrayNewFixed(n_elems)
                                 if st.const32[idx_v.0 as usize]
-                                    .is_some_and(|c| (c as u32) < elems.len)
-                                    || st.non_wrap_bound[idx_v.0 as usize]
-                                        .is_some_and(|b| b < u64::from(elems.len))
+                                    .is_some_and(|c| (c as u32) < n_elems)
+                                    || st.non_wrap_bound[idx_v.0 as usize] < u64::from(n_elems)
                         );
                 if proven_in_bounds {
                     *checked = true;
@@ -1102,34 +1107,32 @@ pub(super) fn process_mem_gc_inst(
                 }
             }
             st.mark_non_zero(arr_v);
-            if let Some(res) = inst.res {
-                if let crate::x64::module::GcCompositeInfo::Array {
+            if let Some(res) = inst.res
+                && let crate::x64::module::GcCompositeInfo::Array {
                     elem,
                     mutable,
                     elem_non_null,
                     ..
                 } = st.module.gc_type(ty_u).composite
-                {
-                    if !mutable {
-                        let is_traced = X64Module::storage_ref_kind(elem).is_traced();
-                        let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
-                        let key = if let Some(c) = st.const32[idx_v.0 as usize] {
-                            GvnKey::ImmArrayGetConst(ty_u, kind_v, arr_v, c, a_ep)
-                        } else {
-                            GvnKey::ImmArrayGet(ty_u, kind_v, arr_v, idx_v, a_ep)
-                        };
-                        if let Some(&prev_v) = st.exprs.get(&key) {
-                            st.set_subst(res, prev_v);
-                            *ir_mutated = true;
-                            return None;
-                        }
-                        st.insert_expr(key, res);
+            {
+                if !mutable {
+                    let is_traced = X64Module::storage_ref_kind(elem).is_traced();
+                    let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
+                    let key = if let Some(c) = st.const32[idx_v.0 as usize] {
+                        GcGvnKey::ImmArrayGetConst(ty_u, kind_v, arr_v, c, a_ep)
+                    } else {
+                        GcGvnKey::ImmArrayGet(ty_u, kind_v, arr_v, idx_v, a_ep)
+                    };
+                    if let Some(&prev_v) = st.gc_exprs.get(&key) {
+                        st.set_subst(res, prev_v);
+                        *ir_mutated = true;
+                        return None;
                     }
-                    if elem_non_null {
-                        st.mark_non_zero(res);
-                    }
+                    st.insert_gc_expr(key, res);
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
+                if elem_non_null {
+                    st.mark_non_zero(res);
+                }
             }
             out_insts.push(inst);
             return None;
@@ -1148,17 +1151,15 @@ pub(super) fn process_mem_gc_inst(
                                 || st.min_u.get(&len_v).is_some_and(|&min_len| {
                                     st.const32[idx_v.0 as usize]
                                         .is_some_and(|c| (c as u32) < min_len)
-                                        || st.non_wrap_bound[idx_v.0 as usize]
-                                            .is_some_and(|b| b < u64::from(min_len))
+                                        || st.non_wrap_bound[idx_v.0 as usize] < u64::from(min_len)
                                 })
                         })
                         || matches!(
                             st.def_op[arr_v.0 as usize],
-                            Some(Op::ArrayNewFixed { elems, .. })
+                            GvnDefOp::ArrayNewFixed(n_elems)
                                 if st.const32[idx_v.0 as usize]
-                                    .is_some_and(|c| (c as u32) < elems.len)
-                                    || st.non_wrap_bound[idx_v.0 as usize]
-                                        .is_some_and(|b| b < u64::from(elems.len))
+                                    .is_some_and(|c| (c as u32) < n_elems)
+                                    || st.non_wrap_bound[idx_v.0 as usize] < u64::from(n_elems)
                         );
                 if proven_in_bounds {
                     *checked = true;
@@ -1166,9 +1167,6 @@ pub(super) fn process_mem_gc_inst(
                 }
             }
             st.mark_non_zero(arr_v);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1182,27 +1180,29 @@ pub(super) fn process_mem_gc_inst(
                 let null_b = *nullable;
                 let heap_t = *heap;
                 let redundant = st
-                    .exprs
-                    .contains_key(&GvnKey::RefCast(val_v, false, heap_t))
-                    || (null_b && st.exprs.contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
+                    .gc_exprs
+                    .contains_key(&GcGvnKey::RefCast(val_v, false, heap_t))
+                    || (null_b
+                        && st
+                            .gc_exprs
+                            .contains_key(&GcGvnKey::RefCast(val_v, true, heap_t)))
                     || st.eval_gc_ref_test(val_v, null_b, heap_t) == Some(true);
                 if redundant {
                     st.set_subst(res, val_v);
                     *ir_mutated = true;
                     return None;
                 }
-                st.insert_expr(GvnKey::RefCast(val_v, null_b, heap_t), val_v);
+                st.insert_gc_expr(GcGvnKey::RefCast(val_v, null_b, heap_t), val_v);
                 st.push_gc_type_fact(val_v, null_b, heap_t, true);
                 st.push_gc_type_fact(res, null_b, heap_t, true);
                 if !null_b {
                     st.mark_non_zero(val_v);
                     st.mark_non_zero(res);
-                    st.insert_expr(GvnKey::RefCast(val_v, true, heap_t), val_v);
+                    st.insert_gc_expr(GcGvnKey::RefCast(val_v, true, heap_t), val_v);
                 }
                 if let Some(ex) = st.gc_exact_types[val_v.0 as usize] {
                     st.gc_exact_types[res.0 as usize] = Some(ex);
                 }
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -1216,9 +1216,12 @@ pub(super) fn process_mem_gc_inst(
             let null_b = *nullable;
             let heap_t = *heap;
             let known = if st
-                .exprs
-                .contains_key(&GvnKey::RefCast(val_v, false, heap_t))
-                || (null_b && st.exprs.contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
+                .gc_exprs
+                .contains_key(&GcGvnKey::RefCast(val_v, false, heap_t))
+                || (null_b
+                    && st
+                        .gc_exprs
+                        .contains_key(&GcGvnKey::RefCast(val_v, true, heap_t)))
             {
                 Some(true)
             } else {
@@ -1239,9 +1242,6 @@ pub(super) fn process_mem_gc_inst(
             if st.module.fixed32.is_none() || !st.module.extra_memories.is_empty() {
                 st.grow_epoch = st.grow_epoch.wrapping_add(1);
             }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1259,9 +1259,6 @@ pub(super) fn process_mem_gc_inst(
                 if st.record_undo {
                     st.undo.push(UndoEntry::MemSize(prev));
                 }
-            }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -1286,9 +1283,6 @@ pub(super) fn process_mem_gc_inst(
                         st.undo.push(UndoEntry::Global(*g, prev));
                     }
                 }
-            }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
@@ -1315,9 +1309,6 @@ pub(super) fn process_mem_gc_inst(
                     st.undo.push(UndoEntry::Global(*g, prev));
                 }
             }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1340,9 +1331,6 @@ pub(super) fn process_mem_gc_inst(
                     st.undo.push(UndoEntry::Table(tkey, prev));
                 }
             }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1352,9 +1340,6 @@ pub(super) fn process_mem_gc_inst(
         | Op::TableGrow { .. }
         | Op::TableFill { .. } => {
             st.tbl_epoch = st.tbl_epoch.wrapping_add(1);
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1382,9 +1367,6 @@ pub(super) fn process_mem_gc_inst(
                     st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
                 }
             }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
@@ -1404,16 +1386,10 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
                 st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
             }
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }
         Op::ContReadResult { .. } => {
-            if let Some(res) = inst.res {
-                st.def_op[res.0 as usize] = Some(inst.op);
-            }
             out_insts.push(inst);
             return None;
         }

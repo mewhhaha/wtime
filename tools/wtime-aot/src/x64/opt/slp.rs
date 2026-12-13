@@ -8,14 +8,74 @@ use crate::x64::ir::{
 };
 use crate::x64::module::{MAX_BLOCKS_PER_FN, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module};
 
+#[derive(Clone, Copy)]
+struct NarrowLoadDef {
+    version: u32,
+    addr: Val,
+    offset: u64,
+    is_v128: bool,
+}
+
+impl NarrowLoadDef {
+    const EMPTY: Self = Self {
+        version: 0,
+        addr: Val(0),
+        offset: 0,
+        is_v128: false,
+    };
+
+    #[cfg(test)]
+    fn from_op(version: u32, op: Op) -> Self {
+        match op {
+            Op::Load {
+                kind: kind @ (LoadKind::V128 | LoadKind::I64),
+                addr,
+                offset,
+                checked: true,
+            } => Self {
+                version,
+                addr,
+                offset,
+                is_v128: kind == LoadKind::V128,
+            },
+            _ => Self::EMPTY,
+        }
+    }
+}
+
 /// Scalarize a lane read from a checked vector load. Any original bounds
 /// checks still cover all 16 bytes. A write or call ends the forwarding window.
 pub(super) fn narrow_checked_vector_loads(ir: &mut IrFunc) -> bool {
     if ir.val_tys.len() > 65_536 {
         return false;
     }
-    let mut defs = vec![None; ir.val_tys.len()];
-    let mut version = 0;
+    let mut has_checked_load = false;
+    let mut has_narrow_use = false;
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::Load {
+                    kind: LoadKind::V128 | LoadKind::I64,
+                    checked: true,
+                    ..
+                } => has_checked_load = true,
+                Op::V128ExtractLane {
+                    kind: SimdLaneKind::I64x2 | SimdLaneKind::I32x4,
+                    ..
+                }
+                | Op::I32WrapI64(_) => has_narrow_use = true,
+                _ => {}
+            }
+        }
+        if has_checked_load && has_narrow_use {
+            break;
+        }
+    }
+    if !has_checked_load || !has_narrow_use {
+        return false;
+    }
+    let mut defs = vec![NarrowLoadDef::EMPTY; ir.val_tys.len()];
+    let mut version = 0u32;
     let mut changed = false;
     for bb in &mut ir.blocks {
         version += 1;
@@ -31,50 +91,45 @@ pub(super) fn narrow_checked_vector_loads(ir: &mut IrFunc) -> bool {
                 changed = true;
             }
             if let Op::Load {
-                kind: LoadKind::V128 | LoadKind::I64,
+                kind: kind @ (LoadKind::V128 | LoadKind::I64),
+                addr,
+                offset,
                 checked: true,
-                ..
             } = inst.op
             {
-                defs[res.0 as usize] = Some((version, inst.op));
+                defs[res.0 as usize] = NarrowLoadDef {
+                    version,
+                    addr,
+                    offset,
+                    is_v128: kind == LoadKind::V128,
+                };
             }
         }
     }
     changed
 }
 
-fn narrow_checked_load(op: Op, defs: &[Option<(u32, Op)>], version: u32) -> Option<Op> {
-    let (val, source, kind, displacement) = match op {
+fn narrow_checked_load(op: Op, defs: &[NarrowLoadDef], version: u32) -> Option<Op> {
+    let (val, want_v128, kind, displacement) = match op {
         Op::V128ExtractLane {
             kind: SimdLaneKind::I64x2,
             v,
             lane,
-        } => (v, LoadKind::V128, LoadKind::I64, u64::from(lane) * 8),
+        } => (v, true, LoadKind::I64, u64::from(lane) * 8),
         Op::V128ExtractLane {
             kind: SimdLaneKind::I32x4,
             v,
             lane,
-        } => (v, LoadKind::V128, LoadKind::I32, u64::from(lane) * 4),
-        Op::I32WrapI64(v) => (v, LoadKind::I64, LoadKind::I32, 0),
+        } => (v, true, LoadKind::I32, u64::from(lane) * 4),
+        Op::I32WrapI64(v) => (v, false, LoadKind::I32, 0),
         _ => return None,
     };
-    let (
-        read_version,
-        Op::Load {
-            kind: read_kind,
-            addr,
-            offset,
-            checked: true,
-        },
-    ) = defs[val.0 as usize]?
-    else {
-        return None;
-    };
-    if read_version == version && read_kind == source {
+    let def = defs[val.0 as usize];
+    if def.version == version && def.is_v128 == want_v128 {
         Some(Op::Load {
             kind,
-            addr,
-            offset: offset.checked_add(displacement)?,
+            addr: def.addr,
+            offset: def.offset.checked_add(displacement)?,
             checked: true,
         })
     } else {
@@ -413,7 +468,7 @@ mod scalar_packing_tests {
             v: Val(1),
             lane: 1,
         };
-        let defs = [None, Some((1, vector))];
+        let defs = [NarrowLoadDef::EMPTY, NarrowLoadDef::from_op(1, vector)];
         assert!(matches!(
             narrow_checked_load(read, &defs, 1),
             Some(Op::Load {
@@ -430,7 +485,14 @@ mod scalar_packing_tests {
             offset: 7,
             checked: false,
         };
-        assert!(narrow_checked_load(read, &[None, Some((1, unchecked))], 1).is_none());
+        assert!(
+            narrow_checked_load(
+                read,
+                &[NarrowLoadDef::EMPTY, NarrowLoadDef::from_op(1, unchecked)],
+                1
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -581,25 +643,38 @@ fn op_touches_linear_mem(op: &Op) -> bool {
 ///    single-block loops into a single `V128` `addpd` accumulator (preserving exact iteration order!).
 /// 4. Combines adjacent checked `F64` store pairs into a single `Store(V128)`.
 pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> PassResult {
-    // Fast-path exit: skip immediately on functions without >= 2 checked F64 loads in any block.
+    // Fast-path exit: skip immediately unless a block contains an adjacent same-base checked
+    // `F64` load pair (`offset +/- 8`) before allocating function-wide `const_f64`/`def_block`.
     let mut candidate_blocks: Vec<usize> = Vec::new();
+    let mut seen_f64: Vec<(Val, u64)> = Vec::new();
     for (bi, bb) in ir.blocks.iter().enumerate() {
-        let mut f64_loads = 0usize;
+        seen_f64.clear();
+        let mut has_pair = false;
         for inst in &bb.insts {
-            if matches!(
-                inst.op,
-                Op::Load {
-                    kind: LoadKind::F64,
-                    checked: true,
-                    ..
+            if let Op::Load {
+                kind: LoadKind::F64,
+                addr,
+                offset,
+                checked: true,
+            } = inst.op
+            {
+                if seen_f64
+                    .iter()
+                    .any(|&(pa, po)| pa == addr && po.abs_diff(offset) == 8)
+                {
+                    has_pair = true;
+                    break;
                 }
-            ) {
-                f64_loads += 1;
-                if f64_loads >= 2 {
-                    candidate_blocks.push(bi);
+                if seen_f64.len() < 32 {
+                    seen_f64.push((addr, offset));
+                } else {
+                    has_pair = true;
                     break;
                 }
             }
+        }
+        if has_pair {
+            candidate_blocks.push(bi);
         }
     }
     if candidate_blocks.is_empty() {
@@ -3828,25 +3903,69 @@ pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Modu
         return false;
     }
 
-    // Fast-path scan: find blocks with >= 4 `I32` stores or >= 2 `I64` stores.
+    // Fast-path scan: find blocks with >= 4 same-base `I32` stores or >= 2 adjacent same-base
+    // `I64` stores before allocating whole-function constant/use tables.
     let mut cand_blocks: Vec<usize> = Vec::new();
+    let mut i32_addrs: Vec<(Val, u64)> = Vec::new();
+    let mut i64_addrs: Vec<(Val, u64)> = Vec::new();
     for (bi, bb) in ir.blocks.iter().enumerate() {
-        let mut n_i32_st = 0usize;
-        let mut n_i64_st = 0usize;
+        i32_addrs.clear();
+        i64_addrs.clear();
         for inst in &bb.insts {
             match inst.op {
                 Op::Store {
                     kind: StoreKind::I32,
+                    addr,
+                    offset,
                     ..
-                } => n_i32_st += 1,
+                } => i32_addrs.push((addr, offset)),
                 Op::Store {
                     kind: StoreKind::I64,
+                    addr,
+                    offset,
                     ..
-                } => n_i64_st += 1,
+                } => i64_addrs.push((addr, offset)),
                 _ => {}
             }
         }
-        if n_i32_st >= 4 || n_i64_st >= 2 {
+        let has_i64_pair = i64_addrs.len() >= 2 && {
+            let mut found = false;
+            'i64_chk: for i in 0..i64_addrs.len() {
+                let (a, o) = i64_addrs[i];
+                for &(a2, o2) in &i64_addrs[i + 1..] {
+                    if a == a2 && (o2 == o.wrapping_add(8) || o == o2.wrapping_add(8)) {
+                        found = true;
+                        break 'i64_chk;
+                    }
+                }
+            }
+            found
+        };
+        let has_i32_quad = !has_i64_pair && i32_addrs.len() >= 4 && {
+            let mut found = false;
+            for i in 0..i32_addrs.len() {
+                let (a, o) = i32_addrs[i];
+                let mut mask = 0u8;
+                for &(a2, o2) in &i32_addrs {
+                    if a2 == a {
+                        let d = o2.wrapping_sub(o);
+                        if d == 4 {
+                            mask |= 1;
+                        } else if d == 8 {
+                            mask |= 2;
+                        } else if d == 12 {
+                            mask |= 4;
+                        }
+                    }
+                }
+                if mask == 7 {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if has_i64_pair || has_i32_quad {
             cand_blocks.push(bi);
         }
     }

@@ -1,9 +1,7 @@
 //! Constant folding, algebraic simplification, schoolbook `mul_hi_u` recognition, and branch folding.
 
-use super::state::{GcExactType, GvnState};
-use crate::x64::ir::{
-    CmpBranchKind, CmpOp, Inst, IntBinOp, LoadKind, Op, SimdLaneKind, SimdSplatKind, Term, Val,
-};
+use super::state::{GcExactType, GvnDefOp, GvnState};
+use crate::x64::ir::{CmpBranchKind, CmpOp, Inst, IntBinOp, Op, SimdLaneKind, Term, Val};
 
 /// Evaluates a pure non-trapping 32-bit binary op on known constants.
 fn fold_i32_bin_const(op: IntBinOp, ca: i32, cb: i32) -> Option<i32> {
@@ -123,14 +121,14 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
     };
     let extract_shr32 = |v: Val| -> Option<Val> {
         match st.def_op[v.0 as usize] {
-            Some(Op::I64BinImm(IntBinOp::ShrU, x, 32)) => Some(x),
-            Some(Op::I64Bin(IntBinOp::ShrU, x, sh)) if st.get_const64(sh) == Some(32) => Some(x),
+            GvnDefOp::I64BinImm(IntBinOp::ShrU, x, 32) => Some(x),
+            GvnDefOp::I64Bin(IntBinOp::ShrU, x, sh) if st.get_const64(sh) == Some(32) => Some(x),
             _ => None,
         }
     };
     let extract_low32 = |v: Val| -> Option<Val> {
         match st.def_op[v.0 as usize] {
-            Some(Op::I64Bin(IntBinOp::And, x, y)) => {
+            GvnDefOp::I64Bin(IntBinOp::And, x, y) => {
                 if st.get_const64(y) == Some(0xffff_ffff) {
                     Some(x)
                 } else if st.get_const64(x) == Some(0xffff_ffff) {
@@ -139,8 +137,8 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
                     None
                 }
             }
-            Some(Op::I64ExtendI32U(w)) => match st.def_op[w.0 as usize] {
-                Some(Op::I32WrapI64(orig)) => Some(orig),
+            GvnDefOp::I64ExtendI32U(w) => match st.def_op[w.0 as usize] {
+                GvnDefOp::I32WrapI64(orig) => Some(orig),
                 _ => None,
             },
             _ => None,
@@ -148,11 +146,11 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
     };
     let extract_mul_pair = |v: Val| -> Option<(Factor, Factor)> {
         match st.def_op[v.0 as usize] {
-            Some(Op::I64Bin(IntBinOp::Mul, x, y)) => Some((factor_of(x), factor_of(y))),
-            Some(Op::I64BinImm(IntBinOp::Mul, x, imm)) if imm >= 0 => {
+            GvnDefOp::I64Bin(IntBinOp::Mul, x, y) => Some((factor_of(x), factor_of(y))),
+            GvnDefOp::I64BinImm(IntBinOp::Mul, x, imm) if imm >= 0 => {
                 Some((factor_of(x), Factor::Const(imm as u64)))
             }
-            Some(Op::I64BinImm(IntBinOp::Shl, x, sh)) if (1..=31).contains(&sh) => {
+            GvnDefOp::I64BinImm(IntBinOp::Shl, x, sh) if (1..=31).contains(&sh) => {
                 Some((factor_of(x), Factor::Const(1u64 << (sh as u32))))
             }
             _ => None,
@@ -189,7 +187,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
             sp -= 1;
             let cur = stack[sp];
             match st.def_op[cur.0 as usize] {
-                Some(Op::I64Bin(IntBinOp::Add, x, y)) => {
+                GvnDefOp::I64Bin(IntBinOp::Add, x, y) => {
                     if len + sp + 2 > max_leaves || sp + 2 > stack.len() {
                         return None;
                     }
@@ -198,7 +196,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
                     stack[sp] = x;
                     sp += 1;
                 }
-                Some(Op::I64BinImm(IntBinOp::Shl, x, 1)) => {
+                GvnDefOp::I64BinImm(IntBinOp::Shl, x, 1) => {
                     if len + sp + 2 > max_leaves || sp + 2 > stack.len() {
                         return None;
                     }
@@ -245,7 +243,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
         // Among `shr_vals[0..3]`, identify `mid` (`Add` of 3 leaves) and `{p1, p2}` (two `Mul`s).
         for mi in 0..3 {
             let mid_v = shr_vals[mi];
-            let Some(Op::I64Bin(IntBinOp::Add, ma, mb)) = st.def_op[mid_v.0 as usize] else {
+            let GvnDefOp::I64Bin(IntBinOp::Add, ma, mb) = st.def_op[mid_v.0 as usize] else {
                 continue;
             };
             let p1 = shr_vals[(mi + 1) % 3];
@@ -318,7 +316,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
         let u0 = extract_shr32(top[0])?;
         let u1 = extract_shr32(top[1])?;
         for (mid_v, p2) in [(u0, u1), (u1, u0)] {
-            let Some(Op::I64Bin(IntBinOp::Add, ma, mb)) = st.def_op[mid_v.0 as usize] else {
+            let GvnDefOp::I64Bin(IntBinOp::Add, ma, mb) = st.def_op[mid_v.0 as usize] else {
                 continue;
             };
             let Some(p2_pair) = extract_mul_pair(p2) else {
@@ -355,8 +353,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
                         }
                         Factor::Val(bv)
                             if extract_low32(bv).is_some()
-                                || st.non_wrap_bound[bv.0 as usize]
-                                    .is_some_and(|hi| hi <= u64::from(u32::MAX)) =>
+                                || st.non_wrap_bound[bv.0 as usize] <= u64::from(u32::MAX) =>
                         {
                             return Some(SchoolbookMulHi::Vals(av, bv));
                         }
@@ -403,7 +400,7 @@ pub(super) fn fold_pure_inst(
             } else {
                 // Unwrap `(zext32(x) | (hi << 32))` and `wrap(ext32(x))` -> `x`.
                 let mut cur = a;
-                if let Some(Op::I64Bin(IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add, x, y)) =
+                if let GvnDefOp::I64Bin(IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add, x, y) =
                     st.def_op[cur.0 as usize]
                 {
                     if st.get_const64(y).is_some_and(|c| (c as u32) == 0) {
@@ -416,7 +413,8 @@ pub(super) fn fold_pure_inst(
                         *ir_mutated = true;
                     }
                 }
-                if let Some(Op::I64ExtendI32U(x) | Op::I64ExtendI32S(x)) = st.def_op[cur.0 as usize]
+                if let GvnDefOp::I64ExtendI32U(x) | GvnDefOp::I64ExtendI32S(x) =
+                    st.def_op[cur.0 as usize]
                 {
                     st.set_subst(res, x);
                     *ir_mutated = true;
@@ -444,7 +442,7 @@ pub(super) fn fold_pure_inst(
                 *ir_mutated = true;
             } else if bop == IntBinOp::And {
                 match st.def_op[a.0 as usize] {
-                    Some(Op::I32BinImm(IntBinOp::And, x, m1)) => {
+                    GvnDefOp::I32BinImm(IntBinOp::And, x, m1) => {
                         let m = m1 & imm;
                         if m == m1 {
                             st.set_subst(res, a);
@@ -454,18 +452,12 @@ pub(super) fn fold_pure_inst(
                         inst.op = Op::I32BinImm(IntBinOp::And, x, m);
                         *ir_mutated = true;
                     }
-                    Some(Op::Load {
-                        kind: LoadKind::I32Load8U,
-                        ..
-                    }) if (imm & 0xff) == 0xff => {
+                    GvnDefOp::Load8U if (imm & 0xff) == 0xff => {
                         st.set_subst(res, a);
                         *ir_mutated = true;
                         return true;
                     }
-                    Some(Op::Load {
-                        kind: LoadKind::I32Load16U,
-                        ..
-                    }) if (imm & 0xffff) == 0xffff => {
+                    GvnDefOp::Load16U if (imm & 0xffff) == 0xffff => {
                         st.set_subst(res, a);
                         *ir_mutated = true;
                         return true;
@@ -486,7 +478,7 @@ pub(super) fn fold_pure_inst(
                     *ir_mutated = true;
                 }
             } else if bop == IntBinOp::And {
-                if let Some(Op::I64BinImm(IntBinOp::And, x, m1)) = st.def_op[a.0 as usize] {
+                if let GvnDefOp::I64BinImm(IntBinOp::And, x, m1) = st.def_op[a.0 as usize] {
                     let m = m1 & imm;
                     if m == m1 {
                         st.set_subst(res, a);
@@ -498,16 +490,16 @@ pub(super) fn fold_pure_inst(
                 }
             } else if bop == IntBinOp::ShrU
                 && ((imm as u32) & 63) >= 32
-                && let Some(Op::I64Bin(IntBinOp::Or | IntBinOp::Xor, x, y)) =
+                && let GvnDefOp::I64Bin(IntBinOp::Or | IntBinOp::Xor, x, y) =
                     st.def_op[a.0 as usize]
             {
                 let sh = (imm as u32) & 63;
-                if matches!(st.def_op[x.0 as usize], Some(Op::I64ExtendI32U(_)))
+                if matches!(st.def_op[x.0 as usize], GvnDefOp::I64ExtendI32U(_))
                     && let Some(c) = st.get_const64(y)
                 {
                     inst.op = Op::ConstI64(((c as u64) >> sh) as i64);
                     *ir_mutated = true;
-                } else if matches!(st.def_op[y.0 as usize], Some(Op::I64ExtendI32U(_)))
+                } else if matches!(st.def_op[y.0 as usize], GvnDefOp::I64ExtendI32U(_))
                     && let Some(c) = st.get_const64(x)
                 {
                     inst.op = Op::ConstI64(((c as u64) >> sh) as i64);
@@ -635,7 +627,7 @@ pub(super) fn fold_pure_inst(
                         | IntBinOp::ShrU
                         | IntBinOp::Rotl
                         | IntBinOp::Rotr
-                ) && let Some(Op::I32BinImm(IntBinOp::And, c, m)) =
+                ) && let GvnDefOp::I32BinImm(IntBinOp::And, c, m) =
                     st.def_op[b.0 as usize]
                     && (m & 31) == 31
                 {
@@ -786,7 +778,7 @@ pub(super) fn fold_pure_inst(
                         | IntBinOp::ShrU
                         | IntBinOp::Rotl
                         | IntBinOp::Rotr
-                ) && let Some(Op::I64BinImm(IntBinOp::And, c, m)) =
+                ) && let GvnDefOp::I64BinImm(IntBinOp::And, c, m) =
                     st.def_op[b.0 as usize]
                     && (m & 63) == 63
                 {
@@ -906,7 +898,7 @@ pub(super) fn fold_pure_inst(
             } else if a == b {
                 st.set_subst(res, a);
                 return true;
-            } else if st.non_wrap_bound[cond.0 as usize].is_some_and(|hi| hi <= 1) {
+            } else if st.non_wrap_bound[cond.0 as usize] <= 1 {
                 if st.const32[a.0 as usize] == Some(1) && st.const32[b.0 as usize] == Some(0) {
                     st.set_subst(res, cond);
                     *ir_mutated = true;
@@ -976,7 +968,7 @@ pub(super) fn fold_pure_inst(
         Op::V128Un { op: 0xfda9, a } => {
             // `i32x4.extend_low_i16x8_u(i16x8.extend_low_i8x16_u(x))` ->
             // single `pmovzxbd` / `vpmovzxbd` (`V128_UN_I32X4_EXTEND_LOW_I8X16_U`).
-            if let Some(Op::V128Un { op: 0xfd89, a: src }) = st.def_op[a.0 as usize] {
+            if let GvnDefOp::V128UnExtend8To16Low(src) = st.def_op[a.0 as usize] {
                 inst.op = Op::V128Un {
                     op: crate::x64::ir::V128_UN_I32X4_EXTEND_LOW_I8X16_U,
                     a: src,
@@ -993,54 +985,28 @@ pub(super) fn fold_pure_inst(
             // Fuse 4-lane byte-extract + i32x4 rebuild
             // (`splat/replace0` + `replace 1,2,3` of `extract_lane_u(src, 0..3)`)
             // into single `V128_UN_I32X4_EXTEND_LOW_I8X16_U` (`vpmovzxbd`).
-            if let Some(Op::V128ReplaceLane {
-                kind: SimdLaneKind::I32x4,
+            if let GvnDefOp::V128ReplaceLaneI32x4 {
                 v: v1,
                 x: x2,
                 lane: 2,
-            }) = st.def_op[v2.0 as usize]
-                && let Some(Op::V128ReplaceLane {
-                    kind: SimdLaneKind::I32x4,
+            } = st.def_op[v2.0 as usize]
+                && let GvnDefOp::V128ReplaceLaneI32x4 {
                     v: v0,
                     x: x1,
                     lane: 1,
-                }) = st.def_op[v1.0 as usize]
+                } = st.def_op[v1.0 as usize]
             {
                 let x0_opt = match st.def_op[v0.0 as usize] {
-                    Some(Op::V128Splat {
-                        kind: SimdSplatKind::I32x4,
-                        val,
-                    }) => Some(val),
-                    Some(Op::V128ReplaceLane {
-                        kind: SimdLaneKind::I32x4,
-                        x,
-                        lane: 0,
-                        ..
-                    }) => Some(x),
+                    GvnDefOp::V128SplatI32x4(val) => Some(val),
+                    GvnDefOp::V128ReplaceLaneI32x4 { x, lane: 0, .. } => Some(x),
                     _ => None,
                 };
                 if let Some(x0) = x0_opt
                     && let (
-                        Some(Op::V128ExtractLane {
-                            kind: SimdLaneKind::I8x16U,
-                            v: s0,
-                            lane: 0,
-                        }),
-                        Some(Op::V128ExtractLane {
-                            kind: SimdLaneKind::I8x16U,
-                            v: s1,
-                            lane: 1,
-                        }),
-                        Some(Op::V128ExtractLane {
-                            kind: SimdLaneKind::I8x16U,
-                            v: s2,
-                            lane: 2,
-                        }),
-                        Some(Op::V128ExtractLane {
-                            kind: SimdLaneKind::I8x16U,
-                            v: s3,
-                            lane: 3,
-                        }),
+                        GvnDefOp::V128ExtractLaneI8x16U { v: s0, lane: 0 },
+                        GvnDefOp::V128ExtractLaneI8x16U { v: s1, lane: 1 },
+                        GvnDefOp::V128ExtractLaneI8x16U { v: s2, lane: 2 },
+                        GvnDefOp::V128ExtractLaneI8x16U { v: s3, lane: 3 },
                     ) = (
                         st.def_op[x0.0 as usize],
                         st.def_op[x1.0 as usize],
@@ -1064,8 +1030,8 @@ pub(super) fn fold_pure_inst(
                 inst.op = Op::ConstI32(1);
                 *ir_mutated = true;
             } else {
-                let ea = st.gc_exact_types[a.0 as usize];
-                let eb = st.gc_exact_types[b.0 as usize];
+                let ea = st.gc_exact_types.get(a.0 as usize).copied().flatten();
+                let eb = st.gc_exact_types.get(b.0 as usize).copied().flatten();
                 let known = match (ea, eb) {
                     (Some(GcExactType::Null), Some(GcExactType::Null)) => Some(1),
                     (
@@ -1204,15 +1170,13 @@ pub(super) fn fold_branch_term(term: &mut Term, st: &GvnState<'_>) -> bool {
 
 #[inline]
 fn fold_i64_cmp_zero_fact(st: &GvnState<'_>, op: CmpOp, a: Val, imm: i64) -> Option<bool> {
-    if st.gc_exact_types[a.0 as usize] == Some(GcExactType::Null) {
+    let exact = st.gc_exact_types.get(a.0 as usize).copied().flatten();
+    if exact == Some(GcExactType::Null) {
         return Some(fold_i64_cmp_const(op, 0, imm));
     }
     if imm == 0
         && (st.non_zero[a.0 as usize]
-            || matches!(
-                st.gc_exact_types[a.0 as usize],
-                Some(GcExactType::I31 | GcExactType::Concrete(_))
-            ))
+            || matches!(exact, Some(GcExactType::I31 | GcExactType::Concrete(_))))
     {
         return match op {
             CmpOp::Eq | CmpOp::LeU => Some(false),

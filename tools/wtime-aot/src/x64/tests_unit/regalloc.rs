@@ -893,6 +893,37 @@ fn spill_test_wasm(body: &[u8], n_locals: u32) -> Vec<u8> {
 }
 
 #[test]
+fn x64_regalloc_honors_small_liveness_budgets() {
+    use crate::x64::module::{CompileBudget, X64FunctionLimits};
+    use crate::x64::regalloc::allocate_with_budget;
+
+    // Keep x live across both a short branch and a chain long enough for tiled
+    // liveness. The normal allocation must verify before testing a tight limit.
+    for branches in [1, 40] {
+        let mut body = Vec::new();
+        for _ in 0..branches {
+            body.extend_from_slice(&[0x20, 0, 0xa7, 0x04, 0x40, 0x10, 0, 0x0b]);
+        }
+        body.extend_from_slice(&[0x20, 0]);
+        let (ir, _) = spill_test_alloc(&spill_test_wasm(&body, 0), 1);
+        let budget = CompileBudget::with_limits(
+            None,
+            X64FunctionLimits {
+                max_liveness_work_units: 1,
+                ..Default::default()
+            },
+        );
+        let err = allocate_with_budget(&ir, Some(&budget))
+            .err()
+            .expect("tight liveness limit");
+        assert!(
+            err.contains("liveness work") && err.contains("exceeds cap 1"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn x64_spill_coloring_reuses_holes() {
     let mut body = Vec::new();
     spill_test_define(&mut body, 1..25);

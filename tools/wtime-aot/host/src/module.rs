@@ -282,12 +282,15 @@ impl Module {
 
     /// Validates Wasm binary bytes against the Engine's feature set without compiling.
     pub fn validate(engine: &Engine, wasm_bytes: impl AsRef<[u8]>) -> Result<()> {
-        let module = wtime_validate::validate(
-            wasm_bytes.as_ref(),
-            &engine.validation_features(),
-            &wtime_aot::x64::module::x64_validate_limits(),
-        )
-        .map_err(|e| Error::msg(format!("wasm validation failed: {e}")))?;
+        let bytes = wasm_bytes.as_ref();
+        let mut limits = wtime_aot::x64::module::x64_validate_limits();
+        if engine.config().parallel_compilation && bytes.len() >= 256 * 1024 {
+            limits.compile_threads = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 16);
+        }
+        let module = wtime_validate::validate(bytes, &engine.validation_features(), &limits)
+            .map_err(|e| Error::msg(format!("wasm validation failed: {e}")))?;
         if !engine.config().wasm_branch_hinting
             && module
                 .decoded()
@@ -1828,29 +1831,14 @@ pub(crate) fn compile_wasm_so(
     outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
     #[cfg(target_arch = "x86_64")]
-    if matches!(
-        engine.config().opt_level,
-        OptLevel::ShortRun | OptLevel::FastCompile
-    ) && engine.config().cache.is_none()
-        && engine.config().artifact_cache_dir.is_none()
+    let skip_pre_validate = engine.config().cache.is_none()
         && engine.inner.aot_session.is_none()
-        && engine.config().pgo_profile.is_none()
-        && defined_order.is_empty()
-        && outline.is_empty()
-        && engine.validation_features() == wtime_aot::x64::module::x64_validate_features()
-    {
-        // This path always validates the complete binary under the engine's
-        // exact feature set and limits. It never consults a validation cache.
-        let opts = x64_store_options(engine, policy);
-        let compile = if engine.config().opt_level == OptLevel::FastCompile {
-            wtime_aot::x64::compile_wasm_to_x64_baseline
-        } else {
-            wtime_aot::x64::compile_wasm_to_x64_short_run
-        };
-        return compile(wasm_bytes, &opts)
-            .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")));
+        && engine.validation_features() == wtime_aot::x64::module::x64_validate_features();
+    #[cfg(not(target_arch = "x86_64"))]
+    let skip_pre_validate = false;
+    if !skip_pre_validate {
+        Module::validate(engine, wasm_bytes)?;
     }
-    Module::validate(engine, wasm_bytes)?;
     if !cfg!(any(
         all(
             target_arch = "x86_64",
@@ -1881,12 +1869,24 @@ pub(crate) fn compile_wasm_so(
                 .compile_x64(wasm_bytes, &opts)
                 .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")));
         }
-        wtime_aot::x64::compile_wasm_to_x64_so_with_layout_and_outline(
-            wasm_bytes,
-            &opts,
-            defined_order,
-            outline,
-        )
+        // A matching feature set lets the compiler validate in one pass.
+        // It checks module and instrumentation eligibility after admission.
+        if skip_pre_validate
+            && engine.config().opt_level == OptLevel::Speed
+            && engine.config().artifact_cache_dir.is_none()
+            && opts.pgo_profile.is_none()
+            && defined_order.is_empty()
+            && outline.is_empty()
+        {
+            wtime_aot::x64::compile_wasm_to_x64_baseline(wasm_bytes, &opts)
+        } else {
+            wtime_aot::x64::compile_wasm_to_x64_so_with_layout_and_outline(
+                wasm_bytes,
+                &opts,
+                defined_order,
+                outline,
+            )
+        }
         .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")))
     }
     #[cfg(target_arch = "aarch64")]

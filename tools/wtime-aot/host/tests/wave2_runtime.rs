@@ -427,9 +427,10 @@ fn resident_incremental_cache_reuses_unchanged_functions_in_ram() {
         engine.last_incremental_reused_funcs()
     );
 
-    // Verify cold-vs-warm ELF parity and execution!
-    let cold_engine = Engine::default();
+    // Start a fresh session with the same code generation policy.
+    let cold_engine = Engine::new(&cfg).unwrap();
     let cold_v2 = Module::new(&cold_engine, &wasm_v2).unwrap();
+    assert_eq!(cold_engine.last_incremental_reused_funcs(), 0);
     assert_eq!(m2.serialize().unwrap(), cold_v2.serialize().unwrap());
 
     let mut store = Store::new(&engine, ());

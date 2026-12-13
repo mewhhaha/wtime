@@ -6,6 +6,7 @@ use crate::x64::module::CompileBudget;
 pub struct OptIrScratch {
     def_stamp: Vec<(u32, u32)>,
     checked_stamp: Vec<(u32, u64)>,
+    unchecked_mem_blocks: Vec<u32>,
     out_buf: Vec<Inst>,
     uses: Vec<u32>,
     keep: Vec<bool>,
@@ -41,10 +42,17 @@ pub fn optimize_ir_with_budget_and_scratch(
     }
     scratch.def_stamp.resize(n_vals, (0, 0));
     let def_stamp = &mut scratch.def_stamp;
+    scratch.uses.clear();
+    if scratch.uses.capacity() > 16_384 && n_vals <= 4096 {
+        scratch.uses.shrink_to(4096);
+    }
+    scratch.uses.resize(n_vals, 0u32);
+    let uses = &mut scratch.uses;
+    scratch.unchecked_mem_blocks.clear();
+    let unchecked_mem_blocks = &mut scratch.unchecked_mem_blocks;
     let mut cur_epoch: u32 = 0;
 
     let mut dropped_preds: Vec<BlockId> = Vec::new();
-    let mut any_mem_op = false;
     for (bi, bb) in ir.blocks.iter_mut().enumerate() {
         if let Some(bg) = budget
             && (bi & 255) == 0
@@ -56,7 +64,8 @@ pub fn optimize_ir_with_budget_and_scratch(
             def_stamp.fill((0, 0));
             cur_epoch = 1;
         }
-        // Pass 1a: Fuse `Cmp` + optional `I32Eqz` + `Select` -> `Op::CmpSelect`.
+        let mut blk_has_unchecked_mem = false;
+        // Pass 1a: Fuse `Cmp` + optional `I32Eqz` + `Select` -> `Op::CmpSelect` and count final uses.
         for idx in 0..bb.insts.len() {
             let op = bb.insts[idx].op;
             if op.is_gc_safepoint() {
@@ -68,8 +77,8 @@ pub fn optimize_ir_with_budget_and_scratch(
             }
             match op {
                 Op::Call { .. } | Op::CallIndirect { .. } => {}
-                Op::BoundsCheck { .. } | Op::Load { .. } | Op::Store { .. } => {
-                    any_mem_op = true;
+                Op::Load { checked: false, .. } | Op::Store { checked: false, .. } => {
+                    blk_has_unchecked_mem = true;
                 }
                 Op::Select {
                     mut cond,
@@ -96,6 +105,7 @@ pub fn optimize_ir_with_budget_and_scratch(
                                 | Op::I32Eqz(_)
                                 | Op::I64Eqz(_)
                         );
+                    let mut simplified = false;
                     if cond_is_bool {
                         let (ept, idxt) = def_stamp[tv.0 as usize];
                         let (epf, idxf) = def_stamp[fv.0 as usize];
@@ -103,24 +113,18 @@ pub fn optimize_ir_with_budget_and_scratch(
                             match (bb.insts[idxt as usize].op, bb.insts[idxf as usize].op) {
                                 (Op::ConstI64(1), Op::ConstI64(0)) => {
                                     bb.insts[idx].op = Op::I64ExtendI32U(cond);
-                                    if let Some(r) = bb.insts[idx].res {
-                                        def_stamp[r.0 as usize] = (cur_epoch, idx as u32);
-                                    }
-                                    continue;
+                                    simplified = true;
                                 }
                                 (Op::ConstI32(1), Op::ConstI32(0)) => {
                                     bb.insts[idx].op = Op::Copy(cond);
-                                    if let Some(r) = bb.insts[idx].res {
-                                        def_stamp[r.0 as usize] = (cur_epoch, idx as u32);
-                                    }
-                                    continue;
+                                    simplified = true;
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    let fused_sel = if ep1 == cur_epoch {
-                        match bb.insts[idx1 as usize].op {
+                    if !simplified && ep1 == cur_epoch {
+                        let fused_sel = match bb.insts[idx1 as usize].op {
                             Op::I32Cmp(op, a, b) => Some(Op::CmpSelect {
                                 kind: CmpBranchKind::I32(op),
                                 a,
@@ -164,12 +168,10 @@ pub fn optimize_ir_with_budget_and_scratch(
                                 fv,
                             }),
                             _ => None,
+                        };
+                        if let Some(new_op) = fused_sel {
+                            bb.insts[idx].op = new_op;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(new_op) = fused_sel {
-                        bb.insts[idx].op = new_op;
                     }
                 }
                 _ => {}
@@ -177,6 +179,12 @@ pub fn optimize_ir_with_budget_and_scratch(
             if let Some(res) = bb.insts[idx].res {
                 def_stamp[res.0 as usize] = (cur_epoch, idx as u32);
             }
+            bb.insts[idx].op.for_each_use(&ir.val_pool, |v| {
+                uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
+            });
+        }
+        if blk_has_unchecked_mem {
+            unchecked_mem_blocks.push(bi as u32);
         }
         // Pass 1b: Fuse `BranchIf` with defining `Cmp`/`Eqz`/`ConstI32` in the same block (not crossing Call/CallIndirect).
         if let Term::BranchIf {
@@ -375,6 +383,9 @@ pub fn optimize_ir_with_budget_and_scratch(
                 };
             }
         }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+            uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
+        });
     }
     for dropped in dropped_preds {
         if let Some(bb) = ir.blocks.get_mut(dropped.0 as usize) {
@@ -383,10 +394,10 @@ pub fn optimize_ir_with_budget_and_scratch(
     }
 
     // Pass 2: Within-block redundant bounds-check elimination + pure load-run check hoisting.
-    // Uses a dense block-stamped array (O(1) indexing, zero SipHash) and in-place mutation when no
+    // Visits only blocks containing at least one unchecked `Load`/`Store`, using a dense
+    // block-stamped array (O(1) indexing, zero SipHash) and in-place mutation when no
     // hoisted `BoundsCheck` is inserted into the block.
-    let n_vals = ir.val_tys.len();
-    if any_mem_op {
+    if !unchecked_mem_blocks.is_empty() {
         scratch.checked_stamp.clear();
         if scratch.checked_stamp.capacity() > 16_384 && n_vals <= 4096 {
             scratch.checked_stamp.shrink_to(4096);
@@ -394,13 +405,14 @@ pub fn optimize_ir_with_budget_and_scratch(
         scratch.checked_stamp.resize(n_vals, (0, 0));
         let checked_stamp = &mut scratch.checked_stamp;
         let out_buf = &mut scratch.out_buf;
-        for (bi, bb) in ir.blocks.iter_mut().enumerate() {
+        for (step_bi, &bi_u32) in unchecked_mem_blocks.iter().enumerate() {
             if let Some(bg) = budget
-                && (bi & 255) == 0
+                && (step_bi & 255) == 0
             {
                 bg.check_deadline()?;
             }
-            let stamp = (bi as u32) + 1;
+            let bb = &mut ir.blocks[bi_u32 as usize];
+            let stamp = bi_u32 + 1;
             let mut need_rewrite = false;
             let mut i = 0;
             while i < bb.insts.len() {
@@ -504,6 +516,7 @@ pub fn optimize_ir_with_budget_and_scratch(
                                     for_bulk: false,
                                 },
                             });
+                            uses[addr.0 as usize] = uses[addr.0 as usize].saturating_add(1);
                             checked_stamp[addr.0 as usize] = (stamp, max_end);
                             let mut inst = bb.insts[i];
                             if let Op::Load {
@@ -561,33 +574,7 @@ pub fn optimize_ir_with_budget_and_scratch(
         }
     }
 
-    // Pass 3: Dead-code elimination (single reverse use-count pass with saturating u32 counts).
-    scratch.uses.clear();
-    if scratch.uses.capacity() > 16_384 && n_vals <= 4096 {
-        scratch.uses.shrink_to(4096);
-    }
-    scratch.uses.resize(n_vals, 0u32);
-    let uses = &mut scratch.uses;
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        if let Some(bg) = budget
-            && (bi & 255) == 0
-        {
-            bg.check_deadline()?;
-        }
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            if let Some(bg) = budget
-                && (ii & 4095) == 4095
-            {
-                bg.check_deadline()?;
-            }
-            inst.op.for_each_use(&ir.val_pool, |v| {
-                uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
-            });
-        }
-        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-            uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
-        });
-    }
+    // Pass 3: Dead-code elimination (reverse pass over use counts already collected in Pass 1/2).
     let keep = &mut scratch.keep;
     for (bi, bb) in ir.blocks.iter_mut().rev().enumerate() {
         if let Some(bg) = budget

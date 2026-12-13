@@ -540,26 +540,23 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
 enum Mode<'a> {
     Optimizing(Option<&'a WtimeAotSession>),
     Baseline,
-    ShortRun,
     Tiering(&'a mut Option<TieringPlan>),
 }
 
-/// Compile a short-lived module with SSA cleanup and value numbering.
-/// Full validation still runs. This path does not use incremental caches.
+/// Compatibility entry point for short-lived modules. Store modules use
+/// per-function compilation where supported. Other targets use regular SSA.
+#[deprecated(
+    note = "use compile_wasm_to_x64_baseline for Store or compile_wasm_to_x64_so otherwise"
+)]
 pub fn compile_wasm_to_x64_short_run(
     wasm: &[u8],
     opts: &X64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    let (image, _) = compile_with_pending_layout(
-        wasm,
-        opts,
-        &[],
-        &NativeOutlinePlan::default(),
-        None,
-        None,
-        Mode::ShortRun,
-    )?;
-    Ok(image)
+    if opts.target == X64Target::StoreCdylib {
+        compile_wasm_to_x64_baseline(wasm, opts)
+    } else {
+        compile_wasm_to_x64_so(wasm, opts)
+    }
 }
 
 /// Compiles eligible scalar and SIMD functions directly after a local lifetime scan.

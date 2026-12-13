@@ -129,56 +129,12 @@ pub(super) fn run_licm_with_guarded_preheader(
         return Ok(false);
     }
 
-    // Map every Val -> defining block and constant u64 address (for static-bounds load hoisting).
-    let mut def_block = vec![u32::MAX; ir.val_tys.len()];
-    let mut const_i32_vals: HashMap<Val, u64> = fx_map();
-    let mut const_i64_vals: HashMap<Val, u64> = fx_map();
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        for &p in &bb.params {
-            def_block[p.0 as usize] = bi as u32;
-        }
-        for inst in &bb.insts {
-            if let Some(r) = inst.res {
-                def_block[r.0 as usize] = bi as u32;
-                match inst.op {
-                    Op::ConstI32(c) => {
-                        const_i32_vals.insert(r, u64::from(c as u32));
-                    }
-                    Op::ConstI64(c) => {
-                        const_i64_vals.insert(r, c as u64);
-                    }
-                    _ => {}
-                }
-            }
-            match inst.op {
-                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                    for &rv in ir.pool_slice(rets) {
-                        def_block[rv.0 as usize] = bi as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
-    let mem0_min_bytes = module.mem_min_bytes(0);
-    let mut guarded_candidates = Vec::new();
-    let mut loop_written_globals = vec![0u64; effects.global_words];
-    let mut known_nonnull_at_pre = fx_set();
-    let mut fixed_arr_lens: HashMap<Val, u32> = fx_map();
-    let mut arr_len_to_arr: HashMap<Val, Val> = fx_map();
-    let mut arr_min_len_at_pre: HashMap<Val, u64> = fx_map();
-    let mut checked_arr_elem_at_pre: HashSet<(Val, Val)> = fx_set();
-    let mut checked_end_at_pre: HashMap<(u32, Val), u64> = fx_map();
-    for (li, lp) in loops.iter().filter(|lp| lp.header != 0).enumerate() {
-        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
-        if let Some(bg) = budget
-            && (li & 15) == 0
-        {
-            bg.check_deadline()?;
-        }
-        // Find the sole predecessor outside this natural loop.
+    // Pre-filter loops that have a unique dominating `Jump` preheader BEFORE allocating
+    // `def_block` or scanning the entire function.
+    let mut valid_loops: Vec<(&super::cfg::NaturalLoop, u32)> = Vec::new();
+    for lp in loops.iter().filter(|lp| lp.header != 0) {
+        let hdr = lp.header;
+        let body_set = &lp.members;
         let mut outside_preds = dom
             .preds(hdr)
             .iter()
@@ -193,12 +149,70 @@ pub(super) fn run_licm_with_guarded_preheader(
         if !matches!(ir.blocks[pre as usize].term, Term::Jump { target, .. } if target.0 == hdr) {
             continue;
         }
-        // Check that `pre` dominates `hdr` (guaranteed when `outside_preds.len() == 1`!).
         if !dom.dominates(pre, hdr) {
             continue;
         }
+        valid_loops.push((lp, pre));
+    }
+    if valid_loops.is_empty() {
+        return Ok(false);
+    }
 
-        // Compute loop-body effect summary (globals, memory growth, and per-memory writes/aliases).
+    // Map every Val -> defining block once (MSB tags `ConstI32`/`ConstI64` defs for O(1)
+    // constant-address load filtering). Populate `const_i32_vals`/`const_i64_vals` lazily
+    // ONLY if a loop actually needs GC or read-only-load dominator-chain/const-addr analysis.
+    const DEF_CONST_FLAG: u32 = 1u32 << 31;
+    let mut def_block = vec![u32::MAX; ir.val_tys.len()];
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for &p in &bb.params {
+            def_block[p.0 as usize] = bi as u32;
+        }
+        for inst in &bb.insts {
+            if let Some(r) = inst.res {
+                let flag = if matches!(inst.op, Op::ConstI32(_) | Op::ConstI64(_)) {
+                    DEF_CONST_FLAG
+                } else {
+                    0
+                };
+                def_block[r.0 as usize] = (bi as u32) | flag;
+            }
+            match inst.op {
+                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                    for &rv in ir.pool_slice(rets) {
+                        def_block[rv.0 as usize] = bi as u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut const_i32_vals: HashMap<Val, u64> = fx_map();
+    let mut const_i64_vals: HashMap<Val, u64> = fx_map();
+    let mut consts_populated = false;
+    let mut hoisted_pre_const_i32: HashMap<i32, Val> = fx_map();
+    let mut hoisted_pre_const_i64: HashMap<i64, Val> = fx_map();
+
+    let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
+    let mem0_min_bytes = module.mem_min_bytes(0);
+    let mut guarded_candidates = Vec::new();
+    let mut loop_written_globals = vec![0u64; effects.global_words];
+    let mut known_nonnull_at_pre = fx_set();
+    let mut fixed_arr_lens: HashMap<Val, u32> = fx_map();
+    let mut arr_len_to_arr: HashMap<Val, Val> = fx_map();
+    let mut arr_min_len_at_pre: HashMap<Val, u64> = fx_map();
+    let mut checked_arr_elem_at_pre: HashSet<(Val, Val)> = fx_set();
+    let mut checked_end_at_pre: HashMap<(u32, Val), u64> = fx_map();
+    let mut dom_chain: Vec<u32> = Vec::new();
+    for (li, (lp, pre)) in valid_loops.into_iter().enumerate() {
+        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
+        if let Some(bg) = budget
+            && (li & 15) == 0
+        {
+            bg.check_deadline()?;
+        }
+
+        // Compute loop-body effect summary + hoist-candidate presence in one pass so loops
+        // with no invariant load/GC/pure/div candidates skip dominator-chain and fixpoint scans.
         let mut loop_grows_mem = false;
         let mut loop_writes_all_globals = false;
         let mut loop_writes_mem0 = false;
@@ -206,15 +220,61 @@ pub(super) fn run_licm_with_guarded_preheader(
         let mut loop_writes_all_mems = false;
         loop_written_globals.fill(0);
         let mut has_gc_hoist_candidate = false;
-        let mut has_load_hoist_candidate = false;
+        let mut has_mem0_ext_load = false;
+        let mut has_mem0_const_load = false;
+        let mut has_extra_ext_load = false;
+        let mut has_extra_const_load = false;
+        let mut has_global_get_cand = false;
+        let mut has_mem_size_cand = false;
+        let mut has_pure_outside_cand = false;
+        let mut has_divu_remu = false;
+        let uses_gc = ir.uses_gc;
         for &b in body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
                     Op::ArrayLen(_)
                     | Op::StructGet { .. }
                     | Op::RefGetDesc { .. }
-                    | Op::ArrayGet { .. } => has_gc_hoist_candidate = true,
-                    Op::Load { .. } | Op::LoadMem { .. } => has_load_hoist_candidate = true,
+                    | Op::ArrayGet { .. }
+                        if uses_gc =>
+                    {
+                        has_gc_hoist_candidate = true;
+                    }
+                    Op::Load { addr, .. } => {
+                        let raw_db = def_block[addr.0 as usize];
+                        if raw_db != u32::MAX {
+                            let db = raw_db & !DEF_CONST_FLAG;
+                            if !body_set.contains(&db) {
+                                has_mem0_ext_load = true;
+                            } else if (raw_db & DEF_CONST_FLAG) != 0 {
+                                has_mem0_const_load = true;
+                            }
+                        }
+                    }
+                    Op::LoadMem { mem, addr, .. } => {
+                        let raw_db = def_block[addr.0 as usize];
+                        if raw_db != u32::MAX {
+                            let db = raw_db & !DEF_CONST_FLAG;
+                            let ext = !body_set.contains(&db);
+                            let cst = !ext && (raw_db & DEF_CONST_FLAG) != 0;
+                            if mem == 0 {
+                                has_mem0_ext_load |= ext;
+                                has_mem0_const_load |= cst;
+                            } else {
+                                has_extra_ext_load |= ext;
+                                has_extra_const_load |= cst;
+                            }
+                        }
+                    }
+                    Op::GlobalGet(_) => {
+                        has_global_get_cand = true;
+                    }
+                    Op::MemSize => {
+                        has_mem_size_cand = true;
+                    }
+                    Op::I32Bin(IntBinOp::DivU | IntBinOp::RemU, _, _) => {
+                        has_divu_remu = true;
+                    }
                     Op::Store { .. }
                     | Op::StoreScaled { .. }
                     | Op::MemCopy { .. }
@@ -303,7 +363,22 @@ pub(super) fn run_licm_with_guarded_preheader(
                             }
                         }
                     }
-                    _ => {}
+                    ref op => {
+                        if !has_pure_outside_cand && inst.res.is_some() && is_pure_licm_op(op) {
+                            let mut all_out = true;
+                            op.for_each_use(&ir.val_pool, |u| {
+                                let raw_db = def_block[u.0 as usize];
+                                if raw_db == u32::MAX
+                                    || body_set.contains(&(raw_db & !DEF_CONST_FLAG))
+                                {
+                                    all_out = false;
+                                }
+                            });
+                            if all_out {
+                                has_pure_outside_cand = true;
+                            }
+                        }
+                    }
                 }
             }
             match ir.blocks[b as usize].term {
@@ -337,19 +412,53 @@ pub(super) fn run_licm_with_guarded_preheader(
             }
         }
 
-        // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen`,
-        // `RefGetDesc`, and immutable `StructGet` out of GC loops without ever introducing a
-        // null trap on a 0-trip loop) and `(mem, addr) -> max_checked_end` proofs dominating
-        // `pre` (for hoisting provably read-only `Load`/`LoadMem` without ever introducing a
-        // new OOB trap on a zero-trip or unreached path).
-        known_nonnull_at_pre.clear();
-        fixed_arr_lens.clear();
-        arr_len_to_arr.clear();
-        arr_min_len_at_pre.clear();
-        checked_arr_elem_at_pre.clear();
+        let hdr_has_params = !ir.blocks[hdr as usize].params.is_empty();
+        let collect_nonnull = uses_gc && has_gc_hoist_candidate;
+        let mem0_ro = hdr_has_params && !loop_writes_mem0 && !loop_writes_all_mems;
+        let extra_ro = !module.extra_memories.is_empty()
+            && (!loop_writes_all_mems || module.extra_memories.iter().any(|em| em.host_ro));
+        let has_ext_load_cand = (has_mem0_ext_load && mem0_ro) || (has_extra_ext_load && extra_ro);
+        let has_const_load_cand =
+            (has_mem0_const_load && mem0_ro) || (has_extra_const_load && extra_ro);
+        let has_load_hoist_candidate = has_ext_load_cand || has_const_load_cand;
+        let any_hoist_cand = has_pure_outside_cand
+            || (has_global_get_cand && !loop_writes_all_globals)
+            || (has_mem_size_cand && !loop_grows_mem)
+            || has_load_hoist_candidate
+            || collect_nonnull;
+        if !any_hoist_cand {
+            if allow_guarded_preheader && has_divu_remu {
+                guarded_candidates.push((hdr, pre, body, body_set));
+            }
+            continue;
+        }
+        if collect_nonnull {
+            known_nonnull_at_pre.clear();
+            fixed_arr_lens.clear();
+            arr_len_to_arr.clear();
+            arr_min_len_at_pre.clear();
+            checked_arr_elem_at_pre.clear();
+        }
         checked_end_at_pre.clear();
-        let collect_nonnull = ir.uses_gc && has_gc_hoist_candidate;
-        if collect_nonnull || has_load_hoist_candidate {
+        if (collect_nonnull || has_load_hoist_candidate) && !consts_populated {
+            consts_populated = true;
+            for bb in &ir.blocks {
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        match inst.op {
+                            Op::ConstI32(c) => {
+                                const_i32_vals.insert(r, u64::from(c as u32));
+                            }
+                            Op::ConstI64(c) => {
+                                const_i64_vals.insert(r, c as u64);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if collect_nonnull || has_ext_load_cand {
             if collect_nonnull && let Some(fty) = module.func_type(ir.func_index) {
                 for (&pv, &vt) in ir.params.iter().zip(fty.params.iter()) {
                     if matches!(vt, wtime_types::ValType::Ref(rt) if !rt.nullable) {
@@ -357,7 +466,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                     }
                 }
             }
-            let mut dom_chain = Vec::new();
+            dom_chain.clear();
             let mut cur = pre;
             loop {
                 dom_chain.push(cur);
@@ -649,7 +758,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                             _ => {}
                         }
                     }
-                    if has_load_hoist_candidate {
+                    if has_ext_load_cand {
                         let mut record_bound = |mem: u32, addr: Val, end_off: u64| {
                             checked_end_at_pre
                                 .entry((mem, addr))
@@ -747,9 +856,12 @@ pub(super) fn run_licm_with_guarded_preheader(
         } else {
             LICM_MAX_HOIST_PER_LOOP
         };
-        let hdr_has_params = !ir.blocks[hdr as usize].params.is_empty();
-        let mut hoisted_pre_const_i32: HashMap<i32, Val> = fx_map();
-        let mut hoisted_pre_const_i64: HashMap<i64, Val> = fx_map();
+        if !hoisted_pre_const_i32.is_empty() {
+            hoisted_pre_const_i32.clear();
+        }
+        if !hoisted_pre_const_i64.is_empty() {
+            hoisted_pre_const_i64.clear();
+        }
         let mut hoisted_count = 0usize;
         let mut progress = true;
         while progress && hoisted_count < max_hoist {
@@ -846,9 +958,14 @@ pub(super) fn run_licm_with_guarded_preheader(
                     if can_hoist && let Some(res) = inst.res {
                         let mut all_outside = true;
                         inst.op.for_each_use(&ir.val_pool, |u| {
-                            let db = def_block[u.0 as usize];
-                            if db == u32::MAX || body_set.contains(&db) || !dom.dominates(db, pre) {
+                            let raw_db = def_block[u.0 as usize];
+                            if raw_db == u32::MAX {
                                 all_outside = false;
+                            } else {
+                                let db = raw_db & !DEF_CONST_FLAG;
+                                if body_set.contains(&db) || !dom.dominates(db, pre) {
+                                    all_outside = false;
+                                }
                             }
                         });
                         if all_outside {
@@ -885,7 +1002,8 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 }
                             }
                             ir.blocks[pre as usize].insts.push(removed);
-                            def_block[res.0 as usize] = pre;
+                            def_block[res.0 as usize] =
+                                pre | (def_block[res.0 as usize] & DEF_CONST_FLAG);
                             hoisted_count += 1;
                             progress = true;
                             continue;
@@ -905,7 +1023,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                                     let imm = c as u32 as i32;
                                     *hoisted_pre_const_i32.entry(imm).or_insert_with(|| {
                                         let cv = ir.push_val(Ty::I32);
-                                        def_block.push(pre);
+                                        def_block.push(pre | DEF_CONST_FLAG);
                                         ir.blocks[pre as usize].insts.push(Inst {
                                             res: Some(cv),
                                             op: Op::ConstI32(imm),
@@ -917,7 +1035,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                                     let imm = c as i64;
                                     *hoisted_pre_const_i64.entry(imm).or_insert_with(|| {
                                         let cv = ir.push_val(Ty::I64);
-                                        def_block.push(pre);
+                                        def_block.push(pre | DEF_CONST_FLAG);
                                         ir.blocks[pre as usize].insts.push(Inst {
                                             res: Some(cv),
                                             op: Op::ConstI64(imm),
@@ -948,8 +1066,9 @@ pub(super) fn run_licm_with_guarded_preheader(
                         if let Op::ArrayGet { ty, arr, idx, .. } = inst.op
                             && ir.val_tys.len() < MAX_IR_VALS_PER_FN
                         {
-                            let arr_db = def_block[arr.0 as usize];
-                            if arr_db != u32::MAX
+                            let raw_arr_db = def_block[arr.0 as usize];
+                            let arr_db = raw_arr_db & !DEF_CONST_FLAG;
+                            if raw_arr_db != u32::MAX
                                 && !body_set.contains(&arr_db)
                                 && dom.dominates(arr_db, pre)
                                 && let Some(&c) = const_i32_vals.get(&idx)
@@ -958,7 +1077,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 let new_idx =
                                     *hoisted_pre_const_i32.entry(imm).or_insert_with(|| {
                                         let cv = ir.push_val(Ty::I32);
-                                        def_block.push(pre);
+                                        def_block.push(pre | DEF_CONST_FLAG);
                                         ir.blocks[pre as usize].insts.push(Inst {
                                             res: Some(cv),
                                             op: Op::ConstI32(imm),
@@ -995,7 +1114,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                 }
             }
         }
-        if allow_guarded_preheader {
+        if allow_guarded_preheader && has_divu_remu {
             guarded_candidates.push((hdr, pre, body, body_set));
         }
         for (&imm, &cv) in &hoisted_pre_const_i32 {
@@ -1071,8 +1190,9 @@ pub(super) fn run_licm_with_guarded_preheader(
             CmpOp::GtU => a, // `a >u b` => `a >= 1`
             _ => continue,
         };
-        let nz_db = def_block[nz_val.0 as usize];
-        if nz_db == u32::MAX || body_set.contains(&nz_db) || !dom.dominates(nz_db, pre) {
+        let raw_nz_db = def_block[nz_val.0 as usize];
+        let nz_db = raw_nz_db & !DEF_CONST_FLAG;
+        if raw_nz_db == u32::MAX || body_set.contains(&nz_db) || !dom.dominates(nz_db, pre) {
             continue;
         }
         // Check that `a`, `b`, and every arg in `exit_args` can be mapped cleanly at `pre`
@@ -1086,8 +1206,9 @@ pub(super) fn run_licm_with_guarded_preheader(
             if let Some(pos) = hdr_params.iter().position(|&p| p == v) {
                 return Some(entry_slice[pos]);
             }
-            let db = def_block[v.0 as usize];
-            if db != u32::MAX && !body_set.contains(&db) && dom.dominates(db, pre) {
+            let raw_db = def_block[v.0 as usize];
+            let db = raw_db & !DEF_CONST_FLAG;
+            if raw_db != u32::MAX && !body_set.contains(&db) && dom.dominates(db, pre) {
                 Some(v)
             } else {
                 None
@@ -1136,10 +1257,12 @@ pub(super) fn run_licm_with_guarded_preheader(
                     && div == nz_val
                     && inst.res.is_some()
                 {
-                    let ndb = def_block[num.0 as usize];
-                    if ndb != u32::MAX && !body_set.contains(&ndb) && dom.dominates(ndb, pre) {
+                    let raw_ndb = def_block[num.0 as usize];
+                    let ndb = raw_ndb & !DEF_CONST_FLAG;
+                    if raw_ndb != u32::MAX && !body_set.contains(&ndb) && dom.dominates(ndb, pre) {
                         to_hoist.push((bb_id, ii));
-                    } else if ndb != u32::MAX
+                    } else if raw_ndb != u32::MAX
+                        && (raw_ndb & DEF_CONST_FLAG) != 0
                         && body_set.contains(&ndb)
                         && let Some(num_ii) = ir.blocks[ndb as usize].insts.iter().position(|ins| {
                             ins.res == Some(num) && matches!(ins.op, Op::ConstI32(_))
@@ -1192,8 +1315,9 @@ pub(super) fn run_licm_with_guarded_preheader(
                 if !*outside_ok {
                     return;
                 }
-                let db = def_block[v.0 as usize];
-                if db != u32::MAX && body_set.contains(&db) {
+                let raw_db = def_block[v.0 as usize];
+                let db = raw_db & !DEF_CONST_FLAG;
+                if raw_db != u32::MAX && body_set.contains(&db) {
                     if !exit_sole_hdr_pred
                         || !dom.dominates(exit_bb.0, b_idx as u32)
                         || !hdr_params.contains(&v)
@@ -2117,13 +2241,9 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         return false;
     }
 
-    // Mark blocks belonging to any natural loop (prioritizing inner loops).
+    // Mark blocks belonging to any natural loop without building `NaturalLoop` bodies.
     let mut in_any_loop = vec![false; n_blocks];
-    for lp in dom.natural_loops() {
-        for &b in &lp.body {
-            in_any_loop[b as usize] = true;
-        }
-    }
+    dom.mark_loop_blocks(&mut in_any_loop);
 
     #[inline]
     fn is_sched_load(op: Op) -> bool {
@@ -2250,6 +2370,10 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
     let pool = &ir.val_pool;
     let br_tables = &ir.br_tables;
     let mut changed = false;
+    let mut def_stamp: Vec<u32> = Vec::new();
+    let mut def_slot: Vec<u8> = Vec::new();
+    let mut cur_stamp = 0u32;
+    let mut pending_loads: Vec<usize> = Vec::new();
 
     for (bi, bb) in ir.blocks.iter_mut().enumerate() {
         if !in_any_loop[bi] {
@@ -2281,13 +2405,22 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         if n_loads == 0 || n_compute < 2 {
             continue;
         }
+        if def_stamp.is_empty() {
+            let n_vals = ir.val_tys.len();
+            def_stamp.resize(n_vals, 0);
+            def_slot.resize(n_vals, 0);
+        }
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            def_stamp.fill(0);
+            cur_stamp = 1;
+        }
 
         // Build exact intra-block dependency DAG (`n <= 128`).
         let mut preds_mask = [0u128; 128];
         let mut succs_mask = [0u128; 128];
         let mut raw_preds_mask = [0u128; 128];
         let mut in_deg = [0u8; 128];
-        let mut def_in_block: HashMap<Val, usize> = fx_map_cap(n);
         let mut has_def = [false; 128];
         let mut lat = [1u16; 128];
         let mut is_load = [false; 128];
@@ -2306,7 +2439,7 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         };
 
         let mut last_barrier: Option<usize> = None;
-        let mut pending_loads: Vec<usize> = Vec::with_capacity(n_loads);
+        pending_loads.clear();
 
         for (i, inst) in bb.insts.iter().enumerate() {
             lat[i] = op_latency(inst.op);
@@ -2315,12 +2448,15 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
 
             // 1. Exact RAW value dependencies (including multi-result `Call`/`CallIndirect` `rets`).
             inst.op.for_each_use(pool, |u| {
-                if let Some(&j) = def_in_block.get(&u) {
-                    add_edge(j, i, true);
+                let ui = u.0 as usize;
+                if def_stamp[ui] == cur_stamp {
+                    add_edge(def_slot[ui] as usize, i, true);
                 }
             });
             if let Some(r) = inst.res {
-                def_in_block.insert(r, i);
+                let ri = r.0 as usize;
+                def_stamp[ri] = cur_stamp;
+                def_slot[ri] = i as u8;
                 has_def[i] = true;
             }
             match inst.op {
@@ -2330,7 +2466,9 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
                     if s < e {
                         has_def[i] = true;
                         for &rv in &pool[s..e] {
-                            def_in_block.insert(rv, i);
+                            let ri = rv.0 as usize;
+                            def_stamp[ri] = cur_stamp;
+                            def_slot[ri] = i as u8;
                         }
                     }
                 }
@@ -2385,8 +2523,9 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         // intra-block peak live value pressure accurately).
         let mut term_uses_mask = 0u128;
         bb.term.for_each_use(pool, br_tables, |u| {
-            if let Some(&j) = def_in_block.get(&u) {
-                term_uses_mask |= 1u128 << j;
+            let ui = u.0 as usize;
+            if def_stamp[ui] == cur_stamp {
+                term_uses_mask |= 1u128 << (def_slot[ui] as usize);
             }
         });
         let mut raw_use_count = [0u8; 128];
@@ -2682,6 +2821,42 @@ pub(super) fn split_live_ranges_for_regalloc(
     if gp_clob_blocks.is_empty() {
         return Ok(false);
     }
+
+    // Build an O(N) Euler tour `(tin, tout)` over the dominator tree and sort call blocks by
+    // `tin` so querying calls strictly dominated by `db` takes O(log C) instead of O(C) and
+    // skips backward reachability BFS whenever `db` dominates no call or already hits an obvious
+    // dominating/outside call!
+    let mut dom_tin = vec![u32::MAX; n_blocks];
+    let mut dom_tout = vec![0u32; n_blocks];
+    {
+        let mut dfs: Vec<(u32, usize)> = Vec::with_capacity(n_blocks.min(256));
+        dom_tin[0] = 0;
+        let mut timer = 1u32;
+        dfs.push((0, 0));
+        while let Some((u, idx)) = dfs.last_mut() {
+            let children = dom.dom_children(*u);
+            if *idx < children.len() {
+                let ch = children[*idx];
+                *idx += 1;
+                dom_tin[ch as usize] = timer;
+                timer += 1;
+                dfs.push((ch, 0));
+            } else {
+                dom_tout[*u as usize] = timer;
+                dfs.pop();
+            }
+        }
+    }
+    let mut full_calls_by_tin: Vec<(u32, u32)> = full_call_blocks
+        .iter()
+        .map(|&c| (dom_tin[c as usize], c))
+        .collect();
+    crate::x64::sort::sort_u32_pairs(&mut full_calls_by_tin);
+    let mut gp_clobs_by_tin: Vec<(u32, u32)> = gp_clob_blocks
+        .iter()
+        .map(|&c| (dom_tin[c as usize], c))
+        .collect();
+    crate::x64::sort::sort_u32_pairs(&mut gp_clobs_by_tin);
 
     // 2. Record defining block, slot, and const-ness for each SSA value.
     let n_init_vals = ir.val_tys.len();
@@ -3035,21 +3210,41 @@ pub(super) fn split_live_ranges_for_regalloc(
         }
 
         // Only walk predecessors when a split decision actually depends
-        // on a clobber outside the loop. Reuse that walk for all candidates
-        // and query the function's clobber lists without copying them.
+        // on a clobber outside the loop. Use the dominator Euler tour to restrict
+        // the check to calls strictly dominated by `db` and avoid running the BFS
+        // whenever `db` dominates no calls or an outside/dominating call already decides it.
+        let ph_tin = dom_tin[ph as usize];
         let mut crosses_clobber = |db: u32, slot: usize, full_only: bool, used_outside: bool| {
-            let (last, calls) = if full_only {
-                (last_full_call_slot[db as usize], &full_call_blocks)
+            let (last, calls_by_tin) = if full_only {
+                (last_full_call_slot[db as usize], &full_calls_by_tin)
             } else {
-                (last_gp_clob_slot[db as usize], &gp_clob_blocks)
+                (last_gp_clob_slot[db as usize], &gp_clobs_by_tin)
             };
             if last > slot {
                 return true;
             }
-            if calls.is_empty() {
+            if calls_by_tin.is_empty() {
                 return false;
             }
+            let db_tin = dom_tin[db as usize];
+            let db_tout = dom_tout[db as usize];
+            let lo = calls_by_tin.partition_point(|&(t, _)| t <= db_tin);
+            if lo == calls_by_tin.len() || calls_by_tin[lo].0 >= db_tout {
+                return false;
+            }
+            let hi = lo + calls_by_tin[lo..].partition_point(|&(t, _)| t < db_tout);
+            let slice = &calls_by_tin[lo..hi];
             if reach_list.is_empty() {
+                // Fast O(slice) check before paying for a backward reachability BFS from `ph`:
+                // any call `c` dominated by `db` that either dominates `ph` or lies outside
+                // `in_body` (when `used_outside`) immediately answers `true`.
+                for &(ct, c) in slice {
+                    if (ct <= ph_tin && ph_tin < dom_tout[c as usize])
+                        || (used_outside && !in_body[c as usize])
+                    {
+                        return true;
+                    }
+                }
                 reaches_ph[ph as usize] = true;
                 reach_list.push(ph);
                 let mut next = 0;
@@ -3064,11 +3259,9 @@ pub(super) fn split_live_ranges_for_regalloc(
                     }
                 }
             }
-            calls.iter().any(|&c| {
-                c != db
-                    && (reaches_ph[c as usize] || (used_outside && !in_body[c as usize]))
-                    && dom.dominates(db, c)
-            })
+            slice
+                .iter()
+                .any(|&(_, c)| reaches_ph[c as usize] || (used_outside && !in_body[c as usize]))
         };
 
         // ---- Case 3: Call-bearing / helper-bearing loop with a call-free hot cycle ----
@@ -3674,24 +3867,64 @@ pub(super) fn split_live_ranges_for_regalloc(
 /// is a provably non-wrapping `base << {1,2,3}` (or `base * {2,4,8}`) into `Op::LoadScaled` /
 /// `Op::StoreScaled`, eliminating explicit index shifts (`[r14 + idx*scale + disp]` on x64 and
 /// shifted/scaled base-index addressing on AArch64).
+#[derive(Clone, Copy)]
+enum ScaledAddrDef {
+    None,
+    Scale(Val, u8),
+    LoadSmallU,
+    Mask(u32),
+}
+
 pub(super) fn fold_scaled_mem_addrs(ir: &mut IrFunc, non_wrap_scaled: &HashSet<Val>) -> bool {
-    let has_checked = ir.blocks.iter().any(|bb| {
-        bb.insts.iter().any(|ins| {
-            matches!(
-                ins.op,
-                Op::Load { checked: true, .. } | Op::Store { checked: true, .. }
-            )
-        })
-    });
-    if !has_checked {
+    let mut has_checked = false;
+    let mut has_scale = !non_wrap_scaled.is_empty();
+    for bb in &ir.blocks {
+        for ins in &bb.insts {
+            match ins.op {
+                Op::Load { checked: true, .. } | Op::Store { checked: true, .. } => {
+                    has_checked = true;
+                }
+                Op::I32BinImm(IntBinOp::Shl, _, imm) if (1..=3).contains(&((imm as u32) & 31)) => {
+                    has_scale = true;
+                }
+                Op::I32BinImm(IntBinOp::Mul, _, 2 | 4 | 8) => {
+                    has_scale = true;
+                }
+                _ => {}
+            }
+        }
+        if has_checked && has_scale {
+            break;
+        }
+    }
+    if !has_checked || !has_scale {
         return false;
     }
     let n_vals = ir.val_tys.len();
-    let mut def_op: Vec<Option<Op>> = vec![None; n_vals];
+    let mut def_info: Vec<ScaledAddrDef> = vec![ScaledAddrDef::None; n_vals];
     for bb in &ir.blocks {
         for inst in &bb.insts {
             if let Some(r) = inst.res {
-                def_op[r.0 as usize] = Some(inst.op);
+                let d = match inst.op {
+                    Op::I32BinImm(IntBinOp::Shl, b, imm) => {
+                        let s = (imm as u32) & 31;
+                        if (1..=3).contains(&s) {
+                            ScaledAddrDef::Scale(b, s as u8)
+                        } else {
+                            continue;
+                        }
+                    }
+                    Op::I32BinImm(IntBinOp::Mul, b, imm @ (2 | 4 | 8)) => {
+                        ScaledAddrDef::Scale(b, (imm as u32).trailing_zeros() as u8)
+                    }
+                    Op::Load {
+                        kind: LoadKind::I32Load8U | LoadKind::I32Load16U,
+                        ..
+                    } => ScaledAddrDef::LoadSmallU,
+                    Op::I32BinImm(IntBinOp::And, _, mask) => ScaledAddrDef::Mask(mask as u32),
+                    _ => continue,
+                };
+                def_info[r.0 as usize] = d;
             }
         }
     }
@@ -3706,7 +3939,7 @@ pub(super) fn fold_scaled_mem_addrs(ir: &mut IrFunc, non_wrap_scaled: &HashSet<V
                     checked: true,
                 } if offset <= i32::MAX as u64 => {
                     if let Some((base, scale)) =
-                        match_non_wrap_scaled_addr(addr, &def_op, non_wrap_scaled)
+                        match_non_wrap_scaled_addr(addr, &def_info, non_wrap_scaled)
                     {
                         inst.op = Op::LoadScaled {
                             kind,
@@ -3725,7 +3958,7 @@ pub(super) fn fold_scaled_mem_addrs(ir: &mut IrFunc, non_wrap_scaled: &HashSet<V
                     checked: true,
                 } if offset <= i32::MAX as u64 => {
                     if let Some((base, scale)) =
-                        match_non_wrap_scaled_addr(addr, &def_op, non_wrap_scaled)
+                        match_non_wrap_scaled_addr(addr, &def_info, non_wrap_scaled)
                     {
                         inst.op = Op::StoreScaled {
                             kind,
@@ -3746,32 +3979,16 @@ pub(super) fn fold_scaled_mem_addrs(ir: &mut IrFunc, non_wrap_scaled: &HashSet<V
 
 fn match_non_wrap_scaled_addr(
     addr: Val,
-    def_op: &[Option<Op>],
+    def_info: &[ScaledAddrDef],
     non_wrap_scaled: &HashSet<Val>,
 ) -> Option<(Val, u8)> {
-    let (base, sh) = match def_op[addr.0 as usize]? {
-        Op::I32BinImm(IntBinOp::Shl, b, imm) => {
-            let s = (imm as u32) & 31;
-            if (1..=3).contains(&s) {
-                (b, s)
-            } else {
-                return None;
-            }
-        }
-        Op::I32BinImm(IntBinOp::Mul, b, imm) if matches!(imm, 2 | 4 | 8) => {
-            (b, (imm as u32).trailing_zeros())
-        }
-        _ => return None,
+    let ScaledAddrDef::Scale(base, sh) = def_info[addr.0 as usize] else {
+        return None;
     };
     let safe = non_wrap_scaled.contains(&addr)
-        || match def_op[base.0 as usize] {
-            Some(Op::Load {
-                kind: LoadKind::I32Load8U | LoadKind::I32Load16U,
-                ..
-            }) => true,
-            Some(Op::I32BinImm(IntBinOp::And, _, mask)) => {
-                u64::from(mask as u32) < (1u64 << (32 - sh))
-            }
+        || match def_info[base.0 as usize] {
+            ScaledAddrDef::LoadSmallU => true,
+            ScaledAddrDef::Mask(mask) => u64::from(mask) < (1u64 << (32 - u32::from(sh))),
             _ => false,
         };
     safe.then_some((base, 1u8 << sh))

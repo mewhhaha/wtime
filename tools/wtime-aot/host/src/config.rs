@@ -20,16 +20,18 @@ pub enum Collector {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OptLevel {
+    /// Disable optimization.
     None,
+    /// Default. Use per-function optimization for eligible uncached x64 Store
+    /// modules and whole-module optimization for other configurations.
     Speed,
+    /// Optimize for execution speed and code size.
     SpeedAndSize,
-    /// Reduce x64 compilation work for short-lived modules. Retain normal
-    /// optimization for cached builds, profiles and custom layouts.
+    /// Compatibility spelling for [`Self::Speed`].
+    #[deprecated(note = "use OptLevel::Speed, the default")]
     ShortRun,
-    /// Reduce compilation work for eligible uncached x64 Store modules.
-    /// Optimize selected loops and small helpers within a bounded
-    /// search. Other functions may run more slowly. Unsupported configurations
-    /// retain normal optimization.
+    /// Compatibility spelling for [`Self::Speed`].
+    #[deprecated(note = "use OptLevel::Speed, the default")]
     FastCompile,
 }
 
@@ -655,16 +657,21 @@ impl Config {
         Ok(self)
     }
 
-    /// Sets the native AOT optimization level (`OptLevel::None`, `OptLevel::Speed`,
-    /// `OptLevel::SpeedAndSize`, `OptLevel::ShortRun`, or `OptLevel::FastCompile`). Native alias for [`Self::cranelift_opt_level`].
+    /// Sets the native AOT optimization level. Defaults to [`OptLevel::Speed`].
     pub fn opt_level(&mut self, level: OptLevel) -> &mut Self {
+        // Normalize before the engine reports the level or hashes it for caches.
+        #[allow(deprecated)]
+        let level = match level {
+            OptLevel::ShortRun | OptLevel::FastCompile => OptLevel::Speed,
+            other => other,
+        };
         self.opt_level = level;
         self
     }
 
+    /// Alias for [`Self::opt_level`].
     pub fn cranelift_opt_level(&mut self, level: OptLevel) -> &mut Self {
-        self.opt_level = level;
-        self
+        self.opt_level(level)
     }
 
     /// Enables opt-in Spectre v1 hardening (explicit bounds-index clamping and hardware

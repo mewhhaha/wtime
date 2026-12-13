@@ -15,27 +15,40 @@ use crate::x64::module::{
     X64FunctionLimits, X64Module,
 };
 use crate::x64::{TRAP_INDIRECT_CALL, TRAP_UNREACHABLE};
-use std::collections::HashMap;
 use wtime_types::{HeapType, ValType};
 use wtime_validate::{DecodedModule, Immediate, Instruction};
 
-/// Pre-scanned per-frame modified live locals so structured Wasm lowers cleanly in one pass.
+/// Pre-scanned per-frame modified live locals stored in a single flat CSR pool so structured
+/// Wasm lowers cleanly in one pass without per-frame heap allocations.
 struct FrameScan {
-    /// Dense map `pc -> index in `frame_locals`` (`u32::MAX` if no carried locals at `pc`).
+    /// Dense map `pc -> index in `frame_ranges`` (`u32::MAX` if no frame at `pc`).
     pc_to_slot: Vec<u32>,
-    frame_locals: Vec<Vec<u32>>,
+    /// Flat contiguous deduplicated live modified locals across all frames.
+    locals_pool: Vec<u32>,
+    /// Per-frame `(start, end)` index range into `locals_pool`.
+    frame_ranges: Vec<(u32, u32)>,
 }
 
 impl FrameScan {
     #[inline]
-    fn take_locals(&mut self, pc: usize) -> Vec<u32> {
+    fn frame_count(&self) -> usize {
+        self.frame_ranges.len()
+    }
+
+    #[inline]
+    fn carried_range(&self, pc: usize) -> (u32, u32) {
         if let Some(&slot) = self.pc_to_slot.get(pc)
             && slot != u32::MAX
         {
-            std::mem::take(&mut self.frame_locals[slot as usize])
+            self.frame_ranges[slot as usize]
         } else {
-            Vec::new()
+            (0, 0)
         }
+    }
+
+    #[inline]
+    fn carried_slice(&self, range: (u32, u32)) -> &[u32] {
+        &self.locals_pool[range.0 as usize..range.1 as usize]
     }
 }
 
@@ -44,53 +57,53 @@ fn scan_frame_locals(
     n_locals: usize,
     budget: Option<&CompileBudget>,
 ) -> Res<FrameScan> {
-    // Fast check: count structured control frames (`block`/`loop`/`if`/`try_table`); skip all allocations if none!
-    let mut n_frames = 0usize;
-    for insn in code {
-        if matches!(insn.opcode, 0x02..=0x04 | 0x1f) {
-            n_frames += 1;
+    // Pass 1: assign dense `frame_id` (0..n_frames) and matching `end_pc` for every
+    // `block`/`loop`/`if`/`try_table`. Allocate `pc_to_slot` lazily on the first frame so
+    // straight-line functions perform zero heap allocations in one pass.
+    let mut pc_to_slot: Vec<u32> = Vec::new();
+    let mut frame_open_pc: Vec<usize> = Vec::new();
+    let mut frame_end_pc: Vec<usize> = Vec::new();
+    let mut stk: Vec<u32> = Vec::new();
+    for (pc, insn) in code.iter().enumerate() {
+        if let Some(bg) = budget
+            && (pc & 4095) == 4095
+        {
+            bg.check_deadline()?;
+        }
+        match insn.opcode {
+            0x02..=0x04 | 0x1f => {
+                if pc_to_slot.is_empty() {
+                    pc_to_slot.resize(code.len(), u32::MAX);
+                }
+                let fid = frame_open_pc.len() as u32;
+                pc_to_slot[pc] = fid;
+                frame_open_pc.push(pc);
+                frame_end_pc.push(0);
+                stk.push(fid);
+            }
+            0x0b => {
+                if let Some(fid) = stk.pop() {
+                    frame_end_pc[fid as usize] = pc;
+                }
+            }
+            _ => {}
         }
     }
+    let n_frames = frame_open_pc.len();
     if n_frames == 0 {
         return Ok(FrameScan {
             pc_to_slot: Vec::new(),
-            frame_locals: Vec::new(),
+            locals_pool: Vec::new(),
+            frame_ranges: Vec::new(),
         });
-    }
-
-    // Pass 1: assign dense `frame_id` (0..n_frames) and matching `end_pc` for every `block`/`loop`/`if`/`try_table`.
-    let mut pc_to_slot = vec![u32::MAX; code.len()];
-    let mut frame_open_pc = Vec::with_capacity(n_frames);
-    let mut frame_end_pc = vec![0usize; n_frames];
-    {
-        let mut stk: Vec<u32> = Vec::new();
-        for (pc, insn) in code.iter().enumerate() {
-            if let Some(bg) = budget
-                && (pc & 4095) == 4095
-            {
-                bg.check_deadline()?;
-            }
-            match insn.opcode {
-                0x02..=0x04 | 0x1f => {
-                    let fid = frame_open_pc.len() as u32;
-                    pc_to_slot[pc] = fid;
-                    frame_open_pc.push(pc);
-                    stk.push(fid);
-                }
-                0x0b => {
-                    if let Some(fid) = stk.pop() {
-                        frame_end_pc[fid as usize] = pc;
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 
     let mut open_frames: Vec<(u32, bool)> = Vec::new(); // (frame_id, is_loop)
     let mut open_loops: Vec<u32> = Vec::new();
-    let mut frame_writes: Vec<Vec<u32>> = vec![Vec::new(); n_frames];
+    let mut write_head: Vec<u32> = vec![u32::MAX; n_frames];
+    let mut write_nodes: Vec<(u32, u32)> = Vec::new();
     let mut last_read = vec![0usize; n_locals];
+    let mut last_write_pc_plus1 = vec![0usize; n_locals];
     let mut total_marks = 0usize;
 
     for (pc, insn) in code.iter().enumerate() {
@@ -134,8 +147,22 @@ fn scan_frame_locals(
                             "x64: nested frame local-write scan ({total_marks}) exceeds cap {MAX_FRAME_SCAN_WRITES}"
                         ));
                     }
-                    for &(fid, _) in &open_frames {
-                        frame_writes[fid as usize].push(x);
+                    let xu = x as usize;
+                    let prev_plus1 = last_write_pc_plus1.get(xu).copied().unwrap_or(0);
+                    // Frames on `open_frames` have strictly increasing `frame_open_pc`. Any frame
+                    // opened before `prev_plus1` was already open at the previous write of `x`
+                    // (strict LIFO nesting), so `x` is already recorded in it and all ancestors.
+                    for &(fid, _) in open_frames.iter().rev() {
+                        if frame_open_pc[fid as usize] < prev_plus1 {
+                            break;
+                        }
+                        let head = &mut write_head[fid as usize];
+                        let node_idx = write_nodes.len() as u32;
+                        write_nodes.push((x, *head));
+                        *head = node_idx;
+                    }
+                    if let Some(slot) = last_write_pc_plus1.get_mut(xu) {
+                        *slot = pc + 1;
                     }
                 }
             }
@@ -143,23 +170,49 @@ fn scan_frame_locals(
         }
     }
 
-    for (fid, locals) in frame_writes.iter_mut().enumerate() {
-        if locals.is_empty() {
+    let mut locals_pool: Vec<u32> = Vec::with_capacity(write_nodes.len().min(4096));
+    let mut frame_ranges: Vec<(u32, u32)> = Vec::with_capacity(n_frames);
+    for fid in 0..n_frames {
+        let mut cur = write_head[fid];
+        if cur == u32::MAX {
+            frame_ranges.push((0, 0));
             continue;
         }
-        crate::x64::sort::sort_u32(locals);
-        locals.dedup();
         let fpc = frame_open_pc[fid];
         let is_loop = code[fpc].opcode == 0x03;
         let epc = frame_end_pc[fid];
-        locals.retain(|&x| {
+        let start = locals_pool.len();
+        while cur != u32::MAX {
+            let (x, next) = write_nodes[cur as usize];
             let lr = last_read[x as usize];
-            if is_loop { lr > fpc } else { lr > epc }
-        });
+            if if is_loop { lr > fpc } else { lr > epc } {
+                locals_pool.push(x);
+            }
+            cur = next;
+        }
+        let end = locals_pool.len();
+        if end > start {
+            if end - start > 1 {
+                let slice = &mut locals_pool[start..end];
+                crate::x64::sort::sort_u32(slice);
+                let mut w = 1usize;
+                for r in 1..slice.len() {
+                    if slice[r] != slice[w - 1] {
+                        slice[w] = slice[r];
+                        w += 1;
+                    }
+                }
+                locals_pool.truncate(start + w);
+            }
+            frame_ranges.push((start as u32, locals_pool.len() as u32));
+        } else {
+            frame_ranges.push((0, 0));
+        }
     }
     Ok(FrameScan {
         pc_to_slot,
-        frame_locals: frame_writes,
+        locals_pool,
+        frame_ranges,
     })
 }
 
@@ -182,11 +235,11 @@ struct BuildFrame {
     kind: FrameKind,
     height: usize,
     params_len: usize,
-    results: Vec<Ty>,
+    results_len: usize,
     /// Target block for `br`: loop header (for Loop) or merge block (for Block/If/TryTable). Unused for Function.
     target_bb: BlockId,
-    /// Locals carried into `target_bb` as trailing block params.
-    carried_locals: Vec<u32>,
+    /// Range into `FrameScan::locals_pool` of locals carried into `target_bb` as trailing params.
+    carried_range: (u32, u32),
     /// For `If`: else block, entry operand values, undo-log mark into `local_undo`, whether `else` was seen.
     else_bb: Option<BlockId>,
     if_entry_params: Vec<Val>,
@@ -197,29 +250,64 @@ struct BuildFrame {
     try_state: Option<Box<TryTableState>>,
 }
 
-fn block_type_tys(module: &X64Module, imm: &Immediate) -> Res<(Vec<Ty>, Vec<Ty>)> {
+enum SmallTys {
+    Empty,
+    One(Ty),
+    Many(Vec<Ty>),
+}
+
+impl SmallTys {
+    #[inline]
+    fn from_val_types(tys: &[ValType]) -> Self {
+        match tys {
+            [] => Self::Empty,
+            [t] => Self::One(Ty::from_val(*t)),
+            many => Self::Many(many.iter().map(|&v| Ty::from_val(v)).collect()),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Ty] {
+        match self {
+            Self::Empty => &[],
+            Self::One(t) => std::slice::from_ref(t),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+fn block_type_tys(module: &X64Module, imm: &Immediate) -> Res<(SmallTys, SmallTys)> {
     Ok(match imm {
-        Immediate::Block(-64) => (vec![], vec![]),
-        Immediate::Block(-1) => (vec![], vec![Ty::I32]),
-        Immediate::Block(-2) => (vec![], vec![Ty::I64]),
-        Immediate::Block(-3) => (vec![], vec![Ty::F32]),
-        Immediate::Block(-4) => (vec![], vec![Ty::F64]),
-        Immediate::Block(-5) => (vec![], vec![Ty::V128]),
+        Immediate::Block(-64) => (SmallTys::Empty, SmallTys::Empty),
+        Immediate::Block(-1) => (SmallTys::Empty, SmallTys::One(Ty::I32)),
+        Immediate::Block(-2) => (SmallTys::Empty, SmallTys::One(Ty::I64)),
+        Immediate::Block(-3) => (SmallTys::Empty, SmallTys::One(Ty::F32)),
+        Immediate::Block(-4) => (SmallTys::Empty, SmallTys::One(Ty::F64)),
+        Immediate::Block(-5) => (SmallTys::Empty, SmallTys::One(Ty::V128)),
         Immediate::Block(-16)
         | Immediate::Block(-17)
         | Immediate::Block(-24)
         | Immediate::Block(-23)
         | Immediate::Block(-22..=-18)
-        | Immediate::Block(-15..=-11) => (vec![], vec![Ty::I64]),
-        Immediate::BlockType(t) => (vec![], vec![Ty::from_val(*t)]),
+        | Immediate::Block(-15..=-11) => (SmallTys::Empty, SmallTys::One(Ty::I64)),
+        Immediate::BlockType(t) => (SmallTys::Empty, SmallTys::One(Ty::from_val(*t))),
         Immediate::Block(i) if *i >= 0 => {
             let t = module
                 .module_types
                 .get(*i as usize)
                 .ok_or("block type index")?;
             (
-                t.params.iter().map(|&v| Ty::from_val(v)).collect(),
-                t.results.iter().map(|&v| Ty::from_val(v)).collect(),
+                SmallTys::from_val_types(&t.params),
+                SmallTys::from_val_types(&t.results),
             )
         }
         _ => return Err("unexpected block type immediate".into()),
@@ -306,24 +394,27 @@ pub(in crate::x64) fn lower_body(
         local_tys.push(Ty::from_val(vt));
     }
 
-    let mut scan = scan_frame_locals(&body.instructions, local_tys.len(), budget)?;
+    let scan = scan_frame_locals(&body.instructions, local_tys.len(), budget)?;
     let mut local_undo: Vec<(u32, Val)> = Vec::new();
     let mut active_if_then_depth: usize = 0;
+    let mut try_table_depth: usize = 0;
     let mut total_if_snapshot_entries: usize = 0;
     let fn_limits = budget.map_or_else(X64FunctionLimits::default, CompileBudget::fn_limits);
     let max_blocks_per_fn = fn_limits.max_blocks_per_fn;
     let max_ir_vals_per_fn = fn_limits.max_ir_vals_per_fn;
     let max_val_pool_per_fn = fn_limits.max_val_pool_per_fn;
+    let fn_results_len = result_tys.len();
     // Stage 1 checks prospective stack depth on every frame; Stage 2 can elide only based on
     // allocated native frame bytes and call depth.
     let mut b = Builder::new(
         func_index,
         module.memory64,
         module.needs_safepoints(),
-        result_tys.clone(),
+        result_tys,
         true,
         opt,
         body.instructions.len(),
+        scan.frame_count().saturating_mul(2).saturating_add(1),
         fn_limits,
     );
 
@@ -367,9 +458,9 @@ pub(in crate::x64) fn lower_body(
         kind: FrameKind::Function,
         height: 0,
         params_len: 0,
-        results: result_tys,
+        results_len: fn_results_len,
         target_bb: BlockId(0),
-        carried_locals: Vec::new(),
+        carried_range: (0, 0),
         else_bb: None,
         if_entry_params: Vec::new(),
         if_undo_mark: 0,
@@ -406,9 +497,10 @@ pub(in crate::x64) fn lower_body(
             let arity = if frame.kind == FrameKind::Loop {
                 frame.params_len
             } else {
-                frame.results.len()
+                frame.results_len
             };
-            let count = arity + frame.carried_locals.len();
+            let carried = scan.carried_slice(frame.carried_range);
+            let count = arity + carried.len();
             if count == 0 {
                 return Ok(ValRange::EMPTY);
             }
@@ -426,7 +518,7 @@ pub(in crate::x64) fn lower_body(
             let base = stack.len() - arity;
             b.ir.val_pool.reserve(count);
             b.ir.val_pool.extend_from_slice(&stack[base..]);
-            for &lx in &frame.carried_locals {
+            for &lx in carried {
                 b.ir.val_pool.push(locals[lx as usize]);
             }
             Ok(ValRange { start, len })
@@ -484,26 +576,27 @@ pub(in crate::x64) fn lower_body(
                 let (params, results) = block_type_tys(module, &insn.immediate)?;
                 let height = stack.len() - params.len();
                 let merge_bb = b.new_block(false)?;
-                let carried = scan.take_locals(pc);
+                let carried_range = scan.carried_range(pc);
+                let carried = scan.carried_slice(carried_range);
                 let n_new = results.len().saturating_add(carried.len());
                 if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                for &rt in &results {
+                for &rt in results.as_slice() {
                     b.add_block_param(merge_bb, rt);
                 }
-                for &lx in &carried {
+                for &lx in carried {
                     b.add_block_param(merge_bb, local_tys[lx as usize]);
                 }
                 frames.push(BuildFrame {
                     kind: FrameKind::Block,
                     height,
                     params_len: params.len(),
-                    results,
+                    results_len: results.len(),
                     target_bb: merge_bb,
-                    carried_locals: carried,
+                    carried_range,
                     else_bb: None,
                     if_entry_params: Vec::new(),
                     if_undo_mark: 0,
@@ -517,35 +610,55 @@ pub(in crate::x64) fn lower_body(
                 let (params, results) = block_type_tys(module, &insn.immediate)?;
                 let height = stack.len() - params.len();
                 let header_bb = b.new_block(true)?;
-                let carried = scan.take_locals(pc);
-                let n_new = params.len().saturating_add(carried.len());
+                let carried_range = scan.carried_range(pc);
+                let carried = scan.carried_slice(carried_range);
+                let n_params = params.len();
+                let n_new = n_params.saturating_add(carried.len());
                 if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                let mut entry_args = Vec::with_capacity(n_new);
-                let mut header_param_vals = Vec::with_capacity(params.len());
-                for (k, &pt) in params.iter().enumerate() {
-                    entry_args.push(stack[height + k]);
-                    header_param_vals.push(b.add_block_param(header_bb, pt));
+                let args_r = if n_new == 0 {
+                    ValRange::EMPTY
+                } else {
+                    let new_len = b.ir.val_pool.len().saturating_add(n_new);
+                    if new_len > max_val_pool_per_fn {
+                        return Err(format!(
+                            "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
+                            b.ir.func_index
+                        ));
+                    }
+                    let start = u32::try_from(b.ir.val_pool.len())
+                        .map_err(|_| "x64: val_pool exceeded u32::MAX")?;
+                    let len =
+                        u32::try_from(n_new).map_err(|_| "x64: val range exceeded u32::MAX")?;
+                    let _ = start.checked_add(len).ok_or("x64: val_pool overflow")?;
+                    b.ir.val_pool.reserve(n_new);
+                    b.ir.val_pool
+                        .extend_from_slice(&stack[height..height + n_params]);
+                    for &lx in carried {
+                        b.ir.val_pool.push(locals[lx as usize]);
+                    }
+                    ValRange { start, len }
+                };
+                for &pt in params.as_slice() {
+                    b.add_block_param(header_bb, pt);
                 }
-                let mut header_local_vals = Vec::with_capacity(carried.len());
-                for &lx in &carried {
-                    entry_args.push(locals[lx as usize]);
-                    header_local_vals.push(b.add_block_param(header_bb, local_tys[lx as usize]));
+                for &lx in carried {
+                    b.add_block_param(header_bb, local_tys[lx as usize]);
                 }
-                let args_r = b.push_pool(&entry_args)?;
                 b.terminate(Term::Jump {
                     target: header_bb,
                     args: args_r,
                 });
                 b.add_pred(header_bb);
                 b.cur_bb = header_bb;
-                for (k, v) in header_param_vals.into_iter().enumerate() {
+                let hparams = &b.ir.blocks[header_bb.0 as usize].params;
+                for (k, &v) in hparams[..n_params].iter().enumerate() {
                     stack[height + k] = v;
                 }
-                for (&lx, v) in carried.iter().zip(header_local_vals) {
+                for (&lx, &v) in carried.iter().zip(&hparams[n_params..]) {
                     set_local(
                         &mut locals,
                         &mut local_undo,
@@ -558,10 +671,10 @@ pub(in crate::x64) fn lower_body(
                 frames.push(BuildFrame {
                     kind: FrameKind::Loop,
                     height,
-                    params_len: params.len(),
-                    results,
+                    params_len: n_params,
+                    results_len: results.len(),
                     target_bb: header_bb,
-                    carried_locals: carried,
+                    carried_range,
                     else_bb: None,
                     if_entry_params: Vec::new(),
                     if_undo_mark: 0,
@@ -578,17 +691,18 @@ pub(in crate::x64) fn lower_body(
                 let then_bb = b.new_block(false)?;
                 let else_bb = b.new_block(false)?;
                 let merge_bb = b.new_block(false)?;
-                let carried = scan.take_locals(pc);
+                let carried_range = scan.carried_range(pc);
+                let carried = scan.carried_slice(carried_range);
                 let n_new = results.len().saturating_add(carried.len());
                 if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                for &rt in &results {
+                for &rt in results.as_slice() {
                     b.add_block_param(merge_bb, rt);
                 }
-                for &lx in &carried {
+                for &lx in carried {
                     b.add_block_param(merge_bb, local_tys[lx as usize]);
                 }
                 b.terminate(Term::BranchIf {
@@ -615,9 +729,9 @@ pub(in crate::x64) fn lower_body(
                     kind: FrameKind::If,
                     height,
                     params_len: params.len(),
-                    results,
+                    results_len: results.len(),
                     target_bb: merge_bb,
-                    carried_locals: carried,
+                    carried_range,
                     else_bb: Some(else_bb),
                     if_entry_params,
                     if_undo_mark,
@@ -635,7 +749,8 @@ pub(in crate::x64) fn lower_body(
                 let height = stack.len() - params.len();
                 let merge_bb = b.new_block(false)?;
                 let catch_bb = b.new_block(false)?;
-                let carried = scan.take_locals(pc);
+                let carried_range = scan.carried_range(pc);
+                let carried = scan.carried_slice(carried_range);
                 let n_new = results
                     .len()
                     .saturating_add(carried.len().saturating_mul(2));
@@ -644,10 +759,10 @@ pub(in crate::x64) fn lower_body(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                for &rt in &results {
+                for &rt in results.as_slice() {
                     b.add_block_param(merge_bb, rt);
                 }
-                for &lx in &carried {
+                for &lx in carried {
                     b.add_block_param(merge_bb, local_tys[lx as usize]);
                     b.add_block_param(catch_bb, local_tys[lx as usize]);
                 }
@@ -656,13 +771,14 @@ pub(in crate::x64) fn lower_body(
                     .iter()
                     .map(|c| (c.kind, c.tag, c.label))
                     .collect();
+                try_table_depth += 1;
                 frames.push(BuildFrame {
                     kind: FrameKind::TryTable,
                     height,
                     params_len: params.len(),
-                    results,
+                    results_len: results.len(),
                     target_bb: merge_bb,
-                    carried_locals: carried,
+                    carried_range,
                     else_bb: None,
                     if_entry_params: Vec::new(),
                     if_undo_mark: 0,
@@ -692,10 +808,13 @@ pub(in crate::x64) fn lower_body(
                 stack.truncate(at);
                 let h = b.emit(Ty::I64, Op::ExnAlloc { tag, args });
                 b.emit_void(Op::ExnSetActive(h));
-                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                if try_table_depth > 0
+                    && let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable)
+                {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let vr = b.push_pool(&cargs)?;
@@ -729,10 +848,13 @@ pub(in crate::x64) fn lower_body(
                 b.terminate(Term::Unreachable);
                 b.cur_bb = throw_bb;
                 b.emit_void(Op::ExnSetActive(exn_val));
-                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                if try_table_depth > 0
+                    && let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable)
+                {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let vr = b.push_pool(&cargs)?;
@@ -775,10 +897,13 @@ pub(in crate::x64) fn lower_body(
             0x0b => {
                 // end
                 let f = frames.pop().ok_or("end without frame")?;
+                if f.kind == FrameKind::TryTable {
+                    try_table_depth -= 1;
+                }
                 match f.kind {
                     FrameKind::Function => {
                         if !f.unreachable {
-                            let base = stack.len() - f.results.len();
+                            let base = stack.len() - f.results_len;
                             let vals = b.push_pool(&stack[base..])?;
                             b.terminate(Term::Return { vals });
                         }
@@ -788,12 +913,15 @@ pub(in crate::x64) fn lower_body(
                         if f.unreachable {
                             frames.last_mut().unwrap().unreachable = true;
                         } else {
-                            let res_vals = stack[stack.len() - f.results.len()..].to_vec();
-                            stack.truncate(f.height);
-                            stack.extend(res_vals);
+                            let base = stack.len() - f.results_len;
+                            if base > f.height {
+                                stack.copy_within(base.., f.height);
+                            }
+                            stack.truncate(f.height + f.results_len);
                         }
                     }
                     FrameKind::Block | FrameKind::If | FrameKind::TryTable => {
+                        let f_carried = scan.carried_slice(f.carried_range);
                         if !f.unreachable {
                             let args_r = build_branch_args(&mut b, &stack, &locals, &f)?;
                             let target = f.target_bb;
@@ -808,8 +936,10 @@ pub(in crate::x64) fn lower_body(
                         {
                             // Build catch dispatcher using `catch_locals` without mutating `locals`/`local_undo`.
                             let mut catch_locals = ts.entry_locals;
-                            let cparams = b.ir.blocks[ts.catch_bb.0 as usize].params.clone();
-                            for (&lx, &lv) in f.carried_locals.iter().zip(&cparams) {
+                            for (&lx, &lv) in f_carried
+                                .iter()
+                                .zip(&b.ir.blocks[ts.catch_bb.0 as usize].params)
+                            {
                                 catch_locals[lx as usize] = lv;
                             }
                             b.cur_bb = ts.catch_bb;
@@ -879,7 +1009,7 @@ pub(in crate::x64) fn lower_body(
                                     let vr = b.push_pool(&vals)?;
                                     b.terminate(Term::Return { vals: vr });
                                 } else {
-                                    for &lx in &tf.carried_locals {
+                                    for &lx in scan.carried_slice(tf.carried_range) {
                                         vals.push(catch_locals[lx as usize]);
                                     }
                                     let vr = b.push_pool(&vals)?;
@@ -898,14 +1028,16 @@ pub(in crate::x64) fn lower_body(
                                 }
                             }
                             if !matched_all {
-                                if let Some(enc) = frames
-                                    .iter()
-                                    .rev()
-                                    .find(|fr| fr.kind == FrameKind::TryTable)
+                                if try_table_depth > 0
+                                    && let Some(enc) = frames
+                                        .iter()
+                                        .rev()
+                                        .find(|fr| fr.kind == FrameKind::TryTable)
                                 {
                                     let enc_bb = enc.try_state.as_ref().unwrap().catch_bb;
-                                    let mut enc_args = Vec::with_capacity(enc.carried_locals.len());
-                                    for &lx in &enc.carried_locals {
+                                    let enc_carried = scan.carried_slice(enc.carried_range);
+                                    let mut enc_args = Vec::with_capacity(enc_carried.len());
+                                    for &lx in enc_carried {
                                         enc_args.push(catch_locals[lx as usize]);
                                     }
                                     let vr = b.push_pool(&enc_args)?;
@@ -929,14 +1061,29 @@ pub(in crate::x64) fn lower_body(
                                 locals[lx as usize] = old_val;
                             }
                             b.cur_bb = f.else_bb.unwrap();
-                            let mut args = Vec::with_capacity(
-                                f.if_entry_params.len() + f.carried_locals.len(),
-                            );
-                            args.extend_from_slice(&f.if_entry_params);
-                            for &lx in &f.carried_locals {
-                                args.push(locals[lx as usize]);
-                            }
-                            let args_r = b.push_pool(&args)?;
+                            let count = f.if_entry_params.len() + f_carried.len();
+                            let args_r = if count == 0 {
+                                ValRange::EMPTY
+                            } else {
+                                let new_len = b.ir.val_pool.len().saturating_add(count);
+                                if new_len > max_val_pool_per_fn {
+                                    return Err(format!(
+                                        "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
+                                        b.ir.func_index
+                                    ));
+                                }
+                                let start = u32::try_from(b.ir.val_pool.len())
+                                    .map_err(|_| "x64: val_pool exceeded u32::MAX")?;
+                                let len = u32::try_from(count)
+                                    .map_err(|_| "x64: val range exceeded u32::MAX")?;
+                                let _ = start.checked_add(len).ok_or("x64: val_pool overflow")?;
+                                b.ir.val_pool.reserve(count);
+                                b.ir.val_pool.extend_from_slice(&f.if_entry_params);
+                                for &lx in f_carried {
+                                    b.ir.val_pool.push(locals[lx as usize]);
+                                }
+                                ValRange { start, len }
+                            };
                             b.terminate(Term::Jump {
                                 target: f.target_bb,
                                 args: args_r,
@@ -948,12 +1095,10 @@ pub(in crate::x64) fn lower_body(
                         } else {
                             b.cur_bb = f.target_bb;
                             stack.truncate(f.height);
-                            let mparams = b.ir.blocks[f.target_bb.0 as usize].params.clone();
-                            let n_res = f.results.len();
-                            for &rv in &mparams[..n_res] {
-                                stack.push(rv);
-                            }
-                            for (&lx, &lv) in f.carried_locals.iter().zip(&mparams[n_res..]) {
+                            let mparams = &b.ir.blocks[f.target_bb.0 as usize].params;
+                            let n_res = f.results_len;
+                            stack.extend_from_slice(&mparams[..n_res]);
+                            for (&lx, &lv) in f_carried.iter().zip(&mparams[n_res..]) {
                                 set_local(
                                     &mut locals,
                                     &mut local_undo,
@@ -973,7 +1118,7 @@ pub(in crate::x64) fn lower_body(
                 let fi = frames.len() - 1 - depth;
                 let f = &frames[fi];
                 if f.kind == FrameKind::Function {
-                    let base = stack.len() - f.results.len();
+                    let base = stack.len() - f.results_len;
                     let vals = b.push_pool(&stack[base..])?;
                     b.terminate(Term::Return { vals });
                 } else {
@@ -995,8 +1140,7 @@ pub(in crate::x64) fn lower_body(
                 let fall_bb = b.new_block(false)?;
                 if frames[fi].kind == FrameKind::Function {
                     let ret_bb = b.new_block(false)?;
-                    let n_res = frames[fi].results.len();
-                    let ret_vals = stack[stack.len() - n_res..].to_vec();
+                    let n_res = frames[fi].results_len;
                     b.terminate(Term::BranchIf {
                         cond,
                         then_bb: ret_bb,
@@ -1007,7 +1151,7 @@ pub(in crate::x64) fn lower_body(
                     b.add_pred(ret_bb);
                     b.add_pred(fall_bb);
                     b.cur_bb = ret_bb;
-                    let vr = b.push_pool(&ret_vals)?;
+                    let vr = b.push_pool(&stack[stack.len() - n_res..])?;
                     b.terminate(Term::Return { vals: vr });
                     b.cur_bb = fall_bb;
                 } else {
@@ -1032,13 +1176,16 @@ pub(in crate::x64) fn lower_body(
                 };
                 let idx = stack.pop().ok_or("br_table idx")?;
                 let mut ret_bb_cache: Option<BlockId> = None;
-                let mut depth_cache: HashMap<u32, (BlockId, ValRange)> = HashMap::new();
+                let mut depth_cache: Vec<(BlockId, ValRange)> =
+                    vec![(BlockId(u32::MAX), ValRange::EMPTY); frames.len()];
                 let mut unique_edges: Vec<(BlockId, ValRange)> = Vec::new();
                 let mut resolve_depth = |b: &mut Builder, d: u32| -> Res<(BlockId, ValRange)> {
-                    if let Some(&cached) = depth_cache.get(&d) {
+                    let du = d as usize;
+                    let cached = depth_cache[du];
+                    if cached.0 != BlockId(u32::MAX) {
                         return Ok(cached);
                     }
-                    let fi = frames.len() - 1 - d as usize;
+                    let fi = frames.len() - 1 - du;
                     let f = &frames[fi];
                     let resolved = if f.kind == FrameKind::Function {
                         let rbb = match ret_bb_cache {
@@ -1047,7 +1194,7 @@ pub(in crate::x64) fn lower_body(
                                 let bb = b.new_block(false)?;
                                 let saved = b.cur_bb;
                                 b.cur_bb = bb;
-                                let base = stack.len() - f.results.len();
+                                let base = stack.len() - f.results_len;
                                 let vr = b.push_pool(&stack[base..])?;
                                 b.terminate(Term::Return { vals: vr });
                                 b.cur_bb = saved;
@@ -1062,7 +1209,7 @@ pub(in crate::x64) fn lower_body(
                         b.add_pred(f.target_bb);
                         (f.target_bb, args_r)
                     };
-                    depth_cache.insert(d, resolved);
+                    depth_cache[du] = resolved;
                     unique_edges.push(resolved);
                     Ok(resolved)
                 };
@@ -1085,7 +1232,7 @@ pub(in crate::x64) fn lower_body(
             }
             0x0f => {
                 // return
-                let n_res = frames[0].results.len();
+                let n_res = frames[0].results_len;
                 let base = stack.len() - n_res;
                 let vals = b.push_pool(&stack[base..])?;
                 b.terminate(Term::Return { vals });
@@ -1099,26 +1246,29 @@ pub(in crate::x64) fn lower_body(
                 let at = stack.len() - n;
                 let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
-                if b.ir.val_tys.len().saturating_add(fty.results.len()) > max_ir_vals_per_fn {
+                let n_ret = fty.results.len();
+                if b.ir.val_tys.len().saturating_add(n_ret) > max_ir_vals_per_fn {
                     return Err(format!(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                if let Some(tf) = frames
-                    .iter()
-                    .rev()
-                    .find(|fr| fr.kind == FrameKind::TryTable)
+                if try_table_depth > 0
+                    && let Some(tf) = frames
+                        .iter()
+                        .rev()
+                        .find(|fr| fr.kind == FrameKind::TryTable)
                 {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let catch_args = b.push_pool(&cargs)?;
                     let ok_bb = b.new_block(false)?;
-                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    stack.reserve(n_ret);
                     for &rt in &fty.results {
-                        rets_vec.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
+                        stack.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
                     }
                     b.terminate(Term::CallCatch {
                         func: f as u32,
@@ -1130,21 +1280,37 @@ pub(in crate::x64) fn lower_body(
                     b.add_pred(ok_bb);
                     b.add_pred(catch_bb);
                     b.cur_bb = ok_bb;
-                    stack.extend(rets_vec);
                 } else {
-                    let mut rets_vec = Vec::with_capacity(fty.results.len());
-                    for &rt in &fty.results {
-                        let v = b.ir.push_val(Ty::from_val(rt));
-                        b.consts.push(None);
-                        rets_vec.push(v);
-                    }
-                    let rets = b.push_pool(&rets_vec)?;
+                    let rets = if n_ret == 0 {
+                        ValRange::EMPTY
+                    } else {
+                        let new_len = b.ir.val_pool.len().saturating_add(n_ret);
+                        if new_len > max_val_pool_per_fn {
+                            return Err(format!(
+                                "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
+                                b.ir.func_index
+                            ));
+                        }
+                        let start = u32::try_from(b.ir.val_pool.len())
+                            .map_err(|_| "x64: val_pool exceeded u32::MAX")?;
+                        let len =
+                            u32::try_from(n_ret).map_err(|_| "x64: val range exceeded u32::MAX")?;
+                        let _ = start.checked_add(len).ok_or("x64: val_pool overflow")?;
+                        b.ir.val_pool.reserve(n_ret);
+                        stack.reserve(n_ret);
+                        for &rt in &fty.results {
+                            let v = b.ir.push_val(Ty::from_val(rt));
+                            b.consts.push(None);
+                            b.ir.val_pool.push(v);
+                            stack.push(v);
+                        }
+                        ValRange { start, len }
+                    };
                     b.emit_void(Op::Call {
                         func: f as u32,
                         args,
                         rets,
                     });
-                    stack.extend(rets_vec);
                 }
             }
             0x11 | 0x14 => {
@@ -1170,26 +1336,29 @@ pub(in crate::x64) fn lower_body(
                 let at = stack.len() - n;
                 let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
-                if b.ir.val_tys.len().saturating_add(fty.results.len()) > max_ir_vals_per_fn {
+                let n_ret = fty.results.len();
+                if b.ir.val_tys.len().saturating_add(n_ret) > max_ir_vals_per_fn {
                     return Err(format!(
                         "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
-                if let Some(tf) = frames
-                    .iter()
-                    .rev()
-                    .find(|fr| fr.kind == FrameKind::TryTable)
+                if try_table_depth > 0
+                    && let Some(tf) = frames
+                        .iter()
+                        .rev()
+                        .find(|fr| fr.kind == FrameKind::TryTable)
                 {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let catch_args = b.push_pool(&cargs)?;
                     let ok_bb = b.new_block(false)?;
-                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    stack.reserve(n_ret);
                     for &rt in &fty.results {
-                        rets_vec.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
+                        stack.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
                     }
                     b.terminate(Term::CallIndirectCatch {
                         ci_id: ci_id as u32,
@@ -1202,22 +1371,38 @@ pub(in crate::x64) fn lower_body(
                     b.add_pred(ok_bb);
                     b.add_pred(catch_bb);
                     b.cur_bb = ok_bb;
-                    stack.extend(rets_vec);
                 } else {
-                    let mut rets_vec = Vec::with_capacity(fty.results.len());
-                    for &rt in &fty.results {
-                        let v = b.ir.push_val(Ty::from_val(rt));
-                        b.consts.push(None);
-                        rets_vec.push(v);
-                    }
-                    let rets = b.push_pool(&rets_vec)?;
+                    let rets = if n_ret == 0 {
+                        ValRange::EMPTY
+                    } else {
+                        let new_len = b.ir.val_pool.len().saturating_add(n_ret);
+                        if new_len > max_val_pool_per_fn {
+                            return Err(format!(
+                                "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
+                                b.ir.func_index
+                            ));
+                        }
+                        let start = u32::try_from(b.ir.val_pool.len())
+                            .map_err(|_| "x64: val_pool exceeded u32::MAX")?;
+                        let len =
+                            u32::try_from(n_ret).map_err(|_| "x64: val range exceeded u32::MAX")?;
+                        let _ = start.checked_add(len).ok_or("x64: val_pool overflow")?;
+                        b.ir.val_pool.reserve(n_ret);
+                        stack.reserve(n_ret);
+                        for &rt in &fty.results {
+                            let v = b.ir.push_val(Ty::from_val(rt));
+                            b.consts.push(None);
+                            b.ir.val_pool.push(v);
+                            stack.push(v);
+                        }
+                        ValRange { start, len }
+                    };
                     b.emit_void(Op::CallIndirect {
                         ci_id: ci_id as u32,
                         idx,
                         args,
                         rets,
                     });
-                    stack.extend(rets_vec);
                 }
             }
             0x12 => {
@@ -1484,10 +1669,13 @@ pub(in crate::x64) fn lower_body(
                         .sum::<u32>(),
                 )
                 .map_err(|_| "x64: suspend result payload exceeds u16 word cap")?;
-                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                if try_table_depth > 0
+                    && let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable)
+                {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let catch_vr = b.push_pool(&cargs)?;
@@ -1604,18 +1792,20 @@ pub(in crate::x64) fn lower_body(
                 let max_out_words = u16::try_from(max_out)
                     .map_err(|_| "x64: resume output payload exceeds u16 word cap")?;
 
-                let catch_edge =
-                    if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
-                        let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                        let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                        for &lx in &tf.carried_locals {
-                            cargs.push(locals[lx as usize]);
-                        }
-                        let catch_vr = b.push_pool(&cargs)?;
-                        Some((catch_bb, catch_vr))
-                    } else {
-                        None
-                    };
+                let catch_edge = if try_table_depth > 0
+                    && let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable)
+                {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let catch_vr = b.push_pool(&cargs)?;
+                    Some((catch_bb, catch_vr))
+                } else {
+                    None
+                };
 
                 let status = b.emit(
                     Ty::I32,
@@ -1704,7 +1894,7 @@ pub(in crate::x64) fn lower_body(
                                 let vr = b.push_pool(&vals)?;
                                 b.terminate(Term::Return { vals: vr });
                             } else {
-                                for &lx in &tf.carried_locals {
+                                for &lx in scan.carried_slice(tf.carried_range) {
                                     vals.push(locals[lx as usize]);
                                 }
                                 let vr = b.push_pool(&vals)?;
@@ -1810,10 +2000,13 @@ pub(in crate::x64) fn lower_body(
                         .sum::<u32>(),
                 )
                 .map_err(|_| "x64: switch result payload exceeds u16 word cap")?;
-                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                if try_table_depth > 0
+                    && let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable)
+                {
                     let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
-                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
-                    for &lx in &tf.carried_locals {
+                    let tf_carried = scan.carried_slice(tf.carried_range);
+                    let mut cargs = Vec::with_capacity(tf_carried.len());
+                    for &lx in tf_carried {
                         cargs.push(locals[lx as usize]);
                     }
                     let catch_vr = b.push_pool(&cargs)?;
@@ -1921,8 +2114,7 @@ pub(in crate::x64) fn lower_body(
                 };
                 let fall_bb = b.new_block(false)?;
                 if frames[fi].kind == FrameKind::Function {
-                    let n_res = frames[fi].results.len();
-                    let rv = stack[stack.len() - n_res..].to_vec();
+                    let n_res = frames[fi].results_len;
                     let ret_bb = b.new_block(false)?;
                     b.terminate(Term::CmpBranch {
                         kind: CmpBranchKind::I32Imm(cmp_op, 0),
@@ -1936,7 +2128,7 @@ pub(in crate::x64) fn lower_body(
                     b.add_pred(ret_bb);
                     b.add_pred(fall_bb);
                     b.cur_bb = ret_bb;
-                    let vr = b.push_pool(&rv)?;
+                    let vr = b.push_pool(&stack[stack.len() - n_res..])?;
                     b.terminate(Term::Return { vals: vr });
                     b.cur_bb = fall_bb;
                 } else {
@@ -1991,7 +2183,7 @@ pub(in crate::x64) fn lower_body(
                 let (r, cmp_op, taken_ret_vals, taken_branch_args) = if op == 0xd5 {
                     let r = stack.pop().ok_or("br_on_null ref")?;
                     if frames[fi].kind == FrameKind::Function {
-                        let n_res = frames[fi].results.len();
+                        let n_res = frames[fi].results_len;
                         let rv = stack[stack.len() - n_res..].to_vec();
                         (r, CmpOp::Eq, Some(rv), ValRange::EMPTY)
                     } else {
@@ -2001,7 +2193,7 @@ pub(in crate::x64) fn lower_body(
                 } else {
                     let r = *stack.last().ok_or("br_on_non_null ref")?;
                     if frames[fi].kind == FrameKind::Function {
-                        let n_res = frames[fi].results.len();
+                        let n_res = frames[fi].results_len;
                         let rv = stack[stack.len() - n_res..].to_vec();
                         stack.pop();
                         (r, CmpOp::Ne, Some(rv), ValRange::EMPTY)
