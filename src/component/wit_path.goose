@@ -9,6 +9,7 @@ import component.wit;
 root struct WitPaths {
     bytes: u8[>..] = [],
     items: WitSpan[>..] = [],
+    sources: WitSource[>..] = [],
 }
 
 fn wit_path_at(paths: const WitPaths&, index: i64) -> const u8[:] {
@@ -59,6 +60,9 @@ fn wit_directory(path: const u8[:], depth: i64, dirs: WitPaths&, source: u8[>..]
         format(err, "WIT parse error: WitParse: failed to read WIT directory '", path, "'");
         return;
     }
+    let first = files.sources.len;
+    var pkg = WitSpan {};
+    var declared_by = WitSpan {};
     var start: i64 = 0;
     for end in listing.len {
         if listing[end] != '\n' { continue; }
@@ -74,13 +78,32 @@ fn wit_directory(path: const u8[:], depth: i64, dirs: WitPaths&, source: u8[>..]
             }
             add_path(dirs, child);
         } else if name.len > 4 && name[name.len-4..] == ".wit" {
+            let begin = source.len;
             if !read_file(child, source) {
                 format(err, "WIT parse error: WitParse: failed to read WIT file '", child, "'");
                 return;
             }
             source.push('\n');
+            let filename = WitSpan { start: files.bytes.len, len: child.len };
             add_path(files, child);
+            var pos = begin;
+            let kw = wit_read_ident(source, pos);
+            var header = WitSpan {};
+            if source[kw.start..kw.start+kw.len] == "package" { header = wit_package(source, pos); }
+            files.sources.push(WitSource { start: begin, path: filename, package_name: header });
+            // Flat dependency files are independent packages.
+            if depth == 0 || header.len == 0 { continue; }
+            if pkg.len == 0 { pkg = header; declared_by = filename; }
+            else if source[pkg.start..pkg.start+pkg.len] != source[header.start..header.start+header.len] {
+                format(err, "WIT parse error: WitParse: inconsistent package declarations in '", path, "': '",
+                    files.bytes[declared_by.start..declared_by.start+declared_by.len], "' declares '", source[pkg.start..pkg.start+pkg.len],
+                    "' while '", child, "' declares '", source[header.start..header.start+header.len], "'");
+                return;
+            }
         }
+    }
+    if depth != 0 {
+        for i in first..files.sources.len { files.sources[i].package_name = pkg; }
     }
 }
 
@@ -91,14 +114,7 @@ fn wit_read_path(path: const u8[:], src: u8[>..]&, files: WitPaths&, err: u8[>..
         } else { add_path(files, path); }
         return;
     }
-    var roots: u8[>..] = [];
     var dirs = WitPaths {};
-    wit_directory(path, -1, dirs, roots, files, err);
-    if err.len > 0 { return; }
-    if files.items.len == 0 {
-        format(err, "WIT parse error: WitParse: WIT directory '", path, "' contains no .wit files");
-        return;
-    }
     var deps: u8[>..] = [];
     wit_child(deps, path, "deps");
     if is_dir(deps) { add_path(dirs, deps); }
@@ -112,5 +128,22 @@ fn wit_read_path(path: const u8[:], src: u8[>..]&, files: WitPaths&, err: u8[>..
         if err.len > 0 { return; }
         i += 1;
     }
-    src.append(roots);
+    let before = files.sources.len;
+    wit_directory(path, -1, dirs, src, files, err);
+    if err.len == 0 && files.sources.len == before {
+        format(err, "WIT parse error: WitParse: WIT directory '", path, "' contains no .wit files");
+    }
+}
+
+fn wit_parse_path(path: const u8[:], doc: WitDoc&, files: WitPaths&, err: u8[>..]&) {
+    files.items.clear();
+    files.bytes.clear();
+    files.sources.clear();
+    err.clear();
+    var src: u8[>..] = [];
+    wit_read_path(path, src, files, err);
+    if err.len > 0 { return; }
+    let names = if files.sources.len == 0 { "<input>" } else { files.bytes[..] };
+    let ok, message = wit_parse_sources(src, doc, files.sources, names);
+    if !ok { format(err, "WIT parse error: WitParse: ", message); }
 }

@@ -66,12 +66,9 @@ fn main() {
     var code: u8[>..] = [];
     var source_files = wcomp::WitPaths {};
     if goose {
-        var src: u8[>..] = [];
-        wcomp::wit_read_path(path, src, source_files, msg);
-        if msg.len > 0 { fail(msg); }
         var doc = wcomp::WitDoc {};
-        let ok, err = wcomp::wit_parse(src, doc);
-        if !ok { format(msg, "WIT parse error: WitParse: ", err); fail(msg); }
+        wcomp::wit_parse_path(path, doc, source_files, msg);
+        if msg.len > 0 { fail(msg); }
         wbind::generate_goose_bindings(doc, code);
     } else { wbind::generate_bindings_from_path(path, opts, code, source_files, msg); }
     if msg.len != 0 { fail(msg); }

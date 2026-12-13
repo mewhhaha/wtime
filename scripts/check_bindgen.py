@@ -275,6 +275,29 @@ def main():
         deep = tmp / "deep"
         (deep / "deps" / Path(*(["d"] * 17))).mkdir(parents=True)
         (deep / "root.wit").write_text("package test:deep; world deep {}")
+        # Preserve the source boundaries in the package and namespace cases
+        # from tools/wtime-component/src/wit.rs.
+        groups = {
+            "conflict": {"a.wit": "package acme:one@0.1.0; interface a {}",
+                         "b.wit": "package acme:two@0.1.0; interface b {}"},
+            "duplicate": {"a.wit": "package acme:dup@0.1.0; interface shared {}",
+                          "b.wit": "package acme:dup@0.1.0; interface shared {}"},
+            "inherited": {"a.wit": "interface abc {}",
+                          "b.wit": "package acme:one; world demo { export abc; }"},
+            "mixed": {"a.wit": "package acme:collide@0.1.0; interface shared {}",
+                      "b.wit": "world shared {}"},
+            "worlds": {"a.wit": "package acme:one; world a {}", "b.wit": "world a {}"},
+            "collide": {"a.wit": "package acme:one; interface a {} interface a {}"},
+            "root-dep": {"deps/shared.wit": "package acme:shared@1.0.0; interface api { a: func(); }",
+                         "root.wit": "package acme:shared@1.0.0; interface api { b: func(); }"},
+        }
+        for folder, sources in groups.items():
+            for name, source in sources.items():
+                path = tmp / folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            cases.append([folder])
+        cases.extend([["collide/a.wit"], ["inherited", "--guest"]])
         for name, source in (programs | guest).items():
             (tmp / (name + ".wit")).write_text(source)
 

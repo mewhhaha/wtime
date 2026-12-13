@@ -33,14 +33,12 @@ fn generate_bindings(src: const u8[:], opts: Options, out: u8[>..]&, err: u8[>..
 
 fn generate_bindings_from_path(path: const u8[:], opts: Options, code: u8[>..]&, source_files: wcomp::WitPaths&, err: u8[>..]&) {
     code.clear();
-    source_files.bytes.clear();
-    source_files.items.clear();
-    err.clear();
-    var src: u8[>..] = [];
-    wcomp::wit_read_path(path, src, source_files, err);
-    if err.len == 0 { generate_bindings(src, opts, code, err); }
+    var doc = wcomp::WitDoc {};
+    wcomp::wit_parse_path(path, doc, source_files, err);
+    if err.len == 0 { generate_bindings_from_doc(doc, opts, code, err); }
     if err.len > 0 {
         source_files.bytes.clear();
         source_files.items.clear();
+        source_files.sources.clear();
     }
 }

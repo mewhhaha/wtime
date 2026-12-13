@@ -384,7 +384,61 @@ fn wit_definition(doc: const WitDoc&, item: WitUse, pkg: WitSpan) -> i64 {
     return -1;
 }
 
+// Offsets are relative to the concatenated WIT input. A package header
+// may be provided by a sibling file, even one later in the input.
+struct WitSource {
+    start: i64,
+    path: WitSpan,
+    package_name: WitSpan,
+}
+
+struct WitDeclaration {
+    name: WitSpan,
+    package_name: WitSpan,
+    path: WitSpan,
+    world: bool,
+}
+
+fn wit_package(src: const u8[:], pos: i64&) -> WitSpan {
+    wit_skip_ws(src, pos);
+    let st = pos;
+    while pos < src.len && src[pos] != ';' && src[pos] != '\n' { pos += 1; }
+    var end = pos;
+    while end > st && src[end-1] <= 32 { end -= 1; }
+    let _ = wit_expect_char(src, pos, ';');
+    return WitSpan { start: st, len: end-st };
+}
+
+fn wit_declare(doc: const WitDoc&, declarations: WitDeclaration[>..]&, paths: const u8[:],
+    path: WitSpan, name: WitSpan, world: bool, err: u8[>..]&) -> bool {
+    let label = wit_str(doc, name);
+    let pkg = wit_str(doc, doc.package_name);
+    for prev in declarations {
+        if wit_str(doc, prev.name) != label || wit_str(doc, prev.package_name) != pkg { continue; }
+        let first = paths[prev.path.start..prev.path.start+prev.path.len];
+        let second = paths[path.start..path.start+path.len];
+        let kind = if world { "world" } else { "interface" };
+        if world == prev.world {
+            format(err, "duplicate ", kind, " '", label, "' in package '", pkg, "' (files '", first, "' and '", second, "')");
+        } else {
+            format(err, "duplicate item '", label, "' in package '", pkg, "': ", kind, " in '", second, "' collides with ",
+                if prev.world { "world" } else { "interface" }, " in '", first, "'");
+        }
+        return false;
+    }
+    declarations.push(WitDeclaration { name: name, package_name: doc.package_name, path: path, world: world });
+    return true;
+}
+
 fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
+    var files: WitSource[>..] = [];
+    return wit_parse_sources(src, doc, files, "<input>");
+}
+
+fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], paths: const u8[:]) -> bool, u8[>..] {
+    var declarations: WitDeclaration[>..] = [];
+    var file: i64 = 0;
+    var path = WitSpan { start: 0, len: paths.len };
     var err: u8[>..] = [];
     doc.src.append(src);
     var pos: i64 = 0;
@@ -392,20 +446,24 @@ fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
     while true {
         wit_skip_ws(src, pos);
         if pos >= src.len { break; }
+        while file < files.len && files[file].start <= pos {
+            path = files[file].path;
+            doc.package_name = files[file].package_name;
+            doc.has_package = doc.package_name.len != 0;
+            file += 1;
+        }
         let kw = wit_read_ident(src, pos);
         let kws = src[kw.start..kw.start + kw.len];
         if kws == "package" {
-            wit_skip_ws(src, pos);
-            let st = pos;
-            while pos < src.len && src[pos] != ';' && src[pos] != '\n' { pos += 1; }
             doc.has_package = true;
-            doc.package_name = WitSpan { start: st, len: pos - st };
-            let _ = wit_expect_char(src, pos, ';');
+            doc.package_name = wit_package(src, pos);
         } else if kws == "interface" {
             let iname = wit_read_ident(src, pos);
+            if !wit_declare(doc, declarations, paths, path, iname, false, err) { return false, err; }
             if !wit_interface(doc, src, pos, iname, false, err) { return false, err; }
         } else if kws == "world" {
             let wname = wit_read_ident(src, pos);
+            if !wit_declare(doc, declarations, paths, path, wname, true, err) { return false, err; }
             if !wit_expect_char(src, pos, '{') { err.append("expected '{' after world name"); return false, err; }
             let ustart = doc.world_uses.len;
             let imp_start = doc.world_items.len;
