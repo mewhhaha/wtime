@@ -1378,6 +1378,28 @@ fn validate_module_streaming(
     limits: const wtype::ResourceLimits&,
     m: wdec::Module&,
 ) -> wtype::Error {
+    // Custom validation budgets require the module-wide prepass and
+    // ordered subtype accounting of the full validator.
+    let defaults = wtype::limits_default();
+    if limits.max_type_work != defaults.max_type_work || limits.max_total_locals != defaults.max_total_locals
+        || limits.max_locals != defaults.max_locals || limits.max_instructions != defaults.max_instructions
+        || limits.max_stack_height != defaults.max_stack_height {
+        let full = wdec::decode_module(bytes, features, limits, m);
+        if !wtype::err_is_ok(full) { return full; }
+        return validate_module(m, features, limits);
+    }
+    let result = validate_streamed(bytes, features, limits, m);
+    if wtype::err_is_ok(result) { return result; }
+    // A framing error in a later section can hide a malformed earlier
+    // body. Replay the full decode in binary order for the diagnostic.
+    var retry = wdec::Module {};
+    let decoded = wdec::decode_module(bytes, features, limits, retry);
+    if !wtype::err_is_ok(decoded) { return decoded; }
+    return validate_module(retry, features, limits);
+}
+
+fn validate_streamed(bytes: const u8[:], features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, m: wdec::Module&) -> wtype::Error {
     let ed = wdec::decode_module_opt(bytes, features, limits, m, true);
     if !wtype::err_is_ok(ed) { return ed; }
 
@@ -1390,20 +1412,29 @@ fn validate_module_streaming(
     ctx.vstack.resize(if limits.max_stack_height < 512 { limits.max_stack_height } else { 512 }, 0);
 
     var total_locals: i64 = 0;
-    var total_insns = m.insns.len;
+    var total_insns = m.budget.instructions;
+    var params: i64 = 0;
     for bi in m.bodies.len {
+        let n = m.subtypes[m.functions[bi]].len1;
+        params += n;
+        let before = total_locals;
         let res = sv_validate_body(bytes, m, features, limits, bi, ctx, total_locals, total_insns);
         // Preserve the full decoder's diagnostic and error category on
         // failure, including when a later instruction is malformed.
         if res != SV_OK {
             let eb_dec = wdec::decode_single_body_into(bytes, features, limits, m, bi, total_locals);
             if !wtype::err_is_ok(eb_dec) { return eb_dec; }
+            let budget = wdec::budget_error(m.budget);
+            if !wtype::err_is_ok(budget) { return budget; }
             total_insns += m.bodies[bi].insns_len;
             if total_insns > limits.max_instructions {
                 return wtype::err_new(wtype::ErrorKind.ResourceLimit, "instruction limit exceeded");
             }
             let eb_val = validate_function_body(m, features, limits, bi, st);
             if !wtype::err_is_ok(eb_val) { return eb_val; }
+        }
+        if n + total_locals - before > limits.max_locals || params + total_locals > limits.max_total_locals {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit, "module local limit");
         }
     }
 

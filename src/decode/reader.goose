@@ -80,55 +80,34 @@ fn r_finish(r: const Reader&) -> wtype::Error {
 }
 
 fn r_u32(r: Reader&) -> u32, wtype::Error {
-    let b0, e0 = r_byte(r);
-    if !wtype::err_is_ok(e0) { return 0, e0; }
-    if (b0 & 0x80) == 0 {
-        return b0, wtype::err_ok();
-    }
-    var result: u32 = (b0 & 0x7F);
-    var shift: u32 = 7;
-    while true {
-        let b, e = r_byte(r);
-        if !wtype::err_is_ok(e) { return 0, e; }
-        let low: u32 = b & 0x7F;
-        if shift == 28 {
-            if low > 0x0F {
-                return 0, r_err(r, "unsigned LEB overflow");
-            }
-            if (b & 0x80) != 0 { return 0, r_err(r, "unterminated LEB"); }
-        }
-        result |= low << shift;
-        if (b & 0x80) == 0 {
-            return result, wtype::err_ok();
-        }
-        shift += 7;
-    }
-    return 0, r_err(r, "unterminated LEB");
+    let v, e = r_unsigned(r, 32);
+    return v as u32, e;
 }
 
 fn r_u64(r: Reader&) -> u64, wtype::Error {
+    return r_unsigned(r, 64);
+}
+
+fn r_unsigned(r: Reader&, bits: u32) -> u64, wtype::Error {
+    if bits == 0 || bits > 64 { return 0, r_err(r, "unsupported integer width"); }
     var result: u64 = 0;
     var shift: u32 = 0;
-    while true {
+    while shift < bits {
         let b, e = r_byte(r);
         if !wtype::err_is_ok(e) { return 0, e; }
         let low: u64 = b & 0x7F;
-        if shift == 63 {
-            if low > 1 {
-                return 0, r_err(r, "unsigned LEB overflow");
-            }
-            if (b & 0x80) != 0 { return 0, r_err(r, "unterminated LEB"); }
+        if shift + 7 > bits && (low >> (bits - shift)) != 0 {
+            return 0, r_err(r, "unsigned LEB overflow");
         }
         result |= low << shift;
-        if (b & 0x80) == 0 {
-            return result, wtype::err_ok();
-        }
+        if (b & 0x80) == 0 { return result, wtype::err_ok(); }
         shift += 7;
     }
     return 0, r_err(r, "unterminated LEB");
 }
 
 fn r_signed(r: Reader&, bits: u32) -> i64, wtype::Error {
+    if bits == 0 || bits > 64 { return 0, r_err(r, "unsupported integer width"); }
     var result: u64 = 0;
     var shift: u32 = 0;
     var b: u8 = 0;

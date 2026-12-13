@@ -145,7 +145,21 @@ root struct BranchHints {
     diag_bytes: u8[>..] = [],
 }
 
+// Retained while streaming bodies so that section and body costs add up.
+// Budget failures are reported after checking the entire binary syntax.
+struct DecodeBudget {
+    instructions: i64 = 0,
+    immediates: i64 = 0,
+    element_items: u64 = 0,
+    over_instructions: bool = false,
+    over_locals: bool = false,
+    over_total_locals: bool = false,
+    over_declarations: bool = false,
+    over_group: bool = false,
+}
+
 root struct Module {
+    budget: DecodeBudget = DecodeBudget {},
     bytes: u8[>..] = [],
     customs: CustomSectionRec[>..] = [],
     subtypes: wtype::SubTypeRec[>..] = [],

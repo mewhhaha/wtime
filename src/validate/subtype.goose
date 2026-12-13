@@ -64,11 +64,16 @@ fn compare_member_value(
 }
 
 fn equivalent_type(m: const wdec::Module&, base1: i64, idx1: u32, base2: i64, idx2: u32) -> bool {
+    var work: i64 = 0x7fffffffffffffff;
+    return equivalent_type_budgeted(m, base1, idx1, base2, idx2, work);
+}
+
+fn equivalent_type_budgeted(m: const wdec::Module&, base1: i64, idx1: u32, base2: i64, idx2: u32, work: i64&) -> bool {
     if base1 + idx1 >= m.subtypes.len || base2 + idx2 >= m.subtypes.len { return false; }
     if base1 == base2 && idx1 == idx2 { return true; }
     let lhs = m.subtypes[base1 + idx1];
     let rhs = m.subtypes[base2 + idx2];
-    if lhs.member_idx != rhs.member_idx { return false; }
+    if lhs.member_idx != rhs.member_idx { work -= 1; return false; }
     var pending: GroupPair[>..] = [];
     pending.push(GroupPair { left: lhs.group_idx, right: rhs.group_idx });
     var pos: i64 = 0;
@@ -76,8 +81,13 @@ fn equivalent_type(m: const wdec::Module&, base1: i64, idx1: u32, base2: i64, id
         let g = m.type_groups[pending[pos].left];
         let h = m.type_groups[pending[pos].right];
         pos += 1;
-        if g.len != h.len { return false; }
+        // Each compared member costs one visit. A new group also
+        // charges for placing its members on the work list.
+        if g.len != h.len { work -= 1; return false; }
+        work -= g.len;
         for i in g.len {
+            work -= 1;
+            if work < 0 { return false; }
             let a = m.subtypes[g.start + i];
             let b = m.subtypes[h.start + i];
             if a.comp_kind != b.comp_kind || a.final_ != b.final_ || a.has_super != b.has_super
@@ -86,6 +96,10 @@ fn equivalent_type(m: const wdec::Module&, base1: i64, idx1: u32, base2: i64, id
             if a.has_super && !compare_type_ref(m, base1 + a.supertype, base2 + b.supertype, g, h, pending) { return false; }
             if a.has_descriptor && !compare_type_ref(m, base1 + a.descriptor, base2 + b.descriptor, g, h, pending) { return false; }
             if a.has_describes && !compare_type_ref(m, base1 + a.describes, base2 + b.describes, g, h, pending) { return false; }
+            if a.comp_kind == wtype::CompositeKind.Func || a.comp_kind == wtype::CompositeKind.Struct {
+                work -= a.len1 + a.len2;
+            }
+            if work < 0 { return false; }
             if a.comp_kind == wtype::CompositeKind.Func {
                 for j in a.len1 {
                     if !compare_member_value(m, base1, base2, g, h, m.val_types[a.start1 + j], m.val_types[b.start1 + j], pending) { return false; }
@@ -110,9 +124,17 @@ fn equivalent_type(m: const wdec::Module&, base1: i64, idx1: u32, base2: i64, id
 }
 
 fn defined_subtype(m: const wdec::Module&, base1: i64, sub_idx: u32, base2: i64, sup_idx: u32) -> bool {
+    var work: i64 = 0x7fffffffffffffff;
+    return defined_subtype_budgeted(m, base1, sub_idx, base2, sup_idx, work);
+}
+
+fn defined_subtype_budgeted(m: const wdec::Module&, base1: i64, sub_idx: u32, base2: i64, sup_idx: u32, work: i64&) -> bool {
     var cur = sub_idx;
     while base1 + cur < m.subtypes.len {
-        if equivalent_type(m, base1, cur, base2, sup_idx) { return true; }
+        work -= 1;
+        if work < 0 { return false; }
+        if equivalent_type_budgeted(m, base1, cur, base2, sup_idx, work) { return true; }
+        if work < 0 { return false; }
         let st = m.subtypes[base1 + cur];
         if !st.has_super || st.supertype >= cur { return false; }
         cur = st.supertype;
@@ -158,6 +180,11 @@ fn heap_top_kind(m: const wdec::Module&, h: wtype::HeapType) -> wtype::HeapKind 
 }
 
 fn heap_matches(m: const wdec::Module&, sub: wtype::HeapType, sup: wtype::HeapType) -> bool {
+    var work: i64 = 0x7fffffffffffffff;
+    return heap_matches_budgeted(m, sub, sup, work);
+}
+
+fn heap_matches_budgeted(m: const wdec::Module&, sub: wtype::HeapType, sup: wtype::HeapType, work: i64&) -> bool {
     if sub == sup { return true; }
     // Bottom types
     if sub.kind == wtype::HeapKind.NoFunc {
@@ -177,7 +204,7 @@ fn heap_matches(m: const wdec::Module&, sub: wtype::HeapType, sup: wtype::HeapTy
     }
     // Exact target only accepts exact same type or matching bottom (handled above)
     if sup.kind == wtype::HeapKind.ExactDefined {
-        return sub.kind == wtype::HeapKind.ExactDefined && equivalent_type(m, 0, sub.idx, 0, sup.idx);
+        return sub.kind == wtype::HeapKind.ExactDefined && equivalent_type_budgeted(m, 0, sub.idx, 0, sup.idx, work);
     }
     // Abstract supertypes
     if sup.kind == wtype::HeapKind.Any {
@@ -220,7 +247,8 @@ fn heap_matches(m: const wdec::Module&, sub: wtype::HeapType, sup: wtype::HeapTy
     // Defined supertype
     if sup.kind == wtype::HeapKind.Defined {
         if sub.kind == wtype::HeapKind.Defined || sub.kind == wtype::HeapKind.ExactDefined {
-            return defined_subtype(m, 0, sub.idx, 0, sup.idx);
+            if sub.idx == sup.idx { return true; }
+            return defined_subtype_budgeted(m, 0, sub.idx, 0, sup.idx, work);
         }
     }
     return false;
@@ -243,12 +271,14 @@ fn storage_matches(m: const wdec::Module&, sub: wtype::StorageType, sup: wtype::
     return val_matches(m, sub.val_type, sup.val_type);
 }
 
-fn field_matches(m: const wdec::Module&, sub: wtype::FieldType, sup: wtype::FieldType) -> bool {
-    if sub.mutable != sup.mutable { return false; }
-    if sub.mutable {
-        return storage_matches(m, sub.storage, sup.storage) && storage_matches(m, sup.storage, sub.storage);
+fn validate_field_subtype(m: const wdec::Module&, sub: wtype::FieldType, sup: wtype::FieldType) -> wtype::Error {
+    if sub.mutable != sup.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "field mutability mismatch"); }
+    if sub.storage.kind != sup.storage.kind { return wtype::err_new(wtype::ErrorKind.Validation, "packed storage mismatch"); }
+    if !storage_matches(m, sub.storage, sup.storage) { return wtype::err_new(wtype::ErrorKind.Validation, "field type mismatch"); }
+    if sub.mutable && !storage_matches(m, sup.storage, sub.storage) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "mutable field must be invariant");
     }
-    return storage_matches(m, sub.storage, sup.storage);
+    return wtype::err_ok();
 }
 
 fn valid_group_value(m: const wdec::Module&, vt: wtype::ValType, end: i64) -> bool {
@@ -302,7 +332,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor relation missing from subtype");
             }
             if sup.final_ {
-                return wtype::err_new(wtype::ErrorKind.Validation, "cannot subtype final type");
+                return wtype::err_new(wtype::ErrorKind.Validation, "cannot extend final type");
             }
             if st.comp_kind != sup.comp_kind {
                 return wtype::err_new(wtype::ErrorKind.Validation, "subtype composite kind mismatch");
@@ -315,12 +345,12 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                     // Contravariant params, covariant results
                     for p in 0..st.len1 {
                         if !val_matches(m, m.val_types[sup.start1 + p], m.val_types[st.start1 + p]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "function subtype parameter mismatch");
+                            return wtype::err_new(wtype::ErrorKind.Validation, "function parameter variance");
                         }
                     }
                     for r in 0..st.len2 {
                         if !val_matches(m, m.val_types[st.start2 + r], m.val_types[sup.start2 + r]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "function subtype result mismatch");
+                            return wtype::err_new(wtype::ErrorKind.Validation, "function result variance");
                         }
                     }
                 },
@@ -329,15 +359,13 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                         return wtype::err_new(wtype::ErrorKind.Validation, "struct subtype has fewer fields");
                     }
                     for f in 0..sup.len1 {
-                        if !field_matches(m, m.fields[st.start1 + f], m.fields[sup.start1 + f]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "struct subtype field mismatch");
-                        }
+                        let ef = validate_field_subtype(m, m.fields[st.start1 + f], m.fields[sup.start1 + f]);
+                        if !wtype::err_is_ok(ef) { return ef; }
                     }
                 },
                 Array => {
-                    if !field_matches(m, m.fields[st.start1], m.fields[sup.start1]) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "array subtype element mismatch");
-                    }
+                    let ef = validate_field_subtype(m, m.fields[st.start1], m.fields[sup.start1]);
+                    if !wtype::err_is_ok(ef) { return ef; }
                 },
                 Cont => {
                     if !defined_subtype(m, 0, st.cont_func, 0, sup.cont_func) {

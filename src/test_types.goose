@@ -7,6 +7,7 @@ import types.features;
 import types.types;
 import decode.module;
 import decode.decoder;
+import validate.subtype;
 
 fn require(ok: bool, label: const u8[:]) {
     if !ok { print("failed ", label); exit(1); }
@@ -97,8 +98,69 @@ fn wire_types() {
     require(wtype::storage_unpacked(field.storage) == wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(0) }), "field reference");
 }
 
+fn reference(kind: wtype::HeapKind, nullable: bool) -> wtype::ValType {
+    return wtype::vt_ref(wtype::RefType { heap: wtype::heap_abstract(kind), nullable: nullable });
+}
+
+// t107. Build the transitive closure from the direct edges of the spec
+// lattice independently of the validator's heap family classification.
+fn subtype_matrix() {
+    let m = wdec::Module {};
+    let kinds: wtype::HeapKind[14] = [
+        wtype::HeapKind.Any, wtype::HeapKind.Eq, wtype::HeapKind.I31, wtype::HeapKind.Struct,
+        wtype::HeapKind.Array, wtype::HeapKind.None, wtype::HeapKind.Func, wtype::HeapKind.NoFunc,
+        wtype::HeapKind.Extern, wtype::HeapKind.NoExtern, wtype::HeapKind.Exn,
+        wtype::HeapKind.NoExn, wtype::HeapKind.Cont, wtype::HeapKind.NoCont,
+    ];
+    let from_idx: i64[11] = [5, 5, 5, 2, 3, 4, 1, 7, 9, 11, 13];
+    let to_idx: i64[11] = [2, 3, 4, 1, 1, 1, 0, 6, 8, 10, 12];
+    for a in kinds.len {
+        var seen: bool[14] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+        seen[a] = true;
+        for _ in kinds.len {
+            for j in from_idx.len {
+                if seen[from_idx[j]] { seen[to_idx[j]] = true; }
+            }
+        }
+        for b in kinds.len {
+            for i in 4 {
+                let na = (i & 1) != 0;
+                let nb = (i & 2) != 0;
+                let matches = wval::val_matches(m, reference(kinds[a], na), reference(kinds[b], nb));
+                require(matches == (seen[b] && (!na || nb)), "t107 reference lattice");
+            }
+        }
+    }
+    let scalars: wtype::ValType[5] = [wtype::vt_i32(), wtype::vt_i64(), wtype::vt_f32(), wtype::vt_f64(), wtype::vt_v128()];
+    for a in scalars.len {
+        for b in scalars.len {
+            require(wval::val_matches(m, scalars[a], scalars[b]) == (a == b), "t107 scalar lattice");
+        }
+    }
+    let eq = wtype::StorageType { val_type: reference(wtype::HeapKind.Eq, true), .. };
+    let any = wtype::StorageType { val_type: reference(wtype::HeapKind.Any, true), .. };
+    let fields: wtype::FieldType[4] = [
+        wtype::FieldType { storage: eq, mutable: false }, wtype::FieldType { storage: any, mutable: false },
+        wtype::FieldType { storage: eq, mutable: true }, wtype::FieldType { storage: any, mutable: true },
+    ];
+    for a in fields.len {
+        for b in fields.len {
+            let e = wval::validate_field_subtype(m, fields[a], fields[b]);
+            require(wtype::err_is_ok(e) == (a == b || (a == 0 && b == 1)), "t107 field variance");
+        }
+    }
+    let byte = wtype::FieldType { storage: wtype::StorageType { kind: wtype::StorageKind.I8, .. }, .. };
+    let short = wtype::FieldType { storage: wtype::StorageType { kind: wtype::StorageKind.I16, .. }, .. };
+    let word = wtype::FieldType { storage: wtype::StorageType { val_type: wtype::vt_i32(), .. }, .. };
+    let widths = wval::validate_field_subtype(m, byte, short);
+    require(!wtype::err_is_ok(widths), "t107 packed widths");
+    let packed = wval::validate_field_subtype(m, byte, word);
+    require(!wtype::err_is_ok(packed), "t107 packed and unpacked");
+}
+
 fn main() {
     policies();
+    subtype_matrix();
     errors();
     wire_types();
 }

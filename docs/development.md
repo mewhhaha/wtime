@@ -92,6 +92,14 @@ The CLI comparison uses a single Rust-encoded module for both programs in each c
 
 The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the nine generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
 
+### Decoder and validator replay
+
+The [frontend comparison](../scripts/check_frontend.py) replays 1,042 calls from 111 Rust v0.15.0 tests. Each record specifies the original module, feature set, limits and result including diagnostic text and byte offset. There are 545 decoder and 497 validator calls. The harness also sends each validator input to the streaming entrypoint. Custom budgets use full validation, and streaming failures retry a full decode to preserve error order. The decoder tests inspect returned fields including instruction offsets, custom section data, branch hints, descriptors, imports and element types.
+
+The fixture is part of the end-to-end suite. Regenerate it with `python3 -B scripts/check_frontend.py --capture` in a checkout with the Rust commit and Cargo available. This runs the original decoder and validator packages with temporary instrumentation in a disposable checkout. Normal replay requires neither Rust nor network access.
+
+The [incremental validator](../src/validate/incremental.goose) accepts per-body cache reservations in definition order. Supply fresh module and validator arenas and call `ensure_body_validated` before using a deferred body. Only reuse reservations derived from the same body. The loader retains the input bytes and policy and checks that a body fits its reservation before publishing decoded instructions. [The deferred call test](../src/test_incremental.goose) checks the Rust work thresholds, repeat requests, invalid indices and rollback. This API is separate from the AOT artifact cache.
+
 ### Probe and feature profiles
 
 The [Goose probe](../src/wtime_probe.goose) implements the development JSON protocol from `wtime-conformance`. Pass a profile and module to validate, then optionally a comma-separated list of zero-argument exports to invoke on one instance. The historical mode names are report labels. Metered invocations use the source interpreter. The probe reserves 3,072 Wasm pages to fit the harness’s 256 MiB process limit. Very large inputs may hit a Goose allocation limit first.
@@ -117,10 +125,10 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | --- | ---: | --- |
 | wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
 | wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
-| wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
+| wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
-| wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
+| wtime-validate | 99 | 93 tests contribute calls to replay. Two direct subtype tests and the deferred call test run separately. Three Rust compile-fail tests for immutable certificates remain open. Replay does not cover every assertion on projected bodies, parallel workers or retained policies. |
 
 Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
 
