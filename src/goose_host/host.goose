@@ -47,8 +47,9 @@ let G_NOOP_ZERO_I64: u32 = 92;
 let G_NOOP_ZERO_F32: u32 = 93;
 let G_NOOP_ZERO_F64: u32 = 94;
 
-fn goose_bind_module_imports(eng: const wrt::Engine&, mod_id: i64, s: wrt::Store&) {
-    wwasi::wasi_register_imports(s);
+fn goose_bind_module_imports(eng: wrt::Engine&, mod_id: i64, s: wrt::Store&) -> wtype::Error {
+    let wasi = wwasi::wasi_register_imports(eng, s);
+    if !wtype::err_is_ok(wasi) { return wasi; }
     let me = eng.modules[mod_id];
     for i in me.imports_start..me.imports_start + me.imports_len {
         let imp = eng.pool.imports[i];
@@ -61,11 +62,6 @@ fn goose_bind_module_imports(eng: const wrt::Engine&, mod_id: i64, s: wrt::Store
         if already { continue; }
 
         let st = eng.pool.subtypes[me.subtypes_start + (imp.type_idx as i64)];
-        var params: wtype::ValType[>..] = [];
-        for p in 0..st.len1 { params.push(eng.pool.val_types[st.start1 + p]); }
-        var results: wtype::ValType[>..] = [];
-        for r in 0..st.len2 { results.push(eng.pool.val_types[st.start2 + r]); }
-
         var hid: u32 = G_NOOP_VOID;
         if mname == "goose" {
             if iname == "write" || iname == "print_str" || iname == "print_bytes" { hid = G_WRITE; }
@@ -99,15 +95,18 @@ fn goose_bind_module_imports(eng: const wrt::Engine&, mod_id: i64, s: wrt::Store
             else if iname == "gs_sqrtf" { hid = G_SQRTF; }
             else if iname == "exit" || iname == "gs_exit" { hid = G_OS_EXIT; }
         }
-        if hid == G_NOOP_VOID && results.len == 1 {
-            if results[0].kind == wtype::ValKind.I64 { hid = G_NOOP_ZERO_I64; }
-            else if results[0].kind == wtype::ValKind.F32 { hid = G_NOOP_ZERO_F32; }
-            else if results[0].kind == wtype::ValKind.F64 { hid = G_NOOP_ZERO_F64; }
+        if hid == G_NOOP_VOID && st.len2 == 1 {
+            if eng.pool.val_types[st.start2].kind == wtype::ValKind.I64 { hid = G_NOOP_ZERO_I64; }
+            else if eng.pool.val_types[st.start2].kind == wtype::ValKind.F32 { hid = G_NOOP_ZERO_F32; }
+            else if eng.pool.val_types[st.start2].kind == wtype::ValKind.F64 { hid = G_NOOP_ZERO_F64; }
             else { hid = G_NOOP_ZERO_I32; }
         }
-        let packed_id: u32 = ((params.len as! u32) << 16) | (hid & 0xFFFF);
-        let _ = wrt::store_add_host_func(s, mname, iname, wrt::HOST_GOOSE, packed_id, params, results);
+        let packed_id: u32 = ((st.len1 as! u32) << 16) | (hid & 0xFFFF);
+        let addr, err = wrt::store_create_module_host_func(eng, s, mod_id, imp.type_idx, wrt::HOST_GOOSE, packed_id);
+        if !wtype::err_is_ok(err) { return err; }
+        wrt::store_define_link(s, mname, iname, wrt::ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
     }
+    return wtype::err_ok();
 }
 
 fn goose_pop_ptr_len(s: wrt::Store&, maddr: u32, out: u8[>..]&) -> wtype::Error {

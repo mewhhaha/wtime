@@ -250,6 +250,7 @@ struct FuncInst {
     inst_id: i64 = 0,
     local_idx: i64 = 0,
     type_idx: u32 = 0,       // module-local type idx (for guest)
+    host_canonical: u32 = 0,
     host_kind: u32 = 0,
     host_id: u32 = 0,
     host_params_start: i64 = 0,
@@ -424,7 +425,12 @@ struct RunOutcome {
 let MEM_CHUNK_SHIFT: u32 = 16;
 let MEM_CHUNK_SIZE: i64 = 65536;
 
+var next_store_id: u64 = 1;
+
 root struct Store {
+    store_id: u64 = 0,
+    features: wtype::FeatureSet = wtype::FeatureSet {},
+    engine_id: u64 = 0,
     limits: wtype::ResourceLimits = wtype::ResourceLimits {},
 
     funcs: FuncInst[>..] = [],
@@ -511,6 +517,10 @@ root struct Store {
 }
 
 fn store_init(s: Store&, eng: const Engine&) {
+    s.store_id = next_store_id;
+    next_store_id += 1;
+    s.engine_id = eng.engine_id;
+    s.features = eng.config.features;
     s.limits = eng.config.limits;
     s.fuel_active = s.limits.has_fuel;
     s.fuel_remaining = s.limits.fuel;
@@ -963,32 +973,72 @@ fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8
     return ExternVal {}, false;
 }
 
-fn store_add_host_func(
-    s: Store&,
-    mod_name: const u8[:],
-    item_name: const u8[:],
-    host_kind: u32,
-    host_id: u32,
-    params: const wtype::ValType[:],
-    results: const wtype::ValType[:],
-) -> u32 {
-    let ps = s.host_val_types.len;
-    for p in params { s.host_val_types.push(p); }
-    let rs = s.host_val_types.len;
-    for r in results { s.host_val_types.push(r); }
+fn reserve_objects(s: const Store&, count: i64) -> wtype::Error {
+    let n = s.funcs.len + s.mems.len + s.tables.len + s.globals.len + s.instances.len
+        + s.tags.len + s.exns.len + s.gc_objs.len;
+    if n + count > s.limits.max_store_objects {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Store object budget");
+    }
+    return wtype::err_ok();
+}
+
+fn append_host_func(s: Store&, fi: FuncInst, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> u32 {
+    var host = fi;
+    host.is_host = true;
+    host.host_params_start = s.host_val_types.len;
+    host.host_params_len = params.len;
+    s.host_val_types.append(params);
+    host.host_results_start = s.host_val_types.len;
+    host.host_results_len = results.len;
+    s.host_val_types.append(results);
     let addr = s.funcs.len as u32;
-    s.funcs.push(FuncInst {
-        is_host: true,
-        host_kind: host_kind,
-        host_id: host_id,
-        host_params_start: ps,
-        host_params_len: params.len,
-        host_results_start: rs,
-        host_results_len: results.len,
-        ..
-    });
-    store_define_link(s, mod_name, item_name, ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
+    s.funcs.push(host);
     return addr;
+}
+
+fn store_create_host_func(eng: Engine&, s: Store&, kind: u32, id: u32,
+    params: const wtype::ValType[:], results: const wtype::ValType[:]) -> u32, wtype::Error {
+    if eng.engine_id != s.engine_id { return 0, wtype::err_new(wtype::ErrorKind.Host, "store belongs to another engine"); }
+    let limit = reserve_objects(s, 1);
+    if !wtype::err_is_ok(limit) { return 0, limit; }
+    let index, err = intern_host_signature(eng, params, results);
+    if !wtype::err_is_ok(err) { return 0, err; }
+    let fi = FuncInst { mod_id: -1, inst_id: -1, host_canonical: index, host_kind: kind, host_id: id, .. };
+    return append_host_func(s, fi, params, results), wtype::err_ok();
+}
+
+fn store_create_module_host_func(eng: const Engine&, s: Store&, mod_id: i64, type_idx: u32, kind: u32, id: u32) -> u32, wtype::Error {
+    if eng.engine_id != s.engine_id { return 0, wtype::err_new(wtype::ErrorKind.Host, "module belongs to another engine"); }
+    let limit = reserve_objects(s, 1);
+    if !wtype::err_is_ok(limit) { return 0, limit; }
+    if mod_id < 0 || mod_id >= eng.modules.len || type_idx >= eng.modules[mod_id].subtypes_len {
+        return 0, wtype::err_new(wtype::ErrorKind.Host, "host function type index");
+    }
+    let st = eng.pool.subtypes[eng.modules[mod_id].subtypes_start + type_idx];
+    if st.comp_kind != wtype::CompositeKind.Func {
+        return 0, wtype::err_new(wtype::ErrorKind.Host, "host function requires function type");
+    }
+    let fi = FuncInst { mod_id: mod_id, inst_id: -1, type_idx: type_idx,
+        host_canonical: canonical_id(eng, mod_id, type_idx).index, host_kind: kind, host_id: id, .. };
+    return append_host_func(s, fi, eng.pool.val_types[st.start1..st.start1 + st.len1],
+                            eng.pool.val_types[st.start2..st.start2 + st.len2]), wtype::err_ok();
+}
+
+fn store_create_typed_host_func(eng: const Engine&, s: Store&, inst_id: i64, type_idx: u32, kind: u32, id: u32) -> u32, wtype::Error {
+    if inst_id < 0 || inst_id >= s.instances.len {
+        return 0, wtype::err_new(wtype::ErrorKind.Host, "invalid instance");
+    }
+    let addr, err = store_create_module_host_func(eng, s, s.instances[inst_id].mod_id, type_idx, kind, id);
+    if wtype::err_is_ok(err) { s.funcs[addr].inst_id = inst_id; }
+    return addr, err;
+}
+
+fn store_add_host_func(eng: Engine&, s: Store&, mod_name: const u8[:], item_name: const u8[:],
+    kind: u32, id: u32, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> wtype::Error {
+    let addr, err = store_create_host_func(eng, s, kind, id, params, results);
+    if !wtype::err_is_ok(err) { return err; }
+    store_define_link(s, mod_name, item_name, ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
+    return wtype::err_ok();
 }
 
 fn store_instance_export(s: const Store&, inst_id: i64, name: const u8[:]) -> ExternVal, bool {

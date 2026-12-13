@@ -111,14 +111,14 @@ fn grow_group_index(eng: Engine&) {
     }
 }
 
-fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeGroupRec, key: u8[>..]&) -> wtype::Error {
-    if g.len == 0 { return wtype::err_ok(); }
+fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeGroupRec, key: u8[>..]&) -> u32, wtype::Error {
+    if g.len == 0 { return 0, wtype::err_ok(); }
     let limits = eng.config.limits;
     var ctx = GroupContext { module_base: base, group: g, remaining: limits.max_type_work, .. };
     key.clear();
     let retained = group_key(eng, m, ctx, key);
-    if ctx.remaining < 0 { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical type work limit"); }
-    if ctx.invalid_ref { return wtype::err_new(wtype::ErrorKind.Validation, "type reference outside recursion group"); }
+    if ctx.remaining < 0 { return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical type work limit"); }
+    if ctx.invalid_ref { return 0, wtype::err_new(wtype::ErrorKind.Validation, "type reference outside recursion group"); }
 
     if eng.canonical_buckets.len > 0 {
         let b = group_bucket(key, eng.canonical_buckets.len);
@@ -126,8 +126,7 @@ fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeG
         while id >= 0 {
             let group = eng.canonical_groups[id];
             if key == eng.canonical_keys[group.key_start..group.key_start + group.key_len] {
-                for j in g.len { eng.canonical_ids.push(group.first + (j as u32)); }
-                return wtype::err_ok();
+                return group.first, wtype::err_ok();
             }
             id = group.next;
         }
@@ -138,19 +137,19 @@ fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeG
     // precede their children.
     let first = eng.canonical_parents.len;
     if eng.canonical_bytes + retained > limits.max_canonical_type_bytes {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical registry byte limit");
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical registry byte limit");
     }
     if first + g.len > limits.max_canonical_types || first + g.len >= 0x80000000 {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical type identity limit");
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical type identity limit");
     }
     for i in g.start..g.start + g.len {
         var current = i;
         while true {
-            if ctx.remaining <= 0 { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical supertype work limit"); }
+            if ctx.remaining <= 0 { return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical supertype work limit"); }
             ctx.remaining -= 1;
             let t = m.subtypes[current];
             if !t.has_super { break; }
-            if t.supertype >= current { return wtype::err_new(wtype::ErrorKind.Validation, "cyclic declared supertypes"); }
+            if t.supertype >= current { return 0, wtype::err_new(wtype::ErrorKind.Validation, "cyclic declared supertypes"); }
             current = t.supertype;
         }
     }
@@ -163,24 +162,28 @@ fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeG
     eng.canonical_bytes += retained;
     for i in g.start..g.start + g.len {
         let t = m.subtypes[i];
-        let parent: i64 = if t.has_super { eng.canonical_ids[base + t.supertype] as i64 } else { -1 };
-        eng.canonical_ids.push(eng.canonical_parents.len as u32);
+        let parent: i64 = if !t.has_super { -1 } else if t.supertype < g.start {
+            eng.canonical_ids[base + t.supertype] as i64
+        } else {
+            first + t.supertype - g.start
+        };
         eng.canonical_parents.push(parent);
     }
-    return wtype::err_ok();
+    return first as u32, wtype::err_ok();
 }
 
 fn intern_module_types(eng: Engine&, m: const wdec::Module&) -> wtype::Error {
     let base = eng.canonical_ids.len;
     var key: u8[>..] = [];
     for g in m.type_groups {
-        let err = intern_group(eng, m, base, g, key);
+        let first, err = intern_group(eng, m, base, g, key);
         if !wtype::err_is_ok(err) {
             // Previous successful groups stay interned. No source index
             // from the rejected module can become part of the next module.
             eng.canonical_ids.resize(base, 0);
             return err;
         }
+        for j in g.len { eng.canonical_ids.push(first + (j as u32)); }
     }
     return wtype::err_ok();
 }
@@ -205,4 +208,20 @@ fn canonical_subtype(eng: const Engine&, actual: CanonicalTypeId, expected: Cano
         cursor = eng.canonical_parents[cursor];
     }
     return false, wtype::err_ok();
+}
+
+// Untyped host callbacks use a single final function in its own group.
+// Only compiled modules contribute entries to the source index mapping.
+fn intern_host_signature(eng: Engine&, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> u32, wtype::Error {
+    var m = wdec::Module {};
+    m.val_types.append(params);
+    m.val_types.append(results);
+    for v in m.val_types {
+        if v.kind == wtype::ValKind.Ref && (v.ref_type.heap.kind == wtype::HeapKind.Defined || v.ref_type.heap.kind == wtype::HeapKind.ExactDefined) {
+            return 0, wtype::err_new(wtype::ErrorKind.Host, "concrete host reference types require create_typed_host_func with an Instance");
+        }
+    }
+    m.subtypes.push(wtype::SubTypeRec { len1: params.len, start2: params.len, len2: results.len, .. });
+    var key: u8[>..] = [];
+    return intern_group(eng, m, 0, wtype::TypeGroupRec { len: 1, .. }, key);
 }

@@ -110,7 +110,13 @@ fn main() {
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
         var store = wrt::Store {};
         wrt::store_init(store, eng);
-        wwasi::wasi_register_imports(store);
+        let hosts = wwasi::wasi_register_imports(eng, store);
+        if !wtype::err_is_ok(hosts) {
+            write_stderr("wtime-run: ");
+            write_stderr(hosts.msg);
+            write_stderr("\n");
+            exit(wtype::cli_exit_code(hosts.kind));
+        }
         wwasi::wasi_add_arg(store, argv[2]);
         for i in 3..argv.len {
             if argv[i] != "--" { wwasi::wasi_add_arg(store, argv[i]); }

@@ -9,6 +9,7 @@ import types.features;
 import types.types;
 import runtime.store;
 import runtime.exec;
+import runtime.host;
 import conformance.sexpr;
 import conformance.workers;
 import conformance.compatibility;
@@ -17,7 +18,7 @@ import conformance.vectors;
 import conformance.wat;
 
 // Spectest host module setup
-fn register_spectest(s: wrt::Store&, memory64: bool) {
+fn register_spectest(eng: wrt::Engine&, s: wrt::Store&, memory64: bool) -> wtype::Error {
     let i32_t = wtype::vt_i32();
     let i64_t = wtype::vt_i64();
     let f32_t = wtype::vt_f32();
@@ -31,40 +32,45 @@ fn register_spectest(s: wrt::Store&, memory64: bool) {
     let p_ff: wtype::ValType[>..] = [f64_t, f64_t];
     let r0: wtype::ValType[>..] = [];
 
-    let _ = wrt::store_add_host_func(s, "spectest", "print", wrt::HOST_SPECTEST, 0, p0, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_i32", wrt::HOST_SPECTEST, 1, p_i32, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_i64", wrt::HOST_SPECTEST, 2, p_i64, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_f32", wrt::HOST_SPECTEST, 3, p_f32, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_f64", wrt::HOST_SPECTEST, 4, p_f64, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_i32_f32", wrt::HOST_SPECTEST, 5, p_if, r0);
-    let _ = wrt::store_add_host_func(s, "spectest", "print_f64_f64", wrt::HOST_SPECTEST, 6, p_ff, r0);
+    fn bind(name: const u8[:], id: u32, params: const wtype::ValType[:], results: const wtype::ValType[:]) {
+        let err = wrt::store_add_host_func(eng, s, "spectest", name, wrt::HOST_SPECTEST, id, params, results);
+        if !wtype::err_is_ok(err) { return err from register_spectest; }
+    }
+    bind("print", 0, p0, r0);
+    bind("print_i32", 1, p_i32, r0);
+    bind("print_i64", 2, p_i64, r0);
+    bind("print_f32", 3, p_f32, r0);
+    bind("print_f64", 4, p_f64, r0);
+    bind("print_i32_f32", 5, p_if, r0);
+    bind("print_f64_f64", 6, p_ff, r0);
 
-    let g0 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: i32_t, mutable: false }, val: wtype::val_i32(666) });
-    wrt::store_define_link(s, "spectest", "global_i32", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g0 });
-    let g1 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: i64_t, mutable: false }, val: wtype::val_i64(666) });
-    wrt::store_define_link(s, "spectest", "global_i64", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g1 });
-    let g2 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: f32_t, mutable: false }, val: wtype::val_f32_bits(binary::bits_of_f32(666.6)) });
-    wrt::store_define_link(s, "spectest", "global_f32", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g2 });
-    let g3 = s.globals.len as u32;
-    s.globals.push(wrt::GlobalInst { mod_id: -1, ty: wtype::GlobalType { value: f64_t, mutable: false }, val: wtype::val_f64_bits(binary::bits_of_f64(666.6)) });
-    wrt::store_define_link(s, "spectest", "global_f64", wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: g3 });
+    fn bind_global(name: const u8[:], ty: wtype::ValType, v: wtype::Value) {
+        let addr, err = wrt::store_create_global(eng, s, wtype::GlobalType { value: ty, mutable: false }, v);
+        if !wtype::err_is_ok(err) { return err from register_spectest; }
+        wrt::store_define_link(s, "spectest", name, wrt::ExternVal { kind: wtype::ExternalKind.Global, addr: addr.addr });
+    }
+    bind_global("global_i32", i32_t, wtype::val_i32(666));
+    bind_global("global_i64", i64_t, wtype::val_i64(666));
+    bind_global("global_f32", f32_t, wtype::val_f32_bits(binary::bits_of_f32(666.6)));
+    bind_global("global_f64", f64_t, wtype::val_f64_bits(binary::bits_of_f64(666.6)));
 
     let tt = wtype::TableType { limits: wtype::Limits { min: 10, has_max: true, max: 20 }, index_type: wtype::IndexType.I32, element: wtype::ref_funcref() };
-    let taddr, _ = wrt::table_alloc(s, tt, wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.Func)));
-    wrt::store_define_link(s, "spectest", "table", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: taddr });
+    let taddr, e_taddr = wrt::store_create_table(s, tt);
+    if !wtype::err_is_ok(e_taddr) { return e_taddr; }
+    wrt::store_define_link(s, "spectest", "table", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: taddr.addr });
 
     if memory64 {
         var tt64 = tt;
         tt64.index_type = wtype::IndexType.I64;
-        let t64, _ = wrt::table_alloc(s, tt64, wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.Func)));
-        wrt::store_define_link(s, "spectest", "table64", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: t64 });
+        let t64, e_t64 = wrt::store_create_table(s, tt64);
+        if !wtype::err_is_ok(e_t64) { return e_t64; }
+        wrt::store_define_link(s, "spectest", "table64", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: t64.addr });
     }
     let mt = wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 2 }, index_type: wtype::IndexType.I32, shared: false, page_size_log2: 16 };
-    let maddr, _ = wrt::mem_alloc(s, mt);
-    wrt::store_define_link(s, "spectest", "memory", wrt::ExternVal { kind: wtype::ExternalKind.Memory, addr: maddr });
+    let maddr, e_maddr = wrt::store_create_memory(s, mt);
+    if !wtype::err_is_ok(e_maddr) { return e_maddr; }
+    wrt::store_define_link(s, "spectest", "memory", wrt::ExternVal { kind: wtype::ExternalKind.Memory, addr: maddr.addr });
+    return wtype::err_ok();
 }
 
 fn spectest_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
@@ -293,7 +299,12 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
     let _ = wrt::engine_init(eng, cfg);
     var s = wrt::Store {};
     wrt::store_init(s, eng);
-    register_spectest(s, cfg.features.memory64);
+    let spec_err = register_spectest(eng, s, cfg.features.memory64);
+    if !wtype::err_is_ok(spec_err) {
+        format(report, "FAIL spectest: ", spec_err.msg, "\n");
+        res.failed += 1;
+        return res;
+    }
     wrap_inline_module(doc);
     if doc.roots.len == 0 { return res; }
     for i in 1..doc.roots.len { doc.nodes[doc.roots[i - 1]].next_sibling = doc.roots[i]; }
@@ -327,7 +338,12 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             }
             res.workers += 1;
             s.scope = sc.workers.len - 1;
-            register_spectest(s, cfg.features.memory64);
+            let worker_err = register_spectest(eng, s, cfg.features.memory64);
+            if !wtype::err_is_ok(worker_err) {
+                format(report, "FAIL spectest: ", worker_err.msg, "\n");
+                res.failed += 1;
+                return res;
+            }
             s.scope = scope;
             // All workers, including the parent, must yield even in an infinite loop.
             if !s.fuel_active {

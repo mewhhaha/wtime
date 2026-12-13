@@ -20,7 +20,13 @@ fn main() {
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     var store = wrt::Store {};
     wrt::store_init(store, eng);
-    wwasi::wasi_register_imports(store);
+    let hosts = wwasi::wasi_register_imports(eng, store);
+    if !wtype::err_is_ok(hosts) {
+        write_stderr("wtime-wasi: ");
+        write_stderr(hosts.msg);
+        write_stderr("\n");
+        exit(wtype::cli_exit_code(hosts.kind));
+    }
 
     var mod_path: u8[>..] = [];
     var idx: i64 = 1;

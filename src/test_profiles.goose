@@ -74,7 +74,8 @@ fn check(name: const u8[:], features: wtype::FeatureSet, reject: bool = false, i
     wrt::store_init(s, eng);
     if name == "baseline_host" {
         let sig: wtype::ValType[1] = [wtype::vt_i32()];
-        let _ = wrt::store_add_host_func(s, "m", "f", 1, 2, sig, sig);
+        let host = wrt::store_add_host_func(eng, s, "m", "f", 1, 2, sig, sig);
+        if !wtype::err_is_ok(host) { print(name, " host error ", host.msg); exit(1); }
     }
     let inst, ei = wrt::instantiate_module(eng, s, mid);
     if !wtype::err_is_ok(ei) { print(name, " link error ", ei.msg); exit(1); }

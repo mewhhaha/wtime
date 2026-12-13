@@ -69,7 +69,13 @@ fn main() {
         write_stderr(msg);
         exit(wtype::cli_exit_code(ec.kind));
     }
-    wgoose::goose_bind_module_imports(eng, mod_id, store);
+    let hosts = wgoose::goose_bind_module_imports(eng, mod_id, store);
+    if !wtype::err_is_ok(hosts) {
+        write_stderr("wtime-goose: ");
+        write_stderr(hosts.msg);
+        write_stderr("\n");
+        exit(wtype::cli_exit_code(hosts.kind));
+    }
     let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid =>
         wgoose::goose_dispatch(store, hk, hid)
     };

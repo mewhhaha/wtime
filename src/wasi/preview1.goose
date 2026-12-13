@@ -53,7 +53,7 @@ fn wasi_add_preopen(s: wrt::Store&, dir: const u8[:]) {
     s.host_preopen_lens.push(dir.len);
 }
 
-fn wasi_register_imports(s: wrt::Store&) {
+fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     let i32_t = wtype::vt_i32();
     let i64_t = wtype::vt_i64();
     let p0: wtype::ValType[>..] = [];
@@ -68,29 +68,34 @@ fn wasi_register_imports(s: wrt::Store&) {
     let r1: wtype::ValType[>..] = [i32_t];
 
     let modn: const u8[:] = "wasi_snapshot_preview1";
-    let _ = wrt::store_add_host_func(s, modn, "args_get", wrt::HOST_WASI, WASI_ARGS_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "args_sizes_get", wrt::HOST_WASI, WASI_ARGS_SIZES_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "environ_get", wrt::HOST_WASI, WASI_ENVIRON_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "environ_sizes_get", wrt::HOST_WASI, WASI_ENVIRON_SIZES_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "clock_res_get", wrt::HOST_WASI, WASI_CLOCK_RES_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "clock_time_get", wrt::HOST_WASI, WASI_CLOCK_TIME_GET, p_clk, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_close", wrt::HOST_WASI, WASI_FD_CLOSE, p1, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_fdstat_get", wrt::HOST_WASI, WASI_FD_FDSTAT_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_prestat_get", wrt::HOST_WASI, WASI_FD_PRESTAT_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_prestat_dir_name", wrt::HOST_WASI, WASI_FD_PRESTAT_DIR_NAME, p3, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_read", wrt::HOST_WASI, WASI_FD_READ, p4, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_write", wrt::HOST_WASI, WASI_FD_WRITE, p4, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_seek", wrt::HOST_WASI, WASI_FD_SEEK, p_seek, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_sync", wrt::HOST_WASI, WASI_FD_SYNC, p1, r1);
-    let _ = wrt::store_add_host_func(s, modn, "fd_datasync", wrt::HOST_WASI, WASI_FD_SYNC, p1, r1);
-    let _ = wrt::store_add_host_func(s, modn, "path_create_directory", wrt::HOST_WASI, WASI_PATH_CREATE_DIR, p3, r1);
-    let _ = wrt::store_add_host_func(s, modn, "path_unlink_file", wrt::HOST_WASI, WASI_PATH_UNLINK_FILE, p3, r1);
-    let _ = wrt::store_add_host_func(s, modn, "path_remove_directory", wrt::HOST_WASI, WASI_PATH_REMOVE_DIR, p3, r1);
-    let _ = wrt::store_add_host_func(s, modn, "path_rename", wrt::HOST_WASI, WASI_PATH_RENAME, p_ren, r1);
-    let _ = wrt::store_add_host_func(s, modn, "poll_oneoff", wrt::HOST_WASI, WASI_POLL_ONEOFF, p4, r1);
-    let _ = wrt::store_add_host_func(s, modn, "proc_exit", wrt::HOST_WASI, WASI_PROC_EXIT, p1, r0);
-    let _ = wrt::store_add_host_func(s, modn, "random_get", wrt::HOST_WASI, WASI_RANDOM_GET, p2, r1);
-    let _ = wrt::store_add_host_func(s, modn, "sched_yield", wrt::HOST_WASI, WASI_SCHED_YIELD, p0, r1);
+    fn bind(name: const u8[:], id: u32, params: const wtype::ValType[:], results: const wtype::ValType[:]) {
+        let err = wrt::store_add_host_func(eng, s, modn, name, wrt::HOST_WASI, id, params, results);
+        if !wtype::err_is_ok(err) { return err from wasi_register_imports; }
+    }
+    bind("args_get", WASI_ARGS_GET, p2, r1);
+    bind("args_sizes_get", WASI_ARGS_SIZES_GET, p2, r1);
+    bind("environ_get", WASI_ENVIRON_GET, p2, r1);
+    bind("environ_sizes_get", WASI_ENVIRON_SIZES_GET, p2, r1);
+    bind("clock_res_get", WASI_CLOCK_RES_GET, p2, r1);
+    bind("clock_time_get", WASI_CLOCK_TIME_GET, p_clk, r1);
+    bind("fd_close", WASI_FD_CLOSE, p1, r1);
+    bind("fd_fdstat_get", WASI_FD_FDSTAT_GET, p2, r1);
+    bind("fd_prestat_get", WASI_FD_PRESTAT_GET, p2, r1);
+    bind("fd_prestat_dir_name", WASI_FD_PRESTAT_DIR_NAME, p3, r1);
+    bind("fd_read", WASI_FD_READ, p4, r1);
+    bind("fd_write", WASI_FD_WRITE, p4, r1);
+    bind("fd_seek", WASI_FD_SEEK, p_seek, r1);
+    bind("fd_sync", WASI_FD_SYNC, p1, r1);
+    bind("fd_datasync", WASI_FD_SYNC, p1, r1);
+    bind("path_create_directory", WASI_PATH_CREATE_DIR, p3, r1);
+    bind("path_unlink_file", WASI_PATH_UNLINK_FILE, p3, r1);
+    bind("path_remove_directory", WASI_PATH_REMOVE_DIR, p3, r1);
+    bind("path_rename", WASI_PATH_RENAME, p_ren, r1);
+    bind("poll_oneoff", WASI_POLL_ONEOFF, p4, r1);
+    bind("proc_exit", WASI_PROC_EXIT, p1, r0);
+    bind("random_get", WASI_RANDOM_GET, p2, r1);
+    bind("sched_yield", WASI_SCHED_YIELD, p0, r1);
+    return wtype::err_ok();
 }
 
 fn wasi_mem_addr(s: const wrt::Store&) -> u32, bool {

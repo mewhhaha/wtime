@@ -118,13 +118,17 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
 | wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
-| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
+| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Collection, ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
 | wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
 
 Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap. GC mark work limits still need runtime enforcement.
 
 Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. `src/test_canonical.goose` covers the registry cases from Rust, including cross-engine identity, descriptor links, exact matches, hash collisions and the work and byte boundaries. The byte thresholds have been checked on x64 only.
+
+[The host harness](../src/test_hosts.goose) ports ten Rust cases. These cover t007 foreign global handles, t038 table budgets, the four t040 callback tests, t043 memory bounds, t109 null reference families, t152 exact imports and t162 host memory features. Additional checks exercise tag identity, cross-engine registration, object reservations and result types. The conformance runner builds the spectest module with these same host interfaces.
+
+Use `store_create_host_func` for abstract signatures or bind a validated type with `store_create_module_host_func` or `store_create_typed_host_func`. The latter accepts an instance. Callbacks dispatch by kind and ID, consume arguments on the Store stack and leave their results there. The runtime validates argument and result types. [Host memory, table and global interfaces](../src/runtime/host.goose) check store identity and handle kind. Functions and instances still expose local numeric addresses. Slot retirement, general handle generations and host suspension remain open.
 
 The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
 

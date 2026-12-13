@@ -28,17 +28,29 @@ fn eng_is_supertype(eng: const Engine&, m1: i64, sub: u32, m2: i64, sup: u32) ->
     return matches;
 }
 
-fn eng_func_sig_matches(eng: const Engine&, m1: i64, t1: u32, m2: i64, t2: u32) -> bool {
-    eng_subtype(eng, m1, t1).comp_kind == wtype::CompositeKind.Func
-        && eng_is_supertype(eng, m1, t1, m2, t2)
-}
-
 fn pooled_ref(eng: const Engine&, mod_id: i64, ty: wtype::RefType) -> wtype::RefType {
     var result = ty;
     if ty.heap.kind == wtype::HeapKind.Defined || ty.heap.kind == wtype::HeapKind.ExactDefined {
         result.heap.idx += eng.modules[mod_id].subtypes_start as u32;
     }
     return result;
+}
+
+fn null_matches(eng: const Engine&, mod_id: i64, source: wtype::HeapType, expected: wtype::RefType) -> bool {
+    if !expected.nullable { return false; }
+    if source.kind == wtype::HeapKind.Defined || source.kind == wtype::HeapKind.ExactDefined {
+        if mod_id < 0 || source.idx >= eng.modules[mod_id].subtypes_len { return false; }
+    }
+    let actual = pooled_ref(eng, mod_id, wtype::RefType { heap: source, .. });
+    return wval::heap_top_kind(eng.pool, actual.heap) == wval::heap_top_kind(eng.pool, pooled_ref(eng, mod_id, expected).heap);
+}
+
+fn convert_extern(r: wtype::RefVal&, external: bool) {
+    if r.kind == wtype::RefKind.Null {
+        r.heap = wtype::heap_abstract(if external { wtype::HeapKind.NoExtern } else { wtype::HeapKind.None });
+    } else {
+        r.external = external;
+    }
 }
 
 fn linked_ref_matches(eng: const Engine&, m1: i64, a: wtype::RefType, m2: i64, b: wtype::RefType) -> bool {
@@ -54,22 +66,15 @@ fn linked_ref_matches(eng: const Engine&, m1: i64, a: wtype::RefType, m2: i64, b
     return wval::ref_matches(eng.pool, pooled_ref(eng, m1, a), pooled_ref(eng, m2, b));
 }
 
-fn func_inst_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: i64, type_idx: u32) -> bool {
-    if !fi.is_host { return eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, type_idx); }
-    let ty = eng_subtype(eng, mod_id, type_idx);
-    if ty.comp_kind != wtype::CompositeKind.Func || ty.len1 != fi.host_params_len || ty.len2 != fi.host_results_len { return false; }
-    for i in ty.len1 {
-        if eng.pool.val_types[ty.start1 + i] != s.host_val_types[fi.host_params_start + i] { return false; }
-    }
-    for i in ty.len2 {
-        if eng.pool.val_types[ty.start2 + i] != s.host_val_types[fi.host_results_start + i] { return false; }
-    }
-    return true;
-}
-
-fn exact_func_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: i64, type_idx: u32) -> bool {
-    if fi.is_host { return func_inst_matches(eng, s, fi, mod_id, type_idx); }
-    return canonical_id(eng, fi.mod_id, fi.type_idx) == canonical_id(eng, mod_id, type_idx);
+fn func_inst_matches(eng: const Engine&, fi: FuncInst, mod_id: i64, type_idx: u32, exact: bool = false) -> bool {
+    let actual = if fi.is_host {
+        CanonicalTypeId { engine: eng.engine_id, index: fi.host_canonical }
+    } else {
+        canonical_id(eng, fi.mod_id, fi.type_idx)
+    };
+    let expected = canonical_id(eng, mod_id, type_idx);
+    let matches, _ = canonical_subtype(eng, actual, expected, exact, eng.config.limits.max_type_work);
+    return matches;
 }
 
 fn ref_matches_heap_runtime(
@@ -106,7 +111,7 @@ fn ref_matches_heap_runtime(
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];
-                return func_inst_matches(eng, s, fi, mod_id, target.idx);
+                return func_inst_matches(eng, fi, mod_id, target.idx);
             }
             if rv.kind == wtype::RefKind.Cont {
                 let ct = s.conts[rv.idx];
@@ -121,7 +126,7 @@ fn ref_matches_heap_runtime(
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];
-                return exact_func_matches(eng, s, fi, mod_id, target.idx);
+                return func_inst_matches(eng, fi, mod_id, target.idx, true);
             }
             return false;
         },
@@ -143,9 +148,8 @@ fn gc_alloc_struct(
     has_desc: bool,
     desc_ref: wtype::RefVal,
 ) -> wtype::RefVal, wtype::Error {
-    if s.gc_objs.len >= s.limits.max_store_objects {
-        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC object limit exceeded");
-    }
+    let limit = reserve_objects(s, 1);
+    if !wtype::err_is_ok(limit) { return wtype::RefVal {}, limit; }
     let start = s.gc_vals.len;
     for f in fields { s.gc_vals.push(f); }
     let idx = s.gc_objs.len as u32;
@@ -175,9 +179,8 @@ fn gc_alloc_array(
     type_idx: u32,
     elems: const wtype::Value[:],
 ) -> wtype::RefVal, wtype::Error {
-    if s.gc_objs.len >= s.limits.max_store_objects {
-        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC object limit exceeded");
-    }
+    let limit = reserve_objects(s, 1);
+    if !wtype::err_is_ok(limit) { return wtype::RefVal {}, limit; }
     let start = s.gc_vals.len;
     for e in elems { s.gc_vals.push(e); }
     let idx = s.gc_objs.len as u32;
@@ -307,7 +310,7 @@ fn eval_const_expr(
             if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
             estack.push(wtype::val_ref(rv));
         } else if op == 0xFB1A || op == 0xFB1B {
-            estack[estack.len - 1].ref_val.external = op == 0xFB1B;
+            convert_extern(estack[estack.len - 1].ref_val, op == 0xFB1B);
         }
     }
     if estack.len == 0 {
@@ -609,6 +612,42 @@ fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) ->
     return idx, wtype::err_ok();
 }
 
+// Host callbacks consume their arguments on the Store stack. Validate both
+// boundaries, including calls through guest code and resumed continuations.
+fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType) -> bool {
+    if v.kind != ty.kind { return false; }
+    if v.kind != wtype::ValKind.Ref { return true; }
+    let r = v.ref_val;
+    if r.kind == wtype::RefKind.Null { return null_matches(eng, mod_id, r.heap, ty.ref_type); }
+    if r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len { return false; }
+    if r.kind == wtype::RefKind.Cont && r.idx >= s.conts.len { return false; }
+    if r.kind == wtype::RefKind.Exn && r.idx >= s.exns.len { return false; }
+    if r.kind == wtype::RefKind.Struct || r.kind == wtype::RefKind.Array {
+        if r.idx >= s.gc_objs.len { return false; }
+        let obj = s.gc_objs[r.idx];
+        if !obj.alive || obj.gen != r.gen || obj.is_array != (r.kind == wtype::RefKind.Array) { return false; }
+    }
+    return ref_matches_heap_runtime(eng, s, mod_id, r, ty.ref_type.nullable, ty.ref_type.heap);
+}
+
+fn check_host_values(eng: const Engine&, s: const Store&, mod_id: i64, base: i64, start: i64, len: i64) -> wtype::Error {
+    if base < 0 || s.stack.len - base != len { return wtype::err_new(wtype::ErrorKind.Host, "function value count mismatch"); }
+    for i in len {
+        if !value_matches(eng, s, mod_id, s.stack[base + i], s.host_val_types[start + i]) {
+            return wtype::err_new(wtype::ErrorKind.Host, "function value type mismatch");
+        }
+    }
+    return wtype::err_ok();
+}
+
+fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64) -> wtype::Error {
+    let inputs = check_host_values(eng, s, fi.mod_id, base, fi.host_params_start, fi.host_params_len);
+    if !wtype::err_is_ok(inputs) { return inputs; }
+    let err = H(fi.host_kind, fi.host_id);
+    if !wtype::err_is_ok(err) { return err; }
+    return check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len);
+}
+
 fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i64, throwing: bool) -> wtype::Error {
     let c = s.conts[idx];
     if throwing && !c.suspended {
@@ -638,7 +677,7 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
         let fi = s.funcs[c.func_addr];
         if fi.is_host {
             s.conts[idx].used = true;
-            return H(fi.host_kind, fi.host_id);
+            return call_host(eng, s, fi, base) { k, id => H(k, id) };
         }
         let e = push_guest_frame(eng, s, c.func_addr, base);
         if !wtype::err_is_ok(e) { return e; }
@@ -680,24 +719,17 @@ fn invoke_func_with_host<H>(
     let start_labels = s.labels.len;
 
     s.trap_funcs.resize(0, 0);
+    if s.engine_id != eng.engine_id || func_addr >= s.funcs.len {
+        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid function handle"), .. };
+    }
     let fi0 = s.funcs[func_addr];
-    // Validate argument count & types against signature
-    if fi0.is_host {
-        if args.len != fi0.host_params_len {
-            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
-        }
-        for i in 0..args.len {
-            if args[i].kind != s.host_val_types[fi0.host_params_start + i].kind {
-                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
-            }
-        }
-    } else {
+    if !fi0.is_host {
         let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
         if args.len != st0.len1 {
             return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
         }
         for i in 0..args.len {
-            if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
+            if !value_matches(eng, s, fi0.mod_id, args[i], eng.pool.val_types[st0.start1 + i]) {
                 return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
             }
         }
@@ -709,7 +741,7 @@ fn invoke_func_with_host<H>(
     for a in args { s.stack.push(a); }
 
     if fi0.is_host {
-        let he = H(fi0.host_kind, fi0.host_id);
+        let he = call_host(eng, s, fi0, start_stack) { k, id => H(k, id) };
         if !wtype::err_is_ok(he) {
             s.stack.resize(start_stack, wtype::Value {});
             return RunOutcome { kind: OutcomeKind.Error, err: he, .. };
@@ -921,7 +953,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 } else {
                     callee_addr = rv.idx;
                     let cfi = s.funcs[callee_addr];
-                    if !func_inst_matches(eng, s, cfi, mod_id, ins.a) {
+                    if !func_inst_matches(eng, cfi, mod_id, ins.a) {
                         step_err = wtype::err_trap(wtype::TrapCode.IndirectCallTypeMismatch, "indirect call type mismatch");
                         call_ok = false;
                     }
@@ -949,7 +981,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     s.locals.resize(cur.locals_base, wtype::Value {});
                     s.labels.resize(cur.labels_base, LabelFrame {});
                     if cfi.is_host {
-                        step_err = H(cfi.host_kind, cfi.host_id);
+                        step_err = call_host(eng, s, cfi, cur.stack_base) { k, id => H(k, id) };
                     } else {
                         step_err = push_guest_frame(eng, s, callee_addr, cur.stack_base);
                         if cur.is_cont_root && wtype::err_is_ok(step_err) {
@@ -957,7 +989,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         }
                     }
                 } else if cfi.is_host {
-                    step_err = H(cfi.host_kind, cfi.host_id);
+                    step_err = call_host(eng, s, cfi, arg_start) { k, id => H(k, id) };
                 } else {
                     step_err = push_guest_frame(eng, s, callee_addr, arg_start);
                 }
@@ -1773,7 +1805,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     do_branch(s, fi_idx, ins.a);
                 }
             } else if sub == 26 || sub == 27 {
-                s.stack[s.stack.len - 1].ref_val.external = sub == 27;
+                convert_extern(s.stack[s.stack.len - 1].ref_val, sub == 27);
             } else if sub == 28 {
                 let v = wtype::val_as_u32(s.stack.pop());
                 s.stack.push(wtype::val_ref(wtype::ref_i31(v)));
@@ -2250,7 +2282,12 @@ fn invoke_func(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value
 // ---- Module instantiation ----
 
 fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
+    if s.engine_id != eng.engine_id || mod_id < 0 || mod_id >= eng.modules.len {
+        return -1, wtype::err_new(wtype::ErrorKind.Link, "engine mismatch");
+    }
     let me = eng.modules[mod_id];
+    let limit = reserve_objects(s, 1 + me.functions_len + me.memories_len + me.tables_len + me.globals_len + me.tags_len);
+    if !wtype::err_is_ok(limit) { return -1, limit; }
     let inst_id = s.instances.len;
 
     var f_addrs: u32[>..] = [];
@@ -2271,67 +2308,61 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
             return -1, wtype::err_new(wtype::ErrorKind.Link, msg);
         }
         match imp.kind {
-            Func => {
-                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected func)"); }
-                let cfi = s.funcs[ext.addr];
-                if !func_inst_matches(eng, s, cfi, mod_id, imp.type_idx) {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported function signature");
+            Func, ExactFunc => {
+                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
+                let exact = imp.kind == wdec::ImportKindTag.ExactFunc;
+                if !func_inst_matches(eng, s.funcs[ext.addr], mod_id, imp.type_idx, exact) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "function import type mismatch");
                 }
                 f_addrs.push(ext.addr);
             },
-            ExactFunc => {
-                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected exact func)"); }
-                let fi = s.funcs[ext.addr];
-                if !exact_func_matches(eng, s, fi, mod_id, imp.type_idx) { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible exact function import"); }
-                f_addrs.push(ext.addr);
-            },
             Table => {
-                if ext.kind != wtype::ExternalKind.Table { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected table)"); }
+                if ext.kind != wtype::ExternalKind.Table { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.tables[ext.addr];
                 if actual.ty.index_type != imp.table_type.index_type
                     || !linked_ref_matches(eng, actual.mod_id, actual.ty.element, mod_id, imp.table_type.element)
                     || !linked_ref_matches(eng, mod_id, imp.table_type.element, actual.mod_id, actual.ty.element) {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table type mismatch");
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "table import mismatch");
                 }
-                if actual.cur_len < imp.table_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table too small"); }
+                if actual.cur_len < imp.table_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "table import mismatch"); }
                 if imp.table_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.table_type.limits.max) {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table max mismatch");
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "table import mismatch");
                 }
                 t_addrs.push(ext.addr);
             },
             Memory => {
-                if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected memory)"); }
+                if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.mems[ext.addr];
-                if actual.ty.index_type != imp.mem_type.index_type { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory index type mismatch"); }
-                if actual.cur_pages < imp.mem_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory too small"); }
-                if actual.ty.shared != imp.mem_type.shared { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory sharedness mismatch"); }
-                if actual.ty.page_size_log2 != imp.mem_type.page_size_log2 { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory page size mismatch"); }
+                if actual.ty.index_type != imp.mem_type.index_type { return -1, wtype::err_new(wtype::ErrorKind.Link, "memory import mismatch"); }
+                if actual.cur_pages < imp.mem_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "memory import mismatch"); }
+                if actual.ty.shared != imp.mem_type.shared { return -1, wtype::err_new(wtype::ErrorKind.Link, "memory import mismatch"); }
+                if actual.ty.page_size_log2 != imp.mem_type.page_size_log2 { return -1, wtype::err_new(wtype::ErrorKind.Link, "memory import mismatch"); }
                 if imp.mem_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.mem_type.limits.max) {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory max mismatch");
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "memory import mismatch");
                 }
                 m_addrs.push(ext.addr);
             },
             Global => {
-                if ext.kind != wtype::ExternalKind.Global { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected global)"); }
+                if ext.kind != wtype::ExternalKind.Global { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.globals[ext.addr];
                 if actual.ty.mutable != imp.global_type.mutable || actual.ty.value.kind != imp.global_type.value.kind {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported global type");
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "global import mismatch");
                 }
                 if actual.ty.value.kind == wtype::ValKind.Ref {
                     let a = actual.ty.value.ref_type;
                     let b = imp.global_type.value.ref_type;
                     if !linked_ref_matches(eng, actual.mod_id, a, mod_id, b)
                         || (actual.ty.mutable && !linked_ref_matches(eng, mod_id, b, actual.mod_id, a)) {
-                        return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported global reference type");
+                        return -1, wtype::err_new(wtype::ErrorKind.Link, "global import mismatch");
                     }
                 }
                 g_addrs.push(ext.addr);
             },
             Tag => {
-                if ext.kind != wtype::ExternalKind.Tag { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected tag)"); }
+                if ext.kind != wtype::ExternalKind.Tag { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let tag = s.tags[ext.addr];
-                if !eng_func_sig_matches(eng, tag.mod_id, tag.type_idx, mod_id, imp.tag_type.function) {
-                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported tag type mismatch");
+                if canonical_id(eng, tag.mod_id, tag.type_idx) != canonical_id(eng, mod_id, imp.tag_type.function) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "tag signature mismatch");
                 }
                 tg_addrs.push(ext.addr);
             },
