@@ -1073,8 +1073,17 @@ impl<'a> GvnState<'a> {
     }
 
     pub(super) fn try_fold_addr(&self, addr: Val, offset: u64) -> (Val, u64) {
-        if !self.module.memory64
-            && let Some((base, k)) = self.add_const[addr.0 as usize]
+        if self.module.memory64 {
+            if let Some(Op::I64BinImm(IntBinOp::Add, base, k)) = self.def_op[addr.0 as usize]
+                && let Some(end) = self.checked_max[base.0 as usize]
+                && let Some(displacement) =
+                    super::memory64_displacement(self.mem_max_bytes, end, k, offset)
+            {
+                return (base, displacement);
+            }
+            return (addr, offset);
+        }
+        if let Some((base, k)) = self.add_const[addr.0 as usize]
             && let Some(bound) = self.non_wrap_bound[base.0 as usize]
             && bound.saturating_add(u64::from(k)) <= u32::MAX as u64
             && offset.saturating_add(u64::from(k)) <= i32::MAX as u64

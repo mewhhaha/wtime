@@ -25,6 +25,95 @@ use mem_gc::{
 };
 use state::{GvnState, canonical_gvn_key};
 
+/// A Wasm i64.add wraps, but a memory offset traps on overflow. A
+/// dominating access proves the base is within memory. Even at maximum
+/// growth the addition must fit, and the final displacement must fit x64.
+pub(in crate::x64) fn memory64_displacement(
+    max_bytes: u64,
+    checked_end: u64,
+    add: i32,
+    offset: u64,
+) -> Option<u64> {
+    if add <= 0 || checked_end == 0 || max_bytes > u64::MAX - add as u64 {
+        return None;
+    }
+    let displacement = offset.checked_add(add as u64)?;
+    (displacement <= i32::MAX as u64).then_some(displacement)
+}
+
+/// Pure expressions on the current dominator path. FastCompile can reuse
+/// these without computing module effects or tracking mutable memory.
+#[derive(Default)]
+pub(in crate::x64) struct PureExpressions {
+    values: super::HashMap<state::GvnKey, Val>,
+    inserted: Vec<state::GvnKey>,
+    subst: Vec<Val>,
+}
+
+impl PureExpressions {
+    pub(in crate::x64) fn reset(&mut self) {
+        self.values.clear();
+        self.inserted.clear();
+        self.subst.clear();
+    }
+
+    /// Return the mark to restore after visiting this block's children.
+    pub(in crate::x64) fn enter(
+        &mut self,
+        ir: &mut IrFunc,
+        block: u32,
+        budget: &CompileBudget,
+    ) -> Res<usize> {
+        use std::collections::hash_map::Entry;
+        let mark = self.inserted.len();
+        let bb = &mut ir.blocks[block as usize];
+        let mut kept = 0;
+        for i in 0..bb.insts.len() {
+            if i & 4095 == 4095 {
+                budget.check_deadline()?;
+            }
+            let inst = &mut bb.insts[i];
+            if !self.subst.is_empty() {
+                rewrite_op_uses(&mut inst.op, &mut ir.val_pool, &self.subst);
+            }
+            if let Some(result) = inst.res
+                && let Some(key) = canonical_gvn_key(inst.op)
+            {
+                match self.values.entry(key) {
+                    Entry::Occupied(entry) => {
+                        // SSA definitions are unique. All uses are dominated
+                        // by the definition, so replacements need no rollback.
+                        if self.subst.is_empty() {
+                            self.subst.extend((0..ir.val_tys.len() as u32).map(Val));
+                        }
+                        self.subst[result.0 as usize] = *entry.get();
+                        continue;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(result);
+                        self.inserted.push(key);
+                    }
+                }
+            }
+            if kept != i {
+                bb.insts[kept] = bb.insts[i];
+            }
+            kept += 1;
+        }
+        bb.insts.truncate(kept);
+        if !self.subst.is_empty() {
+            rewrite_term_uses(&mut bb.term, &mut ir.val_pool, &ir.br_tables, &self.subst);
+        }
+        Ok(mark)
+    }
+
+    pub(in crate::x64) fn leave(&mut self, mark: usize) {
+        for key in self.inserted.drain(mark..) {
+            self.values.remove(&key);
+        }
+    }
+}
+
 /// Runs dominator-tree scoped GVN/CSE, post-inlining `const32` folding, `GlobalGet`/`MemSize`/`TableGet`/
 /// alias-safe `Load` CSE, cross-block dominator `checked_max` bounds-check elimination, and wrap-safe
 /// addressing-mode folding. Branch folding invalidates the caller’s CFG analysis.

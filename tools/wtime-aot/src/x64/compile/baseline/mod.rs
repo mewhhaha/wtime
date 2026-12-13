@@ -116,6 +116,7 @@ struct Plan {
     // invalidate memory, table and global facts across every call.
     effects: OnceLock<Result<Option<opt::ModuleEffects>, String>>,
     leaves: std::collections::BTreeMap<u32, crate::x64::ir::IrFunc>,
+    context_switching_funcs: Option<std::sync::Arc<[u8]>>,
     hot: Vec<bool>,
 }
 
@@ -137,12 +138,17 @@ impl Plan {
                 .map(|i| profile.is_some_and(|p| p.is_hot_func(i)))
                 .collect(),
         };
-        // Only inline small, read-only helpers from the selected set.
+        // Only inline small, verified helpers from the selected set.
         // An online sample may use projected validation, so request full
         // instructions only for the selected bodies.
         let mut scratch = OptIrScratch::default();
+        let store = compiler.opts.target == crate::x64::module::X64Target::StoreCdylib;
+        // A selected loop can have many local.get/set instructions that
+        // disappear in SSA. The same IR size limits apply after lowering.
+        let max_leaf = if store { 128 } else { MAX_LEAF_INSTRUCTIONS };
+        let mut wrappers = Vec::new();
         for (i, &selected) in hot.iter().enumerate() {
-            if !selected || compiler.instruction_count(i) > MAX_LEAF_INSTRUCTIONS {
+            if !selected || compiler.instruction_count(i) > max_leaf {
                 continue;
             }
             budget.check_deadline()?;
@@ -153,10 +159,32 @@ impl Plan {
             let fi = module.imports.len() + i;
             let ir =
                 crate::x64::ir::lower_body(&body, module, fi, true, Some(budget), &mut scratch)?;
-            if opt::same_module_leaf(&ir) {
+            if opt::same_module_leaf(&ir, store) {
                 self.leaves.insert(fi as u32, ir);
+            } else if store
+                && ir.val_tys.len() <= opt::CROSS_MODULE_INLINE_MAX_VALS
+                && body
+                    .instructions
+                    .iter()
+                    .filter(|op| op.opcode == 0x10)
+                    .count()
+                    == 1
+            {
+                wrappers.push((fi as u32, ir));
             }
         }
+        // Try one level of wrappers, independent of definition order. Only
+        // publish the new leaves after verifying the expanded bodies.
+        let mut expanded = Vec::new();
+        for (fi, mut ir) in wrappers {
+            budget.check_deadline()?;
+            if opt::inline_verified_leaves(&mut ir, &self.leaves, Some(budget))? == 1
+                && opt::same_module_leaf(&ir, store)
+            {
+                expanded.push((fi, ir));
+            }
+        }
+        self.leaves.extend(expanded);
         // Offline profiles also record hot loops with few function entries.
         if let Some(p) = profile {
             for (i, (&(bi, _, _), &count)) in p.edge_counts.iter().enumerate() {
@@ -281,11 +309,14 @@ impl Plan {
             // Fallback bodies still need coherent control flow and SSA,
             // but do not pay for speculative loop expansion or scheduling.
             if opts.target == crate::x64::module::X64Target::StoreCdylib {
-                scratch.store.prune(&mut ir, budget)?;
+                scratch
+                    .store
+                    .prune(&mut ir, module, budget, &mut scratch.lowering)?;
             } else {
                 opt::prune_early_block_params(&mut ir, Some(budget))?;
             }
         }
+        ir.context_switching_funcs = self.context_switching_funcs.clone();
         if opts.verify {
             verify_ir(&ir, module)?;
         }
@@ -400,6 +431,16 @@ impl Compiler<'_> {
             && let Some(entries) = store::select_kernels(&decoded.code, self.module, self.budget)?
         {
             plan.prepare_optimization(self, Some(entries))?;
+        }
+        if self.opts.target == crate::x64::module::X64Target::StoreCdylib
+            && let ValidatedBacking::Full(full) = self.validated
+        {
+            plan.context_switching_funcs = store::context_flags(
+                &full.decoded().code,
+                self.module.imports.len(),
+                workers,
+                self.budget,
+            );
         }
         let selected: Vec<_> = (0..decoded.code.len()).collect();
         self.finish(self.compile_batch(&plan, &selected, workers))

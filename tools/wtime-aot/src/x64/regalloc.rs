@@ -638,24 +638,26 @@ fn active_overlaps_iv(a: &ActiveEntry, iv: &Interval, pool: &[(u32, u32)]) -> bo
     if a.end <= iv.start || iv.end <= a.start {
         return false;
     }
-    if a.seg_len == 0 && iv.seg_len == 0 {
+    // Linear scan visits intervals in start order. A contiguous active
+    // value necessarily covers the incoming interval's first live tick.
+    if a.seg_len == 0 {
         return true;
     }
-    let a_single = [(a.start, a.end)];
-    let b_single = [(iv.start, iv.end)];
-    let sa = if a.seg_len == 0 {
-        &a_single[..]
+    let off = a.seg_off as usize;
+    let sa = &pool[off..off + a.seg_len as usize];
+    // Skip holes before the incoming interval, which can be a large
+    // prefix on a long-lived value in a branch-heavy function.
+    let first = if sa[0].1 > iv.start {
+        0
     } else {
-        let off = a.seg_off as usize;
-        &pool[off..off + a.seg_len as usize]
+        sa.partition_point(|&(_, end)| end <= iv.start)
     };
-    let sb = if iv.seg_len == 0 {
-        &b_single[..]
-    } else {
-        let off = iv.seg_off as usize;
-        &pool[off..off + iv.seg_len as usize]
-    };
-    segs_overlap(sa, sb)
+    let sa = &sa[first..];
+    if iv.seg_len == 0 {
+        return sa.first().is_some_and(|&(start, _)| start < iv.end);
+    }
+    let off = iv.seg_off as usize;
+    segs_overlap(sa, &pool[off..off + iv.seg_len as usize])
 }
 
 // During the register scans, spills are assigned values without a physical slot yet.

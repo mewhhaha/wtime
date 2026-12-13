@@ -55,10 +55,11 @@ time, compiler memory, and output size. The default optimizer generally produces
 smaller, faster code and supports incremental function reuse.
 
 Rust hosts can use [`OptLevel::FastCompile`](tools/wtime-aot/README.md#short-lived-x64-store-modules)
-for one-off uncached x64 Store modules. It cut compile and load time by
-46–50% on [two workloads](docs/benchmarks.md#fastcompile-for-x64-store-modules)
-compared with the default `Speed` mode. Images were larger and guest code
-can run more slowly.
+for one-off uncached x64 Store modules. It cut median compile and load time
+by 40–50% on [two workloads](docs/benchmarks.md#fastcompile-for-x64-store-modules)
+compared with the default `Speed` mode. Its image was 1% larger on Goose
+and 6% smaller on Gdev. Prefer `Speed` for repeated execution because
+`FastCompile` can miss hot loops in large modules.
 
 The Linux x86-64 AOT archive now includes an optional
 [online tiering library](tools/wtime-aot/host/examples/auto_tier/README.md).

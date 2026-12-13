@@ -27,7 +27,7 @@ pub enum OptLevel {
     /// optimization for cached builds, profiles and custom layouts.
     ShortRun,
     /// Reduce compilation work for eligible uncached x64 Store modules.
-    /// Optimize selected nested loops and small helpers within a bounded
+    /// Optimize selected loops and small helpers within a bounded
     /// search. Other functions may run more slowly. Unsupported configurations
     /// retain normal optimization.
     FastCompile,

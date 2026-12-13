@@ -3927,14 +3927,16 @@ pub fn verify_pure_cross_module_leaf_ir(ir: &IrFunc) -> Result<(), String> {
 }
 
 // A promoted caller and callee use the same instance and linear memory.
-// Inline checked loads in place, preserving the original control edges.
-pub(in crate::x64) fn same_module_leaf(ir: &IrFunc) -> bool {
+// Store builds can also inline writes in place. The normal inliner
+// preserves their order relative to loads, traps and control flow.
+pub(in crate::x64) fn same_module_leaf(ir: &IrFunc, allow_stores: bool) -> bool {
     verify_leaf(ir, |op| {
         is_pure_cross_module_leaf_op(op)
             || matches!(
                 op,
                 Op::Load { .. } | Op::LoadScaled { .. } | Op::BoundsCheck { .. }
             )
+            || (allow_stores && matches!(op, Op::Store { .. } | Op::StoreScaled { .. }))
     })
     .is_ok()
 }
@@ -4106,7 +4108,7 @@ pub fn inline_cross_module_leaves_in_func(
 }
 
 // The producer of this map verifies the leaves for the calling context.
-// Only callers within one module may provide bodies containing loads.
+// Only callers within one module may provide bodies containing memory accesses.
 pub(in crate::x64) fn inline_verified_leaves(
     caller: &mut IrFunc,
     leaves: &std::collections::BTreeMap<u32, IrFunc>,

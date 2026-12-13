@@ -120,13 +120,17 @@ fn tail_argument_area_can_grow_on_each_trip_through_a_cycle() {
 
 #[test]
 fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
+    let engine = default_engine();
+    #[cfg(target_arch = "x86_64")]
+    let fast = Engine::new(Config::new().opt_level(wtime_aot_host::OptLevel::FastCompile)).unwrap();
     for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
-        check_suspended_caller(policy);
+        check_suspended_caller(&engine, policy);
+        #[cfg(target_arch = "x86_64")]
+        check_suspended_caller(&fast, policy);
     }
 }
 
-fn check_suspended_caller(policy: StoreContextRestore) {
-    let engine = default_engine();
+fn check_suspended_caller(engine: &Engine, policy: StoreContextRestore) {
     let r = parse_wat(
         r#"(module
         (type $sig (func (param i32) (result i32)))
@@ -150,16 +154,17 @@ fn check_suspended_caller(policy: StoreContextRestore) {
           (if (i32.eqz (local.get 0)) (then (return (global.get $owner))))
           (return_call $foreign (i32.sub (local.get 0) (i32.const 1))))
         (func $through (type $sig) (return_call $local (local.get 0)))
+        (func $wrapper (type $sig) (call $through (local.get 0)))
         (func (export "run") (type $sig)
           (i32.add
-            (i32.add (call $through (local.get 0)) (global.get $owner))
+            (i32.add (call $wrapper (local.get 0)) (global.get $owner))
             (i32.add (i32.load8_u (i32.const 0)) (memory.size)))))"#,
     );
-    let r = Module::new(&engine, &r).unwrap();
-    let p = Module::new_with_store_context_restore(&engine, &p, policy).unwrap();
-    let mut store = Store::new(&engine, ());
+    let r = Module::new(engine, &r).unwrap();
+    let p = Module::new_with_store_context_restore(engine, &p, policy).unwrap();
+    let mut store = Store::new(engine, ());
     let r = Instance::new(&mut store, &r, &[]).unwrap();
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     for name in ["hop", "next"] {
         let export = r.get_export(&mut store, name).unwrap();
         linker.define(&store, "r", name, export).unwrap();

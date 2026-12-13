@@ -2927,6 +2927,7 @@ pub(super) fn split_live_ranges_for_regalloc(
     let mut hot_blocks: Vec<u32> = Vec::new();
     let mut exit_blocks: Vec<(u32, Option<usize>)> = Vec::new();
     let mut reaches_ph = vec![false; n_blocks];
+    let mut reach_list = Vec::new();
     let mut body_use_cnt = vec![0u32; n_init_vals];
     let mut body_used_vals: Vec<Val> = Vec::new();
     let mut changed = false;
@@ -3033,40 +3034,42 @@ pub(super) fn split_live_ranges_for_regalloc(
             }
         }
 
-        // Mark all blocks that can reach `ph` (used to detect calls between `def_blk[v]` and `ph`).
-        let mut reach_list: Vec<u32> = Vec::new();
-        reaches_ph[ph as usize] = true;
-        reach_list.push(ph);
-        let mut rwl = vec![ph];
-        while let Some(u) = rwl.pop() {
-            for &p in dom.preds(u) {
-                if !reaches_ph[p as usize] {
-                    reaches_ph[p as usize] = true;
-                    reach_list.push(p);
-                    rwl.push(p);
+        // Only walk predecessors when a split decision actually depends
+        // on a clobber outside the loop. Reuse that walk for all candidates
+        // and query the function's clobber lists without copying them.
+        let mut crosses_clobber = |db: u32, slot: usize, full_only: bool, used_outside: bool| {
+            let (last, calls) = if full_only {
+                (last_full_call_slot[db as usize], &full_call_blocks)
+            } else {
+                (last_gp_clob_slot[db as usize], &gp_clob_blocks)
+            };
+            if last > slot {
+                return true;
+            }
+            if calls.is_empty() {
+                return false;
+            }
+            if reach_list.is_empty() {
+                reaches_ph[ph as usize] = true;
+                reach_list.push(ph);
+                let mut next = 0;
+                while next < reach_list.len() {
+                    let u = reach_list[next];
+                    next += 1;
+                    for &p in dom.preds(u) {
+                        if !reaches_ph[p as usize] {
+                            reaches_ph[p as usize] = true;
+                            reach_list.push(p);
+                        }
+                    }
                 }
             }
-        }
-        let full_call_before_ph: Vec<u32> = full_call_blocks
-            .iter()
-            .copied()
-            .filter(|&c| reaches_ph[c as usize])
-            .collect();
-        let gp_clob_before_ph: Vec<u32> = gp_clob_blocks
-            .iter()
-            .copied()
-            .filter(|&c| reaches_ph[c as usize])
-            .collect();
-        let outside_full_calls: Vec<u32> = full_call_blocks
-            .iter()
-            .copied()
-            .filter(|&c| !in_body[c as usize])
-            .collect();
-        let outside_gp_clobs: Vec<u32> = gp_clob_blocks
-            .iter()
-            .copied()
-            .filter(|&c| !in_body[c as usize])
-            .collect();
+            calls.iter().any(|&c| {
+                c != db
+                    && (reaches_ph[c as usize] || (used_outside && !in_body[c as usize]))
+                    && dom.dominates(db, c)
+            })
+        };
 
         // ---- Case 3: Call-bearing / helper-bearing loop with a call-free hot cycle ----
         // If `h` itself has no call/helper clobbers and a call-free cycle `h -> ... -> latch -> h`
@@ -3264,31 +3267,19 @@ pub(super) fn split_live_ranges_for_regalloc(
                             // lightweight preheader split below if `v` crosses an outside call.
                             continue;
                         }
-                        let crosses_outside = if is_fp {
-                            (blk_has_full_call[db as usize]
-                                && last_full_call_slot[db as usize] > def_slot[vi])
-                                || full_call_before_ph
-                                    .iter()
-                                    .any(|&c| c != db && dom.dominates(db, c))
-                                || (total_uses[vi] > body_use_cnt[vi]
-                                    && outside_full_calls
-                                        .iter()
-                                        .any(|&c| c != db && dom.dominates(db, c)))
-                        } else {
-                            (blk_has_gp_clob[db as usize]
-                                && last_gp_clob_slot[db as usize] > def_slot[vi])
-                                || gp_clob_before_ph
-                                    .iter()
-                                    .any(|&c| c != db && dom.dominates(db, c))
-                                || (total_uses[vi] > body_use_cnt[vi]
-                                    && outside_gp_clobs
-                                        .iter()
-                                        .any(|&c| c != db && dom.dominates(db, c)))
-                        };
+                        // A single scalar use rarely pays for an extra loop
+                        // parameter plus copies on each cold re-entry edge.
+                        // FP and traced values still need their own priority.
                         let priority_tier = if is_fp || (is_traced && loop_has_full_call) {
                             0u32
-                        } else if gp_pressure_across_cold >= 4
-                            || (body_use_cnt[vi] >= 2 && crosses_outside)
+                        } else if body_use_cnt[vi] >= 2
+                            && (gp_pressure_across_cold >= 4
+                                || crosses_clobber(
+                                    db,
+                                    def_slot[vi],
+                                    false,
+                                    total_uses[vi] > body_use_cnt[vi],
+                                ))
                         {
                             1u32
                         } else {
@@ -3549,30 +3540,12 @@ pub(super) fn split_live_ranges_for_regalloc(
                     continue;
                 }
                 let use_full_only = is_fp || gp_helper_only;
-                let crosses_before_ph = if use_full_only {
-                    (blk_has_full_call[db as usize]
-                        && last_full_call_slot[db as usize] > def_slot[vi])
-                        || full_call_before_ph
-                            .iter()
-                            .any(|&c| c != db && dom.dominates(db, c))
-                } else {
-                    (blk_has_gp_clob[db as usize] && last_gp_clob_slot[db as usize] > def_slot[vi])
-                        || gp_clob_before_ph
-                            .iter()
-                            .any(|&c| c != db && dom.dominates(db, c))
-                };
-                let used_outside = total_uses[vi] > body_use_cnt[vi];
-                let crosses_outside = used_outside
-                    && if use_full_only {
-                        outside_full_calls
-                            .iter()
-                            .any(|&c| c != db && dom.dominates(db, c))
-                    } else {
-                        outside_gp_clobs
-                            .iter()
-                            .any(|&c| c != db && dom.dominates(db, c))
-                    };
-                if crosses_before_ph || crosses_outside {
+                if crosses_clobber(
+                    db,
+                    def_slot[vi],
+                    use_full_only,
+                    total_uses[vi] > body_use_cnt[vi],
+                ) {
                     candidates.push((u32::MAX - body_use_cnt[vi], v.0));
                 }
             }
@@ -3686,7 +3659,7 @@ pub(super) fn split_live_ranges_for_regalloc(
             }
         }
 
-        for &b in &reach_list {
+        for b in reach_list.drain(..) {
             reaches_ph[b as usize] = false;
         }
         for &b in &body_blocks {

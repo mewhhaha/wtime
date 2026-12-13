@@ -133,6 +133,7 @@ pub use cfg::{
     rebuild_cfg_and_prune_into,
 };
 pub use gvn::Stage2Scratch;
+pub(in crate::x64) use gvn::{PureExpressions, memory64_displacement};
 pub use inline::{
     CROSS_MODULE_INLINE_MAX_INSTS, InlineMode, InlineTrack, PreInlineSummary,
     append_post_stage2_direct_callees, assign_pgo_v2_edges, collect_pre_inline_callees,
@@ -146,7 +147,9 @@ pub use inline::{
     is_pure_cross_module_leaf_op, prepare_cross_module_inlines, try_collect_pre_inline_callees,
     try_collect_pre_inline_summary, verify_pure_cross_module_leaf_ir,
 };
-pub(in crate::x64) use inline::{inline_verified_leaves, same_module_leaf};
+pub(in crate::x64) use inline::{
+    CROSS_MODULE_INLINE_MAX_VALS, inline_verified_leaves, same_module_leaf,
+};
 pub use interprocedural::{
     ElideOutput, FnElideInput, FnElideInputRef, FnOwnEffects, FnOwnEffectsRef, ModuleEffects,
     call_graph_sccs_from_edges, compute_module_effects, compute_module_effects_from_summaries,

@@ -87,7 +87,7 @@
     },
     "api_docs": {
       "path": "docs/verification/api-docs.json",
-      "sha256": "b4393f6928dc8151f51dc4767a00049f807c3ad47c84ed043fccfea8f1fceb5a"
+      "sha256": "92e137d8edb0a8d62a29b3f05b85c402846458a63238ec8e916456066b3b3f31"
     },
     "native_x86_64": {
       "path": "docs/verification/native-x86_64.json",

@@ -476,6 +476,59 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ### FastCompile for x64 Store modules
 
+[FastCompile](../tools/wtime-aot/README.md#short-lived-x64-store-modules)
+cut median compile and load time by 40% on Goose and 50% on Gdev relative
+to the updated Speed mode. Speed remains the default for repeated execution.
+
+| Local x64 measurement | Speed v0.14.0 | Updated Speed | Updated FastCompile |
+| --- | ---: | ---: | ---: |
+| Gdev routes, compile and load (ms) | 419.81 | 411.34 | 206.38 |
+| Gdev routes, 2,400 batches (ms of thread CPU) | 175.28 | 173.57 | 172.49 |
+| Gdev routes, serialized bytes | 12,374,773 | 12,321,525 | 11,600,629 |
+| Goose Memory64, compile and load (ms) | 692 | 682 | 410 |
+| Goose Memory64, guest wall time (ms) | 1,383 | 1,378 | 1,387 |
+| Goose Memory64, compile and setup instructions (billions) | 34.059 | 32.728 | 21.297 |
+| Goose Memory64, guest instructions (billions) | 20.470 | 20.048 | 20.829 |
+| Goose Memory64, entire process (ms) | 2,130 | 2,108 | 1,804 |
+| Goose Memory64, serialized bytes | 20,865,781 | 20,673,269 | 20,873,973 |
+
+These are medians from interleaved release builds on a shared Linux
+Ryzen 7 7800X3D using Rust 1.99.0 and the inputs described below. Each
+series discarded a warmup. Gdev used five fresh processes per mode for
+compilation and twelve measured rounds on a pinned CPU for execution.
+All route hashes matched. Six two-job Goose self-builds per mode produced
+byte-identical Wasm. Hardware counters measured user-space instructions
+across the process and its workers. Updated Speed used 3.9% fewer compile
+and setup instructions and 2.1% fewer guest instructions than v0.14.0 on
+Goose. The small differences in elapsed time between the two Speed builds
+were within run-to-run variation.
+
+With serialized modules cached, a separate eight-round Goose run on four
+logical CPUs spent a median 18–19 ms loading each image. Updated Speed
+executed 2.1% fewer guest instructions than the release on every run.
+Paired guest CPU time fell by a median 1.7%, but varied in both directions.
+All outputs matched, including five runs of each of the 16 Goose example
+and address-width combinations. The sum of median guest times across these
+examples was 199.6 ms, 204.9 ms and 207.6 ms in table order. Both Speed
+versions executed about 3.91 billion guest instructions in total.
+
+Both modes can fold a Memory64 address addition into a displacement when
+a prior check and the memory limit rule out wrapping. The allocator skips
+expired live ranges and checks which calls affect a loop only when needed.
+FastCompile also considers single loops and small wrappers, reuses pure
+expressions, and skips saving the Store context for local callees that
+cannot switch instances.
+
+The search budget still matters. A synthetic module repeated the
+[heapsort fixture](../tools/wtime-aot/fixtures/heapsort_i32.wat) 64 times
+with separate exported sort functions and helpers sharing one initializer.
+For 25 sorts of 2,048 keys, the first export used 13.9 million instructions
+in both modes. The last export fell outside the budget and used 26.2 million
+with FastCompile versus 13.9 million with Speed. Median thread CPU time for
+that export rose from 1.05 to 1.63 ms over 13 runs.
+
+#### Earlier measurements through v0.14.0
+
 These local measurements compare the default `OptLevel::Speed`, the
 [initial FastCompile implementation](https://github.com/mewhhaha/wtime/pull/4)
 at `0251abd`, and [FastCompile with selective optimization](../tools/wtime-aot/README.md#short-lived-x64-store-modules).
