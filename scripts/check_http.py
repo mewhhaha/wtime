@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import subprocess
 import tempfile
@@ -48,11 +49,11 @@ def check_command(runner):
 
 
 @contextmanager
-def serve(runner, guest, mode=None, expected_stdout=None):
+def server_process(runner, guest, mode=None, flags=()):
     if mode:
         cmd = [runner, "--allow-files", GUESTS, "--", GUESTS / guest, mode]
     else:
-        cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", GUESTS / guest]
+        cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", *flags, GUESTS / guest]
     with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             if not select.select([proc.stderr], [], [], 20)[0]:
@@ -62,12 +63,7 @@ def serve(runner, guest, mode=None, expected_stdout=None):
             assert match, line
             addr = ("127.0.0.1", int(match[1]))
 
-            yield addr
-            if mode:
-                assert proc.wait(timeout=10) == 0
-                if expected_stdout is not None:
-                    actual = proc.stdout.read()
-                    assert actual == expected_stdout, actual
+            yield addr, proc
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -75,6 +71,143 @@ def serve(runner, guest, mode=None, expected_stdout=None):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+
+@contextmanager
+def serve(runner, guest, mode=None, expected_stdout=None):
+    with server_process(runner, guest, mode) as (addr, proc):
+        yield addr
+        if mode:
+            assert proc.wait(timeout=10) == 0
+            if expected_stdout is not None:
+                actual = proc.stdout.read()
+                assert actual == expected_stdout, actual
+
+
+def shutdown_log(proc):
+    stdout, stderr = proc.communicate(timeout=5)
+    assert proc.returncode == 0 and not stdout, (proc.returncode, stdout, stderr)
+    shutdown = b"wtime-run: shutdown signal received, draining active connections..."
+    lines = stderr.splitlines()
+    assert lines.count(shutdown) == 1, stderr
+    lines.remove(shutdown)
+    # Durations vary. Require the exact field format and compare all other bytes.
+    return [re.sub(rb" duration_ms=[0-9]+\.[0-9]{3} ", b" ", line) for line in lines]
+
+
+def check_shutdown(runner):
+    req = b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    for flags, sig, cancel in (
+        ((), signal.SIGTERM, False),
+        (("--access-log", "--shutdown-timeout-ms=3000"), signal.SIGINT, False),
+        (("--access-log", "--shutdown-timeout-ms", "20"), signal.SIGTERM, True),
+    ):
+        with server_process(runner, "http-sse.wasm", flags=flags) as (addr, proc):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                conn.sendall(req)
+                data = bytearray()
+                while not data.endswith(b"data: tick-1\n\n\r\n"):
+                    line = stream.readline()
+                    assert line and len(data) < 4096, data
+                    data.extend(line)
+                proc.send_signal(sig)
+                tail = stream.read()
+                if cancel:
+                    assert not tail, tail
+                else:
+                    assert tail == b"e\r\ndata: tick-2\n\n\r\n0\r\nx-stream-done: yes\r\n\r\n", tail
+                log = shutdown_log(proc)
+                expected = b"wtime-run: access worker=0 proto=HTTP/1.1 method=GET path=/sse "
+                if cancel:
+                    expected += b'status=499 bytes_in=38 bytes_out=0 error="request cancelled before completion"'
+                else:
+                    expected += b"status=200 bytes_in=38 bytes_out=167"
+                assert log == ([expected] if flags else []), log
+
+
+def check_graceful_drain(runner):
+    """Replay the 220 ms and 1500 ms handlers from v070_production_server.rs."""
+    for guest, timeout, cancel in (("http-drain.wasm", "5000", False), ("http-cancel.wasm", "120", True)):
+        flags = ("--access-log", "--shutdown-timeout-ms", timeout)
+        with server_process(runner, guest, flags=flags) as (addr, proc):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as idle:
+                request(conn, b"GET", b"/fast", b"Connection: keep-alive\r\n")
+                assert idle.readline() == b"HTTP/1.1 200 OK\r\n"
+                while (line := idle.readline()) != b"\r\n":
+                    assert line and b":" in line, line
+                assert idle.read(7) == b"fast-ok"
+                with socket.create_connection(addr, timeout=5) as slow, slow.makefile("rb") as response:
+                    request(slow, b"GET", b"/slow", b"Connection: close\r\n")
+                    time.sleep(0.05)
+                    start = time.monotonic()
+                    proc.terminate()
+                    body = response.read()
+                    assert idle.read(1) == b""
+                    log = shutdown_log(proc)
+                    elapsed = time.monotonic() - start
+                    assert elapsed < 2, elapsed
+                    prefix = b"wtime-run: access worker=0 proto=HTTP/1.1 method=GET path="
+                    if cancel:
+                        assert not body and elapsed < 1, (body, elapsed)
+                        expected = b'/slow status=499 bytes_in=58 bytes_out=0 error="request cancelled before completion"'
+                    else:
+                        assert body.startswith(b"HTTP/1.1 200 OK") and body.endswith(b"slow-done"), body
+                        expected = b"/slow status=200 bytes_in=58 bytes_out=66"
+                    assert log == [prefix + b"/fast status=200 bytes_in=63 bytes_out=69", prefix + expected], log
+
+
+def check_access_log(runner):
+    prefix = b"wtime-run: access worker=0 proto=HTTP/1."
+    close = b" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    cases = (
+        ("http-incoming.wasm", (
+            (b"POST /hello" + close + b"Content-Length: 3\r\n\r\nabc",
+             b"1 method=POST path=/hello status=201", b""),
+            (b"GET /ok?foo=9 HTTP/1.0\r\n\r\n", b"0 method=GET path=/ok?foo=9 status=201", b""),
+            (b"POST /x" + close + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+             b"1 method=POST path=/x status=201", b""),
+            (b"GET / HTTP/1.1\r\n\r\n", b"1 method=GET path= status=400", b'malformed HTTP request'),
+            (b"POST /expect" + close + b"Expect: nope\r\nContent-Length: 1\r\n\r\n",
+             b"1 method=POST path= status=417", b"expectation failed"),
+        )),
+        ("http-framing.wasm", (
+            (b"GET /u" + close + b"\r\n", b"1 method=GET path=/u status=500",
+             b"component error: outgoing-body dropped or handler returned without calling outgoing-body.finish"),
+            (b"GET /d" + close + b"\r\n", b"1 method=GET path=/d status=200", b"HTTP response transmission failed"),
+            (b"GET /t" + close + b"\r\n", b"1 method=GET path=/t status=200", b""),
+        )),
+    )
+    for guest, exchanges in cases:
+        with server_process(runner, guest, flags=("--access-log",)) as (addr, proc):
+            expected = []
+            for req, fields, error in exchanges:
+                with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                    conn.sendall(req)
+                    reply = stream.read()
+                assert reply.startswith(b"HTTP/1.1 " + fields[-3:] + b" "), reply
+                line = prefix + fields + f" bytes_in={len(req)} bytes_out={len(reply)}".encode()
+                if error:
+                    line += b' error="' + error + b'"'
+                expected.append(line)
+            proc.terminate()
+            actual = shutdown_log(proc)
+            assert actual == expected, (actual, expected)
+
+    # The interim response counts toward the POST, and the pipelined input
+    # already read by its handler belongs to the next request.
+    with server_process(runner, "http-keep.wasm", flags=("--access-log",)) as (addr, proc):
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            conn.sendall(b"POST /one HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+            assert stream.read(25) == b"HTTP/1.1 100 Continue\r\n\r\n"
+            conn.sendall(b"abcGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            read_echo(stream, b"/one|abc|tr=0")
+            read_echo(stream, b"/two||tr=0", close=True)
+        proc.terminate()
+        actual = shutdown_log(proc)
+        assert actual == [
+            prefix + b"1 method=POST path=/one status=200 bytes_in=83 bytes_out=120",
+            prefix + b"1 method=GET path=/two status=200 bytes_in=57 bytes_out=87",
+        ], actual
 
 
 def check_server(runner, regression=False):
@@ -525,7 +658,10 @@ def main():
         check_streaming(runner)
         check_framing(runner)
         check_uploads(runner)
-        print(f"{runner}: 1 timer and HTTP command, 39 HTTP/1.x server exchanges matched", flush=True)
+        check_shutdown(runner)
+        check_graceful_drain(runner)
+        check_access_log(runner)
+        print(f"{runner}: 1 timer and HTTP command, 56 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

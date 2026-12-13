@@ -36,6 +36,7 @@ fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
         if n < 0 { code = if n == -104 || n == -103 || n == -32 { 7 } else { 38 }; break; }
         var used: i64 = 0;
         code = http_feed(ctx,m,data[..n],used);
+        tx.wire_in += used;
         if code == -2 {
             if used < n { http_put(ctx,tx.pending,data[used..n]); }
             if m.exchange.discard { m.pos = m.body.len; }

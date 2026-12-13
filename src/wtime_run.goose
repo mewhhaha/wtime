@@ -13,6 +13,7 @@ import wasi.preview1;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;
+import wasi.native;
 import wasi.context;
 import wasi.filesystem;
 import component.error;
@@ -22,7 +23,7 @@ import component.binary;
 fn main() {
     let argv = args();
     if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
-        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--addr HOST:PORT] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
         exit(0);
     }
     let cmd = argv[1];
@@ -111,11 +112,18 @@ fn main() {
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
     if cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         let serve = cmd == "serve";
+        var options = wwasi::HttpServerConfig {};
         var address: u8[..520] = "127.0.0.1:8080";
         var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
         while path < argv.len {
+            if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
+            if serve && (argv[path] == "--shutdown-timeout-ms" || starts_with(argv[path],"--shutdown-timeout-ms=")) {
+                let ms = serve_number(argv,path,"--shutdown-timeout-ms");
+                options.shutdown_timeout_ns = if ms > 9223372036854 { 9223372036854775807 } else { (ms as i64)*1000000 };
+                continue;
+            }
             if serve && argv[path] == "--no-http2" { path += 1; continue; }
             if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
                 var off: i64 = 7;
@@ -170,7 +178,11 @@ fn main() {
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
         if serve {
             if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
-            let status = wwasi::http_listen(address,argv[path],raw,ctx,store);
+            options.shutdown_fd = wwasi::native_shutdown_fd();
+            if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
+            options.log_shutdown = true;
+            let status = wwasi::http_listen(address,argv[path],raw,ctx,store,options);
+            wwasi::close_file(options.shutdown_fd);
             wwasi::close_files(ctx);
             exit(status);
         }
@@ -232,4 +244,26 @@ fn main() {
 
 fn mount_option(arg: const u8[:]) -> bool {
     return arg == "--dir" || arg == "--ro-dir" || starts_with(arg, "--dir=") || starts_with(arg, "--ro-dir=");
+}
+
+fn serve_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
+    var msg: u8[>..] = [];
+    let separated = argv[path] == flag;
+    if separated { path += 1; }
+    if path == argv.len { format(msg,"missing value for ",flag); }
+    else {
+        let start = if separated { 0 } else { flag.len+1 };
+        let raw = argv[path][start..];
+        path += 1;
+        if raw.len == 0 { format(msg,"empty value for ",flag); }
+        else if separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
+        else {
+            let n, ok = parse_uint(raw);
+            if ok { return n; }
+            format(msg,"invalid integer \x60",raw,"\x60 for ",flag);
+        }
+    }
+    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n");
+    exit(1);
+    return 0;
 }

@@ -220,6 +220,9 @@ struct HttpMessage {
 // Set only while handling a live HTTP/1.x request. Once the first
 // blocking flush commits the response, its framing cannot be changed.
 struct HttpTransport {
+    wire_in: i64 = 0,
+    wire_out: i64 = 0,
+    status: u64 = 0,
     reading: bool = false,
     read_deadline: i64 = 0,
     read_error: i64 = -1,

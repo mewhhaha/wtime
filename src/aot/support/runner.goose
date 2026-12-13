@@ -279,6 +279,40 @@ extern fn sys_getppid() -> i64;
 extern fn sys_prctl(op: i64, arg: i64, a: i64, b: i64, c: i64) -> i64;
 extern fn sys_wait4(pid: i64, status: i32[1]&, flags: i64, usage: i64) -> i64;
 
+extern fn sys_sigprocmask(how: i64, mask: u64[1]&, old: i64, size: i64) -> i64;
+extern fn sys_signalfd(fd: i64, mask: u64[1]&, size: i64, flags: i64) -> i64;
+extern fn sys_kill(pid: i64, signo: i64) -> i64;
+
+// Used only by the serve command, which exits as soon as its listener
+// returns. The listener polls this descriptor once and leaves both signals
+// blocked through teardown. Forked handlers inherit the blocked mask.
+export fn wt_shutdown_fd() -> i64 {
+    var mask: u64[1] = [0x4002]; // SIGINT and SIGTERM
+    let fd = sys_signalfd(-1,mask,8,0x80800);
+    if fd < 0 { return fd; }
+    let rc = sys_sigprocmask(0,mask,0,8);
+    if rc < 0 { let _ = sys_close(fd); return rc; }
+    return fd;
+}
+
+// Only cancel a still-running direct child. A child remains waitable
+// until reaped by the single listener, so its PID cannot be reused.
+export fn wt_cancel_worker(pid: i64) -> i64 {
+    if pid <= 0 { return -22; }
+    var status: i32[1] = [0];
+    loop {
+        let rc = sys_wait4(pid,status,1,0);
+        if rc == -4 { continue; }
+        if rc != 0 { return rc; }
+        let killed = sys_kill(pid,9);
+        if killed < 0 && killed != -3 { return killed; }
+        loop {
+            let joined = sys_wait4(pid,status,0,0);
+            if joined != -4 { return joined; }
+        }
+    }
+}
+
 export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
     if pid > 0 {
         var status: i32[1] = [0];
