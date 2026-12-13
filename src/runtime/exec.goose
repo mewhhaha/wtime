@@ -170,7 +170,7 @@ fn eval_const_expr(
             let gaddr = store_inst_global(s, inst_id, ins.a);
             estack.push(s.globals[gaddr].val);
         } else if op == 0xD0 {
-            estack.push(wtype::val_ref(wtype::ref_null(ins.heap1)));
+            estack.push(wtype::val_ref(wtype::ref_null(wdec::heap_immediate(ins))));
         } else if op == 0xD2 {
             let faddr = store_inst_func(s, inst_id, ins.a);
             estack.push(wtype::val_ref(store_func_ref(s, faddr)));
@@ -522,7 +522,7 @@ fn handler_type(eng: const Engine&, s: const Store&, root_idx: i64, depth: i64) 
     }
     let ins = eng.pool.insns[lbl.open_ip];
     if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (ins.imm_kind == wdec::IMM_TRY_TABLE && ins.aux == 1) {
-        return ins.vt.ref_type.heap.idx;
+        return wdec::heap_immediate(ins).idx;
     }
     let ft = eng_subtype(eng, parent.mod_id, ins.u64_val as u32);
     if lbl.opcode == 0x03 { return eng.pool.val_types[ft.start1 + ft.len1 - 1].ref_type.heap.idx; }
@@ -1471,7 +1471,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             else if op == 0xC3 { s.stack.push(wtype::val_i64((wtype::val_as_u64(v) as! i16))); }
             else { s.stack.push(wtype::val_i64((wtype::val_as_u64(v) as! i32))); }
         } else if op == 0xD0 {
-            s.stack.push(wtype::val_ref(wtype::ref_null(ins.heap1)));
+            s.stack.push(wtype::val_ref(wtype::ref_null(wdec::heap_immediate(ins))));
         } else if op == 0xD1 {
             let rv = s.stack.pop().ref_val;
             s.stack.push(wtype::val_u32(if rv.kind == wtype::RefKind.Null { 1 } else { 0 }));
@@ -1906,16 +1906,16 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 }
             } else if sub == 20 || sub == 21 {
                 let rv = s.stack.pop().ref_val;
-                let ok = ref_matches_heap_runtime(eng, s, mod_id, rv, sub == 21, ins.heap1);
+                let ok = ref_matches_heap_runtime(eng, s, mod_id, rv, sub == 21, wdec::heap_immediate(ins));
                 s.stack.push(wtype::val_u32(if ok { 1 } else { 0 }));
             } else if sub == 22 || sub == 23 {
                 let v = s.stack[s.stack.len - 1];
-                if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, ins.heap1) {
+                if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, wdec::heap_immediate(ins)) {
                     step_err = wtype::err_trap(wtype::TrapCode.Other, "cast failure");
                 }
             } else if sub == 24 || sub == 25 {
                 let v = s.stack[s.stack.len - 1];
-                let ok = ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, (ins.aux & 2) != 0, ins.heap2);
+                let ok = ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, (ins.aux & 2) != 0, wdec::cast_target(ins));
                 if (sub == 24 && ok) || (sub == 25 && !ok) {
                     do_branch(s, fi_idx, ins.a);
                 }

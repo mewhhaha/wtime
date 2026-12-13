@@ -8,6 +8,23 @@ import subprocess
 import tempfile
 
 
+def large_module():
+    # Match the instruction pressure of the memory64 Goose compiler without
+    # shipping it. The second function is decoded but never executed.
+    def leb(n):
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + leb(n >> 7)
+
+    def sized(data):
+        return leb(len(data)) + data
+
+    header = (b"\x00asm\x01\x00\x00\x00"
+              b"\x01\x04\x01\x60\x00\x00"  # () -> ()
+              b"\x03\x03\x02\x00\x00"
+              b"\x07\x0a\x01\x06_start\x00\x00")
+    bodies = sized(b"\x00\x0b") + sized(b"\x00" + b"\x01" * 2_400_000 + b"\x0b")
+    return header + b"\x0a" + sized(b"\x02" + bodies)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True)
@@ -41,6 +58,7 @@ def main() -> None:
             wat.write_text(f"(module {body})")
             subprocess.run([args.build / "wtime-conformance", "encode", wat, "-o", tmp / key], check=True)
         (tmp / "malformed").write_bytes(b"bad")
+        (tmp / "large").write_bytes(large_module())
         cases = [[], ["--help"], ["-h"], ["--tier"], ["--timing-json"], ["--bad"], ["missing"],
                  ["ok", "extra"], ["--", "ok"], ["argc", "--", "first", "second"]]
         for tier in ("compact", "decoded", "register", "register-eager", "register-adaptive=1",
@@ -48,6 +66,7 @@ def main() -> None:
             cases.append(["--tier", tier, "ok"])
         for key in (*programs, "malformed"):
             cases.append(["--timing-json", "timing", key])
+        cases.append(["large"])
         def run(exe: Path, argv: list[str]):
             report = tmp / "timing"
             report.unlink(missing_ok=True)
@@ -69,6 +88,8 @@ def main() -> None:
         passed = 0
         for argv in cases:
             expected, actual = [run(exe, argv) for exe in (args.oracle, args.build / "wtime-goose")]
+            if argv == ["large"] and expected != (0, b"", b"", None):
+                raise RuntimeError(f"Rust rejected large module: {expected}")
             if expected != actual:
                 print(argv, expected[:3], actual[:3], "timing differs" if expected[3] != actual[3] else "")
             else:

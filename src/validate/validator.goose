@@ -399,9 +399,9 @@ fn validate_const_expr(
             }
             stack.push(gt.value);
         } else if op == 0xD0 {
-            let etype = validate_value_type(m, features, wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 }));
+            let etype = validate_value_type(m, features, wtype::vt_ref(wtype::RefType { nullable: true, heap: wdec::heap_immediate(ins) }));
             if !wtype::err_is_ok(etype) { return etype; }
-            stack.push(wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 }));
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: true, heap: wdec::heap_immediate(ins) }));
         } else if op == 0xD2 {
             if !features.reference_types { return disabled_feature(); }
             let tidx, ok = wdec::mod_func_type_idx(m, ins.a);
@@ -902,31 +902,34 @@ fn validate_gc_insn(
     }
     if sub >= 20 && sub <= 23 {
         // ref.test / ref.test_null / ref.cast / ref.cast_null
-        if !heap_valid(m, ins.heap1) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
-        let top = heap_top_kind(m, ins.heap1);
+        let target = wdec::heap_immediate(ins);
+        if !heap_valid(m, target) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
+        let top = heap_top_kind(m, target);
         if top == wtype::HeapKind.Cont { return wtype::err_new(wtype::ErrorKind.Validation, "continuations cannot be cast"); }
         let _, e1 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(top) }));
         if !wtype::err_is_ok(e1) { return e1; }
         if sub == 20 || sub == 21 {
             return push_op(st, op_val(wtype::vt_i32()), max_stack);
         }
-        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 23, heap: ins.heap1 })), max_stack);
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 23, heap: target })), max_stack);
     }
     if sub == 24 || sub == 25 || sub == 37 || sub == 38 {
         // br_on_cast / br_on_cast_fail / br_on_cast_desc_eq / br_on_cast_desc_eq_fail
+        let source = wdec::heap_immediate(ins);
+        let target = wdec::cast_target(ins);
         let lbl: i64 = ins.a;
         if lbl >= st.ctrls.len { return wtype::err_new(wtype::ErrorKind.Validation, "invalid branch depth"); }
         if sub == 37 || sub == 38 {
             if !features.custom_descriptors { return disabled_feature(); }
-            let ed = pop_cast_descriptor(m, st, ins.heap2);
+            let ed = pop_cast_descriptor(m, st, target);
             if !wtype::err_is_ok(ed) { return ed; }
         }
-        let from_rt = wtype::RefType { nullable: (ins.aux & 1) != 0, heap: ins.heap1 };
-        let to_rt = wtype::RefType { nullable: (ins.aux & 2) != 0, heap: ins.heap2 };
-        if !heap_valid(m, ins.heap1) || !heap_valid(m, ins.heap2)
+        let from_rt = wtype::RefType { nullable: (ins.aux & 1) != 0, heap: source };
+        let to_rt = wtype::RefType { nullable: (ins.aux & 2) != 0, heap: target };
+        if !heap_valid(m, source) || !heap_valid(m, target)
             || (sub <= 25 && !ref_matches(m, to_rt, from_rt))
-            || (sub >= 37 && heap_top_kind(m, ins.heap1) != wtype::HeapKind.Any)
-            || heap_top_kind(m, ins.heap2) == wtype::HeapKind.Cont {
+            || (sub >= 37 && heap_top_kind(m, source) != wtype::HeapKind.Any)
+            || heap_top_kind(m, target) == wtype::HeapKind.Cont {
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid cast target");
         }
         let _, e1 = pop_expect(m, st, wtype::vt_ref(from_rt));
@@ -988,11 +991,11 @@ fn validate_gc_insn(
     if sub == 35 || sub == 36 {
         // ref.cast_desc_eq / ref.cast_desc_eq_null
         if !features.custom_descriptors { return disabled_feature(); }
-        let e1 = pop_cast_descriptor(m, st, ins.heap1);
+        let e1 = pop_cast_descriptor(m, st, wdec::heap_immediate(ins));
         if !wtype::err_is_ok(e1) { return e1; }
         let _, e2 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Any) }));
         if !wtype::err_is_ok(e2) { return e2; }
-        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 36, heap: ins.heap1 })), max_stack);
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 36, heap: wdec::heap_immediate(ins) })), max_stack);
     }
     return wtype::err_new(wtype::ErrorKind.Validation, "unsupported GC instruction");
 }
@@ -1179,7 +1182,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                 st,
                 ins.imm_kind == wdec::IMM_BLOCK_TYPE,
                 ins.u64_val as! i64,
-                ins.vt,
+                wdec::block_ref_type(ins),
             );
             if !wtype::err_is_ok(eb) { return eb; }
             let ep = pop_block_types(m, st, ps, pl);
@@ -1208,7 +1211,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                 st,
                 ins.aux == 1,
                 ins.u64_val as! i64,
-                ins.vt,
+                wdec::block_ref_type(ins),
             );
             if !wtype::err_is_ok(eb) { return eb; }
             // Validate catch clauses against enclosing labels
@@ -1739,9 +1742,9 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             let ep = push_op(st, op_val(dst), max_stack);
             if !wtype::err_is_ok(ep) { return ep; }
         } else if op == 0xD0 {
-            let etype = validate_value_type(m, features, wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 }));
+            let etype = validate_value_type(m, features, wtype::vt_ref(wtype::RefType { nullable: true, heap: wdec::heap_immediate(ins) }));
             if !wtype::err_is_ok(etype) { return etype; }
-            let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 })), max_stack);
+            let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: true, heap: wdec::heap_immediate(ins) })), max_stack);
             if !wtype::err_is_ok(ep) { return ep; }
         } else if op == 0xD1 {
             if !features.reference_types { return disabled_feature(); }

@@ -29,13 +29,45 @@ struct Instruction {
     aux: u8 = 0,
     a: u32 = 0,
     b: u32 = 0,
+    // Type immediates are mutually exclusive with memory and SIMD operands.
+    // Share their index slots to keep scalar instructions compact. A cast
+    // also needs a label in a and flags in aux. try_table needs both pools.
+    heap_kind: wtype::HeapKind = wtype::HeapKind.Func,
+    cast_kind: wtype::HeapKind = wtype::HeapKind.Func,
+    nullable: bool = false,
     u64_val: u64 = 0,
     u64_val2: u64 = 0,
     pool_start: i64 = 0,
     pool_len: i64 = 0,
-    heap1: wtype::HeapType = wtype::HeapType {},
-    heap2: wtype::HeapType = wtype::HeapType {},
-    vt: wtype::ValType = wtype::ValType {},
+}
+
+fn set_heap(ins: Instruction&, h: wtype::HeapType) {
+    ins.heap_kind = h.kind;
+    ins.b = h.idx;
+}
+
+fn heap_immediate(ins: const Instruction&) -> wtype::HeapType {
+    return wtype::HeapType { kind: ins.heap_kind, idx: ins.b };
+}
+
+fn set_cast_target(ins: Instruction&, h: wtype::HeapType) {
+    ins.cast_kind = h.kind;
+    ins.u64_val2 = h.idx;
+}
+
+fn cast_target(ins: const Instruction&) -> wtype::HeapType {
+    return wtype::HeapType { kind: ins.cast_kind, idx: ins.u64_val2 as u32 };
+}
+
+// Only 0x63/0x64 use this explicit block type form. Other block types
+// retain their signed type code or function type index in u64_val.
+fn set_block_ref(ins: Instruction&, rt: wtype::RefType) {
+    set_heap(ins, rt.heap);
+    ins.nullable = rt.nullable;
+}
+
+fn block_ref_type(ins: const Instruction&) -> wtype::ValType {
+    return wtype::vt_ref(wtype::RefType { nullable: ins.nullable, heap: heap_immediate(ins) });
 }
 
 struct CatchRec {

@@ -206,7 +206,35 @@ The first run matched 1/30 cases. After aligning argument parsing, tier diagnost
 
 Run `python3 -B scripts/check_goose_imports.py --oracle /path/to/rust/tools/wtime-goose/target/debug/wtime-goose` for direct imports. All 134 cases match Rust v0.15.0 on Linux x64. These include the Rust numeric input and float layout examples, nested calls to the guest's `goose.reserve` during memory growth, file contents after append and overwrite, duplicate definitions and invalid signatures. [Test code](../src/test_goose_host.goose) also checks the 11 normalization cases and the wide integer boundaries from Rust. CI builds the pinned Rust host only as a test oracle.
 
-The [direct host](../src/goose_host/host.goose) implements the Goose guest convention for packed and wide slices. It buffers stdin once, with separate offsets for numeric input and file descriptor reads. Its WASI imports use 64-bit sizes and iovecs even for a memory32 guest. Keep this interface separate from Preview 1 below. Buffering and staging data across nested callbacks both consume extra memory. Large compiler workloads, platform-specific filesystem behavior and experimental executor features need separate verification.
+The [direct host](../src/goose_host/host.goose) implements the Goose guest convention for packed and wide slices. It buffers stdin once, with separate offsets for numeric input and file descriptor reads. Its WASI imports use 64-bit sizes and iovecs even for a memory32 guest. Keep this interface separate from Preview 1 below. Buffering and staging data across nested callbacks both consume extra memory. Platform-specific filesystem behavior and experimental executor features need separate verification.
+
+### Direct compiler and example workloads
+
+Use the Rust checkout at `2fe6f48` and the goose-to-wasm checkout at `45eb0c7` specified in its `tools/wtime-goose/README.md`. These commands build test inputs with the original compiler. The wtime implementation itself still builds with goosew and the previous wtime-aot.
+
+```sh
+cargo build --locked --release --manifest-path "$RUST/tools/wtime-goose/Cargo.toml"
+(
+  cd "$GOOSE_SOURCE"
+  python3 -B scripts/bootstrap.py
+  mkdir -p build/cmp
+  for e in squares tour functions errors sieve sorting life maze sudoku vm; do
+    python3 -B scripts/goose_wasm.py build "examples/$e.goose" -O2 -o "build/cmp/$e.wasm"
+  done
+  build/bin/goose selfhost/main.goose --stdlib stdlib --target wasm-direct -O2 --wasm-bundled-host \
+    --wasm-initial-pages 65535 --wasm-max-pages 65535 \
+    --wasm-region-profile bench/results/2026-11-21/shared-emitters/training.profile -o build/cmp/compiler32.wasm
+  build/bin/goose selfhost/main.goose --stdlib stdlib --target wasm-direct -O2 \
+    --wasm-memory64 --wasm-max-pages 262144 -o build/cmp/compiler64.wasm
+  build/bin/goose selfhost/main.goose --stdlib stdlib --target wasm-direct -O2 \
+    --wasm-memory64 --wasm-max-pages 131072 -o build/cmp/compiler64-8g.wasm
+)
+python3 -B scripts/check_goose_workloads.py "$RUST" "$GOOSE_SOURCE"
+```
+
+[The workload replay](../scripts/check_goose_workloads.py) reads both case manifests in the Rust checkout. It requires successful exit and identical stdout and stderr. It compares example output with the expected files. For compiler cases it changes the output destination from `/dev/null` to a temporary file and compares the generated Wasm byte for byte. Use `--only compile64-vm compile64-8g-vm` for a focused run.
+
+All four memory64 compiler workloads originally exhausted the decoder’s instruction storage. A diagnostic build doubling the host’s virtual memory ceiling could load the larger module. Sharing index fields across mutually exclusive instruction operands fixed all four cases with the original build settings. All eight compilation cases now match Rust. The direct host CI comparison includes a smaller reproducer with 2.4 million instructions. The original host failed it and the new host matches Rust on all 34 cases. Fixed-size regions still impose an upper bound on the number of decoded instructions. A longer-term option is to validate the module once and decode individual bodies on demand. This would require preserving offsets, error ordering and resource accounting across body loads.
 
 ## WASI Preview 1
 

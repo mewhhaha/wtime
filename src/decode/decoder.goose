@@ -363,7 +363,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             let vt, ev = decode_val_type(r);
             if !wtype::err_is_ok(ev) { return ins, ev; }
             ins.imm_kind = IMM_BLOCK_TYPE;
-            ins.vt = vt;
+            set_block_ref(ins, vt.ref_type);
         } else {
             let bt, eb = r_signed(r, 33);
             if !wtype::err_is_ok(eb) { return ins, eb; }
@@ -377,7 +377,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         let h, eh = decode_heap_type(r);
         if !wtype::err_is_ok(eh) { return ins, eh; }
         ins.imm_kind = IMM_HEAP;
-        ins.heap1 = h;
+        set_heap(ins, h);
         return ins, wtype::err_ok();
     }
     // br_table
@@ -424,7 +424,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             let vt, ev = decode_val_type(r);
             if !wtype::err_is_ok(ev) { return ins, ev; }
             ins.aux = 1;
-            ins.vt = vt;
+            set_block_ref(ins, vt.ref_type);
         } else {
             let bt, eb = r_signed(r, 33);
             if !wtype::err_is_ok(eb) { return ins, eb; }
@@ -548,7 +548,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             let h, eh = decode_heap_type(r);
             if !wtype::err_is_ok(eh) { return ins, eh; }
             ins.imm_kind = IMM_HEAP;
-            ins.heap1 = h;
+            set_heap(ins, h);
         } else if sub == 24 || sub == 25 || sub == 37 || sub == 38 {
             let flags, ef = r_byte(r);
             if !wtype::err_is_ok(ef) { return ins, ef; }
@@ -562,8 +562,8 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             ins.imm_kind = IMM_CAST;
             ins.aux = flags;
             ins.a = lbl;
-            ins.heap1 = h1;
-            ins.heap2 = h2;
+            set_heap(ins, h1);
+            set_cast_target(ins, h2);
         } else if sub == 15 || (sub >= 26 && sub <= 30) {
             ins.imm_kind = IMM_NONE;
         } else {

@@ -70,6 +70,8 @@ fn immediates() {
     var r = wdec::reader_new(block_bytes, wtype::features_all_phase3_core());
     let span, eb = wdec::decode_expr(r, m, 10000000);
     require(wtype::err_is_ok(eb) && m.insns[span.start].imm_kind == wdec::IMM_BLOCK_TYPE, "t146 reference block");
+    let result_type = wdec::block_ref_type(m.insns[span.start]);
+    require(result_type.ref_type.nullable && result_type.ref_type.heap == wtype::heap_defined(0), "reference result");
     expression(m, refs, true, true);
     let load: u8[4] = [0x28, 0x40, 0, 0];
     var reader = wdec::reader_new(load, wtype::features_all_phase3_core());
@@ -98,6 +100,12 @@ fn immediates() {
     let cast: u8[7] = [0xfb, 24, 3, 0, 0x70, 0x6f, 0x0b];
     let c = expression(m, cast, true, true);
     require(c.imm_kind == wdec::IMM_CAST && c.aux == 3 && c.a == 0, "t142 cast");
+    require(wdec::heap_immediate(c).kind == wtype::HeapKind.Func
+        && wdec::cast_target(c).kind == wtype::HeapKind.Extern, "abstract cast types");
+    let indexed: u8[9] = [0xfb, 25, 1, 5, 0x80, 1, 0x81, 2, 0x0b];
+    let br = expression(m, indexed, true, true);
+    require(br.a == 5 && br.aux == 1 && wdec::heap_immediate(br) == wtype::heap_defined(128)
+        && wdec::cast_target(br) == wtype::heap_defined(257), "indexed cast types and branch label");
 }
 
 fn main() {
