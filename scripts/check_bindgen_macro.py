@@ -72,6 +72,10 @@ def main():
         tmp = Path(td).resolve()
         driver = build_test(tmp, "bindgen_macro", build.find_goosew(args.goosew), build.find_prev_wtime_aot(args.wtime_aot))
         env = dict(os.environ, GOOSE_BINDGEN_TEST=str(driver), CARGO_MANIFEST_DIR=str(tool))
+        # A test launches rustc outside the pinned checkout with no manifest
+        # directory. Use the same compiler there that built the proc macro.
+        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=tool, text=True).strip()
+        env["PATH"] = str(Path(sysroot) / "bin") + os.pathsep + env["PATH"]
 
         def rustc(*arguments):
             subprocess.run(["rustc", "--edition=2024", "-L", f"dependency={tmp}", *arguments],
