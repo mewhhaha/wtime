@@ -11,6 +11,8 @@ import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
 import wasi.command;
+import wasi.context;
+import wasi.filesystem;
 import component.error;
 import component.wit;
 import component.binary;
@@ -18,7 +20,7 @@ import component.binary;
 fn main() {
     let argv = args();
     if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
-        write_stdout("usage: wtime-run [--env K=V] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+        write_stdout("usage: wtime-run [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
         exit(0);
     }
     let cmd = argv[1];
@@ -105,10 +107,27 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         var path: i64 = if cmd == "run" { 2 } else { 1 };
         var store = wrt::Store {};
-        while path < argv.len && (argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+        var ctx = wwasi::Preview2 { detect_terminals: true, .. };
+        while path < argv.len && (mount_option(argv[path]) || argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+            if mount_option(argv[path]) {
+                let opt = argv[path];
+                let ro = starts_with(opt, "--ro-dir");
+                var skip: i64 = if ro { 9 } else { 6 };
+                if opt == "--dir" || opt == "--ro-dir" {
+                    path += 1;
+                    if path == argv.len { write_stderr("wtime-run: missing directory mount\n"); exit(1); }
+                    skip = 0;
+                }
+                var msg: u8[>..] = [];
+                if !wwasi::mount_dir(ctx, argv[path][skip..], ro, msg) {
+                    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
+                }
+                path += 1;
+                continue;
+            }
             var start: i64 = 6;
             if argv[path] == "--env" {
                 path += 1;
@@ -134,7 +153,8 @@ fn main() {
         if arg < argv.len && argv[arg] == "--" { arg += 1; }
         for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
         if wcomp::is_component_binary(raw) {
-            let code, linked, err = wwasi::run_preview2(eng, store, raw);
+            let code, linked, err = wwasi::run_preview2_with_context(eng, store, raw, ctx);
+            wwasi::close_files(ctx);
             if err.kind != wcomp::ComponentErrorKind.None {
                 var msg: u8[>..] = [];
                 format(msg, "wtime-run: ", if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
@@ -145,6 +165,7 @@ fn main() {
             }
             exit(code);
         }
+        if ctx.mounts.len > 0 { write_stderr("wtime-run: directory mounts require a component\n"); exit(1); }
         let hosts = wwasi::wasi_register_imports(eng, store);
         if !wtype::err_is_ok(hosts) {
             write_stderr("wtime-run: ");
@@ -168,4 +189,8 @@ fn main() {
     }
     write_stderr("wtime-run: unknown command\n");
     exit(1);
+}
+
+fn mount_option(arg: const u8[:]) -> bool {
+    return arg == "--dir" || arg == "--ro-dir" || starts_with(arg, "--dir=") || starts_with(arg, "--ro-dir=");
 }

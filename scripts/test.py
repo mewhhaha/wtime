@@ -41,6 +41,35 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
+def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> None:
+    import build
+    import resource
+
+    root = tmp / "mount"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.txt").write_bytes(b"Hello, refcounted stream!")
+    for name in ("one.txt", "two.txt"):
+        (root / "sub" / name).touch()
+    wasm = tmp / "preview2-files.wasm"
+    elf = wasm.with_suffix(".elf")
+    build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], "test_preview2_files.goose")
+    cache = tmp / "cache"
+    cache.mkdir()
+    build.link_linux_host(goosew, bootstrap, build.digest(Path(bootstrap)), cache, "-O2", wasm, elf)
+
+    def limit_descriptors():
+        # Ten leaked opens would exhaust this process before it could
+        # create the derived streams, even if the table count is correct.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12))
+
+    subprocess.run([elf, "--allow-files", root, "--", root], check=True,
+                   preexec_fn=limit_descriptors, timeout=30)
+    assert (root / "out.txt").read_bytes() == b"first-second"
+    assert (root / "zeroes.bin").read_bytes() == bytes(70000)
+    print("  [PASS] Preview 2 preopen rollback, descriptor lifetimes and file zero-fill")
+
+
 def test_validation_access(tmp: Path, goosew: str) -> None:
     """Check the three Rust ValidatedModule compile-fail contracts at the Goose callback boundary."""
     source = tmp / "validation_access.goose"
@@ -876,6 +905,8 @@ def main() -> int:
         if written.stdout != "permit-ok" + "\0" * 70000 or written.stderr:
             raise AssertionError(f"Unexpected Preview 2 output ({len(written.stdout)} bytes): {written.stderr}")
         print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
+        if sys.platform == "linux" and os.uname().machine == "x86_64":
+            test_preview2_files(tmp, goosew, bootstrap)
         random_host = build_test(tmp, "preview2_random", goosew, bootstrap)
         fixtures = ROOT / "tests/fixtures/wasi"
         run([str(random_host), "--allow-files", str(fixtures), "--",

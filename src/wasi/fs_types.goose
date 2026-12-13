@@ -1,0 +1,116 @@
+namespace wwasi;
+
+import std;
+import component.linker;
+import component.resource;
+import component.error;
+import wasi.context;
+
+let FS_DIRS: u32 = 64;
+let FS_READ: u32 = 65;
+let FS_WRITE: u32 = 66;
+let FS_APPEND: u32 = 67;
+let FS_FLAGS: u32 = 68;
+let FS_SIZE: u32 = 69;
+let FS_TIMES: u32 = 70;
+let FS_LIST: u32 = 71;
+let FS_SYNC: u32 = 72;
+let FS_MKDIR: u32 = 73;
+let FS_STAT: u32 = 74;
+let FS_STAT_AT: u32 = 75;
+let FS_OPEN: u32 = 76;
+let FS_READLINK: u32 = 77;
+let FS_RMDIR: u32 = 78;
+let FS_RENAME: u32 = 79;
+let FS_UNLINK: u32 = 80;
+let FS_HASH: u32 = 81;
+let FS_HASH_AT: u32 = 82;
+let FS_NEXT: u32 = 83;
+let FS_SYNC_DATA: u32 = 84;
+let FS_TYPE: u32 = 85;
+
+fn named_type(l: wcomp::ComponentLinker&, group: i64, name: const u8[:], tag: u8,
+    names: const u8[:], fields: const i64[:]) -> i64 {
+    let first = l.fields.len;
+    var start: i64 = 0;
+    for i in names.len+1 {
+        if i < names.len && names[i] != ' ' { continue; }
+        let label = wcomp::save_name(l, names[start..i]);
+        let ty: i64 = if fields.len == 0 { 0 } else { fields[l.fields.len-first] };
+        l.fields.push(wcomp::TypeField { name: label, ty: ty });
+        start = i+1;
+    }
+    let id = wcomp::intern_type(l, wcomp::RuntimeType { tag: tag, first: first, end: l.fields.len, .. });
+    wcomp::bind_member(l, group, name, 3, id);
+    return id;
+}
+
+fn add_filesystem(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
+    let g = wcomp::linker_instance(l, 0, "wasi:filesystem/types@0.2.0");
+    let pre = wcomp::linker_instance(l, 0, "wasi:filesystem/preopens@0.2.0");
+    ctx.descriptor = wcomp::fresh_resource_type_id();
+    ctx.dir_stream = wcomp::fresh_resource_type_id();
+    let groups = [g, pre, g, g, g, g];
+    let ids = [ctx.descriptor, ctx.descriptor, ctx.dir_stream, ctx.input, ctx.output, ctx.error_id];
+    let names = ["descriptor", "descriptor", "directory-entry-stream", "input-stream", "output-stream", "error"];
+    for i in groups.len {
+        let r = wcomp::linker_resource(l, groups[i], names[i], ids[i]);
+        if r.kind != wcomp::ComponentErrorKind.None { return r; }
+    }
+    let own = wcomp::handle_type(l, ctx.descriptor, true);
+    let fd = wcomp::handle_type(l, ctx.descriptor, false);
+    let own_dir = wcomp::handle_type(l, ctx.dir_stream, true);
+    let dir = wcomp::handle_type(l, ctx.dir_stream, false);
+    let unit: i64[0] = [];
+    let first = l.fields.len;
+    l.fields.push(wcomp::TypeField { ty: own, .. });
+    l.fields.push(wcomp::TypeField { ty: wcomp::STRING, .. });
+    let pair = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x6f, first: first, end: l.fields.len, .. });
+    ctx.fs_results[0] = unary_type(l, 0x70, pair);
+    let dirs = wcomp::linker_func(l, pre, "get-directories", unit, ctx.fs_results[0], FS_DIRS);
+    if dirs.kind != wcomp::ComponentErrorKind.None { return dirs; }
+
+    wcomp::bind_member(l, g, "datetime", 3, ctx.datetime);
+    wcomp::bind_member(l, g, "filesize", 3, wcomp::U64);
+    wcomp::bind_member(l, g, "link-count", 3, wcomp::U64);
+    let err = named_type(l, g, "error-code", 0x6d,
+        "access would-block already bad-descriptor busy deadlock quota exist file-too-large illegal-byte-sequence in-progress interrupted invalid io is-directory loop too-many-links message-size name-too-long no-device no-entry no-lock insufficient-memory insufficient-space not-directory not-empty not-recoverable unsupported no-tty no-such-device overflow not-permitted pipe read-only invalid-seek text-file-busy cross-device", unit);
+    let kind = named_type(l, g, "descriptor-type", 0x6d,
+        "unknown block-device character-device directory fifo symbolic-link regular-file socket", unit);
+    let flags = named_type(l, g, "descriptor-flags", 0x6e,
+        "read write file-integrity-sync data-integrity-sync requested-write-sync mutate-directory", unit);
+    let path = named_type(l, g, "path-flags", 0x6e, "symlink-follow", unit);
+    let open = named_type(l, g, "open-flags", 0x6e, "create directory exclusive truncate", unit);
+    let times: i64[3] = [0, 0, ctx.datetime];
+    let stamp = named_type(l, g, "new-timestamp", 0x71, "no-change now timestamp", times);
+    let date = unary_type(l, 0x6b, ctx.datetime);
+    let stats = [kind, wcomp::U64, wcomp::U64, date, date, date];
+    let stat = named_type(l, g, "descriptor-stat", 0x72,
+        "type link-count size data-access-timestamp data-modification-timestamp status-change-timestamp", stats);
+    let entry = named_type(l, g, "directory-entry", 0x72, "type name", [kind, wcomp::STRING]);
+    let hash = named_type(l, g, "metadata-hash-value", 0x72, "lower upper", [wcomp::U64, wcomp::U64]);
+    let next = unary_type(l, 0x6b, entry);
+    let methods = ["read-via-stream", "write-via-stream", "append-via-stream", "get-flags", "set-size",
+        "set-times", "read-directory", "sync", "create-directory-at", "stat", "stat-at", "open-at", "readlink-at",
+        "remove-directory-at", "rename-at", "unlink-file-at", "metadata-hash", "metadata-hash-at",
+        "read-directory-entry", "sync-data", "get-type"];
+    let ok: i64[21] = [ctx.own_input, ctx.own_output, ctx.own_output, flags, 0, 0, own_dir, 0, 0, stat, stat, own,
+        wcomp::STRING, 0, 0, 0, hash, hash, next, 0, kind];
+    for i in methods.len {
+        let id = FS_READ+(i as u32);
+        var params: i64[..5] = [];
+        params.push(if id == FS_NEXT { dir } else { fd });
+        if id == FS_READ || id == FS_WRITE || id == FS_SIZE { params.push(wcomp::U64); }
+        if id == FS_TIMES { params.push(stamp); params.push(stamp); }
+        if id == FS_STAT_AT || id == FS_OPEN || id == FS_HASH_AT { params.push(path); params.push(wcomp::STRING); }
+        if id == FS_OPEN { params.push(open); params.push(flags); }
+        if id == FS_READLINK || id == FS_MKDIR || id == FS_RMDIR || id == FS_RENAME || id == FS_UNLINK { params.push(wcomp::STRING); }
+        if id == FS_RENAME { params.push(fd); params.push(wcomp::STRING); }
+        var method: u8[..96] = "";
+        format(method, if id == FS_NEXT { "[method]directory-entry-stream." } else { "[method]descriptor." }, methods[i]);
+        ctx.fs_results[i+1] = result_type(l, ok[i], err);
+        let f = wcomp::linker_func(l, g, method, params, ctx.fs_results[i+1], id);
+        if f.kind != wcomp::ComponentErrorKind.None { return f; }
+    }
+    return wcomp::ComponentError {};
+}

@@ -59,7 +59,7 @@ fn lift_scalar(l: const ComponentLinker&, ty: i64, core: wtype::Value) -> Compon
 
 fn direct_value(l: const ComponentLinker&, ty: i64) -> bool {
     if (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 { return true; }
-    return discriminants(l, ty) > 0 && abi_layout(l, ty).flat == 1;
+    return (discriminants(l, ty) > 0 || single_flags(l, ty)) && abi_layout(l, ty).flat == 1;
 }
 
 fn direct_signature(l: const ComponentLinker&, sig: RuntimeType) -> bool {
@@ -68,6 +68,94 @@ fn direct_signature(l: const ComponentLinker&, sig: RuntimeType) -> bool {
         if !direct_value(l, l.fields[i].ty) { return false; }
     }
     return true;
+}
+
+// A record concatenates its fields. A variant reserves the largest payload
+// even when the selected case is empty. Only accept matching slot types
+// across cases here. Mixed numeric joins require bit reinterpretation.
+recursive fn flat_params(l: const ComponentLinker&, ty: i64, params: wtype::ValType[>..]&, depth: i64) -> bool {
+    let width = abi_layout(l, ty).flat;
+    if depth <= 0 || width == 0 || width > 16 { return false; }
+    if ty == STRING || list_element(l, ty) != 0 {
+        params.push(wtype::vt_i32());
+        params.push(wtype::vt_i32());
+        return true;
+    }
+    if direct_value(l, ty) { params.push(core_type(ty)); return true; }
+    if ty < 128 { return false; }
+    let t = l.types[ty-128];
+    if discriminants(l, ty) > 0 {
+        params.push(wtype::vt_i32());
+        let start = params.len;
+        for i in t.first..t.end {
+            let child = l.fields[i].ty;
+            if child == 0 { continue; }
+            let end = params.len;
+            if !flat_params(l, child, params, depth-1) { return false; }
+            let width = params.len-end;
+            for j in width {
+                if start+j < end && params[start+j].kind != params[end+j].kind { return false; }
+                params[start+j] = params[end+j];
+            }
+            params.resize(if start+width > end { start+width } else { end }, wtype::vt_i32());
+        }
+        return true;
+    }
+    if t.tag != 0x72 && t.tag != 0x6f { return false; }
+    for i in t.first..t.end {
+        if !flat_params(l, l.fields[i].ty, params, depth-1) { return false; }
+    }
+    return true;
+}
+
+recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions, ty: i64,
+    cursor: i64, depth: i64) -> ComponentVal, ComponentError {
+    if depth <= 0 { return ComponentVal {}, canon_error("parameter nesting limit exceeded"); }
+    if ty == STRING {
+        if options.encoding != 0 { return ComponentVal {}, canon_error("expected UTF-8 string encoding"); }
+        let str, e = lift_bytes(inst, s, options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        if !wdec::is_valid_utf8(byte_contents(inst, str)) { return ComponentVal {}, canon_error("invalid UTF-8 string"); }
+        return str, ComponentError {};
+    }
+    if list_element(inst.bindings, ty) != 0 {
+        return lift_list(inst, s, options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
+    }
+    if direct_value(inst.bindings, ty) || discriminants(inst.bindings, ty) != 0 {
+        var arg, e = lift_scalar(inst.bindings, ty, s.stack[cursor]);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        if handle_kind(inst.bindings, ty) != 0 {
+            let value, moved = pass_handle(inst, ty, arg.bits as! u32, false);
+            arg.bits = value as u64;
+            return arg, moved;
+        }
+        if single_flags(inst.bindings, ty) {
+            let t = inst.bindings.types[ty-128];
+            arg.bits &= ((1 as u64) << ((t.end-t.first) as u64))-1;
+        }
+        if discriminants(inst.bindings, ty) != 0 {
+            let t = inst.bindings.types[ty-128];
+            let j = if t.tag == 0x6b { (arg.bits as i64)-1 } else { arg.bits as i64 };
+            if j >= 0 && inst.bindings.fields[t.first+j].ty != 0 {
+                let child, err = lift_flat(inst, s, options, inst.bindings.fields[t.first+j].ty, cursor+1, depth-1);
+                if err.kind != ComponentErrorKind.None { return ComponentVal {}, err; }
+                return variant_value(inst, ty, arg.bits, child), ComponentError {};
+            }
+        }
+        return arg, ComponentError {};
+    }
+    let t = inst.bindings.types[ty-128];
+    let start = inst.children.len;
+    inst.children.resize(start+t.end-t.first, ComponentVal {});
+    var at = cursor;
+    for i in t.first..t.end {
+        let field = inst.bindings.fields[i].ty;
+        let child, e = lift_flat(inst, s, options, field, at, depth-1);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        inst.children[start+i-t.first] = child;
+        at += abi_layout(inst.bindings, field).flat;
+    }
+    return ComponentVal { ty: ty, length: t.end-t.first, first: start, .. }, ComponentError {};
 }
 
 fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
@@ -109,15 +197,12 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
     }
     let target = lookup(v, 1, it.index);
     let sig = l.types[l.funcs[target].signature-128];
+    if sig.end-sig.first > 16 { return canon_error("canonical lowering requires spilled arguments"); }
     var params: wtype::ValType[>..] = [];
     var results: wtype::ValType[>..] = [];
     for i in sig.first..sig.end {
         let p = l.fields[i].ty;
-        if list_element(l, p) != 0 {
-            params.push(wtype::vt_i32());
-            params.push(wtype::vt_i32());
-        } else if direct_value(l, p) { params.push(core_type(p)); }
-        else { return canon_error("unsupported canonical parameter type"); }
+        if !flat_params(l, p, params, inst.limits.max_type_depth) { return canon_error("unsupported canonical parameter type"); }
     }
     if params.len > 16 { return canon_error("canonical lowering requires spilled arguments"); }
     let indirect = abi_layout(l, sig.result).flat > 1;
@@ -353,23 +438,9 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     var cursor = base;
     for i in n {
         let ty = inst.bindings.fields[sig.first+i].ty;
-        var err = ComponentError {};
-        if list_element(inst.bindings, ty) != 0 {
-            let bytes, lifted = lift_list(inst, s, adapter.options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
-            cursor += 2;
-            err = lifted;
-            args[i] = bytes;
-        } else {
-            let arg, lifted = lift_scalar(inst.bindings, ty, s.stack[cursor]);
-            cursor += 1;
-            err = lifted;
-            args[i] = arg;
-            if err.kind == ComponentErrorKind.None && handle_kind(inst.bindings, ty) != 0 {
-                let value, moved = pass_handle(inst, ty, arg.bits as! u32, false);
-                err = moved;
-                args[i].bits = value as u64;
-            }
-        }
+        let arg, err = lift_flat(inst, s, adapter.options, ty, cursor, inst.limits.max_type_depth);
+        args[i] = arg;
+        cursor += abi_layout(inst.bindings, ty).flat;
         if err.kind != ComponentErrorKind.None {
             finish_transfers(inst, mark, true);
             inst.bytes.resize(start, 0);

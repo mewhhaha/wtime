@@ -146,7 +146,7 @@ def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, 
     return True
 
 
-def build_goose(goosew: str, src: str, flags: list[str]) -> None:
+def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False) -> None:
     if src != "src/wtime_aot.goose":
         run([goosew, src, *flags])
         return
@@ -162,13 +162,16 @@ def build_goose(goosew: str, src: str, flags: list[str]) -> None:
         for library in ("numbers", "process"):
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
+            if runner and library == "process":
+                with source.open("ab") as out:
+                    out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
             run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
         run([goosew, str(entry), *flags])
 
 
-def build_linux_host(goosew: str, flags: list[str]) -> None:
-    """Select the stdio imports supported by the bootstrapped Goose x64 compiler."""
+def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose") -> None:
+    """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         for directory in (ROOT / "src").iterdir():
@@ -178,9 +181,28 @@ def build_linux_host(goosew: str, flags: list[str]) -> None:
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name
             (stage / "wasi" / source.name).symlink_to(selected if selected.exists() else source)
-        entry = stage / "wtime_run.goose"
+        entry = stage / entrypoint
         shutil.copyfile(ROOT / "src" / entry.name, entry)
         run([goosew, str(entry), *flags])
+
+
+def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path,
+                    opt: str, host_wasm: Path, elf_path: Path) -> bool:
+    # Link OS descriptor calls only into the trusted runner. Never
+    # install this compiler or expose those calls to user modules.
+    with tempfile.TemporaryDirectory(prefix="wtime-link-") as tmp:
+        stage = Path(tmp)
+        linker = stage / "wtime-aot"
+        build_goose(goosew, "src/wtime_aot.goose", [
+            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", "262144",
+            "--cache-dir", str(cache_dir), opt, "-o", str(linker.with_suffix(".wasm")),
+        ], runner=True)
+        identity = compiler_hash + digest(linker.with_suffix(".wasm")) + digest(ROOT / "scripts/wtime-aot.sh")
+        run([prev_aot, str(linker.with_suffix(".wasm")), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
+        linker.with_suffix(".elf").chmod(0o700)
+        write_launcher(linker, "wtime-aot.elf")
+        return compile_native(str(linker), identity, host_wasm,
+                              "x64", elf_path, "--guard-pages")
 
 
 def main() -> int:
@@ -239,6 +261,7 @@ def main() -> int:
             build_goose(goosew, src, ["--check"])
         if native_stdio:
             build_linux_host(goosew, ["--check"])
+            build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
 
@@ -283,11 +306,8 @@ def main() -> int:
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                              "--wasm-max-pages", "262144", "--cache-dir", str(cache_dir),
                              args.opt, "-o", str(host_wasm)])
-            host_compiler = out_dir / "wtime-aot"
-            identity = digest(out_dir / "wtime-aot.elf") + digest(host_compiler)
             elf_path = out_dir / "wtime-run.host.elf"
-            rebuilt = compile_native(str(host_compiler), identity, host_wasm,
-                                     args.backend, elf_path, "--guard-pages")
+            rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
         write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(

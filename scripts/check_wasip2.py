@@ -131,6 +131,44 @@ def compile_guest(reference, tmp, name, source):
     return wasm
 
 
+def check_files(runner, stdlib, eco):
+    def execute(argv, data, stdout, stderr, status=0):
+        proc = subprocess.run([runner, *argv], input=data, capture_output=True, timeout=180)
+        if (proc.returncode, proc.stdout, proc.stderr) != (status, stdout, stderr):
+            raise SystemExit(f"{runner} {argv}: got {proc.returncode} {proc.stdout[-256:]!r} {proc.stderr!r}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work, ro = root / "work", root / "ro"
+        work.mkdir()
+        ro.mkdir()
+        mounts = ["--dir", f"{work}::/work", "--ro-dir", f"{ro}::/ro"]
+        (ro / "seed.txt").write_bytes("café 🚀 日本語\n".encode())
+        execute([*mounts, "--env", "WTIME_ECO_MODE=native-aot", eco, "--", "--eco", "v0.7.0"],
+                "payload:café:🚀\n".encode(),
+                b"ECO_WASIP2_OK:hash=de3723a22eaee325:utf16_units=12:primes=5736396\n",
+                "ECO_STDERR_OK:café 🚀 日本語\n".encode())
+        if list(work.iterdir()) or (ro / "forbidden.txt").exists():
+            raise SystemExit("unexpected ecosystem guest filesystem effects")
+
+        (ro / "note.txt").write_bytes(b"read-only-ok")
+        (root / "outside.txt").write_bytes(b"outside")
+        (work / "inside_target.txt").write_bytes(b"inside-ok")
+        (work / "good_link").symlink_to("inside_target.txt")
+        (work / "escape_link").symlink_to("../outside.txt")
+        execute([*mounts, "--env", "WTIME_TEST_ENV=v0.6.0=real", stdlib, "--", "full", "cli", "check-symlink"],
+                b"hello-from-host-stdin\n", b"STDIN_ECHO:hello-from-host-stdin\nBIG_OUT_START:" +
+                b"A" * 6000 + b":BIG_OUT_END\nBIG_OUT_LEN:6000\nFULL_STDLIB_OK:cli\n", b"STDERR_TAG:cli\n")
+        if sorted(p.name for p in work.iterdir()) != ["escape_link", "good_link", "inside_target.txt"] or (
+            (ro / "blocked.txt").exists() or (root / "outside.txt").read_bytes() != b"outside"
+        ):
+            raise SystemExit("unexpected stdlib guest filesystem effects")
+        for code in (0, 1, 42):
+            line = f"EXITING_WITH_{code}:cli{code}\n".encode()
+            execute([stdlib, "--", f"exit{code}", f"cli{code}"], b"",
+                    b"" if code == 1 else line, line if code == 1 else b"", code)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime checkout at 2fe6f48")
@@ -159,6 +197,11 @@ def main():
         poll = compile_guest(args.reference, tmp, "poll", POLL)
         inputs = compile_guest(args.reference, tmp, "input", INPUT)
         random_guest = compile_guest(args.reference, tmp, "entropy", entropy)
+        stdlib_src = multi.split("fn full_stdlib_guest_wasm()", 1)[1].split('r#"', 1)[1].split('"#', 1)[0]
+        ecosystem = test.with_name("v070_ecosystem_e2e.rs").read_text()
+        eco_src = ecosystem.split("fn real_wasip2_multi_feature_cli_fs_utf16_buffers_and_compute_e2e()", 1)[1]
+        stdlib = compile_guest(args.reference, tmp, "stdlib_cli", stdlib_src)
+        eco = compile_guest(args.reference, tmp, "eco_app", eco_src.split('r#"', 1)[1].split('"#', 1)[0])
         cases = [
             ([random_guest], b"random checks passed\n", b""),
             ([hello], b"hello-from-cwasm:unknown:5050\n", b""),
@@ -168,6 +211,8 @@ def main():
             ([poll], b"ready=[1, 2]\n", b""),
         ]
         for runner in filter(None, [args.oracle, args.runner]):
+            check_files(runner, stdlib, eco)
+            print(f"{runner}: 2 filesystem and 3 exit executions matched", flush=True)
             for argv, stdout, stderr in cases:
                 run = subprocess.run([runner, *argv], timeout=20, capture_output=True)
                 if (run.returncode, run.stdout, run.stderr) != (0, stdout, stderr):

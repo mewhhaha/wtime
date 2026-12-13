@@ -337,3 +337,9 @@ fn discriminants(l: const ComponentLinker&, ty: i64) -> i64 {
     if t.tag == 0x71 || t.tag == 0x6d { return t.end-t.first; }
     return 0;
 }
+
+fn single_flags(l: const ComponentLinker&, ty: i64) -> bool {
+    if ty < 128 || ty-128 >= l.types.len { return false; }
+    let t = l.types[ty-128];
+    return t.tag == 0x6e && t.end-t.first <= 32;
+}

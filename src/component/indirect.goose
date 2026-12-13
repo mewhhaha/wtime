@@ -41,7 +41,8 @@ fn check_range(s: const wrt::Store&, mem: i64, ptr: u64, size: u64, alignment: i
 fn lift_bytes(inst: ComponentInstance&, s: const wrt::Store&, mem: i64, ty: i64,
     ptr: u64, length: u64) -> ComponentVal, ComponentError {
     if mem < 0 { return ComponentVal {}, canon_error("list requires a memory canonical option"); }
-    if length > (inst.limits.max_list_elements as u64) {
+    let limit = if ty == STRING { inst.limits.max_string_bytes } else { inst.limits.max_list_elements };
+    if length > (limit as u64) {
         return ComponentVal {}, component_error(ComponentErrorKind.LimitExceeded, "list length exceeds limit");
     }
     let range = check_range(s, mem, ptr, length, 1);
@@ -131,7 +132,7 @@ fn store_payload(s: wrt::Store&, inst: ComponentInstance&, mem: i64, ptr: u64, v
         let handle, e = pass_handle(inst, current.ty, bits as! u32, true);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, 0, e; }
         bits = handle as u64;
-    } else if current.ty < CHAR || current.ty > BOOL { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
+    } else if !single_flags(l, current.ty) && (current.ty < CHAR || current.ty > BOOL) { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
     for i in abi_layout(l, current.ty).size {
         wrt::mem_write_u8(s, mem as u32, cursor+(i as u64), (bits >> ((i*8) as u64)) as! u8);
     }

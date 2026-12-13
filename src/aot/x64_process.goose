@@ -14,7 +14,9 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
+    return name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
+        name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
+        name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
         name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
         name == "gs_trim_memory" || name == "gs_os_read_line" || name == "gs_os_read_stdin" ||
         name == "gs_os_read_stdin_max" || name == "gs_os_rename_file" ||
@@ -123,6 +125,13 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_read" { process_syscall(a, 0, 3, 2); }
     else if name == "sys_poll" { process_syscall(a, 7, 3, 1); }
     else if name == "sys_tcgets" { process_syscall(a, 16, 3, 4); }
+    else if name == "sys_pread" { process_syscall(a, 17, 4, 2); }
+    else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
+    else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
+    else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
+    else if name == "sys_fdatasync" { process_syscall(a, 75, 1, 0); }
+    else if name == "sys_utimensat" { process_syscall(a, 280, 4, 4); }
+    else if name == "sys_readlinkat" { process_syscall(a, 267, 4, 6); }
     else if name == "sys_write" { process_syscall(a, 1, 3, 2); }
     else if name == "sys_mkdirat" { process_syscall(a, 258, 3, 2); }
     else if name == "sys_openat" { process_syscall(a, 257, 4, 2); }

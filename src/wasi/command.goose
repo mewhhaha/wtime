@@ -9,9 +9,17 @@ import component.error;
 import component.instance;
 import component.canonical;
 import wasi.preview2;
+import wasi.context;
+import wasi.filesystem;
 
 fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, bool, wcomp::ComponentError {
     var ctx = Preview2 { detect_terminals: true, .. };
+    let code, linked, e = run_preview2_with_context(eng, s, raw, ctx);
+    close_files(ctx);
+    return code, linked, e;
+}
+
+fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var l = wcomp::ComponentLinker {};
     let registered = add_preview2(l, ctx);
