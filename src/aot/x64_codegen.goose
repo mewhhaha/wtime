@@ -9,6 +9,7 @@ import decode.decoder;
 import types.features;
 import validate.validator;
 import aot.x64_numbers;
+import aot.x64_process;
 import aot.elf;
 import aot.x64_asm;
 import aot.x64_host;
@@ -86,7 +87,7 @@ fn x64_emit_import_stub(
     wasi_exit_lbl: i64,
     goose_stdout_lbl: i64,
     goose_stderr_lbl: i64,
-    numbers: NumberCode,
+    numbers: SupportCode,
 ) -> i64 {
     let mname = wdec::mod_slice(m, imp.module_span);
     let iname = wdec::mod_slice(m, imp.name_span);
@@ -863,7 +864,8 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
 
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
-fn x64_link_numbers(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: NumberCode&) -> wtype::Error {
+fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
+                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&) -> wtype::Error {
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -873,23 +875,52 @@ fn x64_link_numbers(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     if !wtype::err_is_ok(ev) { return ev; }
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(lib) { labels.push(x64_new_label(a)); }
+    code.failure = x64_emit_trap_stub(a, exit_lbl, "Host: host failure\n");
+    code.init = x64_new_label(a);
+    var reserve: i64 = -1;
+    var reserve_wide = false;
+    if process {
+        for ex in m.exports {
+            if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m, ex.name) != "goose.reserve" { continue; }
+            let idx, _ = wdec::mod_func_type_idx(m, ex.index);
+            let ty = m.subtypes[idx];
+            if ty.len1 == 2 && ty.len2 == 1 && ex.index >= m.imported_funcs {
+                let k = m.val_types[ty.start1].kind;
+                if (k == wtype::ValKind.I32 || k == wtype::ValKind.I64) &&
+                    m.val_types[ty.start1 + 1].kind == k && m.val_types[ty.start2].kind == k {
+                    reserve = functions[ex.index];
+                    reserve_wide = k == wtype::ValKind.I64;
+                }
+            }
+        }
+        wrappers.resize(m.imports.len, -1);
+    }
     for ex in lib.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(lib, ex.name);
+        if process && process_import(name) {
+            let idx, _ = wdec::mod_func_type_idx(lib, ex.index);
+            let ty = lib.subtypes[idx];
+            for imp, i in m.imports {
+                if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc { continue; }
+                if wdec::mod_slice(m, imp.module_span) != "env" || wdec::mod_slice(m, imp.name_span) != name { continue; }
+                wrappers[i] = x64_new_label(a);
+                x64_bind(a, wrappers[i]);
+                process_call(a, m, imp, code.init, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
+            }
+        }
         if name == "number_format" { code.render = labels[ex.index]; }
         if name == "number_integer" { code.integer = labels[ex.index]; }
         if name == "number_decimal" { code.decimal = labels[ex.index]; }
     }
-    if code.render < 0 || code.integer < 0 || code.decimal < 0 || lib.globals.len > 12 {
-        return wtype::err_new(wtype::ErrorKind.Link, "invalid numeric support library");
+    if (!process && (code.render < 0 || code.integer < 0 || code.decimal < 0)) || lib.globals.len > 12 {
+        return wtype::err_new(wtype::ErrorKind.Link, "invalid support library");
     }
-    code.failure = x64_emit_trap_stub(a, exit_lbl, "Host: host failure\n");
-    code.init = x64_new_label(a);
     x64_bind(a, code.init);
     x64_mov_ri32(a, RAX, 1);
     x64_mov_mr(a, true, R15, 0, RAX);
     x64_mov_mr(a, true, R15, 8, RAX);
-    x64_mov_rm(a, true, RDX, RSP, NUMBER_FRAME + 8); // saved guest context
+    x64_mov_rm(a, true, RDX, RSP, SUPPORT_FRAME + 8); // saved guest context
     for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS] {
         x64_mov_rm(a, true, RAX, RDX, slot);
         x64_mov_mr(a, true, R15, slot, RAX);
@@ -898,11 +929,31 @@ fn x64_link_numbers(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         x64_mov_ri64(a, RAX, eval_simple_const_u64(lib, lib.globals[i].init));
         x64_mov_mr(a, true, R14, (i * 8) as i32, RAX);
     }
+    if process {
+        for d in lib.data {
+            if d.mode != wdec::SegmentModeKind.Active { continue; }
+            let start = eval_simple_const_u64(lib, d.offset_expr);
+            let data = wdec::mod_slice(lib, d.bytes);
+            if start > 65536 || (data.len as u64) > 65536 - start {
+                return wtype::err_new(wtype::ErrorKind.Link, "support data exceeds scratch page");
+            }
+            let ro = x64_add_rodata(a, data);
+            x64_lea_rip(a, RSI, 2, ro);
+            x64_mov_rr(a, true, RDI, R12);
+            x64_add_ri(a, true, RDI, start as i32);
+            x64_mov_ri32(a, RCX, data.len as u32);
+            a.code.push(0xf3); a.code.push(0xa4);
+        }
+    }
     x64_ret(a);
     for imp, i in lib.imports {
         if imp.kind != wdec::ImportKindTag.Func { return wtype::err_new(wtype::ErrorKind.Link, "unexpected support import"); }
         x64_bind(a, labels[i]);
-        number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
+        if process {
+            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure);
+        } else {
+            number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
+        }
     }
     for i in lib.bodies.len {
         let e = x64_compile_func(a, lib, i, labels, traps, false);
@@ -911,7 +962,7 @@ fn x64_link_numbers(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], out: u8[>..]&) -> wtype::Error {
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], out: u8[>..]&) -> wtype::Error {
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -934,20 +985,31 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
     let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
 
-    var numbers = NumberCode {};
+    var numbers = SupportCode {};
+    var wrappers: i64[>..] = [];
     for imp in m.imports {
         if number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
-            let e = x64_link_numbers(a, support, traps, exit_lbl, numbers);
+            let e = x64_link_support(a, support, traps, exit_lbl, numbers, false, m, func_lbls, wrappers);
             if !wtype::err_is_ok(e) { return e; }
             break;
         }
     }
 
+    if !cdylib {
+        for imp in m.imports {
+            if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
+                var os = SupportCode {};
+                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers);
+                if !wtype::err_is_ok(e) { return e; }
+                break;
+            }
+        }
+    }
     // Bind import stubs
     var imp_f_idx: i64 = 0;
-    for imp in m.imports {
+    for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            let stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers);
+            let stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
             x64_bind(a, func_lbls[imp_f_idx]);
             x64_jmp(a, stub_lbl);
             imp_f_idx += 1;
@@ -1069,14 +1131,14 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
 
     // Standalone Linux x86-64 _start
     x64_bind(a, entry_lbl);
-    // Reserve runtime context + globals on stack (4 KiB)
+    // Process context, grants and one slot per global.
     x64_mov_rm(a, true, R8, RSP, 0);     // argc
     x64_mov_rr(a, true, R9, RSP);
     x64_add_ri(a, true, R9, 8);          // argv
-    x64_sub_ri(a, true, RSP, 4096);
+    x64_sub_ri(a, true, RSP, (1024 + (m.globals.len + m.imported_globals) * 8) as i32);
     x64_mov_rr(a, true, R15, RSP);       // ctx at R15
     x64_mov_rr(a, true, R14, RSP);
-    x64_add_ri(a, true, R14, 128);       // globals at R14
+    x64_add_ri(a, true, R14, 1024);      // globals at R14
     host_options(a);
 
     x64_init_memory(a, m, guards, trap_lbl);
@@ -1163,7 +1225,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let ro_off = align_up(ELF_CODE_OFFSET + (a.code.len as u64), 0x1000);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
-    x64_patch_fixups(a, ro_vaddr);
+    x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, 0);
     let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out);
     return wtype::err_ok();
 }

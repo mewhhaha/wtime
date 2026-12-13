@@ -6,7 +6,7 @@ import decode.module;
 import aot.x64_asm;
 import aot.x64_host;
 
-struct NumberCode {
+struct SupportCode {
     render: i64 = -1,
     integer: i64 = -1,
     decimal: i64 = -1,
@@ -57,31 +57,6 @@ fn number_primitive(a: X64Asm&, name: const u8[:], failure: i64) {
     }
 }
 
-// One page of private linear memory plus 128 bytes each for context and
-// globals. The last 32 bytes hold the formatted result. The library uses
-// only fixed arrays, so it needs no allocator or mutable process state.
-let NUMBER_FRAME: i32 = 65536 + 256;
-let NUMBER_SAVED: i32 = NUMBER_FRAME + 32;
-
-fn number_enter(a: X64Asm&, init: i64) {
-    x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
-    x64_sub_ri(a, true, RSP, NUMBER_FRAME);
-    x64_mov_rr(a, true, R12, RSP);
-    x64_mov_ri32(a, R13, 65536);
-    x64_mov_rr(a, true, R15, RSP);
-    x64_add_ri(a, true, R15, 65536);
-    x64_mov_rr(a, true, R14, R15);
-    x64_add_ri(a, true, R14, 128);
-    x64_call(a, init);
-}
-
-fn number_leave(a: X64Asm&) {
-    x64_mov_rr(a, true, RSI, R14);
-    x64_add_ri(a, true, RSI, 96);
-    x64_add_ri(a, true, RSP, NUMBER_FRAME);
-    x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
-}
-
 // RSI points to the result in the SysV red zone below RSP. Copy or
 // write it before any other calls or stack allocations.
 fn number_digits(a: X64Asm&, packed: bool, wide: bool, failure: i64) {
@@ -116,15 +91,15 @@ fn number_digits(a: X64Asm&, packed: bool, wide: bool, failure: i64) {
     host_return(a, if packed { 3 } else { 4 }, true);
 }
 
-fn number_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, code: NumberCode) {
+fn number_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, code: SupportCode) {
     let name = wdec::mod_slice(m, imp.name_span);
     let ty = m.subtypes[imp.type_idx];
     if name == "bench_input" || name == "bench_input_f64" {
         if ty.len1 != 0 || ty.len2 != 1 { x64_jmp(a, code.failure); return; }
-        number_enter(a, code.init);
+        support_enter(a, code.init);
         x64_call(a, if name == "bench_input" { code.integer } else { code.decimal });
         x64_pop(a, RAX);
-        number_leave(a);
+        support_leave(a);
         let kind = m.val_types[ty.start2].kind;
         if kind == wtype::ValKind.I32 { x64_mov_rr(a, false, RAX, RAX); }
         if kind == wtype::ValKind.F32 {
@@ -145,8 +120,8 @@ fn number_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, code: N
     }
     let arg = if digits { 0 } else { ty.len1 - 1 };
     let kind = m.val_types[ty.start1 + arg].kind;
-    number_enter(a, code.init);
-    x64_mov_rm(a, true, RAX, RSP, NUMBER_SAVED + ((ty.len1 - arg) * 8) as i32);
+    support_enter(a, code.init);
+    x64_mov_rm(a, true, RAX, RSP, SUPPORT_SAVED + ((ty.len1 - arg) * 8) as i32);
     if single != (kind == wtype::ValKind.F32) {
         x64_movq_xmm_gpr(a, 0, RAX);
         x64_sse_op(a, if single { 0xf2 } else { 0xf3 }, 0x5a, 0, 0);
@@ -157,7 +132,7 @@ fn number_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, code: N
     x64_push(a, RAX);
     x64_call(a, code.render);
     x64_pop(a, RAX);
-    number_leave(a);
+    support_leave(a);
     if print {
         x64_mov_ri32(a, RDI, 1);
         x64_mov_rr(a, true, RDX, RAX);

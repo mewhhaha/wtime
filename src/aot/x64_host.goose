@@ -10,6 +10,15 @@ let CLOCK_ORIGIN: i32 = 64;
 let TIMING_PATH: i32 = 72;
 let START_NS: i32 = 80;
 let END_NS: i32 = 88;
+let RESERVING: i32 = 96;
+let OUTPUT_LIMIT: i32 = 104;
+let DIR_COUNT: i32 = 112;
+let FILE_WRITTEN: i32 = 120;
+let DIR_FDS: i32 = 128; // 32 pinned directory descriptors
+let ENV_COUNT: i32 = 384;
+let ENV_KEYS: i32 = 392; // at most 64 explicit environment grants
+let ENVP: i32 = 904;
+let PROGRAM: i32 = 912;
 
 fn host_return(a: X64Asm&, argc: i32, result: bool) {
     x64_pop(a, R11);
@@ -136,6 +145,9 @@ fn host_options(a: X64Asm&) {
     let timing = x64_new_label(a);
     let deny = x64_new_label(a);
     let coarsen = x64_new_label(a);
+    let files = x64_new_label(a);
+    let env = x64_new_label(a);
+    let output = x64_new_label(a);
     let rest = x64_new_label(a);
     let invalid = x64_new_label(a);
     let done = x64_new_label(a);
@@ -144,7 +156,21 @@ fn host_options(a: X64Asm&) {
     x64_xor_rr(a, false, RAX, RAX);
     x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
     x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
+    x64_mov_mr(a, true, R15, DIR_COUNT, RAX);
+    x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
+    x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
+    x64_mov_mr(a, true, R15, PROGRAM, RAX);
+    x64_mov_rr(a, true, RAX, R8);
+    x64_shift_imm(a, true, 4, RAX, 3);
+    x64_add_rr(a, true, RAX, R9);
+    x64_add_ri(a, true, RAX, 8);
+    x64_mov_mr(a, true, R15, ENVP, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, RESERVING, RAX);
+    x64_mov_ri32(a, RAX, 268435456);
+    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
     host_next_arg(a, done); // program name
+    x64_mov_mr(a, true, R15, PROGRAM, RSI);
     x64_bind(a, next);
     host_next_arg(a, done);
     host_option(a, "--", timing);
@@ -163,7 +189,7 @@ fn host_options(a: X64Asm&) {
     x64_jmp(a, next);
     x64_bind(a, coarsen);
     x64_mov_rm(a, true, RSI, R9, -8);
-    host_option(a, "--clock-coarsen-ns", rest);
+    host_option(a, "--clock-coarsen-ns", files);
     host_next_arg(a, invalid);
     host_parse_number(a, invalid);
     x64_test_rr(a, true, RAX, RAX);
@@ -171,6 +197,47 @@ fn host_options(a: X64Asm&) {
     x64_cmp_ri(a, true, RAX, -1);
     x64_jcc(a, CC_E, invalid);
     x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_jmp(a, next);
+    x64_bind(a, files);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--allow-files", env);
+    host_next_arg(a, invalid);
+    x64_mov_rm(a, true, R10, R15, DIR_COUNT);
+    x64_cmp_ri(a, true, R10, 32);
+    x64_jcc(a, CC_AE, invalid);
+    x64_mov_rr(a, true, RDI, RSI);
+    x64_mov_ri32(a, RSI, 0x90000); // O_DIRECTORY | O_CLOEXEC
+    x64_mov_ri32(a, RAX, 2);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, 0);
+    x64_jcc(a, CC_L, invalid);
+    x64_mov_rr(a, true, RCX, R10);
+    x64_shift_imm(a, true, 4, RCX, 3);
+    x64_add_ri(a, true, RCX, DIR_FDS);
+    x64_store_idx64(a, R15, RCX, RAX);
+    x64_add_ri(a, true, R10, 1);
+    x64_mov_mr(a, true, R15, DIR_COUNT, R10);
+    x64_jmp(a, next);
+    x64_bind(a, env);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--allow-env", output);
+    host_next_arg(a, invalid);
+    x64_mov_rm(a, true, R10, R15, ENV_COUNT);
+    x64_cmp_ri(a, true, R10, 64);
+    x64_jcc(a, CC_AE, invalid);
+    x64_mov_rr(a, true, RCX, R10);
+    x64_shift_imm(a, true, 4, RCX, 3);
+    x64_add_ri(a, true, RCX, ENV_KEYS);
+    x64_store_idx64(a, R15, RCX, RSI);
+    x64_add_ri(a, true, R10, 1);
+    x64_mov_mr(a, true, R15, ENV_COUNT, R10);
+    x64_jmp(a, next);
+    x64_bind(a, output);
+    x64_mov_rm(a, true, RSI, R9, -8);
+    host_option(a, "--output-limit", rest);
+    host_next_arg(a, invalid);
+    host_parse_number(a, invalid);
+    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
     x64_jmp(a, next);
     x64_bind(a, invalid);
     x64_mov_ri32(a, RDI, 2);
@@ -474,4 +541,29 @@ fn host_abort(a: X64Asm&, wide: bool, trap_lbl: i64, exit_lbl: i64) {
     host_literal(a, ")\n");
     x64_mov_ri32(a, RDI, 1);
     x64_jmp(a, exit_lbl);
+}
+
+// One page of private linear memory plus 128 bytes each for context and
+// globals. The last 32 bytes hold the formatted result. The library uses
+// only fixed arrays, so it needs no allocator or mutable process state.
+let SUPPORT_FRAME: i32 = 65536 + 256;
+let SUPPORT_SAVED: i32 = SUPPORT_FRAME + 32;
+
+fn support_enter(a: X64Asm&, init: i64) {
+    x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+    x64_sub_ri(a, true, RSP, SUPPORT_FRAME);
+    x64_mov_rr(a, true, R12, RSP);
+    x64_mov_ri32(a, R13, 65536);
+    x64_mov_rr(a, true, R15, RSP);
+    x64_add_ri(a, true, R15, 65536);
+    x64_mov_rr(a, true, R14, R15);
+    x64_add_ri(a, true, R14, 128);
+    x64_call(a, init);
+}
+
+fn support_leave(a: X64Asm&) {
+    x64_mov_rr(a, true, RSI, R14);
+    x64_add_ri(a, true, RSI, 96);
+    x64_add_ri(a, true, RSP, SUPPORT_FRAME);
+    x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
 }

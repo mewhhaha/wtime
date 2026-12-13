@@ -1,0 +1,252 @@
+namespace waot;
+
+import std;
+import types.types;
+import decode.module;
+import aot.x64_asm;
+import aot.x64_host;
+
+// At the top of each private support frame are the guest registers saved
+// by support_enter. Keep private and guest addresses in separate spaces.
+let SAVED_CTX: i32 = 256;
+let SAVED_GLOBALS: i32 = 264;
+let SAVED_SIZE: i32 = 272;
+let SAVED_BASE: i32 = 280;
+
+fn process_import(name: const u8[:]) -> bool {
+    return name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
+        name == "gs_trim_memory" || name == "gs_os_read_line" || name == "gs_os_read_stdin" ||
+        name == "gs_os_read_stdin_max" || name == "gs_os_rename_file" ||
+        name == "gs_os_remove_file" || name == "gs_os_remove_dir" ||
+        name == "gs_os_make_dir" || name == "gs_os_write_file_atomic" || name == "gs_os_list_dir" ||
+        name == "gs_os_file_exists" || name == "gs_os_is_dir" || name == "gs_os_read_file" ||
+        name == "gs_os_write_file" || name == "gs_os_append_file" || name == "gs_os_arg_count" ||
+        name == "gs_os_arg" || name == "gs_os_resource_dir" || name == "gs_os_getenv" ||
+        name == "gs_find_any" || name == "gs_find_pair";
+}
+
+// Bind only named imports of the compiler's own trusted support module.
+// ptrs selects which Linux syscall arguments are offsets into private memory.
+fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {
+    let regs: u8[4] = [RDI, RSI, RDX, R10];
+    for i in argc {
+        x64_mov_rm(a, true, regs[i], RSP, (argc - (i as i32)) * 8);
+        if ((ptrs >> (i as u32)) & 1) != 0 { x64_add_rr(a, true, regs[i], R12); }
+    }
+    x64_mov_ri32(a, RAX, number);
+    x64_syscall(a);
+    host_return(a, argc, true);
+}
+
+fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
+    let check = name == "guest_check";
+    x64_mov_rm(a, true, RDI, RSP, if check { 16 } else { 24 });
+    x64_mov_rm(a, true, RCX, RSP, 8);
+    x64_mov_rm(a, true, RDX, R15, SAVED_SIZE);
+    x64_mov_rr(a, true, RAX, RDI);
+    x64_add_rr(a, true, RAX, RCX);
+    x64_jcc(a, CC_B, fail);
+    x64_cmp_rr(a, true, RAX, RDX);
+    x64_jcc(a, CC_A, fail);
+    if !check {
+        x64_mov_rm(a, true, RDX, R15, SAVED_BASE);
+        x64_add_rr(a, true, RDI, RDX);
+        x64_mov_rm(a, true, RSI, RSP, 16);
+        host_range(a, RSI, RCX, fail);
+        x64_add_rr(a, true, RSI, R12);
+        if name == "guest_copy" {
+            x64_mov_rr(a, true, RDX, RSI);
+            x64_mov_rr(a, true, RSI, RDI);
+            x64_mov_rr(a, true, RDI, RDX);
+        }
+        a.code.push(0xf3); a.code.push(0xa4); // rep movsb
+    }
+    host_return(a, if check { 2 } else { 3 }, false);
+}
+
+// Switch back to the guest for its goose.reserve callback. It may grow
+// memory, so check the returned offset against the new bound before copying.
+fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: bool) {
+    if reserve < 0 { x64_jmp(a, fail); return; }
+    x64_mov_rm(a, true, RSI, RSP, 16);
+    x64_mov_rm(a, true, RCX, RSP, 8);
+    if !external { host_range(a, RSI, RCX, fail); }
+    x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+    x64_mov_rm(a, true, RAX, RDX, RESERVING);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, fail);
+    x64_mov_ri32(a, RAX, 1);
+    x64_mov_mr(a, true, RDX, RESERVING, RAX);
+    x64_mov_rm(a, wide, RAX, RSP, 24);
+    x64_push(a, R15);
+    x64_push(a, RAX);
+    x64_push(a, RCX);
+    x64_mov_rm(a, true, R12, R15, SAVED_BASE);
+    x64_mov_rm(a, true, R13, R15, SAVED_SIZE);
+    x64_mov_rm(a, true, R14, R15, SAVED_GLOBALS);
+    x64_mov_rr(a, true, R15, RDX);
+    x64_call(a, reserve);
+    x64_pop(a, RDI);
+    if !wide { x64_mov_rr(a, false, RDI, RDI); }
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, RESERVING, RAX);
+    x64_pop(a, R15);
+    x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
+    x64_mov_rm(a, true, RCX, RSP, 8);
+    host_range(a, RDI, RCX, fail);
+    x64_add_rr(a, true, RDI, R12);
+    x64_mov_rr(a, true, R14, R15);
+    x64_add_ri(a, true, R14, 128);
+    x64_mov_rr(a, true, R12, R15);
+    x64_sub_ri(a, true, R12, 65536);
+    x64_mov_ri32(a, R13, 65536);
+    x64_mov_rm(a, true, RSI, RSP, 16);
+    if !external { x64_add_rr(a, true, RSI, R12); }
+    a.code.push(0xf3); a.code.push(0xa4);
+    host_return(a, 3, false);
+}
+
+fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64) {
+    if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
+    else if name == "guest_copy" || name == "guest_store" || name == "guest_check" { process_guest_access(a, name, fail); }
+    else if name == "sys_read" { process_syscall(a, 0, 3, 2); }
+    else if name == "sys_write" { process_syscall(a, 1, 3, 2); }
+    else if name == "sys_mkdirat" { process_syscall(a, 258, 3, 2); }
+    else if name == "sys_openat" { process_syscall(a, 257, 4, 2); }
+    else if name == "sys_fstat" { process_syscall(a, 5, 2, 2); }
+    else if name == "sys_fsync" { process_syscall(a, 74, 1, 0); }
+    else if name == "sys_getdents" { process_syscall(a, 217, 3, 2); }
+    else if name == "read_buffer" { process_syscall(a, 0, 3, 0); }
+    else if name == "free_buffer" { process_syscall(a, 11, 2, 0); }
+    else if name == "sys_close" { process_syscall(a, 3, 1, 0); }
+    else if name == "sys_random" { process_syscall(a, 318, 3, 1); }
+    else if name == "sys_sleep" { process_syscall(a, 35, 2, 3); }
+    else if name == "sys_cwd" { process_syscall(a, 79, 2, 1); }
+    else if name == "sys_readlink" { process_syscall(a, 89, 3, 3); }
+    else if name == "sys_openat2" { process_syscall(a, 437, 4, 6); }
+    else if name == "sys_unlinkat" { process_syscall(a, 263, 3, 2); }
+    else if name == "sys_renameat" { process_syscall(a, 264, 4, 10); }
+    else if name == "alloc_buffer" {
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_mov_rm(a, true, RSI, RSP, 8);
+        x64_mov_ri32(a, RDX, 3);
+        x64_mov_ri32(a, R10, 0x4022); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        x64_mov_ri64(a, R8, 0xffffffffffffffff);
+        x64_xor_rr(a, false, R9, R9);
+        x64_mov_ri32(a, RAX, 9);
+        x64_syscall(a);
+        host_return(a, 1, true);
+    } else if name == "buffer_get" || name == "buffer_byte" {
+        x64_mov_rm(a, true, RDI, RSP, 8);
+        if name == "buffer_get" { x64_mov_rm(a, true, RAX, RDI, 0); }
+        else {
+            x64_xor_rr(a, false, RCX, RCX);
+            x64_load_idx8_zx(a, RAX, RDI, RCX);
+        }
+        host_return(a, 1, true);
+    } else if name == "buffer_set" || name == "buffer_put" {
+        x64_mov_rm(a, true, RDI, RSP, 16);
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        if name == "buffer_set" { x64_mov_mr(a, true, RDI, 0, RAX); }
+        else {
+            x64_xor_rr(a, false, RCX, RCX);
+            x64_store_idx8(a, RDI, RCX, RAX);
+        }
+        host_return(a, 2, false);
+    } else if name == "charge_output" {
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RAX, RDX, FILE_WRITTEN);
+        x64_mov_rm(a, true, RCX, RSP, 8);
+        x64_add_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_B, fail);
+        x64_mov_rm(a, true, RCX, RDX, OUTPUT_LIMIT);
+        x64_cmp_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_A, fail);
+        x64_mov_mr(a, true, RDX, FILE_WRITTEN, RAX);
+        host_return(a, 1, false);
+    } else if name == "arg_entry" {
+        let finish = x64_new_label(a);
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RCX, RSP, 8);
+        x64_mov_rm(a, true, RAX, RDX, PROGRAM);
+        x64_test_rr(a, true, RCX, RCX);
+        x64_jcc(a, CC_E, finish);
+        x64_mov_rm(a, true, R8, RDX, 16);
+        x64_xor_rr(a, false, RAX, RAX);
+        x64_cmp_rr(a, true, RCX, R8);
+        x64_jcc(a, CC_A, finish);
+        x64_mov_rm(a, true, RDX, RDX, 24);
+        x64_sub_ri(a, true, RCX, 1);
+        x64_shift_imm(a, true, 4, RCX, 3);
+        x64_load_idx64(a, RAX, RDX, RCX);
+        x64_bind(a, finish);
+        host_return(a, 1, true);
+    } else if name == "argc" || name == "env_count" || name == "env_keys" || name == "envp" {
+        x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
+        if name == "env_keys" { x64_add_ri(a, true, RAX, ENV_KEYS); }
+        else {
+            let slot = if name == "envp" { ENVP } else { if name == "env_count" { ENV_COUNT } else { 16 } };
+            x64_mov_rm(a, true, RAX, RAX, slot);
+        }
+        host_return(a, 0, true);
+    } else if name == "output_limit" {
+        x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RAX, RAX, OUTPUT_LIMIT);
+        host_return(a, 0, true);
+    } else if name == "grant_fd" {
+        let finish = x64_new_label(a);
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RCX, RDX, DIR_COUNT);
+        x64_mov_rm(a, true, R8, RSP, 8);
+        x64_mov_ri64(a, RAX, 0xffffffffffffffff);
+        x64_cmp_rr(a, true, R8, RCX);
+        x64_jcc(a, CC_AE, finish);
+        x64_shift_imm(a, true, 4, R8, 3);
+        x64_add_ri(a, true, R8, DIR_FDS);
+        x64_load_idx64(a, RAX, RDX, R8);
+        x64_bind(a, finish);
+        host_return(a, 1, true);
+    } else { x64_jmp(a, fail); }
+}
+
+fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: i64,
+                target: i64, argc: i64, result: bool, fail: i64) {
+    let ty = m.subtypes[imp.type_idx];
+    let name = wdec::mod_slice(m, imp.name_span);
+    let slices = argc - ty.len1;
+    if slices < 0 || slices > ty.len1 || ty.len2 != (if result { 1 } else { 0 }) {
+        x64_jmp(a, fail);
+        return;
+    }
+    for i in ty.len1 {
+        let k = m.val_types[ty.start1 + i].kind;
+        if k != wtype::ValKind.I64 && (i < slices || k != wtype::ValKind.I32) {
+            x64_jmp(a, fail);
+            return;
+        }
+    }
+    if result {
+        let k = m.val_types[ty.start2].kind;
+        if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { x64_jmp(a, fail); return; }
+    }
+    support_enter(a, init);
+    for i in ty.len1 {
+        let k = m.val_types[ty.start1 + i].kind;
+        let off = SUPPORT_SAVED + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;
+        x64_mov_rm(a, k != wtype::ValKind.I32, RAX, RSP, off);
+        if i < slices {
+            x64_mov_rr(a, false, RCX, RAX);
+            x64_push(a, RCX);
+            x64_shift_imm(a, true, 5, RAX, 32);
+        } else if k == wtype::ValKind.I32 &&
+            (name == "gs_os_sleep_ms" || (name == "gs_os_read_stdin_max" && i == 1) ||
+             (name == "gs_find_pair" && i + slices == 3)) {
+            x64_movsx_r32(a, RAX, RAX);
+        }
+        x64_push(a, RAX);
+    }
+    x64_call(a, target);
+    if result { x64_pop(a, RAX); }
+    support_leave(a);
+    host_return(a, ty.len1 as i32, result);
+}
