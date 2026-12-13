@@ -1,126 +1,80 @@
-# wtime
+# wtime (Goose Edition)
 
-**A safe-Rust, zero-dependency WebAssembly Core 3.0 runtime — with an optional ahead-of-time compiler for native speed.**
+**A WebAssembly Core 3.0 + Phase 3–5 runtime, ahead-of-time compiler, WASI host, Component Model toolkit, and conformance runner — rewritten entirely in [Goose](https://github.com/aardappel/goose), compiled with [`goosew`](https://github.com/mewhhaha/goose-to-wasm) and the previous `wtime-aot`.**
 
-`#![forbid(unsafe_code)]` · **0** external production deps · **Wasm Core 3.0 + Phase 3–5** · **No JIT in the core runtime**
-
----
-
-## Two Layers
-
-Most WebAssembly runtimes force a choice between a large `unsafe` JIT and an incomplete interpreter. `wtime` separates them:
-
-- **Core runtime (`crates/*`)** — 100% safe Rust, zero third-party deps, full Core 3.0 + Phase 3–5 support (GC, exceptions, threads, memory64, SIMD, continuations), fuel metering, and cancellation.
-- **Optional AOT compiler (`tools/wtime-aot`)** — compiles validated `.wasm` ahead of time to native code with pure-Rust backends (`x64`, `aarch64`, zero LLVM) or `c` / `rust` backends.
-
-![wtime two-layer architecture](docs/assets/architecture.svg)
+Zero Rust toolchain required · Zero external C/LLVM runtime dependencies · Direct `goosew` -> Wasm64 -> `wtime-aot` native ELF64 bootstrap
 
 ---
 
-## Benchmarks
+## Architecture
 
-Every chart below verifies **bit-exact output parity** across all engines. Full tables and reproduction commands live in **[docs/benchmarks.md](docs/benchmarks.md)**.
+Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root struct`), zero garbage collector, and zero `unsafe`:
 
-### At a Glance (vs. Wasmtime)
-
-![At a glance speedup and size reduction vs Wasmtime](tools/wtime-aot/charts/summary.svg)
-
-### Scalar & SIMD Kernels (vs. Node V8 & Bun JSC)
-
-In `v0.1.10`, pure-Rust `--backend x64` sweeps **all 6 kernels** — averaging **1.89× faster than V8** and **1.96× faster than Bun JSC** with `--guard-pages` (**2.03× / 2.12×** total time), and **1.74× / 1.80× faster** with default software bounds checks.
-
-![v0.1.10 scalar and SIMD kernels vs Node V8 and Bun JSC](docs/assets/v0110-vs-v8-jsc.svg)
-
-### Wasm Kernels (vs. Wasmtime & V8)
-
-Pure-Rust `--backend x64` sweeps all 6 kernels over Wasmtime (**7.18×** geomean) and V8 (**5.55×** geomean), including `heapsort_i32` (**24.8 µs** vs. `31.1 µs` V8 and `32.0 µs` Wasmtime).
-
-![Execution time on Wasm kernels comparing wtime-aot backends, Wasmtime, and V8](tools/wtime-aot/charts/runtime-kernels.svg)
-
-### Real Programs & Self-Hosting Compiler
-
-Across 18 real workloads, `--backend rust` runs **1.3–13× faster than Wasmtime** and **2.8–148× faster than V8**.
-
-![wtime-aot execution speedup vs Wasmtime and V8](tools/wtime-goose/charts/run.svg)
-
-### Compile Time, Incremental Rebuilds, & Warm Load
-
-For fast x86-64 cold builds, use [`--baseline`](tools/wtime-aot/README.md#fast-x64-cold-builds).
-On two game modules, v0.10.0 baseline builds took **46.5 ms** and **11.6 ms**
-versus **250.2 ms** and **59.3 ms** with the same release’s default optimizer.
-Large baseline builds can stream validation into the compiler with one or
-more workers, reducing [peak memory](docs/benchmarks.md#streaming-validation-and-x64-calls).
-The [cold-build measurements](docs/benchmarks.md#x64-cold-builds) cover compile
-time, compiler memory, and output size. The default optimizer generally produces
-smaller, faster code and supports incremental function reuse.
-
-Rust hosts can use [`OptLevel::FastCompile`](tools/wtime-aot/README.md#short-lived-x64-store-modules)
-for one-off uncached x64 Store modules. It cut median compile and load time
-by 40–50% on [two workloads](docs/benchmarks.md#fastcompile-for-x64-store-modules)
-compared with the default `Speed` mode. Its image was 1% larger on Goose
-and 6% smaller on Gdev. Prefer `Speed` for repeated execution because
-`FastCompile` can miss hot loops in large modules.
-
-The Linux x86-64 AOT archive now includes an optional
-[online tiering library](tools/wtime-aot/host/examples/auto_tier/README.md).
-It lets Pen start with baseline code and optimize frequently called functions
-during gameplay. Full optimization remains the default for smaller code,
-steady-state performance and cached loads.
-
-On a 4,572-function (`6.39 MiB`) Wasm app, pure-Rust `--backend x64` compiles **2.44× faster cold** (`178 ms`), rebuilds 1-function edits **18.0× faster** (`24 ms`), and loads **60× faster** (`0.033 ms`) than Wasmtime.
-
-![Cold compilation time comparing wtime-aot backends and Wasmtime](tools/wtime-aot/charts/compile-cold.svg)
-
-![Incremental rebuild, warm load, and cache hit latency](tools/wtime-aot/charts/compile-hot.svg)
+| Module / Binary | Entrypoint | Role |
+| --- | --- | --- |
+| **`wtime-types`** | `src/types/` | Core 3.0 + Phase 3–5 types, `FeatureSet`, `ResourceLimits`, structured `Error`, `Value` |
+| **`wtime-decode`** | `src/decode/` | Bounded LEB128/UTF-8 binary decoder, all Core 3.0 + Phase 3–5 opcodes, compact imports, branch-hint metadata |
+| **`wtime-validate`** | `src/validate/` | Full spec validator with recursive type groups, GC subtyping, custom descriptors, polymorphic stack checker, feature gating |
+| **`wtime-runtime`** | `src/runtime/` | Lazy 64 KiB paged linear memory (`memory32`/`memory64`/multi-memory/custom page sizes), exact IEEE-754 numeric + wide 128-bit arithmetic, complete 236+20 software SIMD, GC heap, exceptions (`try_table`/`throw`/`throw_ref`), stack switching continuations, atomics, fuel metering |
+| **`wtime-cli`** | `src/wtime_cli.goose` | CLI for `check`, `exports`, `hints`, and `run` with `--profile`, `--fuel`, and exit codes `0..5` |
+| **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend c`, `--backend rust`, and content-addressed `build --cache` |
+| **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |
+| **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |
+| **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
+| **`wtime-run`** | `src/wtime_run.goose` | Component Model binary decoder/validator (`0x0d`), WIT parser, Canonical ABI helpers, and runner |
+| **`wtime-bindgen`** | `src/wtime_bindgen.goose` | WIT-to-Goose and WIT-to-Rust host/guest bindings generator |
+| **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | Exported C99 embedding ABI compiled to `libwtime_c_api.so` |
 
 ---
 
-## Choosing a Mode
+## Building with `goosew` and the previous `wtime-aot`
 
-![Choosing a wtime execution mode: compile speed vs. runtime speed](docs/assets/modes.svg)
+Every binary is compiled in two stages by `scripts/build.py`:
 
-| Mode | Best for | External tools | Highlights |
-| --- | --- | --- | --- |
-| **`wtime-runtime`** *(core)* | Untrusted plugins, full spec coverage | None | `#![forbid(unsafe_code)]`, fuel, cancellation, optional `register-executor` |
-| **`wtime-aot --backend x64 --baseline`** | Short cold builds | None | Direct scalar and SIMD emission, optional profile-guided optimization |
-| **`wtime-aot --backend x64`** / **`aarch64`** | Fast edit-compile-run & zero-LLVM AOT | None | `.so` & static binaries, incremental rebuilds, optional `--guard-pages` |
-| **`wtime-aot --backend c`** | C toolchain integration & CET hardening | Clang + `ld.lld` | Sharded `-O2` `.so` builds with shadow-stack support |
-| **`wtime-aot --backend rust`** | Peak LLVM `-O3` standalone binaries | `rustc` | `#![forbid(unsafe_code)]` guest codegen, sandboxed executables |
+1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 65536 -O2`).
+2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable (`build/<name>.elf` + launcher `build/<name>`) or shared library (`build/libwtime_c_api.so` via `--cdylib`).
+
+```sh
+# Type-check all Goose targets
+python3 -B scripts/build.py --check-only
+
+# Compile all 8 targets via goosew + previous wtime-aot
+python3 -B scripts/build.py --goosew /path/to/goosew --wtime-aot /path/to/prev-wtime-aot
+
+# Run the full end-to-end verification suite
+python3 -B scripts/test.py
+```
+
+`scripts/build.py` automatically discovers `goosew` (`$GOOSEW`, `PATH`, `~/.local/bin/goosew`) and the previous `wtime-aot` (`$WTIME_AOT_BIN`, `PATH`, `~/.local/lib/goose-to-wasm/wtime-aot`, `~/.local/bin/wtime-aot`).
 
 ---
 
 ## Quick Start
 
-### Safe-Rust interpreter
-
 ```sh
-cargo run --locked -p wtime-cli -- check module.wasm
-cargo run --locked -p wtime-cli -- --fuel 100000 run module.wasm add i32:20 i32:22
-```
+# Validate, inspect, and execute Wasm modules
+build/wtime-cli check examples/memory64-table64.wasm
+build/wtime-cli exports examples/memory64-table64.wasm
+build/wtime-cli run examples/memory64-table64.wasm memory_roundtrip
 
-For Rust embedding, see **[docs/embedding.md](docs/embedding.md)** and **[examples/](examples/README.md)**.
+# Run .wast conformance scripts or encode .wat to .wasm
+build/wtime-conformance run tests/fixtures/conformance/scalar.wast tests/fixtures/conformance/core_suite.wast
+build/wtime-conformance encode tests/fixtures/cli/add.wat -o /tmp/add.wasm
 
-### Ahead-of-time compiler (`wtime-aot`)
+# Compile a .wasm module ahead of time with Goose wtime-aot
+build/wtime-aot examples/memory64-table64.wasm --backend x64 -o /tmp/mem64
+chmod +x /tmp/mem64 && /tmp/mem64
 
-```sh
-cargo build --locked --release --manifest-path tools/wtime-aot/Cargo.toml
-
-# Pure-Rust x86-64 shared library (no LLVM/Clang)
-tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot --cdylib --backend x64
-
-# Fast x86-64 development build
-tools/wtime-aot/target/release/wtime-aot module.wasm --backend x64 --baseline --cdylib -o module.so
-
-# Standalone sandboxed binary via safe-Rust codegen
-tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot
+# Generate bindings from WIT
+build/wtime-bindgen tests/fixtures/wit/calc.wit --lang goose
 ```
 
 ---
 
 ## Documentation
 
-- **Performance** — [Benchmarks & methodology](docs/benchmarks.md) · [Goose & interpreter benchmarks](tools/wtime-goose/README.md)
-- **Using `wtime`** — [Embedding guide](docs/embedding.md) · [Native examples](examples/README.md) · [CLI, crates, & testing](docs/development.md)
-- **AOT Compiler** — [`wtime-aot` guide & threat model](tools/wtime-aot/README.md) · [x64 ABI & safety contract](docs/wtime-aot/x64-abi.md)
-- **Component Model, WASI, & SDKs** — [`wtime-run` & WASI P2/P3 host](tools/wtime-component-host/README.md) · [`wtime-bindgen` (WIT bindings)](tools/wtime-bindgen/README.md) · [`wtime-c-api` (C99 embedding SDK)](tools/wtime-c-api/README.md)
-- **Architecture & Release** — [Spec scope](docs/architecture/scope.md) · [API contract](docs/architecture/api.md) · [Security model](docs/architecture/security-model.md) · [Release readiness (`v0.14.0`)](docs/release-readiness.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- [Development & Verification Guide](docs/development.md)
+- [Core Wasm Spec Scope](docs/architecture/scope.md)
+- [API & Ownership Contract](docs/architecture/api.md)
+- [`wtime-aot` x64 ABI 8 Contract](docs/wtime-aot/x64-abi.md)
+- [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

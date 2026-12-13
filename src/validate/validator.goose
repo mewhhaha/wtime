@@ -1,0 +1,2144 @@
+namespace wval;
+
+import std;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+import validate.subtype;
+
+struct Operand {
+    unknown: bool = false,
+    vt: wtype::ValType = wtype::ValType {},
+}
+
+fn op_unknown() -> Operand { Operand { unknown: true, .. } }
+fn op_val(vt: wtype::ValType) -> Operand { Operand { unknown: false, vt: vt } }
+
+struct CtrlFrame {
+    opcode: u16 = 0,
+    params_start: i64 = 0,
+    params_len: i64 = 0,
+    results_start: i64 = 0,
+    results_len: i64 = 0,
+    height: i64 = 0,
+    unreachable: bool = false,
+    init_mark: i64 = 0,
+}
+
+root struct ValState {
+    stack: Operand[>..<] = [],
+    ctrls: CtrlFrame[>..<] = [],
+    block_types: wtype::ValType[>..] = [],
+    locals: wtype::ValType[>..] = [],
+    local_init: bool[>..] = [],
+    init_undo: i64[>..<] = [],
+    declared_funcs: bool[>..] = [],
+}
+
+fn push_op(st: ValState&, op: Operand, max_stack: i64) -> wtype::Error {
+    if st.stack.len >= max_stack {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "operand stack limit exceeded");
+    }
+    st.stack.push(op);
+    return wtype::err_ok();
+}
+
+fn pop_any(st: ValState&) -> Operand, wtype::Error {
+    let cf = st.ctrls[st.ctrls.len - 1];
+    if st.stack.len == cf.height {
+        if cf.unreachable {
+            return op_unknown(), wtype::err_ok();
+        }
+        return op_unknown(), wtype::err_new(wtype::ErrorKind.Validation, "type mismatch: empty operand stack");
+    }
+    return st.stack.pop(), wtype::err_ok();
+}
+
+fn pop_expect(m: const wdec::Module&, st: ValState&, expected: wtype::ValType) -> Operand, wtype::Error {
+    let actual, e = pop_any(st);
+    if !wtype::err_is_ok(e) { return actual, e; }
+    if actual.unknown {
+        return op_val(expected), wtype::err_ok();
+    }
+    if !val_matches(m, actual.vt, expected) {
+        return actual, wtype::err_new(wtype::ErrorKind.Validation, "type mismatch");
+    }
+    return actual, wtype::err_ok();
+}
+
+fn pop_slice(m: const wdec::Module&, st: ValState&, types: const wtype::ValType[:]) -> wtype::Error {
+    var i = types.len - 1;
+    while i >= 0 {
+        let _, e = pop_expect(m, st, types[i]);
+        if !wtype::err_is_ok(e) { return e; }
+        i -= 1;
+    }
+    return wtype::err_ok();
+}
+
+fn pop_pool_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -> wtype::Error {
+    var i = len - 1;
+    while i >= 0 {
+        let _, e = pop_expect(m, st, m.val_types[start + i]);
+        if !wtype::err_is_ok(e) { return e; }
+        i -= 1;
+    }
+    return wtype::err_ok();
+}
+
+fn pop_block_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -> wtype::Error {
+    var i = len - 1;
+    while i >= 0 {
+        let expected = st.block_types[start + i];
+        let _, e = pop_expect(m, st, expected);
+        if !wtype::err_is_ok(e) { return e; }
+        i -= 1;
+    }
+    return wtype::err_ok();
+}
+
+fn push_pool_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64, max_stack: i64) -> wtype::Error {
+    for i in 0..len {
+        let e = push_op(st, op_val(m.val_types[start + i]), max_stack);
+        if !wtype::err_is_ok(e) { return e; }
+    }
+    return wtype::err_ok();
+}
+
+fn push_block_types(st: ValState&, start: i64, len: i64, max_stack: i64) -> wtype::Error {
+    for i in 0..len {
+        let vt = st.block_types[start + i];
+        let e = push_op(st, op_val(vt), max_stack);
+        if !wtype::err_is_ok(e) { return e; }
+    }
+    return wtype::err_ok();
+}
+
+fn set_unreachable(st: ValState&) {
+    let idx = st.ctrls.len - 1;
+    let h = st.ctrls[idx].height;
+    st.stack.resize(h, op_unknown());
+    st.ctrls[idx].unreachable = true;
+}
+
+fn label_types_span(cf: CtrlFrame) -> i64, i64 {
+    if cf.opcode == 0x03 {
+        return cf.params_start, cf.params_len;
+    }
+    return cf.results_start, cf.results_len;
+}
+
+fn decode_block_sig(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    st: ValState&,
+    is_vt: bool,
+    bt_i64: i64,
+    bt_vt: wtype::ValType,
+) -> i64, i64, i64, i64, wtype::Error {
+    let ps = st.block_types.len;
+    if is_vt {
+        if !features.reference_types {
+            return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference block type disabled");
+        }
+        if !val_valid(m, bt_vt) {
+            return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.Validation, "invalid block result type");
+        }
+        st.block_types.push(bt_vt);
+        return ps, 0, ps, 1, wtype::err_ok();
+    }
+    if bt_i64 == -64 {
+        return ps, 0, ps, 0, wtype::err_ok();
+    }
+    if bt_i64 < 0 {
+        var vt = wtype::vt_i32();
+        if bt_i64 == -1 { vt = wtype::vt_i32(); }
+        else if bt_i64 == -2 { vt = wtype::vt_i64(); }
+        else if bt_i64 == -3 { vt = wtype::vt_f32(); }
+        else if bt_i64 == -4 { vt = wtype::vt_f64(); }
+        else if bt_i64 == -5 {
+            if !features.simd128 { return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled"); }
+            vt = wtype::vt_v128();
+        } else if bt_i64 == -16 {
+            if !features.reference_types { return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            vt = wtype::vt_funcref();
+        } else if bt_i64 == -17 {
+            if !features.reference_types { return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            vt = wtype::vt_externref();
+        } else if bt_i64 == -18 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Any) }); }
+        else if bt_i64 == -19 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Eq) }); }
+        else if bt_i64 == -20 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.I31) }); }
+        else if bt_i64 == -21 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Struct) }); }
+        else if bt_i64 == -22 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Array) }); }
+        else if bt_i64 == -15 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.None) }); }
+        else if bt_i64 == -13 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.NoFunc) }); }
+        else if bt_i64 == -14 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.NoExtern) }); }
+        else if bt_i64 == -23 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Exn) }); }
+        else if bt_i64 == -12 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.NoExn) }); }
+        else if bt_i64 == -24 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Cont) }); }
+        else if bt_i64 == -11 { vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.NoCont) }); }
+        else {
+            return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.Validation, "invalid block type");
+        }
+        st.block_types.push(vt);
+        return ps, 0, ps, 1, wtype::err_ok();
+    }
+    if !features.multi_value {
+        return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.DisabledFeature, "block type index requires multi-value");
+    }
+    if bt_i64 >= m.subtypes.len {
+        return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.Validation, "block type index out of bounds");
+    }
+    let sub = m.subtypes[bt_i64];
+    if sub.comp_kind != wtype::CompositeKind.Func {
+        return 0, 0, 0, 0, wtype::err_new(wtype::ErrorKind.Validation, "block type must be function type");
+    }
+    for i in 0..sub.len1 {
+        st.block_types.push(m.val_types[sub.start1 + i]);
+    }
+    let rs = st.block_types.len;
+    for i in 0..sub.len2 {
+        st.block_types.push(m.val_types[sub.start2 + i]);
+    }
+    return ps, sub.len1, rs, sub.len2, wtype::err_ok();
+}
+
+fn natural_align_log2(op: u16) -> u32 {
+    // Standard loads/stores
+    if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 || op == 0x3A || op == 0x3C { return 0; }
+    if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 || op == 0x3B || op == 0x3D { return 1; }
+    if op == 0x28 || op == 0x2A || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x38 || op == 0x3E { return 2; }
+    if op == 0x29 || op == 0x2B || op == 0x37 || op == 0x39 { return 3; }
+    // SIMD loads/stores
+    if op == 0xFD00 || op == 0xFD0B { return 4; }
+    if op >= 0xFD01 && op <= 0xFD06 { return 3; }
+    if op == 0xFD07 { return 0; }
+    if op == 0xFD08 { return 1; }
+    if op == 0xFD09 || op == 0xFD5C { return 2; }
+    if op == 0xFD0A || op == 0xFD5D { return 3; }
+    if op == 0xFD54 || op == 0xFD58 { return 0; }
+    if op == 0xFD55 || op == 0xFD59 { return 1; }
+    if op == 0xFD56 || op == 0xFD5A { return 2; }
+    if op == 0xFD57 || op == 0xFD5B { return 3; }
+    // Atomics
+    if op >= 0xFE00 && op <= 0xFE4E {
+        let sub = op & 0xFF;
+        if sub == 0 || sub == 1 || sub == 16 || sub == 23 || sub == 30 || sub == 37 || sub == 44 || sub == 51 || sub == 58 || sub == 65 || sub == 72 { return 2; }
+        if sub == 2 || sub == 17 || sub == 24 || sub == 31 || sub == 38 || sub == 45 || sub == 52 || sub == 59 || sub == 66 || sub == 73 { return 3; }
+        if sub == 18 || sub == 20 || sub == 25 || sub == 27 || sub == 32 || sub == 34 || sub == 39 || sub == 41 || sub == 46 || sub == 48 || sub == 53 || sub == 55 || sub == 60 || sub == 62 || sub == 67 || sub == 69 || sub == 74 || sub == 76 { return 0; }
+        if sub == 19 || sub == 21 || sub == 26 || sub == 28 || sub == 33 || sub == 35 || sub == 40 || sub == 42 || sub == 47 || sub == 49 || sub == 54 || sub == 56 || sub == 61 || sub == 63 || sub == 68 || sub == 70 || sub == 75 || sub == 77 { return 1; }
+        return 2;
+    }
+    return 0;
+}
+
+fn validate_mem_access(
+    m: const wdec::Module&,
+    st: ValState&,
+    ins: wdec::Instruction,
+    nat_align: u32,
+    is_atomic: bool,
+) -> wtype::Error {
+    let mt, ok = wdec::mod_memory_type(m, ins.b);
+    if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
+    if is_atomic {
+        if ins.a != nat_align {
+            return wtype::err_new(wtype::ErrorKind.Validation, "atomic alignment must match natural alignment");
+        }
+    } else if ins.a > nat_align {
+        return wtype::err_new(wtype::ErrorKind.Validation, "alignment must not be larger than natural");
+    }
+    if mt.index_type == wtype::IndexType.I32 && ins.u64_val > 0xFFFFFFFF {
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory32 offset exceeds u32");
+    }
+    let _, e = pop_expect(m, st, wtype::index_val_type(mt.index_type));
+    return e;
+}
+
+fn validate_const_expr(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    expr: wdec::ExprSpan,
+    expected: wtype::ValType,
+    max_global_idx: u32,
+    declared_funcs: const bool[:],
+) -> wtype::Error {
+    var stack: wtype::ValType[>..<] = [];
+    for i in expr.start..expr.start + expr.len {
+        let ins = m.insns[i];
+        let op = ins.opcode;
+        if op == 0x0B {
+            if i != expr.start + expr.len - 1 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "unexpected end in constant expression");
+            }
+            break;
+        } else if op == 0x41 {
+            stack.push(wtype::vt_i32());
+        } else if op == 0x42 {
+            stack.push(wtype::vt_i64());
+        } else if op == 0x43 {
+            stack.push(wtype::vt_f32());
+        } else if op == 0x44 {
+            stack.push(wtype::vt_f64());
+        } else if op == 0xFD0C {
+            if !features.simd128 { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled"); }
+            stack.push(wtype::vt_v128());
+        } else if op == 0x23 {
+            if ins.a >= max_global_idx {
+                return wtype::err_new(wtype::ErrorKind.Validation, "global index out of bounds in constant expression");
+            }
+            let gt, ok = wdec::mod_global_type(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown global"); }
+            if gt.mutable {
+                return wtype::err_new(wtype::ErrorKind.Validation, "constant expression required (mutable global)");
+            }
+            stack.push(gt.value);
+        } else if op == 0xD0 {
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            if !heap_valid(m, ins.heap1) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 }));
+        } else if op == 0xD2 {
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            let tidx, ok = wdec::mod_func_type_idx(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown function in ref.func"); }
+            let h = if features.function_references { wtype::heap_defined(tidx) } else { wtype::heap_abstract(wtype::HeapKind.Func) };
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: h }));
+        } else if op == 0x6A || op == 0x6B || op == 0x6C {
+            if !features.extended_const { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "extended constant expressions disabled"); }
+            if stack.len < 2 { return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch in constant expression"); }
+            let b = stack.pop();
+            let a = stack.pop();
+            if a.kind != wtype::ValKind.I32 || b.kind != wtype::ValKind.I32 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch in i32 extended const");
+            }
+            stack.push(wtype::vt_i32());
+        } else if op == 0x7C || op == 0x7D || op == 0x7E {
+            if !features.extended_const { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "extended constant expressions disabled"); }
+            if stack.len < 2 { return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch in constant expression"); }
+            let b = stack.pop();
+            let a = stack.pop();
+            if a.kind != wtype::ValKind.I64 || b.kind != wtype::ValKind.I64 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch in i64 extended const");
+            }
+            stack.push(wtype::vt_i64());
+        } else if op == 0xFB1C {
+            // ref.i31
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
+            if stack.len < 1 || stack.pop().kind != wtype::ValKind.I32 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "ref.i31 expects i32");
+            }
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.I31) }));
+        } else if op == 0xFB00 || op == 0xFB01 || op == 0xFB20 || op == 0xFB21 {
+            // struct.new / struct.new_default / struct.new_desc / struct.new_default_desc
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
+            if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Struct {
+                return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct type in const expr");
+            }
+            let st_rec = m.subtypes[ins.a];
+            if op == 0xFB20 || op == 0xFB21 {
+                if !features.custom_descriptors || !st_rec.has_descriptor {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "struct has no descriptor");
+                }
+                if stack.len < 1 { return wtype::err_new(wtype::ErrorKind.Validation, "missing descriptor operand"); }
+                let dv = stack.pop();
+                if !val_matches(m, dv, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_exact(st_rec.descriptor) })) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "descriptor type mismatch");
+                }
+            }
+            if op == 0xFB00 || op == 0xFB20 {
+                if stack.len < st_rec.len1 { return wtype::err_new(wtype::ErrorKind.Validation, "struct.new operand underflow"); }
+                var fi = st_rec.len1 - 1;
+                while fi >= 0 {
+                    let fv = stack.pop();
+                    let ft = m.fields[st_rec.start1 + fi];
+                    if !val_matches(m, fv, wtype::storage_unpacked(ft.storage)) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "struct.new field type mismatch");
+                    }
+                    fi -= 1;
+                }
+            } else {
+                for fi in 0..st_rec.len1 {
+                    let ft = m.fields[st_rec.start1 + fi];
+                    if ft.storage.kind == wtype::StorageKind.Val && !wtype::vt_is_defaultable(ft.storage.val_type) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "struct.new_default on non-defaultable field");
+                    }
+                }
+            }
+            let h = if features.custom_descriptors { wtype::heap_exact(ins.a) } else { wtype::heap_defined(ins.a) };
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: h }));
+        } else if op == 0xFB06 || op == 0xFB07 || op == 0xFB08 {
+            // array.new / array.new_default / array.new_fixed
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
+            if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
+                return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type in const expr");
+            }
+            let ft = m.fields[m.subtypes[ins.a].start1];
+            if op == 0xFB06 {
+                if stack.len < 2 { return wtype::err_new(wtype::ErrorKind.Validation, "array.new underflow"); }
+                if stack.pop().kind != wtype::ValKind.I32 { return wtype::err_new(wtype::ErrorKind.Validation, "array.new len must be i32"); }
+                if !val_matches(m, stack.pop(), wtype::storage_unpacked(ft.storage)) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "array.new element type mismatch");
+                }
+            } else if op == 0xFB07 {
+                if stack.len < 1 || stack.pop().kind != wtype::ValKind.I32 {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "array.new_default len must be i32");
+                }
+                if ft.storage.kind == wtype::StorageKind.Val && !wtype::vt_is_defaultable(ft.storage.val_type) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "array.new_default non-defaultable");
+                }
+            } else {
+                let n: i64 = ins.b;
+                if stack.len < n { return wtype::err_new(wtype::ErrorKind.Validation, "array.new_fixed underflow"); }
+                for _ in 0..n {
+                    if !val_matches(m, stack.pop(), wtype::storage_unpacked(ft.storage)) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "array.new_fixed element type mismatch");
+                    }
+                }
+            }
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) }));
+        } else if op == 0xFB1A {
+            // any.convert_extern
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
+            if stack.len < 1 { return wtype::err_new(wtype::ErrorKind.Validation, "any.convert_extern underflow"); }
+            let v = stack.pop();
+            if !val_matches(m, v, wtype::vt_externref()) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "any.convert_extern expects externref");
+            }
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: v.ref_type.nullable, heap: wtype::heap_abstract(wtype::HeapKind.Any) }));
+        } else if op == 0xFB1B {
+            // extern.convert_any
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC disabled"); }
+            if stack.len < 1 { return wtype::err_new(wtype::ErrorKind.Validation, "extern.convert_any underflow"); }
+            let v = stack.pop();
+            if !val_matches(m, v, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Any) })) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "extern.convert_any expects anyref");
+            }
+            stack.push(wtype::vt_ref(wtype::RefType { nullable: v.ref_type.nullable, heap: wtype::heap_abstract(wtype::HeapKind.Extern) }));
+        } else {
+            return wtype::err_new(wtype::ErrorKind.Validation, "constant expression required");
+        }
+    }
+    if stack.len != 1 || !val_matches(m, stack[0], expected) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "constant expression type mismatch");
+    }
+    return wtype::err_ok();
+}
+
+fn validate_simd_insn(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    st: ValState&,
+    ins: wdec::Instruction,
+    max_stack: i64,
+) -> wtype::Error {
+    if !features.simd128 {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled");
+    }
+    let op = ins.opcode;
+    if op >= 0xFA00 && op <= 0xFA13 {
+        if !features.relaxed_simd {
+            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "relaxed SIMD disabled");
+        }
+        let sub = op & 0xFF;
+        if sub == 0 || sub == 2 || sub == 3 || sub == 4 || sub == 14 || sub == 15 || sub == 16 || sub == 17 || sub == 18 {
+            // binary v128 -> v128
+            let _, e1 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e2) { return e2; }
+            return push_op(st, op_val(wtype::vt_v128()), max_stack);
+        } else if sub == 1 || sub == 5 || sub == 6 || sub == 7 || sub == 8 {
+            // unary v128 -> v128
+            let _, e1 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e1) { return e1; }
+            return push_op(st, op_val(wtype::vt_v128()), max_stack);
+        } else {
+            // ternary v128 (laneselect, madd, nmadd, dot_add): sub 9..13, 19
+            let _, e1 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let _, e3 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e3) { return e3; }
+            return push_op(st, op_val(wtype::vt_v128()), max_stack);
+        }
+    }
+    let sub = op & 0xFF;
+    // Loads: 0..10, 92, 93
+    if sub <= 10 || sub == 92 || sub == 93 {
+        let e = validate_mem_access(m, st, ins, natural_align_log2(op), false);
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // Store: 11
+    if sub == 11 {
+        let _, ev = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(ev) { return ev; }
+        return validate_mem_access(m, st, ins, 4, false);
+    }
+    // v128.const: 12
+    if sub == 12 {
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // i8x16.shuffle: 13
+    if sub == 13 {
+        // Check all 16 lane bytes < 32
+        for k in 0..8 {
+            if ((ins.u64_val >> (k * 8)) & 0xFF) >= 32 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "invalid shuffle lane index");
+            }
+            if ((ins.u64_val2 >> (k * 8)) & 0xFF) >= 32 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "invalid shuffle lane index");
+            }
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // Splats: 15..20
+    if sub >= 15 && sub <= 20 {
+        var elt = wtype::vt_i32();
+        if sub == 18 { elt = wtype::vt_i64(); }
+        else if sub == 19 { elt = wtype::vt_f32(); }
+        else if sub == 20 { elt = wtype::vt_f64(); }
+        let _, e = pop_expect(m, st, elt);
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // Extract/replace lane: 21..34
+    if sub >= 21 && sub <= 34 {
+        var max_lanes: u32 = 16;
+        var is_replace = false;
+        var elt = wtype::vt_i32();
+        if sub == 21 || sub == 22 { max_lanes = 16; elt = wtype::vt_i32(); }
+        else if sub == 23 { max_lanes = 16; is_replace = true; elt = wtype::vt_i32(); }
+        else if sub == 24 || sub == 25 { max_lanes = 8; elt = wtype::vt_i32(); }
+        else if sub == 26 { max_lanes = 8; is_replace = true; elt = wtype::vt_i32(); }
+        else if sub == 27 { max_lanes = 4; elt = wtype::vt_i32(); }
+        else if sub == 28 { max_lanes = 4; is_replace = true; elt = wtype::vt_i32(); }
+        else if sub == 29 { max_lanes = 2; elt = wtype::vt_i64(); }
+        else if sub == 30 { max_lanes = 2; is_replace = true; elt = wtype::vt_i64(); }
+        else if sub == 31 { max_lanes = 4; elt = wtype::vt_f32(); }
+        else if sub == 32 { max_lanes = 4; is_replace = true; elt = wtype::vt_f32(); }
+        else if sub == 33 { max_lanes = 2; elt = wtype::vt_f64(); }
+        else { max_lanes = 2; is_replace = true; elt = wtype::vt_f64(); }
+        if ins.a >= max_lanes {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid SIMD lane index");
+        }
+        if is_replace {
+            let _, e1 = pop_expect(m, st, elt);
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e2) { return e2; }
+            return push_op(st, op_val(wtype::vt_v128()), max_stack);
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e1) { return e1; }
+        return push_op(st, op_val(elt), max_stack);
+    }
+    // Load/store lane: 84..91
+    if sub >= 84 && sub <= 91 {
+        let is_store = sub >= 88;
+        var max_lanes: u8 = 16;
+        if sub == 84 || sub == 88 { max_lanes = 16; }
+        else if sub == 85 || sub == 89 { max_lanes = 8; }
+        else if sub == 86 || sub == 90 { max_lanes = 4; }
+        else { max_lanes = 2; }
+        if ins.aux >= max_lanes {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid SIMD memory lane index");
+        }
+        let _, ev = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(ev) { return ev; }
+        let em = validate_mem_access(m, st, ins, natural_align_log2(op), false);
+        if !wtype::err_is_ok(em) { return em; }
+        if !is_store {
+            return push_op(st, op_val(wtype::vt_v128()), max_stack);
+        }
+        return wtype::err_ok();
+    }
+    // v128.bitselect: 82
+    if sub == 82 {
+        let _, e1 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e3) { return e3; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // v128 -> i32 (any_true, all_true, bitmask): 83, 99, 100, 131, 132, 163, 164, 195, 196
+    if sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196 {
+        let _, e1 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e1) { return e1; }
+        return push_op(st, op_val(wtype::vt_i32()), max_stack);
+    }
+    // Shifts (v128, i32) -> v128: 107..109, 139..141, 171..173, 203..205
+    if (sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || (sub >= 203 && sub <= 205) {
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // Unary v128 -> v128
+    if sub == 77 || sub == 94 || sub == 95 || sub == 96 || sub == 97 || sub == 98 || sub == 103 || sub == 104 || sub == 105 || sub == 106
+        || sub == 116 || sub == 117 || sub == 124 || sub == 125 || sub == 126 || sub == 127 || sub == 128 || sub == 129
+        || sub == 135 || sub == 136 || sub == 137 || sub == 138
+        || sub == 160 || sub == 161 || sub == 167 || sub == 168 || sub == 169 || sub == 170
+        || sub == 192 || sub == 193 || sub == 199 || sub == 200 || sub == 201 || sub == 202
+        || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
+        || (sub >= 248 && sub <= 255) {
+        let _, e1 = pop_expect(m, st, wtype::vt_v128());
+        if !wtype::err_is_ok(e1) { return e1; }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
+    }
+    // All remaining fixed SIMD instructions are binary (v128, v128) -> v128
+    let _, e1 = pop_expect(m, st, wtype::vt_v128());
+    if !wtype::err_is_ok(e1) { return e1; }
+    let _, e2 = pop_expect(m, st, wtype::vt_v128());
+    if !wtype::err_is_ok(e2) { return e2; }
+    return push_op(st, op_val(wtype::vt_v128()), max_stack);
+}
+
+fn validate_gc_insn(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    st: ValState&,
+    ins: wdec::Instruction,
+    max_stack: i64,
+) -> wtype::Error {
+    if !features.gc {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "GC instructions disabled");
+    }
+    let sub = ins.opcode & 0xFF;
+    if sub == 0 || sub == 1 || sub == 32 || sub == 33 {
+        // struct.new / struct.new_default / struct.new_desc / struct.new_default_desc
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Struct {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct type index");
+        }
+        let sr = m.subtypes[ins.a];
+        if sub == 32 || sub == 33 {
+            if !features.custom_descriptors || !sr.has_descriptor {
+                return wtype::err_new(wtype::ErrorKind.Validation, "struct has no descriptor");
+            }
+            let _, ed = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_exact(sr.descriptor) }));
+            if !wtype::err_is_ok(ed) { return ed; }
+        }
+        if sub == 0 || sub == 32 {
+            var fi = sr.len1 - 1;
+            while fi >= 0 {
+                let ft = m.fields[sr.start1 + fi];
+                let _, ef = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+                if !wtype::err_is_ok(ef) { return ef; }
+                fi -= 1;
+            }
+        } else {
+            for fi in 0..sr.len1 {
+                let ft = m.fields[sr.start1 + fi];
+                if ft.storage.kind == wtype::StorageKind.Val && !wtype::vt_is_defaultable(ft.storage.val_type) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "non-defaultable struct field");
+                }
+            }
+        }
+        let h = if features.custom_descriptors { wtype::heap_exact(ins.a) } else { wtype::heap_defined(ins.a) };
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: h })), max_stack);
+    }
+    if sub >= 2 && sub <= 5 {
+        // struct.get / get_s / get_u / set
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Struct {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct type index");
+        }
+        let sr = m.subtypes[ins.a];
+        if (ins.b as i64) >= sr.len1 {
+            return wtype::err_new(wtype::ErrorKind.Validation, "struct field index out of bounds");
+        }
+        let ft = m.fields[sr.start1 + ins.b];
+        if sub == 5 {
+            if !ft.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "struct field is immutable"); }
+            let _, ev = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+            if !wtype::err_is_ok(ev) { return ev; }
+            let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+            return er;
+        }
+        if sub == 2 && ft.storage.kind != wtype::StorageKind.Val {
+            return wtype::err_new(wtype::ErrorKind.Validation, "struct.get on packed field");
+        }
+        if (sub == 3 || sub == 4) && ft.storage.kind == wtype::StorageKind.Val {
+            return wtype::err_new(wtype::ErrorKind.Validation, "struct.get_s/u on unpacked field");
+        }
+        let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(er) { return er; }
+        return push_op(st, op_val(wtype::storage_unpacked(ft.storage)), max_stack);
+    }
+    if sub == 6 || sub == 7 || sub == 8 || sub == 9 || sub == 10 {
+        // array.new / array.new_default / array.new_fixed / array.new_data / array.new_elem
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
+        }
+        let ft = m.fields[m.subtypes[ins.a].start1];
+        if sub == 6 {
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+            if !wtype::err_is_ok(e2) { return e2; }
+        } else if sub == 7 {
+            if ft.storage.kind == wtype::StorageKind.Val && !wtype::vt_is_defaultable(ft.storage.val_type) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "non-defaultable array element");
+            }
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+        } else if sub == 8 {
+            for _ in 0..ins.b {
+                let _, ev = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+                if !wtype::err_is_ok(ev) { return ev; }
+            }
+        } else if sub == 9 {
+            if (ins.b as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown data segment"); }
+            if ft.storage.kind == wtype::StorageKind.Val && ft.storage.val_type.kind == wtype::ValKind.Ref {
+                return wtype::err_new(wtype::ErrorKind.Validation, "array.new_data requires numeric/vec element");
+            }
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e2) { return e2; }
+        } else {
+            if (ins.b as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown elem segment"); }
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e2) { return e2; }
+        }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) })), max_stack);
+    }
+    if sub >= 11 && sub <= 14 {
+        // array.get / get_s / get_u / set
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
+        }
+        let ft = m.fields[m.subtypes[ins.a].start1];
+        if sub == 14 {
+            if !ft.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "array element is immutable"); }
+            let _, e1 = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let _, e3 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+            return e3;
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(wtype::storage_unpacked(ft.storage)), max_stack);
+    }
+    if sub == 15 {
+        // array.len
+        let _, e1 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Array) }));
+        if !wtype::err_is_ok(e1) { return e1; }
+        return push_op(st, op_val(wtype::vt_i32()), max_stack);
+    }
+    if sub == 16 {
+        // array.fill
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
+        }
+        let ft = m.fields[m.subtypes[ins.a].start1];
+        if !ft.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "array.fill requires mutable array"); }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e3) { return e3; }
+        let _, e4 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        return e4;
+    }
+    if sub == 17 {
+        // array.copy
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array
+            || (ins.b as i64) >= m.subtypes.len || m.subtypes[ins.b].comp_kind != wtype::CompositeKind.Array {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.b) }));
+        if !wtype::err_is_ok(e3) { return e3; }
+        let _, e4 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e4) { return e4; }
+        let _, e5 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        return e5;
+    }
+    if sub == 18 || sub == 19 {
+        // array.init_data / array.init_elem
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e3) { return e3; }
+        let _, e4 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        return e4;
+    }
+    if sub >= 20 && sub <= 23 {
+        // ref.test / ref.test_null / ref.cast / ref.cast_null
+        if !heap_valid(m, ins.heap1) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
+        let top = heap_top_kind(m, ins.heap1);
+        let _, e1 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(top) }));
+        if !wtype::err_is_ok(e1) { return e1; }
+        if sub == 20 || sub == 21 {
+            return push_op(st, op_val(wtype::vt_i32()), max_stack);
+        }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 23, heap: ins.heap1 })), max_stack);
+    }
+    if sub == 24 || sub == 25 || sub == 37 || sub == 38 {
+        // br_on_cast / br_on_cast_fail / br_on_cast_desc_eq / br_on_cast_desc_eq_fail
+        let lbl: i64 = ins.a;
+        if lbl >= st.ctrls.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown label"); }
+        if sub == 37 || sub == 38 {
+            if !features.custom_descriptors { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled"); }
+            let _, ed = pop_any(st);
+            if !wtype::err_is_ok(ed) { return ed; }
+        }
+        let from_rt = wtype::RefType { nullable: (ins.aux & 1) != 0, heap: ins.heap1 };
+        let to_rt = wtype::RefType { nullable: (ins.aux & 2) != 0, heap: ins.heap2 };
+        let _, e1 = pop_expect(m, st, wtype::vt_ref(from_rt));
+        if !wtype::err_is_ok(e1) { return e1; }
+        let is_fail = sub == 25 || sub == 38;
+        let remain = if is_fail { to_rt } else { wtype::RefType { nullable: from_rt.nullable && !to_rt.nullable, heap: from_rt.heap } };
+        return push_op(st, op_val(wtype::vt_ref(remain)), max_stack);
+    }
+    if sub == 26 {
+        // any.convert_extern
+        let v, e = pop_expect(m, st, wtype::vt_externref());
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: v.vt.ref_type.nullable, heap: wtype::heap_abstract(wtype::HeapKind.Any) })), max_stack);
+    }
+    if sub == 27 {
+        // extern.convert_any
+        let v, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Any) }));
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: v.vt.ref_type.nullable, heap: wtype::heap_abstract(wtype::HeapKind.Extern) })), max_stack);
+    }
+    if sub == 28 {
+        // ref.i31
+        let _, e = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.I31) })), max_stack);
+    }
+    if sub == 29 || sub == 30 {
+        // i31.get_s / i31.get_u
+        let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.I31) }));
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_i32()), max_stack);
+    }
+    if sub == 34 {
+        // ref.get_desc
+        if !features.custom_descriptors { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled"); }
+        if (ins.a as i64) >= m.subtypes.len || !m.subtypes[ins.a].has_descriptor {
+            return wtype::err_new(wtype::ErrorKind.Validation, "type has no descriptor");
+        }
+        let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(e) { return e; }
+        let d_idx = m.subtypes[ins.a].descriptor;
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_exact(d_idx) })), max_stack);
+    }
+    if sub == 35 || sub == 36 {
+        // ref.cast_desc_eq / ref.cast_desc_eq_null
+        if !features.custom_descriptors { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled"); }
+        let _, e1 = pop_any(st);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_any(st);
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 36, heap: ins.heap1 })), max_stack);
+    }
+    return wtype::err_new(wtype::ErrorKind.Validation, "unsupported GC instruction");
+}
+
+fn validate_atomic_insn(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    st: ValState&,
+    ins: wdec::Instruction,
+    max_stack: i64,
+) -> wtype::Error {
+    if !features.threads {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "threads/atomics disabled");
+    }
+    let op = ins.opcode;
+    let sub = op & 0xFF;
+    if sub == 3 {
+        return wtype::err_ok(); // atomic.fence
+    }
+    let align = natural_align_log2(op);
+    if sub == 0 {
+        // memory.atomic.notify
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let e2 = validate_mem_access(m, st, ins, 2, true);
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(wtype::vt_i32()), max_stack);
+    }
+    if sub == 1 || sub == 2 {
+        // memory.atomic.wait32 / wait64
+        let _, e1 = pop_expect(m, st, wtype::vt_i64());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let exp_t = if sub == 1 { wtype::vt_i32() } else { wtype::vt_i64() };
+        let _, e2 = pop_expect(m, st, exp_t);
+        if !wtype::err_is_ok(e2) { return e2; }
+        let e3 = validate_mem_access(m, st, ins, align, true);
+        if !wtype::err_is_ok(e3) { return e3; }
+        return push_op(st, op_val(wtype::vt_i32()), max_stack);
+    }
+    if sub >= 16 && sub <= 22 {
+        // atomic loads
+        let e = validate_mem_access(m, st, ins, align, true);
+        if !wtype::err_is_ok(e) { return e; }
+        let res = if sub == 17 || sub == 20 || sub == 21 || sub == 22 { wtype::vt_i64() } else { wtype::vt_i32() };
+        return push_op(st, op_val(res), max_stack);
+    }
+    if sub >= 23 && sub <= 29 {
+        // atomic stores
+        let val_t = if sub == 24 || sub == 27 || sub == 28 || sub == 29 { wtype::vt_i64() } else { wtype::vt_i32() };
+        let _, ev = pop_expect(m, st, val_t);
+        if !wtype::err_is_ok(ev) { return ev; }
+        return validate_mem_access(m, st, ins, align, true);
+    }
+    if sub >= 30 && sub <= 71 {
+        // atomic rmw
+        let idx_in_grp = (sub - 30) % 7;
+        let val_t = if idx_in_grp == 1 || idx_in_grp >= 4 { wtype::vt_i64() } else { wtype::vt_i32() };
+        let _, ev = pop_expect(m, st, val_t);
+        if !wtype::err_is_ok(ev) { return ev; }
+        let em = validate_mem_access(m, st, ins, align, true);
+        if !wtype::err_is_ok(em) { return em; }
+        return push_op(st, op_val(val_t), max_stack);
+    }
+    if sub >= 72 && sub <= 78 {
+        // atomic cmpxchg
+        let idx_in_grp = sub - 72;
+        let val_t = if idx_in_grp == 1 || idx_in_grp >= 4 { wtype::vt_i64() } else { wtype::vt_i32() };
+        let _, e1 = pop_expect(m, st, val_t);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, val_t);
+        if !wtype::err_is_ok(e2) { return e2; }
+        let em = validate_mem_access(m, st, ins, align, true);
+        if !wtype::err_is_ok(em) { return em; }
+        return push_op(st, op_val(val_t), max_stack);
+    }
+    return wtype::err_new(wtype::ErrorKind.Validation, "unknown atomic instruction");
+}
+
+fn validate_function_body(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&,
+    body_idx: i64,
+    st: ValState&,
+) -> wtype::Error {
+    let tidx = m.functions[body_idx];
+    let fn_ty = m.subtypes[tidx];
+    let body = m.bodies[body_idx];
+
+    st.stack.clear();
+    st.ctrls.clear();
+    st.block_types.clear();
+    st.locals.clear();
+    st.local_init.clear();
+    st.init_undo.clear();
+
+    // Parameters (always initialized)
+    for i in 0..fn_ty.len1 {
+        st.locals.push(m.val_types[fn_ty.start1 + i]);
+        st.local_init.push(true);
+    }
+    // Declared locals
+    for i in 0..body.locals_len {
+        let lt = m.local_types[body.locals_start + i];
+        if !val_valid(m, lt) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid local value type");
+        }
+        if lt.kind == wtype::ValKind.V128 && !features.simd128 {
+            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD local disabled");
+        }
+        if lt.kind == wtype::ValKind.Ref && !features.reference_types {
+            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference local disabled");
+        }
+        st.locals.push(lt);
+        st.local_init.push(wtype::vt_is_defaultable(lt));
+    }
+
+    // Push function control frame
+    let rs = st.block_types.len;
+    for i in 0..fn_ty.len2 {
+        st.block_types.push(m.val_types[fn_ty.start2 + i]);
+    }
+    st.ctrls.push(CtrlFrame {
+        opcode: 0x00,
+        params_start: rs,
+        params_len: 0,
+        results_start: rs,
+        results_len: fn_ty.len2,
+        height: 0,
+        unreachable: false,
+        init_mark: 0,
+    });
+
+    let max_stack = limits.max_stack_height;
+
+    for ip in body.insns_start..body.insns_start + body.insns_len {
+        let ins = m.insns[ip];
+        let op = ins.opcode;
+
+        if op == 0x00 {
+            set_unreachable(st);
+        } else if op == 0x01 {
+            // nop
+        } else if op == 0x02 || op == 0x03 || op == 0x04 {
+            if op == 0x04 {
+                let _, ec = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(ec) { return ec; }
+            }
+            let ps, pl, rs2, rl, eb = decode_block_sig(
+                m,
+                features,
+                st,
+                ins.imm_kind == wdec::IMM_BLOCK_TYPE,
+                ins.u64_val as! i64,
+                ins.vt,
+            );
+            if !wtype::err_is_ok(eb) { return eb; }
+            let ep = pop_block_types(m, st, ps, pl);
+            if !wtype::err_is_ok(ep) { return ep; }
+            let h = st.stack.len;
+            st.ctrls.push(CtrlFrame {
+                opcode: op,
+                params_start: ps,
+                params_len: pl,
+                results_start: rs2,
+                results_len: rl,
+                height: h,
+                unreachable: false,
+                init_mark: st.init_undo.len,
+            });
+            let epu = push_block_types(st, ps, pl, max_stack);
+            if !wtype::err_is_ok(epu) { return epu; }
+        } else if op == 0x1F {
+            // try_table
+            if !features.exception_handling {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "exception handling disabled");
+            }
+            let ps, pl, rs2, rl, eb = decode_block_sig(
+                m,
+                features,
+                st,
+                ins.aux == 1,
+                ins.u64_val as! i64,
+                ins.vt,
+            );
+            if !wtype::err_is_ok(eb) { return eb; }
+            // Validate catch clauses against enclosing labels
+            for ci in ins.pool_start..ins.pool_start + ins.pool_len {
+                let c = m.catches[ci];
+                if (c.label as i64) >= st.ctrls.len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "try_table catch label out of bounds");
+                }
+                let target_cf = st.ctrls[st.ctrls.len - 1 - (c.label as i64)];
+                let lstart, llen = label_types_span(target_cf);
+                var expected_cnt: i64 = 0;
+                if c.has_tag {
+                    let tg, ok = wdec::mod_tag_type(m, c.tag);
+                    if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown tag in catch"); }
+                    let tft = m.subtypes[tg.function];
+                    expected_cnt = tft.len1;
+                    if c.kind == 1 { expected_cnt += 1; }
+                    if llen != expected_cnt {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "catch label arity mismatch");
+                    }
+                    for k in 0..tft.len1 {
+                        if !val_matches(m, m.val_types[tft.start1 + k], st.block_types[lstart + k]) {
+                            return wtype::err_new(wtype::ErrorKind.Validation, "catch label type mismatch");
+                        }
+                    }
+                    if c.kind == 1 {
+                        let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
+                        if !val_matches(m, exn_vt, st.block_types[lstart + tft.len1]) {
+                            return wtype::err_new(wtype::ErrorKind.Validation, "catch_ref label exnref mismatch");
+                        }
+                    }
+                } else {
+                    expected_cnt = if c.kind == 3 { 1 } else { 0 };
+                    if llen != expected_cnt {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "catch_all label arity mismatch");
+                    }
+                    if c.kind == 3 {
+                        let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
+                        if !val_matches(m, exn_vt, st.block_types[lstart]) {
+                            return wtype::err_new(wtype::ErrorKind.Validation, "catch_all_ref label exnref mismatch");
+                        }
+                    }
+                }
+            }
+            let ep = pop_block_types(m, st, ps, pl);
+            if !wtype::err_is_ok(ep) { return ep; }
+            let h = st.stack.len;
+            st.ctrls.push(CtrlFrame {
+                opcode: op,
+                params_start: ps,
+                params_len: pl,
+                results_start: rs2,
+                results_len: rl,
+                height: h,
+                unreachable: false,
+                init_mark: st.init_undo.len,
+            });
+            let epu = push_block_types(st, ps, pl, max_stack);
+            if !wtype::err_is_ok(epu) { return epu; }
+        } else if op == 0x05 {
+            // else
+            let idx = st.ctrls.len - 1;
+            if st.ctrls[idx].opcode != 0x04 {
+                return wtype::err_new(wtype::ErrorKind.Validation, "unexpected else");
+            }
+            let cf = st.ctrls[idx];
+            let er = pop_block_types(m, st, cf.results_start, cf.results_len);
+            if !wtype::err_is_ok(er) { return er; }
+            if st.stack.len != cf.height {
+                return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch at else");
+            }
+            while st.init_undo.len > cf.init_mark {
+                let loc = st.init_undo.pop();
+                st.local_init[loc] = false;
+            }
+            st.ctrls[idx].opcode = 0x05;
+            st.ctrls[idx].unreachable = false;
+            let epu = push_block_types(st, cf.params_start, cf.params_len, max_stack);
+            if !wtype::err_is_ok(epu) { return epu; }
+        } else if op == 0x0B {
+            // end
+            let cf = st.ctrls[st.ctrls.len - 1];
+            if cf.opcode == 0x04 {
+                // if without else: params must match results
+                if cf.params_len != cf.results_len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "if without else must have matching param/result types");
+                }
+                for k in 0..cf.params_len {
+                    if !val_matches(m, st.block_types[cf.params_start + k], st.block_types[cf.results_start + k]) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "if without else type mismatch");
+                    }
+                }
+            }
+            let er = pop_block_types(m, st, cf.results_start, cf.results_len);
+            if !wtype::err_is_ok(er) { return er; }
+            if st.stack.len != cf.height {
+                return wtype::err_new(wtype::ErrorKind.Validation, "type mismatch at end");
+            }
+            while st.init_undo.len > cf.init_mark {
+                let loc = st.init_undo.pop();
+                st.local_init[loc] = false;
+            }
+            let _ = st.ctrls.pop();
+            if st.ctrls.len > 0 {
+                let epu = push_block_types(st, cf.results_start, cf.results_len, max_stack);
+                if !wtype::err_is_ok(epu) { return epu; }
+            }
+        } else if op == 0x0C || op == 0x0D {
+            // br / br_if
+            if (ins.a as i64) >= st.ctrls.len {
+                return wtype::err_new(wtype::ErrorKind.Validation, "unknown label");
+            }
+            if op == 0x0D {
+                let _, ec = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(ec) { return ec; }
+            }
+            let target = st.ctrls[st.ctrls.len - 1 - (ins.a as i64)];
+            let ls, ll = label_types_span(target);
+            let ep = pop_block_types(m, st, ls, ll);
+            if !wtype::err_is_ok(ep) { return ep; }
+            if op == 0x0C {
+                set_unreachable(st);
+            } else {
+                let epu = push_block_types(st, ls, ll, max_stack);
+                if !wtype::err_is_ok(epu) { return epu; }
+            }
+        } else if op == 0x0E {
+            // br_table
+            let _, ec = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(ec) { return ec; }
+            if (ins.b as i64) >= st.ctrls.len {
+                return wtype::err_new(wtype::ErrorKind.Validation, "unknown default label in br_table");
+            }
+            let def_target = st.ctrls[st.ctrls.len - 1 - (ins.b as i64)];
+            let dls, dll = label_types_span(def_target);
+            for ti in ins.pool_start..ins.pool_start + ins.pool_len {
+                let lbl: i64 = m.u32_pool[ti];
+                if lbl >= st.ctrls.len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "unknown label in br_table");
+                }
+                let t = st.ctrls[st.ctrls.len - 1 - lbl];
+                let tls, tll = label_types_span(t);
+                if tll != dll {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "br_table label arity mismatch");
+                }
+                for k in 0..dll {
+                    if !val_matches(m, st.block_types[dls + k], st.block_types[tls + k]) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "br_table label type mismatch");
+                    }
+                }
+            }
+            let ep = pop_block_types(m, st, dls, dll);
+            if !wtype::err_is_ok(ep) { return ep; }
+            set_unreachable(st);
+        } else if op == 0x0F {
+            // return
+            let root_cf = st.ctrls[0];
+            let ep = pop_block_types(m, st, root_cf.results_start, root_cf.results_len);
+            if !wtype::err_is_ok(ep) { return ep; }
+            set_unreachable(st);
+        } else if op == 0x08 {
+            // throw
+            if !features.exception_handling { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "exception handling disabled"); }
+            let tg, ok = wdec::mod_tag_type(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown tag"); }
+            let tft = m.subtypes[tg.function];
+            let ep = pop_pool_types(m, st, tft.start1, tft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+            set_unreachable(st);
+        } else if op == 0x0A {
+            // throw_ref
+            if !features.exception_handling { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "exception handling disabled"); }
+            let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Exn) }));
+            if !wtype::err_is_ok(er) { return er; }
+            set_unreachable(st);
+        } else if op == 0x10 || op == 0x12 {
+            // call / return_call
+            if op == 0x12 && !features.tail_call {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "tail calls disabled");
+            }
+            let callee_ty_idx, ok = wdec::mod_func_type_idx(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown function"); }
+            let cft = m.subtypes[callee_ty_idx];
+            let ep = pop_pool_types(m, st, cft.start1, cft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+            if op == 0x12 {
+                let root_cf = st.ctrls[0];
+                if cft.len2 != root_cf.results_len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call result arity mismatch");
+                }
+                for k in 0..cft.len2 {
+                    if !val_matches(m, m.val_types[cft.start2 + k], st.block_types[root_cf.results_start + k]) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "return_call result type mismatch");
+                    }
+                }
+                set_unreachable(st);
+            } else {
+                let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
+            }
+        } else if op == 0x11 || op == 0x13 {
+            // call_indirect / return_call_indirect
+            if op == 0x13 && !features.tail_call {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "tail calls disabled");
+            }
+            let tt, tok = wdec::mod_table_type(m, ins.b);
+            if !tok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+            if heap_top_kind(m, tt.element.heap) != wtype::HeapKind.Func {
+                return wtype::err_new(wtype::ErrorKind.Validation, "call_indirect table must hold funcref");
+            }
+            if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Func {
+                return wtype::err_new(wtype::ErrorKind.Validation, "unknown function type");
+            }
+            let _, eidx = pop_expect(m, st, wtype::index_val_type(tt.index_type));
+            if !wtype::err_is_ok(eidx) { return eidx; }
+            let cft = m.subtypes[ins.a];
+            let ep = pop_pool_types(m, st, cft.start1, cft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+            if op == 0x13 {
+                let root_cf = st.ctrls[0];
+                if cft.len2 != root_cf.results_len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call_indirect result mismatch");
+                }
+                for k in 0..cft.len2 {
+                    if !val_matches(m, m.val_types[cft.start2 + k], st.block_types[root_cf.results_start + k]) {
+                        return wtype::err_new(wtype::ErrorKind.Validation, "return_call_indirect result type mismatch");
+                    }
+                }
+                set_unreachable(st);
+            } else {
+                let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
+            }
+        } else if op == 0x14 || op == 0x15 {
+            // call_ref / return_call_ref
+            if !features.function_references {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "function references disabled");
+            }
+            if op == 0x15 && !features.tail_call {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "tail calls disabled");
+            }
+            if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Func {
+                return wtype::err_new(wtype::ErrorKind.Validation, "call_ref requires function type");
+            }
+            let _, erf = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+            if !wtype::err_is_ok(erf) { return erf; }
+            let cft = m.subtypes[ins.a];
+            let ep = pop_pool_types(m, st, cft.start1, cft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+            if op == 0x15 {
+                let root_cf = st.ctrls[0];
+                if cft.len2 != root_cf.results_len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call_ref result mismatch");
+                }
+                set_unreachable(st);
+            } else {
+                let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
+            }
+        } else if op == 0x1A {
+            // drop
+            let _, e = pop_any(st);
+            if !wtype::err_is_ok(e) { return e; }
+        } else if op == 0x1B {
+            // select (untyped)
+            let _, ec = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(ec) { return ec; }
+            let v2, e2 = pop_any(st);
+            if !wtype::err_is_ok(e2) { return e2; }
+            let v1, e1 = pop_any(st);
+            if !wtype::err_is_ok(e1) { return e1; }
+            if !v1.unknown && !v2.unknown {
+                if v1.vt != v2.vt || v1.vt.kind == wtype::ValKind.Ref {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "untyped select type mismatch");
+                }
+                let ep = push_op(st, v1, max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if !v1.unknown {
+                if v1.vt.kind == wtype::ValKind.Ref {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "untyped select cannot operate on references");
+                }
+                let ep = push_op(st, v1, max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if !v2.unknown {
+                if v2.vt.kind == wtype::ValKind.Ref {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "untyped select cannot operate on references");
+                }
+                let ep = push_op(st, v2, max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else {
+                let ep = push_op(st, op_unknown(), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            }
+        } else if op == 0x1C {
+            // typed select
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "typed select disabled"); }
+            if ins.pool_len != 1 { return wtype::err_new(wtype::ErrorKind.Validation, "invalid typed select arity"); }
+            let vt = m.val_types[ins.pool_start];
+            if !val_valid(m, vt) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid select value type"); }
+            let _, ec = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(ec) { return ec; }
+            let _, e2 = pop_expect(m, st, vt);
+            if !wtype::err_is_ok(e2) { return e2; }
+            let _, e1 = pop_expect(m, st, vt);
+            if !wtype::err_is_ok(e1) { return e1; }
+            let ep = push_op(st, op_val(vt), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x20 || op == 0x21 || op == 0x22 {
+            // local.get / set / tee
+            let lidx: i64 = ins.a;
+            if lidx >= st.locals.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown local"); }
+            let lt = st.locals[lidx];
+            if op == 0x20 {
+                if !st.local_init[lidx] {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "uninitialized non-defaultable local");
+                }
+                let ep = push_op(st, op_val(lt), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if op == 0x21 {
+                let _, e = pop_expect(m, st, lt);
+                if !wtype::err_is_ok(e) { return e; }
+                if !st.local_init[lidx] {
+                    st.local_init[lidx] = true;
+                    st.init_undo.push(lidx);
+                }
+            } else {
+                let _, e = pop_expect(m, st, lt);
+                if !wtype::err_is_ok(e) { return e; }
+                if !st.local_init[lidx] {
+                    st.local_init[lidx] = true;
+                    st.init_undo.push(lidx);
+                }
+                let ep = push_op(st, op_val(lt), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            }
+        } else if op == 0x23 || op == 0x24 {
+            // global.get / set
+            let gt, ok = wdec::mod_global_type(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown global"); }
+            if op == 0x23 {
+                let ep = push_op(st, op_val(gt.value), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else {
+                if !gt.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "global is immutable"); }
+                let _, e = pop_expect(m, st, gt.value);
+                if !wtype::err_is_ok(e) { return e; }
+            }
+        } else if op == 0x25 || op == 0x26 {
+            // table.get / table.set
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            let tt, ok = wdec::mod_table_type(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+            if op == 0x25 {
+                let _, e = pop_expect(m, st, wtype::index_val_type(tt.index_type));
+                if !wtype::err_is_ok(e) { return e; }
+                let ep = push_op(st, op_val(wtype::vt_ref(tt.element)), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else {
+                let _, e1 = pop_expect(m, st, wtype::vt_ref(tt.element));
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::index_val_type(tt.index_type));
+                if !wtype::err_is_ok(e2) { return e2; }
+            }
+        } else if op >= 0x28 && op <= 0x35 {
+            // Loads
+            let e = validate_mem_access(m, st, ins, natural_align_log2(op), false);
+            if !wtype::err_is_ok(e) { return e; }
+            var res = wtype::vt_i32();
+            if op == 0x29 || (op >= 0x30 && op <= 0x35) { res = wtype::vt_i64(); }
+            else if op == 0x2A { res = wtype::vt_f32(); }
+            else if op == 0x2B { res = wtype::vt_f64(); }
+            let ep = push_op(st, op_val(res), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x36 && op <= 0x3E {
+            // Stores
+            var vt = wtype::vt_i32();
+            if op == 0x37 || op == 0x3C || op == 0x3D || op == 0x3E { vt = wtype::vt_i64(); }
+            else if op == 0x38 { vt = wtype::vt_f32(); }
+            else if op == 0x39 { vt = wtype::vt_f64(); }
+            let _, ev = pop_expect(m, st, vt);
+            if !wtype::err_is_ok(ev) { return ev; }
+            let em = validate_mem_access(m, st, ins, natural_align_log2(op), false);
+            if !wtype::err_is_ok(em) { return em; }
+        } else if op == 0x3F || op == 0x40 {
+            // memory.size / memory.grow
+            if ins.a != 0 && !features.multi_memory {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "multi-memory disabled");
+            }
+            let mt, ok = wdec::mod_memory_type(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
+            let it = wtype::index_val_type(mt.index_type);
+            if op == 0x40 {
+                let _, e = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e) { return e; }
+            }
+            let ep = push_op(st, op_val(it), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x41 {
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x42 {
+            let ep = push_op(st, op_val(wtype::vt_i64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x43 {
+            let ep = push_op(st, op_val(wtype::vt_f32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x44 {
+            let ep = push_op(st, op_val(wtype::vt_f64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x45 {
+            // i32.eqz
+            let _, e = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x46 && op <= 0x4F {
+            // i32 relops
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0x50 {
+            // i64.eqz
+            let _, e = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x51 && op <= 0x5A {
+            // i64 relops
+            let _, e1 = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x5B && op <= 0x60 {
+            // f32 relops
+            let _, e1 = pop_expect(m, st, wtype::vt_f32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_f32());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x61 && op <= 0x66 {
+            // f64 relops
+            let _, e1 = pop_expect(m, st, wtype::vt_f64());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_f64());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x67 && op <= 0x69 {
+            // i32 unops
+            let _, e = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x6A && op <= 0x78 {
+            // i32 binops
+            let _, e1 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i32());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x79 && op <= 0x7B {
+            // i64 unops
+            let _, e = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_i64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x7C && op <= 0x8A {
+            // i64 binops
+            let _, e1 = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x8B && op <= 0x91 {
+            // f32 unops
+            let _, e = pop_expect(m, st, wtype::vt_f32());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_f32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x92 && op <= 0x98 {
+            // f32 binops
+            let _, e1 = pop_expect(m, st, wtype::vt_f32());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_f32());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_f32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0x99 && op <= 0x9F {
+            // f64 unops
+            let _, e = pop_expect(m, st, wtype::vt_f64());
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(wtype::vt_f64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0xA0 && op <= 0xA6 {
+            // f64 binops
+            let _, e1 = pop_expect(m, st, wtype::vt_f64());
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, wtype::vt_f64());
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_f64()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op >= 0xA7 && op <= 0xC4 {
+            // Conversions & sign extensions
+            if op >= 0xC0 && !features.sign_extension {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "sign-extension operators disabled");
+            }
+            var src = wtype::vt_i32();
+            var dst = wtype::vt_i32();
+            if op == 0xA7 { src = wtype::vt_i64(); dst = wtype::vt_i32(); }
+            else if op == 0xA8 || op == 0xA9 || op == 0xBC { src = wtype::vt_f32(); dst = wtype::vt_i32(); }
+            else if op == 0xAA || op == 0xAB { src = wtype::vt_f64(); dst = wtype::vt_i32(); }
+            else if op == 0xAC || op == 0xAD { src = wtype::vt_i32(); dst = wtype::vt_i64(); }
+            else if op == 0xAE || op == 0xAF { src = wtype::vt_f32(); dst = wtype::vt_i64(); }
+            else if op == 0xB0 || op == 0xB1 || op == 0xBD { src = wtype::vt_f64(); dst = wtype::vt_i64(); }
+            else if op == 0xB2 || op == 0xB3 || op == 0xBE { src = wtype::vt_i32(); dst = wtype::vt_f32(); }
+            else if op == 0xB4 || op == 0xB5 { src = wtype::vt_i64(); dst = wtype::vt_f32(); }
+            else if op == 0xB6 { src = wtype::vt_f64(); dst = wtype::vt_f32(); }
+            else if op == 0xB7 || op == 0xB8 { src = wtype::vt_i32(); dst = wtype::vt_f64(); }
+            else if op == 0xB9 || op == 0xBA || op == 0xBF { src = wtype::vt_i64(); dst = wtype::vt_f64(); }
+            else if op == 0xBB { src = wtype::vt_f32(); dst = wtype::vt_f64(); }
+            else if op == 0xC0 || op == 0xC1 { src = wtype::vt_i32(); dst = wtype::vt_i32(); }
+            else { src = wtype::vt_i64(); dst = wtype::vt_i64(); }
+            let _, e = pop_expect(m, st, src);
+            if !wtype::err_is_ok(e) { return e; }
+            let ep = push_op(st, op_val(dst), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xD0 {
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            if !heap_valid(m, ins.heap1) { return wtype::err_new(wtype::ErrorKind.Validation, "invalid heap type"); }
+            let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: true, heap: ins.heap1 })), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xD1 {
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            let v, e = pop_any(st);
+            if !wtype::err_is_ok(e) { return e; }
+            if !v.unknown && v.vt.kind != wtype::ValKind.Ref {
+                return wtype::err_new(wtype::ErrorKind.Validation, "ref.is_null expects reference");
+            }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xD2 {
+            if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+            let tidx, ok = wdec::mod_func_type_idx(m, ins.a);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown function"); }
+            if (ins.a as i64) >= st.declared_funcs.len || !st.declared_funcs[ins.a] {
+                return wtype::err_new(wtype::ErrorKind.Validation, "undeclared function reference");
+            }
+            let h = if features.function_references { wtype::heap_defined(tidx) } else { wtype::heap_abstract(wtype::HeapKind.Func) };
+            let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: h })), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xD3 {
+            // ref.eq
+            if !features.gc { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "ref.eq requires GC"); }
+            let eq_vt = wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Eq) });
+            let _, e1 = pop_expect(m, st, eq_vt);
+            if !wtype::err_is_ok(e1) { return e1; }
+            let _, e2 = pop_expect(m, st, eq_vt);
+            if !wtype::err_is_ok(e2) { return e2; }
+            let ep = push_op(st, op_val(wtype::vt_i32()), max_stack);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xD4 {
+            // ref.as_non_null
+            if !features.function_references { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "function references disabled"); }
+            let v, e = pop_any(st);
+            if !wtype::err_is_ok(e) { return e; }
+            if !v.unknown {
+                if v.vt.kind != wtype::ValKind.Ref {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "ref.as_non_null expects reference");
+                }
+                let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: v.vt.ref_type.heap })), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else {
+                let ep = push_op(st, op_unknown(), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            }
+        } else if op == 0xD5 || op == 0xD6 {
+            // br_on_null / br_on_non_null
+            if !features.function_references { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "function references disabled"); }
+            if (ins.a as i64) >= st.ctrls.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown label"); }
+            let v, e = pop_any(st);
+            if !wtype::err_is_ok(e) { return e; }
+            if !v.unknown && v.vt.kind != wtype::ValKind.Ref {
+                return wtype::err_new(wtype::ErrorKind.Validation, "br_on_null/non_null expects reference");
+            }
+            let target = st.ctrls[st.ctrls.len - 1 - (ins.a as i64)];
+            let ls, ll = label_types_span(target);
+            if op == 0xD5 {
+                let ep = pop_block_types(m, st, ls, ll);
+                if !wtype::err_is_ok(ep) { return ep; }
+                let epu = push_block_types(st, ls, ll, max_stack);
+                if !wtype::err_is_ok(epu) { return epu; }
+                if !v.unknown {
+                    let ep2 = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: v.vt.ref_type.heap })), max_stack);
+                    if !wtype::err_is_ok(ep2) { return ep2; }
+                } else {
+                    let ep2 = push_op(st, op_unknown(), max_stack);
+                    if !wtype::err_is_ok(ep2) { return ep2; }
+                }
+            } else {
+                if ll < 1 { return wtype::err_new(wtype::ErrorKind.Validation, "br_on_non_null target must expect reference"); }
+                let ep = pop_block_types(m, st, ls, ll - 1);
+                if !wtype::err_is_ok(ep) { return ep; }
+                let epu = push_block_types(st, ls, ll - 1, max_stack);
+                if !wtype::err_is_ok(epu) { return epu; }
+            }
+        } else if op >= 0xE0 && op <= 0xE6 {
+            // Stack switching
+            if !features.stack_switching {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature, "stack switching disabled");
+            }
+            if op == 0xE0 {
+                // cont.new
+                if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "cont.new requires continuation type");
+                }
+                let fn_t = m.subtypes[ins.a].cont_func;
+                let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(fn_t) }));
+                if !wtype::err_is_ok(e) { return e; }
+                let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) })), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if op == 0xE1 {
+                // cont.bind
+                if (ins.a as i64) >= m.subtypes.len || (ins.b as i64) >= m.subtypes.len {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid cont.bind type");
+                }
+                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+                if !wtype::err_is_ok(ec) { return ec; }
+                let src_ft = m.subtypes[m.subtypes[ins.a].cont_func];
+                let dst_ft = m.subtypes[m.subtypes[ins.b].cont_func];
+                if src_ft.len1 < dst_ft.len1 { return wtype::err_new(wtype::ErrorKind.Validation, "cont.bind param count mismatch"); }
+                let bound = src_ft.len1 - dst_ft.len1;
+                let ep = pop_pool_types(m, st, src_ft.start1, bound);
+                if !wtype::err_is_ok(ep) { return ep; }
+                let epu = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.b) })), max_stack);
+                if !wtype::err_is_ok(epu) { return epu; }
+            } else if op == 0xE2 {
+                // suspend
+                let tg, ok = wdec::mod_tag_type(m, ins.a);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown tag in suspend"); }
+                let tft = m.subtypes[tg.function];
+                let ep = pop_pool_types(m, st, tft.start1, tft.len1);
+                if !wtype::err_is_ok(ep) { return ep; }
+                let er = push_pool_types(m, st, tft.start2, tft.len2, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
+            } else if op >= 0xE3 && op <= 0xE5 {
+                // resume / resume_throw / resume_throw_ref
+                if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "resume requires continuation type");
+                }
+                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+                if !wtype::err_is_ok(ec) { return ec; }
+                let cft = m.subtypes[m.subtypes[ins.a].cont_func];
+                if op == 0xE3 {
+                    let ep = pop_pool_types(m, st, cft.start1, cft.len1);
+                    if !wtype::err_is_ok(ep) { return ep; }
+                } else if op == 0xE4 {
+                    let tg, ok = wdec::mod_tag_type(m, ins.b);
+                    if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown tag"); }
+                    let tft = m.subtypes[tg.function];
+                    let ep = pop_pool_types(m, st, tft.start1, tft.len1);
+                    if !wtype::err_is_ok(ep) { return ep; }
+                } else {
+                    let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Exn) }));
+                    if !wtype::err_is_ok(er) { return er; }
+                }
+                let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
+                if !wtype::err_is_ok(er) { return er; }
+            } else {
+                // switch (0xE6)
+                if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "switch requires continuation type");
+                }
+                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+                if !wtype::err_is_ok(ec) { return ec; }
+                let cft = m.subtypes[m.subtypes[ins.a].cont_func];
+                if cft.len1 > 0 {
+                    let ep = pop_pool_types(m, st, cft.start1, cft.len1 - 1);
+                    if !wtype::err_is_ok(ep) { return ep; }
+                }
+            }
+        } else if op >= 0xFC00 && op <= 0xFC16 {
+            let sub = op & 0xFF;
+            if sub <= 7 {
+                // Saturating trunc
+                if !features.saturating_float_to_int {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "saturating float-to-int disabled");
+                }
+                let src = if sub == 0 || sub == 1 || sub == 4 || sub == 5 { wtype::vt_f32() } else { wtype::vt_f64() };
+                let dst = if sub <= 3 { wtype::vt_i32() } else { wtype::vt_i64() };
+                let _, e = pop_expect(m, st, src);
+                if !wtype::err_is_ok(e) { return e; }
+                let ep = push_op(st, op_val(dst), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if sub == 8 {
+                // memory.init
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown data segment"); }
+                let mt, ok = wdec::mod_memory_type(m, ins.b);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
+                let _, e1 = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, wtype::index_val_type(mt.index_type));
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub == 9 {
+                // data.drop
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown data segment"); }
+            } else if sub == 10 {
+                // memory.copy
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                let dst_mt, ok1 = wdec::mod_memory_type(m, ins.a);
+                let src_mt, ok2 = wdec::mod_memory_type(m, ins.b);
+                if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
+                let len_t = if dst_mt.index_type == wtype::IndexType.I64 && src_mt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
+                let _, e1 = pop_expect(m, st, len_t);
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::index_val_type(src_mt.index_type));
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_mt.index_type));
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub == 11 {
+                // memory.fill
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                let mt, ok = wdec::mod_memory_type(m, ins.a);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory"); }
+                let it = wtype::index_val_type(mt.index_type);
+                let _, e1 = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub == 12 {
+                // table.init
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown elem segment"); }
+                let tt, ok = wdec::mod_table_type(m, ins.b);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+                if !ref_matches(m, m.elements[ins.a].ref_type, tt.element) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "table.init element type mismatch");
+                }
+                let _, e1 = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::vt_i32());
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, wtype::index_val_type(tt.index_type));
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub == 13 {
+                // elem.drop
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown elem segment"); }
+            } else if sub == 14 {
+                // table.copy
+                if !features.bulk_memory { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "bulk memory disabled"); }
+                let dst_tt, ok1 = wdec::mod_table_type(m, ins.a);
+                let src_tt, ok2 = wdec::mod_table_type(m, ins.b);
+                if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+                if !ref_matches(m, src_tt.element, dst_tt.element) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "table.copy element type mismatch");
+                }
+                let len_t = if dst_tt.index_type == wtype::IndexType.I64 && src_tt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
+                let _, e1 = pop_expect(m, st, len_t);
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::index_val_type(src_tt.index_type));
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_tt.index_type));
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub == 15 {
+                // table.grow
+                if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+                let tt, ok = wdec::mod_table_type(m, ins.a);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+                let it = wtype::index_val_type(tt.index_type);
+                let _, e1 = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
+                if !wtype::err_is_ok(e2) { return e2; }
+                let ep = push_op(st, op_val(it), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if sub == 16 {
+                // table.size
+                if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+                let tt, ok = wdec::mod_table_type(m, ins.a);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+                let ep = push_op(st, op_val(wtype::index_val_type(tt.index_type)), max_stack);
+                if !wtype::err_is_ok(ep) { return ep; }
+            } else if sub == 17 {
+                // table.fill
+                if !features.reference_types { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "reference types disabled"); }
+                let tt, ok = wdec::mod_table_type(m, ins.a);
+                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table"); }
+                let it = wtype::index_val_type(tt.index_type);
+                let _, e1 = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e1) { return e1; }
+                let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
+                if !wtype::err_is_ok(e2) { return e2; }
+                let _, e3 = pop_expect(m, st, it);
+                if !wtype::err_is_ok(e3) { return e3; }
+            } else if sub >= 19 && sub <= 22 {
+                // wide arithmetic: add128, sub128, mul_wide_s, mul_wide_u
+                if !features.wide_arithmetic {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "wide arithmetic disabled");
+                }
+                let n_pops = if sub == 19 || sub == 20 { 4 } else { 2 };
+                for _ in 0..n_pops {
+                    let _, e = pop_expect(m, st, wtype::vt_i64());
+                    if !wtype::err_is_ok(e) { return e; }
+                }
+                let ep1 = push_op(st, op_val(wtype::vt_i64()), max_stack);
+                if !wtype::err_is_ok(ep1) { return ep1; }
+                let ep2 = push_op(st, op_val(wtype::vt_i64()), max_stack);
+                if !wtype::err_is_ok(ep2) { return ep2; }
+            }
+        } else if op >= 0xFB00 && op <= 0xFBFF {
+            let e = validate_gc_insn(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
+        } else if (op >= 0xFD00 && op <= 0xFDFF) || (op >= 0xFA00 && op <= 0xFAFF) {
+            let e = validate_simd_insn(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
+        } else if op >= 0xFE00 && op <= 0xFEFF {
+            let e = validate_atomic_insn(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
+        } else {
+            return wtype::err_new(wtype::ErrorKind.Validation, "unknown instruction during validation");
+        }
+    }
+
+    if st.ctrls.len != 0 {
+        return wtype::err_new(wtype::ErrorKind.Validation, "unclosed control block");
+    }
+    return wtype::err_ok();
+}
+
+fn validate_memory_type(mt: wtype::MemoryType, features: const wtype::FeatureSet&) -> wtype::Error {
+    if !wtype::limits_is_valid(mt.limits) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory min exceeds max");
+    }
+    if mt.shared {
+        if !features.threads { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "shared memory requires threads"); }
+        if !mt.limits.has_max { return wtype::err_new(wtype::ErrorKind.Validation, "shared memory must declare maximum"); }
+    }
+    if mt.page_size_log2 != 16 {
+        if !features.custom_page_sizes { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom page sizes disabled"); }
+        if mt.page_size_log2 != 0 {
+            return wtype::err_new(wtype::ErrorKind.Validation, "unsupported custom page size (only 1 or 65536 bytes)");
+        }
+    }
+    let max_pages = wtype::memory_addressable_pages(mt);
+    if mt.limits.min > max_pages {
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory size exceeds addressable range");
+    }
+    if mt.limits.has_max && mt.limits.max > max_pages {
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory max exceeds addressable range");
+    }
+    return wtype::err_ok();
+}
+
+fn validate_table_type(m: const wdec::Module&, tt: wtype::TableType, features: const wtype::FeatureSet&) -> wtype::Error {
+    if !wtype::limits_is_valid(tt.limits) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "table min exceeds max");
+    }
+    if tt.index_type == wtype::IndexType.I32 {
+        if tt.limits.min > 0xFFFFFFFF || (tt.limits.has_max && tt.limits.max > 0xFFFFFFFF) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "table32 size exceeds u32");
+        }
+    }
+    if !heap_valid(m, tt.element.heap) {
+        return wtype::err_new(wtype::ErrorKind.Validation, "invalid table element heap type");
+    }
+    if !features.reference_types && tt.element != wtype::ref_funcref() {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "non-funcref table requires reference types");
+    }
+    return wtype::err_ok();
+}
+
+fn mark_const_expr_refs(m: const wdec::Module&, expr: wdec::ExprSpan, declared: bool[>..]&) {
+    for i in expr.start..expr.start + expr.len {
+        let ins = m.insns[i];
+        if ins.opcode == 0xD2 && (ins.a as i64) < declared.len {
+            declared[ins.a] = true;
+        }
+    }
+}
+
+fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+    let ef = wtype::features_validate(features);
+    if !wtype::err_is_ok(ef) { return ef; }
+
+    let et = validate_types(m, features);
+    if !wtype::err_is_ok(et) { return et; }
+
+    let total_funcs = wdec::mod_total_funcs(m);
+    let total_tables = wdec::mod_total_tables(m);
+    let total_memories = wdec::mod_total_memories(m);
+    let total_globals = wdec::mod_total_globals(m);
+    let total_tags = wdec::mod_total_tags(m);
+
+    if total_memories > 1 && !features.multi_memory {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "multiple memories disabled");
+    }
+    if total_tables > 1 && !features.reference_types {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "multiple tables require reference types");
+    }
+
+    // Validate imports
+    for imp in m.imports {
+        match imp.kind {
+            Func => {
+                if (imp.type_idx as i64) >= m.subtypes.len || m.subtypes[imp.type_idx].comp_kind != wtype::CompositeKind.Func {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid imported function type");
+                }
+            },
+            ExactFunc => {
+                if !features.custom_descriptors {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "exact function imports disabled");
+                }
+                if (imp.type_idx as i64) >= m.subtypes.len || m.subtypes[imp.type_idx].comp_kind != wtype::CompositeKind.Func {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid exact imported function type");
+                }
+            },
+            Table => {
+                let ett = validate_table_type(m, imp.table_type, features);
+                if !wtype::err_is_ok(ett) { return ett; }
+            },
+            Memory => {
+                let emt = validate_memory_type(imp.mem_type, features);
+                if !wtype::err_is_ok(emt) { return emt; }
+            },
+            Global => {
+                if !val_valid(m, imp.global_type.value) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid imported global type");
+                }
+                if imp.global_type.mutable && !features.mutable_globals {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "mutable imported globals disabled");
+                }
+            },
+            Tag => {
+                if !features.exception_handling {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "imported tags require exception handling");
+                }
+                if (imp.tag_type.function as i64) >= m.subtypes.len || m.subtypes[imp.tag_type.function].comp_kind != wtype::CompositeKind.Func {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid imported tag function type");
+                }
+            },
+        }
+    }
+
+    // Validate defined functions
+    for tidx in m.functions {
+        if (tidx as i64) >= m.subtypes.len || m.subtypes[tidx].comp_kind != wtype::CompositeKind.Func {
+            return wtype::err_new(wtype::ErrorKind.Validation, "unknown function type");
+        }
+    }
+
+    // Collect declared functions (for ref.func validation)
+    var st = ValState {};
+    for _ in 0..total_funcs {
+        st.declared_funcs.push(false);
+    }
+    for exp in m.exports {
+        if exp.kind == wtype::ExternalKind.Func && (exp.index as i64) < st.declared_funcs.len {
+            st.declared_funcs[exp.index] = true;
+        }
+    }
+    for g in m.globals {
+        mark_const_expr_refs(m, g.init, st.declared_funcs);
+    }
+    for tb in m.tables {
+        if tb.has_init { mark_const_expr_refs(m, tb.init, st.declared_funcs); }
+    }
+    for el in m.elements {
+        for j in el.items_start..el.items_start + el.items_len {
+            mark_const_expr_refs(m, m.elem_exprs[j], st.declared_funcs);
+        }
+    }
+
+    // Validate tables
+    for tb in m.tables {
+        let ett = validate_table_type(m, tb.ty, features);
+        if !wtype::err_is_ok(ett) { return ett; }
+        if tb.has_init {
+            let ei = validate_const_expr(m, features, tb.init, wtype::vt_ref(tb.ty.element), m.imported_globals, st.declared_funcs);
+            if !wtype::err_is_ok(ei) { return ei; }
+        } else if !tb.ty.element.nullable {
+            return wtype::err_new(wtype::ErrorKind.Validation, "non-nullable table requires initializer expression");
+        }
+    }
+
+    // Validate memories
+    for mem in m.memories {
+        let emt = validate_memory_type(mem, features);
+        if !wtype::err_is_ok(emt) { return emt; }
+    }
+
+    // Validate tags
+    for tg in m.tags {
+        if (tg.function as i64) >= m.subtypes.len || m.subtypes[tg.function].comp_kind != wtype::CompositeKind.Func {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid tag function type");
+        }
+        if !features.stack_switching && m.subtypes[tg.function].len2 != 0 {
+            return wtype::err_new(wtype::ErrorKind.Validation, "exception tag must have empty results");
+        }
+    }
+
+    // Validate globals
+    for gi in m.globals.len {
+        let g = m.globals[gi];
+        if !val_valid(m, g.ty.value) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid global value type");
+        }
+        let max_g = if features.gc { m.imported_globals + (gi as u32) } else { m.imported_globals };
+        let eg = validate_const_expr(m, features, g.init, g.ty.value, max_g, st.declared_funcs);
+        if !wtype::err_is_ok(eg) { return eg; }
+    }
+
+    // Validate exports (unique names + valid indices)
+    for i in m.exports.len {
+        let exp = m.exports[i];
+        let name_i = wdec::mod_slice(m, exp.name);
+        for j in 0..i {
+            if name_i == wdec::mod_slice(m, m.exports[j].name) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "duplicate export name");
+            }
+        }
+        match exp.kind {
+            Func => { if exp.index >= total_funcs { return wtype::err_new(wtype::ErrorKind.Validation, "unknown exported function"); } },
+            Table => { if exp.index >= total_tables { return wtype::err_new(wtype::ErrorKind.Validation, "unknown exported table"); } },
+            Memory => { if exp.index >= total_memories { return wtype::err_new(wtype::ErrorKind.Validation, "unknown exported memory"); } },
+            Global => {
+                if exp.index >= total_globals { return wtype::err_new(wtype::ErrorKind.Validation, "unknown exported global"); }
+                let gt, _ = wdec::mod_global_type(m, exp.index);
+                if gt.mutable && !features.mutable_globals {
+                    return wtype::err_new(wtype::ErrorKind.DisabledFeature, "mutable exported globals disabled");
+                }
+            },
+            Tag => {
+                if !features.exception_handling { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "exported tag requires exception handling"); }
+                if exp.index >= total_tags { return wtype::err_new(wtype::ErrorKind.Validation, "unknown exported tag"); }
+            },
+        }
+    }
+
+    // Validate start function
+    if m.has_start {
+        let st_tidx, ok = wdec::mod_func_type_idx(m, m.start_func);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown start function"); }
+        let sft = m.subtypes[st_tidx];
+        if sft.len1 != 0 || sft.len2 != 0 {
+            return wtype::err_new(wtype::ErrorKind.Validation, "start function must have signature () -> ()");
+        }
+    }
+
+    // Validate element segments
+    for el in m.elements {
+        if !heap_valid(m, el.ref_type.heap) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid element segment heap type");
+        }
+        if el.mode == wdec::SegmentModeKind.Active {
+            let tt, ok = wdec::mod_table_type(m, el.table_idx);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown table in active element segment"); }
+            if !ref_matches(m, el.ref_type, tt.element) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "element segment type mismatch with table");
+            }
+            let eoff = validate_const_expr(m, features, el.offset_expr, wtype::index_val_type(tt.index_type), total_globals, st.declared_funcs);
+            if !wtype::err_is_ok(eoff) { return eoff; }
+        }
+        for j in el.items_start..el.items_start + el.items_len {
+            let eitem = validate_const_expr(m, features, m.elem_exprs[j], wtype::vt_ref(el.ref_type), total_globals, st.declared_funcs);
+            if !wtype::err_is_ok(eitem) { return eitem; }
+        }
+    }
+
+    // Validate data segments
+    for d in m.data {
+        if d.mode == wdec::SegmentModeKind.Active {
+            let mt, ok = wdec::mod_memory_type(m, d.mem_idx);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "unknown memory in active data segment"); }
+            let eoff = validate_const_expr(m, features, d.offset_expr, wtype::index_val_type(mt.index_type), total_globals, st.declared_funcs);
+            if !wtype::err_is_ok(eoff) { return eoff; }
+        }
+    }
+
+    // Validate every function body
+    for bi in m.bodies.len {
+        let eb = validate_function_body(m, features, limits, bi, st);
+        if !wtype::err_is_ok(eb) { return eb; }
+    }
+
+    return wtype::err_ok();
+}

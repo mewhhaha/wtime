@@ -1,0 +1,969 @@
+namespace wrt;
+
+import std;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+import decode.decoder;
+import validate.subtype;
+import validate.validator;
+
+// ---- Multi-module validated pool (flat arenas) ----
+
+struct ModuleEntry {
+    bytes_start: i64 = 0,
+    bytes_len: i64 = 0,
+    subtypes_start: i64 = 0,
+    subtypes_len: i64 = 0,
+    val_types_start: i64 = 0,
+    val_types_len: i64 = 0,
+    fields_start: i64 = 0,
+    fields_len: i64 = 0,
+    imports_start: i64 = 0,
+    imports_len: i64 = 0,
+    functions_start: i64 = 0,
+    functions_len: i64 = 0,
+    tables_start: i64 = 0,
+    tables_len: i64 = 0,
+    memories_start: i64 = 0,
+    memories_len: i64 = 0,
+    globals_start: i64 = 0,
+    globals_len: i64 = 0,
+    exports_start: i64 = 0,
+    exports_len: i64 = 0,
+    has_start: bool = false,
+    start_func: u32 = 0,
+    elements_start: i64 = 0,
+    elements_len: i64 = 0,
+    elem_exprs_start: i64 = 0,
+    elem_exprs_len: i64 = 0,
+    data_start: i64 = 0,
+    data_len: i64 = 0,
+    bodies_start: i64 = 0,
+    bodies_len: i64 = 0,
+    tags_start: i64 = 0,
+    tags_len: i64 = 0,
+    insns_start: i64 = 0,
+    insns_len: i64 = 0,
+    u32_pool_start: i64 = 0,
+    catches_start: i64 = 0,
+    resume_start: i64 = 0,
+    locals_start: i64 = 0,
+    imported_funcs: u32 = 0,
+    imported_tables: u32 = 0,
+    imported_memories: u32 = 0,
+    imported_globals: u32 = 0,
+    imported_tags: u32 = 0,
+}
+
+root struct Engine {
+    config: wtype::Config = wtype::Config {},
+    modules: ModuleEntry[>..] = [],
+    bytes: u8[>..] = [],
+    subtypes: wtype::SubTypeRec[>..] = [],
+    type_groups: wtype::TypeGroupRec[>..] = [],
+    val_types: wtype::ValType[>..] = [],
+    fields: wtype::FieldType[>..] = [],
+    imports: wdec::ImportRec[>..] = [],
+    functions: u32[>..] = [],
+    tables: wdec::TableDefRec[>..] = [],
+    memories: wtype::MemoryType[>..] = [],
+    globals: wdec::GlobalDefRec[>..] = [],
+    exports: wdec::ExportRec[>..] = [],
+    elements: wdec::ElementRec[>..] = [],
+    elem_exprs: wdec::ExprSpan[>..] = [],
+    data: wdec::DataRec[>..] = [],
+    bodies: wdec::FunctionBodyRec[>..] = [],
+    tags: wtype::TagType[>..] = [],
+    insns: wdec::Instruction[>..] = [],
+    ctrl_else: i64[>..] = [],
+    ctrl_end: i64[>..] = [],
+    u32_pool: u32[>..] = [],
+    catches: wdec::CatchRec[>..] = [],
+    resume_handlers: wdec::ResumeHandlerRec[>..] = [],
+    local_types: wtype::ValType[>..] = [],
+}
+
+fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
+    let ef = wtype::features_validate(cfg.features);
+    if !wtype::err_is_ok(ef) { return ef; }
+    eng.config = cfg;
+    return wtype::err_ok();
+}
+
+fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:] {
+    let base = eng.modules[mod_id].bytes_start;
+    eng.bytes[base + sp.start..base + sp.end]
+}
+
+fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
+    var open_ip: i64[>..<] = [];
+    var open_op: u16[>..<] = [];
+    // Push synthetic root function block at ins_start - 1
+    open_ip.push(-1);
+    open_op.push(0x00);
+    for off in 0..ins_len {
+        let ip = ins_start + off;
+        let op = eng.insns[ip].opcode;
+        if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
+            open_ip.push(ip);
+            open_op.push(op);
+        } else if op == 0x05 {
+            let top = open_ip[open_ip.len - 1];
+            if top >= 0 {
+                eng.ctrl_else[top] = ip;
+            }
+        } else if op == 0x0B {
+            let top = open_ip.pop();
+            let _ = open_op.pop();
+            if top >= 0 {
+                eng.ctrl_end[top] = ip;
+                if eng.ctrl_else[top] >= 0 {
+                    eng.ctrl_end[eng.ctrl_else[top]] = ip;
+                }
+            }
+        }
+    }
+}
+
+fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
+    var m = wdec::Module {};
+    let e_dec = wdec::decode_module(raw, eng.config.features, eng.config.limits, m);
+    if !wtype::err_is_ok(e_dec) { return -1, e_dec; }
+    let e_val = wval::validate_module(m, eng.config.features, eng.config.limits);
+    if !wtype::err_is_ok(e_val) { return -1, e_val; }
+
+    let mod_id = eng.modules.len;
+    let b_base = eng.bytes.len;
+    let st_base = eng.subtypes.len;
+    let vt_base = eng.val_types.len;
+    let fld_base = eng.fields.len;
+    let imp_base = eng.imports.len;
+    let fn_base = eng.functions.len;
+    let tb_base = eng.tables.len;
+    let mem_base = eng.memories.len;
+    let gl_base = eng.globals.len;
+    let exp_base = eng.exports.len;
+    let el_base = eng.elements.len;
+    let ee_base = eng.elem_exprs.len;
+    let da_base = eng.data.len;
+    let bo_base = eng.bodies.len;
+    let tg_base = eng.tags.len;
+    let in_base = eng.insns.len;
+    let u32_base = eng.u32_pool.len;
+    let cat_base = eng.catches.len;
+    let res_base = eng.resume_handlers.len;
+    let loc_base = eng.local_types.len;
+
+    eng.bytes.append(m.bytes);
+    for st in m.subtypes {
+        var r = st;
+        if r.comp_kind == wtype::CompositeKind.Func {
+            r.start1 += vt_base;
+            r.start2 += vt_base;
+        } else if r.comp_kind == wtype::CompositeKind.Struct || r.comp_kind == wtype::CompositeKind.Array {
+            r.start1 += fld_base;
+        }
+        eng.subtypes.push(r);
+    }
+    for tg in m.type_groups { eng.type_groups.push(tg); }
+    for vt in m.val_types { eng.val_types.push(vt); }
+    for f in m.fields { eng.fields.push(f); }
+    for imp in m.imports { eng.imports.push(imp); }
+    for fn_t in m.functions { eng.functions.push(fn_t); }
+    for tb in m.tables {
+        var r = tb;
+        r.init.start += in_base;
+        eng.tables.push(r);
+    }
+    for mem in m.memories { eng.memories.push(mem); }
+    for gl in m.globals {
+        var r = gl;
+        r.init.start += in_base;
+        eng.globals.push(r);
+    }
+    for exp in m.exports { eng.exports.push(exp); }
+    for el in m.elements {
+        var r = el;
+        r.offset_expr.start += in_base;
+        r.items_start += ee_base;
+        eng.elements.push(r);
+    }
+    for ee in m.elem_exprs {
+        eng.elem_exprs.push(wdec::ExprSpan { start: ee.start + in_base, len: ee.len });
+    }
+    for d in m.data {
+        var r = d;
+        r.offset_expr.start += in_base;
+        eng.data.push(r);
+    }
+    for b in m.bodies {
+        var r = b;
+        r.locals_start += loc_base;
+        r.insns_start += in_base;
+        eng.bodies.push(r);
+    }
+    for t in m.tags { eng.tags.push(t); }
+    for ins in m.insns {
+        var r = ins;
+        if r.imm_kind == wdec::IMM_BR_TABLE { r.pool_start += u32_base; }
+        else if r.imm_kind == wdec::IMM_TYPES { r.pool_start += vt_base; }
+        else if r.imm_kind == wdec::IMM_TRY_TABLE { r.pool_start += cat_base; }
+        else if r.imm_kind == wdec::IMM_RESUME { r.pool_start += res_base; }
+        eng.insns.push(r);
+        eng.ctrl_else.push(-1);
+        eng.ctrl_end.push(-1);
+    }
+    for u in m.u32_pool { eng.u32_pool.push(u); }
+    for c in m.catches { eng.catches.push(c); }
+    for rh in m.resume_handlers { eng.resume_handlers.push(rh); }
+    for lt in m.local_types { eng.local_types.push(lt); }
+
+    for bi in bo_base..eng.bodies.len {
+        let body = eng.bodies[bi];
+        build_body_control_map(eng, body.insns_start, body.insns_len);
+    }
+
+    eng.modules.push(ModuleEntry {
+        bytes_start: b_base,
+        bytes_len: m.bytes.len,
+        subtypes_start: st_base,
+        subtypes_len: m.subtypes.len,
+        val_types_start: vt_base,
+        val_types_len: m.val_types.len,
+        fields_start: fld_base,
+        fields_len: m.fields.len,
+        imports_start: imp_base,
+        imports_len: m.imports.len,
+        functions_start: fn_base,
+        functions_len: m.functions.len,
+        tables_start: tb_base,
+        tables_len: m.tables.len,
+        memories_start: mem_base,
+        memories_len: m.memories.len,
+        globals_start: gl_base,
+        globals_len: m.globals.len,
+        exports_start: exp_base,
+        exports_len: m.exports.len,
+        has_start: m.has_start,
+        start_func: m.start_func,
+        elements_start: el_base,
+        elements_len: m.elements.len,
+        elem_exprs_start: ee_base,
+        elem_exprs_len: m.elem_exprs.len,
+        data_start: da_base,
+        data_len: m.data.len,
+        bodies_start: bo_base,
+        bodies_len: m.bodies.len,
+        tags_start: tg_base,
+        tags_len: m.tags.len,
+        insns_start: in_base,
+        insns_len: m.insns.len,
+        u32_pool_start: u32_base,
+        catches_start: cat_base,
+        resume_start: res_base,
+        locals_start: loc_base,
+        imported_funcs: m.imported_funcs,
+        imported_tables: m.imported_tables,
+        imported_memories: m.imported_memories,
+        imported_globals: m.imported_globals,
+        imported_tags: m.imported_tags,
+    });
+    return mod_id, wtype::err_ok();
+}
+
+// ---- Runtime Store structures ----
+
+struct ExternVal {
+    kind: wtype::ExternalKind = wtype::ExternalKind.Func,
+    addr: u32 = 0,
+}
+
+let HOST_NONE: u32 = 0;
+let HOST_SPECTEST: u32 = 1;
+let HOST_WASI: u32 = 2;
+let HOST_GOOSE: u32 = 3;
+let HOST_COMPONENT: u32 = 4;
+
+struct FuncInst {
+    is_host: bool = false,
+    mod_id: i64 = 0,
+    inst_id: i64 = 0,
+    local_idx: i64 = 0,
+    type_idx: u32 = 0,       // module-local type idx (for guest)
+    host_kind: u32 = 0,
+    host_id: u32 = 0,
+    host_params_start: i64 = 0,
+    host_params_len: i64 = 0,
+    host_results_start: i64 = 0,
+    host_results_len: i64 = 0,
+}
+
+struct MemInst {
+    ty: wtype::MemoryType = wtype::MemoryType {},
+    cur_pages: u64 = 0,
+    byte_len: u64 = 0,
+}
+
+struct TableInst {
+    ty: wtype::TableType = wtype::TableType {},
+    cur_len: u64 = 0,
+    slots_start: i64 = 0,
+    slots_cap: i64 = 0,
+}
+
+struct GlobalInst {
+    ty: wtype::GlobalType = wtype::GlobalType {},
+    val: wtype::Value = wtype::Value {},
+}
+
+struct TagInst {
+    mod_id: i64 = 0,
+    type_idx: u32 = 0,
+}
+
+struct DataInst {
+    mod_id: i64 = 0,
+    span: wtype::Span = wtype::Span {},
+    dropped: bool = false,
+}
+
+struct ElemInst {
+    ref_type: wtype::RefType = wtype::RefType {},
+    start: i64 = 0,
+    len: i64 = 0,
+    dropped: bool = false,
+}
+
+struct InstExport {
+    name_start: i64 = 0,
+    name_len: i64 = 0,
+    val: ExternVal = ExternVal {},
+}
+
+struct InstanceRec {
+    mod_id: i64 = 0,
+    funcs_start: i64 = 0,
+    funcs_len: i64 = 0,
+    tables_start: i64 = 0,
+    tables_len: i64 = 0,
+    mems_start: i64 = 0,
+    mems_len: i64 = 0,
+    globals_start: i64 = 0,
+    globals_len: i64 = 0,
+    tags_start: i64 = 0,
+    tags_len: i64 = 0,
+    datas_start: i64 = 0,
+    datas_len: i64 = 0,
+    elems_start: i64 = 0,
+    elems_len: i64 = 0,
+    exports_start: i64 = 0,
+    exports_len: i64 = 0,
+}
+
+struct LinkEntry {
+    mod_start: i64 = 0,
+    mod_len: i64 = 0,
+    name_start: i64 = 0,
+    name_len: i64 = 0,
+    val: ExternVal = ExternVal {},
+}
+
+struct GcObjRec {
+    is_array: bool = false,
+    mod_id: i64 = 0,
+    type_idx: u32 = 0,
+    fields_start: i64 = 0,
+    fields_len: i64 = 0,
+    has_desc: bool = false,
+    desc_ref: wtype::RefVal = wtype::RefVal {},
+    gen: u32 = 1,
+    alive: bool = true,
+}
+
+struct ExnRec {
+    tag_addr: u32 = 0,
+    vals_start: i64 = 0,
+    vals_len: i64 = 0,
+}
+
+struct ContRec {
+    func_addr: u32 = 0,
+    mod_id: i64 = 0,
+    type_idx: u32 = 0,
+    used: bool = false,
+    suspended: bool = false,
+    // Saved frame / bound arguments
+    bound_start: i64 = 0,
+    bound_len: i64 = 0,
+    saved_ip: i64 = 0,
+    saved_locals_start: i64 = 0,
+    saved_locals_len: i64 = 0,
+    saved_stack_start: i64 = 0,
+    saved_stack_len: i64 = 0,
+}
+
+struct CallFrame {
+    func_addr: u32 = 0,
+    mod_id: i64 = 0,
+    inst_id: i64 = 0,
+    ip: i64 = 0,
+    end_ip: i64 = 0,
+    locals_base: i64 = 0,
+    locals_count: i64 = 0,
+    stack_base: i64 = 0,
+    labels_base: i64 = 0,
+    arity: i64 = 0,
+    is_cont_root: bool = false,
+    cont_idx: u32 = 0,
+    resume_ins_ip: i64 = 0,
+}
+
+struct LabelFrame {
+    opcode: u16 = 0,
+    stack_height: i64 = 0,
+    arity: i64 = 0,
+    target_ip: i64 = 0,      // loop start or block end
+    try_ins_ip: i64 = -1,    // >= 0 if this label is a try_table
+}
+
+enum OutcomeKind {
+    Returned,
+    Exception,
+    Suspended,
+    Error,
+}
+
+struct RunOutcome {
+    kind: OutcomeKind = OutcomeKind.Returned,
+    results_start: i64 = 0,
+    results_len: i64 = 0,
+    exn_idx: u32 = 0,
+    suspend_tag: u32 = 0,
+    err: wtype::Error = wtype::Error {},
+}
+
+let MEM_CHUNK_SHIFT: u32 = 16;
+let MEM_CHUNK_SIZE: i64 = 65536;
+
+root struct Store {
+    limits: wtype::ResourceLimits = wtype::ResourceLimits {},
+
+    funcs: FuncInst[>..] = [],
+    host_val_types: wtype::ValType[>..] = [],
+    mems: MemInst[>..] = [],
+    // Paged linear memory chunks (64 KiB each) + open-addressed lookup table
+    mem_chunks: u8[>..] = [],
+    mem_keys: u64[>..<] = [],
+    mem_vals: i64[>..<] = [],
+    mem_used: u8[>..<] = [],
+    mem_map_count: i64 = 0,
+    total_mem_bytes: u64 = 0,
+
+    tables: TableInst[>..] = [],
+    table_slots: wtype::RefVal[>..] = [],
+    total_table_elems: u64 = 0,
+
+    globals: GlobalInst[>..] = [],
+    tags: TagInst[>..] = [],
+    datas: DataInst[>..] = [],
+    elems: ElemInst[>..] = [],
+    elem_vals: wtype::RefVal[>..] = [],
+
+    instances: InstanceRec[>..] = [],
+    inst_u32s: u32[>..] = [],
+    inst_exports: InstExport[>..] = [],
+    name_bytes: u8[>..] = [],
+
+    links: LinkEntry[>..] = [],
+    link_bytes: u8[>..] = [],
+
+    // GC & Exceptions & Continuations
+    gc_objs: GcObjRec[>..] = [],
+    gc_vals: wtype::Value[>..] = [],
+    exns: ExnRec[>..] = [],
+    exn_vals: wtype::Value[>..] = [],
+    conts: ContRec[>..] = [],
+    cont_vals: wtype::Value[>..] = [],
+
+    // Execution stacks
+    stack: wtype::Value[>..<] = [],
+    locals: wtype::Value[>..<] = [],
+    frames: CallFrame[>..<] = [],
+    labels: LabelFrame[>..<] = [],
+    last_results: wtype::Value[>..] = [],
+
+    // Fuel
+    fuel_active: bool = false,
+    fuel_remaining: u64 = 0,
+
+    // Host I/O / WASI / Goose state
+    wasi_exited: bool = false,
+    wasi_exit_code: i32 = 0,
+    host_args_bytes: u8[>..] = [],
+    host_args_starts: i64[>..] = [],
+    host_args_lens: i64[>..] = [],
+    host_preopen_bytes: u8[>..] = [],
+    host_preopen_starts: i64[>..] = [],
+    host_preopen_lens: i64[>..] = [],
+    host_stdout: u8[>..] = [],
+    host_stderr: u8[>..] = [],
+    host_capture_stdio: bool = false,
+    // Goose host runtime buffers
+    goose_scratch: u8[>..] = [],
+    goose_mem_idx: u32 = 0,
+    goose_has_mem: bool = false,
+    goose_inst_id: i64 = 0,
+}
+
+fn store_init(s: Store&, eng: const Engine&) {
+    s.limits = eng.config.limits;
+    s.fuel_active = s.limits.has_fuel;
+    s.fuel_remaining = s.limits.fuel;
+}
+
+// ---- Paged Memory Map helpers ----
+
+fn mem_map_hash(k: u64) -> u64 {
+    var x = k ^ (k >> 33);
+    x *= 0xFF51AFD7ED558CCD;
+    x ^= x >> 33;
+    x *= 0xC4CEB9FE1A85EC53;
+    return x ^ (x >> 33);
+}
+
+fn mem_map_grow(s: Store&) {
+    let old_cap = s.mem_keys.len;
+    let new_cap = if old_cap == 0 { 64 } else { old_cap * 2 };
+    var old_keys: u64[>..] = [];
+    var old_vals: i64[>..] = [];
+    var old_used: u8[>..] = [];
+    for i in 0..old_cap {
+        old_keys.push(s.mem_keys[i]);
+        old_vals.push(s.mem_vals[i]);
+        old_used.push(s.mem_used[i]);
+    }
+    s.mem_keys.resize(new_cap, 0);
+    s.mem_vals.resize(new_cap, 0);
+    s.mem_used.resize(new_cap, 0);
+    for i in 0..new_cap {
+        s.mem_used[i] = 0;
+    }
+    let mask = new_cap - 1;
+    for i in 0..old_cap {
+        if old_used[i] != 0 {
+            var idx = (mem_map_hash(old_keys[i]) as i64) & mask;
+            while s.mem_used[idx] != 0 {
+                idx = (idx + 1) & mask;
+            }
+            s.mem_keys[idx] = old_keys[i];
+            s.mem_vals[idx] = old_vals[i];
+            s.mem_used[idx] = 1;
+        }
+    }
+}
+
+fn mem_chunk_key(mem_addr: u32, chunk_idx: u64) -> u64 {
+    ((mem_addr as u64) << 44) | (chunk_idx & 0x0FFFFFFFFFFF)
+}
+
+fn mem_find_chunk(s: const Store&, mem_addr: u32, chunk_idx: u64) -> i64 {
+    if s.mem_map_count == 0 { return -1; }
+    let key = mem_chunk_key(mem_addr, chunk_idx);
+    let mask = s.mem_keys.len - 1;
+    var idx = (mem_map_hash(key) as i64) & mask;
+    while s.mem_used[idx] != 0 {
+        if s.mem_keys[idx] == key { return s.mem_vals[idx]; }
+        idx = (idx + 1) & mask;
+    }
+    return -1;
+}
+
+fn mem_ensure_chunk(s: Store&, mem_addr: u32, chunk_idx: u64) -> i64 {
+    let existing = mem_find_chunk(s, mem_addr, chunk_idx);
+    if existing >= 0 { return existing; }
+    if s.mem_keys.len == 0 || (s.mem_map_count + 1) * 3 >= s.mem_keys.len * 2 {
+        mem_map_grow(s);
+    }
+    let off = s.mem_chunks.len;
+    s.mem_chunks.resize(off + MEM_CHUNK_SIZE, 0);
+    let key = mem_chunk_key(mem_addr, chunk_idx);
+    let mask = s.mem_keys.len - 1;
+    var idx = (mem_map_hash(key) as i64) & mask;
+    while s.mem_used[idx] != 0 {
+        idx = (idx + 1) & mask;
+    }
+    s.mem_keys[idx] = key;
+    s.mem_vals[idx] = off;
+    s.mem_used[idx] = 1;
+    s.mem_map_count += 1;
+    return off;
+}
+
+fn mem_check_range(s: const Store&, mem_addr: u32, ea: u64, size: u64) -> bool {
+    let blen = s.mems[mem_addr].byte_len;
+    if ea > blen { return false; }
+    return size <= blen - ea;
+}
+
+fn mem_effective_addr(base: u64, offset: u64, is_mem64: bool) -> u64, bool {
+    let b = if is_mem64 { base } else { base & 0xFFFFFFFF };
+    let sum = b + offset;
+    if sum < b { return 0, false; }
+    return sum, true;
+}
+
+fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
+    let cidx = ea >> MEM_CHUNK_SHIFT;
+    let coff = (ea & 0xFFFF) as i64;
+    let base = mem_find_chunk(s, mem_addr, cidx);
+    if base < 0 { return 0; }
+    return s.mem_chunks[base + coff];
+}
+
+fn mem_write_u8(s: Store&, mem_addr: u32, ea: u64, val: u8) {
+    let cidx = ea >> MEM_CHUNK_SHIFT;
+    let coff = (ea & 0xFFFF) as i64;
+    let existing = mem_find_chunk(s, mem_addr, cidx);
+    if existing < 0 {
+        if val == 0 { return; }
+        let base = mem_ensure_chunk(s, mem_addr, cidx);
+        s.mem_chunks[base + coff] = val;
+        return;
+    }
+    s.mem_chunks[existing + coff] = val;
+}
+
+fn mem_load_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8, wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 1) {
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    return mem_read_u8(s, mem_addr, ea), wtype::err_ok();
+}
+
+fn mem_load_u16(s: const Store&, mem_addr: u32, ea: u64) -> u16, wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 2) {
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    let b0: u16 = mem_read_u8(s, mem_addr, ea);
+    let b1: u16 = mem_read_u8(s, mem_addr, ea + 1);
+    return b0 | (b1 << 8), wtype::err_ok();
+}
+
+fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 4) {
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    let cidx = ea >> MEM_CHUNK_SHIFT;
+    let coff = (ea & 0xFFFF) as i64;
+    if coff <= 65532 {
+        let base = mem_find_chunk(s, mem_addr, cidx);
+        if base < 0 { return 0, wtype::err_ok(); }
+        let p = base + coff;
+        let v: u32 = s.mem_chunks[p] | ((s.mem_chunks[p + 1] as u32) << 8)
+            | ((s.mem_chunks[p + 2] as u32) << 16) | ((s.mem_chunks[p + 3] as u32) << 24);
+        return v, wtype::err_ok();
+    }
+    var v: u32 = 0;
+    for i in 4 {
+        v |= (mem_read_u8(s, mem_addr, ea + (i as u64)) as u32) << ((i * 8) as u32);
+    }
+    return v, wtype::err_ok();
+}
+
+fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 8) {
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    let lo, e1 = mem_load_u32(s, mem_addr, ea);
+    if !wtype::err_is_ok(e1) { return 0, e1; }
+    let hi, e2 = mem_load_u32(s, mem_addr, ea + 4);
+    if !wtype::err_is_ok(e2) { return 0, e2; }
+    return (lo as u64) | ((hi as u64) << 32), wtype::err_ok();
+}
+
+fn mem_store_u8(s: Store&, mem_addr: u32, ea: u64, v: u8) -> wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 1) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    mem_write_u8(s, mem_addr, ea, v);
+    return wtype::err_ok();
+}
+
+fn mem_store_u16(s: Store&, mem_addr: u32, ea: u64, v: u16) -> wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 2) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    mem_write_u8(s, mem_addr, ea, v as! u8);
+    mem_write_u8(s, mem_addr, ea + 1, (v >> 8) as! u8);
+    return wtype::err_ok();
+}
+
+fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 4) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    let cidx = ea >> MEM_CHUNK_SHIFT;
+    let coff = (ea & 0xFFFF) as i64;
+    if coff <= 65532 {
+        let base = mem_ensure_chunk(s, mem_addr, cidx);
+        let p = base + coff;
+        s.mem_chunks[p] = v as! u8;
+        s.mem_chunks[p + 1] = (v >> 8) as! u8;
+        s.mem_chunks[p + 2] = (v >> 16) as! u8;
+        s.mem_chunks[p + 3] = (v >> 24) as! u8;
+        return wtype::err_ok();
+    }
+    for i in 4 {
+        mem_write_u8(s, mem_addr, ea + (i as u64), (v >> ((i * 8) as u32)) as! u8);
+    }
+    return wtype::err_ok();
+}
+
+fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, 8) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    let e1 = mem_store_u32(s, mem_addr, ea, v as! u32);
+    if !wtype::err_is_ok(e1) { return e1; }
+    return mem_store_u32(s, mem_addr, ea + 4, (v >> 32) as! u32);
+}
+
+fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..]&) -> wtype::Error {
+    if !mem_check_range(s, mem_addr, ea, len) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    var i: u64 = 0;
+    while i < len {
+        out.push(mem_read_u8(s, mem_addr, ea + i));
+        i += 1;
+    }
+    return wtype::err_ok();
+}
+
+fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtype::Error {
+    let len: u64 = data.len as u64;
+    if !mem_check_range(s, mem_addr, ea, len) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    for i in data.len {
+        mem_write_u8(s, mem_addr, ea + (i as u64), data[i]);
+    }
+    return wtype::err_ok();
+}
+
+fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
+    let page_bytes: u64 = (1 as u64) << mt.page_size_log2;
+    if mt.limits.min > s.limits.max_memory_pages && mt.page_size_log2 == 16 {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory initial pages exceed limit");
+    }
+    if mt.limits.min > 0 && page_bytes > s.limits.max_memory_bytes / mt.limits.min {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory initial bytes exceed limit");
+    }
+    let byte_len = mt.limits.min * page_bytes;
+    if byte_len > s.limits.max_memory_bytes || s.total_mem_bytes + byte_len > s.limits.max_store_memory_bytes {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "store memory budget exceeded");
+    }
+    let addr = s.mems.len as u32;
+    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len });
+    s.total_mem_bytes += byte_len;
+    return addr, wtype::err_ok();
+}
+
+fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
+    let mi = s.mems[mem_addr];
+    let old_pages = mi.cur_pages;
+    let new_pages = old_pages + delta;
+    if new_pages < old_pages { return 0, false; }
+    let max_addr = wtype::memory_addressable_pages(mi.ty);
+    if new_pages > max_addr { return 0, false; }
+    if mi.ty.limits.has_max && new_pages > mi.ty.limits.max { return 0, false; }
+    if mi.ty.page_size_log2 == 16 && new_pages > s.limits.max_memory_pages { return 0, false; }
+    let page_bytes: u64 = (1 as u64) << mi.ty.page_size_log2;
+    if delta > 0 && page_bytes > (s.limits.max_memory_bytes - mi.byte_len) / delta { return 0, false; }
+    let add_bytes = delta * page_bytes;
+    if mi.byte_len + add_bytes > s.limits.max_memory_bytes { return 0, false; }
+    if s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
+    s.mems[mem_addr].cur_pages = new_pages;
+    s.mems[mem_addr].byte_len += add_bytes;
+    s.total_mem_bytes += add_bytes;
+    return old_pages, true;
+}
+
+// ---- Table helpers ----
+
+fn table_alloc(s: Store&, tt: wtype::TableType, init_val: wtype::RefVal) -> u32, wtype::Error {
+    if tt.limits.min > s.limits.max_table_elements || s.total_table_elems + tt.limits.min > s.limits.max_store_table_elements {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "table element limit exceeded");
+    }
+    let start = s.table_slots.len;
+    let n = tt.limits.min as i64;
+    for _ in 0..n {
+        s.table_slots.push(init_val);
+    }
+    let addr = s.tables.len as u32;
+    s.tables.push(TableInst { ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
+    s.total_table_elems += tt.limits.min;
+    return addr, wtype::err_ok();
+}
+
+fn table_get(s: const Store&, tbl_addr: u32, idx: u64) -> wtype::RefVal, wtype::Error {
+    let t = s.tables[tbl_addr];
+    if idx >= t.cur_len {
+        return wtype::RefVal {}, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
+    }
+    return s.table_slots[t.slots_start + (idx as i64)], wtype::err_ok();
+}
+
+fn table_set(s: Store&, tbl_addr: u32, idx: u64, v: wtype::RefVal) -> wtype::Error {
+    let t = s.tables[tbl_addr];
+    if idx >= t.cur_len {
+        return wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
+    }
+    s.table_slots[t.slots_start + (idx as i64)] = v;
+    return wtype::err_ok();
+}
+
+fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> u64, bool {
+    let t = s.tables[tbl_addr];
+    let old_len = t.cur_len;
+    let new_len = old_len + delta;
+    if new_len < old_len { return 0, false; }
+    if t.ty.index_type == wtype::IndexType.I32 && new_len > 0xFFFFFFFF { return 0, false; }
+    if t.ty.limits.has_max && new_len > t.ty.limits.max { return 0, false; }
+    if new_len > s.limits.max_table_elements || s.total_table_elems + delta > s.limits.max_store_table_elements {
+        return 0, false;
+    }
+    if delta == 0 { return old_len, true; }
+    let new_n = new_len as i64;
+    if new_n > t.slots_cap {
+        let new_start = s.table_slots.len;
+        let old_n = old_len as i64;
+        for i in 0..old_n {
+            s.table_slots.push(s.table_slots[t.slots_start + i]);
+        }
+        for _ in old_n..new_n {
+            s.table_slots.push(init_val);
+        }
+        s.tables[tbl_addr].slots_start = new_start;
+        s.tables[tbl_addr].slots_cap = new_n;
+    } else {
+        for i in (old_len as i64)..new_n {
+            s.table_slots[t.slots_start + i] = init_val;
+        }
+    }
+    s.tables[tbl_addr].cur_len = new_len;
+    s.total_table_elems += delta;
+    return old_len, true;
+}
+
+// ---- Linker & Export helpers ----
+
+fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
+    // Overwrite existing entry if present
+    for i in s.links.len {
+        let l = s.links[i];
+        let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
+        let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
+        if em == mod_name && en == item_name {
+            s.links[i].val = val;
+            return;
+        }
+    }
+    let ms = s.link_bytes.len;
+    s.link_bytes.append(mod_name);
+    let ns = s.link_bytes.len;
+    s.link_bytes.append(item_name);
+    s.links.push(LinkEntry {
+        mod_start: ms,
+        mod_len: mod_name.len,
+        name_start: ns,
+        name_len: item_name.len,
+        val: val,
+    });
+}
+
+fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:]) -> ExternVal, bool {
+    for i in s.links.len {
+        let l = s.links[i];
+        let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
+        let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
+        if em == mod_name && en == item_name {
+            return l.val, true;
+        }
+    }
+    return ExternVal {}, false;
+}
+
+fn store_add_host_func(
+    s: Store&,
+    mod_name: const u8[:],
+    item_name: const u8[:],
+    host_kind: u32,
+    host_id: u32,
+    params: const wtype::ValType[:],
+    results: const wtype::ValType[:],
+) -> u32 {
+    let ps = s.host_val_types.len;
+    for p in params { s.host_val_types.push(p); }
+    let rs = s.host_val_types.len;
+    for r in results { s.host_val_types.push(r); }
+    let addr = s.funcs.len as u32;
+    s.funcs.push(FuncInst {
+        is_host: true,
+        host_kind: host_kind,
+        host_id: host_id,
+        host_params_start: ps,
+        host_params_len: params.len,
+        host_results_start: rs,
+        host_results_len: results.len,
+        ..
+    });
+    store_define_link(s, mod_name, item_name, ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
+    return addr;
+}
+
+fn store_instance_export(s: const Store&, inst_id: i64, name: const u8[:]) -> ExternVal, bool {
+    let inst = s.instances[inst_id];
+    for i in inst.exports_start..inst.exports_start + inst.exports_len {
+        let ex = s.inst_exports[i];
+        let nm = s.name_bytes[ex.name_start..ex.name_start + ex.name_len];
+        if nm == name {
+            return ex.val, true;
+        }
+    }
+    return ExternVal {}, false;
+}
+
+fn store_register_instance(s: Store&, inst_id: i64, as_name: const u8[:]) {
+    let inst = s.instances[inst_id];
+    for i in inst.exports_start..inst.exports_start + inst.exports_len {
+        let ex = s.inst_exports[i];
+        var nm: u8[>..] = [];
+        nm.append(s.name_bytes[ex.name_start..ex.name_start + ex.name_len]);
+        store_define_link(s, as_name, nm, ex.val);
+    }
+}
+
+fn store_inst_func(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].funcs_start + (idx as i64)]
+}
+fn store_inst_table(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].tables_start + (idx as i64)]
+}
+fn store_inst_mem(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].mems_start + (idx as i64)]
+}
+fn store_inst_global(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].globals_start + (idx as i64)]
+}
+fn store_inst_tag(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].tags_start + (idx as i64)]
+}
+fn store_inst_data(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].datas_start + (idx as i64)]
+}
+fn store_inst_elem(s: const Store&, inst_id: i64, idx: u32) -> u32 {
+    s.inst_u32s[s.instances[inst_id].elems_start + (idx as i64)]
+}

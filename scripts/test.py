@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""End-to-end verification suite for the Goose rewrite of wtime."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(cmd: list[str], cwd: Path = ROOT, expect: int | None = 0) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    if expect is not None and proc.returncode != expect:
+        raise AssertionError(
+            f"command failed: {' '.join(cmd)}\n"
+            f"expected exit {expect}, got {proc.returncode}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc
+
+
+def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
+    cli = str(build_dir / "wtime-cli")
+    conf = str(build_dir / "wtime-conformance")
+
+    # Help & version
+    r = run([cli, "--version"])
+    assert "wtime-cli 0.14.0-goose" in r.stdout, r.stdout
+    r = run([cli, "--help"])
+    assert "Commands:" in r.stdout, r.stdout
+
+    # Encode CLI .wat fixtures to .wasm using our Goose wtime-conformance encoder!
+    add_wasm = tmp / "add.wasm"
+    trap_wasm = tmp / "trap.wasm"
+    import_wasm = tmp / "import.wasm"
+    run([conf, "encode", str(ROOT / "tests/fixtures/cli/add.wat"), "-o", str(add_wasm)])
+    run([conf, "encode", str(ROOT / "tests/fixtures/cli/trap.wat"), "-o", str(trap_wasm)])
+    run([conf, "encode", str(ROOT / "tests/fixtures/cli/import.wat"), "-o", str(import_wasm)])
+
+    # Check / exports / run on existing CLI fixtures (all export "run")
+    assert run([cli, "check", str(add_wasm)]).stdout.strip() == "valid"
+    assert run([cli, "exports", str(add_wasm)]).stdout.strip() == "run\tFunc(0)"
+    assert run([cli, "run", str(add_wasm), "run"]).stdout.strip() == "I32(42)"
+
+    # Parameterized 2-arg add(i32, i32) -> i32 module
+    add2_wat = tmp / "add2.wat"
+    add2_wat.write_text(
+        '(module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))\n',
+        encoding="utf-8",
+    )
+    add2_wasm = tmp / "add2.wasm"
+    run([conf, "encode", str(add2_wat), "-o", str(add2_wasm)])
+    assert run([cli, "run", str(add2_wasm), "add", "i32:20", "i32:22"]).stdout.strip() == "I32(42)"
+
+    # Memory64 & table64 example
+    mem64 = str(ROOT / "examples/memory64-table64.wasm")
+    assert run([cli, "check", mem64]).stdout.strip() == "valid"
+    assert run([cli, "exports", mem64]).stdout.strip() == "memory_roundtrip\tFunc(0)\ntable_size\tFunc(1)"
+    assert run([cli, "run", mem64, "memory_roundtrip"]).stdout.strip() == "I32(42)"
+    assert run([cli, "run", mem64, "table_size"]).stdout.strip() == "I64(1)"
+
+    # Feature profile enforcement: MVP rejects memory64 with exit code 2
+    run([cli, "--profile", "mvp", "check", mem64], expect=2)
+
+    # Fuel exhaustion: exit code 5
+    run([cli, "--fuel", "1", "run", mem64, "memory_roundtrip"], expect=5)
+
+    # Trap exit code 3
+    run([cli, "run", str(trap_wasm), "run"], expect=3)
+
+    # Unlinked import exit code 1 on run, exit code 0 on check/exports
+    assert run([cli, "check", str(import_wasm)]).stdout.strip() == "valid"
+    run([cli, "run", str(import_wasm), "run"], expect=1)
+
+    # Malformed binary exit code 2
+    bad_wasm = tmp / "bad.wasm"
+    bad_wasm.write_bytes(b"\x00\x61\x73\x6d\x09\x00\x00\x00")
+    run([cli, "check", str(bad_wasm)], expect=2)
+
+    # Branch hints inspection
+    hint_wasm = tmp / "hints.wasm"
+    # Module: type ()->(), func 0, custom metadata.code.branch_hint (fn 0, off 3, likely), code body
+    name = b"metadata.code.branch_hint"
+    h_payload = bytes([len(name)]) + name + bytes([1, 0, 1, 3, 1, 1])
+    hint_bytes = (
+        bytes([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 0, len(h_payload)])
+        + h_payload
+        + bytes([10, 10, 1, 8, 0, 65, 0, 4, 64, 1, 11, 11])
+    )
+    hint_wasm.write_bytes(hint_bytes)
+    hr = run([cli, "hints", str(hint_wasm)])
+    assert "function=0 offset=3 Likely" in hr.stdout, hr.stdout
+
+    # Differential check against previous Rust wtime-cli oracle when supplied
+    if rust_oracle and Path(rust_oracle).is_file():
+        for argv in [
+            ["check", str(add_wasm)],
+            ["exports", str(add_wasm)],
+            ["run", str(add_wasm), "run"],
+            ["run", str(add2_wasm), "add", "i32:20", "i32:22"],
+            ["check", mem64],
+            ["exports", mem64],
+            ["run", mem64, "memory_roundtrip"],
+            ["run", mem64, "table_size"],
+            ["hints", str(hint_wasm)],
+            ["--profile", "mvp", "check", mem64],
+            ["--fuel", "1", "run", mem64, "memory_roundtrip"],
+            ["run", str(trap_wasm), "run"],
+            ["run", str(import_wasm), "run"],
+            ["check", str(bad_wasm)],
+        ]:
+            rg = run([cli, *argv], expect=None)
+            rr = run([rust_oracle, *argv], expect=None)
+            assert rg.returncode == rr.returncode, (
+                f"oracle exit mismatch for {argv}: goose={rg.returncode} rust={rr.returncode}"
+            )
+            if rg.returncode == 0:
+                assert rg.stdout == rr.stdout, (
+                    f"oracle stdout mismatch for {argv}: goose={rg.stdout!r} rust={rr.stdout!r}"
+                )
+        print("  [PASS] wtime-cli differential checks vs previous Rust oracle")
+
+    print("  [PASS] wtime-cli")
+
+
+def test_wtime_conformance(build_dir: Path) -> None:
+    conf = str(build_dir / "wtime-conformance")
+    r = run(
+        [
+            conf,
+            "run",
+            str(ROOT / "tests/fixtures/conformance/scalar.wast"),
+            str(ROOT / "tests/fixtures/conformance/core_suite.wast"),
+        ]
+    )
+    assert "failed=0" in r.stdout, r.stdout
+    print(f"  [PASS] wtime-conformance ({r.stdout.strip().splitlines()[-1]})")
+
+
+def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
+    aot = str(build_dir / "wtime-aot")
+    conf = str(build_dir / "wtime-conformance")
+
+    # 1. Compile memory64-table64.wasm to native static Linux x86-64 ELF and execute it natively!
+    mem64_elf = tmp / "mem64_native"
+    run([aot, str(ROOT / "examples/memory64-table64.wasm"), "--backend", "x64", "-o", str(mem64_elf)])
+    mem64_elf.chmod(mem64_elf.stat().st_mode | stat.S_IXUSR)
+    run([str(mem64_elf)], expect=42)
+
+    # 2. Compile a looping Fibonacci Wasm module -> native x86-64 ELF and execute it natively!
+    fib_wat = tmp / "fib.wat"
+    fib_wat.write_text(
+        """(module
+  (func $fib (param $n i32) (result i32)
+    (local $a i32) (local $b i32) (local $tmp i32)
+    (local.set $a (i32.const 0))
+    (local.set $b (i32.const 1))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.eqz (local.get $n)))
+        (local.set $tmp (i32.add (local.get $a) (local.get $b)))
+        (local.set $a (local.get $b))
+        (local.set $b (local.get $tmp))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $lp)))
+    (local.get $a))
+  (func (export "_start") (result i32)
+    (call $fib (i32.const 10))))
+""",
+        encoding="utf-8",
+    )
+    fib_wasm = tmp / "fib.wasm"
+    fib_elf = tmp / "fib_native"
+    run([conf, "encode", str(fib_wat), "-o", str(fib_wasm)])
+    run([aot, str(fib_wasm), "--backend", "x64", "-o", str(fib_elf)])
+    fib_elf.chmod(fib_elf.stat().st_mode | stat.S_IXUSR)
+    run([str(fib_elf)], expect=55)
+
+    # 3. Compile a WASI fd_write hello-world module -> native x86-64 ELF and execute it natively!
+    wasi_wat = tmp / "wasi_hello.wat"
+    wasi_wat.write_text(
+        """(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "hello from goose wtime-aot!\\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 16))
+    (i32.store (i32.const 4) (i32.const 28))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $proc_exit (i32.const 0))))
+""",
+        encoding="utf-8",
+    )
+    wasi_wasm = tmp / "wasi_hello.wasm"
+    wasi_elf = tmp / "wasi_hello_native"
+    run([conf, "encode", str(wasi_wat), "-o", str(wasi_wasm)])
+    run([aot, str(wasi_wasm), "--backend", "x64", "-o", str(wasi_elf)])
+    wasi_elf.chmod(wasi_elf.stat().st_mode | stat.S_IXUSR)
+    r_hello = run([str(wasi_elf)], expect=0)
+    assert r_hello.stdout == "hello from goose wtime-aot!\n", repr(r_hello.stdout)
+
+    # 4. Compile --backend x64 --cdylib (.so) and dlopen it in-process with ctypes!
+    # Also verifies persistent globals, linear memory, and active data segments across calls.
+    add_so_wat = tmp / "add_so.wat"
+    add_so_wat.write_text(
+        """(module
+  (memory 1)
+  (data (i32.const 0) "Hi")
+  (global $acc (mut i32) (i32.const 10))
+  (func (export "add") (param i32 i32) (result i32)
+    local.get 0 local.get 1 i32.add)
+  (func (export "bump") (param i32) (result i32)
+    global.get $acc local.get 0 i32.add
+    global.set $acc
+    i32.const 8 global.get $acc i32.store
+    i32.const 8 i32.load)
+  (func (export "read_hi") (result i32)
+    i32.const 0 i32.load16_u))
+""",
+        encoding="utf-8",
+    )
+    add_wasm = tmp / "add_so.wasm"
+    add_so = tmp / "libadd_aot.so"
+    run([conf, "encode", str(add_so_wat), "-o", str(add_wasm)])
+    run([aot, str(add_wasm), "--backend", "x64", "--cdylib", "-o", str(add_so)])
+    lib = ctypes.CDLL(str(add_so))
+    lib.wtime_aot_abi_version.restype = ctypes.c_uint32
+    assert lib.wtime_aot_abi_version() == 8
+    lib.add.argtypes = [ctypes.c_int32, ctypes.c_int32]
+    lib.add.restype = ctypes.c_int32
+    assert lib.add(20, 22) == 42
+    lib.bump.argtypes = [ctypes.c_int32]
+    lib.bump.restype = ctypes.c_int32
+    assert lib.bump(5) == 15
+    assert lib.bump(27) == 42
+    lib.read_hi.restype = ctypes.c_int32
+    assert lib.read_hi() == (ord("H") | (ord("i") << 8))
+
+    # 5. Cache build (`wtime-aot build --cache`)
+    cache_dir = tmp / "aot-cache"
+    r1 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
+    r2 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
+    assert r1.stdout.strip() == r2.stdout.strip()
+    assert Path(r1.stdout.strip()).is_file()
+
+    # 6. --backend aarch64 ELF64 header check (EM_AARCH64 = 183)
+    a64_elf = tmp / "fib_a64"
+    a64_so = tmp / "libadd_a64.so"
+    run([aot, str(fib_wasm), "--backend", "aarch64", "-o", str(a64_elf)])
+    run([aot, str(add_wasm), "--backend", "aarch64", "--cdylib", "-o", str(a64_so)])
+    hdr_e = a64_elf.read_bytes()[:20]
+    assert hdr_e[:4] == b"\x7fELF" and hdr_e[18] == 183 and hdr_e[16] == 2
+    hdr_s = a64_so.read_bytes()[:20]
+    assert hdr_s[:4] == b"\x7fELF" and hdr_s[18] == 183 and hdr_s[16] == 3
+
+    # 7. --backend c and --backend rust codegen
+    c_out = tmp / "add_aot.c"
+    rs_out = tmp / "add_aot.rs"
+    run([aot, str(add_wasm), "--backend", "c", "-o", str(c_out)])
+    run([aot, str(add_wasm), "--backend", "rust", "-o", str(rs_out)])
+    assert "wtime_aot_abi_version" in c_out.read_text(encoding="utf-8")
+    assert "#![forbid(unsafe_code)]" in rs_out.read_text(encoding="utf-8")
+
+    print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")
+
+
+def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
+    wasi = str(build_dir / "wtime-wasi")
+    wrun = str(build_dir / "wtime-run")
+    conf = str(build_dir / "wtime-conformance")
+
+    wasi_wat = tmp / "wasi_interp.wat"
+    wasi_wat.write_text(
+        """(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "wasi-ok\\n")
+  (func (export "_start")
+    (drop (call $args_sizes_get (i32.const 64) (i32.const 68)))
+    (i32.store (i32.const 0) (i32.const 32))
+    (i32.store (i32.const 4) (i32.const 8))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $proc_exit (i32.load (i32.const 64)))))
+""",
+        encoding="utf-8",
+    )
+    wasi_wasm = tmp / "wasi_interp.wasm"
+    run([conf, "encode", str(wasi_wat), "-o", str(wasi_wasm)])
+    r = run([wasi, str(wasi_wasm), "--", "arg1", "arg2"], expect=3)
+    assert r.stdout == "wasi-ok\n", repr(r.stdout)
+
+    # wtime-run on WIT, core module, and synthetic Component Model binary
+    wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
+    assert "valid wit" in run([wrun, "check", wit_path]).stdout
+    insp = run([wrun, "inspect", wit_path]).stdout
+    assert "interfaces=1" in insp and "worlds=1" in insp, insp
+
+    # Component Model binary: magic + layer 0x0d 0x00 0x01 0x00 + section 1 (embedded core module)
+    core_bytes = wasi_wasm.read_bytes()
+    def uleb(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                b |= 0x80
+            out.append(b)
+            if not n:
+                break
+        return bytes(out)
+
+    comp_wasm = tmp / "sample.component.wasm"
+    comp_wasm.write_bytes(b"\x00asm\x0d\x00\x01\x00\x01" + uleb(len(core_bytes)) + core_bytes)
+    assert "valid component" in run([wrun, "check", str(comp_wasm)]).stdout
+    assert "core_modules=1" in run([wrun, "inspect", str(comp_wasm)]).stdout
+
+    print("  [PASS] wtime-wasi & wtime-run (WASI P1 + WIT + Component Model)")
+
+
+def test_wtime_goose(build_dir: Path, tmp: Path, goosew: str) -> None:
+    wgoose = str(build_dir / "wtime-goose")
+    hello_wasm = tmp / "hello_guest.wasm"
+    timing_json = tmp / "timing.json"
+    run([goosew, str(ROOT / "examples/hello.goose"), "--target", "wasm-direct", "-O2", "-o", str(hello_wasm)])
+    r = run([wgoose, "--timing-json", str(timing_json), str(hello_wasm)])
+    assert "hello from goose inside wtime-goose!" in r.stdout, repr(r.stdout)
+    tj = json.loads(timing_json.read_text(encoding="utf-8"))
+    assert "compile_instantiate_ns" in tj and "start_function_ns" in tj
+    print("  [PASS] wtime-goose (Goose->Wasm running inside Goose wtime interpreter)")
+
+
+def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> None:
+    bindgen = str(build_dir / "wtime-bindgen")
+    wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
+    g_out = tmp / "calc_bindings.goose"
+    r_out = tmp / "calc_bindings.rs"
+    run([bindgen, wit_path, "--lang", "goose", "-o", str(g_out)])
+    run([bindgen, wit_path, "--lang", "rust", "-o", str(r_out)])
+    run([goosew, "--check", "--library", str(g_out)])
+    assert "pub trait Host" in r_out.read_text(encoding="utf-8")
+
+    # C-API artifact verification (cdylib dlopen ABI 8 + wtime_abi_version)
+    c_api_so = build_dir / "libwtime_c_api.so"
+    assert c_api_so.is_file()
+    assert (ROOT / "include/wtime.h").is_file()
+    clib = ctypes.CDLL(str(c_api_so))
+    clib.wtime_aot_abi_version.restype = ctypes.c_uint32
+    clib.wtime_abi_version.restype = ctypes.c_int32
+    assert clib.wtime_aot_abi_version() == 8
+    assert clib.wtime_abi_version() == 1
+    print("  [PASS] wtime-bindgen & wtime-c-api (dlopen ABI 8 + wtime_abi_version=1)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--goosew", help="Path to goosew compiler")
+    parser.add_argument("--wtime-aot", help="Path to previous wtime-aot compiler")
+    parser.add_argument("--rust-oracle", help="Optional previous Rust wtime-cli binary for differential checks")
+    parser.add_argument("--out-dir", default="build", help="Build directory")
+    parser.add_argument("--skip-build", action="store_true", help="Skip running scripts/build.py")
+    args = parser.parse_args()
+
+    build_dir = ROOT / args.out_dir
+    if not args.skip_build:
+        cmd = [sys.executable, "-B", str(ROOT / "scripts/build.py"), "--out-dir", args.out_dir]
+        if args.goosew:
+            cmd.extend(["--goosew", args.goosew])
+        if args.wtime_aot:
+            cmd.extend(["--wtime-aot", args.wtime_aot])
+        run(cmd)
+
+    # Resolve goosew for wtime-goose / bindgen checks
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build as build_mod
+    goosew = build_mod.find_goosew(args.goosew)
+
+    with tempfile.TemporaryDirectory(prefix="wtime-goose-test-") as td:
+        tmp = Path(td)
+        test_wtime_cli(build_dir, tmp, args.rust_oracle)
+        test_wtime_conformance(build_dir)
+        test_wtime_aot(build_dir, tmp)
+        test_wtime_wasi_and_run(build_dir, tmp)
+        test_wtime_goose(build_dir, tmp, goosew)
+        test_wtime_bindgen_and_c_api(build_dir, tmp, goosew)
+
+    print("ALL GOOSE WTIME TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,301 @@
+namespace wdec;
+
+import std;
+import types.types;
+
+// Immediate kind tags for Instruction
+let IMM_NONE: u8 = 0;
+let IMM_INDEX: u8 = 1;
+let IMM_PAIR: u8 = 2;
+let IMM_BLOCK: u8 = 3;
+let IMM_BLOCK_TYPE: u8 = 4;
+let IMM_BR_TABLE: u8 = 5;
+let IMM_MEMARG: u8 = 6;
+let IMM_MEMLANE: u8 = 7;
+let IMM_I32: u8 = 8;
+let IMM_I64: u8 = 9;
+let IMM_F32: u8 = 10;
+let IMM_F64: u8 = 11;
+let IMM_TYPES: u8 = 12;
+let IMM_HEAP: u8 = 13;
+let IMM_BYTES16: u8 = 14;
+let IMM_CAST: u8 = 15;
+let IMM_TRY_TABLE: u8 = 16;
+let IMM_RESUME: u8 = 17;
+
+struct Instruction {
+    opcode: u16 = 0,
+    imm_kind: u8 = 0,
+    aux: u8 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    u64_val: u64 = 0,
+    u64_val2: u64 = 0,
+    pool_start: i64 = 0,
+    pool_len: i64 = 0,
+    heap1: wtype::HeapType = wtype::HeapType {},
+    heap2: wtype::HeapType = wtype::HeapType {},
+    vt: wtype::ValType = wtype::ValType {},
+}
+
+struct CatchRec {
+    kind: u8 = 0,      // 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
+    has_tag: bool = false,
+    tag: u32 = 0,
+    label: u32 = 0,
+}
+
+struct ResumeHandlerRec {
+    tag: u32 = 0,
+    is_switch: bool = false,
+    label: u32 = 0,
+}
+
+struct CustomSectionRec {
+    name: wtype::Span = wtype::Span {},
+    data: wtype::Span = wtype::Span {},
+}
+
+enum ImportKindTag {
+    Func,
+    ExactFunc,
+    Table,
+    Memory,
+    Global,
+    Tag,
+}
+
+struct ImportRec {
+    module_span: wtype::Span = wtype::Span {},
+    name_span: wtype::Span = wtype::Span {},
+    kind: ImportKindTag = ImportKindTag.Func,
+    type_idx: u32 = 0,
+    table_type: wtype::TableType = wtype::TableType {},
+    mem_type: wtype::MemoryType = wtype::MemoryType {},
+    global_type: wtype::GlobalType = wtype::GlobalType {},
+    tag_type: wtype::TagType = wtype::TagType {},
+}
+
+struct ExportRec {
+    name: wtype::Span = wtype::Span {},
+    kind: wtype::ExternalKind = wtype::ExternalKind.Func,
+    index: u32 = 0,
+}
+
+struct ExprSpan {
+    start: i64 = 0,
+    len: i64 = 0,
+}
+
+struct TableDefRec {
+    ty: wtype::TableType = wtype::TableType {},
+    has_init: bool = false,
+    init: ExprSpan = ExprSpan {},
+}
+
+struct GlobalDefRec {
+    ty: wtype::GlobalType = wtype::GlobalType {},
+    init: ExprSpan = ExprSpan {},
+}
+
+enum SegmentModeKind {
+    Passive,
+    Active,
+    Declarative,
+}
+
+struct DataRec {
+    mode: SegmentModeKind = SegmentModeKind.Passive,
+    mem_idx: u32 = 0,
+    offset_expr: ExprSpan = ExprSpan {},
+    bytes: wtype::Span = wtype::Span {},
+}
+
+struct ElementRec {
+    mode: SegmentModeKind = SegmentModeKind.Passive,
+    table_idx: u32 = 0,
+    offset_expr: ExprSpan = ExprSpan {},
+    ref_type: wtype::RefType = wtype::RefType {},
+    // items stored in m.elem_exprs[items_start..items_start + items_len]
+    items_start: i64 = 0,
+    items_len: i64 = 0,
+}
+
+struct FunctionBodyRec {
+    locals_start: i64 = 0,
+    locals_len: i64 = 0,
+    insns_start: i64 = 0,
+    insns_len: i64 = 0,
+    body_span: wtype::Span = wtype::Span {},
+}
+
+struct BranchHintRec {
+    function: u32 = 0,
+    instruction_offset: u32 = 0,
+    absolute_offset: i64 = 0,
+    likely: bool = false,
+}
+
+root struct BranchHints {
+    hints: BranchHintRec[>..] = [],
+    ignored_sections: i64 = 0,
+    diag_starts: i64[>..] = [],
+    diag_ends: i64[>..] = [],
+    diag_bytes: u8[>..] = [],
+}
+
+root struct Module {
+    bytes: u8[>..] = [],
+    customs: CustomSectionRec[>..] = [],
+    subtypes: wtype::SubTypeRec[>..] = [],
+    type_groups: wtype::TypeGroupRec[>..] = [],
+    val_types: wtype::ValType[>..] = [],
+    fields: wtype::FieldType[>..] = [],
+    imports: ImportRec[>..] = [],
+    functions: u32[>..] = [],
+    tables: TableDefRec[>..] = [],
+    memories: wtype::MemoryType[>..] = [],
+    globals: GlobalDefRec[>..] = [],
+    exports: ExportRec[>..] = [],
+    has_start: bool = false,
+    start_func: u32 = 0,
+    elements: ElementRec[>..] = [],
+    elem_exprs: ExprSpan[>..] = [],
+    data: DataRec[>..] = [],
+    bodies: FunctionBodyRec[>..] = [],
+    tags: wtype::TagType[>..] = [],
+    has_data_count: bool = false,
+    data_count: u32 = 0,
+    saw_data_count_op: bool = false,
+
+    // Flat instruction & auxiliary pools
+    insns: Instruction[>..] = [],
+    insn_offsets: u32[>..] = [],
+    u32_pool: u32[>..] = [],
+    catches: CatchRec[>..] = [],
+    resume_handlers: ResumeHandlerRec[>..] = [],
+    local_types: wtype::ValType[>..] = [],
+
+    // Precomputed import counts
+    imported_funcs: u32 = 0,
+    imported_tables: u32 = 0,
+    imported_memories: u32 = 0,
+    imported_globals: u32 = 0,
+    imported_tags: u32 = 0,
+}
+
+fn mod_slice(m: const Module&, sp: wtype::Span) -> const u8[:] {
+    m.bytes[sp.start..sp.end]
+}
+
+fn mod_func_type_idx(m: const Module&, func_idx: u32) -> u32, bool {
+    if func_idx < m.imported_funcs {
+        var seen: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == ImportKindTag.Func || imp.kind == ImportKindTag.ExactFunc {
+                if seen == func_idx {
+                    return imp.type_idx, true;
+                }
+                seen += 1;
+            }
+        }
+        return 0, false;
+    }
+    let local: i64 = func_idx - m.imported_funcs;
+    if local < 0 || local >= m.functions.len {
+        return 0, false;
+    }
+    return m.functions[local], true;
+}
+
+fn mod_table_type(m: const Module&, table_idx: u32) -> wtype::TableType, bool {
+    if table_idx < m.imported_tables {
+        var seen: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == ImportKindTag.Table {
+                if seen == table_idx { return imp.table_type, true; }
+                seen += 1;
+            }
+        }
+        return wtype::TableType {}, false;
+    }
+    let local: i64 = table_idx - m.imported_tables;
+    if local < 0 || local >= m.tables.len {
+        return wtype::TableType {}, false;
+    }
+    return m.tables[local].ty, true;
+}
+
+fn mod_memory_type(m: const Module&, mem_idx: u32) -> wtype::MemoryType, bool {
+    if mem_idx < m.imported_memories {
+        var seen: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == ImportKindTag.Memory {
+                if seen == mem_idx { return imp.mem_type, true; }
+                seen += 1;
+            }
+        }
+        return wtype::MemoryType {}, false;
+    }
+    let local: i64 = mem_idx - m.imported_memories;
+    if local < 0 || local >= m.memories.len {
+        return wtype::MemoryType {}, false;
+    }
+    return m.memories[local], true;
+}
+
+fn mod_global_type(m: const Module&, glob_idx: u32) -> wtype::GlobalType, bool {
+    if glob_idx < m.imported_globals {
+        var seen: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == ImportKindTag.Global {
+                if seen == glob_idx { return imp.global_type, true; }
+                seen += 1;
+            }
+        }
+        return wtype::GlobalType {}, false;
+    }
+    let local: i64 = glob_idx - m.imported_globals;
+    if local < 0 || local >= m.globals.len {
+        return wtype::GlobalType {}, false;
+    }
+    return m.globals[local].ty, true;
+}
+
+fn mod_tag_type(m: const Module&, tag_idx: u32) -> wtype::TagType, bool {
+    if tag_idx < m.imported_tags {
+        var seen: u32 = 0;
+        for imp in m.imports {
+            if imp.kind == ImportKindTag.Tag {
+                if seen == tag_idx { return imp.tag_type, true; }
+                seen += 1;
+            }
+        }
+        return wtype::TagType {}, false;
+    }
+    let local: i64 = tag_idx - m.imported_tags;
+    if local < 0 || local >= m.tags.len {
+        return wtype::TagType {}, false;
+    }
+    return m.tags[local], true;
+}
+
+fn mod_total_funcs(m: const Module&) -> u32 {
+    m.imported_funcs + (m.functions.len as u32)
+}
+
+fn mod_total_tables(m: const Module&) -> u32 {
+    m.imported_tables + (m.tables.len as u32)
+}
+
+fn mod_total_memories(m: const Module&) -> u32 {
+    m.imported_memories + (m.memories.len as u32)
+}
+
+fn mod_total_globals(m: const Module&) -> u32 {
+    m.imported_globals + (m.globals.len as u32)
+}
+
+fn mod_total_tags(m: const Module&) -> u32 {
+    m.imported_tags + (m.tags.len as u32)
+}

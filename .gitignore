@@ -1,4 +1,5 @@
-target/
-/.cache/
+/build/
 __pycache__/
 *.pyc
+*.wasm
+!examples/memory64-table64.wasm

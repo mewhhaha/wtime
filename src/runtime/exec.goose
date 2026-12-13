@@ -1,0 +1,2363 @@
+namespace wrt;
+
+import std;
+import math;
+import binary;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+import validate.subtype;
+import runtime.numeric;
+import runtime.v128;
+import runtime.store;
+
+// ---- Subtype / runtime type matching helpers over Engine ----
+
+fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {
+    eng.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
+}
+
+fn eng_is_supertype(eng: const Engine&, mod_id: i64, sub_idx: u32, sup_idx: u32) -> bool {
+    if sub_idx == sup_idx { return true; }
+    var cur = sub_idx;
+    var steps: i64 = 0;
+    while steps < 512 {
+        let st = eng_subtype(eng, mod_id, cur);
+        if !st.has_super { return false; }
+        if st.supertype == sup_idx { return true; }
+        if st.supertype >= cur { return false; }
+        cur = st.supertype;
+        steps += 1;
+    }
+    return false;
+}
+
+fn eng_func_sig_matches(eng: const Engine&, m1: i64, t1: u32, m2: i64, t2: u32) -> bool {
+    let s1 = eng_subtype(eng, m1, t1);
+    let s2 = eng_subtype(eng, m2, t2);
+    if s1.comp_kind != wtype::CompositeKind.Func || s2.comp_kind != wtype::CompositeKind.Func {
+        return false;
+    }
+    if s1.len1 != s2.len1 || s1.len2 != s2.len2 { return false; }
+    for i in 0..s1.len1 {
+        if eng.val_types[s1.start1 + i].kind != eng.val_types[s2.start1 + i].kind { return false; }
+    }
+    for i in 0..s1.len2 {
+        if eng.val_types[s1.start2 + i].kind != eng.val_types[s2.start2 + i].kind { return false; }
+    }
+    return true;
+}
+
+fn ref_matches_heap_runtime(
+    eng: const Engine&,
+    s: const Store&,
+    mod_id: i64,
+    rv: wtype::RefVal,
+    nullable: bool,
+    target: wtype::HeapType,
+) -> bool {
+    if rv.kind == wtype::RefKind.Null {
+        return nullable;
+    }
+    match target.kind {
+        Any => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array || rv.kind == wtype::RefKind.Extern,
+        Eq => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array,
+        I31 => rv.kind == wtype::RefKind.I31,
+        Struct => rv.kind == wtype::RefKind.Struct,
+        Array => rv.kind == wtype::RefKind.Array,
+        Func => rv.kind == wtype::RefKind.Func,
+        Extern => rv.kind == wtype::RefKind.Extern,
+        Exn => rv.kind == wtype::RefKind.Exn,
+        Cont => rv.kind == wtype::RefKind.Cont,
+        None => false,
+        NoFunc => false,
+        NoExtern => false,
+        NoExn => false,
+        NoCont => false,
+        Defined => {
+            if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
+                let obj = s.gc_objs[rv.idx];
+                if obj.mod_id == mod_id {
+                    return eng_is_supertype(eng, mod_id, obj.type_idx, target.idx);
+                }
+                return obj.type_idx == target.idx;
+            }
+            if rv.kind == wtype::RefKind.Func {
+                let fi = s.funcs[rv.idx];
+                if fi.is_host { return true; }
+                if fi.mod_id == mod_id {
+                    return eng_is_supertype(eng, mod_id, fi.type_idx, target.idx)
+                        || eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, target.idx);
+                }
+                return eng_func_sig_matches(eng, fi.mod_id, fi.type_idx, mod_id, target.idx);
+            }
+            if rv.kind == wtype::RefKind.Cont {
+                let ct = s.conts[rv.idx];
+                if ct.mod_id == mod_id { return eng_is_supertype(eng, mod_id, ct.type_idx, target.idx); }
+                return ct.type_idx == target.idx;
+            }
+            return false;
+        },
+        ExactDefined => {
+            if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
+                let obj = s.gc_objs[rv.idx];
+                return obj.mod_id == mod_id && obj.type_idx == target.idx;
+            }
+            if rv.kind == wtype::RefKind.Func {
+                let fi = s.funcs[rv.idx];
+                return !fi.is_host && fi.mod_id == mod_id && fi.type_idx == target.idx;
+            }
+            return false;
+        },
+    }
+}
+
+fn gc_alloc_struct(
+    eng: const Engine&,
+    s: Store&,
+    mod_id: i64,
+    type_idx: u32,
+    fields: const wtype::Value[:],
+    has_desc: bool,
+    desc_ref: wtype::RefVal,
+) -> wtype::RefVal, wtype::Error {
+    if s.gc_objs.len >= s.limits.max_store_objects {
+        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC object limit exceeded");
+    }
+    let start = s.gc_vals.len;
+    for f in fields { s.gc_vals.push(f); }
+    let idx = s.gc_objs.len as u32;
+    s.gc_objs.push(GcObjRec {
+        is_array: false,
+        mod_id: mod_id,
+        type_idx: type_idx,
+        fields_start: start,
+        fields_len: fields.len,
+        has_desc: has_desc,
+        desc_ref: desc_ref,
+        gen: 1,
+        alive: true,
+    });
+    return wtype::RefVal {
+        kind: wtype::RefKind.Struct,
+        heap: wtype::heap_defined(type_idx),
+        idx: idx,
+        gen: 1,
+    }, wtype::err_ok();
+}
+
+fn gc_alloc_array(
+    s: Store&,
+    mod_id: i64,
+    type_idx: u32,
+    elems: const wtype::Value[:],
+) -> wtype::RefVal, wtype::Error {
+    if s.gc_objs.len >= s.limits.max_store_objects {
+        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC object limit exceeded");
+    }
+    let start = s.gc_vals.len;
+    for e in elems { s.gc_vals.push(e); }
+    let idx = s.gc_objs.len as u32;
+    s.gc_objs.push(GcObjRec {
+        is_array: true,
+        mod_id: mod_id,
+        type_idx: type_idx,
+        fields_start: start,
+        fields_len: elems.len,
+        has_desc: false,
+        desc_ref: wtype::RefVal {},
+        gen: 1,
+        alive: true,
+    });
+    return wtype::RefVal {
+        kind: wtype::RefKind.Array,
+        heap: wtype::heap_defined(type_idx),
+        idx: idx,
+        gen: 1,
+    }, wtype::err_ok();
+}
+
+// ---- Constant expression evaluator ----
+
+fn eval_const_expr(
+    eng: const Engine&,
+    s: Store&,
+    mod_id: i64,
+    inst_id: i64,
+    expr: wdec::ExprSpan,
+) -> wtype::Value, wtype::Error {
+    var estack: wtype::Value[>..<] = [];
+    for ip in expr.start..expr.start + expr.len {
+        let ins = eng.insns[ip];
+        let op = ins.opcode;
+        if op == 0x0B { break; }
+        else if op == 0x41 { estack.push(wtype::val_u32(ins.a)); }
+        else if op == 0x42 { estack.push(wtype::val_u64(ins.u64_val)); }
+        else if op == 0x43 { estack.push(wtype::val_f32_bits(ins.a)); }
+        else if op == 0x44 { estack.push(wtype::val_f64_bits(ins.u64_val)); }
+        else if op == 0xFD0C { estack.push(wtype::val_v128(ins.u64_val, ins.u64_val2)); }
+        else if op == 0x23 {
+            let gaddr = store_inst_global(s, inst_id, ins.a);
+            estack.push(s.globals[gaddr].val);
+        } else if op == 0xD0 {
+            estack.push(wtype::val_ref(wtype::ref_null(ins.heap1)));
+        } else if op == 0xD2 {
+            let faddr = store_inst_func(s, inst_id, ins.a);
+            estack.push(wtype::val_ref(wtype::ref_func(faddr)));
+        } else if op == 0x6A {
+            let b = wtype::val_as_u32(estack.pop());
+            let a = wtype::val_as_u32(estack.pop());
+            estack.push(wtype::val_u32(a + b));
+        } else if op == 0x6B {
+            let b = wtype::val_as_u32(estack.pop());
+            let a = wtype::val_as_u32(estack.pop());
+            estack.push(wtype::val_u32(a - b));
+        } else if op == 0x6C {
+            let b = wtype::val_as_u32(estack.pop());
+            let a = wtype::val_as_u32(estack.pop());
+            estack.push(wtype::val_u32(a * b));
+        } else if op == 0x7C {
+            let b = wtype::val_as_u64(estack.pop());
+            let a = wtype::val_as_u64(estack.pop());
+            estack.push(wtype::val_u64(a + b));
+        } else if op == 0x7D {
+            let b = wtype::val_as_u64(estack.pop());
+            let a = wtype::val_as_u64(estack.pop());
+            estack.push(wtype::val_u64(a - b));
+        } else if op == 0x7E {
+            let b = wtype::val_as_u64(estack.pop());
+            let a = wtype::val_as_u64(estack.pop());
+            estack.push(wtype::val_u64(a * b));
+        } else if op == 0xFB1C {
+            let v = wtype::val_as_u32(estack.pop());
+            estack.push(wtype::val_ref(wtype::ref_i31(v)));
+        } else if op == 0xFB00 || op == 0xFB01 || op == 0xFB20 || op == 0xFB21 {
+            let sr = eng_subtype(eng, mod_id, ins.a);
+            var has_desc = false;
+            var desc_ref = wtype::RefVal {};
+            if op == 0xFB20 || op == 0xFB21 {
+                desc_ref = estack.pop().ref_val;
+                if desc_ref.kind == wtype::RefKind.Null {
+                    return wtype::Value {}, wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                }
+                has_desc = true;
+            }
+            var fvals: wtype::Value[>..] = [];
+            if op == 0xFB00 || op == 0xFB20 {
+                fvals.resize(sr.len1, wtype::Value {});
+                var fi = sr.len1 - 1;
+                while fi >= 0 {
+                    fvals[fi] = estack.pop();
+                    fi -= 1;
+                }
+            } else {
+                for fi in 0..sr.len1 {
+                    let ft = eng.fields[sr.start1 + fi];
+                    fvals.push(wtype::val_default(wtype::storage_unpacked(ft.storage)));
+                }
+            }
+            let rv, egc = gc_alloc_struct(eng, s, mod_id, ins.a, fvals, has_desc, desc_ref);
+            if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
+            estack.push(wtype::val_ref(rv));
+        } else if op == 0xFB06 || op == 0xFB07 || op == 0xFB08 {
+            let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+            var evals: wtype::Value[>..] = [];
+            if op == 0xFB06 {
+                let n = wtype::val_as_u32(estack.pop()) as i64;
+                let init = estack.pop();
+                for _ in 0..n { evals.push(init); }
+            } else if op == 0xFB07 {
+                let n = wtype::val_as_u32(estack.pop()) as i64;
+                let init = wtype::val_default(wtype::storage_unpacked(ft.storage));
+                for _ in 0..n { evals.push(init); }
+            } else {
+                let n: i64 = ins.b;
+                evals.resize(n, wtype::Value {});
+                var ei = n - 1;
+                while ei >= 0 {
+                    evals[ei] = estack.pop();
+                    ei -= 1;
+                }
+            }
+            let rv, egc = gc_alloc_array(s, mod_id, ins.a, evals);
+            if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
+            estack.push(wtype::val_ref(rv));
+        } else if op == 0xFB1A || op == 0xFB1B {
+            // any.convert_extern / extern.convert_any (identity on RefVal, preserve nullability)
+            let v = estack.pop();
+            estack.push(v);
+        }
+    }
+    if estack.len == 0 {
+        return wtype::Value {}, wtype::err_new(wtype::ErrorKind.Validation, "empty constant expression");
+    }
+    return estack[estack.len - 1], wtype::err_ok();
+}
+
+// ---- Helper: block signature arities at runtime ----
+
+fn block_param_result_counts(eng: const Engine&, mod_id: i64, ins: wdec::Instruction) -> i64, i64 {
+    if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
+        return 0, 1;
+    }
+    if ins.imm_kind == wdec::IMM_TRY_TABLE {
+        if ins.aux == 1 { return 0, 1; }
+    }
+    let bt = ins.u64_val as! i64;
+    if bt == -64 { return 0, 0; }
+    if bt < 0 { return 0, 1; }
+    let st = eng_subtype(eng, mod_id, bt as u32);
+    return st.len1, st.len2;
+}
+
+// ---- Helper: prepare & push a call frame ----
+
+fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -> wtype::Error {
+    if s.frames.len >= s.limits.max_call_depth {
+        return wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted");
+    }
+    let fi = s.funcs[faddr];
+    let st = eng_subtype(eng, fi.mod_id, fi.type_idx);
+    let me = eng.modules[fi.mod_id];
+    let body = eng.bodies[me.bodies_start + fi.local_idx];
+
+    let locs_base = s.locals.len;
+    let total_locs = st.len1 + body.locals_len;
+    if locs_base + total_locs > s.limits.max_total_locals {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active local slots exceed limit");
+    }
+    // Move params from stack[arg_start..arg_start+len1] into locals
+    for i in 0..st.len1 {
+        s.locals.push(s.stack[arg_start + i]);
+    }
+    s.stack.resize(arg_start, wtype::Value {});
+    // Default-initialize declared locals
+    for i in 0..body.locals_len {
+        let lt = eng.local_types[body.locals_start + i];
+        s.locals.push(wtype::val_default(lt));
+    }
+
+    let lbl_base = s.labels.len;
+    let end_ip = body.insns_start + body.insns_len - 1;
+    s.labels.push(LabelFrame {
+        opcode: 0x00,
+        stack_height: arg_start,
+        arity: st.len2,
+        target_ip: end_ip,
+        try_ins_ip: -1,
+    });
+    s.frames.push(CallFrame {
+        func_addr: faddr,
+        mod_id: fi.mod_id,
+        inst_id: fi.inst_id,
+        ip: body.insns_start,
+        end_ip: end_ip,
+        locals_base: locs_base,
+        locals_count: total_locs,
+        stack_base: arg_start,
+        labels_base: lbl_base,
+        arity: st.len2,
+        ..
+    });
+    return wtype::err_ok();
+}
+
+// ---- Helper: pop active frame on return ----
+
+fn pop_active_frame(s: Store&) {
+    let f = s.frames.pop();
+    let res_start = s.stack.len - f.arity;
+    for i in 0..f.arity {
+        s.stack[f.stack_base + i] = s.stack[res_start + i];
+    }
+    s.stack.resize(f.stack_base + f.arity, wtype::Value {});
+    s.locals.resize(f.locals_base, wtype::Value {});
+    s.labels.resize(f.labels_base, LabelFrame {});
+}
+
+// ---- Helper: branch to relative label depth ----
+
+fn do_branch(s: Store&, frame_idx: i64, depth: i64) {
+    let f = s.frames[frame_idx];
+    let target_lbl_idx = s.labels.len - 1 - depth;
+    let lbl = s.labels[target_lbl_idx];
+    let arity = lbl.arity;
+    let vals_start = s.stack.len - arity;
+    // Move branch values down to lbl.stack_height
+    for i in 0..arity {
+        s.stack[lbl.stack_height + i] = s.stack[vals_start + i];
+    }
+    s.stack.resize(lbl.stack_height + arity, wtype::Value {});
+    if lbl.opcode == 0x03 {
+        // Loop: keep loop label, jump to loop body start (target_ip + 1)
+        s.labels.resize(target_lbl_idx + 1, LabelFrame {});
+        s.frames[frame_idx].ip = lbl.target_ip + 1;
+    } else if target_lbl_idx == f.labels_base {
+        // Branching out of function root label == return
+        pop_active_frame(s);
+    } else {
+        // Block / If / TryTable: pop label, jump past matching end
+        s.labels.resize(target_lbl_idx, LabelFrame {});
+        s.frames[frame_idx].ip = lbl.target_ip + 1;
+    }
+}
+
+// ---- Exception propagation ----
+
+fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
+    let exn = s.exns[exn_idx];
+    while s.frames.len > 0 {
+        let fi = s.frames.len - 1;
+        let f = s.frames[fi];
+        var li = s.labels.len - 1;
+        while li >= f.labels_base {
+            let lbl = s.labels[li];
+            if lbl.try_ins_ip >= 0 {
+                let tins = eng.insns[lbl.try_ins_ip];
+                for ci in tins.pool_start..tins.pool_start + tins.pool_len {
+                    let c = eng.catches[ci];
+                    var matched = false;
+                    if c.kind == 2 || c.kind == 3 {
+                        matched = true;
+                    } else if c.has_tag {
+                        let c_tag_addr = store_inst_tag(s, f.inst_id, c.tag);
+                        if c_tag_addr == exn.tag_addr { matched = true; }
+                    }
+                    if matched {
+                        // Target label is relative to the try_table's enclosing label!
+                        let enclosing_top = li - 1;
+                        let target_li = enclosing_top - (c.label as i64);
+                        let tlbl = s.labels[target_li];
+                        s.stack.resize(tlbl.stack_height, wtype::Value {});
+                        if c.kind == 0 || c.kind == 1 {
+                            for k in 0..exn.vals_len {
+                                s.stack.push(s.exn_vals[exn.vals_start + k]);
+                            }
+                        }
+                        if c.kind == 1 || c.kind == 3 {
+                            s.stack.push(wtype::val_ref(wtype::RefVal {
+                                kind: wtype::RefKind.Exn,
+                                heap: wtype::heap_abstract(wtype::HeapKind.Exn),
+                                idx: exn_idx,
+                                gen: 1,
+                            }));
+                        }
+                        if tlbl.opcode == 0x03 {
+                            s.labels.resize(target_li + 1, LabelFrame {});
+                            s.frames[fi].ip = tlbl.target_ip + 1;
+                        } else if target_li == f.labels_base {
+                            pop_active_frame(s);
+                        } else {
+                            s.labels.resize(target_li, LabelFrame {});
+                            s.frames[fi].ip = tlbl.target_ip + 1;
+                        }
+                        return true;
+                    }
+                }
+            }
+            li -= 1;
+        }
+        // No catch in this frame; pop frame and continue unwinding
+        s.stack.resize(f.stack_base, wtype::Value {});
+        s.locals.resize(f.locals_base, wtype::Value {});
+        s.labels.resize(f.labels_base, LabelFrame {});
+        let _ = s.frames.pop();
+    }
+    return false;
+}
+
+// ---- Main execution loop ----
+
+fn invoke_func_with_host<H>(
+    eng: const Engine&,
+    s: Store&,
+    func_addr: u32,
+    args: const wtype::Value[:],
+) -> RunOutcome {
+    let start_stack = s.stack.len;
+    let start_frames = s.frames.len;
+    let start_locals = s.locals.len;
+    let start_labels = s.labels.len;
+
+    let fi0 = s.funcs[func_addr];
+    // Validate argument count & types against signature
+    if fi0.is_host {
+        if args.len != fi0.host_params_len {
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. };
+        }
+        for i in 0..args.len {
+            if args[i].kind != s.host_val_types[fi0.host_params_start + i].kind {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
+            }
+        }
+    } else {
+        let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
+        if args.len != st0.len1 {
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
+        }
+        for i in 0..args.len {
+            if args[i].kind != eng.val_types[st0.start1 + i].kind {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
+            }
+        }
+    }
+    for a in args { s.stack.push(a); }
+
+    if fi0.is_host {
+        let he = H(fi0.host_kind, fi0.host_id);
+        if !wtype::err_is_ok(he) {
+            s.stack.resize(start_stack, wtype::Value {});
+            return RunOutcome { kind: OutcomeKind.Error, err: he, .. };
+        }
+        let rstart = s.last_results.len;
+        let rlen = s.stack.len - start_stack;
+        for i in 0..rlen { s.last_results.push(s.stack[start_stack + i]); }
+        s.stack.resize(start_stack, wtype::Value {});
+        return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
+    }
+
+    let epush = push_guest_frame(eng, s, func_addr, start_stack);
+    if !wtype::err_is_ok(epush) {
+        s.stack.resize(start_stack, wtype::Value {});
+        return RunOutcome { kind: OutcomeKind.Error, err: epush, .. };
+    }
+
+    while s.frames.len > start_frames {
+        if s.wasi_exited {
+            s.frames.resize(start_frames, CallFrame {});
+            s.locals.resize(start_locals, wtype::Value {});
+            s.labels.resize(start_labels, LabelFrame {});
+            s.stack.resize(start_stack, wtype::Value {});
+            return RunOutcome { kind: OutcomeKind.Returned, results_start: s.last_results.len, results_len: 0, .. };
+        }
+        if s.fuel_active {
+            if s.fuel_remaining == 0 {
+                s.frames.resize(start_frames, CallFrame {});
+                s.locals.resize(start_locals, wtype::Value {});
+                s.labels.resize(start_labels, LabelFrame {});
+                s.stack.resize(start_stack, wtype::Value {});
+                return RunOutcome {
+                    kind: OutcomeKind.Error,
+                    err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "all fuel consumed"),
+                    ..
+                };
+            }
+            s.fuel_remaining -= 1;
+        }
+        if s.stack.len > s.limits.max_stack_height {
+            s.frames.resize(start_frames, CallFrame {});
+            s.locals.resize(start_locals, wtype::Value {});
+            s.labels.resize(start_labels, LabelFrame {});
+            s.stack.resize(start_stack, wtype::Value {});
+            return RunOutcome {
+                kind: OutcomeKind.Error,
+                err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "operand stack limit exceeded"),
+                ..
+            };
+        }
+
+        let fi_idx = s.frames.len - 1;
+        let ip = s.frames[fi_idx].ip;
+        let mod_id = s.frames[fi_idx].mod_id;
+        let inst_id = s.frames[fi_idx].inst_id;
+        let locs_base = s.frames[fi_idx].locals_base;
+        let ins = eng.insns[ip];
+        let op = ins.opcode;
+        s.frames[fi_idx].ip = ip + 1;
+
+        var step_err = wtype::err_ok();
+
+        // ---- Control & locals (hot path first) ----
+        if op == 0x20 {
+            // local.get
+            s.stack.push(s.locals[locs_base + (ins.a as i64)]);
+        } else if op == 0x21 {
+            // local.set
+            s.locals[locs_base + (ins.a as i64)] = s.stack.pop();
+        } else if op == 0x22 {
+            // local.tee
+            let v = s.stack[s.stack.len - 1];
+            s.locals[locs_base + (ins.a as i64)] = v;
+        } else if op == 0x41 {
+            s.stack.push(wtype::val_u32(ins.a));
+        } else if op == 0x42 {
+            s.stack.push(wtype::val_u64(ins.u64_val));
+        } else if op == 0x43 {
+            s.stack.push(wtype::val_f32_bits(ins.a));
+        } else if op == 0x44 {
+            s.stack.push(wtype::val_f64_bits(ins.u64_val));
+        } else if op == 0x01 {
+            // nop
+        } else if op == 0x00 {
+            // unreachable
+            step_err = wtype::err_trap(wtype::TrapCode.Unreachable, "unreachable");
+        } else if op == 0x02 || op == 0x03 || op == 0x1F {
+            // block / loop / try_table
+            let pn, rn = block_param_result_counts(eng, mod_id, ins);
+            let h = s.stack.len - pn;
+            let end_ip = eng.ctrl_end[ip];
+            let arity = if op == 0x03 { pn } else { rn };
+            let target = if op == 0x03 { ip } else { end_ip };
+            s.labels.push(LabelFrame {
+                opcode: op,
+                stack_height: h,
+                arity: arity,
+                target_ip: target,
+                try_ins_ip: if op == 0x1F { ip } else { -1 },
+            });
+        } else if op == 0x04 {
+            // if
+            let cond = wtype::val_as_u32(s.stack.pop());
+            let pn, rn = block_param_result_counts(eng, mod_id, ins);
+            let h = s.stack.len - pn;
+            let else_ip = eng.ctrl_else[ip];
+            let end_ip = eng.ctrl_end[ip];
+            if cond != 0 {
+                s.labels.push(LabelFrame {
+                    opcode: 0x04,
+                    stack_height: h,
+                    arity: rn,
+                    target_ip: end_ip,
+                    try_ins_ip: -1,
+                });
+            } else if else_ip >= 0 {
+                s.labels.push(LabelFrame {
+                    opcode: 0x04,
+                    stack_height: h,
+                    arity: rn,
+                    target_ip: end_ip,
+                    try_ins_ip: -1,
+                });
+                s.frames[fi_idx].ip = else_ip + 1;
+            } else {
+                s.frames[fi_idx].ip = end_ip + 1;
+            }
+        } else if op == 0x05 {
+            // else (reached at end of then-branch): jump to end + 1 and pop label
+            let lbl = s.labels.pop();
+            s.frames[fi_idx].ip = lbl.target_ip + 1;
+        } else if op == 0x0B {
+            // end
+            let f = s.frames[fi_idx];
+            if s.labels.len - 1 == f.labels_base {
+                pop_active_frame(s);
+            } else {
+                let _ = s.labels.pop();
+            }
+        } else if op == 0x0C {
+            // br
+            do_branch(s, fi_idx, ins.a);
+        } else if op == 0x0D {
+            // br_if
+            let cond = wtype::val_as_u32(s.stack.pop());
+            if cond != 0 {
+                do_branch(s, fi_idx, ins.a);
+            }
+        } else if op == 0x0E {
+            // br_table
+            let idx = wtype::val_as_u32(s.stack.pop()) as i64;
+            let depth: i64 = if idx < ins.pool_len {
+                eng.u32_pool[ins.pool_start + idx]
+            } else {
+                ins.b
+            };
+            do_branch(s, fi_idx, depth);
+        } else if op == 0x0F {
+            // return
+            pop_active_frame(s);
+        } else if op == 0x08 {
+            // throw
+            let tag_addr = store_inst_tag(s, inst_id, ins.a);
+            let tg = s.tags[tag_addr];
+            let tft = eng_subtype(eng, tg.mod_id, tg.type_idx);
+            let vstart = s.exn_vals.len;
+            let base = s.stack.len - tft.len1;
+            for k in 0..tft.len1 {
+                s.exn_vals.push(s.stack[base + k]);
+            }
+            s.stack.resize(base, wtype::Value {});
+            let exn_idx = s.exns.len as u32;
+            s.exns.push(ExnRec { tag_addr: tag_addr, vals_start: vstart, vals_len: tft.len1 });
+            if !unwind_exception(eng, s, exn_idx) {
+                return RunOutcome { kind: OutcomeKind.Exception, exn_idx: exn_idx, .. };
+            }
+        } else if op == 0x0A {
+            // throw_ref
+            let rv = s.stack.pop().ref_val;
+            if rv.kind == wtype::RefKind.Null {
+                step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null exception reference");
+            } else if !unwind_exception(eng, s, rv.idx) {
+                return RunOutcome { kind: OutcomeKind.Exception, exn_idx: rv.idx, .. };
+            }
+        } else if op == 0x10 || op == 0x12 || op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15 {
+            // call / return_call / call_indirect / return_call_indirect / call_ref / return_call_ref
+            let is_tail = op == 0x12 || op == 0x13 || op == 0x15;
+            var callee_addr: u32 = 0;
+            var call_ok = true;
+            if op == 0x10 || op == 0x12 {
+                callee_addr = store_inst_func(s, inst_id, ins.a);
+            } else if op == 0x11 || op == 0x13 {
+                let tbl_addr = store_inst_table(s, inst_id, ins.b);
+                let tidx_val = s.stack.pop();
+                let elem_idx: u64 = if s.tables[tbl_addr].ty.index_type == wtype::IndexType.I64 {
+                    wtype::val_as_u64(tidx_val)
+                } else {
+                    wtype::val_as_u32(tidx_val)
+                };
+                let rv, et = table_get(s, tbl_addr, elem_idx);
+                if !wtype::err_is_ok(et) {
+                    step_err = et;
+                    call_ok = false;
+                } else if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "uninitialized table element");
+                    call_ok = false;
+                } else {
+                    callee_addr = rv.idx;
+                    let cfi = s.funcs[callee_addr];
+                    if !cfi.is_host && !eng_func_sig_matches(eng, cfi.mod_id, cfi.type_idx, mod_id, ins.a) {
+                        step_err = wtype::err_trap(wtype::TrapCode.IndirectCallTypeMismatch, "indirect call type mismatch");
+                        call_ok = false;
+                    }
+                }
+            } else {
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function reference");
+                    call_ok = false;
+                } else {
+                    callee_addr = rv.idx;
+                }
+            }
+            if call_ok {
+                let cfi = s.funcs[callee_addr];
+                let n_params = if cfi.is_host { cfi.host_params_len } else { eng_subtype(eng, cfi.mod_id, cfi.type_idx).len1 };
+                let arg_start = s.stack.len - n_params;
+                if is_tail {
+                    // Replace current frame in O(1) stack space
+                    let cur = s.frames.pop();
+                    for k in 0..n_params {
+                        s.stack[cur.stack_base + k] = s.stack[arg_start + k];
+                    }
+                    s.stack.resize(cur.stack_base + n_params, wtype::Value {});
+                    s.locals.resize(cur.locals_base, wtype::Value {});
+                    s.labels.resize(cur.labels_base, LabelFrame {});
+                    if cfi.is_host {
+                        step_err = H(cfi.host_kind, cfi.host_id);
+                    } else {
+                        step_err = push_guest_frame(eng, s, callee_addr, cur.stack_base);
+                    }
+                } else if cfi.is_host {
+                    step_err = H(cfi.host_kind, cfi.host_id);
+                } else {
+                    step_err = push_guest_frame(eng, s, callee_addr, arg_start);
+                }
+            }
+        } else if op == 0x1A {
+            let _ = s.stack.pop();
+        } else if op == 0x1B || op == 0x1C {
+            let c = wtype::val_as_u32(s.stack.pop());
+            let v2 = s.stack.pop();
+            let v1 = s.stack.pop();
+            s.stack.push(if c != 0 { v1 } else { v2 });
+        } else if op == 0x23 {
+            let gaddr = store_inst_global(s, inst_id, ins.a);
+            s.stack.push(s.globals[gaddr].val);
+        } else if op == 0x24 {
+            let gaddr = store_inst_global(s, inst_id, ins.a);
+            s.globals[gaddr].val = s.stack.pop();
+        } else if op == 0x25 {
+            // table.get
+            let tbl_addr = store_inst_table(s, inst_id, ins.a);
+            let idx_v = s.stack.pop();
+            let idx: u64 = if s.tables[tbl_addr].ty.index_type == wtype::IndexType.I64 { wtype::val_as_u64(idx_v) } else { wtype::val_as_u32(idx_v) };
+            let rv, e = table_get(s, tbl_addr, idx);
+            if !wtype::err_is_ok(e) { step_err = e; }
+            else { s.stack.push(wtype::val_ref(rv)); }
+        } else if op == 0x26 {
+            // table.set
+            let tbl_addr = store_inst_table(s, inst_id, ins.a);
+            let val = s.stack.pop().ref_val;
+            let idx_v = s.stack.pop();
+            let idx: u64 = if s.tables[tbl_addr].ty.index_type == wtype::IndexType.I64 { wtype::val_as_u64(idx_v) } else { wtype::val_as_u32(idx_v) };
+            step_err = table_set(s, tbl_addr, idx, val);
+        } else if op >= 0x28 && op <= 0x35 {
+            // Memory loads
+            let mem_addr = store_inst_mem(s, inst_id, ins.b);
+            let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+            let base_v = s.stack.pop();
+            let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
+            let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+            if !ok {
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+            } else if op == 0x28 {
+                let v, e = mem_load_u32(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
+            } else if op == 0x29 {
+                let v, e = mem_load_u64(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
+            } else if op == 0x2A {
+                let v, e = mem_load_u32(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_f32_bits(v)); }
+            } else if op == 0x2B {
+                let v, e = mem_load_u64(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_f64_bits(v)); }
+            } else if op == 0x2C {
+                let v, e = mem_load_u8(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32((v as! i8))); }
+            } else if op == 0x2D {
+                let v, e = mem_load_u8(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
+            } else if op == 0x2E {
+                let v, e = mem_load_u16(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32((v as! i16))); }
+            } else if op == 0x2F {
+                let v, e = mem_load_u16(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
+            } else if op == 0x30 {
+                let v, e = mem_load_u8(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i8))); }
+            } else if op == 0x31 {
+                let v, e = mem_load_u8(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
+            } else if op == 0x32 {
+                let v, e = mem_load_u16(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i16))); }
+            } else if op == 0x33 {
+                let v, e = mem_load_u16(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
+            } else if op == 0x34 {
+                let v, e = mem_load_u32(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i32))); }
+            } else {
+                let v, e = mem_load_u32(s, mem_addr, ea);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
+            }
+        } else if op >= 0x36 && op <= 0x3E {
+            // Memory stores
+            let mem_addr = store_inst_mem(s, inst_id, ins.b);
+            let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+            let val = s.stack.pop();
+            let base_v = s.stack.pop();
+            let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
+            let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+            if !ok {
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+            } else if op == 0x36 || op == 0x38 || op == 0x3E {
+                step_err = mem_store_u32(s, mem_addr, ea, wtype::val_as_u32(val));
+            } else if op == 0x37 || op == 0x39 {
+                step_err = mem_store_u64(s, mem_addr, ea, wtype::val_as_u64(val));
+            } else if op == 0x3A || op == 0x3C {
+                step_err = mem_store_u8(s, mem_addr, ea, val.lo as! u8);
+            } else {
+                step_err = mem_store_u16(s, mem_addr, ea, val.lo as! u16);
+            }
+        } else if op == 0x3F {
+            // memory.size
+            let mem_addr = store_inst_mem(s, inst_id, ins.a);
+            let pages = s.mems[mem_addr].cur_pages;
+            if s.mems[mem_addr].ty.index_type == wtype::IndexType.I64 {
+                s.stack.push(wtype::val_u64(pages));
+            } else {
+                s.stack.push(wtype::val_u32(pages as! u32));
+            }
+        } else if op == 0x40 {
+            // memory.grow
+            let mem_addr = store_inst_mem(s, inst_id, ins.a);
+            let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+            let dv = s.stack.pop();
+            let delta: u64 = if is64 { wtype::val_as_u64(dv) } else { wtype::val_as_u32(dv) };
+            let prev, ok = mem_grow(s, mem_addr, delta);
+            if is64 {
+                s.stack.push(wtype::val_u64(if ok { prev } else { 0xFFFFFFFFFFFFFFFF }));
+            } else {
+                s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF }));
+            }
+        } else if op >= 0x45 && op <= 0x4F {
+            // i32 comparisons
+            if op == 0x45 {
+                let a = wtype::val_as_u32(s.stack.pop());
+                s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
+            } else {
+                let b = wtype::val_as_u32(s.stack.pop());
+                let a = wtype::val_as_u32(s.stack.pop());
+                let sa = a as! i32;
+                let sb = b as! i32;
+                var r = false;
+                if op == 0x46 { r = a == b; }
+                else if op == 0x47 { r = a != b; }
+                else if op == 0x48 { r = sa < sb; }
+                else if op == 0x49 { r = a < b; }
+                else if op == 0x4A { r = sa > sb; }
+                else if op == 0x4B { r = a > b; }
+                else if op == 0x4C { r = sa <= sb; }
+                else if op == 0x4D { r = a <= b; }
+                else if op == 0x4E { r = sa >= sb; }
+                else { r = a >= b; }
+                s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+            }
+        } else if op >= 0x50 && op <= 0x5A {
+            // i64 comparisons
+            if op == 0x50 {
+                let a = wtype::val_as_u64(s.stack.pop());
+                s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
+            } else {
+                let b = wtype::val_as_u64(s.stack.pop());
+                let a = wtype::val_as_u64(s.stack.pop());
+                let sa = a as! i64;
+                let sb = b as! i64;
+                var r = false;
+                if op == 0x51 { r = a == b; }
+                else if op == 0x52 { r = a != b; }
+                else if op == 0x53 { r = sa < sb; }
+                else if op == 0x54 { r = a < b; }
+                else if op == 0x55 { r = sa > sb; }
+                else if op == 0x56 { r = a > b; }
+                else if op == 0x57 { r = sa <= sb; }
+                else if op == 0x58 { r = a <= b; }
+                else if op == 0x59 { r = sa >= sb; }
+                else { r = a >= b; }
+                s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+            }
+        } else if op >= 0x5B && op <= 0x60 {
+            let b = binary::f32_of_bits(wtype::val_as_f32_bits(s.stack.pop()));
+            let a = binary::f32_of_bits(wtype::val_as_f32_bits(s.stack.pop()));
+            var r = false;
+            if op == 0x5B { r = a == b; }
+            else if op == 0x5C { r = a != b; }
+            else if op == 0x5D { r = a < b; }
+            else if op == 0x5E { r = a > b; }
+            else if op == 0x5F { r = a <= b; }
+            else { r = a >= b; }
+            s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+        } else if op >= 0x61 && op <= 0x66 {
+            let b = binary::f64_of_bits(wtype::val_as_f64_bits(s.stack.pop()));
+            let a = binary::f64_of_bits(wtype::val_as_f64_bits(s.stack.pop()));
+            var r = false;
+            if op == 0x61 { r = a == b; }
+            else if op == 0x62 { r = a != b; }
+            else if op == 0x63 { r = a < b; }
+            else if op == 0x64 { r = a > b; }
+            else if op == 0x65 { r = a <= b; }
+            else { r = a >= b; }
+            s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+        } else if op >= 0x67 && op <= 0x78 {
+            // i32 arithmetic
+            if op <= 0x69 {
+                let a = wtype::val_as_u32(s.stack.pop());
+                let res: u32 = if op == 0x67 { clz32(a) } else if op == 0x68 { ctz32(a) } else { popcnt32(a) };
+                s.stack.push(wtype::val_u32(res));
+            } else {
+                let b = wtype::val_as_u32(s.stack.pop());
+                let a = wtype::val_as_u32(s.stack.pop());
+                if op == 0x6A { s.stack.push(wtype::val_u32(a + b)); }
+                else if op == 0x6B { s.stack.push(wtype::val_u32(a - b)); }
+                else if op == 0x6C { s.stack.push(wtype::val_u32(a * b)); }
+                else if op == 0x6D {
+                    let q, e = i32_div_s(a as! i32, b as! i32);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32(q)); }
+                } else if op == 0x6E {
+                    if b == 0 { step_err = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); }
+                    else { s.stack.push(wtype::val_u32(a / b)); }
+                } else if op == 0x6F {
+                    let r, e = i32_rem_s(a as! i32, b as! i32);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32(r)); }
+                } else if op == 0x70 {
+                    if b == 0 { step_err = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); }
+                    else { s.stack.push(wtype::val_u32(a % b)); }
+                } else if op == 0x71 { s.stack.push(wtype::val_u32(a & b)); }
+                else if op == 0x72 { s.stack.push(wtype::val_u32(a | b)); }
+                else if op == 0x73 { s.stack.push(wtype::val_u32(a ^ b)); }
+                else if op == 0x74 { s.stack.push(wtype::val_u32(a << (b & 31))); }
+                else if op == 0x75 { s.stack.push(wtype::val_i32((a as! i32) >> (b & 31))); }
+                else if op == 0x76 { s.stack.push(wtype::val_u32(a >> (b & 31))); }
+                else if op == 0x77 { s.stack.push(wtype::val_u32(rotl32(a, b))); }
+                else { s.stack.push(wtype::val_u32(rotr32(a, b))); }
+            }
+        } else if op >= 0x79 && op <= 0x8A {
+            // i64 arithmetic
+            if op <= 0x7B {
+                let a = wtype::val_as_u64(s.stack.pop());
+                let res: u64 = if op == 0x79 { clz64(a) } else if op == 0x7A { ctz64(a) } else { popcnt64(a) };
+                s.stack.push(wtype::val_u64(res));
+            } else {
+                let b = wtype::val_as_u64(s.stack.pop());
+                let a = wtype::val_as_u64(s.stack.pop());
+                if op == 0x7C { s.stack.push(wtype::val_u64(a + b)); }
+                else if op == 0x7D { s.stack.push(wtype::val_u64(a - b)); }
+                else if op == 0x7E { s.stack.push(wtype::val_u64(a * b)); }
+                else if op == 0x7F {
+                    let q, e = i64_div_s(a as! i64, b as! i64);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64(q)); }
+                } else if op == 0x80 {
+                    if b == 0 { step_err = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); }
+                    else { s.stack.push(wtype::val_u64(a / b)); }
+                } else if op == 0x81 {
+                    let r, e = i64_rem_s(a as! i64, b as! i64);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64(r)); }
+                } else if op == 0x82 {
+                    if b == 0 { step_err = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); }
+                    else { s.stack.push(wtype::val_u64(a % b)); }
+                } else if op == 0x83 { s.stack.push(wtype::val_u64(a & b)); }
+                else if op == 0x84 { s.stack.push(wtype::val_u64(a | b)); }
+                else if op == 0x85 { s.stack.push(wtype::val_u64(a ^ b)); }
+                else if op == 0x86 { s.stack.push(wtype::val_u64(a << ((b & 63) as u32))); }
+                else if op == 0x87 { s.stack.push(wtype::val_i64((a as! i64) >> ((b & 63) as u32))); }
+                else if op == 0x88 { s.stack.push(wtype::val_u64(a >> ((b & 63) as u32))); }
+                else if op == 0x89 { s.stack.push(wtype::val_u64(rotl64(a, b))); }
+                else { s.stack.push(wtype::val_u64(rotr64(a, b))); }
+            }
+        } else if op >= 0x8B && op <= 0x98 {
+            // f32 arithmetic
+            if op <= 0x91 {
+                let ab = wtype::val_as_f32_bits(s.stack.pop());
+                var rb = ab;
+                if op == 0x8B { rb = ab & 0x7FFFFFFF; }
+                else if op == 0x8C { rb = ab ^ 0x80000000; }
+                else if op == 0x8D { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(ceil(binary::f32_of_bits(ab))) }; }
+                else if op == 0x8E { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(floor(binary::f32_of_bits(ab))) }; }
+                else if op == 0x8F { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(trunc(binary::f32_of_bits(ab))) }; }
+                else if op == 0x90 { rb = f32_nearest_bits(ab); }
+                else { rb = f32_canon_nan(sqrt(binary::f32_of_bits(ab))); }
+                s.stack.push(wtype::val_f32_bits(rb));
+            } else {
+                let bb = wtype::val_as_f32_bits(s.stack.pop());
+                let ab = wtype::val_as_f32_bits(s.stack.pop());
+                var rb: u32 = 0;
+                if op == 0x92 { rb = f32_canon_nan(binary::f32_of_bits(ab) + binary::f32_of_bits(bb)); }
+                else if op == 0x93 { rb = f32_canon_nan(binary::f32_of_bits(ab) - binary::f32_of_bits(bb)); }
+                else if op == 0x94 { rb = f32_canon_nan(binary::f32_of_bits(ab) * binary::f32_of_bits(bb)); }
+                else if op == 0x95 { rb = f32_canon_nan(binary::f32_of_bits(ab) / binary::f32_of_bits(bb)); }
+                else if op == 0x96 { rb = f32_min_bits(ab, bb); }
+                else if op == 0x97 { rb = f32_max_bits(ab, bb); }
+                else { rb = (ab & 0x7FFFFFFF) | (bb & 0x80000000); }
+                s.stack.push(wtype::val_f32_bits(rb));
+            }
+        } else if op >= 0x99 && op <= 0xA6 {
+            // f64 arithmetic
+            if op <= 0x9F {
+                let ab = wtype::val_as_f64_bits(s.stack.pop());
+                var rb = ab;
+                if op == 0x99 { rb = ab & 0x7FFFFFFFFFFFFFFF; }
+                else if op == 0x9A { rb = ab ^ 0x8000000000000000; }
+                else if op == 0x9B { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(ceil(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9C { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(floor(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9D { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(trunc(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9E { rb = f64_nearest_bits(ab); }
+                else { rb = f64_canon_nan(sqrt(binary::f64_of_bits(ab))); }
+                s.stack.push(wtype::val_f64_bits(rb));
+            } else {
+                let bb = wtype::val_as_f64_bits(s.stack.pop());
+                let ab = wtype::val_as_f64_bits(s.stack.pop());
+                var rb: u64 = 0;
+                if op == 0xA0 { rb = f64_canon_nan(binary::f64_of_bits(ab) + binary::f64_of_bits(bb)); }
+                else if op == 0xA1 { rb = f64_canon_nan(binary::f64_of_bits(ab) - binary::f64_of_bits(bb)); }
+                else if op == 0xA2 { rb = f64_canon_nan(binary::f64_of_bits(ab) * binary::f64_of_bits(bb)); }
+                else if op == 0xA3 { rb = f64_canon_nan(binary::f64_of_bits(ab) / binary::f64_of_bits(bb)); }
+                else if op == 0xA4 { rb = f64_min_bits(ab, bb); }
+                else if op == 0xA5 { rb = f64_max_bits(ab, bb); }
+                else { rb = (ab & 0x7FFFFFFFFFFFFFFF) | (bb & 0x8000000000000000); }
+                s.stack.push(wtype::val_f64_bits(rb));
+            }
+        } else if op >= 0xA7 && op <= 0xC4 {
+            // Conversions & sign extension
+            let v = s.stack.pop();
+            if op == 0xA7 { s.stack.push(wtype::val_u32(wtype::val_as_u64(v) as! u32)); }
+            else if op == 0xA8 { let r, e = i32_trunc_f32_s(wtype::val_as_f32_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32(r)); } }
+            else if op == 0xA9 { let r, e = i32_trunc_f32_u(wtype::val_as_f32_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(r)); } }
+            else if op == 0xAA { let r, e = i32_trunc_f64_s(wtype::val_as_f64_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32(r)); } }
+            else if op == 0xAB { let r, e = i32_trunc_f64_u(wtype::val_as_f64_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(r)); } }
+            else if op == 0xAC { s.stack.push(wtype::val_i64(wtype::val_as_i32(v))); }
+            else if op == 0xAD { s.stack.push(wtype::val_u64(wtype::val_as_u32(v))); }
+            else if op == 0xAE { let r, e = i64_trunc_f32_s(wtype::val_as_f32_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64(r)); } }
+            else if op == 0xAF { let r, e = i64_trunc_f32_u(wtype::val_as_f32_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(r)); } }
+            else if op == 0xB0 { let r, e = i64_trunc_f64_s(wtype::val_as_f64_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64(r)); } }
+            else if op == 0xB1 { let r, e = i64_trunc_f64_u(wtype::val_as_f64_bits(v)); step_err = e; if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(r)); } }
+            else if op == 0xB2 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_i32(v) as! f32))); }
+            else if op == 0xB3 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_u32(v) as! f32))); }
+            else if op == 0xB4 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_i64(v) as! f32))); }
+            else if op == 0xB5 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_u64(v) as! f32))); }
+            else if op == 0xB6 { s.stack.push(wtype::val_f32_bits(f32_canon_nan(binary::f64_of_bits(wtype::val_as_f64_bits(v)) as! f32))); }
+            else if op == 0xB7 { let f: f64 = wtype::val_as_i32(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
+            else if op == 0xB8 { let f: f64 = wtype::val_as_u32(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
+            else if op == 0xB9 { let f: f64 = wtype::val_as_i64(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
+            else if op == 0xBA { let f: f64 = wtype::val_as_u64(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
+            else if op == 0xBB { let f: f64 = binary::f32_of_bits(wtype::val_as_f32_bits(v)); s.stack.push(wtype::val_f64_bits(f64_canon_nan(f))); }
+            else if op == 0xBC { s.stack.push(wtype::val_u32(wtype::val_as_f32_bits(v))); }
+            else if op == 0xBD { s.stack.push(wtype::val_u64(wtype::val_as_f64_bits(v))); }
+            else if op == 0xBE { s.stack.push(wtype::val_f32_bits(wtype::val_as_u32(v))); }
+            else if op == 0xBF { s.stack.push(wtype::val_f64_bits(wtype::val_as_u64(v))); }
+            else if op == 0xC0 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
+            else if op == 0xC1 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
+            else if op == 0xC2 { s.stack.push(wtype::val_i64((wtype::val_as_u64(v) as! i8))); }
+            else if op == 0xC3 { s.stack.push(wtype::val_i64((wtype::val_as_u64(v) as! i16))); }
+            else { s.stack.push(wtype::val_i64((wtype::val_as_u64(v) as! i32))); }
+        } else if op == 0xD0 {
+            s.stack.push(wtype::val_ref(wtype::ref_null(ins.heap1)));
+        } else if op == 0xD1 {
+            let rv = s.stack.pop().ref_val;
+            s.stack.push(wtype::val_u32(if rv.kind == wtype::RefKind.Null { 1 } else { 0 }));
+        } else if op == 0xD2 {
+            let faddr = store_inst_func(s, inst_id, ins.a);
+            s.stack.push(wtype::val_ref(wtype::ref_func(faddr)));
+        } else if op == 0xD3 {
+            let r2 = s.stack.pop().ref_val;
+            let r1 = s.stack.pop().ref_val;
+            let eq = (r1.kind == wtype::RefKind.Null && r2.kind == wtype::RefKind.Null)
+                || (r1.kind == r2.kind && r1.idx == r2.idx && r1.gen == r2.gen);
+            s.stack.push(wtype::val_u32(if eq { 1 } else { 0 }));
+        } else if op == 0xD4 {
+            let v = s.stack[s.stack.len - 1];
+            if v.ref_val.kind == wtype::RefKind.Null {
+                step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+            }
+        } else if op == 0xD5 {
+            let v = s.stack.pop();
+            if v.ref_val.kind == wtype::RefKind.Null {
+                do_branch(s, fi_idx, ins.a);
+            } else {
+                s.stack.push(v);
+            }
+        } else if op == 0xD6 {
+            let v = s.stack.pop();
+            if v.ref_val.kind != wtype::RefKind.Null {
+                s.stack.push(v);
+                do_branch(s, fi_idx, ins.a);
+            }
+        } else if op >= 0xFC00 && op <= 0xFC16 {
+            let sub = op & 0xFF;
+            if sub <= 7 {
+                let v = s.stack.pop();
+                if sub == 0 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+                else if sub == 1 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+                else if sub == 2 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+                else if sub == 3 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+                else if sub == 4 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+                else if sub == 5 { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+                else if sub == 6 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+                else { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+            } else if sub == 8 {
+                // memory.init
+                let daddr = store_inst_data(s, inst_id, ins.a);
+                let maddr = store_inst_mem(s, inst_id, ins.b);
+                let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
+                let n: u64 = wtype::val_as_u32(s.stack.pop());
+                let src: u64 = wtype::val_as_u32(s.stack.pop());
+                let dst_v = s.stack.pop();
+                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                let d = s.datas[daddr];
+                let dlen: u64 = if d.dropped { 0 } else { wtype::span_len(d.span) as u64 };
+                if src > dlen || n > dlen - src || !mem_check_range(s, maddr, dst, n) {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.init");
+                } else if n > 0 {
+                    let bytes = eng_mod_slice(eng, d.mod_id, d.span);
+                    let s64 = src as i64;
+                    let n64 = n as i64;
+                    step_err = mem_write_slice(s, maddr, dst, bytes[s64..s64 + n64]);
+                }
+            } else if sub == 9 {
+                let daddr = store_inst_data(s, inst_id, ins.a);
+                s.datas[daddr].dropped = true;
+            } else if sub == 10 {
+                // memory.copy
+                let dst_m = store_inst_mem(s, inst_id, ins.a);
+                let src_m = store_inst_mem(s, inst_id, ins.b);
+                let d64 = s.mems[dst_m].ty.index_type == wtype::IndexType.I64;
+                let s64 = s.mems[src_m].ty.index_type == wtype::IndexType.I64;
+                let n_v = s.stack.pop();
+                let src_v = s.stack.pop();
+                let dst_v = s.stack.pop();
+                let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+                let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
+                let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                if !mem_check_range(s, src_m, src, n) || !mem_check_range(s, dst_m, dst, n) {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.copy");
+                } else if dst <= src || dst_m != src_m {
+                    var i: u64 = 0;
+                    while i < n {
+                        let b = mem_read_u8(s, src_m, src + i);
+                        mem_write_u8(s, dst_m, dst + i, b);
+                        i += 1;
+                    }
+                } else {
+                    var i = n;
+                    while i > 0 {
+                        i -= 1;
+                        let b = mem_read_u8(s, src_m, src + i);
+                        mem_write_u8(s, dst_m, dst + i, b);
+                    }
+                }
+            } else if sub == 11 {
+                // memory.fill
+                let maddr = store_inst_mem(s, inst_id, ins.a);
+                let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
+                let n_v = s.stack.pop();
+                let val_b = wtype::val_as_u32(s.stack.pop()) as! u8;
+                let dst_v = s.stack.pop();
+                let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                if !mem_check_range(s, maddr, dst, n) {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.fill");
+                } else {
+                    var i: u64 = 0;
+                    while i < n {
+                        mem_write_u8(s, maddr, dst + i, val_b);
+                        i += 1;
+                    }
+                }
+            } else if sub == 12 {
+                // table.init
+                let eaddr = store_inst_elem(s, inst_id, ins.a);
+                let taddr = store_inst_table(s, inst_id, ins.b);
+                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+                let n: u64 = wtype::val_as_u32(s.stack.pop());
+                let src: u64 = wtype::val_as_u32(s.stack.pop());
+                let dst_v = s.stack.pop();
+                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                let el = s.elems[eaddr];
+                let elen: u64 = if el.dropped { 0 } else { el.len as u64 };
+                let tlen = s.tables[taddr].cur_len;
+                if src > elen || n > elen - src || dst > tlen || n > tlen - dst {
+                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.init");
+                } else {
+                    var i: u64 = 0;
+                    while i < n {
+                        let rv = s.elem_vals[el.start + ((src + i) as i64)];
+                        let _ = table_set(s, taddr, dst + i, rv);
+                        i += 1;
+                    }
+                }
+            } else if sub == 13 {
+                let eaddr = store_inst_elem(s, inst_id, ins.a);
+                s.elems[eaddr].dropped = true;
+            } else if sub == 14 {
+                // table.copy
+                let dst_t = store_inst_table(s, inst_id, ins.a);
+                let src_t = store_inst_table(s, inst_id, ins.b);
+                let d64 = s.tables[dst_t].ty.index_type == wtype::IndexType.I64;
+                let s64 = s.tables[src_t].ty.index_type == wtype::IndexType.I64;
+                let n_v = s.stack.pop();
+                let src_v = s.stack.pop();
+                let dst_v = s.stack.pop();
+                let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+                let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
+                let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                if src > s.tables[src_t].cur_len || n > s.tables[src_t].cur_len - src
+                    || dst > s.tables[dst_t].cur_len || n > s.tables[dst_t].cur_len - dst {
+                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.copy");
+                } else if dst <= src || dst_t != src_t {
+                    var i: u64 = 0;
+                    while i < n {
+                        let rv, _ = table_get(s, src_t, src + i);
+                        let _ = table_set(s, dst_t, dst + i, rv);
+                        i += 1;
+                    }
+                } else {
+                    var i = n;
+                    while i > 0 {
+                        i -= 1;
+                        let rv, _ = table_get(s, src_t, src + i);
+                        let _ = table_set(s, dst_t, dst + i, rv);
+                    }
+                }
+            } else if sub == 15 {
+                // table.grow
+                let taddr = store_inst_table(s, inst_id, ins.a);
+                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+                let dv = s.stack.pop();
+                let delta: u64 = if is64 { wtype::val_as_u64(dv) } else { wtype::val_as_u32(dv) };
+                let init = s.stack.pop().ref_val;
+                let prev, ok = table_grow(s, taddr, delta, init);
+                if is64 { s.stack.push(wtype::val_u64(if ok { prev } else { 0xFFFFFFFFFFFFFFFF })); }
+                else { s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF })); }
+            } else if sub == 16 {
+                let taddr = store_inst_table(s, inst_id, ins.a);
+                let len = s.tables[taddr].cur_len;
+                if s.tables[taddr].ty.index_type == wtype::IndexType.I64 { s.stack.push(wtype::val_u64(len)); }
+                else { s.stack.push(wtype::val_u32(len as! u32)); }
+            } else if sub == 17 {
+                // table.fill
+                let taddr = store_inst_table(s, inst_id, ins.a);
+                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+                let n_v = s.stack.pop();
+                let val = s.stack.pop().ref_val;
+                let dst_v = s.stack.pop();
+                let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+                if dst > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - dst {
+                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.fill");
+                } else {
+                    var i: u64 = 0;
+                    while i < n { let _ = table_set(s, taddr, dst + i, val); i += 1; }
+                }
+            } else if sub == 19 || sub == 20 {
+                // i64.add128 / i64.sub128
+                let b_hi = wtype::val_as_u64(s.stack.pop());
+                let b_lo = wtype::val_as_u64(s.stack.pop());
+                let a_hi = wtype::val_as_u64(s.stack.pop());
+                let a_lo = wtype::val_as_u64(s.stack.pop());
+                let r_lo, r_hi = if sub == 19 { u64_add128(a_lo, a_hi, b_lo, b_hi) } else { u64_sub128(a_lo, a_hi, b_lo, b_hi) };
+                s.stack.push(wtype::val_u64(r_lo));
+                s.stack.push(wtype::val_u64(r_hi));
+            } else if sub == 21 || sub == 22 {
+                // i64.mul_wide_s / i64.mul_wide_u
+                let b = wtype::val_as_u64(s.stack.pop());
+                let a = wtype::val_as_u64(s.stack.pop());
+                let r_lo, r_hi = if sub == 21 { i64_mul_wide_s(a as! i64, b as! i64) } else { u64_mul_wide_u(a, b) };
+                s.stack.push(wtype::val_u64(r_lo));
+                s.stack.push(wtype::val_u64(r_hi));
+            }
+        } else if op >= 0xFB00 && op <= 0xFBFF {
+            // GC & Custom Descriptors
+            let sub = op & 0xFF;
+            if sub == 0 || sub == 1 || sub == 32 || sub == 33 {
+                let sr = eng_subtype(eng, mod_id, ins.a);
+                var has_desc = false;
+                var desc_ref = wtype::RefVal {};
+                if sub == 32 || sub == 33 {
+                    desc_ref = s.stack.pop().ref_val;
+                    if desc_ref.kind == wtype::RefKind.Null {
+                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                    } else { has_desc = true; }
+                }
+                if wtype::err_is_ok(step_err) {
+                    var fvals: wtype::Value[>..] = [];
+                    if sub == 0 || sub == 32 {
+                        fvals.resize(sr.len1, wtype::Value {});
+                        var k = sr.len1 - 1;
+                        while k >= 0 { fvals[k] = s.stack.pop(); k -= 1; }
+                    } else {
+                        for k in 0..sr.len1 {
+                            fvals.push(wtype::val_default(wtype::storage_unpacked(eng.fields[sr.start1 + k].storage)));
+                        }
+                    }
+                    let rv, e = gc_alloc_struct(eng, s, mod_id, ins.a, fvals, has_desc, desc_ref);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+                }
+            } else if sub >= 2 && sub <= 4 {
+                // struct.get / get_s / get_u
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null struct reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    let v = s.gc_vals[obj.fields_start + (ins.b as i64)];
+                    let sr = eng_subtype(eng, mod_id, ins.a);
+                    let ft = eng.fields[sr.start1 + (ins.b as i64)];
+                    if sub == 2 { s.stack.push(v); }
+                    else if sub == 3 {
+                        if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
+                        else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
+                    } else {
+                        if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
+                        else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
+                    }
+                }
+            } else if sub == 5 {
+                let v = s.stack.pop();
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null struct reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    s.gc_vals[obj.fields_start + (ins.b as i64)] = v;
+                }
+            } else if sub == 6 || sub == 7 || sub == 8 {
+                let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                var evals: wtype::Value[>..] = [];
+                if sub == 6 {
+                    let n = wtype::val_as_u32(s.stack.pop()) as i64;
+                    let init = s.stack.pop();
+                    for _ in 0..n { evals.push(init); }
+                } else if sub == 7 {
+                    let n = wtype::val_as_u32(s.stack.pop()) as i64;
+                    let init = wtype::val_default(wtype::storage_unpacked(ft.storage));
+                    for _ in 0..n { evals.push(init); }
+                } else {
+                    let n: i64 = ins.b;
+                    evals.resize(n, wtype::Value {});
+                    var k = n - 1;
+                    while k >= 0 { evals[k] = s.stack.pop(); k -= 1; }
+                }
+                let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
+                step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+            } else if sub == 9 || sub == 10 {
+                // array.new_data / array.new_elem
+                let n = wtype::val_as_u32(s.stack.pop()) as i64;
+                let off = wtype::val_as_u32(s.stack.pop()) as i64;
+                var evals: wtype::Value[>..] = [];
+                if sub == 9 {
+                    let daddr = store_inst_data(s, inst_id, ins.b);
+                    let d = s.datas[daddr];
+                    let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                    var elem_sz: i64 = 4;
+                    if ft.storage.kind == wtype::StorageKind.I8 { elem_sz = 1; }
+                    else if ft.storage.kind == wtype::StorageKind.I16 { elem_sz = 2; }
+                    else if ft.storage.val_type.kind == wtype::ValKind.I64 || ft.storage.val_type.kind == wtype::ValKind.F64 { elem_sz = 8; }
+                    else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
+                    let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
+                    if off > dlen || n * elem_sz > dlen - off {
+                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds array.new_data");
+                    } else {
+                        let bytes = eng_mod_slice(eng, d.mod_id, d.span);
+                        for k in 0..n {
+                            let p = off + k * elem_sz;
+                            if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
+                            else if elem_sz == 2 { evals.push(wtype::val_u32(bytes[p] | ((bytes[p + 1] as u32) << 8))); }
+                            else if elem_sz == 4 {
+                                let w: u32 = bytes[p] | ((bytes[p + 1] as u32) << 8) | ((bytes[p + 2] as u32) << 16) | ((bytes[p + 3] as u32) << 24);
+                                evals.push(if ft.storage.val_type.kind == wtype::ValKind.F32 { wtype::val_f32_bits(w) } else { wtype::val_u32(w) });
+                            } else if elem_sz == 8 {
+                                let lo: u64 = bytes[p] | ((bytes[p + 1] as u64) << 8) | ((bytes[p + 2] as u64) << 16) | ((bytes[p + 3] as u64) << 24);
+                                let hi: u64 = bytes[p + 4] | ((bytes[p + 5] as u64) << 8) | ((bytes[p + 6] as u64) << 16) | ((bytes[p + 7] as u64) << 24);
+                                let qw = lo | (hi << 32);
+                                evals.push(if ft.storage.val_type.kind == wtype::ValKind.F64 { wtype::val_f64_bits(qw) } else { wtype::val_u64(qw) });
+                            } else {
+                                evals.push(wtype::val_v128(0, 0));
+                            }
+                        }
+                    }
+                } else {
+                    let eaddr = store_inst_elem(s, inst_id, ins.b);
+                    let el = s.elems[eaddr];
+                    let elen = if el.dropped { 0 } else { el.len };
+                    if off > elen || n > elen - off {
+                        step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds array.new_elem");
+                    } else {
+                        for k in 0..n { evals.push(wtype::val_ref(s.elem_vals[el.start + off + k])); }
+                    }
+                }
+                if wtype::err_is_ok(step_err) {
+                    let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
+                    step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+                }
+            } else if sub >= 11 && sub <= 13 {
+                let idx = wtype::val_as_u32(s.stack.pop()) as i64;
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    if idx >= obj.fields_len {
+                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                    } else {
+                        let v = s.gc_vals[obj.fields_start + idx];
+                        let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                        if sub == 11 { s.stack.push(v); }
+                        else if sub == 12 {
+                            if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
+                            else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
+                        } else {
+                            if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
+                            else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
+                        }
+                    }
+                }
+            } else if sub == 14 {
+                let v = s.stack.pop();
+                let idx = wtype::val_as_u32(s.stack.pop()) as i64;
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    if idx >= obj.fields_len {
+                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                    } else {
+                        s.gc_vals[obj.fields_start + idx] = v;
+                    }
+                }
+            } else if sub == 15 {
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                } else {
+                    s.stack.push(wtype::val_u32(s.gc_objs[rv.idx].fields_len as u32));
+                }
+            } else if sub == 16 {
+                // array.fill
+                let n = wtype::val_as_u32(s.stack.pop()) as i64;
+                let val = s.stack.pop();
+                let d = wtype::val_as_u32(s.stack.pop()) as i64;
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    if d > obj.fields_len || n > obj.fields_len - d {
+                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array.fill");
+                    } else {
+                        for k in 0..n { s.gc_vals[obj.fields_start + d + k] = val; }
+                    }
+                }
+            } else if sub == 17 {
+                // array.copy
+                let n = wtype::val_as_u32(s.stack.pop()) as i64;
+                let src_off = wtype::val_as_u32(s.stack.pop()) as i64;
+                let src_ref = s.stack.pop().ref_val;
+                let dst_off = wtype::val_as_u32(s.stack.pop()) as i64;
+                let dst_ref = s.stack.pop().ref_val;
+                if src_ref.kind == wtype::RefKind.Null || dst_ref.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                } else {
+                    let so = s.gc_objs[src_ref.idx];
+                    let do_ = s.gc_objs[dst_ref.idx];
+                    if src_off > so.fields_len || n > so.fields_len - src_off || dst_off > do_.fields_len || n > do_.fields_len - dst_off {
+                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array.copy");
+                    } else if dst_off <= src_off || src_ref.idx != dst_ref.idx {
+                        for k in 0..n { s.gc_vals[do_.fields_start + dst_off + k] = s.gc_vals[so.fields_start + src_off + k]; }
+                    } else {
+                        var k = n;
+                        while k > 0 { k -= 1; s.gc_vals[do_.fields_start + dst_off + k] = s.gc_vals[so.fields_start + src_off + k]; }
+                    }
+                }
+            } else if sub == 20 || sub == 21 {
+                let rv = s.stack.pop().ref_val;
+                let ok = ref_matches_heap_runtime(eng, s, mod_id, rv, sub == 21, ins.heap1);
+                s.stack.push(wtype::val_u32(if ok { 1 } else { 0 }));
+            } else if sub == 22 || sub == 23 {
+                let v = s.stack[s.stack.len - 1];
+                if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, ins.heap1) {
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "cast failure");
+                }
+            } else if sub == 24 || sub == 25 {
+                let v = s.stack[s.stack.len - 1];
+                let ok = ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, (ins.aux & 2) != 0, ins.heap2);
+                if (sub == 24 && ok) || (sub == 25 && !ok) {
+                    do_branch(s, fi_idx, ins.a);
+                }
+            } else if sub == 26 || sub == 27 {
+                // any.convert_extern / extern.convert_any (identity on RefVal)
+            } else if sub == 28 {
+                let v = wtype::val_as_u32(s.stack.pop());
+                s.stack.push(wtype::val_ref(wtype::ref_i31(v)));
+            } else if sub == 29 || sub == 30 {
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null i31 reference");
+                } else if sub == 29 {
+                    let s31 = (((rv.idx << 1) as! i32) >> 1);
+                    s.stack.push(wtype::val_i32(s31));
+                } else {
+                    s.stack.push(wtype::val_u32(rv.idx & 0x7FFFFFFF));
+                }
+            } else if sub == 34 {
+                // ref.get_desc
+                let rv = s.stack.pop().ref_val;
+                if rv.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+                } else {
+                    let obj = s.gc_objs[rv.idx];
+                    s.stack.push(wtype::val_ref(obj.desc_ref));
+                }
+            } else if sub == 35 || sub == 36 {
+                // ref.cast_desc_eq / ref.cast_desc_eq_null
+                let desc = s.stack.pop().ref_val;
+                let v = s.stack[s.stack.len - 1];
+                if desc.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                } else if v.ref_val.kind == wtype::RefKind.Null {
+                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "cast_desc_eq failed on null"); }
+                } else {
+                    let obj = s.gc_objs[v.ref_val.idx];
+                    if !obj.has_desc || obj.desc_ref.idx != desc.idx {
+                        step_err = wtype::err_trap(wtype::TrapCode.Other, "cast_desc_eq mismatch");
+                    }
+                }
+            } else if sub == 37 || sub == 38 {
+                let desc = s.stack.pop().ref_val;
+                let v = s.stack[s.stack.len - 1];
+                if desc.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                } else {
+                    var ok = false;
+                    if v.ref_val.kind == wtype::RefKind.Null { ok = (ins.aux & 2) != 0; }
+                    else {
+                        let obj = s.gc_objs[v.ref_val.idx];
+                        ok = obj.has_desc && obj.desc_ref.idx == desc.idx;
+                    }
+                    if (sub == 37 && ok) || (sub == 38 && !ok) {
+                        do_branch(s, fi_idx, ins.a);
+                    }
+                }
+            }
+        } else if (op >= 0xFD00 && op <= 0xFDFF) || (op >= 0xFA00 && op <= 0xFAFF) {
+            // SIMD & Relaxed SIMD
+            let is_relaxed = op >= 0xFA00 && op <= 0xFAFF;
+            let sub = op & 0xFF;
+            if !is_relaxed && (sub <= 10 || sub == 92 || sub == 93) {
+                let mem_addr = store_inst_mem(s, inst_id, ins.b);
+                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+                let bv = s.stack.pop();
+                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                if !ok {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds SIMD load");
+                } else if sub == 0 {
+                    let lo, e1 = mem_load_u64(s, mem_addr, ea);
+                    let hi, e2 = mem_load_u64(s, mem_addr, ea + 8);
+                    if !wtype::err_is_ok(e1) { step_err = e1; }
+                    else if !wtype::err_is_ok(e2) { step_err = e2; }
+                    else { s.stack.push(wtype::val_v128(lo, hi)); }
+                } else if sub >= 1 && sub <= 6 {
+                    let raw, e = mem_load_u64(s, mem_addr, ea);
+                    step_err = e;
+                    if wtype::err_is_ok(e) {
+                        var rlo: u64 = 0;
+                        var rhi: u64 = 0;
+                        if sub == 1 || sub == 2 {
+                            for k in 8 {
+                                let b = ((raw >> (k * 8)) & 0xFF) as! u8;
+                                let v: u16 = if sub == 1 { ((b as! i8) as i16) as! u16 } else { b };
+                                v128_set_u16(rlo, rhi, k, v);
+                            }
+                        } else if sub == 3 || sub == 4 {
+                            for k in 4 {
+                                let h = ((raw >> (k * 16)) & 0xFFFF) as! u16;
+                                let v: u32 = if sub == 3 { ((h as! i16) as i32) as! u32 } else { h };
+                                v128_set_u32(rlo, rhi, k, v);
+                            }
+                        } else {
+                            for k in 2 {
+                                let w = ((raw >> (k * 32)) & 0xFFFFFFFF) as! u32;
+                                let v: u64 = if sub == 5 { ((w as! i32) as i64) as! u64 } else { w };
+                                v128_set_u64(rlo, rhi, k, v);
+                            }
+                        }
+                        s.stack.push(wtype::val_v128(rlo, rhi));
+                    }
+                } else if sub >= 7 && sub <= 10 {
+                    // load*_splat
+                    var rlo: u64 = 0;
+                    var rhi: u64 = 0;
+                    if sub == 7 {
+                        let v, e = mem_load_u8(s, mem_addr, ea); step_err = e;
+                        if wtype::err_is_ok(e) { for k in 16 { v128_set_u8(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+                    } else if sub == 8 {
+                        let v, e = mem_load_u16(s, mem_addr, ea); step_err = e;
+                        if wtype::err_is_ok(e) { for k in 8 { v128_set_u16(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+                    } else if sub == 9 {
+                        let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
+                        if wtype::err_is_ok(e) { for k in 4 { v128_set_u32(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+                    } else {
+                        let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
+                        if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, v)); }
+                    }
+                } else if sub == 92 {
+                    let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
+                } else {
+                    let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
+                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
+                }
+            } else if !is_relaxed && sub == 11 {
+                let mem_addr = store_inst_mem(s, inst_id, ins.b);
+                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+                let v = s.stack.pop();
+                let bv = s.stack.pop();
+                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                if !ok || !mem_check_range(s, mem_addr, ea, 16) {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds v128.store");
+                } else {
+                    let _ = mem_store_u64(s, mem_addr, ea, v.lo);
+                    let _ = mem_store_u64(s, mem_addr, ea + 8, v.hi);
+                }
+            } else if !is_relaxed && sub == 12 {
+                s.stack.push(wtype::val_v128(ins.u64_val, ins.u64_val2));
+            } else if !is_relaxed && sub == 13 {
+                // i8x16.shuffle
+                let b = s.stack.pop();
+                let a = s.stack.pop();
+                var rlo: u64 = 0;
+                var rhi: u64 = 0;
+                for k in 16 {
+                    let sel = v128_get_u8(ins.u64_val, ins.u64_val2, k);
+                    let byte = if sel < 16 { v128_get_u8(a.lo, a.hi, sel) } else { v128_get_u8(b.lo, b.hi, sel - 16) };
+                    v128_set_u8(rlo, rhi, k, byte);
+                }
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            } else if !is_relaxed && sub >= 15 && sub <= 20 {
+                // splats
+                let v = s.stack.pop();
+                var rlo: u64 = 0;
+                var rhi: u64 = 0;
+                if sub == 15 { for k in 16 { v128_set_u8(rlo, rhi, k, v.lo as! u8); } }
+                else if sub == 16 { for k in 8 { v128_set_u16(rlo, rhi, k, v.lo as! u16); } }
+                else if sub == 17 || sub == 19 { for k in 4 { v128_set_u32(rlo, rhi, k, v.lo as! u32); } }
+                else { rlo = v.lo; rhi = v.lo; }
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            } else if !is_relaxed && sub >= 21 && sub <= 34 {
+                let lane: i64 = ins.a;
+                if sub == 21 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u8(v.lo, v.hi, lane) as! i8))); }
+                else if sub == 22 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u8(v.lo, v.hi, lane))); }
+                else if sub == 23 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u8(v.lo, v.hi, lane, e.lo as! u8); s.stack.push(v); }
+                else if sub == 24 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u16(v.lo, v.hi, lane) as! i16))); }
+                else if sub == 25 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u16(v.lo, v.hi, lane))); }
+                else if sub == 26 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u16(v.lo, v.hi, lane, e.lo as! u16); s.stack.push(v); }
+                else if sub == 27 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u32(v.lo, v.hi, lane))); }
+                else if sub == 28 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
+                else if sub == 29 { let v = s.stack.pop(); s.stack.push(wtype::val_u64(v128_get_u64(v.lo, v.hi, lane))); }
+                else if sub == 30 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
+                else if sub == 31 { let v = s.stack.pop(); s.stack.push(wtype::val_f32_bits(v128_get_u32(v.lo, v.hi, lane))); }
+                else if sub == 32 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
+                else if sub == 33 { let v = s.stack.pop(); s.stack.push(wtype::val_f64_bits(v128_get_u64(v.lo, v.hi, lane))); }
+                else { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
+            } else if !is_relaxed && sub >= 84 && sub <= 91 {
+                // load*_lane / store*_lane
+                let mem_addr = store_inst_mem(s, inst_id, ins.b);
+                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+                var vec = s.stack.pop();
+                let bv = s.stack.pop();
+                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                let lane: i64 = ins.aux;
+                if !ok { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds lane access"); }
+                else if sub == 84 { let x, e = mem_load_u8(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u8(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+                else if sub == 85 { let x, e = mem_load_u16(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u16(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+                else if sub == 86 { let x, e = mem_load_u32(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u32(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+                else if sub == 87 { let x, e = mem_load_u64(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u64(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+                else if sub == 88 { step_err = mem_store_u8(s, mem_addr, ea, v128_get_u8(vec.lo, vec.hi, lane)); }
+                else if sub == 89 { step_err = mem_store_u16(s, mem_addr, ea, v128_get_u16(vec.lo, vec.hi, lane)); }
+                else if sub == 90 { step_err = mem_store_u32(s, mem_addr, ea, v128_get_u32(vec.lo, vec.hi, lane)); }
+                else { step_err = mem_store_u64(s, mem_addr, ea, v128_get_u64(vec.lo, vec.hi, lane)); }
+            } else if (!is_relaxed && sub == 82) || (is_relaxed && ((sub >= 5 && sub <= 12) || sub == 19)) {
+                let c = s.stack.pop();
+                let b = s.stack.pop();
+                let a = s.stack.pop();
+                let rlo, rhi = eval_simd_ternary(op, a.lo, a.hi, b.lo, b.hi, c.lo, c.hi);
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            } else if !is_relaxed && (sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196) {
+                let a = s.stack.pop();
+                s.stack.push(wtype::val_u32(eval_simd_to_i32(op, a.lo, a.hi)));
+            } else if !is_relaxed && ((sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || (sub >= 203 && sub <= 205)) {
+                let sh = wtype::val_as_u32(s.stack.pop());
+                let a = s.stack.pop();
+                let rlo, rhi = eval_simd_shift(op, a.lo, a.hi, sh);
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            } else if (is_relaxed && (sub == 1 || sub == 5 || sub == 6 || sub == 7))
+                || (!is_relaxed && (sub == 77 || sub == 94 || sub == 95 || sub == 96 || sub == 97 || sub == 98
+                    || (sub >= 103 && sub <= 106) || sub == 116 || sub == 117 || (sub >= 124 && sub <= 129)
+                    || (sub >= 135 && sub <= 138) || sub == 160 || sub == 161 || (sub >= 167 && sub <= 170)
+                    || sub == 192 || sub == 193 || (sub >= 199 && sub <= 202)
+                    || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
+                    || (sub >= 248 && sub <= 255))) {
+                let a = s.stack.pop();
+                let rlo, rhi = eval_simd_unary(op, a.lo, a.hi);
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            } else {
+                let b = s.stack.pop();
+                let a = s.stack.pop();
+                let rlo, rhi = eval_simd_binary(op, a.lo, a.hi, b.lo, b.hi);
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            }
+        } else if op >= 0xFE00 && op <= 0xFEFF {
+            // Atomics (sequentially consistent single-thread semantics + alignment & bounds traps)
+            let sub = op & 0xFF;
+            if sub == 3 {
+                // atomic.fence (no-op on single thread)
+            } else {
+                let mem_addr = store_inst_mem(s, inst_id, ins.b);
+                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+                if sub == 0 {
+                    // memory.atomic.notify
+                    let _ = s.stack.pop();
+                    let bv = s.stack.pop();
+                    let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                    let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                    if !ok || !mem_check_range(s, mem_addr, ea, 4) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.notify"); }
+                    else if (ea & 3) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
+                    else { s.stack.push(wtype::val_u32(0)); }
+                } else if sub == 1 || sub == 2 {
+                    // memory.atomic.wait32 / wait64
+                    let _timeout = s.stack.pop();
+                    let exp = s.stack.pop();
+                    let bv = s.stack.pop();
+                    let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                    let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                    let width: u64 = if sub == 1 { 4 } else { 8 };
+                    if !s.mems[mem_addr].ty.shared { step_err = wtype::err_trap(wtype::TrapCode.Other, "expected shared memory"); }
+                    else if !ok || !mem_check_range(s, mem_addr, ea, width) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.wait"); }
+                    else if (ea & (width - 1)) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
+                    else if sub == 1 {
+                        let cur, _ = mem_load_u32(s, mem_addr, ea);
+                        s.stack.push(wtype::val_u32(if cur != wtype::val_as_u32(exp) { 1 } else { 2 }));
+                    } else {
+                        let cur, _ = mem_load_u64(s, mem_addr, ea);
+                        s.stack.push(wtype::val_u32(if cur != wtype::val_as_u64(exp) { 1 } else { 2 }));
+                    }
+                } else {
+                    // Atomic load / store / rmw / cmpxchg
+                    var grp: u32 = 0;
+                    var kind: u32 = 0; // 0=load,1=store,2=add,3=sub,4=and,5=or,6=xor,7=xchg,8=cmpxchg
+                    if sub >= 16 && sub <= 22 { kind = 0; grp = sub - 16; }
+                    else if sub >= 23 && sub <= 29 { kind = 1; grp = sub - 23; }
+                    else if sub >= 30 && sub <= 71 { kind = 2 + (sub - 30) / 7; grp = (sub - 30) % 7; }
+                    else { kind = 8; grp = sub - 72; }
+                    // grp: 0=i32(4), 1=i64(8), 2=i32.8u(1), 3=i32.16u(2), 4=i64.8u(1), 5=i64.16u(2), 6=i64.32u(4)
+                    let is_i64_res = grp == 1 || grp >= 4;
+                    var width: u64 = 4;
+                    if grp == 1 { width = 8; }
+                    else if grp == 2 || grp == 4 { width = 1; }
+                    else if grp == 3 || grp == 5 { width = 2; }
+                    var arg2: u64 = 0;
+                    var arg1: u64 = 0;
+                    if kind == 8 { arg2 = s.stack.pop().lo; arg1 = s.stack.pop().lo; }
+                    else if kind >= 1 { arg1 = s.stack.pop().lo; }
+                    let bv = s.stack.pop();
+                    let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+                    let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+                    if !ok || !mem_check_range(s, mem_addr, ea, width) {
+                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic access");
+                    } else if (ea & (width - 1)) != 0 {
+                        step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic");
+                    } else {
+                        var old: u64 = 0;
+                        if width == 1 { let v, _ = mem_load_u8(s, mem_addr, ea); old = v; }
+                        else if width == 2 { let v, _ = mem_load_u16(s, mem_addr, ea); old = v; }
+                        else if width == 4 { let v, _ = mem_load_u32(s, mem_addr, ea); old = v; }
+                        else { let v, _ = mem_load_u64(s, mem_addr, ea); old = v; }
+
+                        if kind == 0 {
+                            s.stack.push(if is_i64_res { wtype::val_u64(old) } else { wtype::val_u32(old as! u32) });
+                        } else {
+                            var nw: u64 = arg1;
+                            if kind == 2 { nw = old + arg1; }
+                            else if kind == 3 { nw = old - arg1; }
+                            else if kind == 4 { nw = old & arg1; }
+                            else if kind == 5 { nw = old | arg1; }
+                            else if kind == 6 { nw = old ^ arg1; }
+                            else if kind == 8 {
+                                let mask: u64 = if width == 1 { 0xFF } else if width == 2 { 0xFFFF } else if width == 4 { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
+                                nw = if (old & mask) == (arg1 & mask) { arg2 } else { old };
+                            }
+                            if width == 1 { let _ = mem_store_u8(s, mem_addr, ea, nw as! u8); }
+                            else if width == 2 { let _ = mem_store_u16(s, mem_addr, ea, nw as! u16); }
+                            else if width == 4 { let _ = mem_store_u32(s, mem_addr, ea, nw as! u32); }
+                            else { let _ = mem_store_u64(s, mem_addr, ea, nw); }
+                            if kind >= 2 {
+                                s.stack.push(if is_i64_res { wtype::val_u64(old) } else { wtype::val_u32(old as! u32) });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if op >= 0xE0 && op <= 0xE6 {
+            // Stack switching (typed one-shot continuations)
+            if op == 0xE0 {
+                // cont.new
+                let fn_ref = s.stack.pop().ref_val;
+                if fn_ref.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function in cont.new");
+                } else {
+                    let cidx = s.conts.len as u32;
+                    s.conts.push(ContRec {
+                        func_addr: fn_ref.idx,
+                        mod_id: mod_id,
+                        type_idx: ins.a,
+                        used: false,
+                        suspended: false,
+                        ..
+                    });
+                    s.stack.push(wtype::val_ref(wtype::RefVal {
+                        kind: wtype::RefKind.Cont,
+                        heap: wtype::heap_defined(ins.a),
+                        idx: cidx,
+                        gen: 1,
+                    }));
+                }
+            } else if op == 0xE1 {
+                // cont.bind
+                let cref = s.stack.pop().ref_val;
+                if cref.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null continuation");
+                } else if s.conts[cref.idx].used {
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "continuation already consumed");
+                } else {
+                    let src_ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
+                    let dst_ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.b).cont_func);
+                    let n_bind = src_ft.len1 - dst_ft.len1;
+                    let old_c = s.conts[cref.idx];
+                    s.conts[cref.idx].used = true;
+                    let bstart = s.cont_vals.len;
+                    for k in 0..old_c.bound_len { s.cont_vals.push(s.cont_vals[old_c.bound_start + k]); }
+                    let sbase = s.stack.len - n_bind;
+                    for k in 0..n_bind { s.cont_vals.push(s.stack[sbase + k]); }
+                    s.stack.resize(sbase, wtype::Value {});
+                    let new_idx = s.conts.len as u32;
+                    s.conts.push(ContRec {
+                        func_addr: old_c.func_addr,
+                        mod_id: mod_id,
+                        type_idx: ins.b,
+                        used: false,
+                        suspended: old_c.suspended,
+                        bound_start: bstart,
+                        bound_len: old_c.bound_len + n_bind,
+                        saved_ip: old_c.saved_ip,
+                        saved_locals_start: old_c.saved_locals_start,
+                        saved_locals_len: old_c.saved_locals_len,
+                        saved_stack_start: old_c.saved_stack_start,
+                        saved_stack_len: old_c.saved_stack_len,
+                    });
+                    s.stack.push(wtype::val_ref(wtype::RefVal {
+                        kind: wtype::RefKind.Cont,
+                        heap: wtype::heap_defined(ins.b),
+                        idx: new_idx,
+                        gen: 1,
+                    }));
+                }
+            } else if op == 0xE2 {
+                // suspend
+                let tag_addr = store_inst_tag(s, inst_id, ins.a);
+                let tg = s.tags[tag_addr];
+                let tft = eng_subtype(eng, tg.mod_id, tg.type_idx);
+                // Search active call frames for a continuation root with a matching handler
+                var handled = false;
+                var scan = s.frames.len - 1;
+                while scan >= start_frames {
+                    if s.frames[scan].is_cont_root {
+                        let res_ip = s.frames[scan].resume_ins_ip;
+                        let rins = eng.insns[res_ip];
+                        let parent_fi = scan - 1;
+                        let parent_inst = s.frames[parent_fi].inst_id;
+                        for hi in rins.pool_start..rins.pool_start + rins.pool_len {
+                            let h = eng.resume_handlers[hi];
+                            if !h.is_switch && store_inst_tag(s, parent_inst, h.tag) == tag_addr {
+                                // Save suspended frame state into new continuation
+                                let cur_f = s.frames[scan];
+                                let payload_base = s.stack.len - tft.len1;
+                                var payload: wtype::Value[>..] = [];
+                                for k in 0..tft.len1 { payload.push(s.stack[payload_base + k]); }
+                                s.stack.resize(payload_base, wtype::Value {});
+
+                                let sl_start = s.cont_vals.len;
+                                for k in 0..cur_f.locals_count { s.cont_vals.push(s.locals[cur_f.locals_base + k]); }
+                                let ss_start = s.cont_vals.len;
+                                let ss_len = s.stack.len - cur_f.stack_base;
+                                for k in 0..ss_len { s.cont_vals.push(s.stack[cur_f.stack_base + k]); }
+                                let new_cidx = s.conts.len as u32;
+                                s.conts.push(ContRec {
+                                    func_addr: cur_f.func_addr,
+                                    mod_id: cur_f.mod_id,
+                                    type_idx: s.conts[cur_f.cont_idx].type_idx,
+                                    used: false,
+                                    suspended: true,
+                                    saved_ip: cur_f.ip,
+                                    saved_locals_start: sl_start,
+                                    saved_locals_len: cur_f.locals_count,
+                                    saved_stack_start: ss_start,
+                                    saved_stack_len: ss_len,
+                                    ..
+                                });
+                                // Tear down continuation frames back to parent
+                                s.stack.resize(cur_f.stack_base, wtype::Value {});
+                                s.locals.resize(cur_f.locals_base, wtype::Value {});
+                                s.labels.resize(cur_f.labels_base, LabelFrame {});
+                                s.frames.resize(scan, CallFrame {});
+                                // Push payload + continuation ref and branch to handler label
+                                for pv in payload { s.stack.push(pv); }
+                                s.stack.push(wtype::val_ref(wtype::RefVal {
+                                    kind: wtype::RefKind.Cont,
+                                    heap: wtype::heap_abstract(wtype::HeapKind.Cont),
+                                    idx: new_cidx,
+                                    gen: 1,
+                                }));
+                                do_branch(s, parent_fi, h.label);
+                                handled = true;
+                                break;
+                            }
+                        }
+                        if handled { break; }
+                    }
+                    scan -= 1;
+                }
+                if !handled {
+                    s.frames.resize(start_frames, CallFrame {});
+                    s.locals.resize(start_locals, wtype::Value {});
+                    s.labels.resize(start_labels, LabelFrame {});
+                    s.stack.resize(start_stack, wtype::Value {});
+                    return RunOutcome { kind: OutcomeKind.Suspended, suspend_tag: tag_addr, .. };
+                }
+            } else if op == 0xE3 {
+                // resume
+                let cref = s.stack.pop().ref_val;
+                if cref.kind == wtype::RefKind.Null {
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null continuation");
+                } else if s.conts[cref.idx].used {
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "continuation already consumed");
+                } else {
+                    let ct = s.conts[cref.idx];
+                    s.conts[cref.idx].used = true;
+                    let cft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
+                    if ct.suspended {
+                        // Restore saved suspended frame and push resumed values
+                        let n_res = cft.len1;
+                        let rbase = s.stack.len - n_res;
+                        var resumed_vals: wtype::Value[>..] = [];
+                        for k in 0..n_res { resumed_vals.push(s.stack[rbase + k]); }
+                        s.stack.resize(rbase, wtype::Value {});
+                        let lbase = s.locals.len;
+                        for k in 0..ct.saved_locals_len { s.locals.push(s.cont_vals[ct.saved_locals_start + k]); }
+                        let sbase = s.stack.len;
+                        for k in 0..ct.saved_stack_len { s.stack.push(s.cont_vals[ct.saved_stack_start + k]); }
+                        for rv in resumed_vals { s.stack.push(rv); }
+                        let fi = s.funcs[ct.func_addr];
+                        let me = eng.modules[fi.mod_id];
+                        let body = eng.bodies[me.bodies_start + fi.local_idx];
+                        let lbl_base = s.labels.len;
+                        let end_ip = body.insns_start + body.insns_len - 1;
+                        s.labels.push(LabelFrame { opcode: 0x00, stack_height: sbase, arity: cft.len2, target_ip: end_ip, try_ins_ip: -1 });
+                        s.frames.push(CallFrame {
+                            func_addr: ct.func_addr,
+                            mod_id: fi.mod_id,
+                            inst_id: fi.inst_id,
+                            ip: ct.saved_ip,
+                            end_ip: end_ip,
+                            locals_base: lbase,
+                            locals_count: ct.saved_locals_len,
+                            stack_base: sbase,
+                            labels_base: lbl_base,
+                            arity: cft.len2,
+                            is_cont_root: true,
+                            cont_idx: cref.idx,
+                            resume_ins_ip: ip,
+                        });
+                    } else {
+                        let n_pass = cft.len1;
+                        let pbase = s.stack.len - n_pass;
+                        var all_args: wtype::Value[>..] = [];
+                        for k in 0..ct.bound_len { all_args.push(s.cont_vals[ct.bound_start + k]); }
+                        for k in 0..n_pass { all_args.push(s.stack[pbase + k]); }
+                        s.stack.resize(pbase, wtype::Value {});
+                        for a in all_args { s.stack.push(a); }
+                        step_err = push_guest_frame(eng, s, ct.func_addr, pbase);
+                        if wtype::err_is_ok(step_err) {
+                            let new_fi = s.frames.len - 1;
+                            s.frames[new_fi].is_cont_root = true;
+                            s.frames[new_fi].cont_idx = cref.idx;
+                            s.frames[new_fi].resume_ins_ip = ip;
+                        }
+                    }
+                }
+            } else {
+                step_err = wtype::err_trap(wtype::TrapCode.Other, "unsupported continuation resume/switch variant");
+            }
+        } else {
+            step_err = wtype::err_trap(wtype::TrapCode.Other, "unimplemented opcode");
+        }
+
+        if !wtype::err_is_ok(step_err) {
+            s.frames.resize(start_frames, CallFrame {});
+            s.locals.resize(start_locals, wtype::Value {});
+            s.labels.resize(start_labels, LabelFrame {});
+            s.stack.resize(start_stack, wtype::Value {});
+            return RunOutcome { kind: OutcomeKind.Error, err: step_err, .. };
+        }
+    }
+
+    let rstart = s.last_results.len;
+    let rlen = s.stack.len - start_stack;
+    for i in 0..rlen { s.last_results.push(s.stack[start_stack + i]); }
+    s.stack.resize(start_stack, wtype::Value {});
+    return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
+}
+
+fn invoke_func(eng: const Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
+    invoke_func_with_host(eng, s, func_addr, args) { hk, hid =>
+        let _ = hk;
+        let _ = hid;
+        wtype::err_new(wtype::ErrorKind.Host, "unhandled host function")
+    }
+}
+
+// ---- Module instantiation ----
+
+fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
+    let me = eng.modules[mod_id];
+    let inst_id = s.instances.len;
+
+    var f_addrs: u32[>..] = [];
+    var t_addrs: u32[>..] = [];
+    var m_addrs: u32[>..] = [];
+    var g_addrs: u32[>..] = [];
+    var tg_addrs: u32[>..] = [];
+
+    // 1. Resolve imports
+    for i in me.imports_start..me.imports_start + me.imports_len {
+        let imp = eng.imports[i];
+        let mname = eng_mod_slice(eng, mod_id, imp.module_span);
+        let iname = eng_mod_slice(eng, mod_id, imp.name_span);
+        let ext, ok = store_lookup_link(s, mname, iname);
+        if !ok {
+            var msg: u8[>..] = [];
+            format(msg, "unknown import ", mname, ".", iname);
+            return -1, wtype::err_new(wtype::ErrorKind.Link, msg);
+        }
+        match imp.kind {
+            Func => {
+                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected func)"); }
+                let cfi = s.funcs[ext.addr];
+                if !cfi.is_host && !eng_func_sig_matches(eng, cfi.mod_id, cfi.type_idx, mod_id, imp.type_idx) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported function signature");
+                }
+                f_addrs.push(ext.addr);
+            },
+            ExactFunc => {
+                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected exact func)"); }
+                f_addrs.push(ext.addr);
+            },
+            Table => {
+                if ext.kind != wtype::ExternalKind.Table { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected table)"); }
+                let actual = s.tables[ext.addr];
+                if actual.cur_len < imp.table_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table too small"); }
+                if imp.table_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.table_type.limits.max) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported table max mismatch");
+                }
+                t_addrs.push(ext.addr);
+            },
+            Memory => {
+                if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected memory)"); }
+                let actual = s.mems[ext.addr];
+                if actual.cur_pages < imp.mem_type.limits.min { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory too small"); }
+                if actual.ty.shared != imp.mem_type.shared { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory sharedness mismatch"); }
+                if actual.ty.page_size_log2 != imp.mem_type.page_size_log2 { return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory page size mismatch"); }
+                if imp.mem_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.mem_type.limits.max) {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "imported memory max mismatch");
+                }
+                m_addrs.push(ext.addr);
+            },
+            Global => {
+                if ext.kind != wtype::ExternalKind.Global { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected global)"); }
+                let actual = s.globals[ext.addr];
+                if actual.ty.mutable != imp.global_type.mutable || actual.ty.value.kind != imp.global_type.value.kind {
+                    return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible imported global type");
+                }
+                g_addrs.push(ext.addr);
+            },
+            Tag => {
+                if ext.kind != wtype::ExternalKind.Tag { return -1, wtype::err_new(wtype::ErrorKind.Link, "incompatible import type (expected tag)"); }
+                tg_addrs.push(ext.addr);
+            },
+        }
+    }
+
+    // 2. Allocate defined functions
+    for i in 0..me.functions_len {
+        let tidx = eng.functions[me.functions_start + i];
+        let faddr = s.funcs.len as u32;
+        s.funcs.push(FuncInst {
+            is_host: false,
+            mod_id: mod_id,
+            inst_id: inst_id,
+            local_idx: i,
+            type_idx: tidx,
+            ..
+        });
+        f_addrs.push(faddr);
+    }
+
+    // 3. Allocate memories
+    for i in me.memories_start..me.memories_start + me.memories_len {
+        let maddr, em = mem_alloc(s, eng.memories[i]);
+        if !wtype::err_is_ok(em) { return -1, em; }
+        m_addrs.push(maddr);
+    }
+
+    // 4. Allocate tags
+    for i in me.tags_start..me.tags_start + me.tags_len {
+        let taddr = s.tags.len as u32;
+        s.tags.push(TagInst { mod_id: mod_id, type_idx: eng.tags[i].function });
+        tg_addrs.push(taddr);
+    }
+
+    // Push provisional InstanceRec so const exprs can read imported globals & funcs
+    let fs_start = s.inst_u32s.len;
+    for a in f_addrs { s.inst_u32s.push(a); }
+    let ms_start = s.inst_u32s.len;
+    for a in m_addrs { s.inst_u32s.push(a); }
+    let tgs_start = s.inst_u32s.len;
+    for a in tg_addrs { s.inst_u32s.push(a); }
+    let gs_start = s.inst_u32s.len;
+    for a in g_addrs { s.inst_u32s.push(a); }
+    for _ in 0..me.globals_len { s.inst_u32s.push(0); }
+
+    s.instances.push(InstanceRec {
+        mod_id: mod_id,
+        funcs_start: fs_start,
+        funcs_len: f_addrs.len,
+        mems_start: ms_start,
+        mems_len: m_addrs.len,
+        globals_start: gs_start,
+        globals_len: g_addrs.len + me.globals_len,
+        tags_start: tgs_start,
+        tags_len: tg_addrs.len,
+        ..
+    });
+
+    // 5. Evaluate and allocate globals
+    for i in 0..me.globals_len {
+        let gd = eng.globals[me.globals_start + i];
+        let v, ev = eval_const_expr(eng, s, mod_id, inst_id, gd.init);
+        if !wtype::err_is_ok(ev) { return -1, ev; }
+        let gaddr = s.globals.len as u32;
+        s.globals.push(GlobalInst { ty: gd.ty, val: v });
+        s.inst_u32s[gs_start + g_addrs.len + i] = gaddr;
+    }
+
+    // 6. Allocate tables
+    for i in 0..me.tables_len {
+        let td = eng.tables[me.tables_start + i];
+        var init_rv = wtype::ref_null(td.ty.element.heap);
+        if td.has_init {
+            let v, ev = eval_const_expr(eng, s, mod_id, inst_id, td.init);
+            if !wtype::err_is_ok(ev) { return -1, ev; }
+            init_rv = v.ref_val;
+        }
+        let taddr, et = table_alloc(s, td.ty, init_rv);
+        if !wtype::err_is_ok(et) { return -1, et; }
+        t_addrs.push(taddr);
+    }
+    let ts_start = s.inst_u32s.len;
+    for a in t_addrs { s.inst_u32s.push(a); }
+    s.instances[inst_id].tables_start = ts_start;
+    s.instances[inst_id].tables_len = t_addrs.len;
+
+    // 7. Allocate element & data instances
+    let els_start = s.inst_u32s.len;
+    for i in 0..me.elements_len {
+        let el = eng.elements[me.elements_start + i];
+        let vstart = s.elem_vals.len;
+        for j in el.items_start..el.items_start + el.items_len {
+            let v, ev = eval_const_expr(eng, s, mod_id, inst_id, eng.elem_exprs[j]);
+            if !wtype::err_is_ok(ev) { return -1, ev; }
+            s.elem_vals.push(v.ref_val);
+        }
+        let eaddr = s.elems.len as u32;
+        s.elems.push(ElemInst {
+            ref_type: el.ref_type,
+            start: vstart,
+            len: el.items_len,
+            dropped: el.mode == wdec::SegmentModeKind.Declarative,
+        });
+        s.inst_u32s.push(eaddr);
+    }
+    s.instances[inst_id].elems_start = els_start;
+    s.instances[inst_id].elems_len = me.elements_len;
+
+    let ds_start = s.inst_u32s.len;
+    for i in 0..me.data_len {
+        let d = eng.data[me.data_start + i];
+        let daddr = s.datas.len as u32;
+        s.datas.push(DataInst { mod_id: mod_id, span: d.bytes, dropped: false });
+        s.inst_u32s.push(daddr);
+    }
+    s.instances[inst_id].datas_start = ds_start;
+    s.instances[inst_id].datas_len = me.data_len;
+
+    // 8. Build exports
+    let ex_start = s.inst_exports.len;
+    for i in me.exports_start..me.exports_start + me.exports_len {
+        let exp = eng.exports[i];
+        let nm = eng_mod_slice(eng, mod_id, exp.name);
+        let nstart = s.name_bytes.len;
+        s.name_bytes.append(nm);
+        var addr: u32 = 0;
+        match exp.kind {
+            Func => { addr = store_inst_func(s, inst_id, exp.index); },
+            Table => { addr = store_inst_table(s, inst_id, exp.index); },
+            Memory => { addr = store_inst_mem(s, inst_id, exp.index); },
+            Global => { addr = store_inst_global(s, inst_id, exp.index); },
+            Tag => { addr = store_inst_tag(s, inst_id, exp.index); },
+        }
+        s.inst_exports.push(InstExport {
+            name_start: nstart,
+            name_len: nm.len,
+            val: ExternVal { kind: exp.kind, addr: addr },
+        });
+    }
+    s.instances[inst_id].exports_start = ex_start;
+    s.instances[inst_id].exports_len = me.exports_len;
+
+    // 9. Apply active element segments
+    for i in 0..me.elements_len {
+        let el = eng.elements[me.elements_start + i];
+        if el.mode == wdec::SegmentModeKind.Active {
+            let taddr = store_inst_table(s, inst_id, el.table_idx);
+            let off_v, eoff = eval_const_expr(eng, s, mod_id, inst_id, el.offset_expr);
+            if !wtype::err_is_ok(eoff) { return -1, eoff; }
+            let off: u64 = if s.tables[taddr].ty.index_type == wtype::IndexType.I64 { wtype::val_as_u64(off_v) } else { wtype::val_as_u32(off_v) };
+            let eaddr = store_inst_elem(s, inst_id, i as u32);
+            let ei = s.elems[eaddr];
+            let n: u64 = ei.len as u64;
+            if off > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - off {
+                return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds element segment");
+            }
+            var k: u64 = 0;
+            while k < n {
+                let _ = table_set(s, taddr, off + k, s.elem_vals[ei.start + (k as i64)]);
+                k += 1;
+            }
+            s.elems[eaddr].dropped = true;
+        }
+    }
+
+    // 10. Apply active data segments
+    for i in 0..me.data_len {
+        let d = eng.data[me.data_start + i];
+        if d.mode == wdec::SegmentModeKind.Active {
+            let maddr = store_inst_mem(s, inst_id, d.mem_idx);
+            let off_v, eoff = eval_const_expr(eng, s, mod_id, inst_id, d.offset_expr);
+            if !wtype::err_is_ok(eoff) { return -1, eoff; }
+            let off: u64 = if s.mems[maddr].ty.index_type == wtype::IndexType.I64 { wtype::val_as_u64(off_v) } else { wtype::val_as_u32(off_v) };
+            let bytes = eng_mod_slice(eng, mod_id, d.bytes);
+            let ew = mem_write_slice(s, maddr, off, bytes);
+            if !wtype::err_is_ok(ew) { return -1, ew; }
+            let daddr = store_inst_data(s, inst_id, i as u32);
+            s.datas[daddr].dropped = true;
+        }
+    }
+
+    // 11. Run start function if present
+    if me.has_start {
+        let sf = store_inst_func(s, inst_id, me.start_func);
+        var empty_args: wtype::Value[>..] = [];
+        let outcome = invoke_func_with_host(eng, s, sf, empty_args) { k, id => H(k, id) };
+        if outcome.kind == OutcomeKind.Error {
+            return -1, outcome.err;
+        }
+        if outcome.kind == OutcomeKind.Exception {
+            return -1, wtype::err_trap(wtype::TrapCode.Other, "uncaught exception in start function");
+        }
+    }
+
+    return inst_id, wtype::err_ok();
+}
+
+fn instantiate_module(eng: const Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
+    instantiate_module_with_host(eng, s, mod_id) { hk, hid =>
+        let _ = hk;
+        let _ = hid;
+        wtype::err_new(wtype::ErrorKind.Host, "unhandled host function")
+    }
+}

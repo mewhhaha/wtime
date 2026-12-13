@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Build all Goose wtime binaries using goosew and the previous wtime-aot compiler."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+TARGETS = [
+    ("wtime-cli", "src/wtime_cli.goose"),
+    ("wtime-aot", "src/wtime_aot.goose"),
+    ("wtime-wasi", "src/wtime_wasi.goose"),
+    ("wtime-goose", "src/wtime_goose.goose"),
+    ("wtime-conformance", "src/wtime_conformance.goose"),
+    ("wtime-run", "src/wtime_run.goose"),
+    ("wtime-bindgen", "src/wtime_bindgen.goose"),
+    ("wtime-c-api", "src/wtime_c_api.goose"),
+]
+
+
+def find_goosew(explicit: str | None) -> str:
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("GOOSEW"):
+        candidates.append(os.environ["GOOSEW"])
+    found = shutil.which("goosew")
+    if found:
+        candidates.append(found)
+    home = Path.home()
+    candidates.extend(
+        [
+            str(home / ".local/bin/goosew"),
+            str(home / ".local/lib/goose-to-wasm/goosew"),
+            str(ROOT.parent / "goose-to-wasm/build/bin/goosew"),
+        ]
+    )
+    for c in candidates:
+        p = Path(c)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    raise SystemExit(
+        "error: goosew not found. Install goosew or pass --goosew / set GOOSEW."
+    )
+
+
+def find_prev_wtime_aot(explicit: str | None) -> str:
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("WTIME_AOT_BIN"):
+        candidates.append(os.environ["WTIME_AOT_BIN"])
+    found = shutil.which("wtime-aot")
+    if found:
+        candidates.append(found)
+    home = Path.home()
+    candidates.extend(
+        [
+            str(home / ".local/lib/goose-to-wasm/wtime-aot"),
+            str(home / ".local/bin/wtime-aot"),
+            str(home / ".local/lib/pen-runtime/wtime-aot"),
+        ]
+    )
+    for c in candidates:
+        p = Path(c)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    raise SystemExit(
+        "error: previous wtime-aot binary not found. Pass --wtime-aot or set WTIME_AOT_BIN."
+    )
+
+
+def run(cmd: list[str], cwd: Path = ROOT) -> None:
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.write(f"command failed ({proc.returncode}): {' '.join(cmd)}\n")
+        if proc.stdout:
+            sys.stderr.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        raise SystemExit(proc.returncode)
+
+
+def write_launcher(launcher: Path, elf_name: str) -> None:
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+        f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--goosew", help="Path to goosew compiler binary")
+    parser.add_argument(
+        "--wtime-aot", help="Path to previous wtime-aot bootstrap compiler binary"
+    )
+    parser.add_argument(
+        "--backend",
+        default="x64",
+        choices=["x64", "aarch64"],
+        help="Native AOT backend for previous wtime-aot (default: x64)",
+    )
+    parser.add_argument(
+        "--opt", default="-O2", choices=["-O0", "-O1", "-O2"], help="goosew opt level"
+    )
+    parser.add_argument(
+        "--out-dir", default="build", help="Output directory (default: build)"
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Only run goosew --check on all targets",
+    )
+    parser.add_argument(
+        "--target",
+        action="append",
+        help="Build specific target name(s) only (repeatable)",
+    )
+    parser.add_argument(
+        "--clean", action="store_true", help="Remove output directory before building"
+    )
+    args = parser.parse_args()
+
+    out_dir = ROOT / args.out_dir
+    if args.clean and out_dir.exists():
+        shutil.rmtree(out_dir)
+
+    goosew = find_goosew(args.goosew)
+    selected = TARGETS
+    if args.target:
+        wanted = set(args.target)
+        selected = [t for t in TARGETS if t[0] in wanted]
+        if not selected:
+            raise SystemExit(f"error: no matching targets for {args.target}")
+
+    t_all = time.monotonic()
+    for name, src in selected:
+        run([goosew, "--check", src])
+    print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
+
+    if args.check_only:
+        return 0
+
+    prev_aot = find_prev_wtime_aot(args.wtime_aot)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / "goosew-cache"
+    cache_dir.mkdir(exist_ok=True)
+
+    for name, src in selected:
+        t0 = time.monotonic()
+        wasm_path = out_dir / f"{name}.wasm"
+        run(
+            [
+                goosew,
+                src,
+                "--target",
+                "wasm-direct",
+                "--wasm-memory64",
+                "--wasm-max-pages",
+                "65536",
+                "--cache-dir",
+                str(cache_dir),
+                args.opt,
+                "-o",
+                str(wasm_path),
+            ]
+        )
+        elf_path = out_dir / f"{name}.elf"
+        run(
+            [
+                prev_aot,
+                str(wasm_path),
+                "--backend",
+                args.backend,
+                "-o",
+                str(elf_path),
+            ]
+        )
+        elf_path.chmod(
+            elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        )
+        write_launcher(out_dir / name, elf_path.name)
+        dt = (time.monotonic() - t0) * 1000.0
+        print(
+            f"built {name} -> {elf_path.relative_to(ROOT)} "
+            f"({elf_path.stat().st_size // 1024} KiB, {dt:.0f} ms)"
+        )
+
+    # Also emit libwtime_c_api.so via our freshly compiled Goose wtime-aot --cdylib!
+    goose_aot_launcher = out_dir / "wtime-aot"
+    capi_wasm = out_dir / "wtime-c-api.wasm"
+    if goose_aot_launcher.is_file() and capi_wasm.is_file():
+        so_path = out_dir / "libwtime_c_api.so"
+        run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend, "--cdylib", "-o", str(so_path)])
+        print(f"built {so_path.relative_to(ROOT)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
+
+    total_s = time.monotonic() - t_all
+    print(f"all {len(selected)} targets compiled via goosew + previous wtime-aot in {total_s:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

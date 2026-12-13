@@ -1,0 +1,268 @@
+namespace waot;
+
+import std;
+import binary;
+
+let EM_X86_64: u16 = 62;
+let EM_AARCH64: u16 = 183;
+let ET_EXEC: u16 = 2;
+let ET_DYN: u16 = 3;
+
+let ELF_BASE_VADDR: u64 = 0x400000;
+let ELF_CODE_OFFSET: u64 = 0x1000;
+let ELF_CODE_VADDR: u64 = 0x401000;
+
+fn align_up(v: u64, align: u64) -> u64 {
+    (v + align - 1) & ~(align - 1)
+}
+
+fn push_zeros(out: u8[>..]&, count: i64) {
+    for _ in 0..count { out.push(0); }
+}
+
+// Emit a statically linked Linux ELF64 executable (ET_EXEC) with:
+//   - Segment 0 (PT_LOAD, PF_R): ELF header + phdrs at [0..0x1000]
+//   - Segment 1 (PT_LOAD, PF_R|PF_X): code at [0x1000..], vaddr = 0x401000
+//   - Segment 2 (PT_LOAD, PF_R): rodata page-aligned after code
+fn emit_static_elf64(
+    machine: u16,
+    code: const u8[:],
+    rodata: const u8[:],
+    entry_code_off: u64,
+    out: u8[>..]&,
+) -> u64 {
+    let code_len: u64 = code.len as u64;
+    let ro_off: u64 = align_up(ELF_CODE_OFFSET + code_len, 0x1000);
+    let ro_vaddr: u64 = ELF_BASE_VADDR + ro_off;
+    let ro_len: u64 = rodata.len as u64;
+    let phnum: u16 = if ro_len > 0 { 3 } else { 2 };
+
+    // ELF64 Header (64 bytes)
+    out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
+    out.push(2); // ELFCLASS64
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    push_zeros(out, 8);
+    binary::write_u16le(out, ET_EXEC);
+    binary::write_u16le(out, machine);
+    binary::write_u32le(out, 1); // e_version
+    binary::write_u64le(out, ELF_CODE_VADDR + entry_code_off); // e_entry
+    binary::write_u64le(out, 64); // e_phoff
+    binary::write_u64le(out, 0);  // e_shoff
+    binary::write_u32le(out, 0);  // e_flags
+    binary::write_u16le(out, 64); // e_ehsize
+    binary::write_u16le(out, 56); // e_phentsize
+    binary::write_u16le(out, phnum);
+    binary::write_u16le(out, 0);  // e_shentsize
+    binary::write_u16le(out, 0);  // e_shnum
+    binary::write_u16le(out, 0);  // e_shstrndx
+
+    // PHDR 0: ELF header + phdrs (PF_R = 4)
+    binary::write_u32le(out, 1); // PT_LOAD
+    binary::write_u32le(out, 4); // PF_R
+    binary::write_u64le(out, 0);
+    binary::write_u64le(out, ELF_BASE_VADDR);
+    binary::write_u64le(out, ELF_BASE_VADDR);
+    binary::write_u64le(out, 64 + (phnum as u64) * 56);
+    binary::write_u64le(out, 64 + (phnum as u64) * 56);
+    binary::write_u64le(out, 0x1000);
+
+    // PHDR 1: .text (PF_R | PF_X = 5)
+    binary::write_u32le(out, 1); // PT_LOAD
+    binary::write_u32le(out, 5); // PF_R | PF_X
+    binary::write_u64le(out, ELF_CODE_OFFSET);
+    binary::write_u64le(out, ELF_CODE_VADDR);
+    binary::write_u64le(out, ELF_CODE_VADDR);
+    binary::write_u64le(out, code_len);
+    binary::write_u64le(out, code_len);
+    binary::write_u64le(out, 0x1000);
+
+    // PHDR 2: .rodata (PF_R = 4) if non-empty
+    if ro_len > 0 {
+        binary::write_u32le(out, 1); // PT_LOAD
+        binary::write_u32le(out, 4); // PF_R
+        binary::write_u64le(out, ro_off);
+        binary::write_u64le(out, ro_vaddr);
+        binary::write_u64le(out, ro_vaddr);
+        binary::write_u64le(out, ro_len);
+        binary::write_u64le(out, ro_len);
+        binary::write_u64le(out, 0x1000);
+    }
+
+    // Pad to ELF_CODE_OFFSET
+    let pad1 = (ELF_CODE_OFFSET as i64) - out.len;
+    push_zeros(out, pad1);
+    out.append(code);
+
+    if ro_len > 0 {
+        let pad2 = (ro_off as i64) - out.len;
+        push_zeros(out, pad2);
+        out.append(rodata);
+    }
+    return ro_vaddr;
+}
+
+struct ElfSym {
+    name_start: i64 = 0,
+    name_len: i64 = 0,
+    code_off: u64 = 0,
+    size: u64 = 0,
+}
+
+// Emit a Linux ELF64 shared library (ET_DYN) exporting dynamic symbols for wtime-aot cdylib ABI 8
+fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64) -> u64, u64, u64 {
+    let phnum: u64 = if ro_len > 0 { 6 } else { 5 };
+    let hdr_end: u64 = align_up(64 + phnum * 56, 8);
+    let dynsym_len: u64 = ((syms_len + 1) as u64) * 24;
+    let hash_len: u64 = ((3 + syms_len + 1) as u64) * 4;
+    let dynstr_len: u64 = (1 + sym_names_len + syms_len) as u64;
+    let dynamic_len: u64 = 96;
+    let dynsym_off: u64 = hdr_end;
+    let hash_off: u64 = align_up(dynsym_off + dynsym_len, 8);
+    let dynstr_off: u64 = align_up(hash_off + hash_len, 8);
+    let dynamic_off: u64 = align_up(dynstr_off + dynstr_len, 8);
+    let meta_end: u64 = dynamic_off + dynamic_len;
+    let actual_code_off: u64 = align_up(if meta_end > 0x1000 { meta_end } else { 0x1000 }, 0x1000);
+    let actual_ro_off: u64 = align_up(actual_code_off + code_len, 0x1000);
+    let actual_bss_off: u64 = if ro_len > 0 { align_up(actual_ro_off + ro_len, 0x1000) } else { actual_ro_off };
+    return actual_code_off, actual_ro_off, actual_bss_off;
+}
+
+fn emit_cdylib_elf64(
+    machine: u16,
+    code: const u8[:],
+    rodata: const u8[:],
+    sym_names: const u8[:],
+    syms: const ElfSym[:],
+    out: u8[>..]&,
+) {
+    // Layout:
+    // 0x0000: ELF64 header (64) + PHDRs -> .dynsym, .dynstr, .hash, .dynamic (PF_R | PF_W)
+    // code_off: .text (PF_R | PF_X)
+    // ro_off:   .rodata (PF_R, if non-empty)
+    // bss_off:  .data/.bss (PF_R | PF_W, 4 KiB file-backed zero page + 12 KiB BSS = 16 KiB)
+    let code_len: u64 = code.len as u64;
+    let ro_len: u64 = rodata.len as u64;
+    let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len);
+
+    // Build .dynstr
+    var dynstr: u8[>..] = [];
+    dynstr.push(0); // empty string at index 0
+    var sym_str_offs: u32[>..] = [];
+    for s in syms {
+        sym_str_offs.push(dynstr.len as u32);
+        dynstr.append(sym_names[s.name_start..s.name_start + s.name_len]);
+        dynstr.push(0);
+    }
+
+    // Build .dynsym (24 bytes per Elf64_Sym; entry 0 is STN_UNDEF)
+    let nsyms: u32 = (syms.len as u32) + 1;
+    var dynsym: u8[>..] = [];
+    push_zeros(dynsym, 24);
+    for i in syms.len {
+        let s = syms[i];
+        binary::write_u32le(dynsym, sym_str_offs[i]);
+        dynsym.push(0x12); // STB_GLOBAL | STT_FUNC
+        dynsym.push(0);    // STV_DEFAULT
+        binary::write_u16le(dynsym, 1); // shndx = 1 (.text)
+        binary::write_u64le(dynsym, actual_code_off + s.code_off);
+        binary::write_u64le(dynsym, if s.size > 0 { s.size } else { 4 });
+    }
+
+    // Build SysV .hash (1 bucket, nsyms chains)
+    var hash_sec: u8[>..] = [];
+    binary::write_u32le(hash_sec, 1);     // nbucket
+    binary::write_u32le(hash_sec, nsyms); // nchain
+    binary::write_u32le(hash_sec, if syms.len > 0 { 1 } else { 0 }); // bucket[0]
+    binary::write_u32le(hash_sec, 0); // chain[0]
+    for i in syms.len {
+        let next_idx: u32 = if i + 1 < syms.len { (i + 2) as u32 } else { 0 };
+        binary::write_u32le(hash_sec, next_idx);
+    }
+
+    let phnum: u16 = if ro_len > 0 { 6 } else { 5 };
+    let hdr_end: u64 = align_up(64 + (phnum as u64) * 56, 8);
+    let dynsym_off: u64 = hdr_end;
+    let hash_off: u64 = align_up(dynsym_off + (dynsym.len as u64), 8);
+    let dynstr_off: u64 = align_up(hash_off + (hash_sec.len as u64), 8);
+    let dynamic_off: u64 = align_up(dynstr_off + (dynstr.len as u64), 8);
+
+    // Build .dynamic (6 entries * 16 bytes = 96 bytes)
+    var dynamic: u8[>..] = [];
+    binary::write_u64le(dynamic, 4); binary::write_u64le(dynamic, hash_off);   // DT_HASH
+    binary::write_u64le(dynamic, 5); binary::write_u64le(dynamic, dynstr_off); // DT_STRTAB
+    binary::write_u64le(dynamic, 6); binary::write_u64le(dynamic, dynsym_off); // DT_SYMTAB
+    binary::write_u64le(dynamic, 10); binary::write_u64le(dynamic, dynstr.len as u64); // DT_STRSZ
+    binary::write_u64le(dynamic, 11); binary::write_u64le(dynamic, 24); // DT_SYMENT
+    binary::write_u64le(dynamic, 0); binary::write_u64le(dynamic, 0);   // DT_NULL
+    let meta_end: u64 = dynamic_off + (dynamic.len as u64);
+
+    // ELF64 header
+    out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
+    out.push(2); out.push(1); out.push(1); out.push(0);
+    push_zeros(out, 8);
+    binary::write_u16le(out, ET_DYN);
+    binary::write_u16le(out, machine);
+    binary::write_u32le(out, 1);
+    binary::write_u64le(out, 0);  // e_entry
+    binary::write_u64le(out, 64); // e_phoff
+    binary::write_u64le(out, 0);  // e_shoff
+    binary::write_u32le(out, 0);
+    binary::write_u16le(out, 64);
+    binary::write_u16le(out, 56);
+    binary::write_u16le(out, phnum);
+    binary::write_u16le(out, 0);
+    binary::write_u16le(out, 0);
+    binary::write_u16le(out, 0);
+
+    // PHDR 0: metadata + .dynamic (PF_R | PF_W so ld.so can relocate DT_* pointers in place)
+    binary::write_u32le(out, 1); binary::write_u32le(out, 6);
+    binary::write_u64le(out, 0); binary::write_u64le(out, 0); binary::write_u64le(out, 0);
+    binary::write_u64le(out, meta_end); binary::write_u64le(out, meta_end);
+    binary::write_u64le(out, 0x1000);
+
+    // PHDR 1: .text (PF_R | PF_X)
+    binary::write_u32le(out, 1); binary::write_u32le(out, 5);
+    binary::write_u64le(out, actual_code_off); binary::write_u64le(out, actual_code_off); binary::write_u64le(out, actual_code_off);
+    binary::write_u64le(out, code_len); binary::write_u64le(out, code_len);
+    binary::write_u64le(out, 0x1000);
+
+    // PHDR 2: PT_DYNAMIC (2)
+    binary::write_u32le(out, 2); binary::write_u32le(out, 6);
+    binary::write_u64le(out, dynamic_off); binary::write_u64le(out, dynamic_off); binary::write_u64le(out, dynamic_off);
+    binary::write_u64le(out, dynamic.len as u64); binary::write_u64le(out, dynamic.len as u64);
+    binary::write_u64le(out, 8);
+
+    // PHDR 3: PT_GNU_STACK (0x6474e551, PF_R | PF_W = 6 -> non-executable stack!)
+    binary::write_u32le(out, 0x6474E551); binary::write_u32le(out, 6);
+    binary::write_u64le(out, 0); binary::write_u64le(out, 0); binary::write_u64le(out, 0);
+    binary::write_u64le(out, 0); binary::write_u64le(out, 0);
+    binary::write_u64le(out, 16);
+
+    // PHDR 4: .rodata if non-empty
+    if ro_len > 0 {
+        binary::write_u32le(out, 1); binary::write_u32le(out, 4);
+        binary::write_u64le(out, actual_ro_off); binary::write_u64le(out, actual_ro_off); binary::write_u64le(out, actual_ro_off);
+        binary::write_u64le(out, ro_len); binary::write_u64le(out, ro_len);
+        binary::write_u64le(out, 0x1000);
+    }
+
+    // PHDR 5 (or 4): persistent RW .data/.bss state (16 KiB, 4 KiB file-backed zero page)
+    binary::write_u32le(out, 1); binary::write_u32le(out, 6);
+    binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off);
+    binary::write_u64le(out, 0x1000); binary::write_u64le(out, 0x4000);
+    binary::write_u64le(out, 0x1000);
+
+    push_zeros(out, (dynsym_off as i64) - out.len); out.append(dynsym);
+    push_zeros(out, (hash_off as i64) - out.len); out.append(hash_sec);
+    push_zeros(out, (dynstr_off as i64) - out.len); out.append(dynstr);
+    push_zeros(out, (dynamic_off as i64) - out.len); out.append(dynamic);
+    push_zeros(out, (actual_code_off as i64) - out.len); out.append(code);
+    if ro_len > 0 {
+        push_zeros(out, (actual_ro_off as i64) - out.len);
+        out.append(rodata);
+    }
+    push_zeros(out, (actual_bss_off as i64) - out.len);
+    push_zeros(out, 0x1000);
+}
