@@ -8,6 +8,8 @@ import runtime.store;
 import runtime.exec;
 import runtime.host;
 import runtime.gc;
+import runtime.externals;
+import conformance.workers;
 
 fn require(ok: bool, label: const u8[:]) {
     if !ok { print("gc: ", label); exit(1); }
@@ -306,6 +308,82 @@ fn forced(eng: wrt::Engine&, path: const u8[:]) {
     require(s.conts.len == 2, "continuation slot reuse");
 }
 
+fn owned_external(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var drops: i64 = 0;
+    fn sweep() {
+        let _, err = wrt::store_collect_with_release(s) { id, resource =>
+            require(id == 9 && resource == 1007, "owned resource identity");
+            drops += 1;
+        };
+        require(wtype::err_is_ok(err), "external sweep");
+    }
+    let old, err = wrt::create_owned_extern_ref(s, 9, 1007);
+    require(wtype::err_is_ok(err), "external creation");
+    let _, duplicate = wrt::create_owned_extern_ref(s, 9, 555);
+    require(duplicate.kind == wtype::ErrorKind.Host, "ownership collision");
+    sweep();
+    require(drops == 0, "external rooted by publication");
+    var token, e = wrt::root_value(s, old);
+    var clone, ec = wrt::clone_root(s, token);
+    require(wtype::err_is_ok(e) && wtype::err_is_ok(ec), "external root");
+    wrt::release_published(s, [old]);
+    sweep();
+    release(s, token);
+    sweep();
+    require(drops == 0, "external rooted by clone");
+    release(s, clone);
+    sweep();
+    require(drops == 1 && !wrt::external_valid(s, old.ref_val), "retire external");
+    let current, en = wrt::create_extern_ref(s, 9);
+    require(wtype::err_is_ok(en) && current != old && wrt::external_valid(s, current.ref_val), "reused identity");
+    let _, stale = wrt::root_value(s, old);
+    require(stale.kind == wtype::ErrorKind.Host, "stale external");
+    var internal = current;
+    wrt::convert_extern(internal.ref_val, false);
+    let id, found, ok = wrt::extern_identity(s, internal);
+    require(found && wtype::err_is_ok(ok) && id == 9, "preserve internal identity");
+    require(wrt::ref_matches_heap_runtime(eng, s, -1, internal.ref_val, false, wtype::heap_abstract(wtype::HeapKind.Any)), "internal host is any");
+    require(!wrt::ref_matches_heap_runtime(eng, s, -1, internal.ref_val, false, wtype::heap_abstract(wtype::HeapKind.Eq)), "internal host is not eq");
+    let parent = object(s, [internal]);
+    var keep = root(s, parent);
+    wrt::release_published(s, [current]);
+    sweep();
+    require(wrt::external_valid(s, internal.ref_val), "heap field preserves internal resource");
+    release(s, keep);
+    sweep();
+    require(!wrt::external_valid(s, internal.ref_val) && drops == 1, "unowned external release");
+    let again, new_err = wrt::create_owned_extern_ref(s, 9, 1007);
+    require(wtype::err_is_ok(new_err) && again != current, "renew resource");
+    wrt::close_externals(s) { ident, key =>
+        require(ident == 9 && key == 1007, "teardown identity");
+        drops += 1;
+    };
+    require(drops == 2, "teardown with outstanding roots");
+}
+
+fn parked(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var script = wconf::Script {};
+    script.workers.push(wconf::Worker {});
+    s.waiters.push(wrt::AtomicWaiter {});
+    s.stack.push(wtype::val_ref(object(s, [wtype::val_i32(1)])));
+    s.locals.push(wtype::val_ref(object(s, [wtype::val_i32(2)])));
+    wrt::publish_value(s, wtype::val_i32(0));
+    require(s.published.len == 0, "scalar results are not roots");
+    wconf::park_worker(script, s, 0);
+    collect(s, 2, 0);
+    wconf::restore_worker(script, s);
+    let _ = s.stack.pop();
+    collect(s, 1, 1);
+    wconf::park_worker(script, s, 0);
+    script.workers[0].deadline = 0;
+    require(wconf::select_worker(script, s) == -3, "cancel parked worker");
+    collect(s, 0, 1);
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -318,6 +396,8 @@ fn main() {
     providers(eng);
     exceptions(eng);
     reentrant(eng);
+    owned_external(eng);
+    parked(eng);
     let argv = args();
     forced(eng, argv[1]);
 }

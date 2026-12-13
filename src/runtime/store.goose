@@ -326,6 +326,8 @@ struct InstanceRec {
 }
 
 struct AtomicWaiter {
+    parked_start: i64 = 0,
+    parked_len: i64 = 0,
     blocked: bool = false,
     memory: u32 = 0,
     address: u64 = 0,
@@ -353,6 +355,19 @@ struct GcObjRec {
     desc_ref: wtype::RefVal = wtype::RefVal {},
     gen: u64 = 1,
     alive: bool = true,
+}
+
+struct ExternalObject {
+    identity: u32 = 0,
+    generation: u64 = 1,
+    alive: bool = true,
+    owned: bool = false,
+    resource: u64 = 0,
+}
+
+struct ReleasedExternal {
+    identity: u32,
+    resource: u64,
 }
 
 struct RootToken {
@@ -485,6 +500,7 @@ root struct Store {
     scope: i64 = 0,
     quantum: i64 = 0,
     waiters: AtomicWaiter[>..] = [],
+    parked_values: wtype::Value[>..] = [],
     links: LinkEntry[>..] = [],
     link_bytes: u8[>..] = [],
 
@@ -498,6 +514,10 @@ root struct Store {
     roots: RootEntry[>..] = [],
     published: wtype::Value[>..] = [],
     active_roots: wtype::Value[>..] = [],
+    externs: ExternalObject[>..] = [],
+    extern_free: u32[>..] = [],
+    extern_live: i64 = 0,
+    released_externs: ReleasedExternal[>..] = [],
     exns: ExnRec[>..] = [],
     exn_order: u32[>..] = [],
     exn_free: u32[>..] = [],
@@ -1004,7 +1024,7 @@ fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8
 
 fn reserve_objects(s: const Store&, count: i64) -> wtype::Error {
     let n = s.funcs.len + s.mems.len + s.tables.len + s.globals.len + s.instances.len
-        + s.tags.len + s.exn_order.len + s.gc_order.len;
+        + s.tags.len + s.exn_order.len + s.gc_order.len + s.extern_live;
     if n + count > s.limits.max_store_objects {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Store object budget");
     }

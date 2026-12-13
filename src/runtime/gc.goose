@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.externals;
 
 // Logical x64 accounting measured with Rust Store::gc_payload_bytes.
 let GC_HEADER: i64 = 80;
@@ -24,6 +25,17 @@ fn gc_check(s: const Store&, r: wtype::RefVal) -> wtype::Error {
     let obj = s.gc_objs[r.idx];
     if obj.continuation || !obj.alive || obj.gen != r.gen || obj.is_array != (r.kind == wtype::RefKind.Array) {
         return wtype::err_new(wtype::ErrorKind.Host, "stale GC reference");
+    }
+    return wtype::err_ok();
+}
+
+fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
+    if gc_ref(r) { return gc_check(s, r); }
+    if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
+        || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
+        || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
+        || (r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len) {
+        return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
     }
     return wtype::err_ok();
 }
@@ -49,8 +61,8 @@ fn gc_allocate(s: Store&, mod_id: i64, type_idx: u32, array: bool, fields: const
         return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "guest heap object budget exceeded");
     }
     for v in fields {
-        if v.kind == wtype::ValKind.Ref && gc_ref(v.ref_val) {
-            let err = gc_check(s, v.ref_val);
+        if v.kind == wtype::ValKind.Ref {
+            let err = validate_reference(s, v.ref_val);
             if !wtype::err_is_ok(err) { return wtype::RefVal {}, err; }
         }
     }
@@ -95,19 +107,16 @@ fn release_published(s: Store&, values: const wtype::Value[:]) {
 
 // Goose callers explicitly clone and release root registrations.
 fn root_value(s: Store&, value: wtype::Value, object_only: bool = false) -> RootToken, wtype::Error {
-    if object_only || (value.kind == wtype::ValKind.Ref && gc_ref(value.ref_val)) {
-        let valid = gc_check(s, value.ref_val);
+    if object_only || value.kind == wtype::ValKind.Ref {
+        let valid = if object_only { gc_check(s, value.ref_val) } else { validate_reference(s, value.ref_val) };
         if !wtype::err_is_ok(valid) { return RootToken {}, valid; }
     }
-    if value.kind == wtype::ValKind.Ref {
-        let r = value.ref_val;
-        if (r.kind == wtype::RefKind.Exn && !exception_valid(s, r)) || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
-            || (r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len) {
-            return RootToken {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
-        }
-    }
     if !object_only && s.roots.len >= s.limits.max_gc_mark_work {
-        return RootToken {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "host root limit");
+        var count: i64 = 0;
+        for r in s.roots { if !r.object_only { count += 1; } }
+        if count >= s.limits.max_gc_mark_work {
+            return RootToken {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "host root limit");
+        }
     }
     if s.root_serial == 0xffffffffffffffff {
         return RootToken {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "root identity exhaustion");
@@ -215,6 +224,8 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
     var objects: u8[>..] = [];
     var exceptions: u8[>..] = [];
     var continuations: u8[>..] = [];
+    var external: u8[>..] = [];
+    external.resize(s.externs.len, 0);
     objects.resize(s.gc_objs.len, 0);
     exceptions.resize(s.exns.len, 0);
     continuations.resize(s.conts.len, 0);
@@ -230,6 +241,13 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
         remaining -= work;
     }
     fn enqueue(r: wtype::RefVal) {
+        if r.kind == wtype::RefKind.Extern {
+            if !external_valid(s, r) {
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from store_collect;
+            }
+            external[r.idx] = 1;
+            return;
+        }
         if gc_ref(r) {
             let valid = gc_check(s, r);
             if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from store_collect; }
@@ -279,6 +297,9 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
         if e.dropped { continue; }
         for j in e.len { provider(wtype::val_ref(s.elem_vals[e.start + j])); }
     }
+    for w in s.waiters {
+        for j in w.parked_len { provider(s.parked_values[w.parked_start + j]); }
+    }
     for v in s.stack { provider(v); }
     for v in s.locals { provider(v); }
     for root in s.roots {
@@ -314,6 +335,9 @@ fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
             }
             if obj.has_desc { charge(1); enqueue(obj.desc_ref); }
         }
+    }
+    for i in s.externs.len {
+        if s.externs[i].alive && external[i] == 0 { retire_external(s, i); }
     }
     sweep_exceptions(s, exceptions);
     sweep_continuations(s, continuations);
@@ -415,4 +439,12 @@ fn sweep_continuations(s: Store&, marked: const u8[:]) {
     s.cont_frames.append(frames);
     s.cont_labels.clear();
     s.cont_labels.append(labels);
+}
+
+fn store_collect_with_release<Release>(s: Store&) -> CollectionStats, wtype::Error {
+    let stats, err = store_collect(s);
+    if wtype::err_is_ok(err) {
+        drain_external_releases(s) { id, resource => Release(id, resource) };
+    }
+    return stats, err;
 }

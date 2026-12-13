@@ -10,6 +10,7 @@ import types.types;
 import runtime.store;
 import runtime.exec;
 import runtime.host;
+import runtime.externals;
 import conformance.sexpr;
 import conformance.workers;
 import conformance.compatibility;
@@ -145,7 +146,7 @@ fn nan_matches(actual: wtype::Value, canonical: bool) -> bool {
     return false;
 }
 
-recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: wtype::Value) -> bool {
+recursive fn wast_val_matches(s: const wrt::Store&, doc: const SExprDoc&, expected_node: i64, actual: wtype::Value) -> bool {
     if doc.nodes[expected_node].kind != SNodeKind.List { return false; }
     let h = doc.nodes[expected_node].first_child;
     if h < 0 { return false; }
@@ -166,7 +167,7 @@ recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: 
     if op == "either" {
         var alt = a;
         while alt >= 0 {
-            if wast_val_matches(doc, alt, actual) { return true; }
+            if wast_val_matches(s, doc, alt, actual) { return true; }
             alt = doc.nodes[alt].next_sibling;
         }
         return false;
@@ -187,6 +188,10 @@ recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: 
     let exp, ok = parse_wast_const(doc, expected_node);
     if !ok { return false; }
     if exp.kind != actual.kind { return false; }
+    if exp.kind == wtype::ValKind.Ref && exp.ref_val.kind == wtype::RefKind.Extern {
+        let id, found, err = wrt::extern_identity(s, actual);
+        return wtype::err_is_ok(err) && found && id == exp.ref_val.idx && exp.ref_val.external == actual.ref_val.external;
+    }
     return exp.lo == actual.lo && exp.hi == actual.hi && exp.ref_val.kind == actual.ref_val.kind
         && exp.ref_val.idx == actual.ref_val.idx && exp.ref_val.gen == actual.ref_val.gen
         && exp.ref_val.external == actual.ref_val.external;
@@ -247,7 +252,12 @@ fn run_wast_invoke(
         if !ok {
             return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid invoke argument"), .. };
         }
-        args.push(v);
+        if v.kind == wtype::ValKind.Ref && v.ref_val.kind == wtype::RefKind.Extern {
+            var host, err = wrt::create_extern_ref(s, v.ref_val.idx);
+            if !wtype::err_is_ok(err) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: err, .. }; }
+            host.ref_val.external = v.ref_val.external;
+            args.push(host);
+        } else { args.push(v); }
         a = doc.nodes[a].next_sibling;
     }
     let ext, found = wrt::store_instance_export(s, target_inst, exp_name);
@@ -492,7 +502,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 ri = 1;
             }
             while exp_n >= 0 {
-                if ri >= out.results_len || !wast_val_matches(doc, exp_n, s.last_results[out.results_start + ri]) {
+                if ri >= out.results_len || !wast_val_matches(s, doc, exp_n, s.last_results[out.results_start + ri]) {
                     all_ok = false;
                     break;
                 }

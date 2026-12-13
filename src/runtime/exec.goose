@@ -576,10 +576,7 @@ fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Val
     if v.kind != wtype::ValKind.Ref { return true; }
     let r = v.ref_val;
     if r.kind == wtype::RefKind.Null { return null_matches(eng, mod_id, r.heap, ty.ref_type); }
-    if r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len { return false; }
-    if r.kind == wtype::RefKind.Cont && !continuation_valid(s, r) { return false; }
-    if r.kind == wtype::RefKind.Exn && !exception_valid(s, r) { return false; }
-    if gc_ref(r) && gc_check(s, r).kind != wtype::ErrorKind.None { return false; }
+    if validate_reference(s, r).kind != wtype::ErrorKind.None { return false; }
     return ref_matches_heap_runtime(eng, s, mod_id, r, ty.ref_type.nullable, ty.ref_type.heap);
 }
 

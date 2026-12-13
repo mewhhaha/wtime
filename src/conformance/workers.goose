@@ -48,7 +48,6 @@ root struct Script {
     bindings: ScriptBinding[>..] = [],
     frames: wrt::CallFrame[>..] = [],
     labels: wrt::LabelFrame[>..] = [],
-    values: wtype::Value[>..] = [],
 }
 
 fn lookup_binding(doc: const SExprDoc&, sc: const Script&, scope: i64, name: i64, definition: bool) -> i64 {
@@ -118,14 +117,16 @@ fn park_worker(sc: Script&, s: wrt::Store&, node: i64) {
         sc.labels.resize(w.label_start + w.label_cap, wrt::LabelFrame {});
     }
     if w.stack_len + w.locals_len > w.value_cap {
-        w.value_start = sc.values.len;
+        w.value_start = s.parked_values.len;
         w.value_cap = (w.stack_len + w.locals_len) * 2;
-        sc.values.resize(w.value_start + w.value_cap, wtype::Value {});
+        s.parked_values.resize(w.value_start + w.value_cap, wtype::Value {});
     }
     for i in w.frame_count { sc.frames[w.frame_start + i] = s.frames[i]; }
     for i in w.label_count { sc.labels[w.label_start + i] = s.labels[i]; }
-    for i in w.stack_len { sc.values[w.value_start + i] = s.stack[i]; }
-    for i in w.locals_len { sc.values[w.value_start + w.stack_len + i] = s.locals[i]; }
+    for i in w.stack_len { s.parked_values[w.value_start + i] = s.stack[i]; }
+    for i in w.locals_len { s.parked_values[w.value_start + w.stack_len + i] = s.locals[i]; }
+    s.waiters[s.scope].parked_start = w.value_start;
+    s.waiters[s.scope].parked_len = w.stack_len + w.locals_len;
     s.frames.resize(0, wrt::CallFrame {});
     s.labels.resize(0, wrt::LabelFrame {});
     s.stack.resize(0, wtype::Value {});
@@ -137,9 +138,10 @@ fn restore_worker(sc: Script&, s: wrt::Store&) {
     let w = sc.workers[s.scope];
     for i in w.frame_count { s.frames.push(sc.frames[w.frame_start + i]); }
     for i in w.label_count { s.labels.push(sc.labels[w.label_start + i]); }
-    for i in w.stack_len { s.stack.push(sc.values[w.value_start + i]); }
-    for i in w.locals_len { s.locals.push(sc.values[w.value_start + w.stack_len + i]); }
+    for i in w.stack_len { s.stack.push(s.parked_values[w.value_start + i]); }
+    for i in w.locals_len { s.locals.push(s.parked_values[w.value_start + w.stack_len + i]); }
     if w.waiting { s.stack.push(wtype::val_u32(s.waiters[s.scope].result)); }
+    s.waiters[s.scope].parked_len = 0;
     s.fuel_remaining = w.fuel;
     sc.workers[s.scope].frame_count = 0;
 }
@@ -162,6 +164,7 @@ fn select_worker(sc: Script&, s: wrt::Store&) -> i64 {
                     // join through the ordinary completion path.
                     sc.workers[id].next = -1;
                     sc.workers[id].deadline = -1;
+                    s.waiters[id].parked_len = 0;
                     s.waiters[id].blocked = false;
                     s.scope = id;
                     return -3;
