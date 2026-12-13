@@ -775,6 +775,19 @@ fn decode_single_body_into(
 ) -> wtype::Error {
     let sp = m.bodies[bi].body_span;
     var b = Reader { data: bytes[sp.start..sp.end], pos: 0, base: sp.start, features: features };
+    let el = decode_body_locals(b, limits, m, bi, total_locals);
+    if !wtype::err_is_ok(el) { return el; }
+    let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
+    if !wtype::err_is_ok(eexpr) { return eexpr; }
+    let efin = r_finish(b);
+    if !wtype::err_is_ok(efin) { return efin; }
+    m.bodies[bi].insns_start = expr_sp.start;
+    m.bodies[bi].insns_len = expr_sp.len;
+    return wtype::err_ok();
+}
+
+fn decode_body_locals(b: Reader&, limits: const wtype::ResourceLimits&, m: Module&, bi: i64,
+                      total_locals: i64&) -> wtype::Error {
     let n_local_decls, enld = r_count(b);
     if !wtype::err_is_ok(enld) { return enld; }
     let locs_start = m.local_types.len;
@@ -797,14 +810,8 @@ fn decode_single_body_into(
     }
     if fn_locals > limits.max_locals { m.budget.over_locals = true; }
     if total_locals > limits.max_total_locals { m.budget.over_total_locals = true; }
-    let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
-    if !wtype::err_is_ok(eexpr) { return eexpr; }
-    let efin = r_finish(b);
-    if !wtype::err_is_ok(efin) { return efin; }
     m.bodies[bi].locals_start = locs_start;
     m.bodies[bi].locals_len = fn_locals;
-    m.bodies[bi].insns_start = expr_sp.start;
-    m.bodies[bi].insns_len = expr_sp.len;
     return wtype::err_ok();
 }
 

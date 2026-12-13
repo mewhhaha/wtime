@@ -27,7 +27,15 @@ struct CtrlFrame {
     init_mark: i64 = 0,
 }
 
+struct FunctionBounds {
+    stack_peak: i64 = 0,
+    maximum_nesting: i64 = 1,
+}
+
 root struct ValState {
+    collect_bounds: bool = false,
+    current: FunctionBounds = FunctionBounds {},
+    bounds: FunctionBounds[>..] = [],
     type_work_left: i64 = 0,
     instruction: i64 = -1,
     stack: Operand[>..<] = [],
@@ -1079,10 +1087,9 @@ fn validate_function_body(
     return err;
 }
 
-fn validate_body_inner(
+fn begin_body(
     m: const wdec::Module&,
     features: const wtype::FeatureSet&,
-    limits: const wtype::ResourceLimits&,
     body_idx: i64,
     st: ValState&,
 ) -> wtype::Error {
@@ -1090,6 +1097,7 @@ fn validate_body_inner(
     let fn_ty = m.subtypes[tidx];
     let body = m.bodies[body_idx];
 
+    st.current = FunctionBounds {};
     st.stack.clear();
     st.ctrls.clear();
     st.block_types.clear();
@@ -1127,9 +1135,31 @@ fn validate_body_inner(
         init_mark: 0,
     });
 
-    let max_stack = limits.max_stack_height;
+    return wtype::err_ok();
+}
 
-    for ip in body.insns_start..body.insns_start + body.insns_len {
+fn validate_body_inner(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&,
+    body_idx: i64,
+    st: ValState&,
+) -> wtype::Error {
+    let init = begin_body(m, features, body_idx, st);
+    if !wtype::err_is_ok(init) { return init; }
+    let body = m.bodies[body_idx];
+    let e = validate_body_ops(m, features, limits.max_stack_height, st, body.insns_start, body.insns_len);
+    if !wtype::err_is_ok(e) { return e; }
+    if st.ctrls.len != 0 {
+        return wtype::err_new(wtype::ErrorKind.Validation, "unclosed control block");
+    }
+    return wtype::err_ok();
+}
+
+// A streamed projection feeds this same validator one instruction at a time.
+fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&, max_stack: i64,
+                     st: ValState&, start_ip: i64, count_ops: i64) -> wtype::Error {
+    for ip in start_ip..start_ip + count_ops {
         st.instruction = ip;
         let ins = m.insns[ip];
         let op = ins.opcode;
@@ -2025,14 +2055,15 @@ fn validate_body_inner(
         } else {
             return wtype::err_new(wtype::ErrorKind.Validation, "unknown instruction during validation");
         }
+        if st.collect_bounds {
+            if st.current.stack_peak < st.stack.len { st.current.stack_peak = st.stack.len; }
+            if st.current.maximum_nesting < st.ctrls.len { st.current.maximum_nesting = st.ctrls.len; }
+        }
         if st.ctrls.len > max_stack || st.stack.len > max_stack {
             return wtype::err_new(wtype::ErrorKind.ResourceLimit, "validation stack limit exceeded");
         }
     }
 
-    if st.ctrls.len != 0 {
-        return wtype::err_new(wtype::ErrorKind.Validation, "unclosed control block");
-    }
     return wtype::err_ok();
 }
 
@@ -2332,7 +2363,26 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
         if bi < cache.len && cache[bi].hit { continue; }
         let eb = validate_function_body(m, features, limits, bi, st);
         if !wtype::err_is_ok(eb) { return eb; }
+        if st.collect_bounds { st.bounds.push(st.current); }
     }
 
+    return wtype::err_ok();
+}
+
+// Keep the decoded bytes and policy in this scope. The consumer receives
+// read-only borrows only after the last body passes validation.
+fn with_validated_module<Visit>(bytes: const u8[:], cfg: wtype::Config) -> wtype::Error {
+    let ef = wtype::features_validate(cfg.features);
+    if !wtype::err_is_ok(ef) { return ef; }
+    var m = wdec::Module {};
+    let ed = wdec::decode_module(bytes, cfg.features, cfg.limits, m);
+    if !wtype::err_is_ok(ed) { return ed; }
+    var st = ValState { collect_bounds: true, .. };
+    let ev = validate_active(m, cfg.features, cfg.limits, st, wdec::NO_BODY_CACHE);
+    if !wtype::err_is_ok(ev) { return ev; }
+    let decoded: const wdec::Module& = m;
+    let policy: const wtype::Config& = cfg;
+    let bounds: const FunctionBounds[:] = st.bounds;
+    Visit(decoded, policy, bounds);
     return wtype::err_ok();
 }

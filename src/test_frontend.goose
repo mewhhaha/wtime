@@ -8,6 +8,7 @@ import decode.decoder;
 import decode.module;
 import validate.validator;
 import validate.streaming;
+import validate.projected;
 
 // These Rust assertions inspect successful decodes beyond the verdict.
 fn decoded_fields(m: const wdec::Module&, name: const u8[:]) -> bool {
@@ -56,7 +57,66 @@ fn decoded_fields(m: const wdec::Module&, name: const u8[:]) -> bool {
     return true;
 }
 
-fn check(bytes: const u8[:], cfg: const wtype::Config&, stage: const u8[:], name: const u8[:]) -> wtype::Error {
+fn projection_matches(bytes: const u8[:], cfg: const wtype::Config&, name: const u8[:]) -> bool {
+    let batches = name == "acceptance::projected_validation_checks_discarded_ops_and_aggregate_limits";
+    let scalar = name == "acceptance::streamed_scalar_operands_match_full_decoding";
+    let tables = name == "acceptance::streaming_projection_rejects_bad_tails_and_preserves_complex_operands";
+    if !batches && !scalar && !tables { return true; }
+    var arena = wdec::Module {};
+    var p = wval::ProjectedModule { projection: arena, .. };
+    var ops: u16[>..] = [];
+    var sizes: i64[>..] = [];
+    fn init(bi: i64, size: i64) { sizes.push(size); }
+    fn visit(bi: i64, op: wdec::Instruction) -> bool {
+        ops.push(op.opcode);
+        return scalar || (tables && op.opcode == 0x0e);
+    }
+    let projected = if batches { wval::try_validate_projected_with(p, bytes, cfg, init, visit) }
+        else { wval::try_validate_streaming_with(p, bytes, cfg, init, visit) };
+    var full = wdec::Module {};
+    let ed = wdec::decode_module(bytes, cfg.features, cfg.limits, full);
+    if !wtype::err_is_ok(ed) { return !projected && !p.ready; }
+    let ev = wval::validate_module(full, cfg.features, cfg.limits);
+    if !wtype::err_is_ok(ev) || (batches && cfg.limits.max_instructions == 4) { return !projected && !p.ready; }
+    if !projected || !p.ready || p.instruction_counts.len != full.bodies.len || sizes.len != full.bodies.len { return false; }
+    var restored = wdec::Module {};
+    var pos: i64 = 0;
+    for bi in full.bodies.len {
+        let body = full.bodies[bi];
+        let size = if batches { body.insns_len } else { body.body_span.end - body.body_span.start };
+        if sizes[bi] != size || p.instruction_counts[bi] != body.insns_len { return false; }
+        let e = wval::decode_body(p, bi, restored);
+        if !wtype::err_is_ok(e) || restored.bodies[bi].insns_len != body.insns_len { return false; }
+        for i in body.insns_len {
+            let idx = body.insns_start + i;
+            let ip = restored.bodies[bi].insns_start + i;
+            if ops[pos] != full.insns[idx].opcode || restored.insns[ip] != full.insns[idx]
+                || restored.insn_offsets[ip] != full.insn_offsets[idx] { return false; }
+            pos += 1;
+        }
+    }
+    let oob = wval::decode_body(p, full.bodies.len, restored);
+    if wtype::err_is_ok(oob) || pos != ops.len || arena.insn_offsets.len != 0 { return false; }
+    if batches {
+        var filtered = wdec::Module {};
+        var q = wval::ProjectedModule { projection: filtered, .. };
+        fn keep(op: wdec::Instruction) -> bool { return op.opcode == 0x20; }
+        if !wval::try_validate_projected(q, bytes, cfg, keep) { return false; }
+        return arena.bodies[1].locals_len == 2 && arena.insns.len == 0 && filtered.insns.len == 1
+            && filtered.insns[0].opcode == 0x20 && filtered.insns[0].a == 2;
+    }
+    if tables {
+        var shallow = cfg;
+        shallow.limits.max_stack_height = 1;
+        var second = wdec::Module {};
+        var q = wval::ProjectedModule { projection: second, .. };
+        if wval::try_validate_streaming_with(q, bytes, shallow, init, visit) { return false; }
+        return arena.insns.len == 1 && arena.insns[0] == full.insns[2] && arena.u32_pool == full.u32_pool;
+    }
+    return arena.insns == full.insns;
+}
+
+fn check(bytes: const u8[:], cfg: const wtype::Config&, stage: const u8[:], name: const u8[:], out: u8[>..]&) -> wtype::Error {
     var m = wdec::Module {};
     if stage == "decode" {
         let e = wdec::decode_module(bytes, cfg.features, cfg.limits, m);
@@ -66,9 +126,11 @@ fn check(bytes: const u8[:], cfg: const wtype::Config&, stage: const u8[:], name
     let ef = wtype::features_validate(cfg.features);
     if !wtype::err_is_ok(ef) { return ef; }
     if stage == "stream" { return wval::validate_module_streaming(bytes, cfg.features, cfg.limits, m); }
-    let ed = wdec::decode_module(bytes, cfg.features, cfg.limits, m);
-    if !wtype::err_is_ok(ed) { return ed; }
-    return wval::validate_module(m, cfg.features, cfg.limits);
+    fn report(decoded: const wdec::Module&, policy: const wtype::Config&, bounds: const wval::FunctionBounds[:]) {
+        if bounds.len != decoded.bodies.len || decoded.bytes != bytes || policy != cfg { exit(1); }
+        for b in bounds { format(out, " ", b.stack_peak, "/", b.maximum_nesting); }
+    }
+    return wval::with_validated_module(bytes, cfg, report);
 }
 
 fn main() {
@@ -140,8 +202,10 @@ fn main() {
         else { exit(2); }
         pos += 2;
     }
-    let err = check(bytes, cfg, argv[1], argv[4]);
-    if wtype::err_is_ok(err) { print("None"); }
+    if argv[1] == "validate" && !projection_matches(bytes, cfg, argv[4]) { print("projection mismatch"); exit(1); }
+    var bounds: u8[>..] = [];
+    let err = check(bytes, cfg, argv[1], argv[4], bounds);
+    if wtype::err_is_ok(err) { print("None", bounds); }
     else {
         var msg: u8[>..] = [];
         wtype::format_error(msg, err);

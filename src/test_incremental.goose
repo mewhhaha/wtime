@@ -54,7 +54,25 @@ fn check(limit: i64, bad: bool) {
     }
 }
 
+fn validation_ownership() {
+    var bytes: u8[8] = [0, 97, 115, 109, 1, 0, 0, 0];
+    var cfg = wtype::config_all_phase3();
+    var calls: i64 = 0;
+    fn inspect(m: const wdec::Module&, policy: const wtype::Config&, bounds: const wval::FunctionBounds[:]) {
+        calls += 1;
+        cfg.features.simd128 = false;
+        cfg.limits.max_types = 1;
+        bytes[1] = 0;
+        require(policy.features.simd128 && policy.limits.max_types != 1 && m.bytes[1] == 97, "retained bytes and policy");
+    }
+    let valid = wval::with_validated_module(bytes, cfg, inspect);
+    require(wtype::err_is_ok(valid) && calls == 1 && bytes[1] == 0 && !cfg.features.simd128, "owned snapshot");
+    let bad = wval::with_validated_module(bytes, cfg, inspect);
+    require(!wtype::err_is_ok(bad) && calls == 1, "failed validation cannot publish a module");
+}
+
 fn main() {
+    validation_ownership();
     for limit in 1..21 { check(limit, false); }
     check(20, true);
 }

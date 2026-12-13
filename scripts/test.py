@@ -39,6 +39,40 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
+def test_validation_access(tmp: Path, goosew: str) -> None:
+    """Check the three Rust ValidatedModule compile-fail contracts at the Goose callback boundary."""
+    source = tmp / "validation_access.goose"
+    for folder in ("types", "decode", "validate"):
+        (tmp / folder).symlink_to(ROOT / "src" / folder, target_is_directory=True)
+    valid = """import std;
+import types.features;
+import decode.module;
+import validate.validator;
+fn inspect(m: wdec::Module&, cfg: wtype::Config&, bounds: const wval::FunctionBounds[:]) {
+    print(m.functions.len);
+}
+fn main() {
+    let bytes: u8[8] = [0,97,115,109,1,0,0,0];
+    let cfg = wtype::config_all_phase3();
+    var unchecked = wdec::Module {};
+    let e = wval::with_validated_module(bytes, cfg, inspect);
+    print(e.has_offset);
+}
+"""
+    source.write_text(valid)
+    cmd = [goosew, "--check", str(source)]
+    run(cmd)
+    for before, after, diagnostic in [
+        ("print(m.functions.len);", "cfg.features.simd128 = false;", "read-only storage"),
+        ("print(m.functions.len);", "m.functions.clear();", "requires writable storage"),
+        ("module(bytes, cfg", "module(unchecked, cfg", "no overload matches"),
+    ]:
+        source.write_text(valid.replace(before, after))
+        result = run(cmd, expect=1)
+        if diagnostic not in result.stderr:
+            raise AssertionError(f"unexpected compile failure for {after}\n{result.stderr}")
+
+
 def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> None:
     ledger = json.loads((ROOT / "docs/architecture/opcodes.json").read_bytes())
     assigned = [row["encoding"] for row in ledger["instructions"]]
@@ -677,6 +711,8 @@ def main() -> int:
              str(ROOT / "tests/fixtures/rollback/growth.wat"), "-o", str(growth)])
         run([str(rollback), "--allow-files", "/", "--", str(growth)])
         print("  [PASS] failed instantiation, escape through imports and retained growth")
+        test_validation_access(tmp, goosew)
+        print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")

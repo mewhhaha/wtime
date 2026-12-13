@@ -29,7 +29,7 @@ RECORDER = r"""
         let name = t.name().unwrap_or("unknown");
         let file = std::path::PathBuf::from(dir).join(format!("@FUNC@-{}-{id}",std::process::id()));
         std::fs::write(file.with_extension("wasm"), bytes).unwrap();
-        let verdict = match &out { Ok(_) => "None".to_owned(), Err(e) => e.to_string() };
+        let verdict = match &out { Ok(_module) => @SUCCESS@, Err(e) => e.to_string() };
         std::fs::write(file.with_extension("txt"),
             format!("{name}\n{features:?}\n{@POLICY@:?}\n{verdict}")).unwrap();
     }
@@ -54,7 +54,11 @@ def capture(tmp):
         src = path.read_text()
         start = src.index(f"pub fn {func}(")
         end = src.index("{", start) + 1
-        wrapper = src[start:end] + RECORDER.replace("@FUNC@", func).replace("@POLICY@", policy)
+        success = ('format!("None{}", _module.function_bounds().iter().map(|b| '
+                   'format!(" {}/{}", b.stack_peak, b.maximum_nesting)).collect::<String>())'
+                   if func == "validate" else '"None".to_owned()')
+        recorder = RECORDER.replace("@FUNC@", func).replace("@POLICY@", policy)
+        wrapper = src[start:end] + recorder.replace("@SUCCESS@", success)
         original = src[start:].replace(f"pub fn {func}(", f"fn {func}_recorded(", 1)
         path.write_text(src[:start] + wrapper + original)
     subprocess.run(["cargo", "test", "--locked", "--all-features", "-p", "wtime-decode",
@@ -107,11 +111,13 @@ def replay(tmp, harness):
                 actual = result.stdout.rstrip("\n") if not result.returncode else f"exit {result.returncode} {result.stdout} {result.stderr}"
             except subprocess.TimeoutExpired:
                 actual = "timeout"
-            if actual == expected:
+            # Only the full validator exposes per-function stack and nesting bounds.
+            verdict = "None" if mode == "stream" and expected.startswith("None ") else expected
+            if actual == verdict:
                 matched[mode] += 1
             else:
                 failures += 1
-                print(f"{mode} {name} module {module} policy {policy} expected {expected!r}, got {actual!r}")
+                print(f"{mode} {name} module {module} policy {policy} expected {verdict!r}, got {actual!r}")
     print(f"Matched {matched['decode']}/545 decoder, {matched['validate']}/497 validator, "
           f"{matched['stream']}/497 streaming validator results")
     return int(failures != 0)
