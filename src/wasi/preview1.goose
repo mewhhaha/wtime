@@ -415,14 +415,7 @@ fn dispatch_preview1(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Err
         if !wrt::mem_check_range(s, maddr, ptr, ln as u64) { return errno(s, ERRNO_FAULT); }
         var buf: u8[>..] = [];
         buf.resize(ln, 0);
-        if s.wasi_seeded {
-            var word: u64 = 0;
-            for i in ln {
-                if (i & 7) == 0 { word = wasi_random_word(s); }
-                buf[i] = word as! u8;
-                word >>= 8;
-            }
-        } else if ln > 0 && !random_bytes(buf) { return errno(s, ERRNO_IO); }
+        if !wasi_random_fill(s, buf) { return errno(s, ERRNO_IO); }
         let ew = wrt::mem_write_slice(s, maddr, ptr, buf);
         if !wtype::err_is_ok(ew) { return ew; }
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));

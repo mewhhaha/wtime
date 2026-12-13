@@ -612,6 +612,10 @@ root struct Store {
     wasi_auto_step: u64 = 0,
     wasi_seeded: bool = false,
     wasi_seed: u64 = 0,
+    // These are instance data even when multiple Stores share one linker.
+    wasi_insecure_state: u64 = 0,
+    wasi_has_seed_pair: bool = false,
+    wasi_seed_pair: u64[2] = [0; 2],
     wasi_exited: bool = false,
     wasi_exit_code: i32 = 0,
     host_args_bytes: u8[>..] = [],

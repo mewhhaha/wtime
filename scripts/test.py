@@ -876,6 +876,11 @@ def main() -> int:
         if written.stdout != "permit-ok" + "\0" * 70000 or written.stderr:
             raise AssertionError(f"Unexpected Preview 2 output ({len(written.stdout)} bytes): {written.stderr}")
         print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
+        random_host = build_test(tmp, "preview2_random", goosew, bootstrap)
+        fixtures = ROOT / "tests/fixtures/wasi"
+        run([str(random_host), "--allow-files", str(fixtures), "--",
+             str(fixtures / "random-store.wasm"), str(fixtures / "random-terminal.wasm")])
+        print("  [PASS] Preview 2 per-Store random streams, seed pairs, byte cap and terminal overrides")
         test_validation_access(tmp, goosew)
         print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)

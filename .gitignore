@@ -7,4 +7,4 @@ __pycache__/
 !tests/fixtures/feature_profiles/*.wasm
 !tests/fixtures/continuations/*.wasm
 !tests/fixtures/rollback/*.wasm
-!tests/fixtures/wasi/preview1.wasm
+!tests/fixtures/wasi/*.wasm

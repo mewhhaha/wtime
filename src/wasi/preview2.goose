@@ -5,6 +5,7 @@ import os;
 import dictionary;
 import wasi.clock;
 import wasi.stdio;
+import wasi.random;
 import component.linker;
 import component.resource;
 import component.indirect;
@@ -60,6 +61,9 @@ root struct Preview2 {
     own_error: i64 = 0,
     stream_error: i64 = 0,
     bytes_ty: i64 = 0,
+    seed_ty: i64 = 0,
+    detect_terminals: bool = false,
+    terminal_overrides: i64[3] = [-1; 3],
     read_result: i64 = 0,
     output: u32 = 0,
     own_output: i64 = 0,
@@ -238,6 +242,8 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     ctx.error_id = err_id;
     ctx.own_error = own_err;
     ctx.bytes_ty = bytes;
+    let random = add_random(l, bytes, ctx.seed_ty);
+    if random.kind != wcomp::ComponentErrorKind.None { return random; }
     // stdout, stderr and streams expose the very same nominal resource.
     ctx.output = wcomp::fresh_resource_type_id();
     ctx.own_output = wcomp::handle_type(l, ctx.output, true);
@@ -498,6 +504,9 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if id >= P2_RANDOM_BYTES && id <= P2_INSECURE_SEED {
+        return p2_random(s, inst, ctx.bytes_ty, ctx.seed_ty, id, args, result);
+    }
     if id == P2_STDOUT || id == P2_STDERR {
         ctx.next_output += 1;
         let err = p2_handle(inst, result, ctx.output, ctx.own_output, ctx.next_output);
@@ -537,7 +546,8 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         let fd: i64 = if id == P2_TERM_IN { 0 } else if id == P2_TERM_OUT { 1 } else { 2 };
         let ty = if fd == 0 { ctx.terminal_in } else { ctx.terminal_out };
         result.ty = ty;
-        if stdio_terminal(fd) {
+        let mode = ctx.terminal_overrides[fd];
+        if mode > 0 || (mode < 0 && ctx.detect_terminals && stdio_terminal(fd)) {
             let own = inst.bindings.fields[inst.bindings.types[ty-128].first].ty;
             let resource = if fd == 0 { ctx.terminal_in_id } else { ctx.terminal_out_id };
             var handle = wcomp::ComponentVal {};

@@ -11,7 +11,7 @@ import component.canonical;
 import wasi.preview2;
 
 fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, bool, wcomp::ComponentError {
-    var ctx = Preview2 {};
+    var ctx = Preview2 { detect_terminals: true, .. };
     s.wasi_clock_origin = clock_ns() as! u64;
     var l = wcomp::ComponentLinker {};
     let registered = add_preview2(l, ctx);

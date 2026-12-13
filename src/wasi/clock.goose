@@ -34,15 +34,32 @@ fn wasi_peek_time(s: const wrt::Store&, id: u32) -> u64 {
 fn wasi_deterministic_random(s: wrt::Store&, seed: u64) {
     s.wasi_seeded = true;
     s.wasi_seed = seed;
+    s.wasi_insecure_state = 0;
+    s.wasi_has_seed_pair = false;
 }
 
 // SplitMix64, with a new little-endian word for each partial final chunk.
 fn wasi_random_word(s: wrt::Store&) -> u64 {
     s.wasi_seed += 0x9e3779b97f4a7c15;
-    var z = s.wasi_seed;
+    return splitmix64(s.wasi_seed);
+}
+
+fn splitmix64(state: u64) -> u64 {
+    var z = state;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
     return z ^ (z >> 31);
+}
+
+fn wasi_random_fill(s: wrt::Store&, dst: u8[:]) -> bool {
+    if !s.wasi_seeded { return dst.len == 0 || random_bytes(dst); }
+    var word: u64 = 0;
+    for i in dst.len {
+        if (i & 7) == 0 { word = wasi_random_word(s); }
+        dst[i] = word as! u8;
+        word >>= 8;
+    }
+    return true;
 }
 
 struct PollEvent {

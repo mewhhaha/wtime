@@ -142,13 +142,25 @@ def main():
     # precompiles it and deserializes the result in a fresh Engine.
     case = test.read_text().split("fn real_wasip2_component_precompiled_cwasm_round_trip_and_execution()", 1)[1]
     source = case.split('r#"', 1)[1].split('"#', 1)[0]
+    # Isolate the original random checks from filesystem operations that
+    # require preopens. Keep the original declarations and assertions.
+    multi = test.with_name("real_wasip2.rs").read_text()
+    begin = multi.index('#[link(wasm_import_module = "wasi:random/random@0.2.12")]')
+    end = multi.index("fn main()", begin)
+    checks = multi[multi.index("    // 3. Random:"):multi.index("    // 4. Clocks")]
+    if "getentropy(" not in checks or "wasi_random_u64()" not in checks:
+        raise SystemExit("missing random assertions in Rust guest source")
+    entropy = ("use std::collections::HashMap;\n" + multi[begin:end] +
+               "fn main() {\n" + checks + '    println!("random checks passed");\n}\n')
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         hello = compile_guest(args.reference, tmp, "hello_cwasm", source)
         cli = compile_guest(args.reference, tmp, "arguments", ARGS)
         poll = compile_guest(args.reference, tmp, "poll", POLL)
         inputs = compile_guest(args.reference, tmp, "input", INPUT)
+        random_guest = compile_guest(args.reference, tmp, "entropy", entropy)
         cases = [
+            ([random_guest], b"random checks passed\n", b""),
             ([hello], b"hello-from-cwasm:unknown:5050\n", b""),
             (["--env", "CWASM_WHO=track3", hello], b"hello-from-cwasm:track3:5050\n", b""),
             (["--env", "A=café", "--env=B=x=y", cli, "--", "", "two words", "--", "hello"],

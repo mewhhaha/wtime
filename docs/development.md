@@ -239,18 +239,25 @@ python3 -B scripts/check_component_commands.py --oracle "$RUST/tools/wtime-compo
 
 Add `--capture` to regenerate the fixture from a fresh TLS host test run, or also pass `--records DIR` to reuse its recorded binaries. The comparison covers all 11 distinct valid commands smaller than 1,000 bytes containing `wasi:cli/run@0.2` and seven variations. Exact matches went from 0/11 to 11/11 for the original commands. Five variations match exactly. For unaligned and out-of-bounds pointers the exit status, output, error and guest function match. Rust prints native code offsets and Goose prints the interpreter instance. The comparison checks both trace formats and reports the differences. Add `--strict-traces` to make both differences fail the check.
 
-The [Rust guest comparison](../scripts/check_wasip2.py) builds four programs with `rustc --target wasm32-wasip2` from the reference toolchain. The first is the source from `real_wasip2_component_precompiled_cwasm_round_trip_and_execution`. The additional guests exercise arguments, UTF-8 environment variables, both clocks, sleep and repeated borrowed handles in a poll. Run it with the original checkout and CLI.
+The [Rust guest comparison](../scripts/check_wasip2.py) builds five programs with `rustc --target wasm32-wasip2` from the reference toolchain. The first is the source from `real_wasip2_component_precompiled_cwasm_round_trip_and_execution`. The additional guests exercise arguments, UTF-8 environment variables, both clocks, sleep and repeated borrowed handles in a poll. Run it with the original checkout and CLI.
 
 ```sh
 (cd "$RUST" && rustup target add wasm32-wasip2)
 python3 -B scripts/check_wasip2.py "$RUST" --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
 
-All four raw component runs match the reference on status, stdout and stderr. This includes `--env CWASM_WHO=track3` and the default empty environment. Precompiling and reloading the serialized `.cwasm` part of the original test remains open. The [stream tests](../src/test_preview2.goose) check that writes consume permits, excess requests trap and a 70,000-byte blocking zero-fill reaches stdout intact. The original file-backed stream case remains open. On Linux x64, the [host imports](../src/wasi/linux/stdio.goose) support standard stream readiness, terminal detection and reads of up to 64 KiB. Polling combines timers and standard streams and preserves duplicate indices. The host checks output readiness before granting a 64 KiB permit. A write can still block if less capacity is available. The [bootstrap variant](../src/wasi/stdio.goose) reports inherited stdin readiness as unavailable. Both hosts support buffered input.
+All eight runs match the reference on status, stdout and stderr. This includes `--env CWASM_WHO=track3` and the default empty environment. Precompiling and reloading the serialized `.cwasm` part of the original test remains open. The [stream tests](../src/test_preview2.goose) check that writes consume permits, excess requests trap and a 70,000-byte blocking zero-fill reaches stdout intact. The original file-backed stream case remains open. On Linux x64, the [host imports](../src/wasi/linux/stdio.goose) support standard stream readiness, terminal detection and reads of up to 64 KiB. Polling combines timers and standard streams and preserves duplicate indices. The host checks output readiness before granting a 64 KiB permit. A write can still block if less capacity is available. The [bootstrap variant](../src/wasi/stdio.goose) reports inherited stdin readiness as unavailable. Both hosts support buffered input.
 
 The original nonblocking stdin component from the TLS capture now runs on Linux x64. The command comparison keeps an empty pipe open, repeats with a closed pipe and then with a filled pipe. All three match Rust. The Rust guest comparison also checks a 76,800-byte file split into reads of 65,536 and 11,264 bytes, delayed input on a pipe, and a pseudo-terminal. The guest must echo the input before the writer closes.
 
-Of the six larger programs in the TLS capture, the stdin and first Rust guest now run. The other four first fail on filesystem types (two), random data (one) or HTTP types (one). These first failures do not enumerate every missing import.
+The [random interfaces](../src/wasi/random.goose) use the Store's WASI random source. The insecure byte and word calls share a separate sequence, and repeated `insecure-seed` calls return one cached pair per Store. The [embedding tests](../src/test_preview2_random.goose) run two binaries captured by the TLS host tests at `2fe6f48`. The inputs in [tests/fixtures/wasi](../tests/fixtures/wasi) are the original bytes from the following two tests.
+
+| Fixture | Rust test | Checks |
+| --- | --- | --- |
+| `random-store.wasm` | `remediation_regressions.rs` finding 20 | Three Stores on one linker, seeded 1111, 2222 and 1111. Compare both seed words, the next insecure word and 16 bytes with Rust. Check rejection above the 16 MiB request cap. |
+| `random-terminal.wasm` | `wasi_http_sockets_async.rs` test `wasi_p2_random_insecure_and_cli_terminals` | The guest checks byte count, a nonzero first word, distinct words, cached seeds and terminal masks 0 and 3. |
+
+The Rust guest comparison also compiles the random assertions from `real_wasip2.rs` separately. It checks HashMap behavior, distinct `get-random-u64` results and a nonzero `getentropy` buffer. This is partial coverage of the original multi-feature test. Of six larger programs in the TLS capture, the nonblocking stdin program and the first Rust guest now run. The other four first fail on filesystem types (three) or HTTP types (one). These first failures do not enumerate every missing import.
 
 ## Binding generator
 
