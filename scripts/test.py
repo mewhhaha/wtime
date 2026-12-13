@@ -94,6 +94,7 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     (root / "orig.txt").write_bytes(b"hardlink-data")
     (root / "absolute").symlink_to(root / "orig.txt")
     shutil.copyfile(ROOT / "tests/fixtures/wasi/filesystem.wasm", root / "filesystem.wasm")
+    shutil.copyfile(ROOT / "tests/fixtures/wasi/open-return.wasm", root / "open-return.wasm")
     for name in ("one.txt", "two.txt"):
         (root / "sub" / name).touch()
     elf = build_linux_test(tmp, "preview2_files", goosew, bootstrap)
@@ -732,6 +733,12 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
             run([str(harness), "--allow-files", str(tmp), "--", str(binary), scenario])
             count += 1
     print(f"  [PASS] {count} linking, invocation and resource scenarios on {len(cases)} Rust component binaries")
+    canonical = build_test(tmp, "canonical_calls", goosew, bootstrap)
+    fixtures = ROOT / "tests/fixtures/component"
+    result = run([str(canonical), "--allow-files", str(fixtures), "--", str(fixtures)])
+    passed = {line.removeprefix("passed ") for line in result.stdout.splitlines() if line.startswith("passed ")}
+    assert passed == {f.stem for f in fixtures.glob("*.wasm")}, result.stdout
+    print(f"  [PASS] {len(passed)} canonical ABI components with indirect calls, strings, signatures and rollback")
 
 
 def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:

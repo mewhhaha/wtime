@@ -96,6 +96,16 @@ def check(data):
         raise ValueError("unexpected component test coverage or reference")
 
 
+def check_call_fixtures(binaries):
+    root = ROOT / "tests/fixtures"
+    paths = sorted((root / "component").glob("*.wasm"))
+    paths.append(root / "wasi/open-return.wasm")
+    for path in paths:
+        if path.read_bytes().hex() not in binaries:
+            raise SystemExit(f"{path.name} missing from Rust component-host capture")
+    print(f"Matched {len(paths)} canonical call fixtures to Rust component-host binaries")
+
+
 def replay(tmp, harness, data, host=False):
     totals = collections.Counter(row[-1].split()[0] for row in data["calls"])
     encodings = sum(row[3] is not None for row in data["calls"])
@@ -109,6 +119,7 @@ def replay(tmp, harness, data, host=False):
                 or totals["decode"] < 1 or totals["validate"] < 1
                 or encodings != totals["valid"] + totals["validate"]):
             raise SystemExit("incomplete host coverage")
+        check_call_fixtures(binaries)
     matched = collections.Counter()
     binary = tmp / "component.wasm"
     output = tmp / "encoded.wasm"

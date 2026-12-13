@@ -8,6 +8,7 @@ import decode.module;
 import runtime.store;
 import runtime.exec;
 import component.instance;
+import component.reader;
 import component.canonical;
 import component.linker;
 import component.indirect;
@@ -23,8 +24,63 @@ fn check(ok: bool, label: const u8[:]) {
     if !ok { write_stderr(label); exit(1); }
 }
 
+// The guest gets exactly two slots. A failed store of a returned
+// descriptor must reclaim both the handle and the open file.
+fn check_return_cleanup(root: const u8[:]) {
+    var path: u8[>..] = [];
+    format(path, root, "/open-return.wasm");
+    var bytes: u8[>..] = [];
+    check(read_file(path, bytes), "open return fixture");
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var link = wcomp::ComponentLinker {};
+    var ctx = wwasi::Preview2 {};
+    var l = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: table, .. };
+    var msg: u8[>..] = [];
+    check(wwasi::mount_dir(ctx, root, true, msg), "open return mount");
+    let registered = wwasi::add_preview2(link, ctx);
+    check(registered.kind == wcomp::ComponentErrorKind.None, "register Preview 2");
+    let limits = wcomp::ComponentLimits { max_resource_handles: 2, .. };
+    let linked = wcomp::instantiate_component(eng, s, link, bytes, inst, limits) { event, params, out =>
+        wwasi::preview2_call(ctx, s, inst, event, params, out)
+    };
+    check(linked.kind == wcomp::ComponentErrorKind.None, linked.message);
+    fn invoke(name: const u8[:], args: const wcomp::ComponentVal[:], trap: bool = false) -> wcomp::ComponentVal {
+        var result = wcomp::ComponentVal {};
+        let e = wcomp::call_interface(eng, s, inst, "", name, args, result) { event, params, out =>
+            wwasi::preview2_call(ctx, s, inst, event, params, out)
+        };
+        if trap { check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi, "expected output pointer trap"); }
+        else { check(e.kind == wcomp::ComponentErrorKind.None, e.message); }
+        return result;
+    }
+    fn word(n: u64) -> wcomp::ComponentVal { return wcomp::ComponentVal { ty: wcomp::U32, bits: n, .. }; }
+    let none: wcomp::ComponentVal[0] = [];
+    let dir = invoke("init-preopen", none);
+    check(table.handles.count == 1, "preopen");
+    for attempt in 34 {
+        if attempt == 0 || attempt == 33 {
+            let _ = invoke("open-into", [dir, word(512)]);
+            check(table.handles.count == 2, "exact handle limit");
+            check(invoke("read-u32", [word(512)]).bits == 0, "open result");
+            let fd = invoke("read-u32", [word(516)]);
+            let _ = invoke("drop-h", [fd]);
+        } else {
+            let _ = invoke("open-into", [dir, word(0xffffff00)], true);
+        }
+        check(table.handles.count == 1 && ctx.descriptors.count == 1, "open result leaked a descriptor");
+    }
+    wwasi::close_files(ctx);
+}
+
 fn main() {
     let argv = args();
+    check_return_cleanup(argv[1]);
     var fixture: u8[>..] = [];
     var path: u8[>..] = [];
     format(path, argv[1], "/filesystem.wasm");

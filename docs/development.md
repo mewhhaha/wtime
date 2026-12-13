@@ -227,15 +227,36 @@ The [linker](../src/component/linker.goose) stores host definitions and typed fu
 
 Use `call_interface` with an empty interface name for top-level functions. The caller supplies a callback for both instantiation and invocation. It receives the registered callback ID, any pending destructor, the arguments and an output slot. The [canonical adapters](../src/component/canonical.goose) cross core Store boundaries using reentrant guest calls, support scalar and resource arguments, and restore temporary loans on return. They also invoke guest or host destructors after removing the handle. The separate table helper `invoke_dtor` uses a core call without imports.
 
-The [execution tests](../src/test_instance.goose) run 17 scenarios using 15 binaries captured from Rust component tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. They consume existing composition output. Building compositions, general aggregate and indirect calls, async builtins and Preview 3 remain open.
+The [execution tests](../src/test_instance.goose) run 17 scenarios using 15 binaries captured from Rust component tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. They consume existing composition output. Building compositions, async builtins and Preview 3 remain open.
 
-`wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. The same call-scoped storage holds nested result fields. Indirect results support scalar payloads, lists, records, tuples, tagged cases and UTF-8 strings. The adapter calls the guest's `cabi_realloc` for nonempty buffers, checks the resulting alignment and bounds, and writes the pointer and length. The [list adapter](../src/component/canonical.goose) uses the element's aligned memory layout to lift nested records, tuples, lists, tagged payloads, strings and handles. The outgoing UDP packet list exercises a byte list and an optional socket address inside each record.
+`wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. The same call-scoped storage holds nested result fields. Indirect results support scalar payloads, lists, records, tuples, tagged cases and strings. The adapter calls the guest's `cabi_realloc` for nonempty buffers, checks the resulting alignment and bounds, and writes the pointer and length. The [list adapter](../src/component/canonical.goose) uses the element's aligned memory layout to lift nested records, tuples, lists, tagged payloads, strings and handles. The outgoing UDP packet list exercises a byte list and an optional socket address inside each record.
+
+### Synchronous canonical calls
+
+Use `get_typed_func` to check a parameter list and result type against an export before calling `invoke_component`. Supply the instance's type IDs for structured values. An export that needs more than 16 flat arguments receives a pointer to an aligned tuple in guest memory. A guest calling an imported function uses the same layout for its spilled arguments. For results wider than one core value, a lifted guest returns a pointer and a lowered import receives a trailing output pointer. The adapter copies the result before calling the guest's post-return function. Both post-return and allocation prevent calls back into host imports.
+
+[Canonical strings](../src/component/strings.goose) use UTF-8 in the embedding. The guest can select UTF-8, UTF-16 or compact Latin-1 with UTF-16 fallback. The compact format requires two-byte alignment even for Latin-1 payloads. Its high length bit indicates UTF-16.
+
+[The call tests](../src/test_canonical_calls.goose) replay 13 [component binaries](../tests/fixtures/component) captured from the Rust v0.15.0 host at `2fe6f48`. Run them through `python3 -B scripts/test.py`.
+
+| Fixtures | Upstream test source | What the Goose checks cover |
+| --- | --- | --- |
+| `spilled`, `strings`, `compact`, `primitive` | `native_component.rs` | Twenty arguments forwarded to a host function, record results with both result cases, two Stores, string bytes and length tags, alignment, NaN and scalar conversions |
+| `bad-lift`, `bad-alloc`, `bad-lower`, `bad-post` | `native_component.rs` | The embedding rejects incorrect target, allocator and post-return signatures during instantiation |
+| `rollback-lift`, `rollback-lower` | `native_component.rs` | An oversized string following an owned resource restores the original handle in both directions |
+| `nested` | `v070_ecosystem_e2e.rs` | A 17-slot record with nested lists, flags, variants, optional metadata and strings, including allocation and post-return counters |
+| `leave` | `remediation_regressions.rs` | Rejected callbacks during allocation and post-return, then successful calls after both traps |
+| `typed` | `wasi_http_sockets_async.rs` | Exact type lookup and mismatches, interface calls, string and byte arguments, option, result and tuple values |
+
+These use the Goose interpreter and synchronous component API. The Rust host also tests native typed calls, allocation behavior and asynchronous calls. Wide flags and single-slot aggregate returns still need work.
 
 Run the [command comparison](../scripts/check_component_commands.py) against the reference CLI built from the same revision as the host capture.
 
 ```sh
 python3 -B scripts/check_component_commands.py --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
+
+With `--oracle` the script also compares four instantiation failures byte for byte. Three diagnose invalid signatures. In the fourth case the CLI reports the missing `get-str` import. The embedding supplies that import and checks the allocator signature.
 
 Add `--capture` to regenerate the fixture from a fresh TLS host test run, or also pass `--records DIR` to reuse its recorded binaries. The comparison covers all 11 distinct valid commands smaller than 1,000 bytes containing `wasi:cli/run@0.2` and seven variations. Exact matches went from 0/11 to 11/11 for the original commands. Five variations match exactly. For unaligned and out-of-bounds pointers the exit status, output, error and guest function match. Rust prints native code offsets and Goose prints the interpreter instance. The comparison checks both trace formats and reports the differences. Add `--strict-traces` to make both differences fail the check.
 
@@ -271,7 +292,9 @@ The [embedding tests](../src/test_preview2_files.goose) call all 30 filesystem f
 python3 -B scripts/check_wasip2_files.py "$RUST"
 ```
 
-The script runs five upstream tests, checks the regenerated component bytes and compares the called method names against the reference host. A temporary copy of the Rust harness produces 22 observations for direct comparison, including positional reads and writes, EOF, hard link identity, a symlink timestamp change that leaves its target untouched, and error codes after dropping a parent descriptor. All 22 match locally. Method coverage alone leaves other combinations of rights, flags and errors unverified.
+The script runs six upstream tests, checks the regenerated component bytes and compares the called method names against the reference host. A temporary copy of the Rust harness produces 22 observations for direct comparison, including positional reads and writes, EOF, hard link identity, a symlink timestamp change that leaves its target untouched, and error codes after dropping a parent descriptor. All 22 match locally. Method coverage alone leaves other combinations of rights, flags and errors unverified.
+
+The [open-at return fixture](../tests/fixtures/wasi/open-return.wasm) comes from `wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr_trap`. A preopened directory occupies one of two handle slots. The guest opens and drops a file in the other slot, repeats 32 opens with an out-of-bounds result pointer, then opens and drops the file again. Each failed delivery must restore the handle count and release the file descriptor. The process has a 12-descriptor limit. The `--host` capture in [check_component.py](../scripts/check_component.py) checks this fixture and the 13 synchronous call fixtures against the Rust binaries.
 
 Two of the three large Rust components previously stopped at the missing filesystem import now complete. The [comparison](../scripts/check_wasip2.py) compiles the original sources and checks the guest and host results.
 
@@ -294,7 +317,7 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 | `tcp.wasm` | `remediation_regressions.rs` findings 7, 9 and 10 | Backlog changes before and after listen, connect after bind, nonblocking writes to a slow reader with all 2,097,289 bytes compared, and a one-socket cap held by the surviving input stream |
 | `udp.wasm` | `remediation_regressions.rs` findings 11 and 12 | Single-use batch permits, rejection of stale streams, and delivery from a different peer on the original port after disconnect |
 
-These are synchronous checks. They do not establish concurrent execution, system DNS behavior, native option parity or full coverage of socket errors. Five of the six sampled commands in the TLS capture now run. The remaining command stops at `wasi:http/types@0.2.0`. Other open work includes HTTP, TLS, Preview 3, other platforms, CLI error text, mixed numeric joins and spilled canonical arguments.
+These are synchronous checks. They do not establish concurrent execution, system DNS behavior, native option parity or full coverage of socket errors. Five of the six sampled commands in the TLS capture now run. The remaining command stops at `wasi:http/types@0.2.0`. Other open work includes HTTP, TLS, Preview 3, other platforms and CLI error text.
 
 
 ## Binding generator

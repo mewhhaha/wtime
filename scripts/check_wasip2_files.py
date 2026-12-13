@@ -110,9 +110,10 @@ def reference_trace(root, tmp):
     artifacts = [json.loads(line) for line in result.stdout.splitlines()]
     targets = {a["target"]["name"]: a for a in artifacts if a["reason"] == "compiler-artifact"}
     names = ["wasi_p2_filesystem_link_at", "native_wasi_p2_env", "wasi_p2_owned_fd_guard",
-             "wasi_p2_derived_streams", "wasi_p2_output_stream_enforces"]
+             "wasi_p2_derived_streams", "wasi_p2_output_stream_enforces",
+             "wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr_trap"]
     tests = subprocess.check_output([targets["native_component"]["executable"], *names], cwd=root, text=True)
-    if "5 passed; 0 failed; 0 ignored" not in tests:
+    if f"{len(names)} passed; 0 failed; 0 ignored" not in tests:
         raise AssertionError(tests)
 
     src = (root / "tests/native_component.rs").read_text()

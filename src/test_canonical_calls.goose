@@ -1,0 +1,338 @@
+// Canonical ABI scenarios from the Rust v0.15.0 component host tests.
+import std;
+import dictionary;
+import component.reader;
+import os;
+import types.features;
+import binary;
+import decode.module;
+import runtime.store;
+import runtime.exec;
+import component.linker;
+import component.resource;
+import component.canonical;
+import component.indirect;
+import component.strings;
+import component.validation_canon;
+import component.instance;
+import component.error;
+
+fn check(ok: bool, label: const u8[:]) {
+    if !ok { print("canonical ABI: ", label); exit(1); }
+}
+
+fn success(e: wcomp::ComponentError) {
+    if e.kind != wcomp::ComponentErrorKind.None { print(e.kind, " ", e.message); exit(1); }
+}
+
+fn scalar(ty: i64, n: u64) -> wcomp::ComponentVal {
+    return wcomp::ComponentVal { ty: ty, bits: n, .. };
+}
+
+fn text(inst: wcomp::ComponentInstance&, value: const u8[:]) -> wcomp::ComponentVal {
+    let pos = inst.bytes.len;
+    inst.bytes.append(value);
+    return wcomp::ComponentVal { ty: wcomp::STRING, bits: pos as u64, length: value.len, .. };
+}
+
+fn group(inst: wcomp::ComponentInstance&, ty: i64, fields: const wcomp::ComponentVal[:]) -> wcomp::ComponentVal {
+    let pos = inst.children.len;
+    inst.children.append(fields);
+    return wcomp::ComponentVal { ty: ty, length: fields.len, first: pos, .. };
+}
+
+fn field(inst: const wcomp::ComponentInstance&, ty: i64, i: i64) -> i64 {
+    return inst.bindings.fields[inst.bindings.types[ty-128].first+i].ty;
+}
+
+recursive fn equal(inst: const wcomp::ComponentInstance&, a: wcomp::ComponentVal, b: wcomp::ComponentVal) -> bool {
+    if a.ty != b.ty || a.length != b.length { return false; }
+    if a.ty == wcomp::STRING { return wcomp::byte_contents(inst, a) == wcomp::byte_contents(inst, b); }
+    if a.bits != b.bits || (a.first < 0) != (b.first < 0) { return false; }
+    if a.first < 0 { return true; }
+    let count = if wcomp::discriminants(inst.bindings, a.ty) > 0 { 1 } else { a.length };
+    for i in count {
+        if !equal(inst, inst.children[a.first+i], inst.children[b.first+i]) { return false; }
+    }
+    return true;
+}
+
+fn transform_type(l: wcomp::ComponentLinker&) -> i64 {
+    fn define(tag: u8, names: const u8[:][:], types: const i64[:]) -> i64 {
+        let start = l.fields.len;
+        for i in types.len {
+            let name = wcomp::save_name(l, names[i]);
+            l.fields.push(wcomp::TypeField { name: name, ty: types[i] });
+        }
+        return wcomp::intern_type(l, wcomp::RuntimeType { tag: tag, first: start, end: l.fields.len, .. });
+    }
+    let list = define(0x70, [""], [wcomp::U32]);
+    let cases = define(0x71, ["none-err","code","ratio"], [0,wcomp::U32,wcomp::F64]);
+    let status = define(0x6a, ["",""], [wcomp::STRING,cases]);
+    let flags = define(0x6e, ["a","b","c"], [0,0,0]);
+    let colors = define(0x6d, ["alpha","beta","gamma"], [0,0,0]);
+    let opt = define(0x6b, [""], [wcomp::U64]);
+    let pair = define(0x6f, ["",""], [wcomp::U16,colors]);
+    return define(0x72, ["sum","tags","status","flags","opt","pair"], [wcomp::U64,list,status,flags,opt,pair]);
+}
+
+fn transform(inst: wcomp::ComponentInstance&, rec: i64, inputs: const wcomp::ComponentVal[:]) -> wcomp::ComponentVal {
+    var sum: u64 = 0;
+    var tags: wcomp::ComponentVal[..20] = [];
+    for v in inputs {
+        check(v.ty == wcomp::U32, "transform argument type");
+        sum += v.bits;
+        if v.bits % 5 == 0 { tags.push(v); }
+    }
+    let list = group(inst, field(inst, rec, 1), tags);
+    let status_ty = field(inst, rec, 2);
+    var status = wcomp::ComponentVal {};
+    if sum % 2 == 0 {
+        var label: u8[..32] = "";
+        format(label, "even:", sum);
+        status = wcomp::variant_value(inst, status_ty, 0, text(inst, label));
+    } else {
+        let ratio = wcomp::variant_value(inst, field(inst, status_ty, 1), 2, scalar(wcomp::F64, binary::bits_of_f64((sum as f64)/2.0)));
+        status = wcomp::variant_value(inst, status_ty, 1, ratio);
+    }
+    let option = wcomp::variant_value(inst, field(inst, rec, 4), 1, scalar(wcomp::U64, 999));
+    let pair_ty = field(inst, rec, 5);
+    let pair = group(inst, pair_ty, [scalar(wcomp::U16, 7), scalar(field(inst, pair_ty, 1), 2)]);
+    return group(inst, rec, [scalar(wcomp::U64, sum), list, status, scalar(field(inst, rec, 3), 5), option, pair]);
+}
+
+fn nested(inst: wcomp::ComponentInstance&) -> wcomp::ComponentVal {
+    let id, e = wcomp::get_func(inst, "echo-nested");
+    success(e);
+    let rec = field(inst, inst.bindings.funcs[id].signature, 0);
+    let list = field(inst, rec, 2);
+    let entry = field(inst, list, 0);
+    let number = wcomp::variant_value(inst, entry, 1, scalar(wcomp::U64, 0xdeadbeefcafe1234));
+    let label = wcomp::variant_value(inst, entry, 2, text(inst, "nested 🚀"));
+    let items = group(inst, list, [scalar(entry, 0), number, label]);
+    let opt = field(inst, rec, 3);
+    let meta = group(inst, field(inst, opt, 0), [scalar(wcomp::U32, 200), text(inst, "ok-meta")]);
+    let some = wcomp::variant_value(inst, opt, 1, meta);
+    return group(inst, rec, [text(inst, "python-js-go"), scalar(field(inst, rec, 1), 5), items, some,
+        text(inst, "one"), text(inst, "two"), text(inst, "three"), text(inst, "four")]);
+}
+
+fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], test: const u8[:], rec: i64) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var bindings = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: bindings, resources: resources, .. };
+    var limits = wcomp::ComponentLimits {};
+    if starts_with(test, "rollback-") { limits.max_string_bytes = 4; }
+    let e = wcomp::instantiate_component(eng, s, l, raw, inst, limits) { event, params, out =>
+        let _ = event; let _ = params; let _ = out;
+        wcomp::link_error("unexpected start call")
+    };
+    if starts_with(test, "bad-") {
+        check(e.kind == wcomp::ComponentErrorKind.Validation, test);
+        return;
+    }
+    success(e);
+    var calls: i64 = 0;
+    let none: wcomp::ComponentVal[0] = [];
+    fn call(name: const u8[:], inputs: const wcomp::ComponentVal[:], blocked: bool = false, iface: const u8[:] = "") -> wcomp::ComponentVal {
+        var result = wcomp::ComponentVal {};
+        let err = wcomp::call_interface(eng, s, inst, iface, name, inputs, result) { event, params, out =>
+            calls += 1;
+            if event.id == 1 { out = transform(inst, rec, params); }
+            else if event.id == 4 {
+                let rid = bindings.types[rec-128].resource;
+                let handle, made = wcomp::new_host_own(resources, rid, rid, 55);
+                success(made);
+                out = scalar(rec, handle.table_id);
+            } else { out = scalar(wcomp::U32, 100); }
+            wcomp::ComponentError {}
+        };
+        if blocked && starts_with(test, "rollback-") {
+            check(err.kind == wcomp::ComponentErrorKind.LimitExceeded, "oversized string");
+        } else if blocked {
+            check(err.kind == wcomp::ComponentErrorKind.CanonicalAbi, name);
+            if test == "leave" { check(err.message == "cannot leave component instance", name); }
+        }
+        else { success(err); }
+        return result;
+    }
+    fn echo(name: const u8[:], val: wcomp::ComponentVal) {
+        let v = call(name, [val]);
+        check(equal(inst, val, v), name);
+    }
+    fn param(name: const u8[:]) -> i64 {
+        let id, err = wcomp::get_func(inst, name);
+        success(err);
+        return field(inst, bindings.funcs[id].signature, 0);
+    }
+    fn u32val(n: u64) -> wcomp::ComponentVal { return scalar(wcomp::U32, n); }
+    fn check_encoded(name: const u8[:], message: const u8[:], length: u32, bytes: const u8[:]) {
+        echo(name, text(inst, message));
+        // Core echo writes the pointer and encoded count to a fixed result area.
+        let ptr, _ = wrt::mem_load_u32(s, 0, 512);
+        let count, _ = wrt::mem_load_u32(s, 0, 516);
+        check(count == length, "string length and compact tag");
+        for i in bytes.len { check(wrt::mem_read_u8(s, 0, (ptr as u64)+(i as u64)) == bytes[i], "string wire encoding"); }
+    }
+    if test == "rollback-lift" {
+        let own = call("mk", [u32val(77)]);
+        let _ = call("go", [own, text(inst, "exceeds-4-bytes")], true);
+        let id = bindings.types[own.ty-128].resource;
+        let entry, lookup = wcomp::get_checked(resources, id, own.bits as u32);
+        success(lookup);
+        check(resources.handles.count == 1, "rollback to caller");
+        let dropped = wcomp::drop_resource(eng, s, inst, entry.handle) { event, params, out =>
+            let _ = event; let _ = params; let _ = out;
+            wcomp::ComponentError {}
+        };
+        success(dropped);
+        check(resources.handles.count == 0, "drop restored owner");
+    } else if test == "rollback-lower" {
+        let _ = call("tr", none, true);
+        check(calls == 1, "host sink ran");
+        let saved = call("gt", none);
+        check(resources.handles.count == 1 && resources.handles.contains(saved.bits as u32), "rollback to guest");
+        let _ = call("dr", none);
+        check(resources.handles.count == 0, "guest drop after rollback");
+    } else if test == "strings" {
+        for msg in ["", "hello native AOT!", "🦀 日本語 café 🚀"] {
+            for name in ["echo-utf8", "echo-utf16", "echo-latin1"] { echo(name, text(inst, msg)); }
+        }
+        check(call("pr-count", none).bits == 6, "post-return");
+        check_encoded("echo-latin1", "café", 4, [99,97,102,233]);
+        check_encoded("echo-latin1", "🚀", 0x80000002, [61,216,128,222]);
+        check_encoded("echo-utf16", "é🚀", 3, [233,0,61,216,128,222]);
+        let compact = wcomp::CanonOptions { encoding: 2, memory: 0, .. };
+        let _, misaligned = wcomp::lift_text(inst, s, compact, 513, 3);
+        check(misaligned.kind == wcomp::ComponentErrorKind.CanonicalAbi, "misaligned compact string");
+        let _ = wrt::mem_store_u16(s, 0, 512, 0xd800);
+        let _, bad = wcomp::lift_text(inst, s, compact, 512, 0x80000001);
+        check(bad.kind == wcomp::ComponentErrorKind.CanonicalAbi, "truncated surrogate");
+    } else if test == "primitive" {
+        check(call("nan32", [scalar(wcomp::F32, 0x3f800000)]).bits == 0x7fc00000, "canonical NaN");
+        let result = call("mix", [scalar(wcomp::BOOL, 1), scalar(wcomp::S8, 251), scalar(wcomp::U8, 10),
+            scalar(wcomp::S16, 65516), scalar(wcomp::U16, 30), scalar(wcomp::S32, 0xffffffd8), u32val(50),
+            scalar(wcomp::S64, 1000000), scalar(wcomp::U64, 2000000), scalar(wcomp::F64, binary::bits_of_f64(42.9)),
+            scalar(wcomp::CHAR, 65)]);
+        check(result.ty == wcomp::S64 && result.bits == 3000133, "primitive mix");
+        let _ = call("bad-char", none, true);
+    } else if test == "typed" {
+        fn lookup(name: const u8[:], types: const i64[:], result: i64, valid: bool, interface: const u8[:] = "") {
+            let id, error = wcomp::get_typed_func(inst, name, types, result, interface);
+            check((id >= 0) == valid && (error.kind == wcomp::ComponentErrorKind.None) == valid, name);
+        }
+        let unit: i64[0] = [];
+        lookup("noop", unit, 0, true);
+        lookup("noop", [wcomp::U32], 0, false);
+        lookup("noop", unit, wcomp::U32, false);
+        lookup("div-res", [wcomp::U32,wcomp::S64], wcomp::U32, false);
+        lookup("echo-str", [wcomp::STRING], wcomp::STRING, true);
+        lookup("echo-str", [wcomp::U32], wcomp::STRING, false);
+        lookup("echo-str", [wcomp::STRING], wcomp::U32, false);
+        lookup("mix8", [wcomp::BOOL,wcomp::U8,wcomp::S8,wcomp::U16,wcomp::S16,wcomp::U32,wcomp::S64,wcomp::F64],
+            wcomp::F64, true, "demo:typed/ops@0.1.0");
+        let _ = call("noop", none);
+        let sum = call("mix8", [scalar(wcomp::BOOL, 1), scalar(wcomp::U8, 10), scalar(wcomp::S8, 253),
+            scalar(wcomp::U16, 300), scalar(wcomp::S16, 65436), u32val(42), scalar(wcomp::S64, 1000),
+            scalar(wcomp::F64, binary::bits_of_f64(0.5))]);
+        check(sum.ty == wcomp::F64 && sum.bits == binary::bits_of_f64(1250.5), "mix8");
+        let other = call("mix8", [scalar(wcomp::BOOL, 0), scalar(wcomp::U8, 1), scalar(wcomp::S8, 2),
+            scalar(wcomp::U16, 3), scalar(wcomp::S16, 4), u32val(5), scalar(wcomp::S64, 6),
+            scalar(wcomp::F64, binary::bits_of_f64(7.0))], false, "demo:typed/ops@0.1.0");
+        check(other.bits == binary::bits_of_f64(28.0), "interface mix8");
+        echo("echo-char", scalar(wcomp::CHAR, 0x1f980));
+        let _ = call("bad-char", none, true);
+        echo("echo-str", text(inst, "hello zero-copy component"));
+        echo("echo-str", text(inst, "second borrowed string 🚀"));
+        check(call("pr-count", none).bits == 2, "string post-return");
+        echo("echo-str", text(inst, "owned"));
+        let src = "wtime-v0.4.0";
+        var data = text(inst, src);
+        data.ty = param("xor-bytes");
+        let output = call("xor-bytes", [data]);
+        check(output.length == src.len, "byte count");
+        for i in src.len { check(wcomp::byte_contents(inst, output)[i] == (src[i] ^ 90), "byte xor"); }
+        let opt = param("inc-opt");
+        let some = call("inc-opt", [wcomp::variant_value(inst, opt, 1, u32val(32))]);
+        check(some.bits == 1 && inst.children[some.first].bits == 42, "increment some");
+        echo("inc-opt", scalar(opt, 0));
+        let quotient = call("div-res", [u32val(84),u32val(2)]);
+        check(quotient.bits == 0 && inst.children[quotient.first].bits == 42, "division");
+        let failure = call("div-res", [u32val(10),u32val(0)]);
+        check(failure.bits == 1 && wcomp::byte_contents(inst, inst.children[failure.first]) == "div0", "division by zero");
+        let fields = [u32val(7), scalar(wcomp::S64, 0xffffffffffffff9d), text(inst, "tuple-ok")];
+        let tuple = call("make-tuple", fields);
+        check(equal(inst, tuple, group(inst, tuple.ty, fields)), "tuple result");
+        for i in 2 { echo("unit-result", scalar(param("unit-result"), i as u64)); }
+    } else if test == "second" {
+        check(call("pr-count", none).bits == 0, "fresh store");
+    } else if test == "compact" {
+        check(call("take", [text(inst, "café")]).bits == 2, "Latin-1 alignment");
+    } else if test == "nested" {
+        echo("echo-utf16", text(inst, "Hello, café 🚀 日本語!"));
+        echo("echo-latin1-utf16", text(inst, "café-naïve-résumé"));
+        echo("echo-latin1-utf16", text(inst, "Hello, café 🚀 日本語!"));
+        echo("echo-nested", nested(inst));
+        check(call("realloc-count", none).bits >= 10, "nested realloc");
+        check(call("post-count", none).bits == 4, "nested post-return");
+    } else if test == "spilled" {
+        var inputs: wcomp::ComponentVal[20] = [wcomp::ComponentVal {}; 20];
+        for i in 20 { inputs[i] = scalar(wcomp::U32, (i+1) as u64); }
+        for i in 2 {
+            if i == 1 { inputs[0].bits = 22; }
+            let actual = call("run-spilled", inputs);
+            let want = transform(inst, rec, inputs);
+            check(calls == i+1 && equal(inst, actual, want), "spilled result");
+        }
+    } else if test == "leave" {
+        let zero = scalar(wcomp::U32, 0);
+        let one = scalar(wcomp::U32, 1);
+        check(call("echo-len", [text(inst, "hello")]).bits == 105, "initial ping");
+        for i in 2 {
+            let _ = call("set-modes", [if i == 0 { one } else { zero }, if i == 1 { one } else { zero }]);
+            let _ = call("echo-len", [text(inst, "abc")], true);
+            let _ = call("set-modes", [zero,zero]);
+            check(call("echo-len", [text(inst, "ok")]).bits == 102, "ping after trap");
+        }
+        check(calls == 4, "forbidden callback ran");
+    } else { exit(2); }
+}
+
+fn main() {
+    let argv = args();
+    for test in ["spilled","strings","compact","nested","leave","primitive","typed","bad-lift","bad-post","bad-alloc","bad-lower","rollback-lift","rollback-lower"] {
+        if argv.len == 3 && argv[2] != test { continue; }
+        var pool = wdec::Module {};
+        var eng = wrt::Engine { pool: pool, .. };
+        let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+        var l = wcomp::ComponentLinker {};
+        var path: u8[>..] = [];
+        format(path, argv[1], "/", test, ".wasm");
+        var raw: u8[>..] = [];
+        check(read_file(path, raw), test);
+        var rec: i64 = 0;
+        if test == "spilled" {
+            rec = transform_type(l);
+            let params: i64[20] = [wcomp::U32; 20];
+            success(wcomp::linker_func(l, 0, "host-transform", params, rec, 1));
+        } else if test == "rollback-lower" {
+            let resource = wcomp::fresh_resource_type_id();
+            success(wcomp::linker_resource(l, 0, "r", resource));
+            rec = wcomp::handle_type(l, resource, true);
+            let unit: i64[0] = [];
+            success(wcomp::linker_func(l, 0, "mk", unit, rec, 4));
+            success(wcomp::linker_func(l, 0, "sink", [rec,wcomp::STRING], 0, 5));
+        } else if test == "bad-lower" {
+            let params: i64[0] = [];
+            success(wcomp::linker_func(l, 0, "get-str", params, wcomp::STRING, 3));
+        } else if test == "leave" {
+            let params: i64[0] = [];
+            success(wcomp::linker_func(l, 0, "ping", params, wcomp::U32, 2));
+        }
+        exercise(eng, l, raw, test, rec);
+        if test == "strings" { exercise(eng, l, raw, "second", 0); }
+        print("passed ", test);
+    }
+}

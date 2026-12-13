@@ -116,6 +116,7 @@ struct Transfer {
 
 root struct ComponentInstance {
     transfers: Transfer[>..] = [],
+    arguments: ComponentVal[>..] = [],
     children: ComponentVal[>..] = [],
     bytes: u8[>..] = [],
     limits: ComponentLimits = ComponentLimits {},
@@ -125,6 +126,7 @@ root struct ComponentInstance {
     exports: i64 = -1,
     adapters: Adapter[>..] = [],
     call_depth: i64 = 0,
+    may_leave: bool = true,
     error: ComponentError = ComponentError {},
 }
 
@@ -256,6 +258,24 @@ fn get_func(inst: const ComponentInstance&, name: const u8[:], interface: const 
     return -1, link_error(msg);
 }
 
+// Type IDs for structured arguments come from this instance's linker.
+// Resolve once and reuse the checked ID with invoke_component.
+fn get_typed_func(inst: const ComponentInstance&, name: const u8[:], params: const i64[:], result: i64,
+    interface: const u8[:] = "") -> i64, ComponentError {
+    let id, e = get_func(inst, name, interface);
+    if e.kind != ComponentErrorKind.None { return -1, e; }
+    let sig = inst.bindings.types[inst.bindings.funcs[id].signature-128];
+    if sig.end-sig.first != params.len || sig.result != result {
+        return -1, link_error("component function signature mismatch");
+    }
+    for i in params.len {
+        if params[i] != inst.bindings.fields[sig.first+i].ty {
+            return -1, link_error("component function parameter type mismatch");
+        }
+    }
+    return id, ComponentError {};
+}
+
 fn linker_resource(l: ComponentLinker&, group: i64, name: const u8[:], id: u32,
     destructor: ResourceDestructor = ResourceDestructor {}) -> ComponentError {
     if group < 0 || group > l.groups { return link_error("unknown parent instance"); }
@@ -298,7 +318,8 @@ fn compute_layout(l: const ComponentLinker&, ty: RuntimeType) -> AbiLayout {
         return AbiLayout { size: size, alignment: if size < 4 { size } else { 4 }, flat: words, .. };
     }
     let variant = ty.tag == 0x71 || ty.tag == 0x6a || ty.tag == 0x6b || ty.tag == 0x6d;
-    if !variant && ty.tag != 0x72 && ty.tag != 0x6f {
+    // Function arguments spill to the same aligned layout as a tuple.
+    if !variant && ty.tag != 0x72 && ty.tag != 0x6f && ty.tag != 0x40 && ty.tag != 0x43 {
         return AbiLayout { size: 4, alignment: 4, flat: 1, .. };
     }
     var out = AbiLayout {};

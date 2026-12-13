@@ -114,6 +114,16 @@ def main():
     args = parser.parse_args()
     if args.capture and not args.oracle:
         parser.error("--capture requires --oracle")
+    if args.oracle:
+        # The CLI has no host get-str function. That fourth component
+        # reaches its invalid allocator only in the embedding tests.
+        for case in ("bad-alloc", "bad-lift", "bad-post", "bad-lower"):
+            path = ROOT / "tests/fixtures/component" / f"{case}.wasm"
+            expected = execute(args.oracle, path)
+            actual = execute(args.runner, path)
+            if expected[0] == 0 or actual != expected:
+                raise SystemExit(f"{case} expected {expected}, got {actual}")
+        print("Matched 4/4 component instantiation errors byte-for-byte")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.capture:
