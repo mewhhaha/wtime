@@ -232,6 +232,7 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/instances_arrays.wast"),
             str(ROOT / "tests/fixtures/interactions/exact-compact.wast"),
             str(ROOT / "tests/fixtures/interactions/shared-wide-simd.wast"),
+            str(ROOT / "tests/fixtures/interactions/opcode-coverage.wast"),
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout

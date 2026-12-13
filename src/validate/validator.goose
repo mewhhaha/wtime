@@ -367,6 +367,9 @@ fn validate_const_expr(
                 return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct type in const expr");
             }
             let st_rec = m.subtypes[ins.a];
+            if st_rec.has_descriptor && (op == 0xFB00 || op == 0xFB01) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor constructor required");
+            }
             if op == 0xFB20 || op == 0xFB21 {
                 if !features.custom_descriptors || !st_rec.has_descriptor {
                     return wtype::err_new(wtype::ErrorKind.Validation, "struct has no descriptor");
@@ -612,6 +615,17 @@ fn validate_array_segment(m: const wdec::Module&, storage: wtype::StorageType, s
     return wtype::err_ok();
 }
 
+fn pop_cast_descriptor(m: const wdec::Module&, st: ValState&, target: wtype::HeapType) -> wtype::Error {
+    let exact = target.kind == wtype::HeapKind.ExactDefined;
+    if (!exact && target.kind != wtype::HeapKind.Defined) || target.idx >= m.subtypes.len || !m.subtypes[target.idx].has_descriptor {
+        return wtype::err_new(wtype::ErrorKind.Validation, "cast target has no descriptor");
+    }
+    let d = m.subtypes[target.idx].descriptor;
+    let heap = if exact { wtype::heap_exact(d) } else { wtype::heap_defined(d) };
+    let _, err = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: heap }));
+    return err;
+}
+
 fn validate_gc_insn(
     m: const wdec::Module&,
     features: const wtype::FeatureSet&,
@@ -629,6 +643,9 @@ fn validate_gc_insn(
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct type index");
         }
         let sr = m.subtypes[ins.a];
+        if sr.has_descriptor && (sub == 0 || sub == 1) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "descriptor constructor required");
+        }
         if sub == 32 || sub == 33 {
             if !features.custom_descriptors || !sr.has_descriptor {
                 return wtype::err_new(wtype::ErrorKind.Validation, "struct has no descriptor");
@@ -818,12 +835,14 @@ fn validate_gc_insn(
         if lbl >= st.ctrls.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown label"); }
         if sub == 37 || sub == 38 {
             if !features.custom_descriptors { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled"); }
-            let _, ed = pop_any(st);
+            let ed = pop_cast_descriptor(m, st, ins.heap2);
             if !wtype::err_is_ok(ed) { return ed; }
         }
         let from_rt = wtype::RefType { nullable: (ins.aux & 1) != 0, heap: ins.heap1 };
         let to_rt = wtype::RefType { nullable: (ins.aux & 2) != 0, heap: ins.heap2 };
-        if !heap_valid(m, ins.heap1) || !heap_valid(m, ins.heap2) || !ref_matches(m, to_rt, from_rt)
+        if !heap_valid(m, ins.heap1) || !heap_valid(m, ins.heap2)
+            || (sub <= 25 && !ref_matches(m, to_rt, from_rt))
+            || (sub >= 37 && heap_top_kind(m, ins.heap1) != wtype::HeapKind.Any)
             || heap_top_kind(m, ins.heap2) == wtype::HeapKind.Cont {
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid cast target");
         }
@@ -873,17 +892,22 @@ fn validate_gc_insn(
         if (ins.a as i64) >= m.subtypes.len || !m.subtypes[ins.a].has_descriptor {
             return wtype::err_new(wtype::ErrorKind.Validation, "type has no descriptor");
         }
-        let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        let actual, e = pop_any(st);
         if !wtype::err_is_ok(e) { return e; }
-        let d_idx = m.subtypes[ins.a].descriptor;
-        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_exact(d_idx) })), max_stack);
+        if !actual.unknown && !val_matches(m, actual.vt, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) })) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "descriptor operand type mismatch");
+        }
+        let exact = actual.unknown || val_matches(m, actual.vt, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_exact(ins.a) }));
+        let d = m.subtypes[ins.a].descriptor;
+        let h = if exact { wtype::heap_exact(d) } else { wtype::heap_defined(d) };
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: h })), max_stack);
     }
     if sub == 35 || sub == 36 {
         // ref.cast_desc_eq / ref.cast_desc_eq_null
         if !features.custom_descriptors { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled"); }
-        let _, e1 = pop_any(st);
+        let e1 = pop_cast_descriptor(m, st, ins.heap1);
         if !wtype::err_is_ok(e1) { return e1; }
-        let _, e2 = pop_any(st);
+        let _, e2 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Any) }));
         if !wtype::err_is_ok(e2) { return e2; }
         return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: sub == 36, heap: ins.heap1 })), max_stack);
     }

@@ -343,7 +343,7 @@ fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
                     wb_add_name(wb, wb.type_names, name, wb.types.len as u32);
                     ty = doc.nodes[ty].next_sibling;
                 }
-                if ty < 0 || doc.nodes[ty].next_sibling >= 0 { return false; }
+                if ty < 0 { return false; }
                 wb.types.push(WatTypeRec { aggregate_node: ty, single_member: count == 1, .. });
                 member = doc.nodes[member].next_sibling;
             }
@@ -361,7 +361,11 @@ fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
                 composite = doc.nodes[composite].next_sibling;
             }
         }
-        if composite >= 0 && snode_head_atom(doc, composite, "struct") {
+        if composite >= 0 && snode_head_atom(doc, composite, "describes") { composite = doc.nodes[composite].next_sibling; }
+        if composite >= 0 && snode_head_atom(doc, composite, "descriptor") { composite = doc.nodes[composite].next_sibling; }
+        if composite < 0 || doc.nodes[composite].next_sibling >= 0
+            || (snode_head_atom(doc, node, "sub") && doc.nodes[node].next_sibling >= 0) { return false; }
+        if snode_head_atom(doc, composite, "struct") {
             let start = wb.field_names.len;
             wb.types[i].field_start = start;
             var index: u32 = 0;
@@ -415,6 +419,15 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
         }
         write_uleb32(out, supers.len as u32);
         for idx in supers { write_uleb32(out, idx); }
+        if ty < 0 { return false; }
+    }
+    while snode_head_atom(doc, ty, "describes") || snode_head_atom(doc, ty, "descriptor") {
+        if snode_child_count(doc, ty) != 2 { return false; }
+        let idx, found = wb_find_name(wb, wb.type_names, snode_text(doc, snode_child(doc, ty, 1)));
+        if !found { return false; }
+        out.push(if snode_head_atom(doc, ty, "describes") { 0x4C } else { 0x4D });
+        write_uleb32(out, idx);
+        ty = doc.nodes[ty].next_sibling;
         if ty < 0 { return false; }
     }
     if snode_head_atom(doc, ty, "array") {
@@ -500,6 +513,9 @@ fn aggregate_opcode(op: const u8[:]) -> i64 {
     if op == "array.copy" { return 17; }
     if op == "array.init_data" { return 18; }
     if op == "array.init_elem" { return 19; }
+    if op == "struct.new_desc" { return 32; }
+    if op == "struct.new_default_desc" { return 33; }
+    if op == "ref.get_desc" { return 34; }
     return -1;
 }
 
@@ -1242,7 +1258,7 @@ recursive fn encode_flat_op(
         else { out.push(0xFC); write_uleb32(out, 17); write_uleb32(out, tidx); }
         return cur, true;
     }
-    if starts_with(op, "struct.") || starts_with(op, "array.") {
+    if starts_with(op, "struct.") || starts_with(op, "array.") || op == "ref.get_desc" {
         let gc = aggregate_opcode(op);
         if gc < 0 { return cur, false; }
         out.push(0xFB);
@@ -1253,7 +1269,7 @@ recursive fn encode_flat_op(
         if !ok { return cur, false; }
         write_uleb32(out, ty);
         cur = doc.nodes[cur].next_sibling;
-        if (gc >= 2 && gc <= 5) || (gc >= 8 && gc <= 10) || gc >= 17 {
+        if (gc >= 2 && gc <= 5) || (gc >= 8 && gc <= 10) || (gc >= 17 && gc <= 19) {
             if cur < 0 { return cur, false; }
             let name = snode_text(doc, cur);
             var second: u32 = 0;
@@ -1286,18 +1302,18 @@ recursive fn encode_flat_op(
         }
         return cur, true;
     }
-    if op == "ref.test" || op == "ref.cast" {
+    if op == "ref.test" || op == "ref.cast" || op == "ref.cast_desc_eq" {
         var ht: u8[>..] = [];
         let nullable, ok = write_cast_type(doc, wb, cur, ht);
         if !ok { return cur, false; }
-        var code: u8 = if op == "ref.test" { 20 } else { 22 };
+        var code: u8 = if op == "ref.test" { 20 } else if op == "ref.cast" { 22 } else { 35 };
         if nullable { code += 1; }
         out.push(0xFB);
         out.push(code);
         out.append(ht);
         return doc.nodes[cur].next_sibling, true;
     }
-    if op == "br_on_cast" || op == "br_on_cast_fail" {
+    if op == "br_on_cast" || op == "br_on_cast_fail" || op == "br_on_cast_desc_eq" || op == "br_on_cast_desc_eq_fail" {
         if cur < 0 { return cur, false; }
         let depth, found = find_label_depth(lbl_names, lbl_starts, lbl_lens, snode_text(doc, cur));
         if !found { return cur, false; }
@@ -1311,7 +1327,7 @@ recursive fn encode_flat_op(
         var flags: u8 = if src_null { 1 } else { 0 };
         if dst_null { flags |= 2; }
         out.push(0xFB);
-        out.push(if op == "br_on_cast" { 24 } else { 25 });
+        out.push(if op == "br_on_cast" { 24 } else if op == "br_on_cast_fail" { 25 } else if op == "br_on_cast_desc_eq" { 37 } else { 38 });
         out.push(flags);
         write_uleb32(out, depth);
         out.append(ht);

@@ -271,6 +271,9 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                 return wtype::err_new(wtype::ErrorKind.Validation, "supertype must precede subtype");
             }
             let sup = m.subtypes[st.supertype];
+            if sup.has_descriptor != st.has_descriptor || sup.has_describes != st.has_describes {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor relation missing from subtype");
+            }
             if sup.final_ {
                 return wtype::err_new(wtype::ErrorKind.Validation, "cannot subtype final type");
             }
@@ -324,6 +327,12 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor type index out of bounds");
             }
             let d = m.subtypes[st.descriptor];
+            if st.comp_kind != wtype::CompositeKind.Struct || d.comp_kind != wtype::CompositeKind.Struct || st.final_ != d.final_ {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptors require structs of matching finality");
+            }
+            if st.has_super && (!d.has_super || d.supertype != m.subtypes[st.supertype].descriptor) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor supertype mismatch");
+            }
             if !d.has_describes || (d.describes as i64) != i {
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor does not describe target type");
             }
@@ -332,8 +341,13 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
             if !features.custom_descriptors {
                 return wtype::err_new(wtype::ErrorKind.DisabledFeature, "custom descriptors disabled");
             }
-            if (st.describes as i64) >= max_valid_idx {
-                return wtype::err_new(wtype::ErrorKind.Validation, "describes type index out of bounds");
+            if st.describes >= i { return wtype::err_new(wtype::ErrorKind.Validation, "described type must precede descriptor"); }
+            let target = m.subtypes[st.describes];
+            if !target.has_descriptor || target.descriptor != i {
+                return wtype::err_new(wtype::ErrorKind.Validation, "missing reciprocal descriptor");
+            }
+            if st.has_super && (!target.has_super || target.supertype != m.subtypes[st.supertype].describes) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "described supertype mismatch");
             }
         }
         match st.comp_kind {

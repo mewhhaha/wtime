@@ -126,6 +126,12 @@ fn ref_matches_heap_runtime(
     }
 }
 
+fn descriptor_matches(s: const Store&, value: wtype::RefVal, descriptor: wtype::RefVal) -> bool {
+    if value.kind != wtype::RefKind.Struct { return false; }
+    let obj = s.gc_objs[value.idx];
+    return obj.has_desc && obj.desc_ref.idx == descriptor.idx && obj.desc_ref.gen == descriptor.gen;
+}
+
 fn gc_alloc_struct(
     eng: const Engine&,
     s: Store&,
@@ -1612,12 +1618,9 @@ fn invoke_func_with_host<H>(
                 if desc.kind == wtype::RefKind.Null {
                     step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
                 } else if v.ref_val.kind == wtype::RefKind.Null {
-                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "cast_desc_eq failed on null"); }
-                } else {
-                    let obj = s.gc_objs[v.ref_val.idx];
-                    if !obj.has_desc || obj.desc_ref.idx != desc.idx {
-                        step_err = wtype::err_trap(wtype::TrapCode.Other, "cast_desc_eq mismatch");
-                    }
+                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failure"); }
+                } else if !descriptor_matches(s, v.ref_val, desc) {
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failure");
                 }
             } else if sub == 37 || sub == 38 {
                 let desc = s.stack.pop().ref_val;
@@ -1627,10 +1630,7 @@ fn invoke_func_with_host<H>(
                 } else {
                     var ok = false;
                     if v.ref_val.kind == wtype::RefKind.Null { ok = (ins.aux & 2) != 0; }
-                    else {
-                        let obj = s.gc_objs[v.ref_val.idx];
-                        ok = obj.has_desc && obj.desc_ref.idx == desc.idx;
-                    }
+                    else { ok = descriptor_matches(s, v.ref_val, desc); }
                     if (sub == 37 && ok) || (sub == 38 && !ok) {
                         do_branch(s, fi_idx, ins.a);
                     }
