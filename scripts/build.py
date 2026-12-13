@@ -93,12 +93,15 @@ def run(cmd: list[str], cwd: Path = ROOT) -> None:
 
 
 def write_launcher(launcher: Path, elf_name: str) -> None:
-    launcher.write_text(
-        "#!/bin/sh\n"
-        'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
-        f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
-        encoding="utf-8",
-    )
+    if elf_name == "wtime-aot.elf":
+        shutil.copyfile(ROOT / "scripts/wtime-aot.sh", launcher)
+    else:
+        launcher.write_text(
+            "#!/bin/sh\n"
+            'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
+            f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
+            encoding="utf-8",
+        )
     launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 

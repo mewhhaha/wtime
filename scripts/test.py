@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -293,7 +294,6 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
             assert run([rust_oracle, *args]).stdout.strip() == expected
         native = tmp / "optimized.elf"
         run([aot, wasm, "--backend", "x64", "-o", str(native)])
-        native.chmod(0o700)
         run([str(native)], expect=result)
 
     # Read the induction variable on both sides of its update. Cover even
@@ -438,7 +438,6 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     # 1. Compile memory64-table64.wasm to native static Linux x86-64 ELF and execute it natively!
     mem64_elf = tmp / "mem64_native"
     run([aot, str(ROOT / "examples/memory64-table64.wasm"), "--backend", "x64", "-o", str(mem64_elf)])
-    mem64_elf.chmod(mem64_elf.stat().st_mode | stat.S_IXUSR)
     run([str(mem64_elf)], expect=42)
 
     # 2. Compile a looping Fibonacci Wasm module -> native x86-64 ELF and execute it natively!
@@ -467,7 +466,6 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     fib_elf = tmp / "fib_native"
     run([conf, "encode", str(fib_wat), "-o", str(fib_wasm)])
     run([aot, str(fib_wasm), "--backend", "x64", "-o", str(fib_elf)])
-    fib_elf.chmod(fib_elf.stat().st_mode | stat.S_IXUSR)
     run([str(fib_elf)], expect=55)
 
     # 3. Compile a WASI fd_write hello-world module -> native x86-64 ELF and execute it natively!
@@ -490,7 +488,6 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     wasi_elf = tmp / "wasi_hello_native"
     run([conf, "encode", str(wasi_wat), "-o", str(wasi_wasm)])
     run([aot, str(wasi_wasm), "--backend", "x64", "-o", str(wasi_elf)])
-    wasi_elf.chmod(wasi_elf.stat().st_mode | stat.S_IXUSR)
     r_hello = run([str(wasi_elf)], expect=0)
     assert r_hello.stdout == "hello from goose wtime-aot!\n", repr(r_hello.stdout)
 
@@ -499,7 +496,11 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     add_so_wat = tmp / "add_so.wat"
     add_so_wat.write_text(
         """(module
-  (memory 1)
+  (memory 1 2)
+  (func (export "grow") (param i32) (result i32) local.get 0 memory.grow)
+  (func (export "last") (result i32)
+    i32.const 131068 i32.const 42 i32.store
+    i32.const 131068 i32.load)
   (data (i32.const 0) "Hi")
   (global $acc (mut i32) (i32.const 10))
   (func (export "add") (param i32 i32) (result i32)
@@ -531,6 +532,17 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     lib.read_hi.restype = ctypes.c_int32
     assert lib.read_hi() == (ord("H") | (ord("i") << 8))
 
+    guarded = tmp / "guarded library.so"
+    run([aot, str(add_wasm), "--cdylib", "--guard-pages", "-o", str(guarded)])
+    guarded_lib = ctypes.CDLL(str(guarded))
+    assert guarded_lib.read_hi() == lib.read_hi()
+    assert guarded_lib.grow(0) == 1
+    assert guarded_lib.grow(2) == -1
+    assert guarded_lib.grow(1) == 1
+    assert guarded_lib.last() == 42
+    assert guarded_lib.grow(1) == -1
+    assert guarded_lib.grow(0) == 2
+
     # 5. Cache build (`wtime-aot build --cache`)
     cache_dir = tmp / "aot-cache"
     r1 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
@@ -539,7 +551,19 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     # The compatibility spelling must not select different code or a new cache entry.
     legacy = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--baseline"])
     assert legacy.stdout == r1.stdout
-    assert Path(r1.stdout.strip()).read_bytes() == fib_elf.read_bytes()
+    cached = Path(r1.stdout.strip())
+    digest = Path(str(cached) + ".sha256")
+    assert stat.S_IMODE(cached.stat().st_mode) == 0o555
+    assert stat.S_IMODE(digest.stat().st_mode) == 0o444
+    assert digest.read_text().strip() == hashlib.sha256(fib_elf.read_bytes()).hexdigest()
+    for damaged in (cached, digest):
+        damaged.unlink()
+        damaged.write_bytes(b"corrupt")
+        rebuilt = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir)])
+        assert rebuilt.stdout == r1.stdout
+        assert cached.read_bytes() == fib_elf.read_bytes()
+        assert digest.read_text().strip() == hashlib.sha256(cached.read_bytes()).hexdigest()
+    run([str(cached)], expect=55)
     legacy_elf = tmp / "fib_legacy"
     run([aot, str(fib_wasm), "--baseline", "-o", str(legacy_elf)])
     assert legacy_elf.read_bytes() == fib_elf.read_bytes()

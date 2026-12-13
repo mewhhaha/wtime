@@ -142,7 +142,33 @@ Each engine interns complete recursion groups. The registry accounts for identit
 
 Use `store_create_host_func` for abstract signatures or bind a validated type with `store_create_module_host_func` or `store_create_typed_host_func`. The latter accepts an instance. Callbacks dispatch by kind and ID, consume arguments on the Store stack and leave their results there. The runtime validates argument and result types. [Host memory, table and global interfaces](../src/runtime/host.goose) check store identity and handle kind. Functions and instances still expose local numeric addresses. Slot retirement and general handle generations remain open.
 
-The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
+The Rust workspace excludes the following standalone suites. These counts come from the Rust checkout at `2fe6f48` on Linux x86-64. Count each configuration separately because the feature variants overlap. The release evidence under `docs/verification` also belongs to Rust.
+
+| Manifest under `tools/wtime-` | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| aot | 271 | 0 | 2 |
+| aot/rt | 26 | 0 | 0 |
+| aot/host | 234 | 0 | 2 |
+| aot/host, example auto_tier | 7 | 0 | 0 |
+| bindgen | 15 | 0 | 0 |
+| bindgen-macro | 11 | 0 | 0 |
+| c-api | 6 | 0 | 0 |
+| component | 66 | 0 | 0 |
+| component-host | 192 | 1 | 1 |
+| component-host, feature tls | 202 | 0 | 1 |
+| goose | 6 | 0 | 0 |
+| wasi | 17 | 0 | 0 |
+| wasi-host | 71 | 0 | 0 |
+
+Run each with `cargo test --locked --no-fail-fast --manifest-path tools/wtime-<name>/Cargo.toml`, adding `--example auto_tier` or `--features tls` where indicated. Set `WTIME_REQUIRE_C_API_TESTS=1`, `WTIME_AOT_REQUIRE_NATIVE_TESTS=1`, `WTIME_REQUIRE_WASIP2_TESTS=1`, `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`. Install the wasm32-wasip2 target. The default component host’s concurrent timer and TCP echo test took 116.25 ms and 83.97 ms on retry against a 50 ms limit. The TLS configuration passed it. The ignored workloads require external game and Scriptw modules, a differential batch driver, or opt-in continuation and HTTP benchmarks.
+
+### Standalone AOT comparison
+
+Run `python3 -B scripts/check_aot_cli.py /path/to/rust-checkout` after building Goose. The script runs the original Rust `x64_cli.rs` tests first, then recompiles the same tests with the binary path pointed at the Goose launcher. Rust supplies the independent profile reader. A failure from either suite makes the script exit nonzero.
+
+Rust passed 9/9. Goose originally failed 9/9. After the publication and guard changes Goose passes 3/9, covering AArch64 artifact production, cache and CLI behavior, and guard option validation. Five failures involve standalone host calls and one involves profile-guided optimization. Execution on AArch64 remains unverified.
+
+The bootstrap lacks chmod. On Linux, `build/wtime-aot` sets modes on private staging files and publishes them with same-directory renames. Use the launcher for executable outputs. Invoking the underlying `.elf` directly bypasses mode setting. The Goose compiler verifies cached artifacts against SHA-256 sidecars. It uses x64 CPU profiles for cache identity and still emits the common instruction subset. Timing output marks unavailable compiler phases and includes linking in emission. On x64, `--guard-pages` reserves inaccessible space around linear memory and commits pages during growth while retaining explicit bounds checks. On AArch64 only option handling and cache separation have been verified. CPU-specific instruction selection, parallel jobs, time limits, and full host and embedding support remain open.
 
 ## WASI Preview 1
 

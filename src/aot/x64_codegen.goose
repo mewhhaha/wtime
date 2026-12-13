@@ -221,6 +221,7 @@ fn x64_compile_func(
     body_idx: i64,
     func_lbls: const i64[:],
     trap_lbl: i64,
+    guards: bool,
 ) -> wtype::Error {
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
@@ -406,6 +407,18 @@ fn x64_compile_func(
             x64_mov_rm(a, true, R8, R15, 8); // max pages
             x64_cmp_rr(a, true, RDX, R8);
             x64_jcc(a, CC_A, l_fail);
+            if guards {
+                // Commit only the new pages. Leave the old size intact on failure.
+                x64_mov_rr(a, true, R8, RDX);
+                x64_mov_rr(a, true, R9, RAX);
+                x64_mov_rr(a, true, RDI, R12);
+                x64_add_rr(a, true, RDI, R13);
+                x64_mov_rr(a, true, RSI, RCX);
+                x64_shift_imm(a, true, 4, RSI, 16);
+                x64_mprotect_rw(a, l_fail);
+                x64_mov_rr(a, true, RDX, R8);
+                x64_mov_rr(a, true, RAX, R9);
+            }
             x64_mov_mr(a, true, R15, 0, RDX);
             x64_shift_imm(a, true, 4, RDX, 16);
             x64_mov_rr(a, true, R13, RDX);
@@ -727,7 +740,52 @@ fn eval_simple_const_u64(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64 {
     return 0;
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, out: u8[>..]&) -> wtype::Error {
+fn x64_mprotect_rw(a: X64Asm&, failure: i64) {
+    x64_mov_ri32(a, RAX, 10); // SYS_mprotect(RDI, RSI, PROT_READ | PROT_WRITE)
+    x64_mov_ri32(a, RDX, 3);
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, failure);
+}
+
+fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64) {
+    var init_pages: u64 = 0;
+    var max_pages: u64 = 1024;
+    if m.memories.len > 0 {
+        init_pages = m.memories[0].limits.min;
+        if m.memories[0].limits.has_max && m.memories[0].limits.max < max_pages {
+            max_pages = m.memories[0].limits.max;
+        }
+        if init_pages > max_pages { max_pages = init_pages; }
+    }
+    let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) * 65536;
+    x64_mov_ri64(a, RAX, init_pages); x64_mov_mr(a, true, R15, 0, RAX);
+    x64_mov_ri64(a, RAX, max_pages); x64_mov_mr(a, true, R15, 8, RAX);
+    // With guards, reserve PROT_NONE on both sides and past the current
+    // end. Keep the explicit Wasm bounds checks for precise guest traps.
+    x64_mov_ri32(a, RAX, 9);
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
+    x64_mov_ri32(a, RDX, if guards { 0 } else { 3 });
+    x64_mov_ri32(a, R10, 0x22);
+    x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
+    x64_xor_rr(a, false, R9, R9);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4095);
+    x64_jcc(a, CC_AE, trap_lbl);
+    x64_mov_rr(a, true, R12, RAX);
+    x64_mov_ri64(a, R13, init_pages * 65536);
+    if guards {
+        x64_add_ri(a, true, R12, 65536);
+        if init_pages > 0 {
+            x64_mov_rr(a, true, RDI, R12);
+            x64_mov_rr(a, true, RSI, R13);
+            x64_mprotect_rw(a, trap_lbl);
+        }
+    }
+}
+
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>..]&) -> wtype::Error {
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -757,7 +815,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, out: u8[>..]&) -> wtype
 
     // Compile all defined functions
     for bi in m.bodies.len {
-        let e = x64_compile_func(a, m, bi, func_lbls, trap_lbl);
+        let e = x64_compile_func(a, m, bi, func_lbls, trap_lbl, guards);
         if !wtype::err_is_ok(e) { return e; }
     }
 
@@ -776,28 +834,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, out: u8[>..]&) -> wtype
 
         // Save SysV argument registers while initializing
         x64_push(a, RDI); x64_push(a, RSI); x64_push(a, RDX); x64_push(a, RCX);
-        var c_init_pages: u64 = 0;
-        var c_max_pages: u64 = 1024;
-        if m.memories.len > 0 {
-            c_init_pages = m.memories[0].limits.min;
-            if m.memories[0].limits.has_max && m.memories[0].limits.max < c_max_pages {
-                c_max_pages = m.memories[0].limits.max;
-            }
-            if c_init_pages > c_max_pages { c_max_pages = c_init_pages; }
-        }
-        let c_reserve_bytes: u64 = (if c_max_pages > 0 { c_max_pages } else { 1 }) * 65536;
-        x64_mov_ri64(a, RAX, c_init_pages); x64_mov_mr(a, true, R15, 0, RAX);
-        x64_mov_ri64(a, RAX, c_max_pages); x64_mov_mr(a, true, R15, 8, RAX);
-        x64_mov_ri32(a, RAX, 9); // SYS_mmap
-        x64_xor_rr(a, false, RDI, RDI);
-        x64_mov_ri64(a, RSI, c_reserve_bytes);
-        x64_mov_ri32(a, RDX, 3);
-        x64_mov_ri32(a, R10, 0x22);
-        x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
-        x64_xor_rr(a, false, R9, R9);
-        x64_syscall(a);
-        x64_mov_rr(a, true, R12, RAX);
-        x64_mov_ri64(a, R13, c_init_pages * 65536);
+        x64_init_memory(a, m, guards, trap_lbl);
         x64_mov_mr(a, true, R15, 32, R12);
         x64_mov_mr(a, true, R15, 40, R13);
 
@@ -902,30 +939,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, out: u8[>..]&) -> wtype
     x64_mov_mr(a, true, R15, 16, R8);
     x64_mov_mr(a, true, R15, 24, R9);
 
-    // Allocate linear memory 0 if declared (reserve up to 64 MiB anon RW mmap)
-    var init_pages: u64 = 0;
-    var max_pages: u64 = 1024;
-    if m.memories.len > 0 {
-        init_pages = m.memories[0].limits.min;
-        if m.memories[0].limits.has_max && m.memories[0].limits.max < max_pages {
-            max_pages = m.memories[0].limits.max;
-        }
-        if init_pages > max_pages { max_pages = init_pages; }
-    }
-    let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) * 65536;
-    x64_mov_ri64(a, RAX, init_pages); x64_mov_mr(a, true, R15, 0, RAX);
-    x64_mov_ri64(a, RAX, max_pages); x64_mov_mr(a, true, R15, 8, RAX);
-    // mmap(NULL, reserve_bytes, PROT_READ|PROT_WRITE(3), MAP_PRIVATE|MAP_ANONYMOUS(0x22), -1, 0)
-    x64_mov_ri32(a, RAX, 9);
-    x64_xor_rr(a, false, RDI, RDI);
-    x64_mov_ri64(a, RSI, reserve_bytes);
-    x64_mov_ri32(a, RDX, 3);
-    x64_mov_ri32(a, R10, 0x22);
-    x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
-    x64_xor_rr(a, false, R9, R9);
-    x64_syscall(a);
-    x64_mov_rr(a, true, R12, RAX);
-    x64_mov_ri64(a, R13, init_pages * 65536);
+    x64_init_memory(a, m, guards, trap_lbl);
 
     // Initialize globals
     for gi in m.globals.len {
