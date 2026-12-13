@@ -6,11 +6,40 @@ import subprocess
 import tempfile
 
 
+def execute_guest(tmp, source):
+    (tmp / "guest.rs").write_bytes(source + b"""
+struct Example;
+impl Guest for Example {
+    fn transform(s: String, n: i32) -> String { format!("{s} = {}", offset(n)) }
+}
+export!(Example);
+""")
+    subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--crate-type=cdylib", "--target=wasm32-unknown-unknown",
+                    "-O", "guest.rs", "-o", "guest.wasm"], cwd=tmp, check=True, timeout=90)
+    subprocess.run(["node", "-e", """
+const assert = require("node:assert/strict");
+const wasm = new WebAssembly.Module(require("node:fs").readFileSync("guest.wasm"));
+const guest = new WebAssembly.Instance(wasm, { $root: { offset: n => n + 4 } }).exports;
+for (const s of ["", "café", "🐥".repeat(20000), "again"]) {
+    const input = Buffer.from(s);
+    const ptr = guest.cabi_realloc(0, 0, 1, input.length);
+    new Uint8Array(guest.memory.buffer, ptr, input.length).set(input);
+    const result = guest.transform(ptr, input.length, -7);
+    const mem = new DataView(guest.memory.buffer);
+    const start = mem.getUint32(result, true);
+    const len = mem.getUint32(result + 4, true);
+    assert.equal(Buffer.from(guest.memory.buffer, start, len).toString(), s + " = -3");
+    guest.cabi_post_transform(result);
+}
+"""], cwd=tmp, check=True, timeout=15)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--bindgen", type=Path, default=Path("build/wtime-bindgen"))
     parser.add_argument("--component-host", type=Path, help="Rust wtime_component_host rlib for compile checks")
+    parser.add_argument("--guest-execution", action="store_true", help="Compile a wasm32 guest and execute it with Node")
     args = parser.parse_args()
     programs = {
         "demo": """package demo:cli@0.1.0;
@@ -47,6 +76,28 @@ def main():
             export update: func(crate: u8, super: s8, async: u16) -> s16;
         }""",
     }
+    guest = {
+        "inline": """package example:multi@0.1.0;
+            world a {
+                import io: interface { write: func(s: string); }
+                export io: interface { read: func() -> string; }
+            }
+            world b { export io: interface { count: func(n: u32) -> u64; } }""",
+        "roundtrip": """world demo {
+            import offset: func(n: s32) -> s32;
+            export transform: func(s: string, n: s32) -> string;
+        }""",
+        "all-scalars": """world first {
+            import convert: func(n: u8, c: char, s: string, b: bool, k: u64) -> string;
+            export cast: func(v: f64, n: s8, key: u16, x: s16, c: char) -> bool;
+        }
+        world second { import update: func(); export test: func(i: s64) -> f32; }""",
+        "shared": """package demo:api@1.2.3;
+            world client { import api; }
+            world server { export api; }
+            interface api { name: func() -> string; tick: func(); }""",
+        "standalone": "interface math { square: func(n: s64) -> s64; }",
+    }
     options = ["demo.wit", "--world", "cli-world", "--async-exports"]
     cases = [[], ["--help"], ["--version"], ["-V"], ["-h"], ["--bogus"],
              ["--world"], ["--module-prefix"], ["-o"], ["--output"],
@@ -60,10 +111,18 @@ def main():
              ["async-interface.wit", "--guest"], ["async-export.wit", "--guest"],
              ["scalar.wit", "--module-prefix", "  "],
              *[[name + ".wit"] for name in programs]]
+    cases.extend([[name + ".wit", "--guest"] for name in
+                  (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
+    cases.extend([["inline.wit", "--guest", "--world", "b"], ["shared.wit", "--guest", "--world", "client"],
+                  ["demo.wit", "--guest", "-o", "out.rs"], ["directory", "--guest"], ["directory"]])
     passed = 0
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for name, source in programs.items():
+        directory = tmp / "directory"
+        directory.mkdir()
+        (directory / "api.wit").write_text("package test:demo; interface api { hello: func(); }")
+        (directory / "app.wit").write_text("package test:demo; world demo { export api; }")
+        for name, source in (programs | guest).items():
             (tmp / (name + ".wit")).write_text(source)
 
         def run(exe, argv):
@@ -75,7 +134,9 @@ def main():
         for argv in cases:
             rust, goose = (run(exe, argv) for exe in (args.oracle, args.bindgen))
             if rust == goose and rust[0] in (0, 1, 2):
-                if args.component_host and goose[0] == 0 and argv[0].endswith(".wit"):
+                if args.guest_execution and argv == ["roundtrip.wit", "--guest"]:
+                    execute_guest(tmp, goose[1])
+                if args.component_host and goose[0] == 0 and "--guest" not in argv and argv[0].endswith(".wit"):
                     library = args.component_host.resolve(strict=True)
                     source = tmp / "bindings.rs"
                     code = goose[3] or goose[1]

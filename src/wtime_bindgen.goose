@@ -4,6 +4,7 @@ import component.wit;
 import component.wit_path;
 import bindgen.codegen;
 import bindgen.world;
+import bindgen.guest;
 
 let USAGE = "Usage: wtime-bindgen <input.wit | wit-dir> [OPTIONS]\n\nOptions:\n  -o, --output <output.rs>       Write generated Rust code to <output.rs> (default: stdout)\n  --world <name>                 Target a specific WIT world\n  --guest                        Generate guest-side wasm32 Rust bindings instead of host bindings\n  --async-exports                Emit async wrapper methods for all exported functions\n  --async-imports                Emit AsyncHost traits and add_to_linker_async for all imports\n  --derive-serde                 Derive serde::Serialize and serde::Deserialize on eligible types\n  --module-prefix <path>         Override runtime crate path (default: wtime_component_host)\n  -h, --help                     Print this help message\n  -V, --version                  Print version information\n";
 
@@ -73,7 +74,13 @@ fn main() {
     if !ok { format(msg, "WIT parse error: WitParse: ", err); fail(msg); }
     var out: u8[>..] = [];
     if goose { wbind::generate_goose_bindings(doc, out); }
-    else { wbind::generate_host(doc, opts, out, msg); }
+    else {
+        var order: i64[>..] = [];
+        wbind::select_worlds(doc, opts, order, msg);
+        if msg.len != 0 { fail(msg); }
+        if opts.guest { wbind::generate_guest(doc, order, out, msg); }
+        else { wbind::generate_host(doc, opts, order, out, msg); }
+    }
     if msg.len != 0 { fail(msg); }
     if output == -1 { write_stdout(out); }
     else if !write_file(argv[output], out) {

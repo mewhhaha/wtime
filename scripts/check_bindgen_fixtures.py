@@ -11,10 +11,7 @@ import subprocess
 import tempfile
 
 
-def fixtures(source, tmp):
-    tests = dict(re.findall(r"#\[test\]\s*fn (\w+)\(\) \{(.*?)(?=\n#\[test\]|\Z)", source, re.S))
-    if len(tests) != 13:
-        raise ValueError(f"expected 13 Rust tests, found {len(tests)}")
+def fixtures(tests, tmp):
     for test, text in tests.items():
         raw = re.findall(r'r#"(.*?)"#', text, re.S)
         name = test + ".wit"
@@ -61,16 +58,40 @@ def fixtures(source, tmp):
                 yield [name, *options[:-1]]
 
 
+def compile_guests(test, code, tmp):
+    """Expand the original implementation snippets against the Goose-generated source."""
+    templates = re.findall(r'let (\w+) = format!\(\s*r#"\s*(\{(?:guest_)?code\}.*?)"#', test, re.S)
+    diagnostics = {"double_move_guest": "use of moved value", "borrow_as_own_guest": "mismatched types"}
+    for name, template in templates:
+        program = template.format(code=code, guest_code=code)
+        (tmp / "guest.rs").write_text(program)
+        result = subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--crate-type=cdylib",
+                                 "--target=wasm32-unknown-unknown", "guest.rs", "-o", "guest.wasm"],
+                                cwd=tmp, capture_output=True, text=True, timeout=90)
+        if name in diagnostics:
+            if result.returncode == 0 or diagnostics[name] not in result.stderr:
+                raise RuntimeError(f"expected {diagnostics[name]} in {name}: {result.stderr}")
+        elif result.returncode or not (tmp / "guest.wasm").read_bytes().startswith(b"\0asm"):
+            raise RuntimeError(f"failed to compile {name}: {result.stderr}")
+        print("PASS wasm32", name)
+    return len(templates)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust", type=Path, help="Rust wtime checkout at 2fe6f48")
     parser.add_argument("--bindgen", type=Path, default=Path("build/wtime-bindgen"))
+    parser.add_argument("--compile-guests", action="store_true", help="Compile original guest implementations where source matches")
     args = parser.parse_args()
     tool = args.rust.resolve() / "tools/wtime-bindgen"
-    total = passed = 0
+    source = (tool / "tests/bindgen.rs").read_text()
+    tests = dict(re.findall(r"#\[test\]\s*fn (\w+)\(\) \{(.*?)(?=\n#\[test\]|\Z)", source, re.S))
+    if len(tests) != 13:
+        raise ValueError(f"expected 13 Rust tests, found {len(tests)}")
+    total = passed = compiled = 0
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for argv in fixtures((tool / "tests/bindgen.rs").read_text(), tmp):
+        for argv in fixtures(tests, tmp):
             total += 1
             rust, goose = [subprocess.run([exe, *argv], cwd=tmp, capture_output=True, timeout=15)
                            for exe in (tool / "target/debug/wtime-bindgen", args.bindgen.resolve())]
@@ -80,10 +101,16 @@ def main():
             if (rust.returncode, rust.stdout, rust.stderr) == (goose.returncode, goose.stdout, goose.stderr):
                 passed += 1
                 print("PASS", label)
+                if args.compile_guests and "--guest" in argv and goose.returncode == 0:
+                    compiled += compile_guests(tests[Path(argv[0]).stem], goose.stdout.decode(), tmp)
             else:
                 print("FAIL", label, f"exit {rust.returncode}/{goose.returncode}",
                       f"bytes {len(rust.stdout)}/{len(goose.stdout)}", goose.stderr[:150])
     print(f"Matched {passed}/{total} Rust bindgen fixture invocations")
+    if args.compile_guests:
+        print(f"Checked {compiled}/9 original wasm32 guest implementations including negative tests")
+        if compiled != 9:
+            raise SystemExit(1)
     if passed != total:
         raise SystemExit(1)
 
