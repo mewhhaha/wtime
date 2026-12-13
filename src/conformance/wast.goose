@@ -1,6 +1,7 @@
 namespace wconf;
 
 import std;
+import json;
 import decode.module;
 import binary;
 import types.error;
@@ -74,6 +75,9 @@ fn spectest_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Err
 }
 
 struct WastResult {
+    selected: i64 = 0,
+    workers: i64 = 0,
+    text_errors: i64 = 0,
     compatibility: i64 = 0,
     setup: i64 = 0,
     unsupported: i64 = 0,
@@ -247,7 +251,7 @@ fn run_wast_invoke(
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, results_start: start, results_len: 1, .. };
     }
     if !found || ext.kind != wtype::ExternalKind.Func || !snode_head_atom(doc, inv_node, "invoke") {
-        return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "export not found"), .. };
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "unknown export"), .. };
     }
     s.fuel_remaining = s.limits.fuel;
     if sc.workers.len > 1 { s.quantum = 2048; }
@@ -256,11 +260,29 @@ fn run_wast_invoke(
     return result;
 }
 
-fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&) -> WastResult {
+fn describe_result(out: u8[>..]&, v: wtype::Value) {
+    match v.kind {
+        I32 => { format(out, "I32(", wtype::val_as_i32(v), ")"); },
+        I64 => { format(out, "I64(", wtype::val_as_i64(v), ")"); },
+        F32 => { format(out, "F32(", v.lo, ")"); },
+        F64 => { format(out, "F64(", v.lo, ")"); },
+        V128 => { format(out, "V128(", v.lo, ", ", v.hi, ")"); },
+        Ref => { format(out, v.ref_val.kind); },
+    }
+}
+
+fn compatibility_note(res: WastResult&, notes: u8[>..]&, hash: const u8[:], offset: i64, reason: const u8[:]) {
+    res.compatibility += 1;
+    if notes.len > 0 { notes.push(','); }
+    json::format_string(notes, str("source ", hash, " byte ", offset, ": ", reason));
+}
+
+fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&, notes: u8[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS) -> WastResult {
     var res = WastResult {};
     var doc = SExprDoc { legacy_segments: legacy, .. };
     let pok, perr = sexpr_parse(src, doc);
     if !pok {
+        res.text_errors += 1;
         format(report, "FAIL parse: ", perr, "\n");
         res.failed += 1;
         return res;
@@ -275,7 +297,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
     wrap_inline_module(doc);
     if doc.roots.len == 0 { return res; }
     for i in 1..doc.roots.len { doc.nodes[doc.roots[i - 1]].next_sibling = doc.roots[i]; }
-    var sc = Script {};
+    var sc = Script { watchdog_ms: watchdog_ms, .. };
     sc.workers.push(Worker { next: doc.roots[0], .. });
     s.waiters.push(wrt::AtomicWaiter {});
 
@@ -284,6 +306,12 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
     while true {
         let root = select_worker(sc, s);
         if root == -1 { break; }
+        if root == -3 {
+            let name = snode_text(doc, sc.workers[s.scope].name);
+            format(report, "worker ", name[1..], " watchdog timeout after ", watchdog_ms, " ms; cancelled and joined\n");
+            res.failed += 1;
+            continue;
+        }
         if root < 0 {
             format(report, "FAIL deadlock waiting for worker notification\n");
             res.failed += 1;
@@ -297,6 +325,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.failed += 1;
                 continue;
             }
+            res.workers += 1;
             s.scope = sc.workers.len - 1;
             register_spectest(s, cfg.features.memory64);
             s.scope = scope;
@@ -324,7 +353,10 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
         let head = doc.nodes[root].first_child;
         let offset = if head < 0 { -1 } else { doc.nodes[head].source_offset };
         let expectation = current_expectation(hash, offset, legacy, cfg.features.stack_switching);
-        if expectation != Expectation.Original && sc.workers[scope].frame_count == 0 { res.compatibility += 1; }
+        // Count each action once, even when interrupted by a worker yield.
+        if sc.workers[scope].frame_count == 0 && !snode_head_atom(doc, root, "module") && !snode_head_atom(doc, root, "register") {
+            res.selected += 1;
+        }
         if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {
             let act = snode_child(doc, root, 1);
             let out = run_wast_invoke(doc, eng, s, act, sc);
@@ -333,6 +365,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if out.kind == wrt::OutcomeKind.Returned && out.results_len == 1
                 && s.last_results[out.results_start].kind == wtype::ValKind.I32
                 && wtype::val_as_u32(s.last_results[out.results_start]) == expected {
+                compatibility_note(res, notes, hash, offset, str("current instantiation preserves earlier segment writes; expected successful return ", expected));
                 res.passed += 1;
             } else {
                 format(report, "FAIL line ", doc.nodes[root].line, ": segment side effect mismatch\n");
@@ -428,7 +461,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             let out = run_wast_invoke(doc, eng, s, act, sc);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind != wrt::OutcomeKind.Returned {
-                format(report, "FAIL line ", doc.nodes[root].line, ": assert_return trapped/errored: ");
+                format(report, "byte ", offset, ": ");
                 wtype::format_error(report, out.err);
                 report.push('\n');
                 res.failed += 1;
@@ -453,7 +486,22 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if all_ok && ri == out.results_len {
                 res.passed += 1;
             } else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": assert_return value mismatch\n");
+                format(report, "byte ", offset, ": ");
+                if snode_head_atom(doc, root, "assert_return") && snode_child_count(doc, root) - 2 != out.results_len {
+                    report.append("result arity mismatch");
+                } else {
+                    report.append("result mismatch");
+                    if exp_n >= 0 && ri < out.results_len {
+                        let want, ok = parse_wast_const(doc, exp_n);
+                        if ok {
+                            report.append(": ");
+                            describe_result(report, s.last_results[out.results_start + ri]);
+                            report.append(" versus ");
+                            describe_result(report, want);
+                        }
+                    }
+                }
+                report.push('\n');
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_trap") || snode_head_atom(doc, root, "assert_exhaustion") {
@@ -486,7 +534,13 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 if out.kind == wrt::OutcomeKind.Error && matches {
                     res.passed += 1;
                 } else {
-                    format(report, "FAIL line ", doc.nodes[root].line, ": expected trap\n");
+                    format(report, "byte ", offset, ": expected trap ");
+                    json::format_string(report, expected);
+                    if out.kind == wrt::OutcomeKind.Error {
+                        report.append(", got ");
+                        wtype::format_error(report, out.err);
+                    } else { report.append(", succeeded"); }
+                    report.push('\n');
                     res.failed += 1;
                 }
             }
@@ -498,20 +552,40 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             // Invalid modules must survive encoding and decoding. Otherwise
             // missing text support would look like successful validation tests.
             let malformed = snode_head_atom(doc, root, "assert_malformed");
+            var rejected = wtype::err_ok();
             var matched = malformed && !eok && expectation == Expectation.Original;
             if eok {
                 let _, ec = wrt::engine_compile_module(eng, wasm);
+                rejected = ec;
                 if expectation == Expectation.Compile { matched = wtype::err_is_ok(ec); }
                 else if expectation == Expectation.Validation { matched = ec.kind == wtype::ErrorKind.Validation; }
                 else if malformed { matched = ec.kind == wtype::ErrorKind.Decode; }
                 else if legacy && ec.kind == wtype::ErrorKind.DisabledFeature {
                     matched = true;
-                    res.compatibility += 1;
+                    compatibility_note(res, notes, hash, offset, "historical invalid syntax rejected by explicit MVP DisabledFeature policy");
                 } else { matched = ec.kind == wtype::ErrorKind.Validation; }
             }
-            if matched { res.passed += 1; }
+            if matched {
+                if expectation == Expectation.Validation {
+                    compatibility_note(res, notes, hash, offset, "historical reserved-byte Decode expectation revised to current index Validation rule");
+                } else if expectation == Expectation.Compile {
+                    compatibility_note(res, notes, hash, offset, if legacy {
+                        "historical rejection expectation revised to successful compilation under current padded-u32 / unreachable-stack rules"
+                    } else {
+                        "stack-switching proposal Explainer control tags extend exception tags with result types; current expected successful compilation"
+                    });
+                }
+                res.passed += 1;
+            }
             else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": wrong rejection stage for ", snode_text(doc, doc.nodes[root].first_child), "\n");
+                format(report, "byte ", offset, ": expected ", if malformed { "Decode" } else { "Validation" });
+                if !eok { report.append(", text encoding failed"); }
+                else if wtype::err_is_ok(rejected) { report.append(", succeeded"); }
+                else {
+                    report.append(", got ");
+                    wtype::format_error(report, rejected);
+                }
+                report.push('\n');
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_unlinkable") {
@@ -527,9 +601,10 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                     let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
                     let msg = doc.nodes[mod_n].next_sibling;
                     unlinkable = ei.kind == wtype::ErrorKind.Link;
-                    if legacy && msg >= 0 {
-                        if snode_text(doc, msg) == "data segment does not fit" { res.compatibility += 1; unlinkable = trap_matches(ei, "out of bounds memory access"); }
-                        if snode_text(doc, msg) == "elements segment does not fit" { res.compatibility += 1; unlinkable = trap_matches(ei, "out of bounds table access"); }
+                    if legacy && msg >= 0 && (snode_text(doc, msg) == "data segment does not fit" || snode_text(doc, msg) == "elements segment does not fit") {
+                        if snode_text(doc, msg) == "data segment does not fit" { unlinkable = trap_matches(ei, "out of bounds memory access"); }
+                        if snode_text(doc, msg) == "elements segment does not fit" { unlinkable = trap_matches(ei, "out of bounds table access"); }
+                        if unlinkable { compatibility_note(res, notes, hash, offset, "historical segment failure Link expectation revised to current trapping instantiation"); }
                     }
                 }
             }

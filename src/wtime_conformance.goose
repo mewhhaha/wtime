@@ -4,18 +4,15 @@ import types.features;
 import conformance.sexpr;
 import conformance.wat;
 import conformance.wast;
+import conformance.report;
 
 fn main() {
     let argv = args();
-    if argv.len < 2 {
-        write_stdout("usage: wtime-conformance encode INPUT.wat -o OUTPUT.wasm\n       wtime-conformance run [--profile mvp|stable-core|all-phase3-core] SCRIPT.wast [SCRIPT2.wast ...]\n");
-        exit(0);
-    }
-
+    if argv.len < 2 { wconf::report_fatal(wconf::RUN_USAGE); }
     let cmd = argv[1];
     if cmd == "encode" {
-        if argv.len < 5 || argv[3] != "-o" {
-            write_stderr("wtime-conformance: usage: encode INPUT.wat -o OUTPUT.wasm\n");
+        if argv.len != 5 || argv[3] != "-o" {
+            write_stderr("usage: encode input.wat -o output.wasm\n");
             exit(1);
         }
         var src: u8[>..] = [];
@@ -38,24 +35,11 @@ fn main() {
         exit(0);
     }
     if cmd == "run" {
-        var cfg = wtype::config_all_phase3();
-        var first: i64 = 2;
-        if argv.len > 3 && argv[2] == "--profile" {
-            if argv[3] == "mvp" { cfg.features = wtype::features_mvp(); }
-            else if argv[3] == "stable-core" { cfg = wtype::config_default(); }
-            else if argv[3] != "all-phase3-core" { write_stderr("unknown profile\n"); exit(1); }
-            // Match the reference conformance adapter's resource policy.
-            cfg.limits.has_fuel = true;
-            cfg.limits.fuel = 10000000;
-            cfg.limits.max_call_depth = 512;
-            cfg.limits.max_memory_pages = 0xffffffffffffffff;
-            cfg.limits.max_memory_bytes = 67108864;
-            first = 4;
-        }
-        if argv.len <= first {
-            write_stderr("wtime-conformance: run requires at least one .wast path\n");
-            exit(1);
-        }
+        // Preserve the positional script convenience form used by scripts/conformance.py.
+        let profiled = argv.len > 3 && argv[2] == "--profile";
+        let first: i64 = if profiled { 4 } else { 2 };
+        if argv.len <= first || starts_with(argv[first], "--") { wconf::suite_cli(argv); return; }
+        let cfg = if profiled { wconf::suite_config(argv[3]) } else { wtype::config_all_phase3() };
         var compatibility: i64 = 0;
         var total_passed: i64 = 0;
         var total_failed: i64 = 0;
@@ -76,7 +60,8 @@ fn main() {
             let legacy = starts_with(argv[i], "mvp/") || find(argv[i], "/mvp/") >= 0;
             var script_cfg = cfg;
             if legacy { script_cfg.features.mutable_globals = true; }
-            let r = wconf::run_wast_script(src, script_cfg, legacy, rep);
+            var notes: u8[>..] = [];
+            let r = wconf::run_wast_script(src, script_cfg, legacy, rep, notes);
             compatibility += r.compatibility;
             total_setup += r.setup;
             total_unsupported += r.unsupported;
@@ -93,6 +78,5 @@ fn main() {
         write_stdout(sum);
         exit(if total_failed == 0 && total_unsupported == 0 { 0 } else { 1 });
     }
-    write_stderr("wtime-conformance: unknown command\n");
-    exit(1);
+    wconf::report_fatal(wconf::RUN_USAGE);
 }

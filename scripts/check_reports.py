@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Check conformance report output with an optional default Rust v0.15.0 runner."""
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+IDENTITY = {"binary_sha256", "engine_revision", "implementation_sources", "replay", "text_tool"}
+SUITES = [
+    ("interactions", "all-phase3-core", 15),
+    ("mvp", "mvp", 18480),
+    ("core3", "stable-core", 62968),
+    ("phase3", "all-phase3-core", 64297),
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", type=Path, default=ROOT / "build/wtime-conformance")
+    parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--locked", action="store_true", help="Also run all named suites from .cache")
+    args = parser.parse_args()
+    elf = args.target.with_suffix(".elf")
+    binary_hash = sha256(elf.read_bytes()).hexdigest()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "nested dir" / "report's file.json"
+
+        def run(binary, command):
+            report.unlink(missing_ok=True)
+            result = subprocess.run([binary, *command], cwd=ROOT, capture_output=True, timeout=300)
+            data = json.loads(report.read_bytes()) if report.exists() else None
+            return (result.returncode, result.stdout, result.stderr), data
+
+        def check(command, status, selected=None, failed=0):
+            output, result = run(args.target, command)
+            assert output[0] == status, (command, output)
+            assert (result is None) == (selected is None), (command, output)
+            if args.oracle:
+                expected, reference = run(args.oracle, command)
+                assert output == expected, (command, output, expected)
+                if result is not None:
+                    assert result.keys() == reference.keys()
+                    for key in result.keys() - IDENTITY:
+                        assert result[key] == reference[key], (command, key, result[key], reference[key])
+            if result is not None:
+                assert result["selected"] == result["executed"] == selected
+                assert result["failed"] == failed and result["skipped"] == result["unsupported"] == 0
+                assert result["binary_sha256"] == binary_hash
+                assert result["text_tool"] == "wtime Goose"
+                assert result["implementation_sources"]
+                for source, digest in result["implementation_sources"].items():
+                    assert sha256((ROOT / source).read_bytes()).hexdigest() == digest, source
+                assert shlex.split(result["replay"]) == [str(elf), "--allow-files", "/", "--", *command]
+            return result
+
+        for command in ([], ["encode"], ["run"], ["run", "--profile"], ["run", "--mode", "other"],
+                        ["run", "--profile", "mvp"], ["run", "--filter", "bad", "--mode", "decoded"],
+                        ["run", "--register-entry-threshold", "0"],
+                        ["run", "--register-entry-threshold", "18446744073709551616"],
+                        ["run", "--register-entry-threshold", "1"],
+                        ["run", "--register-entry-threshold", "1", "--register-entry-threshold", "2"]):
+            check(command, 1)
+
+        def suite(name, profile="stable-core"):
+            return ["run", "--profile", profile, "--suite", str(name), "--report", str(report)]
+
+        scalar = suite("tests/fixtures/conformance/scalar.wast")
+        for mode in ("compact", "reference", "register"):
+            check(scalar + ["--mode", mode], 1)
+        check(scalar + ["--mode", "portable", "--filter", "sca"], 0, 5)
+        check(scalar + ["--filter", "unknown"], 1, 0, 1)
+        check(suite("interactions", "all-phase3-core") + ["--filter", "no-such-prefix"], 1, 0, 1)
+        empty = Path(tmp) / "module.wast"
+        empty.write_text("(module)")
+        check(suite(empty), 1, 0)
+        bad = Path(tmp) / "errors.wast"
+        bad.write_text("""(module (func (export "x") (result i32) i32.const 3))
+(assert_return (invoke "x") (i32.const 7))
+(assert_return (invoke "x"))
+(assert_trap (invoke "x") "unreachable")
+(assert_invalid (module (func)) "type mismatch")
+(assert_return (invoke "y"))
+""")
+        errors = check(suite(bad), 1, 5, 5)["errors"]
+        assert len(errors) == 5 and errors[0].endswith("byte 55: result mismatch: I32(3) versus I32(7)")
+        print("CLI options, filters, empty selection, failures and report metadata passed")
+        for name, profile, count in SUITES if args.locked else SUITES[:1]:
+            result = check(suite(name, profile), 0, count)
+            assert not result["errors"] and not result["text_tool_errors"]
+            print(name, count, "assertions passed")
+
+
+if __name__ == "__main__":
+    main()

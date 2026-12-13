@@ -68,6 +68,9 @@ build/wtime-cli run examples/memory64-table64.wasm memory_roundtrip
 build/wtime-conformance run tests/fixtures/conformance/scalar.wast tests/fixtures/conformance/core_suite.wast
 build/wtime-conformance encode tests/fixtures/cli/add.wat -o /tmp/add.wasm
 
+# Run a named suite and save the assertions, input hashes and replay command
+build/wtime-conformance run --profile all-phase3-core --suite interactions --report build/report.json
+
 # Compile a .wasm module ahead of time with Goose wtime-aot
 build/wtime-aot examples/memory64-table64.wasm --backend x64 -o /tmp/mem64
 chmod +x /tmp/mem64 && /tmp/mem64

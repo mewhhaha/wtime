@@ -57,11 +57,27 @@ Use `--cache DIR` to reuse an existing corpus checkout. The script checks select
 
 CI runs all four suites and compares each file with [the pinned Rust results](../tests/fixtures/conformance/rust-counts.json). The baseline records the decoded runner's selected assertions and compatibility counts from the per-file oracle reports. Core and Phase 3 share 258 inputs. Their profiles differ on two expectations in `exceptions/tag.wast`. Together with MVP and the interaction fixtures there are 370 distinct scripts.
 
-The script runner interleaves worker invocations in 2,048-instruction slices. Each worker has its own names, registrations, operand stack and fuel. Workers share memory through explicitly exported shared memories. A matching atomic wait parks the invocation until notification or timeout. This tests a deterministic schedule. Native parallel execution, cancellation during a module start function and races under other schedules need separate coverage. The descriptor interaction uses the fixture's empty `collect` function, so forced collection during suspension remains an embedding check.
+The script runner interleaves worker invocations in 2,048-instruction slices. Each worker has its own names, registrations, operand stack and fuel. Workers share memory through explicitly exported shared memories. A matching atomic wait parks the invocation until notification or timeout. Each worker has a 30-second watchdog. Cancellation runs at scheduler boundaries, including while a worker is parked. This tests a deterministic schedule. Native parallel execution, cancellation during a module start function and races under other schedules need separate coverage. The descriptor interaction uses the fixture's empty `collect` function, so forced collection during suspension remains an embedding check.
 
 Each explicit profile uses the Rust conformance limits of 10 million fuel per invocation, 512 guest call frames and 64 MiB per memory. The runner recognizes the historical wg-1.0 corpus by the `mvp` path component, as Rust does. It supports the old NaN directives and segment syntax, permits mutable global imports and exports, and checks current instantiation traps for out-of-range segments. Ordinary scripts retain strict MVP settings.
 
 The report counts `compatibility_assertions` separately within the total. These include historical invalid cases rejected by disabled features, segment traps and the expectation changes from Rust v0.15.0 in [compatibility.goose](../src/conformance/compatibility.goose). The latter require the original SHA-256 digest and directive byte offset. They check current behavior for padded indices, unreachable code, writes before a segment trap and stack-switching tags. No assertion is skipped. When using `--oracle`, each file must also match Rust's compatibility count.
+
+### Conformance reports
+
+Use the default Rust release build for these comparisons. Run the following in the repository root.
+
+```sh
+python3 -B tools/checks/fetch_corpus.py
+build/wtime-conformance run --mode decoded --profile mvp --suite mvp --filter binary --report build/binary.json
+python3 -B scripts/check_reports.py --locked --oracle /path/to/rust/target/release/wtime-conformance
+```
+
+The runner accepts a file, locked suite name or Core file stem. The optional filter selects a file stem prefix. Named suites check the selected files against the lock. The fetch script also verifies checkout revisions. A report with no selected assertions returns status 1, including a standalone script containing only setup. The positional `run SCRIPT.wast` form remains available for setup tests.
+
+The [comparison](../scripts/check_reports.py) checks stdout, stderr, status, JSON keys and all fields except the five that identify the implementation or describe how to replay it. It independently checks the Goose executable and source hashes, parser name and replay arguments. The build records source hashes and revision in `wtime-conformance.elf.json` next to the executable. A missing manifest or mismatched executable hash leaves the revision uncommitted and source hashes empty.
+
+The four locked suite reports matched the default Rust release on all compared fields, including compatibility notes and worker counts. Five assertion failures matched on messages and byte offsets. Other error paths, including text parsing and filesystem diagnostics, still differ. The default Rust release accepts decoded and portable modes. Its optional compact, reference and register policies are unavailable. Goose uses metered source execution for both accepted modes. Instrumented builds remain a separate check.
 
 ## Reference tests and CLI comparisons
 
@@ -100,7 +116,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
 | wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
-| wtime-conformance | 54 | All locked scripts pass. Reference report generation, instrumentation and embedding interactions remain open. |
+| wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
 | wtime-types | 15 | Public type contracts and diagnostics need separate checks. |

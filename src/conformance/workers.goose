@@ -15,7 +15,10 @@ struct ScriptBinding {
     definition: bool = false,
 }
 
+let WORKER_WATCHDOG_MS: i64 = 30000;
+
 struct Worker {
+    deadline: i64 = -1,
     parent: i64 = -1,
     name: i64 = -1,
     next: i64 = -1,
@@ -40,6 +43,7 @@ struct Worker {
 }
 
 root struct Script {
+    watchdog_ms: i64 = WORKER_WATCHDOG_MS,
     workers: Worker[>..] = [],
     bindings: ScriptBinding[>..] = [],
     frames: wrt::CallFrame[>..] = [],
@@ -87,7 +91,7 @@ fn spawn_worker(doc: const SExprDoc&, sc: Script&, s: wrt::Store&, node: i64) ->
         next = doc.nodes[next].next_sibling;
     }
     sc.workers[s.scope].children += 1;
-    sc.workers.push(Worker { parent: s.scope, name: name, next: next, .. });
+    sc.workers.push(Worker { deadline: clock_ns() + sc.watchdog_ms * 1000000, parent: s.scope, name: name, next: next, .. });
     s.waiters.push(wrt::AtomicWaiter {});
     return true;
 }
@@ -150,6 +154,20 @@ fn select_worker(sc: Script&, s: wrt::Store&) -> i64 {
             let id = (s.scope + step + 1) % sc.workers.len;
             let w = sc.workers[id];
             if w.finished { continue; }
+            // Suspended workers keep their deadline while waiting on memory
+            // or on another worker. Parked frames are owned by the script.
+            if w.deadline >= 0 {
+                if clock_ns() >= w.deadline {
+                    // Stop dispatching this invocation. Its children still
+                    // join through the ordinary completion path.
+                    sc.workers[id].next = -1;
+                    sc.workers[id].deadline = -1;
+                    s.waiters[id].blocked = false;
+                    s.scope = id;
+                    return -3;
+                }
+                if earliest < 0 || w.deadline < earliest { earliest = w.deadline; }
+            }
             if w.next < 0 {
                 if w.children == 0 {
                     sc.workers[id].finished = true;

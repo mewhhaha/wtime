@@ -53,3 +53,4 @@ jobs:
             python3 -B scripts/conformance.py --suite "$suite" --fetch
           done
           python3 -B scripts/check_corpus_counts.py
+          python3 -B scripts/check_reports.py --locked

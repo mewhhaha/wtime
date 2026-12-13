@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -109,6 +110,24 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def write_conformance_manifest(elf: Path) -> None:
+    """Capture source identity at build time, including uncommitted builds."""
+    revision = "uncommitted"
+    if shutil.which("git"):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True)
+        if head.returncode == 0:
+            revision = head.stdout.strip()
+            if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+                revision += "-dirty"
+    sources = {
+        str(path.relative_to(ROOT)): digest(path)
+        for folder in ("decode", "runtime", "types", "validate")
+        for path in sorted((ROOT / "src" / folder).rglob("*.goose"))
+    }
+    manifest = {"engine_revision": revision, "implementation_sources": sources, "binary_sha256": digest(elf)}
+    elf.with_suffix(".elf.json").write_text(json.dumps(manifest, separators=(",", ":")))
+
+
 def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path) -> bool:
     """Reuse an intact ELF only if its compiler, input and backend still match."""
     stamp = elf.with_suffix(".elf.sha256")
@@ -207,6 +226,8 @@ def main() -> int:
         elf_path.chmod(
             elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         )
+        if name == "wtime-conformance":
+            write_conformance_manifest(elf_path)
         write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(
