@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.x64_store_host;
 
 // At the top of each private support frame are the guest registers saved
 // by support_enter. Keep private and guest addresses in separate spaces.
@@ -14,7 +15,9 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_pool" || name == "wt_parallelism" || name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
+    return name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
+        name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
+        name == "wt_store_sync" || name == "wt_pool" || name == "wt_parallelism" || name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
@@ -139,6 +142,22 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
 fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
+    else if name == "store_cpu_mask" { store_cpu(a); }
+    else if name == "store_switch" { store_enter(a); }
+    else if name == "store_get_desc" { store_describe(a); }
+    else if name == "store_protect" { process_syscall(a,10,3,0); }
+    else if name == "store_address" {
+        x64_mov_rm(a,true,RAX,R15,SAVED_BASE);
+        x64_mov_rm(a,true,RCX,RSP,8);
+        x64_add_rr(a,true,RAX,RCX);
+        host_return(a,1,true);
+    } else if name == "store_copy" {
+        x64_mov_rm(a,true,RDI,RSP,24);
+        x64_mov_rm(a,true,RSI,RSP,16);
+        x64_mov_rm(a,true,RCX,RSP,8);
+        a.code.append([0xf3,0xa4]); // rep movsb between checked regions
+        host_return(a,3,false);
+    }
     else if name == "sys_read" { process_syscall(a, 0, 3, 2); }
     else if name == "sys_poll" { process_syscall(a, 7, 3, 1); }
     else if name == "sys_tcgets" { process_syscall(a, 16, 3, 4); }

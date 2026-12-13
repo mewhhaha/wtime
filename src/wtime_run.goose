@@ -1,4 +1,5 @@
 import std;
+import aot.serialized;
 import os;
 import types.error;
 import types.features;
@@ -11,6 +12,7 @@ import runtime.budget;
 import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
+import wasi.store_host;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;
@@ -112,14 +114,18 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         let serve = cmd == "serve";
+        var trusted = false;
+        var spectre = false;
         var options = wwasi::HttpServerConfig {};
         var address: u8[..520] = "127.0.0.1:8080";
         var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
         while path < argv.len {
+            if argv[path] == "--spectre" { spectre = true; path += 1; continue; }
+            if argv[path] == "--allow-precompiled" { trusted = true; path += 1; continue; }
             if fuel_option(argv[path]) {
                 options.limits.has_fuel = true;
                 options.limits.fuel = option_number(argv,path,"--fuel");
@@ -200,6 +206,19 @@ fn main() {
         if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
+        let kind = waot::detect_precompiled_kind(raw);
+        if kind != waot::PrecompiledKind.None {
+            check_trust(argv[path],kind,serve,trusted);
+        } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
+            write_stderr("wtime-run: \x60");
+            write_stderr(argv[path]);
+            write_stderr("\x60 is not a recognized Core WebAssembly module, Component Model binary, or precompiled \x60.cwasm\x60 artifact\n");
+            exit(1);
+        }
+        if spectre && kind == waot::PrecompiledKind.None {
+            write_stderr("wtime-run: --spectre requires a precompiled module in this build\n");
+            exit(1);
+        }
         if serve {
             if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
             options.shutdown_fd = wwasi::native_shutdown_fd();
@@ -249,6 +268,13 @@ fn main() {
             write_stderr("\n");
             exit(wtype::cli_exit_code(hosts.kind));
         }
+        if kind == waot::PrecompiledKind.CoreModule {
+            var error: u8[>..] = [];
+            let status = wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error);
+            wwasi::p1_close_all(files);
+            if error.len != 0 { write_stderr("wtime-run: "); write_stderr(error); write_stderr("\n"); }
+            exit(status);
+        }
         let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
         wrt::set_execution_limits(store,options.limits);
@@ -267,6 +293,29 @@ fn main() {
     }
     write_stderr("wtime-run: unknown command\n");
     exit(1);
+}
+
+fn check_trust(path: const u8[:], kind: waot::PrecompiledKind, serve: bool, trusted: bool) {
+    let core = kind == waot::PrecompiledKind.CoreModule;
+    if serve && core {
+        write_stderr("wtime-run: \x60");
+        write_stderr(path);
+        write_stderr("\x60 is a precompiled Core WebAssembly module; \x60wtime-run serve\x60 requires a WebAssembly Component Model binary or precompiled component\n");
+        exit(1);
+    }
+    if !trusted {
+        var msg: u8[>..] = [];
+        format(msg,"wtime-run: \x60",path,"\x60 is a precompiled native ",
+            if core { "Core WebAssembly module" } else { "WebAssembly Component" },
+            " artifact; ",if serve { "serving" } else { "executing" },
+            " precompiled \x60.cwasm\x60 artifacts requires \x60--allow-precompiled\x60 (only pass this flag for artifacts compiled by a trusted \x60wtime-run compile\x60 invocation)\n");
+        write_stderr(msg);
+        exit(1);
+    }
+    if !core {
+        write_stderr("wtime-run: native component execution is unavailable\n");
+        exit(1);
+    }
 }
 
 fn command_error(eng: const wrt::Engine&, store: const wrt::Store&, label: const u8[:], err: wtype::Error) {
@@ -320,5 +369,5 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }

@@ -95,7 +95,7 @@ jobs:
           python3 -B scripts/check_wasip3.py --oracle "$reference/target/debug/wtime-run"
           python3 -B scripts/check_http3.py --oracle "$reference/target/debug/wtime-run"
           python3 -B scripts/check_h2c.py --oracle "$reference/target/debug/wtime-run"
-          python3 -B scripts/check_precompiled.py .cache/rust-oracle \
+          python3 -B scripts/check_precompiled.py .cache/rust-oracle --bin-dir build \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_hpack.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"

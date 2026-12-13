@@ -121,13 +121,96 @@ def check(tmp, debug, elf):
     print("14 format, configuration, integrity, entry framing and source identity checks passed")
 
 
+def compare_cli(tmp, rust, runner, conf):
+    """Only opt in for pristine images just built by the local reference."""
+    from check_run_limits import CASES, encode
+
+    image = tmp / "module.bin"  # dispatch by content, not filename
+    comparisons = 0
+
+    def compile_image(wasm, *flags):
+        image.unlink(missing_ok=True)
+        subprocess.run([rust, "compile", *flags, wasm, "-o", image], check=True, timeout=30)
+
+    def compare(*args, expected=None):
+        nonlocal comparisons
+
+        def run(exe):
+            p = subprocess.run([exe, *args], capture_output=True, timeout=15)
+            return p.returncode, p.stdout, p.stderr
+
+        oracle = run(rust)
+        if expected is not None:
+            assert oracle == expected, (args, oracle)
+        actual = run(runner)
+        assert oracle == actual, (args, oracle, actual)
+        comparisons += 1
+
+    trusted = "--allow-precompiled"
+    hello = (7, b"hello-cwasm-p1\n", b"")
+    for name in ("p1", "p2", "p3"):
+        compile_image(INPUTS / f"{name}.wasm")
+        compare(image)
+        compare("serve", image)
+        if name == "p1":
+            compare("serve", trusted, image)
+            compare(trusted, image, expected=hello)
+            compare(trusted, "--fuel", "100", image)  # incompatible version
+    p1 = INPUTS / "p1.wasm"
+    compare(trusted, p1, expected=hello)
+    compile_image(p1, "--spectre")
+    compare(trusted, "--spectre", image, expected=hello)
+    compare(trusted, image)
+    compile_image(p1, "--fuel")
+    for fuel in (0, 1, 13, 14, 100000):
+        compare(trusted, "--fuel", str(fuel), image, expected=hello if fuel >= 14 else None)
+    print(f"{comparisons} CLI comparisons for trust, profiles and Preview 1 output, status and diagnostics")
+
+    for name, (threshold, prefix, body) in CASES.items():
+        compile_image(encode(conf, tmp, prefix, body), "--fuel")
+        for fuel in (threshold - 1, threshold):
+            compare(trusted, "--fuel", str(fuel), image,
+                    expected=(0, b"", b"") if fuel == threshold else None)
+    print(f"{len(CASES)} native fuel thresholds matched on both sides, including full backtraces")
+
+    cases = [
+        ('(memory (export "memory") 1 4)',
+         'i32.const 2 memory.grow i32.const 1 i32.ne if unreachable end '
+         'i32.const 2 memory.grow i32.const -1 i32.ne if unreachable end i32.const 65536 i32.const 8 i32.store'),
+        ('(global $g (mut i32) (i32.const 0)) (func $init i32.const 1 global.set $g) (start $init)',
+         'global.get $g i32.eqz if unreachable end'),
+        ('', 'unreachable'),
+        ('(global $g (mut i32) (i32.const 0))', 'i32.const 1 global.get $g i32.div_u global.set $g'),
+        ('(memory 1)', 'i32.const 65540 i32.load drop'),
+        ('', '(result i32) i32.const 7'),
+        ('(import "env" "wrong" (func $wrong))', 'call $wrong'),
+        ('(import "wasi_snapshot_preview1" "proc_exit" (func $exit))', 'call $exit'),
+    ]
+    for prefix, body in cases:
+        compile_image(encode(conf, tmp, prefix, body))
+        compare(trusted, image)
+    # A host write on the second page must be visible after resuming native
+    # execution. Use the resulting argument count as a second callback's exit.
+    compile_image(encode(conf, tmp,
+                         '(import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32))) '
+                         '(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) '
+                         '(memory (export "memory") 1 4)',
+                         'i32.const 1 memory.grow drop i32.const 65536 i32.const 65540 call $args '
+                         'if unreachable end i32.const 65536 i32.load call $exit'))
+    compare(trusted, image, "--", "first", "second", expected=(3, b"", b""))
+    print(f"{comparisons} CLI comparisons passed in total, including growth, start, callbacks, traps and linking")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_checkout", type=Path)
     parser.add_argument("--goosew", default=os.environ.get("GOOSEW", "goosew"))
     parser.add_argument("--wtime-aot", default=os.environ.get("WTIME_AOT_BIN", "wtime-aot"))
+    parser.add_argument("--bin-dir", type=Path, help="also run newly compiled trusted images on the Linux x64 CLI")
     args = parser.parse_args()
     debug = args.rust_checkout.resolve() / "tools/wtime-component-host/target/debug"
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check(tmp, debug, build_test(tmp, "serialized", args.goosew, args.wtime_aot))
+        if args.bin_dir:
+            compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")

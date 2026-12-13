@@ -506,7 +506,25 @@ python3 -B scripts/check_precompiled.py "$RUST"
 
 [The fixtures](../tests/fixtures/precompiled/) are the uncompiled Wasm inputs from `wtime_run_compile_and_allow_precompiled_e2e_core_component_and_serve` in `v070_integration.rs` at `2fe6f48`. They use `build_wasi_p1_hello_wasm("hello-cwasm-p1\n", 7)`, `build_wasi_p2_hello_component("hello-cwasm-p2\n")` and `build_p3_http_handler_component(10)`. The [comparison](../scripts/check_precompiled.py) also constructs a component with two nested children. Rust compiles all four inputs with default settings, fuel, epoch interruption and Spectre mitigations. The Goose test uses the reference compiler build ID and target ISA mask to reproduce the headers, preserving the original native payloads. All 16 files matched byte for byte. Two constructed legacy headers normalized to version 3 and 14 format, configuration and integrity checks passed.
 
-This check never loads native code. Matching metadata does not establish that an image is trusted or that the machine can execute its instructions. Generating native Store images, runtime CPU checks and executing the `.cwasm` CLI workload remain open.
+The metadata checks never load native code. Matching metadata does not establish that an image is trusted or that the machine can execute its instructions.
+
+### Running trusted native core modules on Linux x64
+
+`wtime-run` detects native artifacts by content and refuses them by default. **Use `--allow-precompiled` only with artifacts produced by a trusted compiler.** The artifact runs native instructions with the privileges of the runner. WASI permission flags do not confine that code.
+
+```sh
+RUST_RUN="$RUST/tools/wtime-component-host/target/debug/wtime-run"
+"$RUST_RUN" compile tests/fixtures/precompiled/p1.wasm -o build/p1.cwasm
+build/wtime-run --allow-precompiled build/p1.cwasm
+# The fixture prints hello-cwasm-p1 and returns exit status 7.
+python3 -B scripts/check_precompiled.py "$RUST" --bin-dir build
+```
+
+The [ELF reader](../src/aot/store_elf.goose) accepts the Store emitter's position-independent x64 layout. The [private runner](../src/aot/support/runner.goose) checks the CPU and operating system feature mask, maps the code read-only and executable, and calls `wt_store_get_desc`. The [ABI 5 reader](../src/aot/store_metadata.goose) reconstructs types, import declaration order and export signatures. The [Store host](../src/wasi/store_host.goose) links Preview 1 imports by name and type. Each [native callback](../src/aot/x64_store_host.goose) pauses the guest stack, calls the existing Goose WASI implementation and resumes the native trampoline. The public compiler does not link the private loader into guest programs.
+
+With `--bin-dir`, the comparison also loads pristine images produced locally by the Rust reference. It checks refusal and profile errors, the original Preview 1 command, both sides of 37 fuel thresholds, start functions, memory growth, callbacks, traps and import errors. The test compares stdout, stderr and exit status, including native entry frames. Edited artifacts from the metadata tests never enter this path.
+
+The first loader supports a single core instance with integer WASI imports and at most one private memory with 64 KiB pages. It mirrors up to 256 MiB into the Goose Store on WASI calls. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery and deeper native backtraces remain open. Component bundle execution and generating Store ABI 5 code with Goose are separate work.
 
 ## Binding generator
 
