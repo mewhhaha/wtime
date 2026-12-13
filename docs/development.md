@@ -19,7 +19,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | `src/goose_host/host.goose` | `wgoose` | Goose-to-Wasm host imports (`goose.*`, `env.gs_os_*`, timing JSON) |
 | `src/conformance/{sexpr,wat,wast}.goose` | `wconf` | S-expression parser, WAT->Wasm encoder, `.wast` runner with `spectest` host |
 | `src/component/{wit,binary}.goose` | `wcomp` | WIT parser, Component Model binary decoder (`0x0d`), Canonical ABI layout helpers |
-| `src/bindgen/{codegen,ident,world,guest,guest_types,flags}.goose` | `wbind` | WIT-to-Goose and WIT-to-Rust code generator |
+| `src/bindgen/` | `wbind` | WIT-to-Goose and WIT-to-Rust code generator |
 | `src/wtime_*.goose` | (entrypoints) | `wtime-cli`, `wtime-aot`, `wtime-wasi`, `wtime-goose`, `wtime-conformance`, `wtime-probe`, `wtime-run`, `wtime-bindgen`, `wtime-c-api` |
 
 ---
@@ -202,6 +202,8 @@ The Linux x64 build uses `--init-export _start` for the Goose C API library. Thi
 
 The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. The generator runs entirely in Goose. The emitted Rust code targets the Rust component host API and includes sync and async callbacks, linker registration, typed handles for eligible exports, and dynamic calls. Host conversions cover records, variants, enums, flags, tuples, lists, options, results, resources and async handles. The WIT reader resolves aliases, inline interfaces, resource declarations and dependencies in a package directory.
 
+Goose programs can import [bindgen.api](../src/bindgen/api.goose) to generate Rust from source text, a parsed `WitDoc` or a path. The path API fills a `WitPaths` output with the sorted files actually read, including dependency directories up to 16 levels below `deps`. Use `wcomp::wit_path_at(paths, i)` to read a path. On failure the generator clears the output and paths and writes the diagnostic to the error buffer. The API tests exercise repeated calls, including a failed call between successful calls, and verify ordering across nested directories.
+
 Use `--guest` for Rust wasm32 imports, export traits, Canonical ABI shims and cleanup functions. The embedded Rust runtime template is output text for the guest. The generator computes aligned record fields, discriminants and indirect results. Functions with more than 16 flat parameters pass an aligned argument buffer. Imported calls track temporary allocations. Exported results keep their buffers until the post-return call. A resource wrapper owns a handle until drop or transfer. The borrowed view carries a lifetime and has no destructor.
 
 Build the Rust oracle and, optionally, the reference component host library in a checkout at `2fe6f48`. Run the following from the Goose tree.
@@ -213,7 +215,7 @@ python3 -B scripts/check_bindgen.py --oracle "$RUST/tools/wtime-bindgen/target/d
   --guest-execution --component-host "$RUST/tools/wtime-component-host/target/debug/libwtime_component_host.rlib"
 ```
 
-The [comparison](../scripts/check_bindgen.py) initially matched 0/27 invocations. All 100 now match stdout, stderr, output files and exit status, including reserved identifiers, collisions and async imports. With Node and the Rust target `wasm32-unknown-unknown` installed, `--guest-execution` compiles a guest, runs it with a host import and checks UTF-8 data, record alignment, both option variants and post-return calls across repeated invocations. The optional library argument also checks generated Rust with the 2024 edition and warnings denied. The [identifier tests](../src/test_bindgen.goose) port the Rust unit test. The original CLI integration test passed when recompiled with `CARGO_BIN_EXE_wtime-bindgen` set to the Goose launcher.
+The [comparison](../scripts/check_bindgen.py) initially matched 0/27 invocations. All 104 now match stdout, stderr, output files and exit status, including reserved identifiers, collisions and async imports. With Node and the Rust target `wasm32-unknown-unknown` installed, `--guest-execution` compiles a guest, runs it with a host import and checks UTF-8 data, record alignment, both option variants and post-return calls across repeated invocations. The optional library argument also checks generated Rust with the 2024 edition and warnings denied. The [identifier tests](../src/test_bindgen.goose) port the Rust unit test. The original CLI integration test passed when recompiled with `CARGO_BIN_EXE_wtime-bindgen` set to the Goose launcher.
 
 CI also runs the [Rust fixture comparison](../scripts/check_bindgen_fixtures.py).
 

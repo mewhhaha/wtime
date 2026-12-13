@@ -3,8 +3,7 @@ import os;
 import component.wit;
 import component.wit_path;
 import bindgen.codegen;
-import bindgen.world;
-import bindgen.guest;
+import bindgen.api;
 
 let USAGE = "Usage: wtime-bindgen <input.wit | wit-dir> [OPTIONS]\n\nOptions:\n  -o, --output <output.rs>       Write generated Rust code to <output.rs> (default: stdout)\n  --world <name>                 Target a specific WIT world\n  --guest                        Generate guest-side wasm32 Rust bindings instead of host bindings\n  --async-exports                Emit async wrapper methods for all exported functions\n  --async-imports                Emit AsyncHost traits and add_to_linker_async for all imports\n  --derive-serde                 Derive serde::Serialize and serde::Deserialize on eligible types\n  --module-prefix <path>         Override runtime crate path (default: wtime_component_host)\n  -h, --help                     Print this help message\n  -V, --version                  Print version information\n";
 
@@ -64,26 +63,20 @@ fn main() {
     }
     if input < 0 { fail("missing required <input.wit> file path", true); }
     let path = argv[input];
-    var src: u8[>..] = [];
-    if !wcomp::wit_read_path(path, src) {
-        format(msg, "WIT parse error: WitParse: failed to read WIT path '", path, "': No such file or directory (os error 2)");
-        fail(msg);
-    }
-    var doc = wcomp::WitDoc {};
-    let ok, err = wcomp::wit_parse(src, doc);
-    if !ok { format(msg, "WIT parse error: WitParse: ", err); fail(msg); }
-    var out: u8[>..] = [];
-    if goose { wbind::generate_goose_bindings(doc, out); }
-    else {
-        var order: i64[>..] = [];
-        wbind::select_worlds(doc, opts, order, msg);
-        if msg.len != 0 { fail(msg); }
-        if opts.guest { wbind::generate_guest(doc, opts, order, out, msg); }
-        else { wbind::generate_host(doc, opts, order, out, msg); }
-    }
+    var code: u8[>..] = [];
+    var source_files = wcomp::WitPaths {};
+    if goose {
+        var src: u8[>..] = [];
+        wcomp::wit_read_path(path, src, source_files, msg);
+        if msg.len > 0 { fail(msg); }
+        var doc = wcomp::WitDoc {};
+        let ok, err = wcomp::wit_parse(src, doc);
+        if !ok { format(msg, "WIT parse error: WitParse: ", err); fail(msg); }
+        wbind::generate_goose_bindings(doc, code);
+    } else { wbind::generate_bindings_from_path(path, opts, code, source_files, msg); }
     if msg.len != 0 { fail(msg); }
-    if output == -1 { write_stdout(out); }
-    else if !write_file(argv[output], out) {
+    if output == -1 { write_stdout(code); }
+    else if !write_file(argv[output], code) {
         format(msg, "failed to write '", argv[output], "': ");
         if is_dir(argv[output]) { msg.append("Is a directory (os error 21)"); }
         else { msg.append("No such file or directory (os error 2)"); }

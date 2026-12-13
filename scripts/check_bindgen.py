@@ -241,7 +241,8 @@ def main():
              *[[name + ".wit"] for name in programs]]
     cases.extend([[name + ".wit"] for name in
                   ("flags8", "flags33", "flags65", "records", "aliases", "options", "roundtrip", "ordered")])
-    cases.extend([["packages"], ["streams.wit", "--module-prefix", "crate::demo::api"],
+    cases.extend([["packages"], ["nested"], ["nested", "--guest"], ["empty"], ["deep"],
+                  ["streams.wit", "--module-prefix", "crate::demo::api"],
                   ["resources.wit", "--async-imports", "--async-exports"],
                   ["aggregates.wit", "--async-imports", "--async-exports"],
                   ["aggregates.wit", "--module-prefix", "crate::demo::api"], ["aggregates.wit", "--derive-serde"]])
@@ -264,6 +265,16 @@ def main():
         (dep / "id.wit").write_text("package acme:common@0.2.0; interface shared { record id { value: u64 } }")
         (packages / "api.wit").write_text("package test:pkg; interface api { use acme:common/shared@0.2.0.{id}; lookup: func(key: id) -> option<string>; }")
         (packages / "world.wit").write_text("package test:pkg; world app { import api; export run: func(); }")
+        nested = tmp / "nested"
+        group = nested / "deps" / "shared" / "acme-common"
+        group.mkdir(parents=True)
+        for source in packages.glob("*.wit"):
+            (nested / source.name).write_bytes(source.read_bytes())
+        (group / "id.wit").write_bytes((dep / "id.wit").read_bytes())
+        (tmp / "empty").mkdir()
+        deep = tmp / "deep"
+        (deep / "deps" / Path(*(["d"] * 17))).mkdir(parents=True)
+        (deep / "root.wit").write_text("package test:deep; world deep {}")
         for name, source in (programs | guest).items():
             (tmp / (name + ".wit")).write_text(source)
 

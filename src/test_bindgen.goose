@@ -2,7 +2,9 @@
 import std;
 import os;
 import bindgen.ident;
+import bindgen.api;
 import component.wit;
+import component.wit_path;
 
 fn check(name: const u8[:], expected: const u8[:], style: wbind::IdentCase = wbind::IdentCase.Snake) {
     var actual: u8[>..] = [];
@@ -18,6 +20,7 @@ fn method(name: const u8[:], expected: const u8[:]) {
 
 fn main() {
     check_wit();
+    check_api();
     check("type", "r#type");
     check("match", "r#match");
     check("async", "r#async");
@@ -34,6 +37,42 @@ fn main() {
     method("[constructor]pipe", "pipe_new");
     method("[method]pipe.read-next", "pipe_read_next");
     method("[static]pipe.open", "pipe_open");
+}
+
+fn check_api() {
+    let src = "package acme:app; world app { export run: func() -> u32; }";
+    var code: u8[>..] = [];
+    var err: u8[>..] = [];
+    var opts = wbind::Options {};
+    wbind::generate_bindings(src, opts, code, err);
+    if code.len == 0 || err.len > 0 { print(err); exit(1); }
+    var doc = wcomp::WitDoc {};
+    let ok, message = wcomp::wit_parse(src, doc);
+    if !ok { print(message); exit(1); }
+    var other: u8[>..] = [];
+    wbind::generate_bindings_from_doc(doc, opts, other, err);
+    if code != other || err.len > 0 { exit(1); }
+    opts.guest = true;
+    wbind::generate_bindings_from_doc(doc, opts, other, err);
+    if other.len == 0 || other == code || err.len > 0 { exit(1); }
+    opts.selected = true;
+    opts.world = "missing";
+    wbind::generate_bindings_from_doc(doc, opts, other, err);
+    if other.len != 0 || err != "unknown WIT world 'missing' (available: app)" { exit(1); }
+
+    let argv = args();
+    if argv.len < 3 { exit(1); }
+    var paths = wcomp::WitPaths {};
+    wbind::generate_bindings_from_path(argv[1], wbind::Options {}, code, paths, err);
+    if code.len == 0 || err.len > 0 || paths.items.len != argv.len-2 { print(err); exit(1); }
+    for i in paths.items.len {
+        let path = wcomp::wit_path_at(paths, i);
+        if path != argv[i+2] { print("unexpected WIT input ", path); exit(1); }
+    }
+    wbind::generate_bindings_from_path(argv[2], opts, code, paths, err);
+    if err.len == 0 || code.len != 0 || paths.items.len != 0 { exit(1); }
+    wbind::generate_bindings_from_path(argv[2], wbind::Options {}, code, paths, err);
+    if err.len > 0 || paths.items.len != 1 || wcomp::wit_path_at(paths, 0) != argv[2] { exit(1); }
 }
 
 fn check_wit() {

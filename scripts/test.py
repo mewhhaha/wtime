@@ -775,8 +775,17 @@ def main() -> int:
         run([str(direct), "--allow-files", "/", "--"])
         print("  [PASS] direct Goose host path normalization and wide arithmetic")
         identifiers = build_test(tmp, "bindgen", goosew, bootstrap)
-        run([str(identifiers), "--allow-files", "/", "--"])
-        print("  [PASS] Rust 2024 binding names and resource method identifiers")
+        package = tmp / "bindings"
+        nested = package / "deps" / "data" / "v1"
+        nested.mkdir(parents=True)
+        (package / "a.wit").write_text("package app:demo; world demo { export run: func(); }")
+        (package / "deps/data.wit").write_text("package dep:flat; interface flags { flags bits { a } }")
+        (nested / "ids.wit").write_text("package dep:ids; interface shared { record id { raw: u32 } }")
+        (package / "z.wit").write_text("package app:demo; interface api { use dep:ids/shared.{id}; get: func() -> id; }")
+        (nested / "ignore.txt").write_text("excluded")
+        run([str(identifiers), "--allow-files", "/", "--", str(package),
+             *map(str, sorted(package.rglob("*.wit")))])
+        print("  [PASS] binding API, sorted WIT dependencies, Rust identifiers and resource methods")
         canonical = build_test(tmp, "canonical", goosew, bootstrap)
         run([str(canonical), "--allow-files", "/", "--"])
         print("  [PASS] recursive type identity, collisions, rollback and canonical resource limits")
