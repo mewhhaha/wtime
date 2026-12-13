@@ -388,7 +388,7 @@ Use `--access-log` to print one line per request on stderr. The listener reports
 
 Run `python3 -B scripts/check_http_errors.py /path/to/rust-checkout` to compare response failures against Rust `2fe6f48`. The [test](../scripts/check_http_errors.py) instruments a temporary copy of the Rust integration client to print the payload before its helper discards it. It compares all seven codes and payloads, covering the 8,192-byte limit on fixed and chunked responses, the 512-byte header and trailer limits, an unsupported transfer coding, invalid UTF-8 and premature EOF. The original implementation matched one case. All seven now match. Separate embedding tests feed a chunk that crosses the request quota and check that read and skip errors retain the limit after dropping the input stream, consuming the trailer future and changing the host configuration. These last checks use the Goose host alone.
 
-Remaining HTTP work includes nonblocking flush progress, TLS, HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
+Remaining HTTP work includes nonblocking flush progress, TLS, outbound HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
 
 ## WASI Preview 3 and asynchronous component calls
 
@@ -401,7 +401,7 @@ python3 -B scripts/check_wasip3.py --runner build/wtime-run \
   --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
 
-All 21 CLI results matched the Rust status, stdout and stderr. Three execute commands. Eighteen are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose), [filesystem](../src/test_preview3_files.goose), [network](../src/test_preview3_network.goose) and [HTTP](../src/test_preview3_http.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
+All 22 CLI results matched the Rust status, stdout and stderr. Three execute commands. Nineteen are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose), [filesystem](../src/test_preview3_files.goose), [network](../src/test_preview3_network.goose) and [HTTP](../src/test_preview3_http.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
 
 | Fixture | Rust source | Checks |
 | --- | --- | --- |
@@ -420,6 +420,7 @@ All 21 CLI results matched the Rust status, stdout and stderr. Three execute com
 | `p3-http-api` | `wasi_p3.rs` | Re-exported HTTP functions, immutable options, header limits, body and trailer ownership, cancellation, connection reuse and timeouts |
 | `p3-http-allow` | `wasi_p3.rs` | A port-specific grant allows localhost lookup and a GET on that port. A request to an adjacent port returns code 15 |
 | `p3-handler`, `p3-patch`, `p3-auto` | `v070_production_server.rs` | Direct 0.3.0 and 0.3.1 calls, echo with and without request trailers, response fields and resource ownership |
+| `p3-h2c` | `v070_integration.rs` | Plaintext HTTP/2 handler, multiplexed requests, trailers and HTTP/1.1 on the same listener |
 | `p3-live`, `p3-epoch` | `v070_production_server.rs` | Streaming HTTP/1.1 handler, live headers, chunks, trailers, keep-alive and interruption |
 | `p3-task` | `component_async_03.rs` | A missing task return on a void call and a duplicate return both fail. Each error unwinds its task frame |
 
@@ -439,7 +440,7 @@ The [async guest checks](../src/test_component_async.goose) use six additional d
 
 The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
 
-The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 17 are in the Preview 3 fixture set, including the missing-import check shared with Preview 2. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 22 of 28 distinct binaries. The remaining candidates include CLI subprocesses, TLS and HTTP/2. The scanner can also find names in embedded data. Neither count measures assertions passed.
+The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 17 are in the Preview 3 fixture set, including the missing-import check shared with Preview 2. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 23 of 28 distinct binaries. The remaining five inputs involve the precompiled CLI server and four TLS tests. The scanner can also find names in embedded data. Neither count measures assertions passed.
 
 [Preview 3 sockets](../src/wasi/p3_sockets.goose) share address handling, resource accounting and Linux x64 I/O with Preview 2. The default policy denies network operations. The tests grant loopback only. They use the original client component plus a second binary re-exporting the socket API from four Rust tests. The Goose harness combines their cases. It uses two in-process client sockets alongside the three slots in the Rust listener quota test. After dropping the unread stream and listener, all three slots can be allocated again.
 
@@ -477,7 +478,22 @@ cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --lock
 python3 -B scripts/check_hpack.py "$RUST"
 ```
 
-The test-only driver calls the Rust library to produce 2,048 blocks across repeated table resizes and evictions. The Goose test checks every decoded field, re-encoded byte and table size. These checks cover protocol primitives. The CLI still serves HTTP/1.x. HTTP/2 connection setup, stream scheduling, pooling, TLS and ALPN are outstanding. Numeric error codes and stream scope are checked in selected cases. Diagnostic text parity is unverified.
+The test-only driver calls the Rust library to produce 2,048 blocks across repeated table resizes and evictions. The Goose test checks every decoded field, re-encoded byte and table size. Numeric error codes and stream scope are checked in selected cases. Diagnostic text parity is unverified.
+
+### Plaintext HTTP/2 serving on Linux x64
+
+By default, `wtime-run serve` accepts HTTP/1.x and the HTTP/2 prior-knowledge preface on the same port. Use `--no-http2` or set `HttpServerConfig.enable_http2` to false for an HTTP/1.x listener. An HTTP/2 [connection process](../src/wasi/h2_session.goose) owns the socket, HPACK tables and flow-control windows. Each admitted stream runs in a separate handler process. A [private channel](../src/wasi/h2_transport.goose) carries body requests, response chunks and trailers. The connection returns stream credit as the handler consumes data. The listener still owns overall admission and metrics.
+
+Run the paired test with Python 3 and Node.js. The Rust host build needs the `wtime-run` binary as well as the library.
+
+```sh
+cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --locked --lib --bin wtime-run
+python3 -B scripts/check_h2c.py --runner build/wtime-run --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
+```
+
+The [independent client](../scripts/h2.mjs) sends four concurrent requests to `http-h2c.wasm` and three to `p3-h2c.wasm`, both from Rust’s `v070_integration.rs`. [The comparison](../scripts/check_h2c.py) also checks HTTP/1.1 on both ports, byte counts and responses to a disabled preface. A raw client checks SETTINGS, the connection window, a 100 response before sending DATA, two cancelled streams, 413 and 417 responses, and a graceful GOAWAY. A Preview 3 upload stays open while a second stream is cancelled after its first chunk and a third request completes. A separate pooled run uses `http-hash.wasm` to verify a 256 KiB upload, a trailer and a seven-byte response window. Both servers passed locally. The error cases use the default 16 MiB cap and an oversized declaration. The Rust embedding test uses a 32-byte cap.
+
+The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, outgoing HTTP/2 and TLS with ALPN. The CLI checks do not cover the precompiled component server.
 
 ## Binding generator
 

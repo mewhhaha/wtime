@@ -1137,6 +1137,8 @@ def main() -> int:
             check_wasip3.check_http(build_linux_test(tmp, "preview3_http", goosew, bootstrap))
             http3 = run([sys.executable, "-B", "scripts/check_http3.py", "--runner", str(build_dir / "wtime-run")])
             print("  [P3] " + http3.stdout.strip())
+            h2c = run([sys.executable, "-B", "scripts/check_h2c.py", "--runner", str(build_dir / "wtime-run")])
+            print("  [HTTP/2] " + h2c.stdout.strip())
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
                           "--encoder", str(build_dir / "wtime-conformance")])
             print("  [WASI] " + limits.stdout.strip())

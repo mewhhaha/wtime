@@ -102,7 +102,7 @@ def check_call_fixtures(binaries):
     paths.append(root / "conformance/spin.wasm")
     paths.append(root / "wasi/open-return.wasm")
     paths.extend(sorted((root / "wasi").glob("p3-*.wasm")))
-    paths.extend(root / f"wasi/http-{side}.wasm" for side in ("incoming", "outgoing", "server", "keep", "old", "info", "client", "options", "sse", "framing", "hash", "multi", "drain", "cancel", "limits", "metrics", "missing", "hang", "isolated"))
+    paths.extend(root / f"wasi/http-{side}.wasm" for side in ("incoming", "outgoing", "server", "keep", "old", "info", "client", "options", "sse", "framing", "hash", "multi", "drain", "cancel", "limits", "metrics", "missing", "hang", "isolated", "h2c"))
     for path in paths:
         if path.read_bytes().hex() not in binaries:
             raise SystemExit(f"{path.name} missing from Rust component-host capture")
@@ -129,7 +129,7 @@ def check_preview3_fixtures(calls):
     observed = named | {(row[0], row[2]) for row in calls if interface.search(bytes.fromhex(row[2]))}
     for label, inputs, min_guests, min_callers, min_matches in (
         ("wasi_p3_* tests", named, 18, 21, 17),
-        ("including other 0.3 callers", observed, 28, 29, 22),
+        ("including other 0.3 callers", observed, 28, 29, 23),
     ):
         guests = {binary for _, binary in inputs}
         names = {name for name, _ in inputs}

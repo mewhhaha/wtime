@@ -331,7 +331,7 @@ fn main() {
     if argv.len == 3 {
         var ctx = wwasi::Preview2 {};
         var env = wrt::Store {};
-        var options = wwasi::HttpServerConfig {};
+        var options = wwasi::HttpServerConfig { enable_http2: false, .. };
         if argv[2] == "missing" || argv[2] == "missing-p3" {
             ctx.preview3 = argv[2] == "missing-p3";
             // No descriptor operations or worker starts are permitted before prelink.

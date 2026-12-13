@@ -148,7 +148,7 @@ fn main() {
                 options.shutdown_timeout_ns = duration_ns(ms);
                 continue;
             }
-            if serve && argv[path] == "--no-http2" { path += 1; continue; }
+            if serve && argv[path] == "--no-http2" { options.enable_http2 = false; path += 1; continue; }
             if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
                 var off: i64 = 7;
                 if argv[path] == "--addr" { off = 0; path += 1; }

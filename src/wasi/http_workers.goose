@@ -9,6 +9,7 @@ import wasi.socket_io;
 import wasi.filesystem;
 
 struct HttpServerConfig {
+    enable_http2: bool = true,
     workers: u64 = 1,
     pooling_max_instances: u32 = 0,
     limits: wrt::ExecutionLimits = wrt::ExecutionLimits {},
@@ -166,7 +167,7 @@ fn claim_request(w: HttpWorker&, limit: i64) -> bool {
 fn send_metrics(fd: i64, m: HttpRequestMetrics) -> bool {
     var header: u8[>..] = [];
     header.push(METRICS);
-    header.push(if m.protocol == "HTTP/1.0" { 0 } else { 1 });
+    header.push(if m.protocol == "HTTP/1.0" { 0 } else if m.protocol == "HTTP/2" { 2 } else { 1 });
     binary::write_u16le(header,m.status);
     binary::write_i64le(header,m.duration_ns);
     binary::write_i64le(header,m.bytes_in);
@@ -191,7 +192,7 @@ fn receive_metrics<H>(id: i64, header: const u8[:], log: bool) -> bool {
     if method > 256 || path > 8192 || end > header.len || header.len-end > 320 { return false; }
     let m = HttpRequestMetrics {
         method: header[32..split], path: header[split..end], status: code, duration_ns: elapsed,
-        bytes_in: received, bytes_out: sent, protocol: if header[1] == 0 { "HTTP/1.0" } else { "HTTP/1.1" },
+        bytes_in: received, bytes_out: sent, protocol: if header[1] == 0 { "HTTP/1.0" } else if header[1] == 2 { "HTTP/2" } else { "HTTP/1.1" },
         worker_id: id, error: header[end..],
     };
     if log { http_access_log(m); }

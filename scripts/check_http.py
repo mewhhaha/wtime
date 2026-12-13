@@ -88,17 +88,19 @@ def check_command(runner):
 
 
 @contextmanager
-def server_process(runner, guest, mode=None, flags=()):
+def server_process(runner, guest, mode=None, flags=(), *, http2=False):
     if mode:
         cmd = [runner, "--allow-files", GUESTS, "--", GUESTS / guest, mode]
     else:
-        cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", *flags, GUESTS / guest]
+        protocol_flags = [] if http2 else ["--no-http2"]
+        cmd = [runner, "serve", "--addr", "127.0.0.1:0", *protocol_flags, *flags, GUESTS / guest]
     with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             if not select.select([proc.stderr], [], [], 20)[0]:
                 raise RuntimeError(f"server failed to start: {runner}")
             line = proc.stderr.readline()
-            match = re.search(rb"\[HTTP/1\.1\] on http://127\.0\.0\.1:(\d+)", line)
+            protocols = b"[HTTP/1.1 + HTTP/2]" if http2 else b"[HTTP/1.1]"
+            match = re.search(re.escape(protocols) + rb" on http://127\.0\.0\.1:(\d+)", line)
             assert match, line
             addr = ("127.0.0.1", int(match[1]))
 

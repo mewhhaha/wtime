@@ -28,6 +28,7 @@ CASES = {
     "handler": NO_RUN,
     "patch": NO_RUN,
     "live": NO_RUN,
+    "h2c": NO_RUN,
     "auto": NO_RUN,
     "epoch": NO_RUN,
 }

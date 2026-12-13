@@ -4,6 +4,7 @@ import std;
 import os;
 import dictionary;
 import wasi.context;
+import wasi.h2_transport;
 import wasi.http_fields;
 import wasi.http_wire;
 import wasi.native;
@@ -47,6 +48,14 @@ fn http_flush(ctx: Preview2&, key: u64) -> i64 {
     if m {
         if m.status == 204 || m.status == 304 { return 0; }
         if m.status < 200 || m.error >= 0 { return -32; }
+        if tx.h2 {
+            if !h2_publish(tx,m.status,http_bytes(ctx,m.headers),http_bytes(ctx,m.body),"",false) {
+                tx.failed = true;
+                return -32;
+            }
+            m.body.len = 0;
+            return 0;
+        }
         var wire: u8[>..] = [];
         if !tx.committed {
             let headers = http_bytes(ctx,m.headers);
@@ -104,6 +113,10 @@ fn http_early_reply(ctx: Preview2&, key: u64) {
     if m {
         if !m.finished || m.error >= 0 || m.status < 200 { return; }
         let headers = http_bytes(ctx,m.headers);
+        if tx.h2 {
+            tx.failed = !h2_publish(tx,m.status,headers,http_bytes(ctx,m.body),http_bytes(ctx,m.trailers),true);
+            return;
+        }
         let chunked = !tx.head && !tx.old && m.trailers.len > 0;
         tx.keep = tx.keep && http_persistent(headers,tx.old);
         var wire: u8[>..] = [];

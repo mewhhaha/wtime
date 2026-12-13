@@ -2,6 +2,7 @@ namespace wwasi;
 
 import os;
 import wasi.context;
+import wasi.h2_transport;
 import wasi.http_fields;
 import wasi.http_wire;
 import wasi.native;
@@ -12,6 +13,7 @@ import wasi.socket_io;
 // Consume only one receive buffer at a time. When the guest requests
 // trailers, skip unread content but still validate every chunk and field.
 fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
+    if ctx.transport.h2 { return h2_read_upload(ctx,m,blocking); }
     var data: u8[8192] = [0;8192];
     var empty: u8[0] = [];
     let tx = &ctx.transport;
