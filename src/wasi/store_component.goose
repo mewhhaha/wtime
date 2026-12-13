@@ -21,9 +21,9 @@ fn load_trusted_component(eng: wrt::Engine&, raw: const u8[:], limits: wrt::Exec
     var fp: u8[>..] = [];
     waot::store_version(profile,version);
     waot::store_fingerprint(profile,identity,fp);
-    if !profile.epoch && !profile.spectre && raw.len >= 52 && raw[20..52] != fp {
+    if !profile.epoch && raw.len >= 52 && raw[20..52] != fp {
         fp.clear();
-        waot::goose_fingerprint(profile.fuel,fp);
+        waot::goose_fingerprint(waot::StoreProfile { fuel: profile.fuel,spectre: profile.spectre, .. },fp);
     }
     var bundle = waot::ComponentBundle {};
     if !waot::inspect_bundle(raw,version,fp,bundle,error) ||

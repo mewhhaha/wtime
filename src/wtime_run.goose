@@ -208,7 +208,7 @@ fn main() {
         if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
-        let kind = waot::detect_precompiled_kind(raw);
+        var kind = waot::detect_precompiled_kind(raw);
         if kind != waot::PrecompiledKind.None {
             check_trust(argv[path],kind,serve,trusted);
         } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
@@ -218,8 +218,20 @@ fn main() {
             exit(1);
         }
         if spectre && kind == waot::PrecompiledKind.None {
-            write_stderr("wtime-run: --spectre requires a precompiled module in this build\n");
-            exit(1);
+            // Only execute the image compiled here from validated Wasm.
+            // Artifacts supplied by the caller still require explicit trust.
+            var generated: u8[>..] = [];
+            var error: u8[>..] = [];
+            let profile = waot::StoreProfile { spectre: true,fuel: options.limits.has_fuel,
+                epoch: options.limits.timeout_ns >= 0, .. };
+            if !wcomp::compile_artifact(raw,profile,generated,error) {
+                write_stderr("wtime-run: failed to compile module: "); write_stderr(error); write_stderr("\n");
+                exit(1);
+            }
+            raw.clear();
+            raw.append(generated);
+            kind = waot::detect_precompiled_kind(raw);
+            trusted = true;
         }
         if serve {
             options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
@@ -301,8 +313,13 @@ fn main() {
         }
         exit(0);
     }
-    write_stderr("wtime-run: unknown command\n");
-    exit(1);
+    var msg: u8[>..] = [];
+    if cmd == "--cache-dir" && argv.len == 2 { msg.append("missing value for --cache-dir"); }
+    else if cmd == "--cache-dir" && starts_with(argv[2],"-") {
+        format(msg,"missing value for --cache-dir (got option \x60",argv[2],"\x60; use \x60--cache-dir=",argv[2],"\x60 for a dash-prefixed path)");
+    } else { format(msg,"unknown option \x60",cmd,"\x60"); }
+    write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
+    exit(2);
 }
 
 fn check_trust(path: const u8[:], kind: waot::PrecompiledKind, serve: bool, trusted: bool) {
@@ -375,26 +392,27 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
 
 fn compile_command(argv: u8[:][:]) {
     var input: i64 = -1;
     var output: i64 = -1;
     var skip: i64 = 0;
-    var fuel = false;
+    var profile = waot::StoreProfile {};
     var i: i64 = 2;
     var msg: u8[>..] = [];
     while i < argv.len {
         let arg = argv[i];
         if arg == "--help" || arg == "-h" { write_stdout(usage()); return; }
         if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
-        if arg == "--fuel" { fuel = true; }
+        if arg == "--spectre" { profile.spectre = true; }
+        else if arg == "--fuel" { profile.fuel = true; }
         else if starts_with(arg,"--fuel=") {
             let _, valid = parse_uint(arg[7..]);
             if arg.len == 7 { msg.append("empty value for --fuel"); break; }
             if !valid { format(msg,"invalid integer \x60",arg[7..],"\x60 for --fuel"); break; }
-            fuel = true;
+            profile.fuel = true;
         } else if arg == "-o" || arg == "--output" {
             i += 1;
             if i == argv.len { format(msg,"missing value for ",arg); break; }
@@ -435,7 +453,7 @@ fn compile_command(argv: u8[:][:]) {
         } else {
             var out: u8[>..] = [];
             var error: u8[>..] = [];
-            if !wcomp::compile_artifact(raw,fuel,out,error) {
+            if !wcomp::compile_artifact(raw,profile,out,error) {
                 format(msg,"failed to compile \x60",path,"\x60: ",error);
             } else if !write_file_atomic(dest,out) { format(msg,"failed to write \x60",dest,"\x60"); }
         }

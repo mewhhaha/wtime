@@ -549,9 +549,22 @@ build/wtime-run compile tests/fixtures/precompiled/p2.wasm --output=build/comman
 build/wtime-run --allow-precompiled build/command.cwasm
 ```
 
-The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default and fuel profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts, cache management, composition with `--plug`, and the epoch and Spectre compiler options.
+The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel and Spectre profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts, cache management, composition with `--plug`, and the epoch compiler option.
+
+With `--spectre`, the x64 Store compiler emits `lfence` after memory bounds checks on the supported loads, stores, fills and active data segments. On raw Wasm the runner compiles an image in memory, then executes it. Existing images still require `--allow-precompiled`. The tests check profile compatibility, fence emission and execution on a small fixture. They make no claim of complete mitigation coverage.
 
 With `--bin-dir`, [the comparison](../scripts/check_precompiled.py) also runs Goose-generated core images under both CLIs, including all 37 fuel boundaries. It builds the original `v070_integration.rs` with `CARGO_BIN_EXE_wtime-run` pointing to the Goose launcher. The selected test compiles all three fixtures, checks trust errors and runs the two commands and the HTTP server. The Rust host library and its dependencies are required for this test only.
+
+### Original wtime-run CLI tests
+
+[The launcher check](../scripts/check_run_original.py) inventories the original Rust tests that use Cargo’s `wtime-run` executable, then builds those sources unchanged with the selected launcher. It fails on unexpected inventory, failed or skipped cases. Run it from this checkout with a Rust reference built as above and the reference toolchain’s `wasm32-wasip2` target installed.
+
+```sh
+python3 -B scripts/check_run_original.py "$RUST" --runner "$RUST_RUN"
+python3 -B scripts/check_run_original.py "$RUST" --runner build/wtime-run
+```
+
+At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 5/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. The other failures require WASI threads and component composition. CI runs the five passing cases across `native_component`, `real_wasip2` and `v070_integration`. Each filtered run reports its omissions.
 
 ## Binding generator
 

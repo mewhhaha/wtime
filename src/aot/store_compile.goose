@@ -56,7 +56,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
 }
 
 fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i64, done: i64,
-    start_debit: u64, fuel_trap: i64) {
+    start_debit: u64, fuel_trap: i64, spectre: bool) {
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     x64_mov_rr(a,true,R15,RDI);
@@ -76,6 +76,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_cmp_rr(a,true,RAX,R13);
         x64_jcc(a,CC_A,trap);
         if n == 0 { continue; }
+        if spectre { store_fence(a); }
         let at = x64_add_rodata(a,b);
         x64_mov_ri64(a,RDI,pos);
         x64_add_rr(a,true,RDI,R12);
@@ -99,7 +100,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     store_restore(a);
 }
 
-fn store_emit(eng: const wrt::Engine&, fuel: bool, elf: u8[>..]&) -> bool {
+fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bool {
+    let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
     var plan = StorePlan {};
@@ -161,7 +163,7 @@ fn store_emit(eng: const wrt::Engine&, fuel: bool, elf: u8[>..]&) -> bool {
     var dispatch: i64[>..] = [];
     var pgo = Pgo {};
     for i in m.functions.len {
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {
@@ -199,18 +201,18 @@ fn store_emit(eng: const wrt::Engine&, fuel: bool, elf: u8[>..]&) -> bool {
         store_export(a,m.subtypes[id]);
     }
     x64_bind(a,init);
-    store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap);
+    store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre);
     let getter = store_getter(a,plan.ctx_bytes,m.has_start,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);
 }
 
-fn store_compile(raw: const u8[:], fuel: bool, elf: u8[>..]&, error: u8[>..]&) -> bool {
+fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
     let _, err = wrt::engine_compile_single(eng,raw);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
-    if !store_emit(eng,fuel,elf) {
+    if profile.epoch || profile.isa != 0 || !store_emit(eng,profile,elf) {
         error.append("unsupported x64 Store module");
         return false;
     }

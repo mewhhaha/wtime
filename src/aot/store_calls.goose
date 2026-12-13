@@ -196,3 +196,9 @@ fn store_debit(a: X64Asm&, cost: u64, trap: i64) {
     x64_jcc(a,CC_B,trap);
     x64_mov_mr(a,true,R10,232,RAX);
 }
+
+// Only for Store modules compiled with the Spectre profile. Emit the
+// barrier after the unsigned range check and before any data access.
+fn store_fence(a: X64Asm&) {
+    a.code.append("\x0f\xae\xe8"); // lfence
+}

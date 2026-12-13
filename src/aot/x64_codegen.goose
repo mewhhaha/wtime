@@ -287,6 +287,7 @@ fn x64_compile_func(
     store_stack_trap: i64 = -1,
     fuel_trap: i64 = -1,
     costs: const u64[:] = [],
+    spectre: bool = false,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -556,6 +557,7 @@ fn x64_compile_func(
             else if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 { w = 1; }
             else if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 { w = 2; }
             x64_emit_mem_bounds(a, mem0_is64, ins.u64_val, w, trap_lbl);
+            if spectre { store_fence(a); }
             if op == 0x28 || op == 0x2A || op == 0x35 { x64_load_idx32(a, RAX, R12, RAX); }
             else if op == 0x29 || op == 0x2B { x64_load_idx64(a, RAX, R12, RAX); }
             else if op == 0x2C { x64_load_idx8_sx(a, false, RAX, R12, RAX); }
@@ -574,6 +576,7 @@ fn x64_compile_func(
             else if op == 0x3A || op == 0x3C { w = 1; }
             else if op == 0x3B || op == 0x3D { w = 2; }
             x64_emit_mem_bounds(a, mem0_is64, ins.u64_val, w, trap_lbl);
+            if spectre { store_fence(a); }
             if op == 0x36 || op == 0x38 || op == 0x3E { x64_store_idx32(a, R12, RAX, RCX); }
             else if op == 0x37 || op == 0x39 { x64_store_idx64(a, R12, RAX, RCX); }
             else if op == 0x3A || op == 0x3C { x64_store_idx8(a, R12, RAX, RCX); }
@@ -866,6 +869,7 @@ fn x64_compile_func(
                 x64_bind(a, l_lp);
                 x64_test_rr(a, true, RCX, RCX);
                 x64_jcc(a, CC_E, l_dn);
+                if spectre { store_fence(a); }
                 x64_store_idx8(a, R12, RAX, RDX);
                 x64_add_ri(a, true, RAX, 1);
                 x64_sub_ri(a, true, RCX, 1);

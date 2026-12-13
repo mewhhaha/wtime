@@ -160,10 +160,12 @@ def compare_cli(tmp, rust, runner, conf, *, goose=False):
             compare(trusted, "--fuel", "100", image)  # incompatible version
     p1 = INPUTS / "p1.wasm"
     compare(trusted, p1, expected=hello)
-    if not goose:
-        compile_image(p1, "--spectre")
-        compare(trusted, "--spectre", image, expected=hello)
-        compare(trusted, image)
+    compare("--spectre", p1, expected=hello)
+    compile_image(p1, "--spectre")
+    if goose:
+        assert b"\x0f\xae\xe8" in image.read_bytes(), "missing lfence in Spectre profile"
+    compare(trusted, "--spectre", image, expected=hello)
+    compare(trusted, image)
     compile_image(p1, "--fuel")
     for fuel in (0, 1, 13, 14, 100000):
         compare(trusted, "--fuel", str(fuel), image, expected=hello if fuel >= 14 else None)
@@ -306,24 +308,6 @@ def check_generator(tmp, rust, runner, conf):
     print("Both invalid input and recompilation of native code preserved the destination")
 
 
-def original_integration(tmp, debug, runner):
-    """Build the unchanged Rust integration test with the Goose launcher as its CLI."""
-    host = debug.parent.parent
-    drivers = list((debug / "deps").glob("libwtime_aot_host-*.rlib"))
-    if len(drivers) != 1:
-        raise RuntimeError(f"expected a single Rust Store host rlib under {debug / 'deps'}")
-    test = tmp / "v070_integration"
-    env = dict(os.environ, **{"CARGO_BIN_EXE_wtime-run": str(runner.resolve())})
-    subprocess.run(["rustc", "--edition", "2024", "--test", "tests/v070_integration.rs",
-                    "-L", f"dependency={debug / 'deps'}", "--extern", f"wtime_aot_host={drivers[0]}",
-                    "--extern", f"wtime_component_host={debug / 'libwtime_component_host.rlib'}",
-                    "-o", test], cwd=host, env=env, check=True, timeout=180)
-    name = "wtime_run_compile_and_allow_precompiled_e2e_core_component_and_serve"
-    result = subprocess.run([test, "--exact", name], capture_output=True, timeout=120)
-    assert result.returncode == 0 and b"1 passed" in result.stdout, result
-    print(f"Original Rust test {name} passed with {runner}")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_checkout", type=Path)
@@ -340,4 +324,5 @@ if __name__ == "__main__":
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
-            original_integration(tmp, debug, args.bin_dir / "wtime-run")
+            from check_run_original import original_tests
+            original_tests(debug.parent.parent, args.bin_dir / "wtime-run", ["v070_integration"], tmp)

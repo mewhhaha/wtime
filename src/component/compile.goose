@@ -10,12 +10,12 @@ import aot.store_compile;
 
 // A bundle owns the validated component and an image of each nested
 // module, in section order. Never publish a partially compiled bundle.
-fn compile_artifact(raw: const u8[:], fuel: bool, out: u8[>..]&, error: u8[>..]&) -> bool {
+fn compile_artifact(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&) -> bool {
     var version: u8[>..] = [];
-    waot::store_version(waot::StoreProfile { fuel: fuel, .. },version);
+    waot::store_version(profile,version);
     if !is_component_binary(raw) {
         var elf: u8[>..] = [];
-        if !waot::store_compile(raw,fuel,elf,error) { return false; }
+        if !waot::store_compile(raw,profile,elf,error) { return false; }
         var identity: u8[>..] = [];
         wrt::sha256(raw,identity);
         return waot::write_module_image(out,elf,version,identity,0);
@@ -29,7 +29,7 @@ fn compile_artifact(raw: const u8[:], fuel: bool, out: u8[>..]&, error: u8[>..]&
         if sec.id != 1 { continue; }
         let source = raw[sec.span.start..sec.span.end];
         var elf: u8[>..] = [];
-        if !waot::store_compile(source,fuel,elf,error) { return false; }
+        if !waot::store_compile(source,profile,elf,error) { return false; }
         if images.len >= waot::MAX_MODULES || data.len+elf.len+32 > waot::MAX_BUNDLE {
             error.append("component bundle exceeds size limit");
             return false;
@@ -40,7 +40,7 @@ fn compile_artifact(raw: const u8[:], fuel: bool, out: u8[>..]&, error: u8[>..]&
         data.append(elf);
     }
     var fingerprint: u8[>..] = [];
-    waot::goose_fingerprint(fuel,fingerprint);
+    waot::goose_fingerprint(profile,fingerprint);
     if !waot::write_bundle(out,raw,data,images,version,fingerprint) {
         error.append("component bundle exceeds size limit");
         return false;
