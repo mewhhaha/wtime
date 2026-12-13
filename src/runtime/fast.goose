@@ -1068,7 +1068,7 @@ fn fast_try_invoke(
             20 => {
                 // FOP_CALL1_FAST: a=dst, b=arg0, c=caller_nregs, aux=callee_entry_ip (0 declared locals)
                 if csp >= max_depth {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted"), .. }, true;
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted"), .. }, true;
                 }
                 let nfp = fp + c;
                 if nfp + 64 >= s.fast_regs.len {
@@ -1091,7 +1091,7 @@ fn fast_try_invoke(
             21 => {
                 // FOP_CALL_BODY: a=dst(4095=void), b=arg_base, c=caller_nregs, aux=callee_body_idx
                 if csp >= max_depth {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted"), .. }, true;
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted"), .. }, true;
                 }
                 let nfp = fp + c;
                 let cnregs = eng.fast_fns[aux].nregs;

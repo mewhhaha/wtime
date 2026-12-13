@@ -1,6 +1,7 @@
 namespace wconf;
 
 import std;
+import decode.reader;
 
 enum SNodeKind {
     List,
@@ -69,6 +70,8 @@ fn hex_nibble(b: u8) -> i64 {
 
 fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
     var err: u8[>..] = [];
+    if !wdec::is_valid_utf8(src) { err.append("malformed UTF-8"); return false, err; }
+    var annotation_depth: i64 = 0;
     var pos: i64 = 0;
     var line: i64 = 1;
     var open_lists: i64[>..<] = [];
@@ -107,8 +110,19 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             }
             continue;
         }
-        // Custom text annotations (@name ...) — skip as structured list or atom
-        if b == '(' {
+        // Annotations may occur between any two tokens. Their payload is
+        // balanced and lexed (including strings/comments), but has no AST.
+        let annotation = b == '(' && pos + 1 < src.len && src[pos + 1] == '@';
+        if annotation_depth > 0 && (b == '(' || b == ')') {
+            annotation_depth += if b == '(' { 1 } else { -1 };
+            pos += 1;
+            continue;
+        }
+        if annotation {
+            annotation_depth = 1;
+            pos += 1;
+        }
+        if b == '(' && !annotation {
             let nid = doc.nodes.len;
             doc.nodes.push(SNode { kind: SNodeKind.List, line: line, .. });
             if open_lists.len == 0 {
@@ -135,9 +149,11 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             pos += 1;
             continue;
         }
-        if b == '"' {
-            pos += 1;
+        let quoted_id = (b == '$' || annotation) && pos + 1 < src.len && src[pos + 1] == '"';
+        if b == '"' || quoted_id {
             let tstart = doc.text.len;
+            if quoted_id { doc.text.push(src[pos]); pos += 1; }
+            pos += 1;
             var closed = false;
             while pos < src.len {
                 let c = src[pos];
@@ -159,11 +175,30 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                         doc.text.push(byte);
                         pos += 3;
                     } else {
-                        doc.text.push(nx);
-                        pos += 2;
+                        if nx != 'u' || pos + 2 >= src.len || src[pos + 2] != '{' {
+                            format(err, "invalid string escape at line ", line); return false, err;
+                        }
+                        pos += 3;
+                        var cp: i64 = 0;
+                        var digit = false;
+                        while pos < src.len && src[pos] != '}' {
+                            let h = hex_nibble(src[pos]);
+                            if h >= 0 {
+                                cp = cp * 16 + h;
+                                if cp > 0x10ffff { err.append("invalid Unicode scalar"); return false, err; }
+                                digit = true;
+                            } else if digit && src[pos] == '_' { digit = false; }
+                            else { err.append("invalid Unicode escape"); return false, err; }
+                            pos += 1;
+                        }
+                        if !digit || pos >= src.len || (cp >= 0xd800 && cp <= 0xdfff) {
+                            err.append("invalid Unicode scalar"); return false, err;
+                        }
+                        pos += 1;
+                        push_utf8(doc.text, cp);
                     }
                 } else {
-                    if c == '\n' { line += 1; }
+                    if c < 0x20 || c == 0x7f { err.append("control character in string"); return false, err; }
                     doc.text.push(c);
                     pos += 1;
                 }
@@ -172,8 +207,18 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                 format(err, "unterminated string literal at line ", line);
                 return false, err;
             }
+            if quoted_id && (doc.text.len == tstart + 1 || !wdec::is_valid_utf8(doc.text[tstart..])) {
+                err.append("invalid quoted identifier"); return false, err;
+            }
+            if annotation_depth > 0 { doc.text.resize(tstart, 0); continue; }
+            if pos < src.len {
+                let c = src[pos];
+                if c != '(' && c != ')' && c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != ';' {
+                    err.append("missing token separator"); return false, err;
+                }
+            }
             let nid = doc.nodes.len;
-            doc.nodes.push(SNode { kind: SNodeKind.Str, text_start: tstart, text_len: doc.text.len - tstart, line: line, .. });
+            doc.nodes.push(SNode { kind: if quoted_id { SNodeKind.Atom } else { SNodeKind.Str }, text_start: tstart, text_len: doc.text.len - tstart, line: line, .. });
             if open_lists.len == 0 {
                 doc.roots.push(nid);
             } else {
@@ -187,7 +232,10 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         }
         // A single semicolon is punctuation in annotation payloads. Always
         // consume it, even when it does not begin a comment.
-        if b == ';' { pos += 1; continue; }
+        if b == ';' {
+            if annotation_depth == 0 { err.append("unexpected semicolon"); return false, err; }
+            pos += 1; continue;
+        }
         // Atom
         let tstart = doc.text.len;
         while pos < src.len {
@@ -195,8 +243,16 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' || c == '"' || c == ';' {
                 break;
             }
+            if c < 0x21 || c >= 0x7f { err.append("illegal character"); return false, err; }
             doc.text.push(c);
             pos += 1;
+        }
+        if (annotation || (annotation_depth == 0 && b == '$')) && doc.text.len == tstart + 1 {
+            err.append("empty identifier"); return false, err;
+        }
+        if annotation_depth > 0 { doc.text.resize(tstart, 0); continue; }
+        if (pos < src.len && src[pos] == '"') || b == '@' {
+            err.append("unexpected token"); return false, err;
         }
         let nid = doc.nodes.len;
         doc.nodes.push(SNode { kind: SNodeKind.Atom, text_start: tstart, text_len: doc.text.len - tstart, line: line, .. });
@@ -211,7 +267,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         }
     }
 
-    if open_lists.len != 0 {
+    if open_lists.len != 0 || annotation_depth != 0 {
         format(err, "unclosed '(' at end of file");
         return false, err;
     }

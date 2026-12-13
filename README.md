@@ -33,7 +33,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 Every binary is compiled in two stages by `scripts/build.py`:
 
-1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 65536 -O2`).
+1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`).
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable (`build/<name>.elf` + launcher `build/<name>`) or shared library (`build/libwtime_c_api.so` via `--cdylib`).
 
 ```sh

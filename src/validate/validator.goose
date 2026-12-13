@@ -87,6 +87,19 @@ fn pop_pool_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -
     return wtype::err_ok();
 }
 
+fn check_tail_results(m: const wdec::Module&, st: ValState&, callee: wtype::SubTypeRec) -> wtype::Error {
+    let caller = st.ctrls[0];
+    if callee.len2 != caller.results_len {
+        return wtype::err_new(wtype::ErrorKind.Validation, "tail call result arity mismatch");
+    }
+    for i in callee.len2 {
+        if !val_matches(m, m.val_types[callee.start2 + i], st.block_types[caller.results_start + i]) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "tail call result type mismatch");
+        }
+    }
+    return wtype::err_ok();
+}
+
 fn pop_block_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -> wtype::Error {
     var i = len - 1;
     while i >= 0 {
@@ -564,6 +577,22 @@ fn validate_simd_insn(
     return push_op(st, op_val(wtype::vt_v128()), max_stack);
 }
 
+fn validate_array_segment(m: const wdec::Module&, storage: wtype::StorageType, segment: u32, data: bool) -> wtype::Error {
+    if data {
+        if segment >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown data segment"); }
+        if storage.kind == wtype::StorageKind.Val && storage.val_type.kind == wtype::ValKind.Ref {
+            return wtype::err_new(wtype::ErrorKind.Validation, "data segment requires a numeric or vector array");
+        }
+    } else {
+        if segment >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown element segment"); }
+        if storage.kind != wtype::StorageKind.Val || storage.val_type.kind != wtype::ValKind.Ref
+            || !ref_matches(m, m.elements[segment].ref_type, storage.val_type.ref_type) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "incompatible element segment for array");
+        }
+    }
+    return wtype::err_ok();
+}
+
 fn validate_gc_insn(
     m: const wdec::Module&,
     features: const wtype::FeatureSet&,
@@ -656,17 +685,9 @@ fn validate_gc_insn(
                 let _, ev = pop_expect(m, st, wtype::storage_unpacked(ft.storage));
                 if !wtype::err_is_ok(ev) { return ev; }
             }
-        } else if sub == 9 {
-            if (ins.b as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown data segment"); }
-            if ft.storage.kind == wtype::StorageKind.Val && ft.storage.val_type.kind == wtype::ValKind.Ref {
-                return wtype::err_new(wtype::ErrorKind.Validation, "array.new_data requires numeric/vec element");
-            }
-            let _, e1 = pop_expect(m, st, wtype::vt_i32());
-            if !wtype::err_is_ok(e1) { return e1; }
-            let _, e2 = pop_expect(m, st, wtype::vt_i32());
-            if !wtype::err_is_ok(e2) { return e2; }
         } else {
-            if (ins.b as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "unknown elem segment"); }
+            let seg = validate_array_segment(m, ft.storage, ins.b, sub == 9);
+            if !wtype::err_is_ok(seg) { return seg; }
             let _, e1 = pop_expect(m, st, wtype::vt_i32());
             if !wtype::err_is_ok(e1) { return e1; }
             let _, e2 = pop_expect(m, st, wtype::vt_i32());
@@ -688,6 +709,9 @@ fn validate_gc_insn(
             if !wtype::err_is_ok(e2) { return e2; }
             let _, e3 = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
             return e3;
+        }
+        if (sub == 11) != (ft.storage.kind == wtype::StorageKind.Val) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "array.get packing mismatch");
         }
         let _, e1 = pop_expect(m, st, wtype::vt_i32());
         if !wtype::err_is_ok(e1) { return e1; }
@@ -723,6 +747,11 @@ fn validate_gc_insn(
             || (ins.b as i64) >= m.subtypes.len || m.subtypes[ins.b].comp_kind != wtype::CompositeKind.Array {
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
         }
+        let dst = m.fields[m.subtypes[ins.a].start1];
+        let src = m.fields[m.subtypes[ins.b].start1];
+        if !dst.mutable || !storage_matches(m, src.storage, dst.storage) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "incompatible array.copy types or immutable destination");
+        }
         let _, e1 = pop_expect(m, st, wtype::vt_i32());
         if !wtype::err_is_ok(e1) { return e1; }
         let _, e2 = pop_expect(m, st, wtype::vt_i32());
@@ -739,6 +768,10 @@ fn validate_gc_insn(
         if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Array {
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid array type index");
         }
+        let dst = m.fields[m.subtypes[ins.a].start1];
+        if !dst.mutable { return wtype::err_new(wtype::ErrorKind.Validation, "immutable array destination"); }
+        let seg = validate_array_segment(m, dst.storage, ins.b, sub == 18);
+        if !wtype::err_is_ok(seg) { return seg; }
         let _, e1 = pop_expect(m, st, wtype::vt_i32());
         if !wtype::err_is_ok(e1) { return e1; }
         let _, e2 = pop_expect(m, st, wtype::vt_i32());
@@ -1216,15 +1249,8 @@ fn validate_function_body(
             let ep = pop_pool_types(m, st, cft.start1, cft.len1);
             if !wtype::err_is_ok(ep) { return ep; }
             if op == 0x12 {
-                let root_cf = st.ctrls[0];
-                if cft.len2 != root_cf.results_len {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call result arity mismatch");
-                }
-                for k in 0..cft.len2 {
-                    if !val_matches(m, m.val_types[cft.start2 + k], st.block_types[root_cf.results_start + k]) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "return_call result type mismatch");
-                    }
-                }
+                let er = check_tail_results(m, st, cft);
+                if !wtype::err_is_ok(er) { return er; }
                 set_unreachable(st);
             } else {
                 let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
@@ -1249,15 +1275,8 @@ fn validate_function_body(
             let ep = pop_pool_types(m, st, cft.start1, cft.len1);
             if !wtype::err_is_ok(ep) { return ep; }
             if op == 0x13 {
-                let root_cf = st.ctrls[0];
-                if cft.len2 != root_cf.results_len {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call_indirect result mismatch");
-                }
-                for k in 0..cft.len2 {
-                    if !val_matches(m, m.val_types[cft.start2 + k], st.block_types[root_cf.results_start + k]) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "return_call_indirect result type mismatch");
-                    }
-                }
+                let er = check_tail_results(m, st, cft);
+                if !wtype::err_is_ok(er) { return er; }
                 set_unreachable(st);
             } else {
                 let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
@@ -1280,10 +1299,8 @@ fn validate_function_body(
             let ep = pop_pool_types(m, st, cft.start1, cft.len1);
             if !wtype::err_is_ok(ep) { return ep; }
             if op == 0x15 {
-                let root_cf = st.ctrls[0];
-                if cft.len2 != root_cf.results_len {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "return_call_ref result mismatch");
-                }
+                let er = check_tail_results(m, st, cft);
+                if !wtype::err_is_ok(er) { return er; }
                 set_unreachable(st);
             } else {
                 let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);

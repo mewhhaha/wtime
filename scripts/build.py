@@ -190,7 +190,9 @@ def main() -> int:
                 "wasm-direct",
                 "--wasm-memory64",
                 "--wasm-max-pages",
-                "65536",
+                # goosew partitions the virtual address space across owners.
+                # Store.locals needs room for one million active Value slots.
+                "262144",
                 "--cache-dir",
                 str(cache_dir),
                 args.opt,

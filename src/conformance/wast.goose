@@ -14,7 +14,7 @@ import conformance.vectors;
 import conformance.wat;
 
 // Spectest host module setup
-fn register_spectest(s: wrt::Store&) {
+fn register_spectest(s: wrt::Store&, memory64: bool) {
     let i32_t = wtype::vt_i32();
     let i64_t = wtype::vt_i64();
     let f32_t = wtype::vt_f32();
@@ -53,6 +53,12 @@ fn register_spectest(s: wrt::Store&) {
     let taddr, _ = wrt::table_alloc(s, tt, wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.Func)));
     wrt::store_define_link(s, "spectest", "table", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: taddr });
 
+    if memory64 {
+        var tt64 = tt;
+        tt64.index_type = wtype::IndexType.I64;
+        let t64, _ = wrt::table_alloc(s, tt64, wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.Func)));
+        wrt::store_define_link(s, "spectest", "table64", wrt::ExternVal { kind: wtype::ExternalKind.Table, addr: t64 });
+    }
     let mt = wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 2 }, index_type: wtype::IndexType.I32, shared: false, page_size_log2: 16 };
     let maddr, _ = wrt::mem_alloc(s, mt);
     wrt::store_define_link(s, "spectest", "memory", wrt::ExternVal { kind: wtype::ExternalKind.Memory, addr: maddr });
@@ -177,6 +183,7 @@ fn trap_category(msg: const u8[:]) -> const u8[:] {
     if find(msg, "indirect call type") >= 0 || find(msg, "call_ref type") >= 0 || msg == "indirect call" { return "indirect"; }
     if find(msg, "uninitialized") >= 0 || find(msg, "null indirect") >= 0 { return "uninitialized"; }
     if find(msg, "undefined element") >= 0 || msg == "undefined" || find(msg, "table out of bounds") >= 0 || find(msg, "out of bounds table") >= 0 { return "table"; }
+    if find(msg, "out of bounds array") >= 0 { return "array"; }
     if find(msg, "out of bounds") >= 0 || find(msg, "address overflow") >= 0 { return "memory"; }
     if find(msg, "null") >= 0 { return "null"; }
     if find(msg, "cast") >= 0 { return "cast"; }
@@ -257,7 +264,13 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, report: u8[>..]&) -> Wa
     let _ = wrt::engine_init(eng, cfg);
     var s = wrt::Store {};
     wrt::store_init(s, eng);
-    register_spectest(s);
+    register_spectest(s, cfg.features.memory64);
+    wrap_inline_module(doc);
+    var last_definition: i64 = -1;
+    var def_bytes: u8[>..] = [];
+    var def_starts: i64[>..] = [];
+    var def_lens: i64[>..] = [];
+    var def_ids: i64[>..] = [];
 
     var last_inst: i64 = -1;
     var named_bytes: u8[>..] = [];
@@ -267,26 +280,57 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, report: u8[>..]&) -> Wa
 
     for root in doc.roots {
         if snode_head_atom(doc, root, "module") {
-            last_inst = -1;
+            let c1 = snode_child(doc, root, 1);
+            let definition = c1 >= 0 && snode_is_atom(doc, c1, "definition");
+            let instance = c1 >= 0 && snode_is_atom(doc, c1, "instance");
+            let first = if definition || instance { doc.nodes[c1].next_sibling } else { c1 };
             var mname_node: i64 = -1;
-            let c1 = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if c1 >= 0 && doc.nodes[c1].kind == SNodeKind.Atom && snode_text(doc, c1)[0] == '$' {
-                mname_node = c1;
+            if first >= 0 && doc.nodes[first].kind == SNodeKind.Atom && starts_with(snode_text(doc, first), "$") {
+                mname_node = first;
             }
-            var wasm: u8[>..] = [];
-            let eok, eerr = encode_wat_module_node(doc, root, wasm);
-            if !eok {
-                format(report, "FAIL line ", doc.nodes[root].line, ": encode module: ", eerr, "\n");
-                res.failed += 1;
-                continue;
-            }
-            let mid, ec = wrt::engine_compile_module(eng, wasm);
-            if !wtype::err_is_ok(ec) {
-                format(report, "FAIL line ", doc.nodes[root].line, ": compile module: ");
-                wtype::format_error(report, ec);
-                report.push('\n');
-                res.failed += 1;
-                continue;
+            if !definition { last_inst = -1; }
+            var mid: i64 = -1;
+            if instance {
+                let key = if mname_node >= 0 { doc.nodes[mname_node].next_sibling } else { first };
+                if key < 0 {
+                    mid = last_definition;
+                } else if doc.nodes[key].next_sibling < 0 {
+                    mid = named_instance(snode_text(doc, key), def_bytes, def_starts, def_lens, def_ids);
+                }
+                if mid < 0 {
+                    format(report, "FAIL line ", doc.nodes[root].line, ": unknown module definition\n");
+                    res.failed += 1;
+                    continue;
+                }
+            } else {
+                var wasm: u8[>..] = [];
+                let eok, eerr = encode_wat_module_node(doc, root, wasm);
+                if !eok {
+                    format(report, "FAIL line ", doc.nodes[root].line, ": encode module: ", eerr, "\n");
+                    res.failed += 1;
+                    continue;
+                }
+                let compiled, ec = wrt::engine_compile_module(eng, wasm);
+                if !wtype::err_is_ok(ec) {
+                    format(report, "FAIL line ", doc.nodes[root].line, ": compile module: ");
+                    wtype::format_error(report, ec);
+                    report.push('\n');
+                    res.failed += 1;
+                    continue;
+                }
+                mid = compiled;
+                if definition {
+                    last_definition = mid;
+                    if mname_node >= 0 {
+                        let name = snode_text(doc, mname_node);
+                        def_starts.push(def_bytes.len);
+                        def_lens.push(name.len);
+                        def_bytes.append(name);
+                        def_ids.push(mid);
+                    }
+                    res.setup += 1;
+                    continue;
+                }
             }
             let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
             if !wtype::err_is_ok(ei) {
@@ -373,7 +417,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, report: u8[>..]&) -> Wa
             } else {
                 let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
                 let exhaustion = snode_head_atom(doc, root, "assert_exhaustion");
-                let matches = if exhaustion { trap_matches(out.err, expected) && expected == "call stack exhausted" } else { trap_matches(out.err, expected) };
+                let matches = if exhaustion { out.err.kind == wtype::ErrorKind.ResourceLimit } else { trap_matches(out.err, expected) };
                 if out.kind == wrt::OutcomeKind.Error && matches {
                     res.passed += 1;
                 } else {

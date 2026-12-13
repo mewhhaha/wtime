@@ -321,7 +321,7 @@ fn block_param_result_counts(eng: const Engine&, mod_id: i64, ins: wdec::Instruc
 
 fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -> wtype::Error {
     if s.frames.len >= s.limits.max_call_depth {
-        return wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted");
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted");
     }
     let fi = s.funcs[faddr];
     let st = eng_subtype(eng, fi.mod_id, fi.type_idx);
@@ -1412,12 +1412,28 @@ fn invoke_func_with_host<H>(
                 let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
                 step_err = e;
                 if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
-            } else if sub == 9 || sub == 10 {
-                // array.new_data / array.new_elem
+            } else if sub == 9 || sub == 10 || sub == 18 || sub == 19 {
+                // Both new and init require a complete, in-bounds source.
+                // Validate the destination first and commit only after both checks.
+                let init = sub == 18 || sub == 19;
                 let n = wtype::val_as_u32(s.stack.pop()) as i64;
                 let off = wtype::val_as_u32(s.stack.pop()) as i64;
+                var dst: i64 = 0;
+                if init {
+                    let start = wtype::val_as_u32(s.stack.pop()) as i64;
+                    let array = s.stack.pop().ref_val;
+                    if array.kind == wtype::RefKind.Null {
+                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    } else {
+                        let obj = s.gc_objs[array.idx];
+                        if start > obj.fields_len || n > obj.fields_len - start {
+                            step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                        }
+                        dst = obj.fields_start + start;
+                    }
+                }
                 var evals: wtype::Value[>..] = [];
-                if sub == 9 {
+                if wtype::err_is_ok(step_err) && (sub == 9 || sub == 18) {
                     let daddr = store_inst_data(s, inst_id, ins.b);
                     let d = s.datas[daddr];
                     let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
@@ -1428,37 +1444,37 @@ fn invoke_func_with_host<H>(
                     else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
                     let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
                     if off > dlen || n * elem_sz > dlen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds array.new_data");
+                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
                     } else {
                         let bytes = eng_mod_slice(eng, d.mod_id, d.span);
                         for k in 0..n {
                             let p = off + k * elem_sz;
                             if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
-                            else if elem_sz == 2 { evals.push(wtype::val_u32(bytes[p] | ((bytes[p + 1] as u32) << 8))); }
+                            else if elem_sz == 2 { evals.push(wtype::val_u32(binary::u16le(bytes, p))); }
                             else if elem_sz == 4 {
-                                let w: u32 = bytes[p] | ((bytes[p + 1] as u32) << 8) | ((bytes[p + 2] as u32) << 16) | ((bytes[p + 3] as u32) << 24);
+                                let w = binary::u32le(bytes, p);
                                 evals.push(if ft.storage.val_type.kind == wtype::ValKind.F32 { wtype::val_f32_bits(w) } else { wtype::val_u32(w) });
                             } else if elem_sz == 8 {
-                                let lo: u64 = bytes[p] | ((bytes[p + 1] as u64) << 8) | ((bytes[p + 2] as u64) << 16) | ((bytes[p + 3] as u64) << 24);
-                                let hi: u64 = bytes[p + 4] | ((bytes[p + 5] as u64) << 8) | ((bytes[p + 6] as u64) << 16) | ((bytes[p + 7] as u64) << 24);
-                                let qw = lo | (hi << 32);
+                                let qw = binary::u64le(bytes, p);
                                 evals.push(if ft.storage.val_type.kind == wtype::ValKind.F64 { wtype::val_f64_bits(qw) } else { wtype::val_u64(qw) });
                             } else {
-                                evals.push(wtype::val_v128(0, 0));
+                                evals.push(wtype::val_v128(binary::u64le(bytes, p), binary::u64le(bytes, p + 8)));
                             }
                         }
                     }
-                } else {
+                } else if wtype::err_is_ok(step_err) {
                     let eaddr = store_inst_elem(s, inst_id, ins.b);
                     let el = s.elems[eaddr];
                     let elen = if el.dropped { 0 } else { el.len };
                     if off > elen || n > elen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds array.new_elem");
+                        step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
                     } else {
                         for k in 0..n { evals.push(wtype::val_ref(s.elem_vals[el.start + off + k])); }
                     }
                 }
-                if wtype::err_is_ok(step_err) {
+                if init && wtype::err_is_ok(step_err) {
+                    for k in 0..n { s.gc_vals[dst + k] = evals[k]; }
+                } else if wtype::err_is_ok(step_err) {
                     let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
                     step_err = e;
                     if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
