@@ -100,7 +100,7 @@ fn concrete_references() {
     args[0] = wtype::val_i32(0);
     let bad = wrt::invoke_func_with_host(eng, s, f, args) { k, id => consume(s, k, id) };
     check(bad.err.kind == wtype::ErrorKind.Host && s.stack.len == 0, "reject integer");
-    args[0] = wtype::val_ref(wtype::ref_func(f));
+    args[0] = wtype::val_ref(wrt::store_func_ref(s, f));
     let other = wrt::invoke_func_with_host(eng, s, f, args) { k, id => consume(s, k, id) };
     check(other.err.kind == wtype::ErrorKind.Host, "reject another reference family");
     bytes.append([2,7,1,1,'h',1,'f',0,1]);
@@ -241,7 +241,7 @@ fn resource_limits() {
     let empty: wtype::ValType[>..] = [];
     let f, ef = wrt::store_create_host_func(eng, s, 0, 0, empty, empty);
     check(wtype::err_is_ok(ef), "use final object slot");
-    let ref = wtype::val_ref(wtype::ref_func(f));
+    let ref = wtype::val_ref(wrt::store_func_ref(s, f));
     check(wrt::store_write_table(eng, s, table, 1, ref).kind == wtype::ErrorKind.None, "table write");
     let loaded, el = wrt::store_read_table(s, table, 1);
     check(wtype::err_is_ok(el) && loaded == ref, "table read");

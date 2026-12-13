@@ -34,7 +34,7 @@ fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
     if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
         || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
         || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
-        || (r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len) {
+        || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len)) {
         return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
     }
     return wtype::err_ok();

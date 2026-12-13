@@ -16,11 +16,15 @@ struct GroupContext {
     group: wtype::TypeGroupRec,
     remaining: i64,
     invalid_ref: bool = false,
+    canonical_refs: bool = false,
 }
 
 fn key_index(eng: const Engine&, ctx: GroupContext&, key: u8[>..]&, index: u32) {
     ctx.remaining -= 1;
-    if index < ctx.group.start {
+    if ctx.canonical_refs {
+        if index >= eng.canonical_parents.len { ctx.invalid_ref = true; return; }
+        binary::write_u32le(key, index);
+    } else if index < ctx.group.start {
         binary::write_u32le(key, eng.canonical_ids[ctx.module_base + index]);
     } else if index < ctx.group.start + ctx.group.len {
         binary::write_u32le(key, 0x80000000 | ((index - ctx.group.start) as u32));
@@ -111,10 +115,10 @@ fn grow_group_index(eng: Engine&) {
     }
 }
 
-fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeGroupRec, key: u8[>..]&) -> u32, wtype::Error {
+fn intern_group(eng: Engine&, m: const wdec::Module&, base: i64, g: wtype::TypeGroupRec, key: u8[>..]&, canonical_refs: bool = false) -> u32, wtype::Error {
     if g.len == 0 { return 0, wtype::err_ok(); }
     let limits = eng.config.limits;
-    var ctx = GroupContext { module_base: base, group: g, remaining: limits.max_type_work, .. };
+    var ctx = GroupContext { module_base: base, group: g, remaining: limits.max_type_work, canonical_refs: canonical_refs, .. };
     key.clear();
     let retained = group_key(eng, m, ctx, key);
     if ctx.remaining < 0 { return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "canonical type work limit"); }
@@ -224,4 +228,32 @@ fn intern_host_signature(eng: Engine&, params: const wtype::ValType[:], results:
     m.subtypes.push(wtype::SubTypeRec { len1: params.len, start2: params.len, len2: results.len, .. });
     var key: u8[>..] = [];
     return intern_group(eng, m, 0, wtype::TypeGroupRec { len: 1, .. }, key);
+}
+
+// A host-visible suspension has no source type index. Its parameters come
+// from the tag's results and its results from the outermost guest function.
+// Resolve each concrete reference in its own module before interning either
+// of the two synthetic groups. The module-to-ID map remains unchanged.
+fn intern_suspension(eng: Engine&, param_module: i64, params: const wtype::ValType[:],
+    result_module: i64, results: const wtype::ValType[:]) -> u32, wtype::Error {
+    var m = wdec::Module {};
+    for i in params.len + results.len {
+        var vt = if i < params.len { params[i] } else { results[i - params.len] };
+        let h = vt.ref_type.heap;
+        if vt.kind == wtype::ValKind.Ref && (h.kind == wtype::HeapKind.Defined || h.kind == wtype::HeapKind.ExactDefined) {
+            let owner = if i < params.len { param_module } else { result_module };
+            if owner < 0 || h.idx >= eng.modules[owner].subtypes_len {
+                return 0, wtype::err_new(wtype::ErrorKind.Host, "continuation type relocation");
+            }
+            vt.ref_type.heap.idx = canonical_id(eng, owner, h.idx).index;
+        }
+        m.val_types.push(vt);
+    }
+    let group = wtype::TypeGroupRec { len: 1, .. };
+    var key: u8[>..] = [];
+    m.subtypes.push(wtype::SubTypeRec { len1: params.len, start2: params.len, len2: results.len, .. });
+    let function, err = intern_group(eng, m, 0, group, key, true);
+    if !wtype::err_is_ok(err) { return 0, err; }
+    m.subtypes[0] = wtype::SubTypeRec { comp_kind: wtype::CompositeKind.Cont, cont_func: function, .. };
+    return intern_group(eng, m, 0, group, key, true);
 }

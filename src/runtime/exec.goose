@@ -116,6 +116,7 @@ fn ref_matches_heap_runtime(
             }
             if rv.kind == wtype::RefKind.Cont {
                 let ct = s.conts[rv.idx];
+                if ct.synthetic { return ct.canonical == canonical_id(eng, mod_id, target.idx).index; }
                 return eng_is_supertype(eng, ct.mod_id, ct.type_idx, mod_id, target.idx);
             }
             return false;
@@ -124,6 +125,11 @@ fn ref_matches_heap_runtime(
             if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
                 let obj = s.gc_objs[rv.idx];
                 return canonical_id(eng, obj.mod_id, obj.type_idx) == canonical_id(eng, mod_id, target.idx);
+            }
+            if rv.kind == wtype::RefKind.Cont {
+                let ct = s.conts[rv.idx];
+                let id = if ct.synthetic { ct.canonical } else { canonical_id(eng, ct.mod_id, ct.type_idx).index };
+                return id == canonical_id(eng, mod_id, target.idx).index;
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];
@@ -166,7 +172,7 @@ fn eval_const_expr(
             estack.push(wtype::val_ref(wtype::ref_null(ins.heap1)));
         } else if op == 0xD2 {
             let faddr = store_inst_func(s, inst_id, ins.a);
-            estack.push(wtype::val_ref(wtype::ref_func(faddr)));
+            estack.push(wtype::val_ref(store_func_ref(s, faddr)));
         } else if op == 0x6A {
             let b = wtype::val_as_u32(estack.pop());
             let a = wtype::val_as_u32(estack.pop());
@@ -569,6 +575,25 @@ fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) ->
     return idx, wtype::err_ok();
 }
 
+fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: TagInst, switching: bool) -> u32, wtype::Error {
+    let outer = s.funcs[s.frames[first].func_addr];
+    let ret = eng_subtype(eng, outer.mod_id, outer.type_idx);
+    let params = tag_signature(eng, tag);
+    let n = if switching { 0 } else { params.len2 };
+    let args = if tag.mod_id < 0 {
+        s.host_val_types[params.start2..params.start2 + n]
+    } else {
+        eng.pool.val_types[params.start2..params.start2 + n]
+    };
+    let id, err = intern_suspension(eng, tag.mod_id, args, outer.mod_id, eng.pool.val_types[ret.start2..ret.start2 + ret.len2]);
+    if !wtype::err_is_ok(err) { return 0, err; }
+    let idx, e = capture_segment(s, first, payload, outer.mod_id, 0);
+    if !wtype::err_is_ok(e) { return 0, e; }
+    s.conts[idx].synthetic = true;
+    s.conts[idx].canonical = id;
+    return idx, e;
+}
+
 // Host callbacks consume their arguments on the Store stack. Validate both
 // boundaries, including calls through guest code and resumed continuations.
 fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType) -> bool {
@@ -674,6 +699,9 @@ fn invoke_func_with_host<H>(
     let start_labels = s.labels.len;
 
     s.trap_funcs.resize(0, 0);
+    if s.cancelled {
+        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
+    }
     if s.engine_id != eng.engine_id || func_addr >= s.funcs.len {
         return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid function handle"), .. };
     }
@@ -726,11 +754,14 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             if remaining == 0 { return RunOutcome { kind: OutcomeKind.Paused, .. }; }
             remaining -= 1;
         }
-        if s.wasi_exited {
+        if s.wasi_exited || s.cancelled {
             s.frames.resize(start_frames, CallFrame {});
             s.locals.resize(start_locals, wtype::Value {});
             s.labels.resize(start_labels, LabelFrame {});
             s.stack.resize(start_stack, wtype::Value {});
+            if s.cancelled {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
+            }
             return RunOutcome { kind: OutcomeKind.Returned, results_start: s.last_results.len, results_len: 0, .. };
         }
         if s.fuel_active {
@@ -1316,7 +1347,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             s.stack.push(wtype::val_u32(if rv.kind == wtype::RefKind.Null { 1 } else { 0 }));
         } else if op == 0xD2 {
             let faddr = store_inst_func(s, inst_id, ins.a);
-            s.stack.push(wtype::val_ref(wtype::ref_func(faddr)));
+            s.stack.push(wtype::val_ref(store_func_ref(s, faddr)));
         } else if op == 0xD3 {
             let r2 = s.stack.pop().ref_val;
             let r1 = s.stack.pop().ref_val;
@@ -2126,6 +2157,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         let prior_len = c.bound_len;
                         c.mod_id = mod_id;
                         c.type_idx = ins.b;
+                        c.synthetic = false;
                         c.bound_start = s.cont_vals.len;
                         c.bound_len += n;
                         let idx, err = reserve_continuation(s, c, s.gc_vals[old.fields_start..old.fields_start + old.fields_len],
@@ -2144,21 +2176,22 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let switching = op == 0xE6;
                 let tag = store_inst_tag(s, inst_id, if switching { ins.b } else { ins.a });
                 let tg = s.tags[tag];
-                let payload = tag_signature(eng, tg).len1;
+                let payload = if switching { 0 } else { tag_signature(eng, tg).len1 };
                 let first, depth = find_prompt(eng, s, start_frames, tag, switching);
                 if switching { step_err = continuation_ready(s, s.stack[s.stack.len - 1].ref_val); }
                 if wtype::err_is_ok(step_err) && first < 0 {
                     // A host resume must retry an unhandled switch with the same peer.
                     if switching { s.frames[fi_idx].ip = ip; }
-                    let idx, e = capture_segment(s, start_frames, payload, mod_id, 0);
+                    let idx, e = capture_unhandled(eng, s, start_frames, payload, tg, switching);
                     step_err = e;
                     if wtype::err_is_ok(e) {
                         let start = s.last_results.len;
-                        publish_value(s, continuation_ref(s, idx, 0));
+                        let token = continuation_ref(s, idx, 0);
+                        publish_value(s, token);
                         for k in start_stack..s.stack.len { publish_value(s, s.stack[k]); s.last_results.push(s.stack[k]); }
                         s.stack.resize(start_stack, wtype::Value {});
                         return RunOutcome { kind: OutcomeKind.Suspended, results_start: start, results_len: payload,
-                            suspend_tag: tag, suspend_cont: idx, .. };
+                            suspend_tag: tag, suspend_cont: idx, continuation: token.ref_val, .. };
                     }
                 } else if wtype::err_is_ok(step_err) && switching {
                     let peer = s.stack.pop().ref_val;

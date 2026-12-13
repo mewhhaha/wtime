@@ -391,6 +391,8 @@ struct ExnRec {
 }
 
 struct ContRec {
+    synthetic: bool = false,
+    canonical: u32 = 0,
     gc_slot: u32 = 0,
     gen: u64 = 1,
     alive: bool = true,
@@ -453,6 +455,7 @@ struct RunOutcome {
     exn_idx: u32 = 0,
     suspend_tag: u32 = 0,
     suspend_cont: u32 = 0,
+    continuation: wtype::RefVal = wtype::RefVal {},
     err: wtype::Error = wtype::Error {},
 }
 
@@ -541,6 +544,8 @@ root struct Store {
     fast_ret_ip: i64[>..] = [],
     fast_ret_fp: i64[>..] = [],
     fast_ret_dst: i64[>..] = [],
+
+    cancelled: bool = false,
 
     // Fuel
     fuel_active: bool = false,
@@ -1133,3 +1138,13 @@ fn store_inst_data(s: const Store&, inst_id: i64, idx: u32) -> u32 {
 fn store_inst_elem(s: const Store&, inst_id: i64, idx: u32) -> u32 {
     s.inst_u32s[s.instances[inst_id].elems_start + (idx as i64)]
 }
+
+
+fn store_func_ref(s: const Store&, addr: u32) -> wtype::RefVal {
+    var r = wtype::ref_func(addr);
+    r.owner = s.store_id;
+    return r;
+}
+
+fn store_cancel(s: Store&) { s.cancelled = true; }
+fn store_reset_cancellation(s: Store&) { s.cancelled = false; }

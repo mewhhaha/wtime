@@ -5,3 +5,4 @@ __pycache__/
 !examples/memory64-table64.wasm
 /.cache/
 !tests/fixtures/feature_profiles/*.wasm
+!tests/fixtures/continuations/*.wasm

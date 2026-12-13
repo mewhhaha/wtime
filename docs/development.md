@@ -144,6 +144,12 @@ Use `create_extern_ref` to publish an identity or `create_owned_extern_ref` to a
 
 The test driver extracts the importing module from [T163](../tests/fixtures/interactions/captured-descriptor.wast) and supplies a collecting host function. Against Rust 2fe6f48 on x64, the nine heap limits 79, 80, 191, 192, 303, 304, 415, 416 and 417 bytes yielded matching results and reclamation counts. At 416 bytes the collector keeps three objects, reclaims one and leaves 336 bytes charged. The guest resumes and returns 77. A second collection reclaims the remaining three objects. These checks run in `python3 -B scripts/test.py`.
 
+## Continuations at the host boundary
+
+[The continuation harness](../src/test_continuations.goose) loads six [binary fixtures](../tests/fixtures/continuations) copied from the byte constants in Rust v0.15.0's `crates/wtime-runtime/src/continuation.rs`. It checks generator binding, single use, nested prompts, exception handlers, collection of detached frames and switching. For an unhandled suspension, pass `wtype::val_ref(outcome.continuation)` back to the guest's resume export. The continuation takes the tag's result types and returns the outermost guest function's result types. Its saved fuel limits the resumed segment. Release the published reference when finished.
+
+The harness exercises repeated capture, rooting, cancellation, reset and collection over 64 cycles. `store_cancel` is cooperative. It takes effect on entry or between source instructions. The standalone bootstrap does not provide an asynchronous interrupt for a running register loop.
+
 ## Automatic optimization
 
 All Store callers use the same execution policy. The engine records loops and direct calls while mapping control flow. On first invocation of a candidate it lowers the reachable guest functions to register bytecode and caches the result by function body. If a target is unsupported, the Store uses the general interpreter before any guest instructions run. Metered execution also uses the general interpreter. A trap after execution begins preserves earlier writes and never triggers a retry.
