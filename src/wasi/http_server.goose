@@ -4,6 +4,7 @@ import std;
 import binary;
 import os;
 import types.features;
+import types.types;
 import types.error;
 import decode.module;
 import runtime.exec;
@@ -52,9 +53,9 @@ fn copy_http_environment(store: wrt::Store&, env: const wrt::Store&) {
     store.host_args_lens.append(env.host_args_lens);
 }
 
-fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&, plan: const wcomp::ComponentPre&, req: HttpMessage, response: HttpResponse&, limits: wrt::ExecutionLimits) -> wcomp::ComponentError {
+fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, req: HttpMessage, response: HttpResponse&, limits: wrt::ExecutionLimits) -> wcomp::ComponentError {
     let eng = &template.engine;
-    var store = wrt::Store {};
     wrt::store_init(store,eng);
     store.wasi_clock_origin = clock_ns() as! u64;
     copy_http_environment(store,env);
@@ -136,6 +137,7 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
     if peer.worker > 0 {
         close_file(peer.channel);
         let _ = native_cancel_worker(peer.worker);
+        release_http_slot(w);
         if peer.access.started != 0 {
             peer.access.status = 499;
             peer.access.sent = 0;
@@ -165,7 +167,8 @@ fn http_configure(ctx: Preview2&, config: const Preview2&) {
 // Keep the transport buffers separate from the guest resource table. The
 // guest can consume a handle, retain a stream or trap without affecting
 // another client or a subsequent request on the same connection.
-fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&,
+fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, config: const Preview2&,
     env: const wrt::Store&, status: u64, options: HttpServerConfig, cause: const u8[:]) {
     let ctx = &template.context;
     let req = peer.request;
@@ -195,7 +198,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
         }
         ctx.transport = HttpTransport { reading: req.exchange.streaming, read_deadline: peer.deadline,
             fd: peer.fd, timeout_ns: options.write_timeout_ns, head: head, old: old, keep: peer.keep, .. };
-        let err = http_respond(ctx,env,template,plan,request,response,options.limits);
+        let err = http_respond(ctx,env,template,store,plan,request,response,options.limits);
         if ctx.transport.pending.len > 0 { http_put(arena,peer.pending,http_bytes(ctx,ctx.transport.pending)); }
         if ctx.transport.reading { peer.keep = false; }
         if ctx.epoch_expired {
@@ -258,7 +261,8 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
 // connections. Each peer can have at most one active handler. A worker
 // never accepts a new request, even on a pipelined connection.
 fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
-    template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
+    template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
     var channel: u8[4] = [0;4];
     let child = native_request_worker(0,channel);
     if child < 0 { return false; }
@@ -280,12 +284,13 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     }
     close_file(listener);
     if w.channel >= 0 { close_file(w.channel); }
+    close_file(w.pool_fd);
     if options.shutdown_fd >= 0 { close_file(options.shutdown_fd); }
     for other in peers {
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
-    http_dispatch_request(arena,peer,template,plan,config,env,0,options,"");
+    http_dispatch_request(arena,peer,template,store,plan,config,env,0,options,"");
     let rc = http_send_until(peer.fd,http_bytes(arena,peer.output),clock_ns()+options.write_timeout_ns,peer.access.sent);
     close_file(peer.fd);
     // One seqpacket holds the disposition, any pipelined input (at most
@@ -318,6 +323,7 @@ fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerCo
     if n == -4 || n == -11 { return true; }
     close_file(peer.channel);
     let rc = native_request_worker(peer.worker,empty);
+    release_http_slot(w);
     peer.worker = 0;
     peer.channel = -1;
     if rc != 0 || n < 3 { return false; }
@@ -366,7 +372,8 @@ fn make_http_context<Make>(ctx: Preview2&, env: wrt::Store&, base: const Preview
 
 // Perform at most one read or write per ready peer. A complete pipelined
 // request in pending can advance even when poll reports no new input.
-fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&,
+fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, config: const Preview2&,
     env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker&) -> bool {
     if peer.worker > 0 { return http_join_handler(arena,peer,options,w,H); }
     if peer.output.len != 0 {
@@ -440,18 +447,24 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
             if err.kind != wcomp::ComponentErrorKind.None {
                 status = 500;
                 format(cause,"component error: ",wcomp::component_error_name(err.kind),": ",err.message);
-            } else if !http_start_handler(arena,peer,peers,listener,template,plan,ctx,vars,options,w) { status = 503; }
+            } else if !acquire_http_slot(w,options.pooling_max_instances,cause) {
+                status = 500;
+            } else if !http_start_handler(arena,peer,peers,listener,template,store,plan,ctx,vars,options,w) {
+                release_http_slot(w);
+                status = 503;
+            }
             close_files(ctx);
             close_sockets(ctx);
             if status == 0 { return true; }
         }
-        http_dispatch_request(arena,peer,template,plan,config,env,status,options,cause);
+        http_dispatch_request(arena,peer,template,store,plan,config,env,status,options,cause);
     }
     peer.deadline = clock_ns()+options.write_timeout_ns;
     return true;
 }
 
-fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&,
+fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig, w: HttpWorker&) -> i32 {
     var arena = Preview2 {};
     http_configure(arena,config);
@@ -511,7 +524,7 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, plan: const 
             let draining = w.stop_at >= 0 || w.capped;
             var live = peers[i].worker > 0 || (peers[i].deadline > now && !(draining && reading));
             if live && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
-                live = http_peer_step(arena,peers[i],peers,listener,template,plan,config,env,options,w,Make,H);
+                live = http_peer_step(arena,peers[i],peers,listener,template,store,plan,config,env,options,w,Make,H);
             }
             // Join any completions already queued before cancelling a worker.
             if w.stop_at >= 0 && (now >= w.stop_at || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }
@@ -544,11 +557,36 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
         write_stderr(line);
         return 1;
     }
-    var template = HttpTemplate { engine: eng, context: ctx };
     if options.max_requests == 0 { return 0; }
     var worker = HttpWorker { collect: observe || options.access_log, .. };
+    var store = wrt::Store {};
+    if options.pooling_max_instances > 0 {
+        // Every request runs the same component. Reserve its complete
+        // footprint at once so concurrent listeners cannot split a slot.
+        var demand = if plan.core_instances > 0 { plan.core_instances } else { 1 };
+        if plan.memories > demand { demand = plan.memories; worker.pool_kind = 1; }
+        if plan.tables > demand { demand = plan.tables; worker.pool_kind = 2; }
+        worker.pool_fd = native_pool(-1,(options.pooling_max_instances as i64)/demand);
+        if worker.pool_fd < 0 { return 1; }
+        // Keep a pristine backing allocation in the listener. Fork gives
+        // each slot private copy-on-write pages, including after a trap.
+        store.fast_mem0.resize(65536,0);
+        store.fast_mem0.clear();
+        store.stack.resize(1024,wtype::Value {});
+        store.stack.clear();
+        store.frames.resize(64,wrt::CallFrame {});
+        store.frames.clear();
+    }
+    var template = HttpTemplate { engine: eng, context: ctx };
+    let status = start_http_listeners(listener,template,store,plan,config,env,options,worker,Make,H);
+    close_file(worker.pool_fd);
+    return status;
+}
+
+fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::Store&, plan: const wcomp::ComponentPre&,
+    config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, worker: HttpWorker&) -> i32 {
     let count = worker_count(options);
-    if count == 1 { return http_worker_loop(listener,template,plan,config,env,options,worker,Make,H); }
+    if count == 1 { return http_worker_loop(listener,template,store,plan,config,env,options,worker,Make,H); }
     var children: HttpChild[>..] = [];
     let id = start_workers(children,count,worker);
     if id < 0 { return 1; }
@@ -557,7 +595,7 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
         local.max_concurrent_connections = options.max_concurrent_connections/count;
         if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
         if local.shutdown_fd >= 0 { close_file(local.shutdown_fd); local.shutdown_fd = -1; }
-        let status = http_worker_loop(listener,template,plan,config,env,local,worker,Make,H);
+        let status = http_worker_loop(listener,template,store,plan,config,env,local,worker,Make,H);
         close_file(listener);
         close_file(worker.channel);
         exit(status);
@@ -646,6 +684,20 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
         msg.push(10);
         write_stderr(msg);
         return 1;
+    }
+    if options.pooling_max_instances > 0 {
+        // Per-module limits include imports, while the shared pool counts
+        // only the backing storage allocated by each provider.
+        for module in eng.modules {
+            let memory = module.memories_len+module.imported_memories > 4;
+            if memory || module.tables_len+module.imported_tables > 4 {
+                if bind { format(msg,"wtime-run: failed to compile `",path,"`: "); }
+                else { msg.append("wtime-run: HTTP server failed: "); }
+                format(msg,"pool max_",if memory { "memories" } else { "tables" },"_per_module exceeded\n");
+                write_stderr(msg);
+                return 1;
+            }
+        }
     }
     if !bind { return run_http_server(existing,eng,plan,config,env,options,observe,Make,H); }
     let version = http_handler_export(component);

@@ -10,6 +10,7 @@ import wasi.filesystem;
 
 struct HttpServerConfig {
     workers: u64 = 1,
+    pooling_max_instances: u32 = 0,
     limits: wrt::ExecutionLimits = wrt::ExecutionLimits {},
     // A readable descriptor asks the listener to stop. The embedding owns it.
     shutdown_fd: i64 = -1,
@@ -72,6 +73,8 @@ fn http_access_log(a: HttpRequestMetrics) {
 struct HttpWorker {
     id: i64 = 0,
     channel: i64 = -1,
+    pool_fd: i64 = -1,
+    pool_kind: i64 = 0,
     collect: bool = false,
     capped: bool = false,
     served: i64 = 0,
@@ -90,6 +93,20 @@ let FINAL_GRANT: u8 = 3;
 let CAP: u8 = 4;
 let DRAIN: u8 = 5;
 let METRICS: u8 = 6;
+
+fn release_http_slot(w: HttpWorker&) {
+    if w.pool_fd >= 0 && native_pool(w.pool_fd,1) != 0 { w.failed = true; }
+}
+
+fn acquire_http_slot(w: HttpWorker&, limit: u32, cause: u8[>..]&) -> bool {
+    if w.pool_fd < 0 { return true; }
+    let rc = native_pool(w.pool_fd,0);
+    if rc == 0 { return true; }
+    if rc != -11 { w.failed = true; return false; }
+    let resource = if w.pool_kind == 1 { "memories" } else if w.pool_kind == 2 { "tables" } else { "core instances" };
+    format(cause,"component error: maximum concurrent ",resource," limit of ",limit," reached");
+    return false;
+}
 
 fn send_packet(fd: i64, data: const u8[:]) -> bool {
     loop {

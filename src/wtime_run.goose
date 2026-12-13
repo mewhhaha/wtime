@@ -133,6 +133,15 @@ fn main() {
                 options.workers = option_number(argv,path,"--workers");
                 continue;
             }
+            if serve && argv[path] == "--pooling" {
+                if options.pooling_max_instances == 0 { options.pooling_max_instances = 1000; }
+                path += 1;
+                continue;
+            }
+            if serve && (argv[path] == "--pooling-max-instances" || starts_with(argv[path],"--pooling-max-instances=")) {
+                options.pooling_max_instances = option_number(argv,path,"--pooling-max-instances") as u32;
+                continue;
+            }
             if serve && argv[path] == "--access-log" { options.access_log = true; path += 1; continue; }
             if serve && (argv[path] == "--shutdown-timeout-ms" || starts_with(argv[path],"--shutdown-timeout-ms=")) {
                 let ms = option_number(argv,path,"--shutdown-timeout-ms");
@@ -298,8 +307,9 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
         else if argv[1] == "serve" && flag != "--workers" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
         else {
             let n, ok = parse_uint(raw);
-            if ok { return n; }
-            format(msg,"invalid integer \x60",raw,"\x60 for ",flag);
+            if ok && flag == "--pooling-max-instances" && n == 0 { format(msg,flag," must be >= 1"); }
+            else if ok && (flag != "--pooling-max-instances" || n <= 4294967295) { return n; }
+            else { format(msg,"invalid integer \x60",raw,"\x60 for ",flag); }
         }
     }
     write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n");
@@ -310,5 +320,5 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--workers N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }

@@ -274,6 +274,19 @@ export fn wt_recv(fd: i64, ptr: i64, size: i64, src: i64, len: i64) -> i64 {
 // seqpacket carries completion and any pipelined input back to the listener.
 extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, pair: u8[8]&) -> i64;
 extern fn sys_fork() -> i64;
+// A nonblocking semaphore is shared by every listener after fork.
+// Reads claim exactly one request slot. Writes release it after reaping.
+extern fn sys_eventfd2(count: i64, flags: i64) -> i64;
+export fn wt_pool(fd: i64, op: i64) -> i64 {
+    if fd == -1 { return sys_eventfd2(op,0x80801); }
+    var token: u8[8] = [1,0,0,0,0,0,0,0];
+    loop {
+        let n = if op == 0 { sys_read(fd,token) } else { sys_write(fd,token) };
+        if n == -4 { continue; }
+        return if n == 8 { 0 } else if n < 0 { n } else { -5 };
+    }
+}
+
 extern fn sys_affinity(pid: i64, size: i64, mask: u8[1024]&) -> i64;
 
 export fn wt_parallelism() -> i64 {

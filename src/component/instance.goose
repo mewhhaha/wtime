@@ -338,6 +338,9 @@ root struct ComponentPre {
     modules: i64[>..] = [],
     limits: ComponentLimits = ComponentLimits {},
     engine_id: u64 = 0,
+    core_instances: i64 = 0,
+    memories: i64 = 0,
+    tables: i64 = 0,
     compiled: bool = false,
     ready: bool = false,
 }
@@ -369,11 +372,27 @@ fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: Compon
     var bindings = ComponentLinker {};
     var table = ResourceTable {};
     var inst = ComponentInstance { bindings: bindings, resources: table, .. };
+    // Count actual instantiations, including repeated uses of one module
+    // and nested components. Imported resources belong to their provider.
+    var instances: i64 = 0;
+    var memories: i64 = 0;
+    var tables: i64 = 0;
     let err = link_component(eng, 0, src, pre.component, inst, pre.limits, pre.modules) { kind, target, scope, it =>
+        if kind == 2 {
+            instances += 1;
+            let id = lookup(scope, CORE_MODULE, it.index);
+            if id >= 0 && id < eng.modules.len {
+                memories += eng.modules[id].memories_len;
+                tables += eng.modules[id].tables_len;
+            }
+        }
         plan_item(kind, target, scope, it)
     };
     if err.kind != ComponentErrorKind.None { return component_error(err.kind, err.message); }
     copy_linker(src, pre.host);
+    pre.core_instances = instances;
+    pre.memories = memories;
+    pre.tables = tables;
     pre.ready = true;
     return ComponentError {};
 }

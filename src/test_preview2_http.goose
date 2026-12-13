@@ -387,6 +387,7 @@ fn main() {
             ctx.max_http_header_bytes = 131072;
             options.max_requests = 6;
         } else { exit(1); }
+        if starts_with(argv[2],"metrics") { options.pooling_max_instances = 32; }
         if starts_with(argv[2],"metrics") || argv[2] == "multi" || argv[2] == "factory" || argv[2] == "headers" {
             var count: i64 = 0;
             var summary: u8[>..] = [];

@@ -269,6 +269,74 @@ def check_execution_limits(runner):
             assert log == expected, (flags, log, expected)
 
 
+def check_pooling(runner):
+    def serve_pool(flags):
+        return server_process(runner, "http-framing.wasm", flags=("--access-log", *flags))
+
+    def access(proc, path, status):
+        assert select.select([proc.stderr], [], [], 5)[0]
+        record = proc.stderr.readline()
+        assert b" path=" + path + f" status={status} ".encode() in record, record
+
+    flag = "--pooling-max-instances"
+    for raw, expected in (("0", f"{flag} must be >= 1"), ("4294967296", f"invalid integer `4294967296` for {flag}")):
+        result = subprocess.run([runner, "serve", flag, raw, GUESTS / "http-limits.wasm"],
+                                capture_output=True, timeout=5)
+        assert result.returncode == 2 and result.stderr.splitlines()[0] == f"wtime-run: {expected}".encode(), result
+
+    ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+
+    def exhausted(limit, resource="core instances"):
+        msg = f"component error: maximum concurrent {resource} limit of {limit} reached".encode()
+        return (b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: "
+                + str(len(msg)).encode() + b"\r\nconnection: close\r\n\r\n" + msg)
+
+    with serve_pool((flag + "=1",)) as (addr, proc):
+        assert framing_request(addr, b"/ok") == exhausted(1)
+        access(proc, b"/ok", 500)
+    with serve_pool(("--pooling",)) as (addr, proc):
+        assert framing_request(addr, b"/ok") == ok
+        access(proc, b"/ok", 200)
+
+    # Extend the two-module fixture with core module 2 and instantiate
+    # it once. Four definitions can exhaust a pool of three at request
+    # time. Five violate a separate per-module limit at compilation.
+    with tempfile.TemporaryDirectory() as td:
+        raw = (GUESTS / "http-framing.wasm").read_bytes()
+        guest = Path(td) / "extra.wasm"
+        for resource, section, entry in (("memories", 5, b"\0\1"), ("tables", 4, b"\x70\0\1")):
+            for n in (4, 5):
+                module = b"\0asm\1\0\0\0" + bytes((section, n*len(entry)+1, n)) + entry*n
+                guest.write_bytes(raw + bytes((1, len(module))) + module + b"\2\4\1\0\2\0")
+                if n == 4:
+                    with server_process(runner, guest, flags=(flag, "3")) as (addr, proc):
+                        assert framing_request(addr, b"/ok") == exhausted(3, resource)
+                else:
+                    result = subprocess.run([runner, "serve", "--no-http2", "--addr=127.0.0.1:0",
+                                             flag, "3", guest], capture_output=True, timeout=5)
+                    expected = f"wtime-run: failed to compile \x60{guest}\x60: pool max_{resource}_per_module exceeded\n"
+                    assert (result.returncode, result.stdout, result.stderr) == (1, b"", expected.encode()), result
+
+    # The first response chunk proves that both core instances are live.
+    # Withhold the POST body until another client has attempted admission.
+    for n in (2, 3, 4):
+        flags = ("--workers", "2", flag, str(n), "--pooling")
+        with serve_pool(flags) as (addr, proc):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                request(conn, b"POST", b"/s", b"Content-Length: 16\r\nConnection: close\r\n")
+                prefix = (b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                          b"6\r\nchunk1\r\n")
+                assert stream.read(len(prefix)) == prefix
+                reply = framing_request(addr, b"/ok")
+                assert reply == (exhausted(n) if n < 4 else ok), (n, reply)
+                access(proc, b"/ok", 500 if n < 4 else 200)
+                conn.sendall(b"0123456789abcdef")
+                assert stream.read() == b"10\r\n0123456789abcdef\r\n0\r\n\r\n"
+                access(proc, b"/s", 200)
+            assert framing_request(addr, b"/ok") == ok
+            access(proc, b"/ok", 200)
+
+
 def check_access_log(runner):
     prefix = b"wtime-run: access worker=0 proto=HTTP/1."
     close = b" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
@@ -877,8 +945,10 @@ def main():
         check_graceful_drain(runner)
         check_execution_limits(runner)
         check_workers(runner)
+        check_pooling(runner)
         check_access_log(runner)
-        print(f"{runner}: 4 serve errors, 1 timer and HTTP command, 78 HTTP/1.x server exchanges matched", flush=True)
+        print(f"{runner}: 6 serve errors, 2 pool option errors, 1 timer and HTTP command, "
+              "91 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":
