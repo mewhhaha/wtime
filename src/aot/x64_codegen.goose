@@ -5,6 +5,10 @@ import binary;
 import types.error;
 import types.types;
 import decode.module;
+import decode.decoder;
+import types.features;
+import validate.validator;
+import aot.x64_numbers;
 import aot.elf;
 import aot.x64_asm;
 import aot.x64_host;
@@ -82,6 +86,7 @@ fn x64_emit_import_stub(
     wasi_exit_lbl: i64,
     goose_stdout_lbl: i64,
     goose_stderr_lbl: i64,
+    numbers: NumberCode,
 ) -> i64 {
     let mname = wdec::mod_slice(m, imp.module_span);
     let iname = wdec::mod_slice(m, imp.name_span);
@@ -97,6 +102,10 @@ fn x64_emit_import_stub(
     if mname == "goose" && iname == "exit" && st.len1 == 1 && st.len2 == 0 { return wasi_exit_lbl; }
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
+    if number_import(mname, iname) {
+        number_call(a, m, imp, numbers);
+        return lbl;
+    }
     let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
     if mname == "wasi_snapshot_preview1" && st.len2 == 1 {
         if st.len1 == 4 && (iname == "fd_write" || iname == "fd_read") {
@@ -852,7 +861,57 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     }
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>..]&) -> wtype::Error {
+// Use the same backend for guest code and private, separately compiled Goose
+// support code. Keep label spaces separate and expose only explicit bindings.
+fn x64_link_numbers(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: NumberCode&) -> wtype::Error {
+    var lib = wdec::Module {};
+    let features = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    let ed = wdec::decode_module(bytes, features, limits, lib);
+    if !wtype::err_is_ok(ed) { return ed; }
+    let ev = wval::validate_module(lib, features, limits);
+    if !wtype::err_is_ok(ev) { return ev; }
+    var labels: i64[>..] = [];
+    for _ in wdec::mod_total_funcs(lib) { labels.push(x64_new_label(a)); }
+    for ex in lib.exports {
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        let name = wdec::mod_slice(lib, ex.name);
+        if name == "number_format" { code.render = labels[ex.index]; }
+        if name == "number_integer" { code.integer = labels[ex.index]; }
+        if name == "number_decimal" { code.decimal = labels[ex.index]; }
+    }
+    if code.render < 0 || code.integer < 0 || code.decimal < 0 || lib.globals.len > 12 {
+        return wtype::err_new(wtype::ErrorKind.Link, "invalid numeric support library");
+    }
+    code.failure = x64_emit_trap_stub(a, exit_lbl, "Host: host failure\n");
+    code.init = x64_new_label(a);
+    x64_bind(a, code.init);
+    x64_mov_ri32(a, RAX, 1);
+    x64_mov_mr(a, true, R15, 0, RAX);
+    x64_mov_mr(a, true, R15, 8, RAX);
+    x64_mov_rm(a, true, RDX, RSP, NUMBER_FRAME + 8); // saved guest context
+    for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS] {
+        x64_mov_rm(a, true, RAX, RDX, slot);
+        x64_mov_mr(a, true, R15, slot, RAX);
+    }
+    for i in lib.globals.len {
+        x64_mov_ri64(a, RAX, eval_simple_const_u64(lib, lib.globals[i].init));
+        x64_mov_mr(a, true, R14, (i * 8) as i32, RAX);
+    }
+    x64_ret(a);
+    for imp, i in lib.imports {
+        if imp.kind != wdec::ImportKindTag.Func { return wtype::err_new(wtype::ErrorKind.Link, "unexpected support import"); }
+        x64_bind(a, labels[i]);
+        number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
+    }
+    for i in lib.bodies.len {
+        let e = x64_compile_func(a, lib, i, labels, traps, false);
+        if !wtype::err_is_ok(e) { return e; }
+    }
+    return wtype::err_ok();
+}
+
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], out: u8[>..]&) -> wtype::Error {
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -875,11 +934,20 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, out: u8[>
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
     let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
 
+    var numbers = NumberCode {};
+    for imp in m.imports {
+        if number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
+            let e = x64_link_numbers(a, support, traps, exit_lbl, numbers);
+            if !wtype::err_is_ok(e) { return e; }
+            break;
+        }
+    }
+
     // Bind import stubs
     var imp_f_idx: i64 = 0;
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            let stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl);
+            let stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers);
             x64_bind(a, func_lbls[imp_f_idx]);
             x64_jmp(a, stub_lbl);
             imp_f_idx += 1;

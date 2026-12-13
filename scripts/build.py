@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -143,6 +144,24 @@ def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, 
     return True
 
 
+def build_goose(goosew: str, src: str, flags: list[str]) -> None:
+    if src != "src/wtime_aot.goose":
+        run([goosew, src, *flags])
+        return
+    # Stage the entrypoint next to its embedded support module. Keep generated
+    # files out of src/ and allow concurrent builds with separate output dirs.
+    with tempfile.TemporaryDirectory(prefix="wtime-support-") as tmp:
+        stage = Path(tmp)
+        for directory in (ROOT / "src").iterdir():
+            if directory.is_dir():
+                (stage / directory.name).symlink_to(directory, target_is_directory=True)
+        entry = stage / Path(src).name
+        shutil.copyfile(ROOT / src, entry)
+        run([goosew, "src/aot/support/numbers.goose", "--library", "--target", "wasm-direct",
+             "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / "numbers.wasm")])
+        run([goosew, str(entry), *flags])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goosew", help="Path to goosew compiler binary")
@@ -192,7 +211,7 @@ def main() -> int:
     # Normal Wasm compilation already type-checks its input.
     if args.check_only:
         for _, src in selected:
-            run([goosew, "--check", src])
+            build_goose(goosew, src, ["--check"])
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
 
@@ -205,10 +224,9 @@ def main() -> int:
     for name, src in selected:
         t0 = time.monotonic()
         wasm_path = out_dir / f"{name}.wasm"
-        run(
+        build_goose(
+            goosew, src,
             [
-                goosew,
-                src,
                 "--target",
                 "wasm-direct",
                 "--wasm-memory64",

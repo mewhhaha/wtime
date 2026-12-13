@@ -14,6 +14,8 @@ import aot.a64_codegen;
 import aot.c_codegen;
 import aot.rust_codegen;
 
+let NUMBER_SUPPORT = embed_file("numbers.wasm");
+
 let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
 
 let AOT_HELP: const u8[:] =
@@ -138,7 +140,7 @@ fn main() {
         let _ = make_dir(cache_dir);
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        format(tag, WTIME_AOT_VERSION, "/3/", backend, "/", profile, "/", cdylib,
+        format(tag, WTIME_AOT_VERSION, "/4/", backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         tag.append(raw);
         wrt::sha256_hex(tag, key);
@@ -201,7 +203,7 @@ fn main() {
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
     if backend == "x64" {
-        ce = waot::compile_x64_elf(m, cdylib, guards, artifact);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, artifact);
     } else if backend == "aarch64" {
         ce = waot::compile_aarch64_elf(m, cdylib, artifact);
     } else if backend == "c" {
