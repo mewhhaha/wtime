@@ -4,6 +4,7 @@ import std;
 import os;
 import types.types;
 import runtime.store;
+import runtime.workers;
 import conformance.sexpr;
 
 // Each script scope has its own registrations, module bindings and invocation
@@ -28,18 +29,7 @@ struct Worker {
     finished: bool = false,
     last_inst: i64 = -1,
     last_definition: i64 = -1,
-    waiting: bool = false,
-    fuel: u64 = 0,
-    frame_start: i64 = 0,
-    frame_count: i64 = 0,
-    frame_cap: i64 = 0,
-    label_start: i64 = 0,
-    label_count: i64 = 0,
-    label_cap: i64 = 0,
-    value_start: i64 = 0,
-    value_cap: i64 = 0,
-    stack_len: i64 = 0,
-    locals_len: i64 = 0,
+    stack: wrt::ParkedStack = wrt::ParkedStack {},
 }
 
 root struct Script {
@@ -95,55 +85,13 @@ fn spawn_worker(doc: const SExprDoc&, sc: Script&, s: wrt::Store&, node: i64) ->
     return true;
 }
 
-// Reuse each worker's stack storage across time slices. Top-level script
-// invocations always start at depth zero, so frame offsets already match.
 fn park_worker(sc: Script&, s: wrt::Store&, node: i64) {
-    var w = sc.workers[s.scope];
-    w.next = node;
-    w.fuel = s.fuel_remaining;
-    w.waiting = s.waiters[s.scope].blocked;
-    w.frame_count = s.frames.len;
-    w.label_count = s.labels.len;
-    w.stack_len = s.stack.len;
-    w.locals_len = s.locals.len;
-    if w.frame_count > w.frame_cap {
-        w.frame_start = sc.frames.len;
-        w.frame_cap = w.frame_count * 2;
-        sc.frames.resize(w.frame_start + w.frame_cap, wrt::CallFrame {});
-    }
-    if w.label_count > w.label_cap {
-        w.label_start = sc.labels.len;
-        w.label_cap = w.label_count * 2;
-        sc.labels.resize(w.label_start + w.label_cap, wrt::LabelFrame {});
-    }
-    if w.stack_len + w.locals_len > w.value_cap {
-        w.value_start = s.parked_values.len;
-        w.value_cap = (w.stack_len + w.locals_len) * 2;
-        s.parked_values.resize(w.value_start + w.value_cap, wtype::Value {});
-    }
-    for i in w.frame_count { sc.frames[w.frame_start + i] = s.frames[i]; }
-    for i in w.label_count { sc.labels[w.label_start + i] = s.labels[i]; }
-    for i in w.stack_len { s.parked_values[w.value_start + i] = s.stack[i]; }
-    for i in w.locals_len { s.parked_values[w.value_start + w.stack_len + i] = s.locals[i]; }
-    s.waiters[s.scope].parked_start = w.value_start;
-    s.waiters[s.scope].parked_len = w.stack_len + w.locals_len;
-    s.frames.resize(0, wrt::CallFrame {});
-    s.labels.resize(0, wrt::LabelFrame {});
-    s.stack.resize(0, wtype::Value {});
-    s.locals.resize(0, wtype::Value {});
-    sc.workers[s.scope] = w;
+    sc.workers[s.scope].next = node;
+    wrt::park_stack(s, sc.workers[s.scope].stack, sc.frames, sc.labels);
 }
 
 fn restore_worker(sc: Script&, s: wrt::Store&) {
-    let w = sc.workers[s.scope];
-    for i in w.frame_count { s.frames.push(sc.frames[w.frame_start + i]); }
-    for i in w.label_count { s.labels.push(sc.labels[w.label_start + i]); }
-    for i in w.stack_len { s.stack.push(s.parked_values[w.value_start + i]); }
-    for i in w.locals_len { s.locals.push(s.parked_values[w.value_start + w.stack_len + i]); }
-    if w.waiting { s.stack.push(wtype::val_u32(s.waiters[s.scope].result)); }
-    s.waiters[s.scope].parked_len = 0;
-    s.fuel_remaining = w.fuel;
-    sc.workers[s.scope].frame_count = 0;
+    wrt::restore_stack(s, sc.workers[s.scope].stack, sc.frames, sc.labels);
 }
 
 // Return the next runnable directive in round-robin order. Completion

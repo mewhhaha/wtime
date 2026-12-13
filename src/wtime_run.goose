@@ -12,6 +12,7 @@ import runtime.budget;
 import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
+import wasi.threads;
 import wasi.store_host;
 import wasi.preview1_files;
 import wasi.command;
@@ -116,10 +117,12 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if cmd == "--max-threads" || starts_with(cmd,"--max-threads=") || cmd == "--allow-precompiled" || cmd == "--spectre" || fuel_option(cmd) || epoch_option(cmd) || cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         let serve = cmd == "serve";
         var trusted = false;
         var spectre = false;
+        var threads = wwasi::ThreadGroup {};
+        var explicit_limit = false;
         var options = wwasi::HttpServerConfig {};
         var address: u8[..520] = "127.0.0.1:8080";
         var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
@@ -128,6 +131,11 @@ fn main() {
         while path < argv.len {
             if argv[path] == "--spectre" { spectre = true; path += 1; continue; }
             if argv[path] == "--allow-precompiled" { trusted = true; path += 1; continue; }
+            if !serve && (argv[path] == "--max-threads" || starts_with(argv[path],"--max-threads=")) {
+                threads.limit = option_number(argv,path,"--max-threads");
+                explicit_limit = true;
+                continue;
+            }
             if fuel_option(argv[path]) {
                 options.limits.has_fuel = true;
                 options.limits.fuel = option_number(argv,path,"--fuel");
@@ -300,16 +308,20 @@ fn main() {
         let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
         wrt::set_execution_limits(store,options.limits);
-        let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
-        if !wtype::err_is_ok(ei) { command_error(eng,store,"failed to instantiate core module",ei); }
-        let _ = wwasi::wasi_attach_instance(store, inst_id);
-        let ext, found = wrt::store_instance_export(store, inst_id, "_start");
-        if found && ext.kind == wtype::ExternalKind.Func {
-            var no_args: wtype::Value[>..] = [];
-            let out = wrt::invoke_func_with_host(eng, store, ext.addr, no_args) { hk, hid => wwasi::wasi_dispatch_files(files, store, hk, hid) };
-            wwasi::p1_close_all(files);
-            if store.wasi_exited { exit(store.wasi_exit_code); }
-            if out.kind == wrt::OutcomeKind.Error { command_error(eng,store,"WASI Preview 1 execution failed",out.err); }
+        let link = wwasi::link_threads(eng,store,threads,explicit_limit);
+        if !wtype::err_is_ok(link) { command_error(eng,store,"failed to register wasi:threads imports",link); }
+        let err = wwasi::run_threads(eng,store,mod_id,threads,files);
+        wwasi::p1_close_all(files);
+        if store.wasi_exited { exit(store.wasi_exit_code); }
+        if !wtype::err_is_ok(err) {
+            if store.scope > 0 {
+                var msg: u8[>..] = [];
+                format(msg,"wtime-run: WASI thread ",threads.workers[store.scope].tid," trapped: ",err.msg,"\n");
+                write_stderr(msg);
+                exit(1);
+            }
+            if !threads.workers[0].started { command_error(eng,store,"failed to instantiate core module",err); }
+            command_error(eng,store,"WASI Preview 1 execution failed",err);
         }
         exit(0);
     }
@@ -375,8 +387,8 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
         let start = if separated { 0 } else { flag.len+1 };
         let raw = argv[path][start..];
         path += 1;
-        if argv[1] == "serve" && flag != "--workers" && raw.len == 0 { format(msg,"empty value for ",flag); }
-        else if argv[1] == "serve" && flag != "--workers" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
+        if (argv[1] == "serve" || flag == "--max-threads") && flag != "--workers" && raw.len == 0 { format(msg,"empty value for ",flag); }
+        else if (argv[1] == "serve" || flag == "--max-threads") && flag != "--workers" && separated && raw[0] == '-' { format(msg,"missing value for ",flag," (got option \x60",raw,"\x60)"); }
         else {
             let n, ok = parse_uint(raw);
             if ok && flag == "--pooling-max-instances" && n == 0 { format(msg,flag," must be >= 1"); }
@@ -392,7 +404,7 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
 
 fn compile_command(argv: u8[:][:]) {

@@ -225,7 +225,7 @@ fn run_wast_invoke(
     inv_node: i64,
     sc: Script&,
 ) -> wrt::RunOutcome {
-    if sc.workers[s.scope].frame_count > 0 {
+    if sc.workers[s.scope].stack.frame_count > 0 {
         restore_worker(sc, s);
         s.quantum = 2048;
         let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => wrt::stack_result(spectest_dispatch(s, hk, hid)) };
@@ -379,7 +379,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
         let offset = if head < 0 { -1 } else { doc.nodes[head].source_offset };
         let expectation = current_expectation(hash, offset, legacy, cfg.features.stack_switching);
         // Count each action once, even when interrupted by a worker yield.
-        if sc.workers[scope].frame_count == 0 && !snode_head_atom(doc, root, "module") && !snode_head_atom(doc, root, "register") {
+        if sc.workers[scope].stack.frame_count == 0 && !snode_head_atom(doc, root, "module") && !snode_head_atom(doc, root, "register") {
             res.selected += 1;
         }
         if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {

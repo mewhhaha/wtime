@@ -564,7 +564,20 @@ python3 -B scripts/check_run_original.py "$RUST" --runner "$RUST_RUN"
 python3 -B scripts/check_run_original.py "$RUST" --runner build/wtime-run
 ```
 
-At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 5/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. The other failures require WASI threads and component composition. CI runs the five passing cases across `native_component`, `real_wasip2` and `v070_integration`. Each filtered run reports its omissions.
+At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 6/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. The third failure requires component composition. CI runs the six passing cases across `native_component`, `real_wasip2`, `v070_production_server` and `v070_integration`. Each filtered run reports its omissions.
+
+### WASI threads in core commands
+
+For raw core Wasm, `wtime-run` detects `wasi.thread-spawn` and checks the signature of `wasi_thread_start`. Use `--max-threads N` to change the default limit of 64 live children. Spawns beyond the limit return -1. Imported shared memories and file descriptors are shared across the group. Each child has its own instance, globals, arguments and fuel allowance. A normal return joins outstanding children. An exit or trap ends the group.
+
+The [WASI scheduler](../src/wasi/threads.goose) uses the same [parked stacks](../src/runtime/workers.goose) and atomic wait queues as the conformance scripts. It schedules workers cooperatively in one Store. Blocking host calls can delay all workers. The Store retains completed instances and applies aggregate allocation limits. Wasm start sections run synchronously and cannot spawn workers. Native threads and precompiled shared-memory commands remain open.
+
+```sh
+python3 -B scripts/check_wasi_threads.py --oracle "$RUST_RUN"
+python3 -B scripts/check_run_original.py "$RUST" --suite v070_production_server
+```
+
+The first command checks 16 cases against both launchers, including distinct globals, nested spawns, failed child initialization, concurrent child limits, wait timeouts, exit and traps. The second runs the original Rust test for Preview 3 dispatch, two workers adding to shared memory, and server shutdown after SIGTERM.
 
 ## Binding generator
 
