@@ -116,6 +116,29 @@ def check_call_fixtures(binaries):
     print(f"Matched {len(paths)+1} canonical call fixtures to Rust component-host binaries")
 
 
+def check_preview3_fixtures(calls):
+    # A re-export component can serve several tests. Matching the input
+    # documents provenance, not whether every Rust assertion was ported.
+    fixtures = {p.read_bytes().hex() for p in (ROOT / "tests/fixtures/wasi").glob("p3-*.wasm")}
+    named = {(row[0], row[2]) for row in calls if row[0].startswith("wasi_p3_")}
+    # Include CLI subprocesses, nested TLS tests and other callers without
+    # counting unrelated P2 guests captured by mixed-version tests.
+    interface = re.compile(rb"wasi:[a-z0-9-]+/[a-z0-9-]+@0\.3\.")
+    observed = named | {(row[0], row[2]) for row in calls if interface.search(bytes.fromhex(row[2]))}
+    for label, inputs, min_guests, min_callers, min_matches in (
+        ("wasi_p3_* tests", named, 18, 21, 10),
+        ("including other 0.3 callers", observed, 28, 29, 13),
+    ):
+        guests = {binary for _, binary in inputs}
+        names = {name for name, _ in inputs}
+        print(f"Preview 3 fixtures match {len(guests & fixtures)}/{len(guests)} distinct Rust inputs "
+              f"from {len(names)} caller names ({label})")
+        if len(guests) < min_guests or len(names) < min_callers or len(guests & fixtures) < min_matches:
+            raise SystemExit("lost Preview 3 fixture or Rust capture coverage")
+    for name in sorted({name for name, binary in observed if binary not in fixtures}):
+        print(f"  Missing at least one Preview 3 input for {name}")
+
+
 def replay(tmp, harness, data, host=False):
     totals = collections.Counter(row[-1].split()[0] for row in data["calls"])
     encodings = sum(row[3] is not None for row in data["calls"])
@@ -130,6 +153,7 @@ def replay(tmp, harness, data, host=False):
                 or encodings != totals["valid"] + totals["validate"]):
             raise SystemExit("incomplete host coverage")
         check_call_fixtures(binaries)
+        check_preview3_fixtures(data["calls"])
     matched = collections.Counter()
     binary = tmp / "component.wasm"
     output = tmp / "encoded.wasm"

@@ -79,15 +79,7 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     resource(dns, "resolve-address-stream", ctx.net.resolver);
     let code = named_type(l, net, "error-code", 0x6d,
         "unknown access-denied not-supported invalid-argument out-of-memory timeout concurrency-conflict not-in-progress would-block invalid-state new-socket-limit address-not-bindable address-in-use remote-unreachable connection-refused connection-reset connection-aborted datagram-too-large name-unresolvable temporary-resolver-failure permanent-resolver-failure", unit);
-    let fam = named_type(l, net, "ip-address-family", 0x6d, "ipv4 ipv6", unit);
-    let v4 = net_tuple(l, [wcomp::U8,wcomp::U8,wcomp::U8,wcomp::U8]);
-    let v6 = net_tuple(l, [wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16]);
-    wcomp::bind_member(l, net, "ipv4-address", 3, v4);
-    wcomp::bind_member(l, net, "ipv6-address", 3, v6);
-    let ip = named_type(l, net, "ip-address", 0x71, "ipv4 ipv6", [v4, v6]);
-    let sa4 = named_type(l, net, "ipv4-socket-address", 0x72, "port address", [wcomp::U16, v4]);
-    let sa6 = named_type(l, net, "ipv6-socket-address", 0x72, "port flow-info address scope-id", [wcomp::U16,wcomp::U32,v6,wcomp::U32]);
-    let addr = named_type(l, net, "ip-socket-address", 0x71, "ipv4 ipv6", [sa4, sa6]);
+    let fam, ip, addr = address_types(l, net);
     for g in [tc, uc, tcp, udp, dns] {
         wcomp::bind_member(l, g, "error-code", 3, code);
         if g != dns { wcomp::bind_member(l, g, "ip-address-family", 3, fam); }
@@ -143,22 +135,8 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     }
     declare(tcp, "[method]tcp-socket.subscribe", [t], ctx.own_poll, TCP_SUBSCRIBE);
     declare(tcp, "[method]tcp-socket.shutdown", [t,shutdown], 0, TCP_SHUTDOWN);
-    let opts = ["keep-alive-enabled","keep-alive-idle-time","keep-alive-interval","keep-alive-count","hop-limit","receive-buffer-size","send-buffer-size"];
-    let types = [wcomp::BOOL,wcomp::U64,wcomp::U64,wcomp::U32,wcomp::U8,wcomp::U64,wcomp::U64];
-    for i in 10 {
-        let j = if i < 7 { i } else { i-3 };
-        let id = if i < 7 { TCP_KEEP+(2*i as u32) } else { UDP_HOP+(2*(i-7) as u32) };
-        let group = if i < 7 { tcp } else { udp };
-        let ty = if i < 7 { t } else { u };
-        let prefix = if i < 7 { "[method]tcp-socket." } else { "[method]udp-socket." };
-        var name: u8[..80] = "";
-        var set: u8[..80] = "";
-        let suffix = if i == 7 { "unicast-hop-limit" } else { opts[j] };
-        format(name, prefix, suffix);
-        format(set, prefix, "set-", suffix);
-        declare(group, name, [ty], types[j], id);
-        declare(group, set, [ty, types[j]], 0, id+1);
-    }
+    let settings = socket_options(l, ctx, tcp, udp, t, u);
+    if settings.kind != wcomp::ComponentErrorKind.None { return settings; }
     declare(udp, "[method]udp-socket.start-bind", [u,network,addr], 0, UDP_BIND);
     declare(udp, "[method]udp-socket.finish-bind", [u], 0, UDP_BOUND);
     declare(udp, "[method]udp-socket.stream", [u,optional], datagrams, UDP_STREAM);
@@ -175,5 +153,45 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     declare(dns, "resolve-addresses", [network,wcomp::STRING], own_resolver, NET_RESOLVE);
     declare(dns, "[method]resolve-address-stream.resolve-next-address", [resolver], next, NET_NEXT);
     declare(dns, "[method]resolve-address-stream.subscribe", [resolver], ctx.own_poll, NET_SUBSCRIBE);
+    return wcomp::ComponentError {};
+}
+
+fn address_types(l: wcomp::ComponentLinker&, net: i64) -> i64, i64, i64 {
+    let unit: i64[0] = [];
+    let fam = named_type(l, net, "ip-address-family", 0x6d, "ipv4 ipv6", unit);
+    let v4 = net_tuple(l, [wcomp::U8,wcomp::U8,wcomp::U8,wcomp::U8]);
+    let v6 = net_tuple(l, [wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16,wcomp::U16]);
+    wcomp::bind_member(l, net, "ipv4-address", 3, v4);
+    wcomp::bind_member(l, net, "ipv6-address", 3, v6);
+    let ip = named_type(l, net, "ip-address", 0x71, "ipv4 ipv6", [v4, v6]);
+    let sa4 = named_type(l, net, "ipv4-socket-address", 0x72, "port address", [wcomp::U16, v4]);
+    let sa6 = named_type(l, net, "ipv6-socket-address", 0x72, "port flow-info address scope-id", [wcomp::U16,wcomp::U32,v6,wcomp::U32]);
+    let addr = named_type(l, net, "ip-socket-address", 0x71, "ipv4 ipv6", [sa4, sa6]);
+    return fam, ip, addr;
+}
+
+fn socket_options(l: wcomp::ComponentLinker&, ctx: Preview2&, tcp: i64, udp: i64, t: i64, u: i64) -> wcomp::ComponentError {
+    fn declare(g: i64, name: const u8[:], params: const i64[:], ok: i64, id: u32) {
+        let ty = result_type(l, ok, ctx.net.err);
+        ctx.net.results[id-NET_INSTANCE] = ty;
+        let e = wcomp::linker_func(l, g, name, params, ty, id);
+        if e.kind != wcomp::ComponentErrorKind.None { return e from socket_options; }
+    }
+    let opts = ["keep-alive-enabled","keep-alive-idle-time","keep-alive-interval","keep-alive-count","hop-limit","receive-buffer-size","send-buffer-size"];
+    let types = [wcomp::BOOL,wcomp::U64,wcomp::U64,wcomp::U32,wcomp::U8,wcomp::U64,wcomp::U64];
+    for i in 10 {
+        let j = if i < 7 { i } else { i-3 };
+        let id = if i < 7 { TCP_KEEP+(2*i as u32) } else { UDP_HOP+(2*(i-7) as u32) };
+        let group = if i < 7 { tcp } else { udp };
+        let ty = if i < 7 { t } else { u };
+        let prefix = if i < 7 { "[method]tcp-socket." } else { "[method]udp-socket." };
+        var name: u8[..80] = "";
+        var set: u8[..80] = "";
+        let suffix = if i == 7 { "unicast-hop-limit" } else { opts[j] };
+        format(name, prefix, if ctx.preview3 { "get-" } else { "" }, suffix);
+        format(set, prefix, "set-", suffix);
+        declare(group, name, [ty], types[j], id);
+        declare(group, set, [ty, types[j]], 0, id+1);
+    }
     return wcomp::ComponentError {};
 }

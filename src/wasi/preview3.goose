@@ -10,6 +10,7 @@ import component.channels;
 import wasi.context;
 import wasi.fs_types;
 import wasi.p3_files;
+import wasi.p3_sockets;
 import wasi.net_types;
 import wasi.preview2;
 import wasi.stdio;
@@ -54,6 +55,8 @@ fn add_preview3(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
             pair[..if i == 0 { 0 } else { 1 }], if i == 0 { ctx.cli.stdin } else { ctx.cli.completion }, P3_INPUT+(i as u32));
         if f.kind != wcomp::ComponentErrorKind.None { return f; }
     }
+    let sockets = add_p3_sockets(l, ctx);
+    if sockets.kind != wcomp::ComponentErrorKind.None { return sockets; }
     return add_filesystem(l, ctx);
 }
 
@@ -109,6 +112,11 @@ fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
 
 fn preview3_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    if event.id >= NET_INSTANCE && event.id <= P3_DISCONNECT {
+        let err = p3_socket_call(ctx, s, inst, event, args, result);
+        if epoch_expired(ctx) { return epoch_error(); }
+        return err;
+    }
     if event.id == FS_READ || event.id == FS_WRITE || event.id == FS_APPEND || event.id == FS_LIST {
         if event.channel >= 0 { return drive_file(ctx, inst, event.channel, event.requested, result); }
         return open_stream(ctx, inst, event.id, args, result);

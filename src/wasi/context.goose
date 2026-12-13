@@ -89,7 +89,7 @@ struct NetworkTypes {
     err: i64 = 0,
     addr: i64 = 0,
     ip: i64 = 0,
-    results: i64[52] = [0; 52],
+    results: i64[56] = [0; 56],
 }
 
 struct Resolver {
@@ -113,6 +113,8 @@ struct Socket {
     phase: u32 = 0,
     error: i64 = 0,
     refs: i64 = 1,
+    sending: bool = false,
+    receiving: bool = false,
     generation: u64 = 0,
     bound: u8[28] = [0; 28],
     peer: u8[28] = [0; 28],
@@ -122,6 +124,11 @@ struct Socket {
     flushing: bool = false,
     write_error: i64 = 0,
     settings: u64[7] = [0,7200000000000,75000000000,9,64,65536,65536],
+}
+
+struct QueuedSocket {
+    listener: u64,
+    fd: i64,
 }
 
 struct SocketRef {
@@ -295,6 +302,7 @@ root struct Preview2 {
     allow_loopback: bool = false,
     allow_net: bool = false,
     max_sockets: i64 = 64,
+    accepted: QueuedSocket[>..] = [],
     next_net: u64 = 0,
     sockets: dictionary<u64, Socket> = dictionary<u64, Socket> {},
     send_buffers: u8[>..] = [],

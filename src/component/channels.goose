@@ -122,15 +122,25 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     if ch.ready || ch.consumed { return 0, canon_error("future already written"); }
     if value.ty != channel_element(inst, ch.ty) { return 0, canon_error("future payload type mismatch"); }
     if channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
-    // Retain a scalar variant payload independently of the caller's
-    // transient child arena, which is rewound after canonical lowering.
+    // Keep the selected variant and its optional scalar detail outside
+    // the transient child arena, which is rewound after canonical lowering.
     if value.first >= 0 {
         if discriminants(inst.bindings, value.ty) == 0 || value.first >= inst.children.len {
             return 0, canon_error("unsupported future payload");
         }
         let child = inst.children[value.first];
-        if child.first >= 0 || child.ty == STRING || list_element(inst.bindings, child.ty) != 0 {
-            return 0, canon_error("unsupported nested future payload");
+        if child.ty == STRING || list_element(inst.bindings, child.ty) != 0 {
+            return 0, canon_error("unsupported future payload");
+        }
+        if child.first >= 0 {
+            if discriminants(inst.bindings, child.ty) == 0 || child.first >= inst.children.len {
+                return 0, canon_error("unsupported nested future payload");
+            }
+            let detail = inst.children[child.first];
+            if detail.first >= 0 || detail.ty == STRING || list_element(inst.bindings, detail.ty) != 0 {
+                return 0, canon_error("unsupported nested future payload");
+            }
+            inst.channels[index].detail = detail;
         }
         inst.channels[index].payload = child;
     }
@@ -141,17 +151,28 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     return 0, ComponentError {};
 }
 
+fn future_value(inst: ComponentInstance&, index: i64) -> ComponentVal {
+    let ch = inst.channels[index];
+    var value = ch.value;
+    if value.first >= 0 {
+        var payload = ch.payload;
+        if payload.first >= 0 {
+            payload.first = inst.children.len;
+            inst.children.push(ch.detail);
+        }
+        value.first = inst.children.len;
+        inst.children.push(payload);
+    }
+    return value;
+}
+
 fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, ptr: u64) -> u32, ComponentError {
     let ch = inst.channels[index];
     if ch.consumed { return 0, canon_error("future already read"); }
     if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
     if ch.value.ty != 0 {
         let mark = inst.children.len;
-        var val = ch.value;
-        if val.first >= 0 {
-            val.first = mark;
-            inst.children.push(ch.payload);
-        }
+        let val = future_value(inst, index);
         let next, _, e = store_payload(s, inst, mem, ptr, val);
         inst.children.resize(mark, ComponentVal {});
         if e.kind != ComponentErrorKind.None { return 0, e; }
@@ -207,12 +228,12 @@ fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read
 
 // Host-facing reads of a stream of records. An empty item with a closed
 // writer is EOF. Children of the returned value live in the instance arena.
-fn pull_item<H>(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
+fn pull_item<H>(inst: ComponentInstance&, index: i64, wait: bool = true) -> ComponentVal, ComponentError {
     let ch = inst.channels[index];
     if ch.reader == 0 || ch.host_reads { return ComponentVal {}, canon_error("invalid readable stream"); }
     if ch.writer == 0 { return ComponentVal {}, ComponentError {}; }
     if ch.host == 0 { return ComponentVal {}, canon_error("no host producer"); }
-    let event = ComponentHostCall { channel: index, requested: 1, id: ch.host, .. };
+    let event = ComponentHostCall { channel: index, requested: if wait { 1 } else { 0 }, id: ch.host, .. };
     let args: ComponentVal[0] = [];
     var item = ComponentVal {};
     let e = H(event, args, &item);
@@ -242,11 +263,7 @@ fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..
 fn take_future(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
     let ch = inst.channels[index];
     if !ch.ready || ch.reader == 0 { return ComponentVal {}, canon_error("future is not ready"); }
-    var value = ch.value;
-    if value.first >= 0 {
-        value.first = inst.children.len;
-        inst.children.push(ch.payload);
-    }
+    let value = future_value(inst, index);
     inst.channels[index].ready = false;
     inst.channels[index].consumed = true;
     inst.buffered_items -= 1;

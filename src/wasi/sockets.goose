@@ -30,7 +30,13 @@ fn net_errno(rc: i64) -> u64 {
 }
 
 fn net_fail(ctx: const Preview2&, inst: wcomp::ComponentInstance&, out: wcomp::ComponentVal&, ty: i64, code: u64) -> wcomp::ComponentError {
-    out = wcomp::variant_value(inst, ty, 1, wcomp::ComponentVal { ty: ctx.net.err, bits: code, .. });
+    let index = if ctx.preview3 { socket_error_index(code) } else { code };
+    var reason = wcomp::ComponentVal { ty: ctx.net.err, bits: index, .. };
+    if ctx.preview3 && index == 14 {
+        let detail = wcomp::ComponentVal { ty: field_type(inst, ctx.net.err, 14), .. };
+        reason = wcomp::variant_value(inst, ctx.net.err, index, detail);
+    }
+    out = wcomp::variant_value(inst, ty, 1, reason);
     return wcomp::ComponentError {};
 }
 
@@ -77,6 +83,8 @@ fn release_socket(ctx: Preview2&, kind: u32, key: u64) {
 fn close_sockets(ctx: Preview2&) {
     ctx.sockets.each() { id, sock => let _ = id; close_file(sock.fd); };
     ctx.sockets.clear();
+    for child in ctx.accepted { close_file(child.fd); }
+    ctx.accepted.clear();
     ctx.messages.each() { id, m => let _ = id; if m.exchange.active { close_file(m.exchange.fd); } };
     for idle in ctx.http_idle { close_file(idle.fd); }
     ctx.http_idle.clear();
@@ -191,7 +199,7 @@ fn socket_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     let ty = ctx.net.results[id-NET_INSTANCE];
     if id == NET_INSTANCE { return p2_handle(inst, out, ctx.net.network, ty, 0); }
     if id == TCP_CREATE || id == UDP_CREATE {
-        if ctx.sockets.count >= ctx.max_sockets { return net_fail(ctx, inst, out, ty, 10); }
+        if ctx.sockets.count+ctx.accepted.len >= ctx.max_sockets { return net_fail(ctx, inst, out, ty, 10); }
         var item = wcomp::ComponentVal {};
         let e = new_socket(ctx, inst, Socket { family: args[0].bits, udp: id == UDP_CREATE, .. }, field_type(inst, ty, 0), item);
         if e.kind != wcomp::ComponentErrorKind.None { return e; }
@@ -307,7 +315,7 @@ fn socket_streams(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket&
     let start = inst.children.len;
     if accept {
         if sock.phase != S_LISTENER { return net_fail(ctx, inst, out, ty, 9); }
-        if ctx.sockets.count >= ctx.max_sockets { return net_fail(ctx, inst, out, ty, 10); }
+        if ctx.sockets.count+ctx.accepted.len >= ctx.max_sockets { return net_fail(ctx, inst, out, ty, 10); }
         let fd = native_socket(4, sock.fd, 0, addr);
         if fd < 0 { return net_fail(ctx, inst, out, ty, net_errno(fd)); }
         let child = Socket { fd: fd, family: sock.family, phase: S_CONNECTED, refs: 3, .. };
@@ -543,27 +551,9 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     var value = wcomp::ComponentVal { ty: field_type(inst, ty, 0), .. };
     if id == NET_RESOLVE {
         let name = wcomp::byte_contents(inst, args[1]);
-        if name.len == 0 || name.len > 255 { return net_fail(ctx, inst, out, ty, 3); }
-        var host: u8[..255] = "";
-        for b in name {
-            if b <= 32 || b == '/' || b == 92 { return net_fail(ctx, inst, out, ty, 3); }
-            host.push(if b >= 'A' && b <= 'Z' { b+32 } else { b });
-        }
         var r = Resolver {};
-        if host == "localhost" {
-            r.first[0] = 10;
-            r.first[23] = 1;
-            r.second[0] = 2;
-            r.second[4] = 127;
-            r.second[7] = 1;
-        } else {
-            let brackets = host.len > 1 && host[0] == '[' && host[host.len-1] == ']';
-            let literal = host[(if brackets { 1 } else { 0 })..(if brackets { host.len-1 } else { host.len })];
-            if numeric_ipv4(literal, r.first[4..8]) { r.first[0] = 2; }
-            else if numeric_ipv6(literal, r.first[8..24]) { r.first[0] = 10; }
-            else { r.error = 18; }
-        }
-        if !net_allowed(ctx, r.first) { return net_fail(ctx, inst, out, ty, 1); }
+        let failure = resolve_literal(ctx, name, r);
+        if failure != 0 { return net_fail(ctx, inst, out, ty, failure); }
         ctx.next_net += 1;
         let err = p2_handle(inst, value, ctx.net.resolver, value.ty, ctx.next_net);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
@@ -581,4 +571,35 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
         } else { return wcomp::resource_error("unknown resolver"); }
     }
     return net_ok(inst, out, ty, value);
+}
+
+fn resolve_literal(ctx: const Preview2&, name: const u8[:], r: Resolver&) -> u64 {
+    if name.len == 0 || name.len > 255 { return 3; }
+    var host: u8[..255] = "";
+    for b in name {
+        if b <= 32 || b == '/' || b == 92 { return 3; }
+        host.push(if b >= 'A' && b <= 'Z' { b+32 } else { b });
+    }
+    if host == "localhost" {
+        r.first[0] = 10;
+        r.first[23] = 1;
+        r.second[0] = 2;
+        r.second[4] = 127;
+        r.second[7] = 1;
+    } else {
+        let brackets = host.len > 1 && host[0] == '[' && host[host.len-1] == ']';
+        let literal = host[(if brackets { 1 } else { 0 })..(if brackets { host.len-1 } else { host.len })];
+        if numeric_ipv4(literal, r.first[4..8]) { r.first[0] = 2; }
+        else if numeric_ipv6(literal, r.first[8..24]) { r.first[0] = 10; }
+        else { r.error = 18; }
+    }
+    if !net_allowed(ctx, r.first) { return 1; }
+    return 0;
+}
+
+// Map Preview 2's socket enum to Preview 3's variant, which merges
+// quota errors with out-of-memory and adds connection-broken.
+fn socket_error_index(code: u64) -> u64 {
+    let cases: u64[18] = [14,0,1,2,3,4,5,5,4,5,3,6,7,8,9,11,12,13];
+    return if code < 18 { cases[code] } else if code == 18 { 10 } else { 14 };
 }

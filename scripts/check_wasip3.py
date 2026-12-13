@@ -9,6 +9,8 @@ NO_RUN = (1, b"", b"wtime-run: WASI Preview 3 execution failed: Link: component 
 CASES = {
     "hello": (0, b"hello-from-wasi-p3-cli\n", b""),
     "cli": (42, b"", b""),
+    "semver": (0, b"", b""),
+    "start": NO_RUN,
     "random": NO_RUN,
     "entropy": NO_RUN,
     "clocks": NO_RUN,
@@ -16,6 +18,8 @@ CASES = {
     "files": NO_RUN,
     "readonly": NO_RUN,
     "writers": NO_RUN,
+    "sockets": NO_RUN,
+    "socket-api": NO_RUN,
 }
 
 
@@ -29,7 +33,7 @@ def check(runner: Path, oracle: Path | None = None) -> None:
             actual = p.returncode, p.stdout, p.stderr
             if actual != expected:
                 raise AssertionError(f"{tool} {path.name} expected {expected!r}, got {actual!r}")
-    print(f"{len(CASES)} Preview 3 CLI results matched, including seven libraries without run exports")
+    print(f"{len(CASES)} Preview 3 CLI results matched, including {sum(v == NO_RUN for v in CASES.values())} libraries without run exports")
 
 
 if __name__ == "__main__":

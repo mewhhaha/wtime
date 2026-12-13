@@ -6,6 +6,7 @@ import decode.module;
 import runtime.store;
 import runtime.exec;
 import component.linker;
+import component.sections;
 import component.resource;
 import component.tasks;
 import component.canonical;
@@ -173,6 +174,31 @@ fn timers(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Pr
     check(elapsed < 210000000, "six timers did not overlap");
 }
 
+// The start section calls stdin before instantiate_prepared returns.
+// A prepared plan must defer that call until the Store is attached.
+fn stdin_start(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Preview2&, path: const u8[:]) {
+    var raw: u8[>..] = [];
+    check(read_file(path, raw), "missing start fixture");
+    var component = wcomp::Component {};
+    var snapshot = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: component, host: snapshot, .. };
+    success(wcomp::compile_component(eng, raw, plan));
+    success(wcomp::prelink_component(eng, link, plan));
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    wwasi::wasi_stdin_bytes(s, "start-stdin");
+    var bindings = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
+    var calls: i64 = 0;
+    let err = wcomp::instantiate_prepared(eng, s, plan, inst) { event, params, out =>
+        if event.id == wwasi::P3_INPUT { calls += 1; }
+        wwasi::preview3_call(ctx, s, inst, event, params, out)
+    };
+    success(err);
+    check(calls == 1 && inst.live_handles == 4, "stdin start call did not create its stream and future");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -187,6 +213,7 @@ fn main() {
     let _ = run(eng, linker, ctx, argv[4], 4, 0, first);
     let _ = run(eng, linker, ctx, argv[5], 5, 0, first);
     timers(eng, linker, ctx, argv[6]);
+    stdin_start(eng, linker, ctx, argv[7]);
     let a = run(eng, linker, ctx, argv[2], 2, 0x1111222233334444, first);
     let b = run(eng, linker, ctx, argv[2], 2, 0x9999aaaabbbbcccc, second);
     check(a != b, "random guest isolation");

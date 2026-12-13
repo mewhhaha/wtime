@@ -401,7 +401,7 @@ python3 -B scripts/check_wasip3.py --runner build/wtime-run \
   --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
 
-All nine CLI results matched the Rust status, stdout and stderr. Two execute commands. Seven are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose) and [filesystem](../src/test_preview3_files.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
+All thirteen CLI results matched the Rust status, stdout and stderr. Three execute commands. Ten are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose), [filesystem](../src/test_preview3_files.goose) and [network](../src/test_preview3_network.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
 
 | Fixture | Rust source | Checks |
 | --- | --- | --- |
@@ -412,6 +412,10 @@ All nine CLI results matched the Rust status, stdout and stderr. Two execute com
 | `p3-files` | `wasi_p3.rs` | A writable preopen, rejection of a parent path to an existing file, directory creation, file write, stat, readback, directory stream, cleanup and task return of `hello-wasi-0.3` |
 | `p3-readonly` | `wasi_p3.rs` | A read-only preopen, sync and sync-data, a failed write completion, 150,000 bytes read in chunks, a symlink target and 140 unique directory entries |
 | `p3-writers` | `wasi_p3.rs` | Open writers for stdout, positional writes and append. Completion stays pending through multiple writes. The test checks the final bytes and cleanup |
+| `p3-start` | `real_wasip2.rs` | Prepared instantiation calls stdin once from the start section and creates the stream and completion future |
+| `p3-semver` | `real_wasip2.rs` | A command exporting version 0.3.0 runs with an empty output and status zero |
+| `p3-sockets` | `wasi_p3.rs` | Denied bind, connect and lookup return mask 7. A delayed loopback peer reads `ping-p3` through EOF before replying `pong-p3`. A self-connection delivers an owned socket through the accept stream. |
+| `p3-socket-api` | `wasi_p3.rs` | Bind then connect, duplicate send rejection, FIN, implicit bind, listener and receive stream lifetimes, unread accept cleanup, 4,096 bytes with a 64-item budget, UDP bytes and sender port |
 | `p3-task` | `component_async_03.rs` | A missing task return on a void call and a duplicate return both fail. Each error unwinds its task frame |
 
 [Polling](../src/component/tasks.goose) keeps each invocation's interpreter frames in its Store and resumes after the timer import. Only top-level asynchronous lifts can use this scheduler. Direct calls wait inline. The CLI embedding test supplies buffered stdin. Inherited Preview 3 stdin still needs a direct guest test.
@@ -428,7 +432,13 @@ The [async guest checks](../src/test_component_async.goose) use six additional d
 | `rollback` | Missing host results trap. An invalid Unicode argument restores the preceding owned resource. Dropping the saved handle calls the destructor once. |
 | `wait` | A blocked read commits 9876 before the guest resumes with event code 4. Waiting on an empty set traps. An empty poll zeroes both words and rejects an unaligned pointer. |
 
-The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O, Preview 3 sockets and HTTP, and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
+The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O, Preview 3 HTTP and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
+
+The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 10 are in the Preview 3 fixture set. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 13 of 28 distinct binaries. The remaining candidates include HTTP clients, servers, TLS and HTTP/2. The scanner can also find names in embedded data. Neither count measures assertions passed.
+
+[Preview 3 sockets](../src/wasi/p3_sockets.goose) share address handling, resource accounting and Linux x64 I/O with Preview 2. The default policy denies network operations. The tests grant loopback only. They use the original client component plus a second binary re-exporting the socket API from four Rust tests. The Goose harness combines their cases. It uses two in-process client sockets alongside the three slots in the Rust listener quota test. After dropping the unread stream and listener, all three slots can be allocated again.
+
+Polling accepts on reads and socket creation accounts for queued connections without a separate thread. A waiting socket can still delay other tasks. These checks cover observable results on loopback. Independent progress under pressure, per-port allowlists, external DNS, all socket options and exact system error details remain open.
 
 ## Binding generator
 

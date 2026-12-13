@@ -133,6 +133,46 @@ def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
     print("  [PASS] Preview 2 slow TCP reader, stream quota, UDP reassociation, permits, localhost and denial")
 
 
+def test_preview3_network(tmp: Path, goosew: str, bootstrap: str) -> None:
+    import socket
+    import time
+
+    elf = build_linux_test(tmp, "preview3_network", goosew, bootstrap)
+    root = ROOT / "tests/fixtures/wasi"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        sock.settimeout(0.1)
+        cmd = [elf, "--allow-files", root, "--", root / "p3-sockets.wasm",
+               str(sock.getsockname()[1]), root / "p3-socket-api.wasm"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                for payload in (b"ping-p3", b"hello-fin"):
+                    deadline = time.monotonic() + 15
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        try:
+                            conn, _ = sock.accept()
+                        except TimeoutError:
+                            continue
+                        with conn:
+                            conn.settimeout(5)
+                            # Wait for EOF to prove that the writer sent FIN.
+                            with conn.makefile("rb") as incoming:
+                                assert incoming.read() == payload
+                            time.sleep(0.02)
+                            conn.sendall(b"pong-p3" if payload == b"ping-p3" else bytes(i % 251 for i in range(4096)))
+                        break
+                    else:
+                        raise AssertionError(f"missing TCP connection for {payload!r}")
+                output = proc.communicate(timeout=15)
+                assert proc.returncode == 0 and output == (b"", b""), output
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    print("  [PASS] Preview 3 denial, TCP FIN, accept quota, derived streams, tight buffers and UDP loopback")
+
+
 def test_preview3_files(tmp: Path, goosew: str, bootstrap: str) -> None:
     elf = build_linux_test(tmp, "preview3_files", goosew, bootstrap)
     root = tmp / "preview3-fs"
@@ -1087,6 +1127,7 @@ def main() -> int:
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview3_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)
+            test_preview3_network(tmp, goosew, bootstrap)
             test_preview2_http(tmp, goosew, bootstrap)
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
                           "--encoder", str(build_dir / "wtime-conformance")])
@@ -1099,7 +1140,7 @@ def main() -> int:
              str(fixtures / "random-store.wasm"), str(fixtures / "random-terminal.wasm")])
         print("  [PASS] Preview 2 per-Store random streams, seed pairs, byte cap and terminal overrides")
         p3 = build_test(tmp, "preview3", goosew, bootstrap)
-        guests = ("cli", "random", "entropy", "task", "clocks", "timers")
+        guests = ("cli", "random", "entropy", "task", "clocks", "timers", "start")
         output = run([str(p3), "--allow-files", str(fixtures), "--",
                       *(str(fixtures / f"p3-{name}.wasm") for name in guests)])
         if (output.stdout, output.stderr) != ("ECHO:hello-p3-stdin", "ERR:ok"):

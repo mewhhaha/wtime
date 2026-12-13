@@ -461,10 +461,15 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
             if range.kind != ComponentErrorKind.None { return range; }
             let bytes = inst.bytes.len;
             let children = inst.children.len;
-            let item, fetched = pull_item(inst, index, H);
+            let item, fetched = pull_item(inst, index, n == 0, H);
             var err = fetched;
             if err.kind == ComponentErrorKind.None && item.ty != 0 {
+                let mark = inst.transfers.len;
                 err = store_value(eng, s, inst, a.options, at, item, inst.limits.max_type_depth, H);
+                finish_transfers(inst, mark, err.kind != ComponentErrorKind.None);
+                if err.kind != ComponentErrorKind.None {
+                    discard_result(eng, s, inst, item, inst.limits.max_type_depth, H);
+                }
             }
             inst.bytes.resize(bytes, 0);
             inst.children.resize(children, ComponentVal {});
