@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gzip
 import hashlib
 import json
 import os
@@ -617,6 +618,43 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")
 
 
+def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
+    # Each input is the original captured component, including any nested
+    # guest modules. Identify it by test and bytes so missing cases fail.
+    cases = [
+        ("component_exports_named_interface_and_call_interface", 128, ["add"]),
+        ("component_linker_rejects_missing_or_mismatched_interface_exports", 59, ["missing", "bad", "good"]),
+        ("component_start_section_runs_at_instantiation", 31, ["start"]),
+        ("compose::tests::composer_deduplicates_diamond_host_imports_and_rejects_cycles", 519, ["diamond"]),
+        ("compose::tests::encoder_roundtrip_and_three_stage_chain_composition", 728, ["chain"]),
+        ("decode_validate_all_sections_and_custom", 165, ["inc"]),
+        ("linker::semver_tests::interpreter_linker_and_instance_semver_resolution", 232, ["incompatible"]),
+        ("linker::semver_tests::interpreter_linker_and_instance_semver_resolution", 234, ["semver"]),
+        ("linker::semver_tests::nested_component_instantiate_requires_exact_import_names", 105, ["nonexact"]),
+        ("linker::semver_tests::nested_component_instantiate_requires_exact_import_names", 106, ["exact"]),
+        ("linker::semver_tests::versioned_alias_resolution_matches_kind_aware_import_validation", 112, ["kind"]),
+        ("remediation_is_async_validation_and_linker_matching", 26, ["sync"]),
+        ("resource_lifecycle_own_borrow_trap_on_lent_drop_and_auto_release", 332, ["guest-drop"]),
+        ("resource_lifecycle_own_borrow_trap_on_lent_drop_and_auto_release", 274, ["token"]),
+        ("reentrant_host_destructor_inspects_allocates_and_drops_without_deadlock", 196, ["reentrant"]),
+    ]
+    with gzip.open(ROOT / "tests/fixtures/conformance/component.json.gz") as f:
+        calls = json.load(f)["calls"]
+    binary = tmp / "exec.component.wasm"
+    harness = build_test(tmp, "instance", goosew, bootstrap)
+    count = 0
+    for name, size, scenarios in cases:
+        candidates = {bytes.fromhex(data) for test, _, data, _, verdict in calls
+                      if name == test and len(data) == 2 * size and verdict.startswith("valid ")}
+        if len(candidates) != 1:
+            raise AssertionError(f"Expected exactly one {size}-byte component from {name}")
+        binary.write_bytes(candidates.pop())
+        for scenario in scenarios:
+            run([str(harness), "--allow-files", str(tmp), "--", str(binary), scenario])
+            count += 1
+    print(f"  [PASS] {count} linking, invocation and resource scenarios on {len(cases)} Rust component binaries")
+
+
 def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     wasi = str(build_dir / "wtime-wasi")
     wrun = str(build_dir / "wtime-run")
@@ -838,6 +876,7 @@ def main() -> int:
         incremental = build_test(tmp, "incremental", goosew, bootstrap)
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
+        test_component_execution(tmp, goosew, bootstrap)
         resources = build_test(tmp, "resources", goosew, bootstrap)
         destructor = tmp / "destructor.wasm"
         run([str(build_dir / "wtime-conformance"), "encode",

@@ -41,6 +41,7 @@ struct NamedEntry {
 // Each scope has a separate index space per sort. A shape is a group
 // of named exports, shared by every instance of the same declaration.
 root struct CompState {
+    retain_all: bool = false,
     spaces: IndexSpace[>..] = [],
     slots: i64[>..] = [],
     infos: StaticInfo[>..] = [],
@@ -124,7 +125,7 @@ fn push_index(v: CompState&, sort: u8, info: i64 = 0, count: i64 = 1) {
     var space = v.spaces[pos];
     // Value, component, table and global spaces need only bounds. In
     // particular, start result counts must not force a large allocation.
-    if sort != 2 && sort != 4 && sort != CORE_TABLE && sort != CORE_GLOBAL {
+    if v.retain_all || (sort != 2 && sort != 4 && sort != CORE_TABLE && sort != CORE_GLOBAL) {
         if space.count == space.capacity {
             let first = v.slots.len;
             space.capacity = if space.capacity == 0 { 4 } else { space.capacity*2 };

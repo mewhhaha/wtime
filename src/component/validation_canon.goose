@@ -78,7 +78,7 @@ fn check_options(c: const Component&, v: CompState&, it: CompItem) -> CanonOptio
     }
     if options.callback >= 0 && !options.asynchronous { invalid(v, "callback canonical option requires async canonical option"); }
     if options.post_return >= 0 && options.asynchronous { invalid(v, "post-return canonical option cannot be combined with async canonical option"); }
-    check_memory(v, options.memory);
+    if !v.retain_all { check_memory(v, options.memory); }
     if options.encoding < 0 { options.encoding = 0; }
     return options;
 }

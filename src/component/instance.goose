@@ -1,0 +1,291 @@
+namespace wcomp;
+
+import std;
+import types.error;
+import types.types;
+import runtime.store;
+import runtime.exec;
+import component.binary;
+import component.error;
+import component.linker;
+import component.reader;
+import component.sections;
+import component.scope;
+import component.resource;
+import component.canonical;
+
+fn runtime_valtype(v: const CompState&, raw: i64) -> i64 {
+    if raw < 0 { return raw+128; }
+    return lookup(v, 3, raw);
+}
+
+fn runtime_fields(l: ComponentLinker&, v: const CompState&, c: const Component&, first: i64, end: i64, tag: u8, result: i64 = 0) -> i64 {
+    let start = l.fields.len;
+    for i in first..end {
+        let f = c.fields[i];
+        var name = wtype::Span {};
+        if tag != 0x40 && tag != 0x43 { name = save_name(l, comp_name(c, f.name)); }
+        l.fields.push(TypeField { name: name, ty: runtime_valtype(v, f.value) });
+    }
+    return intern_type(l, RuntimeType { tag: tag, first: start, end: l.fields.len, result: result, .. });
+}
+
+fn runtime_type(inst: ComponentInstance&, v: const CompState&, c: const Component&, id: i64) -> i64 {
+    let it = c.items[id];
+    let l = &inst.bindings;
+    if primitive_opcode(it.tag) { return it.tag as i64; }
+    if it.tag == 0x40 || it.tag == 0x43 {
+        var result: i64 = 0;
+        if it.end-it.results == 1 { result = runtime_valtype(v, c.fields[it.results].value); }
+        else if it.end > it.results { result = runtime_fields(l, v, c, it.results, it.end, 0x72); }
+        return runtime_fields(l, v, c, it.first, it.results, it.tag, result);
+    }
+    if it.tag == 0x41 || it.tag == 0x42 {
+        return intern_type(l, RuntimeType { tag: it.tag, declaration: id, .. });
+    }
+    if it.tag == 0x3f {
+        let ty = fresh_resource_type_id();
+        var dtor = ResourceDestructor {};
+        if it.index >= 0 {
+            dtor = ResourceDestructor { store_id: inst.store_id, kind: DestructorKind.Guest, id: lookup(v, CORE_FUNC, it.index) as u32 };
+        }
+        register_type(inst.resources, ty, "", true, dtor);
+        return intern_type(l, RuntimeType { tag: it.tag, resource: ty, .. });
+    }
+    if it.tag == 0x68 || it.tag == 0x69 {
+        let resource = lookup(v, 3, it.index);
+        if resource < 128 || l.types[resource-128].tag != 0x3f { return -1; }
+        return intern_type(l, RuntimeType { tag: it.tag, resource: l.types[resource-128].resource, .. });
+    }
+    return runtime_fields(l, v, c, it.first, it.end, it.tag);
+}
+
+fn runtime_alias(l: const ComponentLinker&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
+    if it.tag == 2 {
+        if it.index >= v.spaces.len/SPACE_COUNT { return link_error("outer alias exceeds scope depth"); }
+        let index = lookup(v, it.sort, it.aux, it.index);
+        if index < 0 { return link_error("outer alias index out of bounds"); }
+        push_index(v, it.sort, index);
+        return ComponentError {};
+    }
+    let group = lookup(v, if it.tag == 1 { CORE_INSTANCE } else { 5 }, it.index);
+    let name = comp_name(c, it.name);
+    let member = binding_index(l, group, name, it.sort, it.tag == 0);
+    if member < 0 {
+        var msg: u8[>..] = [];
+        format(msg, if it.tag == 1 { "core" } else { "component" }, " instance ", it.index, " has no export '", name, "'");
+        return link_error(msg);
+    }
+    push_index(v, it.sort, l.members[member].index);
+    return ComponentError {};
+}
+
+// Resolve a required interface in its own local index spaces, using the
+// actual exported resource IDs before resolving subsequent function types.
+recursive fn apply_import(inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem,
+    group: i64, versions: bool, depth: i64) -> ComponentError {
+    let name = comp_name(c, it.name);
+    let d = it.desc;
+    let l = &inst.bindings;
+    let member = binding_index(l, group, name, d.sort, versions);
+    if member < 0 {
+        var msg: u8[..256] = "";
+        format(msg, "missing component import '", name[..if name.len > 200 { 200 } else { name.len }], "'");
+        return link_error(msg);
+    }
+    let actual = l.members[member].index;
+    if d.sort == 1 {
+        let expected = lookup(v, 3, d.index);
+        if l.funcs[actual].signature != expected { return link_error("function import type mismatch"); }
+    } else if d.sort == 5 {
+        let expected = lookup(v, 3, d.index);
+        if expected < 128 || l.types[expected-128].tag != 0x42 { return link_error("expected an instance type"); }
+        let decl = l.types[expected-128].declaration;
+        if depth <= 0 { return link_error("instance type nesting depth exceeded"); }
+        begin_scope(v);
+        var i = decl+1;
+        while i < c.items[decl].next {
+            let item = c.items[i];
+            var err = ComponentError {};
+            if item.decl == 0 { push_index(v, CORE_TYPE, i); }
+            else if item.decl == 1 {
+                let ty = runtime_type(inst, v, c, i);
+                if ty < 0 { return link_error("expected a resource type"); }
+                push_index(v, 3, ty);
+            } else if item.decl == 2 { err = runtime_alias(l, v, c, item); }
+            else { err = apply_import(inst, v, c, item, actual, true, depth-1); }
+            if err.kind != ComponentErrorKind.None { return err; }
+            i = item.next;
+        }
+        end_scope(v);
+    } else if d.sort == 3 {
+        if d.flags == 1 {
+            if actual < 128 || l.types[actual-128].tag != 0x3f { return link_error("expected a resource type"); }
+        } else if lookup(v, 3, d.index) != actual { return link_error("type import mismatch"); }
+    }
+    push_index(v, d.sort, actual);
+    return ComponentError {};
+}
+
+fn core_sort(kind: wtype::ExternalKind) -> u8 {
+    if kind == wtype::ExternalKind.Table { return CORE_TABLE; }
+    if kind == wtype::ExternalKind.Memory { return CORE_MEMORY; }
+    if kind == wtype::ExternalKind.Global { return CORE_GLOBAL; }
+    if kind == wtype::ExternalKind.Tag { return 0x84; }
+    return CORE_FUNC;
+}
+
+fn core_external(member: Binding) -> wrt::ExternVal {
+    var val = wrt::ExternVal { addr: member.index as u32, .. };
+    if member.sort == CORE_TABLE { val.kind = wtype::ExternalKind.Table; }
+    if member.sort == CORE_MEMORY { val.kind = wtype::ExternalKind.Memory; }
+    if member.sort == CORE_GLOBAL { val.kind = wtype::ExternalKind.Global; }
+    if member.sort == 0x84 { val.kind = wtype::ExternalKind.Tag; }
+    return val;
+}
+
+fn instantiate_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
+    let l = &inst.bindings;
+    let previous = s.scope;
+    let entries = s.links.len;
+    let bytes = s.link_bytes.len;
+    // Component arguments are the only visible namespaces. Isolate other
+    // Store users even if they registered the same module and field names.
+    s.scope = -1;
+    for entry in s.links { if entry.scope <= s.scope { s.scope = entry.scope-1; } }
+    for i in it.first..it.end {
+        let field = c.fields[i];
+        let group = lookup(v, CORE_INSTANCE, field.value);
+        for j in l.members.len {
+            let b = l.members[j];
+            if b.group == group { wrt::store_define_link(s, comp_name(c, field.name), member_name(l, j), core_external(b)); }
+        }
+    }
+    let module_id = lookup(v, CORE_MODULE, it.index);
+    let id, err = wrt::instantiate_module_with_host(eng, s, module_id) { kind, addr =>
+        dispatch_component(eng, s, inst, kind, addr, H)
+    };
+    s.scope = previous;
+    s.links.resize(entries, wrt::LinkEntry {});
+    s.link_bytes.resize(bytes, 0);
+    if !wtype::err_is_ok(err) {
+        if inst.error.kind != ComponentErrorKind.None { return inst.error; }
+        return runtime_error(err);
+    }
+    let group = new_bag(l);
+    let module_instance = s.instances[id];
+    for j in module_instance.exports_start..module_instance.exports_start+module_instance.exports_len {
+        let exp = s.inst_exports[j];
+        bind_member(l, group, s.name_bytes[exp.name_start..exp.name_start+exp.name_len], core_sort(exp.val.kind), exp.val.addr as i64);
+    }
+    push_index(v, CORE_INSTANCE, group);
+    return ComponentError {};
+}
+
+fn inline_bag(l: ComponentLinker&, v: const CompState&, c: const Component&, it: CompItem) -> i64 {
+    let group = new_bag(l);
+    for j in it.first..it.end {
+        let field = c.fields[j];
+        bind_member(l, group, comp_name(c, field.name), field.sort, lookup(v, field.sort, field.value));
+    }
+    return group;
+}
+
+fn start_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
+    var args: ComponentVal[>..] = [];
+    for j in it.first..it.end {
+        let idx = lookup(v, 2, c.fields[j].value);
+        if idx < 0 { return link_error("start arg value out of bounds"); }
+        args.push(inst.bindings.values[idx]);
+    }
+    var result = ComponentVal {};
+    let e = invoke_component(eng, s, inst, lookup(v, 1, it.index), args, result, H);
+    if e.kind != ComponentErrorKind.None { return e; }
+    if it.aux > 0 {
+        if result.ty == 0 { return link_error("start function expected result value but got none"); }
+        if it.aux != 1 { return link_error("start result count mismatch"); }
+        push_index(v, 2, inst.bindings.values.len);
+        inst.bindings.values.push(result);
+    }
+    return ComponentError {};
+}
+
+recursive fn eval_sections<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&,
+    c: const Component&, first: i64, end: i64, imports: i64, exports: i64, limits: const ComponentLimits&) -> ComponentError {
+    if v.spaces.len/SPACE_COUNT > limits.max_nesting_depth { return link_error("component nesting depth exceeded"); }
+    begin_scope(v);
+    let l = &inst.bindings;
+    var i = first;
+    while i < end {
+        let sec = c.sections[i];
+        if sec.id == 1 {
+            let module_id, e = wrt::engine_compile_module(eng, c.bytes[sec.span.start..sec.span.end]);
+            if !wtype::err_is_ok(e) { return runtime_error(e); }
+            push_index(v, CORE_MODULE, module_id);
+        } else if sec.id == 4 { push_index(v, 4, i); }
+        else {
+            var j = sec.first;
+            while j < sec.end {
+                let it = c.items[j];
+                var err = ComponentError {};
+                if sec.id == 2 && it.tag == 0 {
+                    err = instantiate_core(eng, s, inst, v, c, it, H);
+                } else if sec.id == 2 || sec.id == 5 {
+                    var group = inline_bag(l, v, c, it);
+                    if it.tag == 0 {
+                        let child = lookup(v, 4, it.index);
+                        let args = group;
+                        group = new_bag(l);
+                        err = eval_sections(eng, s, inst, v, c, child+1, c.sections[child].next, args, group, limits, H);
+                    }
+                    push_index(v, if sec.id == 2 { CORE_INSTANCE } else { 5 }, group);
+                } else if sec.id == 3 { push_index(v, CORE_TYPE, j); }
+                else if sec.id == 6 { err = runtime_alias(l, v, c, it); }
+                else if sec.id == 7 {
+                    let ty = runtime_type(inst, v, c, j);
+                    if ty < 0 { return link_error("expected a resource type"); }
+                    push_index(v, 3, ty);
+                } else if sec.id == 8 { err = canonical_decl(eng, s, inst, v, c, it); }
+                else if sec.id == 9 { err = start_component(eng, s, inst, v, c, it, H); }
+                else if sec.id == 10 { err = apply_import(inst, v, c, it, imports, imports == 0, limits.max_type_depth); }
+                else if sec.id == 11 {
+                    let idx = lookup(v, it.sort, it.index);
+                    if idx < 0 { return link_error("invalid export index"); }
+                    bind_member(l, exports, comp_name(c, it.name), it.sort, idx);
+                    push_index(v, it.sort, idx);
+                }
+                if err.kind != ComponentErrorKind.None { return err; }
+                j = it.next;
+            }
+        }
+        i = sec.next;
+    }
+    end_scope(v);
+    return ComponentError {};
+}
+
+fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, bytes: const u8[:],
+    inst: ComponentInstance&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
+    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
+    var c = Component {};
+    let decoded = decode_and_validate(bytes, c, limits);
+    if !wtype::err_is_ok(decoded) {
+        var e = runtime_error(decoded);
+        if decoded.kind == wtype::ErrorKind.Decode { e.kind = ComponentErrorKind.Decode; }
+        else if decoded.kind == wtype::ErrorKind.Validation { e.kind = ComponentErrorKind.Validation; }
+        else if decoded.kind == wtype::ErrorKind.ResourceLimit { e.kind = ComponentErrorKind.LimitExceeded; }
+        return e;
+    }
+    inst.store_id = s.store_id;
+    inst.resources.max_handles = limits.max_resource_handles;
+    copy_linker(src, inst.bindings);
+    for r in src.resources {
+        register_type(inst.resources, r.id, src.names[r.name.start..r.name.end], false, r.destructor);
+    }
+    let exports = new_bag(inst.bindings);
+    var v = CompState { retain_all: true, .. };
+    let err = eval_sections(eng, s, inst, v, c, 0, c.sections.len, 0, exports, limits, H);
+    if err.kind == ComponentErrorKind.None { inst.exports = exports; }
+    return err;
+}
