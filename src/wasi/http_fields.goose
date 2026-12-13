@@ -14,6 +14,10 @@ fn http_bytes(ctx: const Preview2&, buf: HttpBuf) -> const u8[:] {
     return ctx.http_pool[buf.start..buf.start+buf.len];
 }
 
+fn free_http_block(ctx: Preview2&, buf: HttpBuf) {
+    if buf.cap > 0 { ctx.http_free.push(FreeHttpBlock { start: buf.start, cap: buf.cap }); }
+}
+
 // The adapter's byte arena is transient. Keep message bytes in reusable
 // power-of-two blocks, owned by the Preview2 context across guest calls.
 fn http_put(ctx: Preview2&, buf: HttpBuf&, data: const u8[:], append: bool = false) {
@@ -27,7 +31,7 @@ fn http_put(ctx: Preview2&, buf: HttpBuf&, data: const u8[:], append: bool = fal
             if ctx.http_free[i].cap == cap {
                 start = ctx.http_free[i].start;
                 ctx.http_free[i] = ctx.http_free[ctx.http_free.len-1];
-                ctx.http_free.resize(ctx.http_free.len-1, HttpBuf {});
+                ctx.http_free.resize(ctx.http_free.len-1, FreeHttpBlock {});
                 break;
             }
         }
@@ -39,7 +43,7 @@ fn http_put(ctx: Preview2&, buf: HttpBuf&, data: const u8[:], append: bool = fal
         }
         if buf.cap > 0 {
             ctx.http_pool[start..start+buf.len].move_from(http_bytes(ctx,buf));
-            ctx.http_free.push(buf);
+            free_http_block(ctx, buf);
         }
         buf.cap = cap;
         buf.start = start;
@@ -56,7 +60,7 @@ fn new_message(ctx: Preview2&, msg: HttpMessage) -> u64 {
 
 fn recycle_message(ctx: Preview2&, m: const HttpMessage&) {
     for b in [m.headers,m.trailers,m.body,m.path,m.method,m.scheme,m.authority,m.error_text,m.exchange.line,m.exchange.wire] {
-        if b.cap > 0 { ctx.http_free.push(b); }
+        free_http_block(ctx, b);
     }
 }
 

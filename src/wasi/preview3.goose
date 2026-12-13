@@ -9,6 +9,7 @@ import component.error;
 import component.channels;
 import wasi.context;
 import wasi.fs_types;
+import wasi.p3_files;
 import wasi.net_types;
 import wasi.preview2;
 import wasi.stdio;
@@ -53,7 +54,7 @@ fn add_preview3(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
             pair[..if i == 0 { 0 } else { 1 }], if i == 0 { ctx.cli.stdin } else { ctx.cli.completion }, P3_INPUT+(i as u32));
         if f.kind != wcomp::ComponentErrorKind.None { return f; }
     }
-    return wcomp::ComponentError {};
+    return add_filesystem(l, ctx);
 }
 
 fn finish_stdio(ctx: Preview2&, inst: wcomp::ComponentInstance&, index: i64) -> wcomp::ComponentError {
@@ -108,6 +109,10 @@ fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
 
 fn preview3_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    if event.id == FS_READ || event.id == FS_WRITE || event.id == FS_APPEND || event.id == FS_LIST {
+        if event.channel >= 0 { return drive_file(ctx, inst, event.channel, event.requested, result); }
+        return open_stream(ctx, inst, event.id, args, result);
+    }
     if event.id == P3_SYSTEM_NOW {
         let ns = wasi_peek_time(s, 0);
         result = wcomp::ComponentVal { ty: ctx.datetime, length: 2, first: inst.children.len, .. };
@@ -128,35 +133,9 @@ fn preview3_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
     }
     if event.channel >= 0 { return drive_stdio(ctx, s, inst, event.channel, event.requested); }
     let input = event.id == P3_INPUT;
-    var index: i64 = -1;
-    if input {
-        let i, e = wcomp::new_channel(inst, ctx.cli.stream);
-        if e.kind != wcomp::ComponentErrorKind.None { return e; }
-        index = i;
-    } else {
-        index = wcomp::find_channel(inst, ctx.cli.stream, args[0].bits as! u32, true);
-        if index < 0 { return wcomp::canon_error("invalid output stream"); }
-    }
-    let future, e = wcomp::new_channel(inst, ctx.cli.completion);
-    if e.kind != wcomp::ComponentErrorKind.None {
-        if input {
-            wcomp::close_endpoint(inst, index, true);
-            wcomp::close_endpoint(inst, index, false);
-        }
-        return e;
-    }
-    let value = wcomp::ComponentVal { ty: ctx.cli.completion, bits: inst.channels[future].reader as u64, .. };
-    inst.channels[future].host = event.id;
-    inst.channels[index].host = event.id;
-    inst.channels[index].host_reads = !input;
-    inst.channels[index].completion = future;
-    if input {
-        result = wcomp::ComponentVal { ty: ctx.cli.stdin, length: 2, first: inst.children.len, .. };
-        inst.children.push(wcomp::ComponentVal { ty: ctx.cli.stream, bits: inst.channels[index].reader as u64, .. });
-        inst.children.push(value);
-        return wcomp::ComponentError {};
-    }
-    result = value;
+    let handle: u32 = if input { 0 } else { args[0].bits as! u32 };
+    let index, e = connect_stream(inst, ctx.cli.stream, ctx.cli.completion, ctx.cli.stdin, event.id, input, handle, result);
+    if e.kind != wcomp::ComponentErrorKind.None || input { return e; }
     return drive_stdio(ctx, s, inst, index, 0);
 }
 

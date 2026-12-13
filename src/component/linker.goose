@@ -143,8 +143,10 @@ struct Channel {
     ready: bool = false,
     consumed: bool = false,
     value: ComponentVal = ComponentVal {},
+    payload: ComponentVal = ComponentVal {},
     host: u32 = 0,
     host_reads: bool = false,
+    host_key: u64 = 0,
     completion: i64 = -1,
 }
 

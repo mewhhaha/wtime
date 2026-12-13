@@ -13,6 +13,9 @@ CASES = {
     "entropy": NO_RUN,
     "clocks": NO_RUN,
     "timers": NO_RUN,
+    "files": NO_RUN,
+    "readonly": NO_RUN,
+    "writers": NO_RUN,
 }
 
 
@@ -26,7 +29,7 @@ def check(runner: Path, oracle: Path | None = None) -> None:
             actual = p.returncode, p.stdout, p.stderr
             if actual != expected:
                 raise AssertionError(f"{tool} {path.name} expected {expected!r}, got {actual!r}")
-    print(f"{len(CASES)} Preview 3 CLI results matched, including four libraries without run exports")
+    print(f"{len(CASES)} Preview 3 CLI results matched, including seven libraries without run exports")
 
 
 if __name__ == "__main__":

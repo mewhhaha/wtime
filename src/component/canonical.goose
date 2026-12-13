@@ -445,14 +445,37 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     let index = find_channel(inst, a.target, handle, read, a.scope);
     if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
     if action >= 5 {
+        if op < 21 { return close_stream(inst, index, read, H); }
         close_endpoint(inst, index, read);
-        if op < 21 && inst.channels[index].host != 0 && inst.channels[index].host_reads != read {
-            return pump_stream(inst, index, 0, H);
-        }
         return ComponentError {};
     }
     if action > 2 { return canon_error("no pending operation to cancel"); }
     if read && inst.channels[index].read.memory >= 0 { return canon_error("read already pending"); }
+    if op == 15 && stream_width(inst, index) == 0 && (inst.channels[index].host != 0 || inst.channels[index].writer == 0) {
+        let elem = channel_element(inst, a.target);
+        let layout = abi_layout(inst.bindings, elem);
+        var n: i64 = 0;
+        while n < count && n < 1024 && inst.channels[index].writer != 0 {
+            let at = ptr+((layout.size*n) as u64);
+            let range = check_range(s, a.options.memory, at, layout.size as u64, layout.alignment);
+            if range.kind != ComponentErrorKind.None { return range; }
+            let bytes = inst.bytes.len;
+            let children = inst.children.len;
+            let item, fetched = pull_item(inst, index, H);
+            var err = fetched;
+            if err.kind == ComponentErrorKind.None && item.ty != 0 {
+                err = store_value(eng, s, inst, a.options, at, item, inst.limits.max_type_depth, H);
+            }
+            inst.bytes.resize(bytes, 0);
+            inst.children.resize(children, ComponentVal {});
+            if err.kind != ComponentErrorKind.None { return err; }
+            if item.ty == 0 { break; }
+            n += 1;
+        }
+        let status = if n == 0 && inst.channels[index].writer == 0 { CHANNEL_DROPPED } else { (n as u32)<<4 };
+        s.stack.push(wtype::val_u32(status));
+        return ComponentError {};
+    }
     if op < 21 {
         let status, e = transfer_stream(s, inst, index, read, a.options.memory, ptr, count, H);
         if e.kind != ComponentErrorKind.None { return e; }

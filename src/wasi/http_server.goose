@@ -146,8 +146,8 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
         }
     }
     recycle_message(arena,peer.request);
-    if peer.pending.cap > 0 { arena.http_free.push(peer.pending); }
-    if peer.output.cap > 0 { arena.http_free.push(peer.output); }
+    free_http_block(arena, peer.pending);
+    free_http_block(arena, peer.output);
     peer = HttpPeer {};
 }
 

@@ -147,6 +147,13 @@ struct HttpTypes {
     pair: i64 = 0,
 }
 
+// Free blocks contain no live data. Keep their descriptors distinct
+// from active message buffers when shrinking the free list.
+struct FreeHttpBlock {
+    start: i64 = 0,
+    cap: i64 = 0,
+}
+
 struct HttpBuf {
     start: i64 = 0,
     len: i64 = 0,
@@ -281,7 +288,7 @@ root struct Preview2 {
     http_grants: HttpGrant[>..] = [],
     next_http: u64 = 0,
     http_pool: u8[>..] = [],
-    http_free: HttpBuf[>..] = [],
+    http_free: FreeHttpBlock[>..] = [],
     messages: dictionary<u64, HttpMessage> = dictionary<u64, HttpMessage> {},
     http_inputs: dictionary<u64, u64> = dictionary<u64, u64> {},
     // Network access is denied unless the embedder explicitly opts in.
@@ -305,6 +312,13 @@ root struct Preview2 {
     file_inputs: dictionary<u64, FileStream> = dictionary<u64, FileStream> {},
     descriptor: u32 = 0,
     dir_stream: u32 = 0,
+    fs_future: i64 = 0,
+    fs_unit: i64 = 0,
+    fs_entries: i64 = 0,
+    fs_next: i64 = 0,
+    fs_read: i64 = 0,
+    fs_list: i64 = 0,
+    fs_streams: dictionary<u64, FileStream> = dictionary<u64, FileStream> {},
     fs_results: i64[28] = [0; 28],
     fs_error_option: i64 = 0,
     input: u32 = 0,

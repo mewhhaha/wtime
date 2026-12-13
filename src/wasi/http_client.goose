@@ -213,8 +213,8 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
             idle_put(ctx,m.exchange.fd,http_bytes(ctx,req.authority));
         } else { close_file(m.exchange.fd); }
         ctx.inflight_http -= 1;
-        if m.exchange.line.cap != 0 { ctx.http_free.push(m.exchange.line); }
-        if m.exchange.wire.cap != 0 { ctx.http_free.push(m.exchange.wire); }
+        free_http_block(ctx, m.exchange.line);
+        free_http_block(ctx, m.exchange.wire);
         m.exchange = HttpExchange {};
     }
     unref_message(ctx,request);

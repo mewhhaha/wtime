@@ -133,6 +133,32 @@ def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
     print("  [PASS] Preview 2 slow TCP reader, stream quota, UDP reassociation, permits, localhost and denial")
 
 
+def test_preview3_files(tmp: Path, goosew: str, bootstrap: str) -> None:
+    elf = build_linux_test(tmp, "preview3_files", goosew, bootstrap)
+    root = tmp / "preview3-fs"
+    work = root / "work"
+    many = root / "ro/many"
+    work.mkdir(parents=True)
+    many.mkdir(parents=True)
+    (root / "rw").mkdir()
+    for name in ("p3-files.wasm", "p3-readonly.wasm", "p3-writers.wasm"):
+        shutil.copyfile(ROOT / "tests/fixtures/wasi" / name, root / name)
+    # The guest's ../outside.txt must fail even when the file exists.
+    outside = root / "outside.txt"
+    outside.write_bytes(b"untouched")
+    (many.parent / "hello.txt").write_bytes(b"read-only-content")
+    (many.parent / "link.txt").symlink_to("hello.txt")
+    (many.parent / "big.bin").write_bytes(bytes(i % 251 for i in range(150_000)))
+    for i in range(140):
+        (many / f"f_{i:03}.txt").write_bytes(b"x")
+    output = run([str(elf), "--allow-files", str(root), "--", str(root)])
+    assert output.stdout == "chunk-1-chunk-2" and not output.stderr
+    assert (root / "rw/streamed.txt").read_bytes() == b"hello-async-appended!"
+    assert not list(work.iterdir()) and outside.read_bytes() == b"untouched"
+    assert (many.parent / "hello.txt").read_bytes() == b"read-only-content"
+    print("  [PASS] Preview 3 file streams, directory confinement, read-only access and 140 entries")
+
+
 def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     import resource
 
@@ -1059,6 +1085,7 @@ def main() -> int:
         print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
         if sys.platform == "linux" and os.uname().machine == "x86_64":
             test_preview2_files(tmp, goosew, bootstrap)
+            test_preview3_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)
             test_preview2_http(tmp, goosew, bootstrap)
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),

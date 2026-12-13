@@ -122,6 +122,18 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     if ch.ready || ch.consumed { return 0, canon_error("future already written"); }
     if value.ty != channel_element(inst, ch.ty) { return 0, canon_error("future payload type mismatch"); }
     if channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
+    // Retain a scalar variant payload independently of the caller's
+    // transient child arena, which is rewound after canonical lowering.
+    if value.first >= 0 {
+        if discriminants(inst.bindings, value.ty) == 0 || value.first >= inst.children.len {
+            return 0, canon_error("unsupported future payload");
+        }
+        let child = inst.children[value.first];
+        if child.first >= 0 || child.ty == STRING || list_element(inst.bindings, child.ty) != 0 {
+            return 0, canon_error("unsupported nested future payload");
+        }
+        inst.channels[index].payload = child;
+    }
     inst.channels[index].value = value;
     inst.channels[index].ready = true;
     notify_reader(inst, index);
@@ -134,7 +146,14 @@ fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, p
     if ch.consumed { return 0, canon_error("future already read"); }
     if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
     if ch.value.ty != 0 {
-        let next, _, e = store_payload(s, inst, mem, ptr, ch.value);
+        let mark = inst.children.len;
+        var val = ch.value;
+        if val.first >= 0 {
+            val.first = mark;
+            inst.children.push(ch.payload);
+        }
+        let next, _, e = store_payload(s, inst, mem, ptr, val);
+        inst.children.resize(mark, ComponentVal {});
         if e.kind != ComponentErrorKind.None { return 0, e; }
         if next.ty != 0 { return 0, canon_error("unsupported future payload"); }
     }
@@ -184,4 +203,81 @@ fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read
         }
     }
     return (n as u32) << 4, ComponentError {};
+}
+
+// Host-facing reads of a stream of records. An empty item with a closed
+// writer is EOF. Children of the returned value live in the instance arena.
+fn pull_item<H>(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
+    let ch = inst.channels[index];
+    if ch.reader == 0 || ch.host_reads { return ComponentVal {}, canon_error("invalid readable stream"); }
+    if ch.writer == 0 { return ComponentVal {}, ComponentError {}; }
+    if ch.host == 0 { return ComponentVal {}, canon_error("no host producer"); }
+    let event = ComponentHostCall { channel: index, requested: 1, id: ch.host, .. };
+    let args: ComponentVal[0] = [];
+    var item = ComponentVal {};
+    let e = H(event, args, &item);
+    if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+    if item.ty != 0 && item.ty != channel_element(inst, ch.ty) { return ComponentVal {}, canon_error("stream element type mismatch"); }
+    return item, ComponentError {};
+}
+
+fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..]&) -> u32, ComponentError {
+    let ch = inst.channels[index];
+    if ch.reader == 0 || ch.host_reads || count < 0 || stream_width(inst, index) != 1 {
+        return 0, canon_error("invalid byte stream read");
+    }
+    if count == 0 { return 0, ComponentError {}; }
+    if ch.length == 0 && ch.host != 0 && ch.writer != 0 {
+        let e = pump_stream(inst, index, count, H);
+        if e.kind != ComponentErrorKind.None { return 0, e; }
+    }
+    let current = inst.channels[index];
+    if current.length == 0 { return if current.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
+    let n = if current.length > count { count } else { current.length };
+    bytes.append(inst.channel_bytes[current.first..current.first+n]);
+    consume_bytes(inst, index, n);
+    return (n as u32)<<4, ComponentError {};
+}
+
+fn take_future(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
+    let ch = inst.channels[index];
+    if !ch.ready || ch.reader == 0 { return ComponentVal {}, canon_error("future is not ready"); }
+    var value = ch.value;
+    if value.first >= 0 {
+        value.first = inst.children.len;
+        inst.children.push(ch.payload);
+    }
+    inst.channels[index].ready = false;
+    inst.channels[index].consumed = true;
+    inst.buffered_items -= 1;
+    return value, ComponentError {};
+}
+
+fn push_bytes<H>(inst: ComponentInstance&, index: i64, data: const u8[:]) -> u32, ComponentError {
+    let ch = inst.channels[index];
+    if ch.writer == 0 || (ch.host != 0 && !ch.host_reads) || stream_width(inst, index) != 1 {
+        return 0, canon_error("invalid byte stream write");
+    }
+    if ch.reader == 0 { return CHANNEL_DROPPED, ComponentError {}; }
+    if data.len == 0 { return 0, ComponentError {}; }
+    let room = channel_capacity(inst);
+    if room <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
+    let n = if data.len < room { data.len } else { room };
+    let start = reserve_bytes(inst, index, n);
+    for i in n { inst.channel_bytes[start+i] = data[i]; }
+    if ch.host != 0 {
+        let e = pump_stream(inst, index, n, H);
+        if e.kind != ComponentErrorKind.None { return 0, e; }
+    }
+    return (n as u32)<<4, ComponentError {};
+}
+
+fn close_stream<H>(inst: ComponentInstance&, index: i64, read: bool) -> ComponentError {
+    let ch = inst.channels[index];
+    if (if read { ch.reader } else { ch.writer }) == 0 || (ch.host != 0 && ch.host_reads == read) {
+        return canon_error("invalid stream endpoint");
+    }
+    close_endpoint(inst, index, read);
+    if ch.host != 0 { return pump_stream(inst, index, 0, H); }
+    return ComponentError {};
 }

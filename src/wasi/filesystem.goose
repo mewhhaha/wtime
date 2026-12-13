@@ -53,6 +53,12 @@ fn release_file(ctx: Preview2&, kind: u32, key: u64) {
 
 // Clean up also on proc_exit, instantiation errors and guest traps.
 fn close_files(ctx: Preview2&) {
+    ctx.fs_streams.each() { key, stream =>
+        let _ = key;
+        // A directory cursor shares the stream descriptor.
+        if !ctx.directories.contains(stream.fd as u64) { close_file(stream.fd); }
+    };
+    ctx.fs_streams.clear();
     ctx.descriptors.each() { fd, rights => let _ = rights; close_file(fd as i64); };
     ctx.directories.each() { fd, stream => let _ = stream; close_file(fd as i64); };
     ctx.file_inputs.each() { key, input => let _ = key; close_file(input.fd); };
@@ -85,7 +91,13 @@ fn field_type(inst: const wcomp::ComponentInstance&, ty: i64, pos: i64) -> i64 {
 fn file_result(inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&, ty: i64,
     rc: i64, value: wcomp::ComponentVal) -> wcomp::ComponentError {
     if rc < 0 {
-        let err = wcomp::ComponentVal { ty: field_type(inst, ty, 1), bits: file_error(rc), .. };
+        let error_ty = field_type(inst, ty, 1);
+        var code = file_error(rc);
+        if inst.bindings.types[error_ty-128].tag == 0x71 {
+            // Preview 3 removes would-block. I/O on files completes synchronously.
+            if code == 1 { code = 12; } else if code > 1 { code -= 1; }
+        }
+        let err = wcomp::ComponentVal { ty: error_ty, bits: code, .. };
         result = wcomp::variant_value(inst, ty, 1, err);
     } else if value.ty == 0 { result.ty = ty; }
     else { result = wcomp::variant_value(inst, ty, 0, value); }
@@ -137,6 +149,17 @@ fn directories(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::C
     return wcomp::ComponentError {};
 }
 
+fn descriptor_kind(inst: wcomp::ComponentInstance&, ty: i64, kind: u64) -> wcomp::ComponentVal {
+    if inst.bindings.types[ty-128].tag == 0x71 {
+        if kind == 0 {
+            let unknown = wcomp::ComponentVal { ty: field_type(inst, ty, 7), .. };
+            return wcomp::variant_value(inst, ty, 7, unknown);
+        }
+        return wcomp::ComponentVal { ty: ty, bits: kind-1, .. };
+    }
+    return wcomp::ComponentVal { ty: ty, bits: kind, .. };
+}
+
 fn read_directory(inst: wcomp::ComponentInstance&, cursor: DirectoryCursor&, fd: i64, out: wcomp::ComponentVal&) -> i64 {
     loop {
         if cursor.pos == cursor.end {
@@ -159,8 +182,10 @@ fn read_directory(inst: wcomp::ComponentInstance&, cursor: DirectoryCursor&, fd:
         let ty = field_type(inst, out.ty, 0);
         let entry = wcomp::ComponentVal { ty: ty, length: 2, first: inst.children.len, .. };
         let kind = field_type(inst, ty, 0);
-        inst.children.push(wcomp::ComponentVal { ty: kind, bits: file_kind(cursor.data[pos+18] as u64), .. });
+        inst.children.push(wcomp::ComponentVal {});
         p2_string(inst, name);
+        let item = descriptor_kind(inst, kind, file_kind(cursor.data[pos+18] as u64));
+        inst.children[entry.first] = item;
         out = wcomp::variant_value(inst, out.ty, 1, entry);
         return 0;
     }
@@ -176,7 +201,7 @@ fn file_stat(inst: wcomp::ComponentInstance&, fd: i64, id: u32, out: wcomp::Comp
         stat[i] = n;
     }
     let kind = file_kind(stat[3] >> 12);
-    if id == FS_TYPE { out.bits = kind; return 0; }
+    if id == FS_TYPE { out = descriptor_kind(inst, out.ty, kind); return 0; }
     out.first = inst.children.len;
     if id == FS_HASH || id == FS_HASH_AT {
         out.length = 2;
@@ -185,14 +210,16 @@ fn file_stat(inst: wcomp::ComponentInstance&, fd: i64, id: u32, out: wcomp::Comp
     }
     out.length = 6;
     let kind_ty = field_type(inst, out.ty, 0);
-    inst.children.push(wcomp::ComponentVal { ty: kind_ty, bits: kind, .. });
+    inst.children.push(wcomp::ComponentVal {});
     for i in [2, 6] { inst.children.push(wcomp::ComponentVal { ty: wcomp::U64, bits: stat[i], .. }); }
     inst.children.resize(out.first+6, wcomp::ComponentVal {});
+    let type_value = descriptor_kind(inst, kind_ty, kind);
+    inst.children[out.first] = type_value;
     let option = field_type(inst, out.ty, 3);
     let ty = field_type(inst, option, 0);
     for i in 3 {
         let date = wcomp::ComponentVal { ty: ty, length: 2, first: inst.children.len, .. };
-        inst.children.push(wcomp::ComponentVal { ty: wcomp::U64, bits: stat[9+i*2], .. });
+        inst.children.push(wcomp::ComponentVal { ty: field_type(inst, ty, 0), bits: stat[9+i*2], .. });
         inst.children.push(wcomp::ComponentVal { ty: wcomp::U32, bits: stat[10+i*2], .. });
         let value = wcomp::variant_value(inst, option, 1, date);
         inst.children[out.first+3+i] = value;
@@ -396,7 +423,7 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
             close_file(tmp);
         }
     } else if id == FS_SYNC || id == FS_SYNC_DATA {
-        rc = if (rights & 2) == 0 { -1 } else { native_ctl(fd, if id == FS_SYNC { 3 } else { 4 }, 0) };
+        rc = if (rights & 2) == 0 && !ctx.preview3 { -1 } else { native_ctl(fd, if id == FS_SYNC { 3 } else { 4 }, 0) };
     } else if id == FS_SIZE || id == FS_TIMES {
         let need: u64 = if access.directory && id == FS_TIMES { 32 } else { 2 };
         if (rights & need) == 0 { rc = -1; }
