@@ -16,6 +16,7 @@ import wasi.sockets;
 import wasi.http_types;
 import wasi.http_fields;
 import wasi.http_wire;
+import wasi.http_upload;
 
 fn allow_http_host(ctx: Preview2&, host: const u8[:], port: i64 = 0) -> bool {
     if host.len == 0 || host.len > 512 || port < 0 || port > 65535 { return false; }
@@ -192,6 +193,7 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
     var request: u64 = 0;
     let m = ctx.messages.get(key);
     if m {
+        if m.exchange.streaming { return http_upload(ctx,m,false); }
         if !m.exchange.active { return true; }
         var rc = http_step(ctx,m);
         // Retry exactly once after a failed pooled write or a disconnect
@@ -222,7 +224,10 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
 fn http_interest(ctx: Preview2&, key: u64, fds: u8[>..]&) {
     let m = ctx.messages.get(key);
     if m {
-        if m.exchange.fd >= 0 {
+        if m.exchange.streaming {
+            binary::write_u32le(fds,ctx.transport.fd as u32);
+            binary::write_u32le(fds,1);
+        } else if m.exchange.fd >= 0 {
             binary::write_u32le(fds,m.exchange.fd as u32);
             binary::write_u32le(fds,if m.exchange.phase == 3 { 1 } else { 4 });
         }

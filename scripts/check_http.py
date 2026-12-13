@@ -273,6 +273,120 @@ def check_framing(runner):
             assert reply == ok + tail, (path, reply)
 
 
+def receive_body(stream, expected):
+    status = stream.readline()
+    assert status == b"HTTP/1.1 200 OK\r\n", status
+    fields = {}
+    while (line := stream.readline()) != b"\r\n":
+        assert b":" in line, line
+        key, value = line.split(b":", 1)
+        fields[key.lower()] = value.strip()
+    body = stream.read(int(fields[b"content-length"]))
+    assert body == expected, (body, expected)
+    return fields
+
+
+def hash_body(data, trailers):
+    value = 0xcbf29ce484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f"len={len(data):08x};fnv64={value:016x};tr={trailers}".encode()
+
+
+CHUNKED = b"Transfer-Encoding: chunked\r\n"
+
+
+def early_request(addr, overlap=False):
+    with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+        chunk = b"2000\r\n" + b"E" * 8192 + b"\r\n"
+        request(conn, b"POST", b"/e", CHUNKED, chunk)
+        receive_body(stream, b"early-ok")
+        # Never send the rest until both handlers have produced a response.
+        if overlap:
+            with socket.create_connection(addr, timeout=5) as other, other.makefile("rb") as second:
+                request(other, b"GET", b"/ok", b"Connection: close\r\n")
+                receive_body(second, b"ok")
+        conn.sendall(chunk * 10 + b"0\r\nX-Late-Trailer: ok\r\n\r\n")
+        if overlap:
+            request(conn, b"GET", b"/ok", b"Connection: close\r\n")
+            receive_body(stream, b"ok")
+        assert stream.read() == b""
+
+
+def check_uploads(runner):
+    with serve(runner, "http-framing.wasm") as addr:
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            request(conn, b"POST", b"/f", CHUNKED, (b"4000\r\n" + b"Z"*16384 + b"\r\n")*8
+                    + b"0\r\nX-Finish-Trailer: arrived\r\n\r\n")
+            receive_body(stream, b"tr=1")
+            request(conn, b"GET", b"/ok", b"Connection: close\r\n")
+            receive_body(stream, b"ok")
+        early_request(addr, overlap=True)
+    with serve(runner, "http-hash.wasm") as addr:
+        with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
+            request(conn, b"POST", b"/hash", CHUNKED)
+            data = bytearray()
+            for idx in range(32):
+                chunk = bytes((idx*31+(i & 255)+(i >> 8)) % 256 for i in range(8192))
+                data.extend(chunk)
+                conn.sendall(b"2000\r\n" + chunk + b"\r\n")
+                if idx % 8 == 7:
+                    time.sleep(0.01)
+            conn.sendall(b"0\r\nX-Stream-Checksum: verified\r\n\r\n")
+            fields = receive_body(stream, hash_body(data, 1))
+            assert fields[b"connection"] == b"keep-alive", fields
+            short = b"follow-up-keepalive-payload"
+            request(conn, b"POST", b"/hash2", f"Content-Length: {len(short)}\r\nConnection: close\r\n".encode(), short)
+            receive_body(stream, hash_body(short, 0))
+
+
+def check_upload_limits(harness):
+    with serve(harness, "http-framing.wasm", mode="early", expected_stdout=b"bytes=00016000;tr=1") as addr:
+        early_request(addr)
+    with serve(harness, "http-hash.wasm", mode="upload") as addr:
+        for chunks in ((5000,), (3000, 2000)):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                request(conn, b"POST", b"/too-big", CHUNKED + b"Connection: close\r\n")
+                for size in chunks:
+                    conn.sendall(f"{size:x}\r\n".encode() + b"A"*size + b"\r\n")
+                    if len(chunks) > 1 and size == chunks[0]:
+                        time.sleep(0.15)
+                conn.sendall(b"0\r\n\r\n")
+                reply = stream.read()
+                assert reply.startswith(b"HTTP/1.1 413 ") and b"connection: close\r\n" in reply, reply
+    with serve(harness, "http-framing.wasm", mode="trickle") as addr:
+        with socket.create_connection(addr, timeout=3) as conn:
+            start = time.monotonic()
+            # This route waits for trailers. Keep sending new bytes so an
+            # incorrectly refreshed deadline could never fire.
+            request(conn, b"POST", b"/f", b"Content-Length: 40\r\n")
+            for _ in range(20):
+                if select.select([conn], [], [], 0.05)[0]:
+                    break
+                conn.sendall(b"a")
+            reply = conn.recv(4096)
+            assert reply.startswith(b"HTTP/1.1 400 "), reply
+            assert 0.2 <= time.monotonic()-start < 1.2
+    print("  [PASS] HTTP early response, late trailers, cumulative upload quota and deadline")
+
+
+def check_many_clients(harness):
+    with serve(harness, "http-multi.wasm", mode="multi") as addr:
+        def exchange(client):
+            with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
+                path = f"/w-{client}-".encode()
+                request(conn, b"GET", path+b"1")
+                receive_body(stream, b"http|" + path + b"1||tr=0")
+                payload = f"body-{client}".encode()
+                headers = f"Content-Length: {len(payload)}\r\nConnection: close\r\n".encode()
+                request(conn, b"POST", path+b"2", headers, payload)
+                reply = receive_body(stream, b"http|" + path + b"2|" + payload + b"|tr=0")
+                assert reply[b"connection"] == b"close" and not stream.read(1), reply
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            list(pool.map(exchange, range(64)))
+    print("  [PASS] HTTP 64 clients, 128 requests, keep-alive and coordinated completion")
+
+
 def check_options(harness):
     from contextlib import ExitStack
 
@@ -410,7 +524,8 @@ def main():
         check_persistent(runner)
         check_streaming(runner)
         check_framing(runner)
-        print(f"{runner}: 1 timer and HTTP command, 32 HTTP/1.x server exchanges matched", flush=True)
+        check_uploads(runner)
+        print(f"{runner}: 1 timer and HTTP command, 39 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

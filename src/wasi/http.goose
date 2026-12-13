@@ -11,6 +11,8 @@ import wasi.http_types;
 import wasi.http_fields;
 import wasi.http_client;
 import wasi.http_wire;
+import wasi.http_upload;
+import wasi.http_send;
 import wasi.filesystem;
 
 fn http_remaining(ctx: const Preview2&, key: u64, m: const HttpMessage&) -> i64 {
@@ -29,9 +31,29 @@ fn http_write(ctx: Preview2&, key: u64, data: const u8[:]) -> i64 {
     return -9;
 }
 
-fn http_read(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, want: i64, skip: bool) -> i64 {
+fn http_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64,
+    out: wcomp::ComponentVal&, future: bool = false) -> wcomp::ComponentError {
     let m = ctx.messages.get(key);
     if m {
+        if m.exchange.streaming || future {
+            let h, err = wcomp::new_host_own(inst.resources,ctx.pollable,ctx.http.wait,key);
+            if err.kind != wcomp::ComponentErrorKind.None { return err; }
+            m.refs += 1;
+            out.ty = ctx.own_poll;
+            out.bits = h.table_id as u64;
+            return wcomp::ComponentError {};
+        }
+    }
+    return p2_handle(inst,out,ctx.pollable,ctx.own_poll,0);
+}
+
+fn http_read(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, want: i64, skip: bool, blocking: bool) -> i64 {
+    let m = ctx.messages.get(key);
+    if m {
+        if m.exchange.streaming {
+            if !http_upload(ctx,m,blocking) { return -11; }
+            if m.error >= 0 { return if m.error == 9 { -110 } else { -5 }; }
+        }
         let left = m.body.len-m.pos;
         let n = if left < want { left } else { want };
         if !skip { inst.bytes.append(http_bytes(ctx,m.body)[m.pos..m.pos+n]); }
@@ -190,7 +212,10 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                 let sent, err = http_key(ctx,inst,v,HR_OUTGOING,true);
                 if err.kind != wcomp::ComponentErrorKind.None { unref_message(ctx,key); return err; }
                 m.response = sent;
-                if ctx.transport.fd >= 0 { ctx.transport.key = sent; }
+                if ctx.transport.fd >= 0 {
+                    ctx.transport.key = sent;
+                    http_early_reply(ctx,sent);
+                }
             } else { m.error = v.bits as i64; }
             unref_message(ctx,key);
         } else if id == HTTP_HEADERS || id == HTTP_REQ_HEADERS || id == HTTP_RES_HEADERS || id == HTTP_OUT_HEADERS {
@@ -223,18 +248,19 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             out = wcomp::variant_value(inst,out.ty,0,stream);
         } else if id == HTTP_END {
             let err = http_end(ctx,inst,key,m,args[1],out);
+            if err.kind == wcomp::ComponentErrorKind.None { http_early_reply(ctx,key); }
             unref_message(ctx,key);
             return err;
         } else if id == HTTP_FINISH {
+            if m.exchange.streaming {
+                m.exchange.discard = true;
+                let _ = http_upload(ctx,m,false);
+            }
             return http_own(ctx,inst,out,HR_TRAILERS,key);
-        } else if id == HTTP_FUTURE_SUB {
-            let h, err = wcomp::new_host_own(inst.resources,ctx.pollable,ctx.http.wait,key);
-            if err.kind != wcomp::ComponentErrorKind.None { return err; }
-            m.refs += 1;
-            out.bits = h.table_id as u64;
-        } else if id == HTTP_TRAILER_SUB {
-            return p2_handle(inst,out,ctx.pollable,ctx.own_poll,0);
+        } else if id == HTTP_FUTURE_SUB || id == HTTP_TRAILER_SUB {
+            return http_pollable(ctx,inst,key,out,id == HTTP_FUTURE_SUB);
         } else if id == HTTP_TRAILERS || id == HTTP_FUTURE_GET {
+            if m.exchange.streaming && !http_upload(ctx,m,false) { return wcomp::ComponentError {}; }
             return http_future(ctx,inst,key,m,id == HTTP_TRAILERS,out);
         } else { http_metadata(ctx,inst,m,id,args,out); }
         return wcomp::ComponentError {};

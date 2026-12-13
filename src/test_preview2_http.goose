@@ -279,6 +279,21 @@ fn main() {
         } else if argv[2] == "expect" {
             ctx.max_http_body_bytes = 64;
             options.max_requests = 3;
+        } else if argv[2] == "multi" {
+            options.max_requests = 128;
+            options.max_concurrent_connections = 64;
+            options.max_requests_per_connection = 10;
+            options.keep_alive_ns = 5000000000;
+        } else if argv[2] == "early" {
+            ctx.max_http_body_bytes = 262144;
+            options.max_requests = 1;
+            options.read_timeout_ns = 5000000000;
+        } else if argv[2] == "upload" {
+            ctx.max_http_body_bytes = 4096;
+            options.max_requests = 2;
+        } else if argv[2] == "trickle" {
+            options.max_requests = 1;
+            options.read_timeout_ns = 250000000;
         } else if argv[2] == "framing" {
             ctx.max_http_body_bytes = 16;
             options.max_requests = 6;

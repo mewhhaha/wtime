@@ -268,3 +268,45 @@ export fn wt_recv(fd: i64, ptr: i64, size: i64, src: i64, len: i64) -> i64 {
     if rc >= 0 && len != 0 { guest_store(src, addr); }
     return rc;
 }
+
+// The trusted listener stays single-threaded. A request worker inherits
+// the accepted socket and a private copy of the interpreter. A single
+// seqpacket carries completion and any pipelined input back to the listener.
+extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, pair: u8[8]&) -> i64;
+extern fn sys_fork() -> i64;
+extern fn sys_getpid() -> i64;
+extern fn sys_getppid() -> i64;
+extern fn sys_prctl(op: i64, arg: i64, a: i64, b: i64, c: i64) -> i64;
+extern fn sys_wait4(pid: i64, status: i32[1]&, flags: i64, usage: i64) -> i64;
+
+export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
+    if pid > 0 {
+        var status: i32[1] = [0];
+        loop {
+            let rc = sys_wait4(pid,status,0,0);
+            if rc == -4 { continue; }
+            if rc < 0 { return rc; }
+            return status[0] as i64;
+        }
+    }
+    if size != 4 || pid != 0 { return -22; }
+    guest_check(ptr,4);
+    var pair: u8[8] = [0;8];
+    let rc = sys_socketpair(1,0x80005,0,pair);
+    if rc < 0 { return rc; }
+    let left = (pair[0] as i64) | ((pair[1] as i64)<<8) | ((pair[2] as i64)<<16) | ((pair[3] as i64)<<24);
+    let right = (pair[4] as i64) | ((pair[5] as i64)<<8) | ((pair[6] as i64)<<16) | ((pair[7] as i64)<<24);
+    let owner = sys_getpid();
+    let child = sys_fork();
+    if child == 0 {
+        let _ = sys_close(left);
+        // PR_SET_PDEATHSIG. Check for listener exit between fork and prctl.
+        if sys_prctl(1,9,0,0,0) < 0 || sys_getppid() != owner { host_fail(); }
+        guest_store(ptr,pair[4..]);
+    } else {
+        let _ = sys_close(right);
+        if child < 0 { let _ = sys_close(left); }
+        else { guest_store(ptr,pair[..4]); }
+    }
+    return child;
+}

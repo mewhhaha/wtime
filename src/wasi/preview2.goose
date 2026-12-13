@@ -361,7 +361,9 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     let target = ctx.socket_inputs.get(key);
     if id == P2_IN_SUBSCRIBE {
         if target { return net_pollable(ctx, inst, result, target); }
-        if ctx.http_inputs.contains(key) || ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        let http = ctx.http_inputs.get(key);
+        if http { return http_pollable(ctx,inst,http,result); }
+        if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         return p2_stdio_pollable(ctx, inst, result, 0);
     }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
@@ -375,7 +377,8 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         let file = ctx.file_inputs.get(key);
         let http = ctx.http_inputs.get(key);
         if http {
-            n = http_read(ctx,inst,http,want,skip);
+            n = http_read(ctx,inst,http,want,skip,blocking);
+            if n < 0 && n != -11 { return stream_failed(ctx,inst,result,ty,n); }
         } else if target {
             inst.bytes.resize(start+want, 0);
             n = tcp_read(ctx, s, target.key, inst.bytes[start..], blocking);

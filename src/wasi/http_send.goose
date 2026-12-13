@@ -70,20 +70,48 @@ fn http_flush(ctx: Preview2&, key: u64) -> i64 {
         if tx.fixed >= 0 && body.len > tx.fixed-tx.written { m.error = 35; return -27; }
         if !tx.old && tx.fixed < 0 { http_chunk_data(wire,body); }
         else { wire.append(body); }
-        let deadline = clock_ns()+tx.timeout_ns;
-        var pos: i64 = 0;
         tx.committed = true;
-        while pos < wire.len {
-            if clock_ns() >= deadline { tx.failed = true; return -110; }
-            let n = native_send(tx.fd,wire[pos..],"");
-            if n == -4 { continue; }
-            if n == -11 { let _ = wait_socket(tx.fd,4,10); continue; }
-            if n <= 0 { tx.failed = true; return -32; }
-            pos += n;
-        }
+        let rc = http_send_until(tx.fd,wire,clock_ns()+tx.timeout_ns);
+        if rc < 0 { tx.failed = true; return rc; }
         tx.written += m.body.len;
         m.body.len = 0;
         return 0;
     }
     return -9;
+}
+
+fn http_send_until(fd: i64, data: const u8[:], deadline: i64) -> i64 {
+    var pos: i64 = 0;
+    while pos < data.len {
+        if clock_ns() >= deadline { return -110; }
+        let n = native_send(fd,data[pos..],"");
+        if n == -4 { continue; }
+        if n == -11 { let _ = wait_socket(fd,4,10); continue; }
+        if n <= 0 { return -32; }
+        pos += n;
+    }
+    return 0;
+}
+
+// A finished response can precede the end of the request. Keep the
+// descriptor live for the handler's subsequent input and trailer reads.
+fn http_early_reply(ctx: Preview2&, key: u64) {
+    let tx = &ctx.transport;
+    if !tx.reading || tx.key != key || tx.committed || tx.read_error >= 0 { return; }
+    let m = ctx.messages.get(key);
+    if m {
+        if !m.finished || m.error >= 0 || m.status < 200 { return; }
+        let headers = http_bytes(ctx,m.headers);
+        let chunked = !tx.head && !tx.old && m.trailers.len > 0;
+        tx.keep = tx.keep && http_persistent(headers,tx.old);
+        var wire: u8[>..] = [];
+        http_response_head(wire,m.status,headers,tx.head,tx.keep,m.body.len,chunked);
+        if !tx.head && m.status != 204 && m.status != 304 {
+            if chunked { http_chunk(wire,http_bytes(ctx,m.body),http_bytes(ctx,m.trailers)); }
+            else { wire.append(http_bytes(ctx,m.body)); }
+        }
+        tx.committed = true;
+        tx.complete = true;
+        tx.failed = http_send_until(tx.fd,wire,clock_ns()+tx.timeout_ns) < 0;
+    }
 }

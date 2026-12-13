@@ -160,6 +160,9 @@ struct IdleHttp {
 }
 
 struct HttpExchange {
+    streaming: bool = false,
+    discard: bool = false,
+    consumed: i64 = 0,
     reused: bool = false,
     retryable: bool = false,
     received: bool = false,
@@ -214,6 +217,11 @@ struct HttpMessage {
 // Set only while handling a live HTTP/1.x request. Once the first
 // blocking flush commits the response, its framing cannot be changed.
 struct HttpTransport {
+    reading: bool = false,
+    read_deadline: i64 = 0,
+    read_error: i64 = -1,
+    pending: HttpBuf = HttpBuf {},
+    complete: bool = false,
     fd: i64 = -1,
     key: u64 = 0,
     timeout_ns: i64 = 0,

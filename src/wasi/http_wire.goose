@@ -251,7 +251,7 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         while end < line.len && line[end] != ';' { end += 1; }
         let size = http_number(http_trim(line[..end]),16);
         if size < 0 { return 35; }
-        if size > ctx.max_http_body_bytes-m.body.len { return 28; }
+        if size > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len { return 28; }
         m.exchange.remaining = size;
         m.exchange.framing = if size == 0 { HTTP_TRAILER_LINE } else { HTTP_CHUNK_DATA };
     } else if state == HTTP_CHUNK_END {
@@ -271,7 +271,7 @@ fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:], p: i64&) -> i64
         if state == HTTP_CHUNK_DATA || state == HTTP_FIXED || state == HTTP_UNTIL_EOF {
             let left = m.exchange.remaining;
             let n = if left < 0 || left > data.len-p { data.len-p } else { left };
-            if n > ctx.max_http_body_bytes-m.body.len { return 28; }
+            if n > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len { return 28; }
             http_put(ctx,m.body,data[p..p+n],true);
             p += n;
             if left >= 0 {

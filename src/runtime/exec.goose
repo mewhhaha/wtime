@@ -956,19 +956,30 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // unreachable
             step_err = wtype::err_trap(wtype::TrapCode.Unreachable, "unreachable");
         } else if op == 0x02 || op == 0x03 || op == 0x1F {
-            // block / loop / try_table
-            let pn, rn = block_param_result_counts(eng, mod_id, ins);
-            let h = s.stack.len - pn;
-            let end_ip = eng.ctrl_end[ip];
-            let arity = if op == 0x03 { pn } else { rn };
-            let target = if op == 0x03 { ip } else { end_ip };
-            s.labels.push(LabelFrame {
-                opcode: op,
-                stack_height: h,
-                arity: arity,
-                target_ip: target,
-                open_ip: ip,
-            });
+            // Call-free inner loops can run between host calls without
+            // losing the enclosing interpreter's locals or control stack.
+            var lowered = false;
+            if op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
+                let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],ip);
+                lowered = handled;
+                step_err = err;
+            }
+            if lowered { s.frames[fi_idx].ip = eng.ctrl_end[ip]+1; }
+            else {
+                // block / loop / try_table
+                let pn, rn = block_param_result_counts(eng, mod_id, ins);
+                let h = s.stack.len - pn;
+                let end_ip = eng.ctrl_end[ip];
+                let arity = if op == 0x03 { pn } else { rn };
+                let target = if op == 0x03 { ip } else { end_ip };
+                s.labels.push(LabelFrame {
+                    opcode: op,
+                    stack_height: h,
+                    arity: arity,
+                    target_ip: target,
+                    open_ip: ip,
+                });
+            }
         } else if op == 0x04 {
             // if
             let cond = wtype::val_as_u32(s.stack.pop());

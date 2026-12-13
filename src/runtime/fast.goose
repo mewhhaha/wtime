@@ -1,6 +1,8 @@
 namespace wrt;
 
 import std;
+import dictionary;
+import runtime.engine;
 import types.error;
 import types.types;
 import decode.module;
@@ -261,6 +263,25 @@ fn fast_compile_body(
     }
 
     let code_start = eng.fast_code.len;
+    let max_regs = fast_lower(eng,me,g_bi,total_locs,st.len2,body.insns_start,
+        body.insns_start+body.insns_len,false,call_patches);
+    if max_regs < 0 {
+        eng.fast_fns[g_bi].entry = -2;
+        return false;
+    }
+    eng.fast_body_order.push(g_bi);
+    eng.fast_fns[g_bi].entry = code_start;
+    eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
+    eng.fast_fns[g_bi].nparams = st.len1;
+    eng.fast_fns[g_bi].nlocals = body.locals_len;
+    eng.fast_fns[g_bi].nresults = st.len2;
+    eng.fast_fns[g_bi].res_kind = res_kind;
+    return true;
+}
+
+fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresults: i64,
+    ins_start: i64, ins_end: i64, region: bool, call_patches: CallPatch[>..]&) -> i64 {
+    let code_start = eng.fast_code.len;
     var vstack: VSlot[>..] = [];
     var blocks: LowerBlock[>..] = [];
     var patches: i64[>..] = [];
@@ -268,14 +289,14 @@ fn fast_compile_body(
     var max_regs = total_locs;
 
     var fn_res_reg: i64 = -1;
-    if st.len2 == 1 {
+    if nresults == 1 {
         fn_res_reg = next_temp;
         next_temp += 1;
         max_regs = next_temp;
     }
     blocks.push(LowerBlock {
         opcode: 0x00,
-        arity: st.len2,
+        arity: nresults,
         res_reg: fn_res_reg,
         stack_base: 0,
         temp_base: next_temp,
@@ -283,8 +304,7 @@ fn fast_compile_body(
         ..
     });
 
-    let ins_start = body.insns_start;
-    let ins_end = ins_start + body.insns_len;
+    var exits: i64[>..] = [];
     var ip = ins_start;
     var ok_all = true;
 
@@ -347,7 +367,7 @@ fn fast_compile_body(
                 fast_emit_store_to(eng, blk.res_reg, rv);
             }
             // Check if this if/else sits right at function return: emit RET1 directly
-            if cur_b == 1 && eng.ctrl_end[ip] + 1 == ins_end - 1 && eng.pool.insns[ins_end - 1].opcode == 0x0B && blk.arity == st.len2 {
+            if cur_b == 1 && eng.ctrl_end[ip] + 1 == ins_end - 1 && eng.pool.insns[ins_end - 1].opcode == 0x0B && blk.arity == nresults {
                 if blk.arity == 1 {
                     eng.fast_code.push(fpack(FOP_RET1, blk.res_reg, 0, 0, 0));
                 } else {
@@ -369,7 +389,7 @@ fn fast_compile_body(
         } else if op == 0x0B {
             let blk = blocks.pop();
             if blocks.len == 0 {
-                if st.len2 == 1 {
+                if nresults == 1 {
                     let rv = vstack.pop();
                     if rv.kind != VK_CONST {
                         eng.fast_code.push(fpack(FOP_RET1, rv.reg, 0, 0, 0));
@@ -399,6 +419,15 @@ fn fast_compile_body(
             if blk.arity == 1 {
                 vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg, .. });
             }
+            ip += 1;
+        } else if region && op == 0x0C {
+            eng.fast_code.push(fpack(FOP_BR,0,0,0,code_start));
+            ip += 1;
+        } else if region && op == 0x0D && ins.a == 1 {
+            let cv = vstack.pop();
+            let cr = fast_materialize(eng,cv,next_temp,max_regs);
+            exits.push(eng.fast_code.len);
+            eng.fast_code.push(fpack(FOP_BR_IF_NZ,cr,0,0,0));
             ip += 1;
         } else if op == 0x0D {
             let target = blocks[cur_b - (ins.a as i64)];
@@ -854,18 +883,11 @@ fn fast_compile_body(
     // Bound the extra scratch space per active frame, even for long sequences of temporaries.
     if !ok_all || blocks.len != 0 || eng.fast_consts.len > 4096 || max_regs > 256 {
         eng.fast_code.resize(code_start, 0);
-        eng.fast_fns[g_bi].entry = -2;
-        return false;
+        return -1;
     }
 
-    eng.fast_body_order.push(g_bi);
-    eng.fast_fns[g_bi].entry = code_start;
-    eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
-    eng.fast_fns[g_bi].nparams = st.len1;
-    eng.fast_fns[g_bi].nlocals = body.locals_len;
-    eng.fast_fns[g_bi].nresults = st.len2;
-    eng.fast_fns[g_bi].res_kind = res_kind;
-    return true;
+    for site in exits { fpatch_aux(eng.fast_code,site,eng.fast_code.len-1); }
+    return max_regs;
 }
 
 // Use the patch list as a work queue. A cycle reaches an already lowered
@@ -913,7 +935,9 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
 // Look up fault and return PCs only on traps. Compiled body entries are
 // ordered by emission, independent of the order of guest definitions.
 fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err: wtype::Error) -> RunOutcome, bool {
-    if err.kind == wtype::ErrorKind.Trap {
+    // Inline loops already have a source frame. Its normal unwind records
+    // both the faulting function and its callers.
+    if s.frames.len == 0 && err.kind == wtype::ErrorKind.Trap {
         let me = eng.modules[s.instances[inst_id].mod_id];
         var depth = csp;
         while depth >= 0 {
@@ -967,7 +991,6 @@ fn fast_try_invoke(
     let entry_ip = eng.fast_fns[g_bi].entry;
     if entry_ip < 0 { return RunOutcome {}, false; }
 
-    let max_depth = s.limits.max_call_depth - 1;
     if s.fast_regs.len < 512 { s.fast_regs.resize(512, 0); }
     if s.fast_ret_ip.len < 64 {
         s.fast_ret_ip.resize(64, 0);
@@ -984,6 +1007,87 @@ fn fast_try_invoke(
         s.fast_regs[i] = 0;
     }
 
+    return fast_execute(eng,s,inst_id,g_bi,entry_ip,mem0_bytes,mem0_is64);
+}
+
+// A function that crosses the host boundary cannot run as a whole in the
+// register interpreter. Lower a closed, call-free loop between host calls.
+// Its enclosing void block acts as the synthetic function's return label.
+fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i64 {
+    let outer = eng.pool.insns[start];
+    let header = eng.pool.insns[start+1];
+    if outer.imm_kind == wdec::IMM_BLOCK_TYPE || header.imm_kind == wdec::IMM_BLOCK_TYPE
+        || outer.u64_val as! i64 != -64 || header.u64_val as! i64 != -64
+        || eng.ctrl_end[start+1] != end-1 { return -1; }
+    // Only the last instruction may unconditionally branch. That keeps
+    // the stack concrete at every instruction and rules out outside exits.
+    var back = false;
+    for ip in start+2..end-1 {
+        let ins = eng.pool.insns[ip];
+        let op = ins.opcode;
+        if op == 0x0C {
+            if ip != end-2 || ins.a != 0 { return -1; }
+            back = true;
+        } else if op == 0x0D {
+            if ins.a > 1 { return -1; }
+            if ins.a == 0 { back = true; }
+        } else if op != 0x01 && op != 0x1A && op != 0x1B && !(op >= 0x20 && op <= 0x22)
+            && !(op >= 0x28 && op <= 0x3E) && !(op >= 0x41 && op <= 0x5A)
+            && !(op >= 0x67 && op <= 0x8A) && op != 0xA7 && op != 0xAC && op != 0xAD
+            && !(op >= 0xC0 && op <= 0xC4) { return -1; }
+    }
+    if !back { return -1; }
+    let entry = eng.fast_code.len;
+    let mark = eng.fast_consts.len;
+    var calls: CallPatch[>..] = [];
+    let n = fast_lower(eng,eng.modules[frame.mod_id],-1,frame.locals_count,0,start+1,end+1,true,calls);
+    if n < 0 {
+        eng.fast_consts.resize(mark,0);
+        return -1;
+    }
+    return entry;
+}
+
+fn fast_try_loop(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
+    let end = eng.ctrl_end[start];
+    if s.fuel_active || s.quantum != 0 || eng.config.limits.max_call_depth <= 0 ||
+        frame.locals_count > 256 || end-start > 256 || end-start > s.limits.max_stack_height-s.stack.len {
+        return false,wtype::err_ok();
+    }
+    let inst = s.instances[frame.inst_id];
+    var size: u64 = 0;
+    var wide = false;
+    if inst.mems_len > 0 {
+        if s.inst_u32s[inst.mems_start] != 0 || !s.mems[0].is_flat0 { return false,wtype::err_ok(); }
+        size = s.mems[0].byte_len;
+        wide = s.mems[0].ty.index_type == wtype::IndexType.I64;
+    }
+    for i in frame.locals_count {
+        let k = s.locals[frame.locals_base+i].kind;
+        if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 && k != wtype::ValKind.F32 && k != wtype::ValKind.F64 {
+            return false,wtype::err_ok();
+        }
+    }
+    let cached = eng.fast_loops.get(start as u64);
+    var entry: i64 = -1;
+    if cached { entry = cached; }
+    else {
+        entry = fast_compile_loop(eng,frame,start,end);
+        let _ = eng.fast_loops.insert(start as u64,entry);
+    }
+    if entry < 0 { return false,wtype::err_ok(); }
+    if s.fast_regs.len < 512 { s.fast_regs.resize(512,0); }
+    for i in frame.locals_count { s.fast_regs[i] = s.locals[frame.locals_base+i].lo; }
+    let out, _ = fast_execute(eng,s,frame.inst_id,-1,entry,size,wide);
+    // Once entered, a trap is final. In particular, never replay stores.
+    if out.kind != OutcomeKind.Returned { return true,out.err; }
+    for i in frame.locals_count { s.locals[frame.locals_base+i].lo = s.fast_regs[i]; }
+    return true,wtype::err_ok();
+}
+
+fn fast_execute(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, entry_ip: i64,
+    mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool {
+    let max_depth = s.limits.max_call_depth - 1;
     var ip: i64 = entry_ip;
     var fp: i64 = 0;
     var csp: i64 = 0;
@@ -1380,6 +1484,7 @@ fn fast_try_invoke(
         }
     }
 
+    if g_bi < 0 { return RunOutcome { kind: OutcomeKind.Returned, .. }, true; }
     let rstart = s.last_results.len;
     let nres = eng.fast_fns[g_bi].nresults;
     if nres == 1 {

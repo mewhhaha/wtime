@@ -61,6 +61,8 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
 
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
     check_http.check_options(elf)
+    check_http.check_upload_limits(elf)
+    check_http.check_many_clients(elf)
     check_http.check_client(elf)
     root = ROOT / "tests/fixtures/wasi"
     cases = {
@@ -470,6 +472,21 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
         (drop (memory.grow (i32.const 16)))
         (i32.load (i32.const 3))))""")
     assert run([cli, "run", grow, "grow"]).stdout.strip() == "I32(42)"
+
+    # memory.size prevents whole-function lowering. A fuel limit reached
+    # inside the loop must not be bypassed by its cached register code.
+    region = encode("region", """(module (memory 1)
+      (func (export "sum") (result i32) (local $i i32)
+        (local.set $i (memory.size))
+        (block $done (loop $again
+          (br_if $done (i32.ge_u (local.get $i) (i32.const 100)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $again)))
+        (local.get $i)))""")
+    for binary in filter(None, [cli, rust_oracle]):
+        for flags in ([], ["--fuel", "10000"]):
+            assert run([binary, *flags, "run", region, "sum"]).stdout.strip() == "I32(100)"
+        run([binary, "--fuel", "30", "run", region, "sum"], expect=5)
 
     # Reject malformed bodies in both streaming metadata commands and full decode.
     invalid = encode("bad_types", """(module (func (result i64) (i32.const 42)))""")

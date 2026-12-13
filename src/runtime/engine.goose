@@ -1,6 +1,7 @@
 namespace wrt;
 
 import std;
+import dictionary;
 import types.error;
 import types.features;
 import types.types;
@@ -90,6 +91,7 @@ root struct Engine {
     canonical_bytes: i64 = 0,
 
     // Fast register-bytecode tier (compiled on demand per module/body)
+    fast_loops: dictionary<u64,i64> = dictionary<u64,i64> {},
     fast_code: u64[>..] = [],
     fast_consts: u64[>..] = [],
     fast_body_order: i64[>..] = [],

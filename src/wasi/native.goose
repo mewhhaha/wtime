@@ -58,3 +58,8 @@ fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 {
     let _ = from;
     return -38;
 }
+fn native_request_worker(pid: i64, channel: u8[:]) -> i64 {
+    let _ = pid;
+    let _ = channel;
+    return -38;
+}

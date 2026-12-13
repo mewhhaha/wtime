@@ -14,7 +14,7 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
+    return name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
         name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
@@ -146,6 +146,12 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_pread" { process_syscall(a, 17, 4, 2); }
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
+    else if name == "sys_socketpair" { process_syscall(a, 53, 4, 8); }
+    else if name == "sys_fork" { process_syscall(a, 57, 0, 0); }
+    else if name == "sys_getpid" { process_syscall(a, 39, 0, 0); }
+    else if name == "sys_getppid" { process_syscall(a, 110, 0, 0); }
+    else if name == "sys_prctl" { process_syscall(a, 157, 5, 0); }
+    else if name == "sys_wait4" { process_syscall(a, 61, 4, 2); }
     else if name == "sys_socket" { process_syscall(a, 41, 3, 0); }
     else if name == "sys_bind" { process_syscall(a, 49, 3, 2); }
     else if name == "sys_connect" { process_syscall(a, 42, 3, 2); }
