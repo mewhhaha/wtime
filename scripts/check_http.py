@@ -323,9 +323,9 @@ def check_access_log(runner):
         ], actual
 
 
-def check_server(runner, regression=False):
+def check_server(runner, regression=False, embedded=False):
     guest = "http-server.wasm" if regression else "http-incoming.wasm"
-    with serve(runner, guest) as addr:
+    with serve(runner, guest, mode="headers" if embedded else None) as addr:
         def send(data, status, expected=None):
             with socket.create_connection(addr, timeout=10) as conn:
                 conn.sendall(data)
@@ -354,6 +354,10 @@ def check_server(runner, regression=False):
             assert b"4\r\ntr=1\r\n" in trailers and b"x-server-trailer: resp-ok" in trailers.lower(), trailers
             send(b"GET /head HTTP/1.1\r\nUser-Agent: test\r\n" + close, b"400 Bad Request")
             send(b"GET /head HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n" + close, b"400 Bad Request")
+            if embedded:
+                headers = b"".join(f"X-Custom-{i}: val{i}\r\n".encode() for i in range(270))
+                reply = send(b"GET /many-headers HTTP/1.1\r\nHost: localhost\r\n" + headers + b"\r\n", ok)
+                assert reply.endswith(b"headers-ok"), reply
             return
 
         ok = b"201 Created"
@@ -618,10 +622,11 @@ def check_upload_limits(harness):
     print("  [PASS] HTTP early response, late trailers, cumulative upload quota and deadline")
 
 
-def read_metrics(proc):
+def read_metrics(proc, guest_output=b""):
     stdout, stderr = proc.communicate(timeout=10)
     assert proc.returncode == 0 and not stderr, (proc.returncode, stdout, stderr)
-    return [line.split(b" ", 7) for line in stdout.splitlines()]
+    assert stdout.startswith(guest_output), stdout
+    return [line.split(b" ", 7) for line in stdout[len(guest_output):].splitlines()]
 
 
 def check_metrics(harness):
@@ -681,6 +686,30 @@ def check_metrics(harness):
     print("  [PASS] 15 HTTP request callbacks, two-worker admission, large paths and errors")
 
 
+def check_contexts(harness):
+    # streaming_https_server.rs checks that a failed factory on HEAD
+    # returns 500 with no body. Also check GET, recovery and a local quota.
+    with server_process(harness, "http-framing.wasm", mode="factory") as (addr, proc):
+        def exchange(method, path):
+            with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+                request(conn, method, path, b"Connection: close\r\n")
+                return stream.read()
+        first = framing_request(addr, b"/s")
+        assert first.endswith(b"a\r\n0123456789\r\n0\r\n\r\n"), first
+        error = b"component error: CanonicalAbi: simulated make_ctx failure"
+        head = exchange(b"HEAD", b"/ctx-err")
+        get = exchange(b"GET", b"/ctx-err")
+        assert head.startswith(b"HTTP/1.1 500 ") and head.endswith(b"\r\n\r\n"), head
+        assert get == head + error, get
+        last = framing_request(addr, b"/s")
+        assert last.endswith(b"10\r\n0123456789abcdef\r\n0\r\n\r\n"), last
+        events = read_metrics(proc, b"s1=0a;s2=1;rem=06s1=10;s2=1;rem=00")
+        assert [row[4] for row in events] == [b"200", b"500", b"500", b"200"], events
+        for row, wire in zip(events[1:3], (head, get)):
+            assert row[6:] == [str(len(wire)).encode(), error], row
+    print("  [PASS] HTTP context creation, HEAD and GET errors, metrics and recovery")
+
+
 def check_many_clients(harness):
     with server_process(harness, "http-multi.wasm", mode="multi") as (addr, proc):
         def exchange(client):
@@ -695,7 +724,9 @@ def check_many_clients(harness):
                 assert reply[b"connection"] == b"close" and not stream.read(1), reply
         with ThreadPoolExecutor(max_workers=64) as pool:
             list(pool.map(exchange, range(64)))
-        events = read_metrics(proc)
+        records = read_metrics(proc)
+        assert records.count([b"context"]) == 128, records
+        events = [row for row in records if row != [b"context"]]
         assert len(events) == 128, events
         by_path = {}
         for worker, protocol, method, path, code, received, sent, error in events:
@@ -705,7 +736,7 @@ def check_many_clients(harness):
             by_path[path] = worker
         for i in range(64):
             assert by_path[f"/w-{i}-1".encode()] == by_path[f"/w-{i}-2".encode()]
-    print("  [PASS] HTTP four workers, 64 clients, 128 callbacks, connection affinity and global cap")
+    print("  [PASS] HTTP four workers, 64 clients, 128 contexts and callbacks, connection affinity and global cap")
 
 
 def check_options(harness):
@@ -732,12 +763,7 @@ def check_options(harness):
             rejected = stream.read()
             assert rejected.startswith(b"HTTP/1.1 400 Bad Request\r\n") and b"100 Continue" not in rejected, rejected
 
-    with serve(harness, "http-server.wasm", mode="headers") as addr:
-        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
-            headers = b"".join(f"X-Custom-{i}: val{i}\r\n".encode() for i in range(270))
-            request(conn, b"GET", b"/many-headers", headers)
-            raw = stream.read()
-            assert raw.startswith(b"HTTP/1.1 200 OK\r\n") and raw.endswith(b"headers-ok"), raw
+    check_server(harness, regression=True, embedded=True)
     diagnostics = b"fin_err=1cl_err=1cw=1:0;fl=0;fn=0s1=0a;s2=1;rem=06"
     with serve(harness, "http-framing.wasm", mode="framing", expected_stdout=diagnostics) as addr:
         for path, status, suffix in (

@@ -361,6 +361,8 @@ fn main() {
         } else if argv[2] == "metrics-epoch" {
             options.max_requests = 2;
             options.limits.timeout_ns = 80000000;
+        } else if argv[2] == "factory" {
+            options.max_requests = 4;
         } else if argv[2] == "multi" {
             options.workers = 4;
             options.max_requests = 128;
@@ -383,18 +385,32 @@ fn main() {
         } else if argv[2] == "headers" {
             ctx.max_http_headers = 300;
             ctx.max_http_header_bytes = 131072;
-            options.max_requests = 1;
+            options.max_requests = 6;
         } else { exit(1); }
-        if starts_with(argv[2],"metrics") || argv[2] == "multi" {
+        if starts_with(argv[2],"metrics") || argv[2] == "multi" || argv[2] == "factory" || argv[2] == "headers" {
             var count: i64 = 0;
             var summary: u8[>..] = [];
-            let rc = wwasi::http_listen_with_metrics("127.0.0.1:0",argv[1],raw,ctx,env,options) { m =>
+            var contexts: i64 = 0;
+            fn make_ctx(context: wwasi::Preview2&, vars: wrt::Store&) -> wcomp::ComponentError {
+                contexts += 1;
+                if argv[2] == "multi" { write_stdout("context\n"); }
+                if argv[2] == "factory" {
+                    if context.max_http_body_bytes != ctx.max_http_body_bytes || vars.wasi_env.len != 0 { exit(4); }
+                    if contexts == 2 || contexts == 3 { return wcomp::canon_error("simulated make_ctx failure"); }
+                    if contexts == 1 { context.max_http_body_bytes = 16; }
+                }
+                return wcomp::ComponentError {};
+            }
+            let rc = wwasi::http_listen_fallible("127.0.0.1:0",argv[1],raw,ctx,env,options,make_ctx) { m =>
                 if m.duration_ns <= 0 || m.worker_id < 0 || (m.worker_id as u64) >= options.workers { exit(2); }
+                if argv[2] == "headers" && m.status == 400 && contexts != 3 { exit(5); }
                 format(summary,m.worker_id," ",m.protocol," ",m.method," ",m.path," ",m.status," ",m.bytes_in," ",m.bytes_out," ",m.error,"\n");
                 count += 1;
             };
-            if count != options.max_requests { exit(3); }
-            write_stdout(summary);
+            if count != options.max_requests || (argv[2] == "factory" && contexts != 4) { exit(3); }
+            if argv[2] == "headers" {
+                if contexts != 4 { exit(6); }
+            } else { write_stdout(summary); }
             exit(rc);
         }
         exit(wwasi::http_listen("127.0.0.1:0",argv[1],raw,ctx,env,options));
