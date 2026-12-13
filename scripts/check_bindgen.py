@@ -136,6 +136,35 @@ def main():
         export nested: func(x: option<tuple<u32, bool>>) -> list<option<string>>;
     }"""
     guest = {
+        "borrow": """interface box { resource handle; }
+            world demo { use box.{handle as ticket}; import box; export one: func(x: borrow<ticket>) -> u32; }""",
+        "enum-layout": """interface service {
+            enum status { busy, free }
+            record group { code: status, id: u32 }
+            get: func() -> group;
+        } world demo { use service.{group}; import service; export x: func() -> group; }""",
+        "choices": """interface service {
+            enum status { busy, free }
+            variant message { stop, send(string) }
+            get: func(x: status) -> status;
+            sample: func() -> result<u32,string>;
+            mode: func() -> message;
+        }
+        world demo {
+            use service.{status, message}; import service;
+            export x: func(x: status) -> status;
+            export y: func() -> result<u32,string>;
+            export z: func() -> message;
+        }""",
+        "list-text": """world demo {
+            import get: func(xs: list<string>) -> list<u8>;
+            export text: func(xs: list<u8>) -> list<list<string>>;
+        }""",
+        "list-options": """world demo {
+            import values: func(items: list<option<u64>>) -> list<option<f32>>;
+            export echo: func(items: list<option<string>>) -> list<option<string>>;
+        }""",
+        "bytes": "world demo { import take: func(b: list<u8>); export send: func() -> list<u8>; }",
         "inline": """package example:multi@0.1.0;
             world a {
                 import io: interface { write: func(s: string); }

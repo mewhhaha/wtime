@@ -156,7 +156,7 @@ fn interface_types(doc: const wcomp::WitDoc&, scope: i64, ids: i64[>..]&, labels
     }
 }
 
-fn world_types(out: u8[>..]&, doc: const wcomp::WitDoc&, order: const i64[:], err: u8[>..]&) {
+fn world_types(out: u8[>..]&, doc: const wcomp::WitDoc&, order: const i64[:], err: u8[>..]&, guest: bool = false) {
     var ids: i64[>..] = [];
     for idx in order {
         let w = doc.worlds[idx];
@@ -182,6 +182,15 @@ fn world_types(out: u8[>..]&, doc: const wcomp::WitDoc&, order: const i64[:], er
             out.append(" = ");
         } else { out.append("pub use "); }
         type_path(out, doc, -1, origin);
+        if guest && doc.typedefs[item.definition].kind == wcomp::WitItemKind.Resource {
+            if alias {
+                out.append(";\npub type ");
+                rust_ident(out, wcomp::wit_str(doc, item.local), IdentCase.Camel);
+                out.append("Borrow<'a> = ");
+            } else { out.append(";\npub use "); }
+            type_path(out, doc, -1, origin);
+            out.append(if alias { "Borrow<'a>" } else { "Borrow" });
+        }
         out.append(";\n\n");
     }
 }

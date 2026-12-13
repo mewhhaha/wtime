@@ -11,6 +11,9 @@ import subprocess
 import tempfile
 
 
+GUEST_CHECKS = Path(__file__).resolve().parents[1] / "tests/fixtures/bindgen"
+
+
 def fixtures(tests, tmp):
     for test, text in tests.items():
         raw = re.findall(r'r#"(.*?)"#', text, re.S)
@@ -78,6 +81,28 @@ def execute_host(source, test, code, tmp):
     return 1
 
 
+def execute_lists(test, code, tmp):
+    """Run the original arithmetic boundary checks and exercise the compiled guest."""
+    harness = re.search(r'let harness = format!\(\s*r#"(.*?)"#', test, re.S)
+    (tmp / "lists.rs").write_text(harness[1].format(code=code))
+    subprocess.run(["rustc", "--edition=2024", "-O", "lists.rs", "-o", "lists"], cwd=tmp, check=True, timeout=90)
+    checked = subprocess.run([tmp / "lists"], cwd=tmp, capture_output=True, timeout=15)
+    if checked.returncode:
+        raise RuntimeError(checked.stderr.decode())
+    subprocess.run(["node", GUEST_CHECKS / "lists.cjs"], cwd=tmp, check=True, timeout=15)
+    print("PASS list overflow checks, nested option round trips and nested list imports")
+
+
+def execute_resources(tmp):
+    subprocess.run(["node", GUEST_CHECKS / "resources.cjs"], cwd=tmp, check=True, timeout=15)
+    print("PASS guest resource borrows, transfers and destructor calls")
+
+
+def execute_mixed(tmp):
+    subprocess.run(["node", GUEST_CHECKS / "mixed.cjs"], cwd=tmp, check=True, timeout=15)
+    print("PASS spilled imports and exports, records, flags, all four variant cases and error return")
+
+
 def compile_guests(test, code, tmp):
     """Expand the original implementation snippets against the Goose-generated source."""
     templates = re.findall(r'let (\w+) = format!\(\s*r#"\s*(\{(?:guest_)?code\}.*?)"#', test, re.S)
@@ -85,7 +110,8 @@ def compile_guests(test, code, tmp):
     for name, template in templates:
         program = template.format(code=code, guest_code=code)
         (tmp / "guest.rs").write_text(program)
-        result = subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--crate-type=cdylib",
+        lists = "guest_checked_lists" in test
+        result = subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--crate-type=cdylib", *(["-O"] if lists else []),
                                  "--target=wasm32-unknown-unknown", "guest.rs", "-o", "guest.wasm"],
                                 cwd=tmp, capture_output=True, text=True, timeout=90)
         if name in diagnostics:
@@ -93,6 +119,12 @@ def compile_guests(test, code, tmp):
                 raise RuntimeError(f"expected {diagnostics[name]} in {name}: {result.stderr}")
         elif result.returncode or not (tmp / "guest.wasm").read_bytes().startswith(b"\0asm"):
             raise RuntimeError(f"failed to compile {name}: {result.stderr}")
+        if lists:
+            execute_lists(test, code, tmp)
+        if name == "valid_guest":
+            execute_resources(tmp)
+        if name == "full_guest":
+            execute_mixed(tmp)
         print("PASS wasm32", name)
     return len(templates)
 

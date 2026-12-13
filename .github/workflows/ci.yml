@@ -71,7 +71,7 @@ jobs:
           cargo build --locked --manifest-path "$reference/Cargo.toml"
           rustup target add wasm32-unknown-unknown
           python3 -B scripts/check_bindgen.py --oracle "$reference/target/debug/wtime-bindgen" --guest-execution
-          python3 -B scripts/check_bindgen_fixtures.py .cache/rust-oracle --host-only --execute-hosts
+          python3 -B scripts/check_bindgen_fixtures.py .cache/rust-oracle --compile-guests --execute-hosts
 
       - name: Check release inputs, profiles and generated execution vectors
         run: |
