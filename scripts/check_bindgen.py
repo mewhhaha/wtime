@@ -11,6 +11,8 @@ def execute_guest(tmp, source):
 struct Example;
 impl Guest for Example {
     fn transform(s: String, n: i32) -> String { format!("{s} = {}", offset(n)) }
+    fn echo(value: types::Message) -> types::Message { value }
+    fn maybe(value: Option<String>) -> Option<String> { value }
 }
 export!(Example);
 """)
@@ -30,6 +32,26 @@ for (const s of ["", "café", "🐥".repeat(20000), "again"]) {
     const len = mem.getUint32(result + 4, true);
     assert.equal(Buffer.from(guest.memory.buffer, start, len).toString(), s + " = -3");
     guest.cabi_post_transform(result);
+    // Record layout includes padding after the u8 and alignment for the u64.
+    const copy = guest.cabi_realloc(0, 0, 1, input.length);
+    new Uint8Array(guest.memory.buffer, copy, input.length).set(input);
+    const rec = guest.echo(23, 9876543210n, copy, input.length, 1);
+    const data = new DataView(guest.memory.buffer);
+    assert.equal(data.getUint8(rec), 23);
+    assert.equal(data.getBigUint64(rec + 8, true), 9876543210n);
+    assert.equal(Buffer.from(guest.memory.buffer, data.getUint32(rec+16, true), data.getUint32(rec+20, true)).toString(), s);
+    assert.equal(data.getUint8(rec + 24), 1);
+    guest.cabi_post_echo(rec);
+    const opt = guest.maybe(0, 0, 0);
+    assert.equal(new DataView(guest.memory.buffer).getUint8(opt), 0);
+    guest.cabi_post_maybe(opt);
+    const payload = guest.cabi_realloc(0, 0, 1, input.length);
+    new Uint8Array(guest.memory.buffer, payload, input.length).set(input);
+    const some = guest.maybe(1, payload, input.length);
+    const view = new DataView(guest.memory.buffer);
+    assert.equal(view.getUint8(some), 1);
+    assert.equal(Buffer.from(guest.memory.buffer, view.getUint32(some+4, true), view.getUint32(some+8, true)).toString(), s);
+    guest.cabi_post_maybe(some);
 }
 """], cwd=tmp, check=True, timeout=15)
 
@@ -83,7 +105,33 @@ def main():
                 export io: interface { read: func() -> string; }
             }
             world b { export io: interface { count: func(n: u32) -> u64; } }""",
-        "roundtrip": """world demo {
+        "aliases": """interface types { record id { raw: u64 } record other { raw: u64 } }
+            interface ops { use types.{id as token}; apply: func(v: token) -> token; }
+            world run { use types.{other as key}; import ops; export play: func(v: key) -> key; }""",
+        "ordered": """package acme:app@0.1.0;
+            interface z { convert: func(n: u32) -> u64; }
+            interface a { run: func(n: s32) -> s32; }
+            world demo { export z; export a; }""",
+        "records": """package acme:app@0.1.0; interface api {
+            record id { value: u64 }
+            record item { id: u32, name: string, a: s8, b: f32, c: f64, d: u16, e: char, f: bool }
+            lookup: func(key: id) -> id; rev: func(x: item) -> item;
+        } world app { use api.{id, item}; import api; export test: func(key: id) -> id; export rev: func(x: item) -> item; }""",
+        "handles": """interface handles {
+            record pair { fut: future<u32>, stm: stream<string>, err: error-context }
+            get: func() -> pair; put: func(v: pair);
+        } world handle-app { use handles.{pair}; import handles; export echo: func(v: pair) -> pair; }""",
+        "options": """interface api {
+            lookup: func(a: option<u64>, b: option<string>) -> option<string>;
+            floats: func(x: option<f64>, b: option<bool>, y: option<f32>) -> option<u64>;
+        } world app { import api; export api; }""",
+        "roundtrip": """interface types {
+            record message { tag: u8, id: u64, body: string, live: bool }
+        }
+        world demo {
+            use types.{message};
+            export echo: func(value: message) -> message;
+            export maybe: func(value: option<string>) -> option<string>;
             import offset: func(n: s32) -> s32;
             export transform: func(s: string, n: s32) -> string;
         }""",
@@ -114,7 +162,7 @@ def main():
     cases.extend([[name + ".wit", "--guest"] for name in
                   (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
     cases.extend([["inline.wit", "--guest", "--world", "b"], ["shared.wit", "--guest", "--world", "client"],
-                  ["demo.wit", "--guest", "-o", "out.rs"], ["directory", "--guest"], ["directory"]])
+                  ["demo.wit", "--guest", "-o", "out.rs"], ["directory", "--guest"], ["directory"], ["packages", "--guest"]])
     passed = 0
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -122,6 +170,12 @@ def main():
         directory.mkdir()
         (directory / "api.wit").write_text("package test:demo; interface api { hello: func(); }")
         (directory / "app.wit").write_text("package test:demo; world demo { export api; }")
+        packages = tmp / "packages"
+        dep = packages / "deps" / "acme-common"
+        dep.mkdir(parents=True)
+        (dep / "id.wit").write_text("package acme:common@0.2.0; interface shared { record id { value: u64 } }")
+        (packages / "api.wit").write_text("package test:pkg; interface api { use acme:common/shared@0.2.0.{id}; lookup: func(key: id) -> option<string>; }")
+        (packages / "world.wit").write_text("package test:pkg; world app { import api; export run: func(); }")
         for name, source in (programs | guest).items():
             (tmp / (name + ".wit")).write_text(source)
 

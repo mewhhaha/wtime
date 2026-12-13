@@ -402,21 +402,21 @@ fn emit_trait(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:],
     out.append("        ::core::result::Result::Ok(())\n    }\n\n");
 }
 
-fn collect_functions(doc: const wcomp::WitDoc&, start: i64, count: i64, functions: i64[>..]&, err: u8[>..]&) {
+fn collect_functions(doc: const wcomp::WitDoc&, start: i64, count: i64, functions: i64[>..]&, err: u8[>..]&, guest: bool = false) {
     for i in start..start + count {
         let id = doc.world_items[i].func;
         if id < 0 { continue; }
-        add_function(doc, id, functions, err);
+        add_function(doc, id, functions, err, guest);
         if err.len > 0 { return; }
     }
 }
 
-fn add_function(doc: const wcomp::WitDoc&, id: i64, functions: i64[>..]&, err: u8[>..]&) {
+fn add_function(doc: const wcomp::WitDoc&, id: i64, functions: i64[>..]&, err: u8[>..]&, guest: bool = false) {
     let f = doc.funcs[id];
     for k in f.params_start..f.params_start + f.params_len {
-        if !primitive(wcomp::wit_str(doc, doc.params[k].ty)) { err.append("unsupported WIT feature: non-scalar function parameter"); return; }
+        if !guest && !primitive(wcomp::wit_str(doc, doc.params[k].ty)) { err.append("unsupported WIT feature: non-scalar function parameter"); return; }
     }
-    if f.has_result && !primitive(wcomp::wit_str(doc, f.result_ty)) { err.append("unsupported WIT feature: non-scalar function result"); return; }
+    if !guest && f.has_result && !primitive(wcomp::wit_str(doc, f.result_ty)) { err.append("unsupported WIT feature: non-scalar function result"); return; }
     var j = functions.len;
     functions.push(id);
     while j > 0 && earlier(wcomp::wit_str(doc, f.name), wcomp::wit_str(doc, doc.funcs[functions[j-1]].name)) {
@@ -444,9 +444,9 @@ fn interface_id(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, out: u8[>
     wcomp::wit_interface_id(doc, iface, out);
 }
 
-fn interface_functions(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, ids: i64[>..]&, err: u8[>..]&) {
+fn interface_functions(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, ids: i64[>..]&, err: u8[>..]&, guest: bool = false) {
     for id in iface.funcs_start..iface.funcs_start + iface.funcs_len {
-        add_function(doc, id, ids, err);
+        add_function(doc, id, ids, err, guest);
         if err.len != 0 { return; }
     }
 }

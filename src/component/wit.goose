@@ -27,6 +27,8 @@ struct WitParam {
 }
 
 struct WitFunc {
+    // Nonnegative indices denote an interface, -1-index denotes a world.
+    scope: i64 = -1,
     asynchronous: bool = false,
     name: WitSpan = WitSpan {},
     params_start: i64 = 0,
@@ -187,7 +189,7 @@ fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan, 
         res_ty = wit_read_type_expr(src, pos);
     }
     let _ = wit_expect_char(src, pos, ';');
-    doc.funcs.push(WitFunc { name: name, asynchronous: asynchronous, params_start: pstart, params_len: plen, has_result: has_res, result_ty: res_ty });
+    doc.funcs.push(WitFunc { scope: -1-doc.worlds.len, name: name, asynchronous: asynchronous, params_start: pstart, params_len: plen, has_result: has_res, result_ty: res_ty });
     return true;
 }
 
@@ -320,6 +322,7 @@ fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, inli
             }
         }
     }
+    for i in fstart..doc.funcs.len { doc.funcs[i].scope = doc.interfaces.len; }
     doc.interfaces.push(WitInterface {
         inline_item: inline_item,
         package_name: doc.package_name,

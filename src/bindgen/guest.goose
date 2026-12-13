@@ -4,6 +4,8 @@ import std;
 import component.wit;
 import bindgen.ident;
 import bindgen.world;
+import bindgen.guest_types;
+import component.layout;
 
 // Text emitted into the user's Rust guest, independent of the selected world.
 let GUEST_RUNTIME = embed_file("guest_runtime.txt");
@@ -25,12 +27,12 @@ fn guest_signature(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, 
         rust_ident(base, wcomp::wit_str(doc, p.name));
         let id = unique(params, base);
         format(out, at_name(params, id), ": ");
-        rust_type(out, wcomp::wit_str(doc, p.ty));
+        guest_type(out, doc, f.scope, wcomp::wit_str(doc, p.ty));
     }
     out.push(')');
     if f.has_result {
         out.append(" -> ");
-        rust_type(out, wcomp::wit_str(doc, f.result_ty));
+        guest_type(out, doc, f.scope, wcomp::wit_str(doc, f.result_ty));
     }
 }
 
@@ -42,27 +44,48 @@ fn guest_core_signature(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitF
     var n: i64 = 0;
     for i in f.params_start..f.params_start+f.params_len {
         let ty = wcomp::wit_str(doc, doc.params[i].ty);
-        let width: i64 = if ty == "string" { 2 } else { 1 };
-        for j in width {
-            if n != 0 { out.append(", "); }
-            format(out, prefix, n, ": ", core_type(ty));
-            n += 1;
+        let layout = guest_layout(doc, f.scope, ty);
+        if layout.flat == 0 { err.append("unsupported WIT feature: guest parameter type"); return 0; }
+        if layout.optional {
+            for j in layout.flat {
+                if n != 0 { out.append(", "); }
+                format(out, prefix, n, ": ", if j == 0 { "i32" } else { core_type(ty[7..ty.len-1]) });
+                n += 1;
+            }
+            continue;
+        }
+        let count = if layout.definition < 0 { 1 } else { doc.typedefs[layout.definition].fields_len };
+        for j in count {
+            let field = guest_field(doc, layout, ty, j);
+            let width: i64 = if field == "string" { 2 } else { 1 };
+            for k in width {
+                if n != 0 { out.append(", "); }
+                format(out, prefix, n, ": ", core_type(field));
+                n += 1;
+            }
         }
     }
     if n > 16 && err.len == 0 { err.append("unsupported WIT feature: spilled guest parameters"); }
     let ret = wcomp::wit_str(doc, f.result_ty);
-    if importing && ret == "string" {
+    let result = guest_layout(doc, f.scope, ret);
+    if f.has_result && result.flat == 0 { err.append("unsupported WIT feature: guest result type"); return 0; }
+    if importing && result.flat > 1 {
         if n > 0 { out.append(", "); }
         format(out, prefix, n, ": i32");
         n += 1;
     }
     out.push(')');
-    if f.has_result && !(importing && ret == "string") { format(out, " -> ", core_type(ret)); }
+    if result.flat == 1 { format(out, " -> ", core_type(guest_field(doc, result, ret, 0))); }
+    else if !importing && result.flat > 1 { out.append(" -> i32"); }
     return n;
 }
 
 fn guest_lift(out: u8[>..]&, rt: const u8[:], ty: const u8[:], raw: const u8[:]) {
-    if ty == "s32" || ty == "s64" || ty == "f32" || ty == "f64" { out.append(raw); }
+    if guest_handle(ty) {
+        out.push('<');
+        guest_scalar_type(out, ty, rt != "_rt");
+        format(out, ">::new((", raw, ") as u32)");
+    } else if ty == "s32" || ty == "s64" || ty == "f32" || ty == "f64" { out.append(raw); }
     else if ty == "bool" { format(out, "(", raw, ") != 0"); }
     else if ty == "char" { format(out, rt, "::char_from_i32(", raw, ")"); }
     else {
@@ -72,7 +95,8 @@ fn guest_lift(out: u8[>..]&, rt: const u8[:], ty: const u8[:], raw: const u8[:])
 }
 
 fn guest_lower(out: u8[>..]&, ty: const u8[:], value: const u8[:]) {
-    if ty == "f32" || ty == "f64" { out.append(value); }
+    if guest_handle(ty) { format(out, "(", value, ").raw() as i32"); }
+    else if ty == "f32" || ty == "f64" { out.append(value); }
     else if ty == "bool" { format(out, "i32::from(", value, ")"); }
     else if ty == "char" { format(out, "(", value, ") as u32 as i32"); }
     else { format(out, "(", value, ") as ", core_type(ty)); }
@@ -88,36 +112,28 @@ fn guest_import(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, lin
     format(out, " {\n    #[link(wasm_import_module = \"", link, "\")]\n    unsafe extern \"C\" {\n        #[link_name = \"", name, "\"]\n        fn __wtime_imp");
     guest_core_signature(out, doc, f, "a", true, err);
     out.append(";\n    }\n    let mut __wtime_cleanup: ::std::vec::Vec<(*mut u8, usize, usize)> = ::std::vec::Vec::new();\n");
+    if err.len > 0 { return; }
     var args: u8[>..] = [];
     var temp: i64 = 0;
     for i in f.params_len {
         let ty = wcomp::wit_str(doc, doc.params[f.params_start+i].ty);
-        let value = at_name(params, i);
-        if i > 0 { args.append(", "); }
-        if ty == "string" {
-            format(out, "    let __wtime_sv_", temp, " = ", value, ";\n    let (__wtime_sl_", temp, ", _) = ", rt,
-                "::checked_list_byte_len(__wtime_sv_", temp, ".len(), 1, 1);\n    let __wtime_sp_", temp,
-                " = __wtime_sv_", temp, ".as_ptr() as usize as i32;\n");
-            format(args, "__wtime_sp_", temp, ", __wtime_sl_", temp);
-            temp += 1;
-        } else { guest_lower(args, ty, value); }
+        guest_lower_flat(out, args, doc, f.scope, ty, at_name(params, i), rt, temp, true);
     }
-    if ret == "string" {
-        format(out, "    let mut __wtime_ret_area = ", rt, "::RetArea::<8>([0u8; 8]);\n");
+    let result = guest_layout(doc, f.scope, ret);
+    if result.flat > 1 {
+        format(out, "    let mut __wtime_ret_area = ", rt, "::RetArea::<", result.size, ">([0u8; ", result.size, "]);\n");
         if args.len > 0 { args.append(", "); }
         args.append("__wtime_ret_area.0.as_mut_ptr() as usize as i32");
     }
     out.append("    // SAFETY: All Canonical ABI arguments and return area pointers are valid for this call.\n    ");
-    if f.has_result && ret != "string" { out.append("let __wtime_raw_ret = "); }
+    if result.flat == 1 { out.append("let __wtime_raw_ret = "); }
     format(out, "unsafe { __wtime_imp(", args, ") };\n    for (__wtime_ptr, __wtime_sz, __wtime_al) in __wtime_cleanup {\n");
     format(out, "        // SAFETY: Buffer was allocated by \x60", rt, "::alloc_bytes\x60 for this call.\n        unsafe { ", rt, "::dealloc_bytes(__wtime_ptr, __wtime_sz, __wtime_al) };\n    }\n");
-    if ret == "string" {
-        format(out, "    let __wtime_src_", temp, ": *const u8 = __wtime_ret_area.0.as_ptr();\n    unsafe { ", rt,
-            "::lift_string(", rt, "::read_u32(__wtime_src_", temp, ") as i32, ", rt, "::read_u32(__wtime_src_", temp, ".add(4)) as i32) }\n");
-    } else if f.has_result {
-        out.append("    ");
-        guest_lift(out, rt, ret, "__wtime_raw_ret");
-        out.push('\n');
+    if f.has_result {
+        var expr: u8[>..] = [];
+        var slot: i64 = 0;
+        guest_decode(out, expr, doc, f.scope, ret, rt, slot, temp, true);
+        format(out, "    ", expr, "\n");
     }
     out.append("}\n\n");
 }
@@ -127,42 +143,34 @@ fn guest_export(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, met
     format(out, "#[doc(hidden)]\n", GUEST_ALLOW, "pub unsafe fn _export_", helper, "<__WtimeT: ", trait_name, ">");
     guest_core_signature(out, doc, f, "__wtime_arg", false, err);
     out.append(" {\n");
+    if err.len > 0 { return; }
     var slot: i64 = 0;
+    var temp: i64 = 0;
+    var args: u8[>..] = [];
     for i in f.params_len {
         let ty = wcomp::wit_str(doc, doc.params[f.params_start+i].ty);
-        format(out, "    let __wtime_param_", i, " = ");
-        if ty == "string" {
-            format(out, "unsafe { ", rt, "::lift_string(__wtime_arg", slot, ", __wtime_arg", slot+1, ") }");
-            slot += 2;
-        } else {
-            var raw: u8[>..] = [];
-            format(raw, "__wtime_arg", slot);
-            guest_lift(out, rt, ty, raw);
-            slot += 1;
-        }
-        out.append(";\n");
+        var expr: u8[>..] = [];
+        guest_decode(out, expr, doc, f.scope, ty, rt, slot, temp, false);
+        format(out, "    let __wtime_param_", temp, " = ", expr, ";\n");
+        if i > 0 { args.append(", "); }
+        format(args, "__wtime_param_", temp);
+        temp += 1;
     }
     out.append("    ");
     if f.has_result { out.append("let __wtime_res = "); }
-    format(out, "<__WtimeT as ", trait_name, ">::", method, "(");
-    for i in f.params_len {
-        if i > 0 { out.append(", "); }
-        format(out, "__wtime_param_", i);
-    }
-    out.append(");\n");
+    format(out, "<__WtimeT as ", trait_name, ">::", method, "(", args, ");\n");
     let ret = wcomp::wit_str(doc, f.result_ty);
-    if ret == "string" {
-        let t = f.params_len;
-        format(out, "    static __WTIME_RET: ", rt, "::SyncRetArea<8> = ", rt, "::SyncRetArea::new();\n    let __wtime_rptr = __WTIME_RET.as_mut_ptr();\n");
-        format(out, "    let __wtime_dst_", t, ": *mut u8 = __wtime_rptr;\n    let (__wtime_msp_", t+1, ", __wtime_msl_", t+1, ") = ", rt, "::leak_string(__wtime_res);\n");
-        format(out, "    unsafe { ", rt, "::write_u32(__wtime_dst_", t, ", __wtime_msp_", t+1, " as u32); ", rt, "::write_u32(__wtime_dst_", t, ".add(4), __wtime_msl_", t+1, " as u32); }\n    __wtime_rptr as usize as i32\n}\n\n");
+    let result = guest_layout(doc, f.scope, ret);
+    if result.flat > 1 {
+        format(out, "    static __WTIME_RET: ", rt, "::SyncRetArea<", result.size, "> = ", rt, "::SyncRetArea::new();\n    let __wtime_rptr = __WTIME_RET.as_mut_ptr();\n");
+        guest_store_result(out, doc, result, ret, rt, temp);
+        out.append("    __wtime_rptr as usize as i32\n}\n\n");
         format(out, "#[doc(hidden)]\n", GUEST_ALLOW, "pub unsafe fn _post_return_", helper, "(__wtime_ret_ptr: i32) {\n");
-        out.append("    let __wtime_ptr = __wtime_ret_ptr as u32 as usize as *const u8;\n    let __wtime_pp_0: *const u8 = __wtime_ptr;\n");
-        format(out, "    unsafe { ", rt, "::dealloc_bytes(", rt, "::read_u32(__wtime_pp_0) as usize as *mut u8, ", rt, "::read_u32(__wtime_pp_0.add(4)) as usize, 1) };\n");
+        guest_post_return(out, doc, result, rt);
     } else if f.has_result {
-        out.append("    ");
-        guest_lower(out, ret, "__wtime_res");
-        out.push('\n');
+        var expr: u8[>..] = [];
+        guest_lower_flat(out, expr, doc, f.scope, ret, "__wtime_res", rt, temp, false);
+        format(out, "    ", expr, "\n");
     }
     out.append("}\n\n");
 }
@@ -188,7 +196,7 @@ fn guest_shim(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, helpe
         format(out, "arg", j);
     }
     out.append(") }\n        }\n");
-    if wcomp::wit_str(doc, f.result_ty) == "string" {
+    if guest_layout(doc, f.scope, wcomp::wit_str(doc, f.result_ty)).flat > 1 {
         format(out, "        #[unsafe(export_name = \"cabi_post_", export_name, extern_decl, symbol, "_post(ret_ptr: i32) {\n");
         out.append("            // SAFETY: Host invokes \x60cabi_post_*\x60 with the pointer returned by the export.\n");
         format(out, "            unsafe { $($path)*::", path, "_post_return_", helper, "(ret_ptr) }\n        }\n");
@@ -226,6 +234,7 @@ fn guest_functions(out: u8[>..]&, shims: u8[>..]&, doc: const wcomp::WitDoc&, im
         } else { method_ident(base, wcomp::wit_str(doc, f.name)); }
         let idx = unique(used, base);
         guest_import(out, doc, f, if iface { link } else { "$root" }, at_name(used, idx), rt, err);
+        if err.len > 0 { return; }
     }
     if exports.len == 0 { return; }
     var trait_name: u8[>..] = [];
@@ -258,6 +267,7 @@ fn guest_functions(out: u8[>..]&, shims: u8[>..]&, doc: const wcomp::WitDoc&, im
         var helper: u8[>..] = [];
         format(helper, prefix, plain(method));
         guest_export(out, doc, f, method, helper, trait_name, rt, err);
+        if err.len > 0 { return; }
         guest_shim(shims, doc, f, helper, module_name, link, err);
     }
 }
@@ -332,6 +342,9 @@ fn generate_guest(doc: const wcomp::WitDoc&, order: const i64[:], out: u8[>..]&,
     out.append("// Do not edit by hand.\n\n");
     out.append(GUEST_RUNTIME);
     out.push('\n');
+    guest_handles(out, doc, order);
+    guest_world_types(out, doc, order, err);
+    if err.len > 0 { return; }
     var names = Names {};
     var modules: GuestModule[>..] = [];
     var sorted: i64[>..] = [];
@@ -345,11 +358,12 @@ fn generate_guest(doc: const wcomp::WitDoc&, order: const i64[:], out: u8[>..]&,
         interface_id(doc, iface, link);
         format(out, "/// Generated guest bindings for WIT interface \x60", link, "\x60.\n#[allow(dead_code, unused_imports, unused_variables, clippy::all)]\npub mod ", module_name, " {\n");
         format(out, "    /// Canonical WIT interface identifier used during component linking.\n    pub const INTERFACE_NAME: &str = \"", link, "\";\n\n");
-        if iface.types_len > 0 || iface.uses_len > 0 { err.append("unsupported WIT feature: guest interface types"); return; }
+        guest_types(out, doc, idx, err);
+        if err.len > 0 { return; }
         var imports: i64[>..] = [];
         var exports: i64[>..] = [];
-        if m.imports { interface_functions(doc, iface, imports, err); }
-        if m.exports { interface_functions(doc, iface, exports, err); }
+        if m.imports { interface_functions(doc, iface, imports, err, true); }
+        if m.exports { interface_functions(doc, iface, exports, err, true); }
         if err.len > 0 { return; }
         var body: u8[>..] = [];
         modules[idx].start = interface_shims.len;
@@ -368,20 +382,269 @@ fn generate_guest(doc: const wcomp::WitDoc&, order: const i64[:], out: u8[>..]&,
         let name = wcomp::wit_str(doc, w.name);
         var imports: i64[>..] = [];
         var exports: i64[>..] = [];
-        collect_functions(doc, w.imports_start, w.imports_len, imports, err);
-        collect_functions(doc, w.exports_start, w.exports_len, exports, err);
+        collect_functions(doc, w.imports_start, w.imports_len, imports, err, true);
+        collect_functions(doc, w.exports_start, w.exports_len, exports, err, true);
         if err.len > 0 { return; }
         var shims: u8[>..] = [];
         guest_functions(out, shims, doc, imports, exports, name, "", i == 0, err);
         if err.len > 0 { return; }
+        var ordered: i64[>..] = [];
         for j in w.exports_start..w.exports_start+w.exports_len {
             let item = doc.world_items[j];
             if item.iface < 0 { continue; }
-            let m = modules[item.iface];
+            var key: u8[>..] = [];
+            interface_id(doc, doc.interfaces[item.iface], key);
+            var k = ordered.len;
+            ordered.push(item.iface);
+            while k > 0 {
+                var prev: u8[>..] = [];
+                interface_id(doc, doc.interfaces[ordered[k-1]], prev);
+                if !earlier(key, prev) { break; }
+                ordered[k] = ordered[k-1];
+                k -= 1;
+            }
+            ordered[k] = item.iface;
+        }
+        for id in ordered {
+            let m = modules[id];
             shims.append(interface_shims[m.start..m.end]);
         }
         var snake: u8[>..] = [];
         rust_ident(snake, name);
         guest_macro(out, snake, i == 0, shims);
+    }
+}
+
+fn guest_field(doc: const wcomp::WitDoc&, layout: GuestLayout, ty: const u8[:], i: i64) -> const u8[:] {
+    if layout.definition < 0 { return ty; }
+    return wcomp::wit_str(doc, doc.params[doc.typedefs[layout.definition].fields_start+i].ty);
+}
+
+fn guest_field_name(out: u8[>..]&, doc: const wcomp::WitDoc&, layout: GuestLayout, i: i64) {
+    rust_ident(out, wcomp::wit_str(doc, doc.params[doc.typedefs[layout.definition].fields_start+i].name));
+}
+
+fn guest_lower_flat(out: u8[>..]&, args: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:],
+    value: const u8[:], rt: const u8[:], temp: i64&, importing: bool) {
+    let layout = guest_layout(doc, scope, ty);
+    if layout.optional {
+        let inner = ty[7..ty.len-1];
+        let core = core_type(inner);
+        var tuple: u8[>..] = [];
+        for i in layout.flat {
+            if i > 0 { tuple.append(", "); }
+            format(tuple, "__wtime_opt_", temp, "_", i);
+        }
+        temp += 1;
+        if args.len > 0 { args.append(", "); }
+        args.append(tuple);
+        format(out, "    let (", tuple, ") = match &(", value, ") {\n        ::core::option::Option::None => (0i32, ");
+        if inner == "string" { out.append("0i32, 0i32"); }
+        else { format(out, if core[0] == 'f' { "0.0" } else { "0" }, core); }
+        out.append("),\n        ::core::option::Option::Some(__wtime_inner) => {\n");
+        if inner == "string" {
+            format(out, "            let __wtime_sv_", temp, " = __wtime_inner;\n            let (__wtime_sl_", temp, ", _) = ", rt,
+                "::checked_list_byte_len(__wtime_sv_", temp, ".len(), 1, 1);\n            let __wtime_sp_", temp,
+                " = __wtime_sv_", temp, ".as_ptr() as usize as i32;\n            (1i32, __wtime_sp_", temp, ", __wtime_sl_", temp, ")");
+            temp += 1;
+        } else {
+            out.append("            (1i32, ");
+            guest_lower(out, inner, "*__wtime_inner");
+            out.push(')');
+        }
+        out.append("\n        }\n    };\n");
+        return;
+    }
+    let record = layout.definition >= 0;
+    let count = if record { doc.typedefs[layout.definition].fields_len } else { 1 };
+    let rec = temp;
+    if record {
+        format(out, "    let __wtime_rec_", rec, " = ", if importing { "&" } else { "" }, "(", value, ");\n");
+        temp += 1;
+    }
+    for i in count {
+        if args.len > 0 { args.append(", "); }
+        let field = guest_field(doc, layout, ty, i);
+        var raw: u8[>..] = [];
+        if record {
+            if field == "string" { raw.append("(&"); }
+            format(raw, "__wtime_rec_", rec, ".");
+            guest_field_name(raw, doc, layout, i);
+            if field == "string" { raw.push(')'); }
+        } else { raw.append(value); }
+        if field == "string" {
+            format(out, "    let __wtime_sv_", temp, " = ", raw, ";\n    let (__wtime_sl_", temp, ", _) = ", rt,
+                "::checked_list_byte_len(__wtime_sv_", temp, ".len(), 1, 1);\n    let __wtime_sp_", temp,
+                " = __wtime_sv_", temp, ".as_ptr() as usize as i32;\n");
+            format(args, "__wtime_sp_", temp, ", __wtime_sl_", temp);
+            temp += 1;
+        } else { guest_lower(args, field, raw); }
+    }
+}
+
+fn guest_read(out: u8[>..]&, rt: const u8[:], ty: const u8[:], src: i64) {
+    if ty == "string" {
+        format(out, "unsafe { ", rt, "::lift_string(", rt, "::read_u32(__wtime_src_", src, ") as i32, ", rt, "::read_u32(__wtime_src_", src, ".add(4)) as i32) }");
+        return;
+    }
+    let handle = guest_handle(ty);
+    if handle {
+        out.push('<');
+        guest_scalar_type(out, ty, rt != "_rt");
+        out.append(">::new(");
+    } else if ty == "char" { format(out, rt, "::char_from_i32("); }
+    else if ty[0] == 'f' { format(out, ty, "::from_bits("); }
+    format(out, "unsafe { ", rt, "::read_u", wcomp::canon_prim_size(ty)*8, "(__wtime_src_", src, ") }");
+    if handle || ty[0] == 'f' { out.push(')'); }
+    else if ty == "char" { out.append(" as i32)"); }
+    else if ty == "bool" { out.append(" != 0"); }
+    else if ty[0] == 's' { format(out, " as i", ty[1..]); }
+}
+
+fn guest_decode(out: u8[>..]&, expr: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:],
+    rt: const u8[:], slot: i64&, temp: i64&, importing: bool) {
+    let layout = guest_layout(doc, scope, ty);
+    let memory = importing && layout.flat > 1;
+    let record = layout.definition >= 0;
+    let count = if record { doc.typedefs[layout.definition].fields_len } else { 1 };
+    let src = temp;
+    if memory {
+        format(out, "    let __wtime_src_", src, ": *const u8 = __wtime_ret_area.0.as_ptr();\n");
+        temp += 1;
+    }
+    if layout.optional {
+        let inner = ty[7..ty.len-1];
+        format(expr, if memory { "__wtime_mlopt_" } else { "__wtime_lopt_" }, temp);
+        temp += 1;
+        format(out, "    let ", expr, " = match ");
+        if memory { format(out, "unsafe { ", rt, "::read_u8(__wtime_src_", src, ") }"); }
+        else { format(out, "(__wtime_arg", slot, ") as u32"); }
+        out.append(" {\n        0 => ::core::option::Option::None,\n        1 => {\n");
+        if memory {
+            format(out, "            let __wtime_src_", temp, ": *const u8 = unsafe { __wtime_src_", src, ".add(", layout.align, ") };\n");
+        }
+        out.append("            ::core::option::Option::Some(");
+        if memory { guest_read(out, rt, inner, temp); temp += 1; }
+        else if inner == "string" { format(out, "unsafe { ", rt, "::lift_string(__wtime_arg", slot+1, ", __wtime_arg", slot+2, ") }"); }
+        else {
+            var raw: u8[>..] = [];
+            format(raw, "__wtime_arg", slot+1);
+            guest_lift(out, rt, inner, raw);
+        }
+        out.append(")\n        }\n        _ => ::core::panic!(\"invalid option discriminant\"),\n    };\n");
+        slot += layout.flat;
+        return;
+    }
+    if record {
+        guest_type(expr, doc, scope, ty);
+        expr.append(" { ");
+    }
+    var offset: i64 = 0;
+    for i in count {
+        let field = guest_field(doc, layout, ty, i);
+        var val: u8[>..] = [];
+        if memory {
+            if record {
+                offset = abi_align(offset, wcomp::canon_prim_align(field) as i64);
+                format(out, "    let __wtime_src_", temp, ": *const u8 = unsafe { __wtime_src_", src, ".add(", offset, ") };\n");
+                temp += 1;
+                offset += wcomp::canon_prim_size(field) as i64;
+            }
+            guest_read(val, rt, field, temp-1);
+        } else if field == "string" {
+            format(val, "unsafe { ", rt, "::lift_string(__wtime_arg", slot, ", __wtime_arg", slot+1, ") }");
+            slot += 2;
+        } else {
+            var raw: u8[>..] = [];
+            if importing { raw.append("__wtime_raw_ret"); }
+            else { format(raw, "__wtime_arg", slot); }
+            guest_lift(val, rt, field, raw);
+            slot += 1;
+        }
+        if record {
+            let prefix = if memory { "__wtime_mrf_" } else { "__wtime_rf_" };
+            format(out, "    let ", prefix, temp, " = ", val, ";\n");
+            if i > 0 { expr.append(", "); }
+            guest_field_name(expr, doc, layout, i);
+            format(expr, ": ", prefix, temp);
+            temp += 1;
+        } else { expr.append(val); }
+    }
+    if record { expr.append(" }"); }
+}
+
+fn guest_write(out: u8[>..]&, rt: const u8[:], field: const u8[:], raw: const u8[:], t: i64, temp: i64&, indent: const u8[:]) {
+    if field == "string" {
+        format(out, indent, "let (__wtime_msp_", temp, ", __wtime_msl_", temp, ") = ", rt, "::leak_string(", raw, ");\n");
+        format(out, indent, "unsafe { ", rt, "::write_u32(__wtime_dst_", t, ", __wtime_msp_", temp, " as u32); ", rt, "::write_u32(__wtime_dst_", t, ".add(4), __wtime_msl_", temp, " as u32); }\n");
+        temp += 1;
+    } else {
+        let bits = wcomp::canon_prim_size(field)*8;
+        format(out, indent, "unsafe { ", rt, "::write_u", bits, "(__wtime_dst_", t, ", ");
+        if guest_handle(field) { format(out, "(", raw, ").raw()"); }
+        else if field == "bool" { format(out, "u8::from(", raw, ")"); }
+        else if field[0] == 'f' { format(out, field, "::to_bits(", raw, ")"); }
+        else { format(out, "(", raw, ") as u", bits); }
+        out.append(") };\n");
+    }
+}
+
+fn guest_store_result(out: u8[>..]&, doc: const wcomp::WitDoc&, layout: GuestLayout, ty: const u8[:], rt: const u8[:], temp: i64&) {
+    let record = layout.definition >= 0;
+    let count = if record { doc.typedefs[layout.definition].fields_len } else { 1 };
+    let dst = temp;
+    format(out, "    let __wtime_dst_", dst, ": *mut u8 = __wtime_rptr;\n");
+    temp += 1;
+    if layout.optional {
+        format(out, "    match __wtime_res {\n        ::core::option::Option::None => unsafe { ", rt, "::write_u8(__wtime_dst_", dst, ", 0) },\n");
+        format(out, "        ::core::option::Option::Some(__wtime_p) => {\n            unsafe { ", rt, "::write_u8(__wtime_dst_", dst, ", 1) };\n");
+        format(out, "            let __wtime_dst_", temp, ": *mut u8 = unsafe { __wtime_dst_", dst, ".add(", layout.align, ") };\n");
+        temp += 1;
+        guest_write(out, rt, ty[7..ty.len-1], "__wtime_p", temp-1, temp, "            ");
+        out.append("        }\n    }\n");
+        return;
+    }
+    let rec = temp;
+    if record { format(out, "    let __wtime_mrec_", rec, " = (__wtime_res);\n"); temp += 1; }
+    var offset: i64 = 0;
+    for i in count {
+        let field = guest_field(doc, layout, ty, i);
+        var raw: u8[>..] = [];
+        if record {
+            format(raw, "__wtime_mrec_", rec, ".");
+            guest_field_name(raw, doc, layout, i);
+            offset = abi_align(offset, wcomp::canon_prim_align(field) as i64);
+            format(out, "    let __wtime_dst_", temp, ": *mut u8 = unsafe { __wtime_dst_", dst, ".add(", offset, ") };\n");
+            temp += 1;
+            offset += wcomp::canon_prim_size(field) as i64;
+        } else { raw.append("__wtime_res"); }
+        let t = temp-1;
+        guest_write(out, rt, field, raw, t, temp, "    ");
+    }
+}
+
+fn guest_post_return(out: u8[>..]&, doc: const wcomp::WitDoc&, layout: GuestLayout, rt: const u8[:]) {
+    if !layout.cleanup { out.append("    let _ = __wtime_ret_ptr;\n"); return; }
+    out.append("    let __wtime_ptr = __wtime_ret_ptr as u32 as usize as *const u8;\n    let __wtime_pp_0: *const u8 = __wtime_ptr;\n");
+    if layout.optional {
+        format(out, "    if unsafe { ", rt, "::read_u8(__wtime_pp_0) } == 1 {\n        let __wtime_pp_1: *const u8 = unsafe { __wtime_pp_0.add(", layout.align, ") };\n");
+        format(out, "        unsafe { ", rt, "::dealloc_bytes(", rt, "::read_u32(__wtime_pp_1) as usize as *mut u8, ", rt, "::read_u32(__wtime_pp_1.add(4)) as usize, 1) };\n    }\n");
+        return;
+    }
+    let record = layout.definition >= 0;
+    let count = if record { doc.typedefs[layout.definition].fields_len } else { 1 };
+    var offset: i64 = 0;
+    var n: i64 = 0;
+    for i in count {
+        let field = guest_field(doc, layout, "string", i);
+        offset = abi_align(offset, wcomp::canon_prim_align(field) as i64);
+        if field == "string" {
+            if record {
+                n += 1;
+                format(out, "    let __wtime_pp_", n, ": *const u8 = unsafe { __wtime_pp_0.add(", offset, ") };\n");
+            }
+            format(out, "    unsafe { ", rt, "::dealloc_bytes(", rt, "::read_u32(__wtime_pp_", n, ") as usize as *mut u8, ", rt, "::read_u32(__wtime_pp_", n, ".add(4)) as usize, 1) };\n");
+        }
+        offset += wcomp::canon_prim_size(field) as i64;
     }
 }
