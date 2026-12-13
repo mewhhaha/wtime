@@ -15,6 +15,45 @@ ROOT = Path(__file__).resolve().parents[1]
 GUESTS = ROOT / "tests/fixtures/wasi"
 
 
+def check_prelink(elf):
+    guest = GUESTS / "http-missing.wasm"
+    result = subprocess.run([elf, "--allow-files", GUESTS, "--", guest, "missing"],
+                            capture_output=True, timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, b"", b"wtime-run: HTTP server failed: Link: missing component import 'nonexistent:pkg/missing@0.1.0'\n"
+    ), result
+    print("  [PASS] preview 2 server rejects missing imports before starting listeners")
+
+
+def check_serve_errors(runner):
+    def run(guest):
+        result = subprocess.run([runner, "serve", "--addr", "127.0.0.1:0", "--no-http2", "--workers", "2", guest],
+                                capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout, result
+        return result.stderr
+
+    missing = GUESTS / "http-missing.wasm"
+    assert run(missing) == (
+        f"wtime-run: `{missing}` does not export 'wasi:http/incoming-handler@0.2.0' (0.2.x) "
+        "or 'wasi:http/handler@0.3.0' (0.3.x)\n"
+    ).encode()
+    with tempfile.TemporaryDirectory() as td:
+        raw = (GUESTS / "http-limits.wasm").read_bytes()
+        guest = Path(td) / "invalid.wasm"
+        guest.write_bytes(b"abc")
+        assert run(guest) == f"wtime-run: `{guest}` is not a WebAssembly Component Model binary\n".encode()
+        guest.write_bytes(raw[:8] + b"\x07")
+        assert run(guest) == (
+            f"wtime-run: failed to compile `{guest}`: Decode: unexpected end of component binary at offset 9\n"
+        ).encode()
+        guest = Path(td) / "missing-clock.wasm"
+        guest.write_bytes(raw.replace(b"wasi:clocks/", b"wasi:broken/"))
+        message = run(guest)
+        assert message.endswith(
+            b"wtime-run: HTTP server failed: Link: missing component import 'wasi:broken/monotonic-clock@0.2.0'\n"
+        ), message
+
+
 def check_command(runner):
     def respond(listener):
         with listener.accept()[0] as conn:
@@ -800,6 +839,7 @@ def main():
     parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
     for runner in filter(None, (args.oracle, args.runner)):
+        check_serve_errors(runner)
         check_command(runner)
         check_server(runner)
         check_server(runner, regression=True)
@@ -812,7 +852,7 @@ def main():
         check_execution_limits(runner)
         check_workers(runner)
         check_access_log(runner)
-        print(f"{runner}: 1 timer and HTTP command, 78 HTTP/1.x server exchanges matched", flush=True)
+        print(f"{runner}: 4 serve errors, 1 timer and HTTP command, 78 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

@@ -332,6 +332,12 @@ fn main() {
         var ctx = wwasi::Preview2 {};
         var env = wrt::Store {};
         var options = wwasi::HttpServerConfig {};
+        if argv[2] == "missing" {
+            // No descriptor operations or worker starts are permitted before prelink.
+            options.max_requests = 0;
+            options.workers = 2;
+            exit(wwasi::serve_http_with_options(-1,raw,ctx,env,options));
+        }
         if argv[2] == "cap" {
             options.max_requests = 8;
             options.max_concurrent_connections = 16;

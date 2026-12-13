@@ -37,24 +37,26 @@ fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, k
     else { out.append(resp.body); }
 }
 
-fn http_respond(ctx: Preview2&, env: const wrt::Store&, raw: const u8[:], req: HttpMessage, response: HttpResponse&, limits: wrt::ExecutionLimits) -> wcomp::ComponentError {
-    var pool = wdec::Module {};
-    var eng = wrt::Engine { pool: pool, .. };
-    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+// Request processes inherit the prepared component and pristine Preview 2
+// resource identities. Only the child creates a Store or runs guest code.
+root struct HttpTemplate {
+    engine: wrt::Engine&,
+    context: Preview2&,
+}
+
+fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&, plan: const wcomp::ComponentPre&, req: HttpMessage, response: HttpResponse&, limits: wrt::ExecutionLimits) -> wcomp::ComponentError {
+    let eng = &template.engine;
     var store = wrt::Store {};
     wrt::store_init(store,eng);
     store.wasi_clock_origin = clock_ns() as! u64;
     store.wasi_env.append(env.wasi_env);
     store.wasi_env_starts.append(env.wasi_env_starts);
-    var linker = wcomp::ComponentLinker {};
-    let e = add_preview2(linker,ctx);
-    if e.kind != wcomp::ComponentErrorKind.None { return e; }
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
     wrt::set_execution_limits(store,limits);
     ctx.epoch_deadline = store.epoch_deadline;
-    let linked = wcomp::instantiate_component(eng,store,linker,raw,inst) { event, params, out =>
+    let linked = wcomp::instantiate_prepared(eng,store,plan,inst) { event, params, out =>
         preview2_call(ctx,store,inst,event,params,out)
     };
     if linked.kind != wcomp::ComponentErrorKind.None { return wcomp::component_error(linked.kind,linked.message); }
@@ -156,10 +158,9 @@ fn http_configure(ctx: Preview2&, config: const Preview2&) {
 // Keep the transport buffers separate from the guest resource table. The
 // guest can consume a handle, retain a stream or trap without affecting
 // another client or a subsequent request on the same connection.
-fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], config: const Preview2&,
+fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&,
     env: const wrt::Store&, status: u64, options: HttpServerConfig) {
-    var ctx = Preview2 {};
-    http_configure(ctx,config);
+    let ctx = &template.context;
     let req = peer.request;
     let head = http_bytes(arena,req.method) == "HEAD";
     let old = req.exchange.http10;
@@ -192,7 +193,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
         }
         ctx.transport = HttpTransport { reading: req.exchange.streaming, read_deadline: peer.deadline,
             fd: peer.fd, timeout_ns: options.write_timeout_ns, head: head, old: old, keep: peer.keep, .. };
-        let err = http_respond(ctx,env,raw,request,response,options.limits);
+        let err = http_respond(ctx,env,template,plan,request,response,options.limits);
         if ctx.transport.pending.len > 0 { http_put(arena,peer.pending,http_bytes(ctx,ctx.transport.pending)); }
         if ctx.transport.reading { peer.keep = false; }
         if ctx.epoch_expired {
@@ -255,7 +256,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
 // connections. Each peer can have at most one active handler. A worker
 // never accepts a new request, even on a pipelined connection.
 fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
-    raw: const u8[:], config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
+    template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
     var channel: u8[4] = [0;4];
     let child = native_request_worker(0,channel);
     if child < 0 { return false; }
@@ -282,7 +283,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
-    http_dispatch_request(arena,peer,raw,config,env,0,options);
+    http_dispatch_request(arena,peer,template,plan,config,env,0,options);
     let rc = http_send_until(peer.fd,http_bytes(arena,peer.output),clock_ns()+options.write_timeout_ns,peer.access.sent);
     close_file(peer.fd);
     // One seqpacket holds the disposition, any pipelined input (at most
@@ -343,7 +344,7 @@ fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerCo
 
 // Perform at most one read or write per ready peer. A complete pipelined
 // request in pending can advance even when poll reports no new input.
-fn http_peer_step<H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, raw: const u8[:], config: const Preview2&,
+fn http_peer_step<H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&,
     env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker&) -> bool {
     if peer.worker > 0 { return http_join_handler(arena,peer,options,w,H); }
     if peer.output.len != 0 {
@@ -409,14 +410,14 @@ fn http_peer_step<H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:]
         peer.requests += 1;
         peer.keep = peer.requests < options.max_requests_per_connection && !w.capped;
         let status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 17 { 413 } else { 400 };
-        if status == 0 && http_start_handler(arena,peer,peers,listener,raw,config,env,options,w) { return true; }
-        http_dispatch_request(arena,peer,raw,config,env,if status == 0 { 503 } else { status },options);
+        if status == 0 && http_start_handler(arena,peer,peers,listener,template,plan,config,env,options,w) { return true; }
+        http_dispatch_request(arena,peer,template,plan,config,env,if status == 0 { 503 } else { status },options);
     }
     peer.deadline = clock_ns()+options.write_timeout_ns;
     return true;
 }
 
-fn http_worker_loop<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
+fn http_worker_loop<H>(listener: i64, template: HttpTemplate&, plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig, w: HttpWorker&) -> i32 {
     var arena = Preview2 {};
     http_configure(arena,config);
@@ -476,7 +477,7 @@ fn http_worker_loop<H>(listener: i64, raw: const u8[:], config: const Preview2&,
             let draining = w.stop_at >= 0 || w.capped;
             var live = peers[i].worker > 0 || (peers[i].deadline > now && !(draining && reading));
             if live && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
-                live = http_peer_step(arena,peers[i],peers,listener,raw,config,env,options,w,H);
+                live = http_peer_step(arena,peers[i],peers,listener,template,plan,config,env,options,w,H);
             }
             // Join any completions already queued before cancelling a worker.
             if w.stop_at >= 0 && (now >= w.stop_at || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }
@@ -497,12 +498,24 @@ fn http_worker_loop<H>(listener: i64, raw: const u8[:], config: const Preview2&,
     return status;
 }
 
-fn run_http_server<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
-    options: HttpServerConfig, observe: bool) -> i32 {
+fn run_http_server<H>(listener: i64, eng: wrt::Engine&, plan: wcomp::ComponentPre&,
+    config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, observe: bool) -> i32 {
+    var linker = wcomp::ComponentLinker {};
+    var ctx = Preview2 {};
+    http_configure(ctx,config);
+    var err = add_preview2(linker,ctx);
+    if err.kind == wcomp::ComponentErrorKind.None { err = wcomp::prelink_component(eng,linker,plan); }
+    if err.kind != wcomp::ComponentErrorKind.None {
+        var line: u8[>..] = [];
+        format(line,"wtime-run: HTTP server failed: ",wcomp::component_error_name(err.kind),": ",err.message,"\n");
+        write_stderr(line);
+        return 1;
+    }
+    var template = HttpTemplate { engine: eng, context: ctx };
     if options.max_requests == 0 { return 0; }
     var worker = HttpWorker { collect: observe || options.access_log, .. };
     let count = worker_count(options);
-    if count == 1 { return http_worker_loop(listener,raw,config,env,options,worker,H); }
+    if count == 1 { return http_worker_loop(listener,template,plan,config,env,options,worker,H); }
     var children: HttpChild[>..] = [];
     let id = start_workers(children,count,worker);
     if id < 0 { return 1; }
@@ -511,7 +524,7 @@ fn run_http_server<H>(listener: i64, raw: const u8[:], config: const Preview2&, 
         local.max_concurrent_connections = options.max_concurrent_connections/count;
         if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
         if local.shutdown_fd >= 0 { close_file(local.shutdown_fd); local.shutdown_fd = -1; }
-        let status = http_worker_loop(listener,raw,config,env,local,worker,H);
+        let status = http_worker_loop(listener,template,plan,config,env,local,worker,H);
         close_file(listener);
         close_file(worker.channel);
         exit(status);
@@ -523,18 +536,16 @@ fn run_http_server<H>(listener: i64, raw: const u8[:], config: const Preview2&, 
 
 fn serve_http_with_metrics<H>(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig) -> i32 {
-    return run_http_server(listener,raw,config,env,options,true,H);
+    return http_server_inner(listener,false,"","",raw,config,env,options,true,H);
 }
 
 fn serve_http_with_options(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig) -> i32 {
-    return run_http_server(listener,raw,config,env,options,false) { m => let _ = m; };
+    return http_server_inner(listener,false,"","",raw,config,env,options,false) { m => let _ = m; };
 }
 
-fn http_handler_export(raw: const u8[:]) -> bool {
-    var c = wcomp::Component {};
-    let e = wcomp::decode_and_validate(raw,c);
-    if !wtype::err_is_ok(e) { return false; }
+fn http_handler_export(c: const wcomp::Component&) -> i64 {
+    var version: i64 = 0;
     var i: i64 = 0;
     while i < c.sections.len {
         let sec = c.sections[i];
@@ -542,13 +553,17 @@ fn http_handler_export(raw: const u8[:]) -> bool {
             var j = sec.first;
             while j < sec.end {
                 let item = c.items[j];
-                if item.sort == 5 && wcomp::wit_candidate("wasi:http/incoming-handler@0.2.0",wcomp::comp_name(c,item.name),"") { return true; }
+                if item.sort == 5 {
+                    let name = wcomp::comp_name(c,item.name);
+                    if wcomp::wit_candidate("wasi:http/handler@0.3.0",name,"") { return 3; }
+                    if wcomp::wit_candidate("wasi:http/incoming-handler@0.2.0",name,"") { version = 2; }
+                }
                 j = item.next;
             }
         }
         i = sec.next;
     }
-    return false;
+    return version;
 }
 
 fn serve_wasi_http(listener: i64, raw: const u8[:], config: const Preview2&, env: const wrt::Store&, max_requests: i64 = -1) -> i32 {
@@ -557,18 +572,44 @@ fn serve_wasi_http(listener: i64, raw: const u8[:], config: const Preview2&, env
 
 fn http_listen(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig = HttpServerConfig {}) -> i32 {
-    return http_listen_inner(address,path,raw,config,env,options,false) { m => let _ = m; };
+    return http_server_inner(-1,true,address,path,raw,config,env,options,false) { m => let _ = m; };
 }
 
 fn http_listen_with_metrics<H>(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig) -> i32 {
-    return http_listen_inner(address,path,raw,config,env,options,true,H);
+    return http_server_inner(-1,true,address,path,raw,config,env,options,true,H);
 }
 
-fn http_listen_inner<H>(address: const u8[:], path: const u8[:], raw: const u8[:], config: const Preview2&, env: const wrt::Store&,
-    options: HttpServerConfig, observe: bool) -> i32 {
-    if !http_handler_export(raw) {
-        write_stderr("wtime-run: component requires a wasi:http/incoming-handler@0.2.x export\n");
+fn http_server_inner<H>(existing: i64, bind: bool, address: const u8[:], path: const u8[:],
+    raw: const u8[:], config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, observe: bool) -> i32 {
+    var msg: u8[>..] = [];
+    if bind && !wcomp::is_component_binary(raw) {
+        format(msg,"wtime-run: `",path,"` is not a WebAssembly Component Model binary\n");
+        write_stderr(msg);
+        return 1;
+    }
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var component = wcomp::Component {};
+    var host = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: component, host: host, .. };
+    let compiled = wcomp::compile_component(eng,raw,plan);
+    if compiled.kind != wcomp::ComponentErrorKind.None {
+        if bind { format(msg,"wtime-run: failed to compile `",path,"`: "); }
+        else { msg.append("wtime-run: HTTP server failed: "); }
+        format(msg,wcomp::component_error_name(compiled.kind),": ",compiled.message);
+        if compiled.offset >= 0 { format(msg," at offset ",compiled.offset); }
+        msg.push(10);
+        write_stderr(msg);
+        return 1;
+    }
+    if !bind { return run_http_server(existing,eng,plan,config,env,options,observe,H); }
+    let version = http_handler_export(component);
+    if version == 3 { write_stderr("wtime-run: Preview 3 HTTP handlers are unavailable\n"); return 1; }
+    if version == 0 {
+        format(msg,"wtime-run: `",path,"` does not export 'wasi:http/incoming-handler@0.2.0' (0.2.x) or 'wasi:http/handler@0.3.0' (0.3.x)\n");
+        write_stderr(msg);
         return 1;
     }
     var addr: u8[28] = [0;28];
@@ -590,12 +631,11 @@ fn http_listen_inner<H>(address: const u8[:], path: const u8[:], raw: const u8[:
         write_stderr("wtime-run: failed to bind HTTP listener\n");
         return 1;
     }
-    var msg: u8[>..] = [];
     let actual = (addr[2] as i64)*256+(addr[3] as i64);
     format(msg,"wtime-run: serving \x60",path,"\x60 (wasi:http@0.2) [HTTP/1.1] on http://",
         if host == "localhost" { "127.0.0.1" } else { host },":",actual,"\n");
     write_stderr(msg);
-    let status = run_http_server(listener,raw,config,env,options,observe,H);
+    let status = run_http_server(listener,eng,plan,config,env,options,observe,H);
     close_file(listener);
     return status;
 }

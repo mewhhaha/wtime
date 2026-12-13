@@ -60,6 +60,7 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
     import check_http
 
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
+    check_http.check_prelink(elf)
     check_http.check_options(elf)
     check_http.check_upload_limits(elf)
     check_http.check_metrics(elf)

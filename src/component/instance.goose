@@ -210,15 +210,42 @@ fn start_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance
     return ComponentError {};
 }
 
-recursive fn eval_sections<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&,
-    c: const Component&, first: i64, end: i64, imports: i64, exports: i64, limits: const ComponentLimits&) -> ComponentError {
+// During preparation, resolve host bindings and component types without
+// touching a Store. Core addresses are opaque to the component type system.
+// Actual memory, function and adapter checks still run at instantiation.
+fn plan_item(kind: u8, inst: ComponentInstance&, v: CompState&, it: CompItem) -> ComponentError {
+    if kind == 2 { push_index(v, CORE_INSTANCE); }
+    else if kind == 6 { push_index(v, it.sort); }
+    else if kind == 9 {
+        if it.aux > 1 { return link_error("start result count mismatch"); }
+        if it.aux == 1 { push_index(v, 2); }
+    } else if it.tag == 0 {
+        let l = &inst.bindings;
+        push_index(v, 1, l.funcs.len);
+        l.funcs.push(ComponentFunc { signature: lookup(v, 3, it.aux), host: false, address: 0, .. });
+    } else { push_index(v, CORE_FUNC); }
+    return ComponentError {};
+}
+
+fn execute_item<H>(eng: wrt::Engine&, s: wrt::Store&, c: const Component&, kind: u8,
+    inst: ComponentInstance&, v: CompState&, it: CompItem) -> ComponentError {
+    if kind == 2 { return instantiate_core(eng, s, inst, v, c, it, H); }
+    if kind == 6 { return runtime_alias(inst.bindings, v, c, it); }
+    if kind == 8 { return canonical_decl(eng, s, inst, v, c, it); }
+    return start_component(eng, s, inst, v, c, it, H);
+}
+
+recursive fn eval_sections<H>(eng: wrt::Engine&, inst: ComponentInstance&, v: CompState&,
+    c: const Component&, first: i64, end: i64, imports: i64, exports: i64, modules: const i64[:]) -> ComponentError {
+    let limits = inst.limits;
     if v.spaces.len/SPACE_COUNT > limits.max_nesting_depth { return link_error("component nesting depth exceeded"); }
     begin_scope(v);
     let l = &inst.bindings;
     var i = first;
     while i < end {
         let sec = c.sections[i];
-        if sec.id == 1 {
+        if sec.id == 1 && modules.len > 0 { push_index(v, CORE_MODULE, modules[i]); }
+        else if sec.id == 1 {
             let module_id, e = wrt::engine_compile_module(eng, c.bytes[sec.span.start..sec.span.end]);
             if !wtype::err_is_ok(e) { return runtime_error(e); }
             push_index(v, CORE_MODULE, module_id);
@@ -228,15 +255,15 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
             while j < sec.end {
                 let it = c.items[j];
                 var err = ComponentError {};
-                if sec.id == 2 && it.tag == 0 {
-                    err = instantiate_core(eng, s, inst, v, c, it, H);
+                if (sec.id == 2 && it.tag == 0) || (sec.id == 6 && it.tag == 1) || sec.id == 8 || sec.id == 9 {
+                    err = H(sec.id, inst, v, it);
                 } else if sec.id == 2 || sec.id == 5 {
                     var group = inline_bag(l, v, c, it);
                     if it.tag == 0 {
                         let child = lookup(v, 4, it.index);
                         let args = group;
                         group = new_bag(l);
-                        err = eval_sections(eng, s, inst, v, c, child+1, c.sections[child].next, args, group, limits, H);
+                        err = eval_sections(eng, inst, v, c, child+1, c.sections[child].next, args, group, modules, H);
                     }
                     push_index(v, if sec.id == 2 { CORE_INSTANCE } else { 5 }, group);
                 } else if sec.id == 3 { push_index(v, CORE_TYPE, j); }
@@ -245,9 +272,7 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
                     let ty = runtime_type(inst, v, c, j);
                     if ty < 0 { return link_error("expected a resource type"); }
                     push_index(v, 3, ty);
-                } else if sec.id == 8 { err = canonical_decl(eng, s, inst, v, c, it); }
-                else if sec.id == 9 { err = start_component(eng, s, inst, v, c, it, H); }
-                else if sec.id == 10 { err = apply_import(inst, v, c, it, imports, imports == 0, limits.max_type_depth); }
+                } else if sec.id == 10 { err = apply_import(inst, v, c, it, imports, imports == 0, limits.max_type_depth); }
                 else if sec.id == 11 {
                     let idx = lookup(v, it.sort, it.index);
                     if idx < 0 { return link_error("invalid export index"); }
@@ -264,11 +289,7 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     return ComponentError {};
 }
 
-fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, bytes: const u8[:],
-    inst: ComponentInstance&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
-    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
-    if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
-    var c = Component {};
+fn read_component(bytes: const u8[:], c: Component&, limits: ComponentLimits) -> ComponentError {
     let decoded = decode_and_validate(bytes, c, limits);
     if !wtype::err_is_ok(decoded) {
         var e = runtime_error(decoded);
@@ -277,7 +298,12 @@ fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const Compon
         else if decoded.kind == wtype::ErrorKind.ResourceLimit { e.kind = ComponentErrorKind.LimitExceeded; }
         return e;
     }
-    inst.store_id = s.store_id;
+    return ComponentError {};
+}
+
+fn link_component<H>(eng: wrt::Engine&, store_id: u64, src: const ComponentLinker&, c: const Component&,
+    inst: ComponentInstance&, limits: ComponentLimits, modules: const i64[:]) -> ComponentError {
+    inst.store_id = store_id;
     inst.limits = limits;
     inst.resources.max_handles = limits.max_resource_handles;
     copy_linker(src, inst.bindings);
@@ -286,7 +312,84 @@ fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const Compon
     }
     let exports = new_bag(inst.bindings);
     var v = CompState { retain_all: true, .. };
-    let err = eval_sections(eng, s, inst, v, c, 0, c.sections.len, 0, exports, limits, H);
+    let err = eval_sections(eng, inst, v, c, 0, c.sections.len, 0, exports, modules, H);
     if err.kind == ComponentErrorKind.None { inst.exports = exports; }
     return err;
+}
+
+fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, bytes: const u8[:],
+    inst: ComponentInstance&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
+    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
+    var c = Component {};
+    let e = read_component(bytes, c, limits);
+    if e.kind != ComponentErrorKind.None { return e; }
+    let empty: i64[0] = [];
+    return link_component(eng, s.store_id, src, c, inst, limits, empty) { kind, target, scope, it =>
+        execute_item(eng, s, c, kind, target, scope, it, H)
+    };
+}
+
+// A reusable plan owns a snapshot of the host definitions. Keep its two
+// backing arenas private to this plan for the duration of its lifetime.
+root struct ComponentPre {
+    component: Component&,
+    host: ComponentLinker&,
+    modules: i64[>..] = [],
+    limits: ComponentLimits = ComponentLimits {},
+    engine_id: u64 = 0,
+    compiled: bool = false,
+    ready: bool = false,
+}
+
+fn compile_component(eng: wrt::Engine&, bytes: const u8[:],
+    pre: ComponentPre&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
+    if pre.engine_id != 0 || pre.host.members.len != 0 { return link_error("component plan already used"); }
+    if eng.engine_id == 0 { return link_error("component plan requires an initialized engine"); }
+    pre.engine_id = eng.engine_id;
+    pre.limits = limits;
+    let c = &pre.component;
+    let decoded = read_component(bytes, c, limits);
+    if decoded.kind != ComponentErrorKind.None { return decoded; }
+    pre.modules.resize(c.sections.len, -1);
+    for i in c.sections.len {
+        let sec = c.sections[i];
+        if sec.id != 1 { continue; }
+        let id, e = wrt::engine_compile_module(eng, c.bytes[sec.span.start..sec.span.end]);
+        if !wtype::err_is_ok(e) { return runtime_error(e); }
+        pre.modules[i] = id;
+    }
+    pre.compiled = true;
+    return ComponentError {};
+}
+
+fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: ComponentPre&) -> ComponentError {
+    if !pre.compiled || pre.engine_id != eng.engine_id { return link_error("component was not compiled by this engine"); }
+    if pre.ready { return link_error("component plan already linked"); }
+    var bindings = ComponentLinker {};
+    var table = ResourceTable {};
+    var inst = ComponentInstance { bindings: bindings, resources: table, .. };
+    let err = link_component(eng, 0, src, pre.component, inst, pre.limits, pre.modules) { kind, target, scope, it =>
+        plan_item(kind, target, scope, it)
+    };
+    if err.kind != ComponentErrorKind.None { return component_error(err.kind, err.message); }
+    copy_linker(src, pre.host);
+    pre.ready = true;
+    return ComponentError {};
+}
+
+fn prepare_component(eng: wrt::Engine&, src: const ComponentLinker&, bytes: const u8[:],
+    pre: ComponentPre&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
+    let compiled = compile_component(eng, bytes, pre, limits);
+    if compiled.kind != ComponentErrorKind.None { return compiled; }
+    return prelink_component(eng, src, pre);
+}
+
+fn instantiate_prepared<H>(eng: wrt::Engine&, s: wrt::Store&, pre: const ComponentPre&, inst: ComponentInstance&) -> ComponentError {
+    if !pre.ready { return link_error("component plan is not ready"); }
+    if pre.engine_id != eng.engine_id || s.engine_id != eng.engine_id { return link_error("component plan and store require the same engine"); }
+    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    return link_component(eng, s.store_id, pre.host, pre.component, inst, pre.limits, pre.modules) { kind, target, scope, it =>
+        execute_item(eng, s, pre.component, kind, target, scope, it, H)
+    };
 }

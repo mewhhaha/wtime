@@ -1,4 +1,5 @@
 import component.instance;
+import component.sections;
 import component.resource;
 import component.transfers;
 import std;
@@ -200,7 +201,26 @@ fn main() {
     var calls: i64 = 0;
     wrt::store_define_link(s, "env", "add", wrt::ExternVal { addr: 9000, .. });
     if test == "spin" { wrt::set_execution_limits(s,wrt::ExecutionLimits { has_fuel: true, fuel: 50, .. }); }
+    var component = wcomp::Component {};
+    var snapshot = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: component, host: snapshot, .. };
+    let prepared = wcomp::prepare_component(eng, l, bytes, plan);
+    let count = eng.modules.len;
+    if prepared.kind == wcomp::ComponentErrorKind.None {
+        for round in 2 {
+            var next = wrt::Store {};
+            wrt::store_init(next, eng);
+            var fresh = wcomp::ComponentLinker {};
+            var table = wcomp::ResourceTable {};
+            var copy = wcomp::ComponentInstance { bindings: fresh, resources: table, .. };
+            var invoked: i64 = 0;
+            success(wcomp::instantiate_prepared(eng, next, plan, copy) { event, params, out => host(invoked,event.id,params,out) });
+            check(invoked == (if test == "start" { 1 } else { 0 }), "prepared start count");
+            check(eng.modules.len == count && next.store_id == copy.store_id, "reuse compiled modules with a fresh Store");
+        }
+    }
     let failure = wcomp::instantiate_component(eng, s, l, bytes, inst) { event, params, out => host(calls, event.id, params, out) };
+    check(prepared.kind == failure.kind && prepared.message == failure.message, "prepared and direct link diagnostics");
     let sentinel, found = wrt::store_lookup_link(s, "env", "add");
     check(found && sentinel.addr == 9000 && s.links.len == 1 && s.scope == 0, "isolated core linker");
     if test == "bad" || test == "missing" || test == "incompatible" || test == "nonexact" || test == "sync" {
