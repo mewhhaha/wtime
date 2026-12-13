@@ -1936,7 +1936,12 @@ fn mark_const_expr_refs(m: const wdec::Module&, expr: wdec::ExprSpan, declared: 
     }
 }
 
-fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+fn validate_module_sections(
+    m: const wdec::Module&,
+    features: const wtype::FeatureSet&,
+    bytes: const u8[:],
+    st: ValState&,
+) -> wtype::Error {
     let ef = wtype::features_validate(features);
     if !wtype::err_is_ok(ef) { return ef; }
 
@@ -2007,7 +2012,7 @@ fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, l
     }
 
     // Collect declared functions (for ref.func validation)
-    var st = ValState {};
+    st.declared_funcs.clear();
     for _ in 0..total_funcs {
         st.declared_funcs.push(false);
     }
@@ -2070,9 +2075,9 @@ fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, l
     // Validate exports (unique names + valid indices)
     for i in m.exports.len {
         let exp = m.exports[i];
-        let name_i = wdec::mod_slice(m, exp.name);
+        let name_i = bytes[exp.name.start..exp.name.end];
         for j in 0..i {
-            if name_i == wdec::mod_slice(m, m.exports[j].name) {
+            if name_i == bytes[m.exports[j].name.start..m.exports[j].name.end] {
                 return wtype::err_new(wtype::ErrorKind.Validation, "duplicate export name");
             }
         }
@@ -2133,6 +2138,14 @@ fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, l
             if !wtype::err_is_ok(eoff) { return eoff; }
         }
     }
+
+    return wtype::err_ok();
+}
+
+fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+    var st = ValState {};
+    let es = validate_module_sections(m, features, m.bytes, st);
+    if !wtype::err_is_ok(es) { return es; }
 
     // Validate every function body
     for bi in m.bodies.len {

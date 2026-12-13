@@ -7,6 +7,8 @@ import types.types;
 import decode.module;
 import aot.elf;
 import aot.x64_asm;
+import aot.x64_loops;
+import aot.x64_scalar;
 
 // Standalone Linux x86-64 AOT compiler & cdylib ABI 8 emitter (pure Goose, zero external tools)
 // Register conventions across compiled Wasm functions:
@@ -230,6 +232,7 @@ fn x64_compile_func(
 
     let fn_lbl = func_lbls[(m.imported_funcs as i64) + body_idx];
     x64_bind(a, fn_lbl);
+    if x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
     // Prologue: save RBP, set RBP = RSP, allocate local slots
     x64_push(a, RBP);
@@ -264,7 +267,13 @@ fn x64_compile_func(
         is_loop: false,
     });
 
+    var skip_until: i64 = 0;
     for ip in body.insns_start..body.insns_start + body.insns_len {
+        if ip < skip_until { continue; }
+        if m.insns[ip].opcode == 0x03 {
+            skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
+            if skip_until > ip { continue; }
+        }
         let ins = m.insns[ip];
         let op = ins.opcode;
 

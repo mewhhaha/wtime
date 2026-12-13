@@ -1,6 +1,7 @@
 namespace wconf;
 
 import std;
+import decode.module;
 import binary;
 import types.error;
 import types.features;
@@ -172,7 +173,8 @@ fn run_wast_script(src: const u8[:], report: u8[>..]&) -> WastResult {
         return res;
     }
 
-    var eng = wrt::Engine {};
+    var module_pool = wdec::Module {};
+    var eng = wrt::Engine { pool: module_pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     var s = wrt::Store {};
     wrt::store_init(s, eng);

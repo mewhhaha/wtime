@@ -15,7 +15,7 @@ import runtime.store;
 // ---- Subtype / runtime type matching helpers over Engine ----
 
 fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {
-    eng.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
+    eng.pool.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
 }
 
 fn eng_is_supertype(eng: const Engine&, mod_id: i64, sub_idx: u32, sup_idx: u32) -> bool {
@@ -41,10 +41,10 @@ fn eng_func_sig_matches(eng: const Engine&, m1: i64, t1: u32, m2: i64, t2: u32) 
     }
     if s1.len1 != s2.len1 || s1.len2 != s2.len2 { return false; }
     for i in 0..s1.len1 {
-        if eng.val_types[s1.start1 + i].kind != eng.val_types[s2.start1 + i].kind { return false; }
+        if eng.pool.val_types[s1.start1 + i].kind != eng.pool.val_types[s2.start1 + i].kind { return false; }
     }
     for i in 0..s1.len2 {
-        if eng.val_types[s1.start2 + i].kind != eng.val_types[s2.start2 + i].kind { return false; }
+        if eng.pool.val_types[s1.start2 + i].kind != eng.pool.val_types[s2.start2 + i].kind { return false; }
     }
     return true;
 }
@@ -189,7 +189,7 @@ fn eval_const_expr(
 ) -> wtype::Value, wtype::Error {
     var estack: wtype::Value[>..<] = [];
     for ip in expr.start..expr.start + expr.len {
-        let ins = eng.insns[ip];
+        let ins = eng.pool.insns[ip];
         let op = ins.opcode;
         if op == 0x0B { break; }
         else if op == 0x41 { estack.push(wtype::val_u32(ins.a)); }
@@ -253,7 +253,7 @@ fn eval_const_expr(
                 }
             } else {
                 for fi in 0..sr.len1 {
-                    let ft = eng.fields[sr.start1 + fi];
+                    let ft = eng.pool.fields[sr.start1 + fi];
                     fvals.push(wtype::val_default(wtype::storage_unpacked(ft.storage)));
                 }
             }
@@ -261,7 +261,7 @@ fn eval_const_expr(
             if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
             estack.push(wtype::val_ref(rv));
         } else if op == 0xFB06 || op == 0xFB07 || op == 0xFB08 {
-            let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+            let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
             var evals: wtype::Value[>..] = [];
             if op == 0xFB06 {
                 let n = wtype::val_as_u32(estack.pop()) as i64;
@@ -320,7 +320,7 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
     let fi = s.funcs[faddr];
     let st = eng_subtype(eng, fi.mod_id, fi.type_idx);
     let me = eng.modules[fi.mod_id];
-    let body = eng.bodies[me.bodies_start + fi.local_idx];
+    let body = eng.pool.bodies[me.bodies_start + fi.local_idx];
 
     let locs_base = s.locals.len;
     let total_locs = st.len1 + body.locals_len;
@@ -334,7 +334,7 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
     s.stack.resize(arg_start, wtype::Value {});
     // Default-initialize declared locals
     for i in 0..body.locals_len {
-        let lt = eng.local_types[body.locals_start + i];
+        let lt = eng.pool.local_types[body.locals_start + i];
         s.locals.push(wtype::val_default(lt));
     }
 
@@ -414,9 +414,9 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
         while li >= f.labels_base {
             let lbl = s.labels[li];
             if lbl.try_ins_ip >= 0 {
-                let tins = eng.insns[lbl.try_ins_ip];
+                let tins = eng.pool.insns[lbl.try_ins_ip];
                 for ci in tins.pool_start..tins.pool_start + tins.pool_len {
-                    let c = eng.catches[ci];
+                    let c = eng.pool.catches[ci];
                     var matched = false;
                     if c.kind == 2 || c.kind == 3 {
                         matched = true;
@@ -497,7 +497,7 @@ fn invoke_func_with_host<H>(
             return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
         }
         for i in 0..args.len {
-            if args[i].kind != eng.val_types[st0.start1 + i].kind {
+            if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
                 return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
             }
         }
@@ -562,7 +562,7 @@ fn invoke_func_with_host<H>(
         let mod_id = s.frames[fi_idx].mod_id;
         let inst_id = s.frames[fi_idx].inst_id;
         let locs_base = s.frames[fi_idx].locals_base;
-        let ins = eng.insns[ip];
+        let ins = eng.pool.insns[ip];
         let op = ins.opcode;
         s.frames[fi_idx].ip = ip + 1;
 
@@ -658,7 +658,7 @@ fn invoke_func_with_host<H>(
             // br_table
             let idx = wtype::val_as_u32(s.stack.pop()) as i64;
             let depth: i64 = if idx < ins.pool_len {
-                eng.u32_pool[ins.pool_start + idx]
+                eng.pool.u32_pool[ins.pool_start + idx]
             } else {
                 ins.b
             };
@@ -1346,7 +1346,7 @@ fn invoke_func_with_host<H>(
                         while k >= 0 { fvals[k] = s.stack.pop(); k -= 1; }
                     } else {
                         for k in 0..sr.len1 {
-                            fvals.push(wtype::val_default(wtype::storage_unpacked(eng.fields[sr.start1 + k].storage)));
+                            fvals.push(wtype::val_default(wtype::storage_unpacked(eng.pool.fields[sr.start1 + k].storage)));
                         }
                     }
                     let rv, e = gc_alloc_struct(eng, s, mod_id, ins.a, fvals, has_desc, desc_ref);
@@ -1362,7 +1362,7 @@ fn invoke_func_with_host<H>(
                     let obj = s.gc_objs[rv.idx];
                     let v = s.gc_vals[obj.fields_start + (ins.b as i64)];
                     let sr = eng_subtype(eng, mod_id, ins.a);
-                    let ft = eng.fields[sr.start1 + (ins.b as i64)];
+                    let ft = eng.pool.fields[sr.start1 + (ins.b as i64)];
                     if sub == 2 { s.stack.push(v); }
                     else if sub == 3 {
                         if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
@@ -1382,7 +1382,7 @@ fn invoke_func_with_host<H>(
                     s.gc_vals[obj.fields_start + (ins.b as i64)] = v;
                 }
             } else if sub == 6 || sub == 7 || sub == 8 {
-                let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
                 var evals: wtype::Value[>..] = [];
                 if sub == 6 {
                     let n = wtype::val_as_u32(s.stack.pop()) as i64;
@@ -1409,7 +1409,7 @@ fn invoke_func_with_host<H>(
                 if sub == 9 {
                     let daddr = store_inst_data(s, inst_id, ins.b);
                     let d = s.datas[daddr];
-                    let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                    let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
                     var elem_sz: i64 = 4;
                     if ft.storage.kind == wtype::StorageKind.I8 { elem_sz = 1; }
                     else if ft.storage.kind == wtype::StorageKind.I16 { elem_sz = 2; }
@@ -1463,7 +1463,7 @@ fn invoke_func_with_host<H>(
                         step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
                     } else {
                         let v = s.gc_vals[obj.fields_start + idx];
-                        let ft = eng.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                        let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
                         if sub == 11 { s.stack.push(v); }
                         else if sub == 12 {
                             if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
@@ -1938,11 +1938,11 @@ fn invoke_func_with_host<H>(
                 while scan >= start_frames {
                     if s.frames[scan].is_cont_root {
                         let res_ip = s.frames[scan].resume_ins_ip;
-                        let rins = eng.insns[res_ip];
+                        let rins = eng.pool.insns[res_ip];
                         let parent_fi = scan - 1;
                         let parent_inst = s.frames[parent_fi].inst_id;
                         for hi in rins.pool_start..rins.pool_start + rins.pool_len {
-                            let h = eng.resume_handlers[hi];
+                            let h = eng.pool.resume_handlers[hi];
                             if !h.is_switch && store_inst_tag(s, parent_inst, h.tag) == tag_addr {
                                 // Save suspended frame state into new continuation
                                 let cur_f = s.frames[scan];
@@ -2024,7 +2024,7 @@ fn invoke_func_with_host<H>(
                         for rv in resumed_vals { s.stack.push(rv); }
                         let fi = s.funcs[ct.func_addr];
                         let me = eng.modules[fi.mod_id];
-                        let body = eng.bodies[me.bodies_start + fi.local_idx];
+                        let body = eng.pool.bodies[me.bodies_start + fi.local_idx];
                         let lbl_base = s.labels.len;
                         let end_ip = body.insns_start + body.insns_len - 1;
                         s.labels.push(LabelFrame { opcode: 0x00, stack_height: sbase, arity: cft.len2, target_ip: end_ip, try_ins_ip: -1 });
@@ -2105,7 +2105,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 1. Resolve imports
     for i in me.imports_start..me.imports_start + me.imports_len {
-        let imp = eng.imports[i];
+        let imp = eng.pool.imports[i];
         let mname = eng_mod_slice(eng, mod_id, imp.module_span);
         let iname = eng_mod_slice(eng, mod_id, imp.name_span);
         let ext, ok = store_lookup_link(s, mname, iname);
@@ -2164,7 +2164,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 2. Allocate defined functions
     for i in 0..me.functions_len {
-        let tidx = eng.functions[me.functions_start + i];
+        let tidx = eng.pool.functions[me.functions_start + i];
         let faddr = s.funcs.len as u32;
         s.funcs.push(FuncInst {
             is_host: false,
@@ -2179,7 +2179,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 3. Allocate memories
     for i in me.memories_start..me.memories_start + me.memories_len {
-        let maddr, em = mem_alloc(s, eng.memories[i]);
+        let maddr, em = mem_alloc(s, eng.pool.memories[i]);
         if !wtype::err_is_ok(em) { return -1, em; }
         m_addrs.push(maddr);
     }
@@ -2187,7 +2187,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
     // 4. Allocate tags
     for i in me.tags_start..me.tags_start + me.tags_len {
         let taddr = s.tags.len as u32;
-        s.tags.push(TagInst { mod_id: mod_id, type_idx: eng.tags[i].function });
+        s.tags.push(TagInst { mod_id: mod_id, type_idx: eng.pool.tags[i].function });
         tg_addrs.push(taddr);
     }
 
@@ -2217,7 +2217,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 5. Evaluate and allocate globals
     for i in 0..me.globals_len {
-        let gd = eng.globals[me.globals_start + i];
+        let gd = eng.pool.globals[me.globals_start + i];
         let v, ev = eval_const_expr(eng, s, mod_id, inst_id, gd.init);
         if !wtype::err_is_ok(ev) { return -1, ev; }
         let gaddr = s.globals.len as u32;
@@ -2227,7 +2227,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 6. Allocate tables
     for i in 0..me.tables_len {
-        let td = eng.tables[me.tables_start + i];
+        let td = eng.pool.tables[me.tables_start + i];
         var init_rv = wtype::ref_null(td.ty.element.heap);
         if td.has_init {
             let v, ev = eval_const_expr(eng, s, mod_id, inst_id, td.init);
@@ -2246,10 +2246,10 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
     // 7. Allocate element & data instances
     let els_start = s.inst_u32s.len;
     for i in 0..me.elements_len {
-        let el = eng.elements[me.elements_start + i];
+        let el = eng.pool.elements[me.elements_start + i];
         let vstart = s.elem_vals.len;
         for j in el.items_start..el.items_start + el.items_len {
-            let v, ev = eval_const_expr(eng, s, mod_id, inst_id, eng.elem_exprs[j]);
+            let v, ev = eval_const_expr(eng, s, mod_id, inst_id, eng.pool.elem_exprs[j]);
             if !wtype::err_is_ok(ev) { return -1, ev; }
             s.elem_vals.push(v.ref_val);
         }
@@ -2267,7 +2267,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     let ds_start = s.inst_u32s.len;
     for i in 0..me.data_len {
-        let d = eng.data[me.data_start + i];
+        let d = eng.pool.data[me.data_start + i];
         let daddr = s.datas.len as u32;
         s.datas.push(DataInst { mod_id: mod_id, span: d.bytes, dropped: false });
         s.inst_u32s.push(daddr);
@@ -2278,7 +2278,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
     // 8. Build exports
     let ex_start = s.inst_exports.len;
     for i in me.exports_start..me.exports_start + me.exports_len {
-        let exp = eng.exports[i];
+        let exp = eng.pool.exports[i];
         let nm = eng_mod_slice(eng, mod_id, exp.name);
         let nstart = s.name_bytes.len;
         s.name_bytes.append(nm);
@@ -2301,7 +2301,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 9. Apply active element segments
     for i in 0..me.elements_len {
-        let el = eng.elements[me.elements_start + i];
+        let el = eng.pool.elements[me.elements_start + i];
         if el.mode == wdec::SegmentModeKind.Active {
             let taddr = store_inst_table(s, inst_id, el.table_idx);
             let off_v, eoff = eval_const_expr(eng, s, mod_id, inst_id, el.offset_expr);
@@ -2324,7 +2324,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
 
     // 10. Apply active data segments
     for i in 0..me.data_len {
-        let d = eng.data[me.data_start + i];
+        let d = eng.pool.data[me.data_start + i];
         if d.mode == wdec::SegmentModeKind.Active {
             let maddr = store_inst_mem(s, inst_id, d.mem_idx);
             let off_v, eoff = eval_const_expr(eng, s, mod_id, inst_id, d.offset_expr);

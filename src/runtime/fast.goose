@@ -1,0 +1,1390 @@
+namespace wrt;
+
+import std;
+import types.error;
+import types.types;
+import decode.module;
+import runtime.numeric;
+import runtime.store;
+
+// ---- Packed 64-bit Register Bytecode Instruction Format ----
+// bits  0..7 : opcode (integer, control or memory operation)
+// bits  8..19: a (12-bit reg / subop)
+// bits 20..31: b (12-bit reg / const idx)
+// bits 32..43: c (12-bit reg / imm12 / frame bump)
+// bits 44..63: aux (20-bit jump target ip / signed imm20 / const idx / body idx)
+
+let FOP_MOV: u8 = 1;
+let FOP_CONST_S20: u8 = 2;
+let FOP_CONST_POOL: u8 = 3;
+let FOP_BR: u8 = 4;
+let FOP_BR_IF_NZ: u8 = 5;
+let FOP_BR_IF_Z: u8 = 6;
+let FOP_BR_IF_LT_S_I32_IMM: u8 = 7;
+let FOP_BR_IF_GE_S_I32_IMM: u8 = 8;
+let FOP_BR_IF_LT_U_I32_CONST: u8 = 9;
+let FOP_BR_IF_LT_U_I64_CONST: u8 = 10;
+let FOP_BR_IF_LT_S_I64_CONST: u8 = 11;
+let FOP_BR_IF_LT_S_I32: u8 = 12;
+let FOP_BR_IF_GE_S_I32: u8 = 13;
+let FOP_BR_IF_LT_U_I32: u8 = 14;
+let FOP_BR_IF_LT_U_I64: u8 = 15;
+let FOP_BR_IF_EQ_I32: u8 = 16;
+let FOP_BR_IF_NE_I32: u8 = 17;
+let FOP_RET0: u8 = 18;
+let FOP_RET1: u8 = 19;
+let FOP_CALL1_FAST: u8 = 20;   // a=dst, b=arg0, c=caller_nregs, aux=callee_entry_ip (0 non-param locals)
+let FOP_CALL_BODY: u8 = 21;    // a=dst (4095=void), b=arg_base, c=caller_nregs, aux=callee_body_idx
+let FOP_ADD_I32: u8 = 22;
+let FOP_SUB_I32: u8 = 23;
+let FOP_MUL_I32: u8 = 24;
+let FOP_ADD_I32_IMM: u8 = 25;
+let FOP_SUB_I32_IMM: u8 = 26;
+let FOP_AND_I32: u8 = 27;
+let FOP_OR_I32: u8 = 28;
+let FOP_XOR_I32: u8 = 29;
+let FOP_SHL_I32: u8 = 30;
+let FOP_SHR_S_I32: u8 = 31;
+let FOP_SHR_U_I32: u8 = 32;
+let FOP_DIV_REM_I32: u8 = 33;  // aux: 0=div_s, 1=div_u, 2=rem_s, 3=rem_u
+let FOP_CMP_I32: u8 = 34;      // aux: 0=eqz, 1=eq, 2=ne, 3=lt_s, 4=lt_u, 5=gt_s, 6=gt_u, 7=le_s, 8=le_u, 9=ge_s, 10=ge_u
+let FOP_ADD_I64: u8 = 35;
+let FOP_SUB_I64: u8 = 36;
+let FOP_MUL_I64: u8 = 37;
+let FOP_ADD_I64_IMM: u8 = 38;
+let FOP_SUB_I64_IMM: u8 = 39;
+let FOP_AND_I64: u8 = 40;
+let FOP_OR_I64: u8 = 41;
+let FOP_XOR_I64: u8 = 42;
+let FOP_SHL_I64: u8 = 43;
+let FOP_SHR_S_I64: u8 = 44;
+let FOP_SHR_U_I64: u8 = 45;
+let FOP_DIV_REM_I64: u8 = 46;
+let FOP_CMP_I64: u8 = 47;
+let FOP_LOAD_I32_MEM0: u8 = 48;  // a=dst, b=addr, c=has_off, aux=off_const_idx
+let FOP_LOAD_I64_MEM0: u8 = 49;
+let FOP_LOAD_SUB_MEM0: u8 = 50;  // a=dst, b=addr, c=subkind(0..9) | (has_off<<4), aux=off_const_idx
+let FOP_STORE_I32_MEM0: u8 = 51; // a=addr, b=val, c=has_off, aux=off_const_idx
+let FOP_STORE_I64_MEM0: u8 = 52;
+let FOP_STORE_SUB_MEM0: u8 = 53; // a=addr, b=val, c=subkind(0=u8,1=u16,2=u32) | (has_off<<4), aux=off_const_idx
+let FOP_STEP32: u8 = 54;  // a += signed c; branch to aux if a < unsigned const[b]
+let FOP_STEP64: u8 = 55;
+let FOP_SELECT: u8 = 56;         // a=dst, b=v1, c=cond, aux=v2_reg
+let FOP_CONV: u8 = 57;           // a=dst, b=src, aux=subkind
+let FOP_BIT_I32: u8 = 58;        // a=dst, b=lhs, c=rhs, aux: 0=clz, 1=ctz, 2=popcnt, 3=rotl, 4=rotr
+let FOP_BIT_I64: u8 = 59;        // a=dst, b=lhs, c=rhs, aux: 0=clz, 1=ctz, 2=popcnt, 3=rotl, 4=rotr
+let FOP_ADD_I32_STORE_MEM0: u8 = 61; // a=addr, b=rhs, c=lhs (stores lhs+rhs to mem0[addr] when off=0)
+let FOP_LOAD_I32_ADD_MEM0: u8 = 62;  // a=acc_dst, b=addr, c=acc_src (acc_dst = acc_src + mem0[addr] when off=0)
+fn fpack(op: u8, a: i64, b: i64, c: i64, aux: i64) -> u64 {
+    (op as u64)
+        | (((a as! u64) & 0xFFF) << 8)
+        | (((b as! u64) & 0xFFF) << 20)
+        | (((c as! u64) & 0xFFF) << 32)
+        | (((aux as! u64) & 0xFFFFF) << 44)
+}
+
+fn fpatch_aux(code: u64[>..]&, idx: i64, aux: i64) {
+    let w = code[idx] & 0x00000FFFFFFFFFFF;
+    code[idx] = w | (((aux as! u64) & 0xFFFFF) << 44);
+}
+
+fn s20_of(u: u64) -> i64 {
+    let v = (u & 0xFFFFF) as! i64;
+    if (v & 0x80000) != 0 { return v - 0x100000; }
+    return v;
+}
+
+fn s12_of(u: u64) -> i64 {
+    let v = (u & 0xFFF) as! i64;
+    if (v & 0x800) != 0 { return v - 0x1000; }
+    return v;
+}
+
+fn fits_s20(v: i64) -> bool {
+    v >= -524288 && v <= 524287
+}
+
+fn fits_s12(v: i64) -> bool {
+    v >= -2048 && v <= 2047
+}
+
+// ---- Register Lowering State ----
+
+let VK_LOCAL: u8 = 0;
+let VK_TEMP: u8 = 1;
+let VK_CONST: u8 = 2;
+
+struct VSlot {
+    kind: u8 = 0,
+    reg: i64 = 0,
+    imm: u64 = 0,
+}
+
+struct LowerBlock {
+    opcode: u16 = 0,
+    arity: i64 = 0,
+    res_reg: i64 = -1,
+    stack_base: i64 = 0,
+    temp_base: i64 = 0,
+    start_ip: i64 = 0,
+    else_fixup: i64 = -1,
+}
+
+struct CallPatch {
+    code_idx: i64 = 0,
+    callee_body_idx: i64 = 0,
+    dst_reg: i64 = 0,
+    arg0_reg: i64 = 0,
+    caller_idx: i64 = 0,
+    is_single_arg: bool = false,
+}
+
+fn fast_add_const(eng: Engine&, v: u64) -> i64 {
+    // Reuse recent constants to keep pool compact
+    let n = eng.fast_consts.len;
+    let start = if n > 32 { n - 32 } else { 0 };
+    for i in start..n {
+        if eng.fast_consts[i] == v { return i; }
+    }
+    eng.fast_consts.push(v);
+    return n;
+}
+
+fn fast_val_kind_ok(vt: wtype::ValType) -> u8, bool {
+    match vt.kind {
+        I32 => { return 0, true; },
+        I64 => { return 1, true; },
+        F32 => { return 2, true; },
+        F64 => { return 3, true; },
+        _ => { return 0, false; },
+    }
+}
+
+fn fast_materialize(
+    eng: Engine&,
+    slot: VSlot,
+    next_temp: i64&,
+    max_regs: i64&,
+) -> i64 {
+    if slot.kind != VK_CONST { return slot.reg; }
+    let r = next_temp;
+    next_temp += 1;
+    if next_temp > max_regs { max_regs = next_temp; }
+    let sv = slot.imm as! i64;
+    if fits_s20(sv) {
+        eng.fast_code.push(fpack(FOP_CONST_S20, r, 0, 0, sv));
+    } else {
+        let ci = fast_add_const(eng, slot.imm);
+        eng.fast_code.push(fpack(FOP_CONST_POOL, r, 0, 0, ci));
+    }
+    return r;
+}
+
+fn fast_emit_store_to(eng: Engine&, dst: i64, slot: VSlot) {
+    if slot.kind == VK_CONST {
+        let sv = slot.imm as! i64;
+        if fits_s20(sv) {
+            eng.fast_code.push(fpack(FOP_CONST_S20, dst, 0, 0, sv));
+        } else {
+            let ci = fast_add_const(eng, slot.imm);
+            eng.fast_code.push(fpack(FOP_CONST_POOL, dst, 0, 0, ci));
+        }
+    } else if slot.reg != dst {
+        eng.fast_code.push(fpack(FOP_MOV, dst, slot.reg, 0, 0));
+    }
+}
+
+fn fast_preserve_local(
+    eng: Engine&,
+    vstack: VSlot[>..]&,
+    local_reg: i64,
+    next_temp: i64&,
+    max_regs: i64&,
+) {
+    for i in vstack.len {
+        if vstack[i].kind == VK_LOCAL && vstack[i].reg == local_reg {
+            let t = next_temp;
+            next_temp += 1;
+            if next_temp > max_regs { max_regs = next_temp; }
+            eng.fast_code.push(fpack(FOP_MOV, t, local_reg, 0, 0));
+            vstack[i].kind = VK_TEMP;
+            vstack[i].reg = t;
+        }
+    }
+}
+
+fn fast_has_local_alias(vstack: const VSlot[:], local_reg: i64) -> bool {
+    for s in vstack {
+        if s.kind == VK_LOCAL && s.reg == local_reg { return true; }
+    }
+    return false;
+}
+
+fn fast_compile_body(
+    eng: Engine&,
+    mod_id: i64,
+    local_bi: i64,
+    call_patches: CallPatch[>..]&,
+) -> bool {
+    let me = eng.modules[mod_id];
+    let g_bi = me.bodies_start + local_bi;
+    if eng.fast_fns[g_bi].entry != -1 {
+        return eng.fast_fns[g_bi].entry >= 0;
+    }
+
+    let tidx = eng.pool.functions[me.functions_start + local_bi];
+    let st = eng.pool.subtypes[me.subtypes_start + (tidx as i64)];
+    if st.len2 > 1 {
+        eng.fast_fns[g_bi].entry = -2;
+        return false;
+    }
+    for i in 0..st.len1 {
+        let _, ok = fast_val_kind_ok(eng.pool.val_types[st.start1 + i]);
+        if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
+    }
+    var res_kind: u8 = 0;
+    if st.len2 == 1 {
+        let rk, ok = fast_val_kind_ok(eng.pool.val_types[st.start2]);
+        if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
+        res_kind = rk;
+    }
+
+    let body = eng.pool.bodies[g_bi];
+    for i in 0..body.locals_len {
+        let _, ok = fast_val_kind_ok(eng.pool.local_types[body.locals_start + i]);
+        if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
+    }
+    let total_locs = st.len1 + body.locals_len;
+    if total_locs > 256 || total_locs > eng.config.limits.max_total_locals / eng.config.limits.max_call_depth {
+        eng.fast_fns[g_bi].entry = -2;
+        return false;
+    }
+
+    let code_start = eng.fast_code.len;
+    var vstack: VSlot[>..] = [];
+    var blocks: LowerBlock[>..] = [];
+    var patches: i64[>..] = [];
+    var next_temp = total_locs;
+    var max_regs = total_locs;
+
+    var fn_res_reg: i64 = -1;
+    if st.len2 == 1 {
+        fn_res_reg = next_temp;
+        next_temp += 1;
+        max_regs = next_temp;
+    }
+    blocks.push(LowerBlock {
+        opcode: 0x00,
+        arity: st.len2,
+        res_reg: fn_res_reg,
+        stack_base: 0,
+        temp_base: next_temp,
+        start_ip: code_start,
+        ..
+    });
+
+    let ins_start = body.insns_start;
+    let ins_end = ins_start + body.insns_len;
+    var ip = ins_start;
+    var ok_all = true;
+
+    while ip < ins_end {
+        // Even at maximum recursion, the fast path must fit the source
+        // operand and local budgets. Otherwise defer to per-op accounting.
+        if next_temp > 256 || eng.fast_code.len >= 900000 || eng.fast_consts.len > 4096
+            || vstack.len > eng.config.limits.max_stack_height / eng.config.limits.max_call_depth {
+            ok_all = false;
+            break;
+        }
+        let ins = eng.pool.insns[ip];
+        let op = ins.opcode;
+        let cur_b = blocks.len - 1;
+
+        if op == 0x01 {
+            // nop
+            ip += 1;
+        } else if op == 0x02 || op == 0x03 || op == 0x04 {
+            // block / loop / if
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE { ok_all = false; break; }
+            let bt = ins.u64_val as! i64;
+            var arity: i64 = 0;
+            if bt == -64 { arity = 0; }
+            else if bt >= -4 && bt <= -1 { arity = 1; }
+            else { ok_all = false; break; }
+
+            var else_fx: i64 = -1;
+            if op == 0x04 {
+                let cv = vstack.pop();
+                let cr = fast_materialize(eng, cv, next_temp, max_regs);
+                else_fx = eng.fast_code.len;
+                eng.fast_code.push(fpack(FOP_BR_IF_Z, cr, 0, 0, 0));
+            }
+            // Keep local aliases within a single control region.
+            if vstack.len != 0 { ok_all = false; break; }
+            var res_r: i64 = -1;
+            if arity == 1 {
+                res_r = next_temp;
+                next_temp += 1;
+                if next_temp > max_regs { max_regs = next_temp; }
+            }
+            let sip = eng.fast_code.len;
+            blocks.push(LowerBlock {
+                opcode: op,
+                arity: arity,
+                res_reg: res_r,
+                stack_base: vstack.len,
+                temp_base: next_temp,
+                start_ip: sip,
+                else_fixup: else_fx,
+                ..
+            });
+            ip += 1;
+        } else if op == 0x05 {
+            // else
+            let blk = blocks[cur_b];
+            if blk.arity == 1 {
+                let rv = vstack.pop();
+                fast_emit_store_to(eng, blk.res_reg, rv);
+            }
+            // Check if this if/else sits right at function return: emit RET1 directly
+            if cur_b == 1 && eng.ctrl_end[ip] + 1 == ins_end - 1 && eng.pool.insns[ins_end - 1].opcode == 0x0B && blk.arity == st.len2 {
+                if blk.arity == 1 {
+                    eng.fast_code.push(fpack(FOP_RET1, blk.res_reg, 0, 0, 0));
+                } else {
+                    eng.fast_code.push(fpack(FOP_RET0, 0, 0, 0, 0));
+                }
+            } else {
+                if patches.len <= cur_b { patches.resize(cur_b + 1, -1); }
+                patches[cur_b] = eng.fast_code.len;
+                eng.fast_code.push(fpack(FOP_BR, 0, 0, 0, 0));
+            }
+            if blk.else_fixup >= 0 {
+                fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
+                blocks[cur_b].else_fixup = -1;
+            }
+            blocks[cur_b].opcode = 0x05;
+            vstack.resize(blk.stack_base, VSlot {});
+            next_temp = blk.temp_base;
+            ip += 1;
+        } else if op == 0x0B {
+            let blk = blocks.pop();
+            if blocks.len == 0 {
+                if st.len2 == 1 {
+                    let rv = vstack.pop();
+                    if rv.kind != VK_CONST {
+                        eng.fast_code.push(fpack(FOP_RET1, rv.reg, 0, 0, 0));
+                    } else {
+                        fast_emit_store_to(eng, blk.res_reg, rv);
+                        eng.fast_code.push(fpack(FOP_RET1, blk.res_reg, 0, 0, 0));
+                    }
+                } else {
+                    eng.fast_code.push(fpack(FOP_RET0, 0, 0, 0, 0));
+                }
+                ip += 1;
+                break;
+            }
+            if blk.arity == 1 {
+                let rv = vstack.pop();
+                fast_emit_store_to(eng, blk.res_reg, rv);
+            }
+            if blk.else_fixup >= 0 {
+                fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
+            }
+            if blocks.len < patches.len && patches[blocks.len] >= 0 {
+                fpatch_aux(eng.fast_code, patches[blocks.len], eng.fast_code.len);
+                patches[blocks.len] = -1;
+            }
+            vstack.resize(blk.stack_base, VSlot {});
+            next_temp = blk.temp_base;
+            if blk.arity == 1 {
+                vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg, .. });
+            }
+            ip += 1;
+        } else if op == 0x0D {
+            let target = blocks[cur_b - (ins.a as i64)];
+            if target.opcode != 0x03 { ok_all = false; break; }
+            let cv = vstack.pop();
+            let cr = fast_materialize(eng, cv, next_temp, max_regs);
+            eng.fast_code.push(fpack(FOP_BR_IF_NZ, cr, 0, 0, target.start_ip));
+            ip += 1;
+        } else if op == 0x10 {
+            // call direct within same module (no imported/host calls in fast tier)
+            if ins.a < me.imported_funcs {
+                ok_all = false;
+                break;
+            }
+            let callee_local = (ins.a - me.imported_funcs) as i64;
+            let callee_g_bi = me.bodies_start + callee_local;
+            let ctidx = eng.pool.functions[me.functions_start + callee_local];
+            let cst = eng.pool.subtypes[me.subtypes_start + (ctidx as i64)];
+            if cst.len1 > 256 || cst.len2 > 1 { ok_all = false; break; }
+
+            // Pop arguments in reverse
+            var args_r: i64[>..] = [];
+            args_r.resize(cst.len1, 0);
+            var ai = cst.len1 - 1;
+            while ai >= 0 {
+                let av = vstack.pop();
+                args_r[ai] = fast_materialize(eng, av, next_temp, max_regs);
+                ai -= 1;
+            }
+            // Choose destination register (steer directly into next local.set if safe!)
+            var dst_r: i64 = 4095;
+            var consumed_set = false;
+            if cst.len2 == 1 {
+                if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
+                    let ldst = eng.pool.insns[ip + 1].a as i64;
+                    if !fast_has_local_alias(vstack, ldst) {
+                        dst_r = ldst;
+                        consumed_set = true;
+                    }
+                }
+                if dst_r == 4095 {
+                    dst_r = next_temp;
+                    next_temp += 1;
+                    if next_temp > max_regs { max_regs = next_temp; }
+                }
+            }
+            if cst.len1 == 1 && cst.len2 == 1 {
+                // Tentatively emit FOP_CALL_BODY; module patcher upgrades to FOP_CALL1_FAST if callee has 0 non-param locals
+                let cidx = eng.fast_code.len;
+                eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, args_r[0], 0, callee_g_bi));
+                call_patches.push(CallPatch {
+                    code_idx: cidx,
+                    callee_body_idx: callee_g_bi,
+                    dst_reg: dst_r,
+                    arg0_reg: args_r[0],
+                    caller_idx: g_bi,
+                    is_single_arg: true,
+                });
+            } else {
+                // Copy args to contiguous block at arg_base
+                let arg_base = next_temp;
+                next_temp += cst.len1;
+                if next_temp > max_regs { max_regs = next_temp; }
+                for k in 0..cst.len1 {
+                    eng.fast_code.push(fpack(FOP_MOV, arg_base + k, args_r[k], 0, 0));
+                }
+                let cidx = eng.fast_code.len;
+                eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, arg_base, 0, callee_g_bi));
+                call_patches.push(CallPatch {
+                    code_idx: cidx,
+                    callee_body_idx: callee_g_bi,
+                    dst_reg: dst_r,
+                    arg0_reg: arg_base,
+                    caller_idx: g_bi,
+                    is_single_arg: false,
+                });
+                next_temp = arg_base;
+            }
+            if cst.len2 == 1 && !consumed_set {
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst_r, .. });
+            }
+            ip += if consumed_set { 2 } else { 1 };
+        } else if op == 0x1A {
+            let _ = vstack.pop();
+            ip += 1;
+        } else if op == 0x1B {
+            let cond = vstack.pop();
+            let v2 = vstack.pop();
+            let v1 = vstack.pop();
+            let cr = fast_materialize(eng, cond, next_temp, max_regs);
+            let r1 = fast_materialize(eng, v1, next_temp, max_regs);
+            let r2 = fast_materialize(eng, v2, next_temp, max_regs);
+            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            eng.fast_code.push(fpack(FOP_SELECT, dst, r1, cr, r2));
+            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            ip += 1;
+        } else if op == 0x20 {
+            // local.get (zero instructions emitted!)
+            vstack.push(VSlot { kind: VK_LOCAL, reg: ins.a as i64, .. });
+            ip += 1;
+        } else if op == 0x21 {
+            // local.set
+            let dst = ins.a as i64;
+            let sv = vstack.pop();
+            fast_preserve_local(eng, vstack, dst, next_temp, max_regs);
+            fast_emit_store_to(eng, dst, sv);
+            if vstack.len == blocks[cur_b].stack_base {
+                next_temp = blocks[cur_b].temp_base;
+            }
+            ip += 1;
+        } else if op == 0x22 {
+            // local.tee
+            let dst = ins.a as i64;
+            let sv = vstack.pop();
+            fast_preserve_local(eng, vstack, dst, next_temp, max_regs);
+            fast_emit_store_to(eng, dst, sv);
+            vstack.push(VSlot { kind: VK_LOCAL, reg: dst, .. });
+            ip += 1;
+        } else if op == 0x41 {
+            vstack.push(VSlot { kind: VK_CONST, imm: ins.a as u64, .. });
+            ip += 1;
+        } else if op == 0x42 {
+            vstack.push(VSlot { kind: VK_CONST, imm: ins.u64_val, .. });
+            ip += 1;
+        } else if op == 0x43 {
+            vstack.push(VSlot { kind: VK_CONST, imm: ins.a as u64, .. });
+            ip += 1;
+        } else if op == 0x44 {
+            vstack.push(VSlot { kind: VK_CONST, imm: ins.u64_val, .. });
+            ip += 1;
+        } else if op >= 0x28 && op <= 0x35 {
+            // Memory 0 loads only in fast tier
+            if ins.b != 0 { ok_all = false; break; }
+            let av = vstack.pop();
+            let ar = fast_materialize(eng, av, next_temp, max_regs);
+            let has_off: i64 = if ins.u64_val != 0 { 1 } else { 0 };
+            let off_ci: i64 = if has_off != 0 { fast_add_const(eng, ins.u64_val) } else { 0 };
+
+            // Peephole: `i32.load(addr)` (off=0) + `i32.add` + `local.set acc` (or `acc` already on stack)
+            if op == 0x28 && has_off == 0 && vstack.len > blocks[cur_b].stack_base
+                && ip + 2 < ins_end && eng.pool.insns[ip + 1].opcode == 0x6A && eng.pool.insns[ip + 2].opcode == 0x21 {
+                let acc_dst = eng.pool.insns[ip + 2].a as i64;
+                let acc_src_v = vstack.pop();
+                if !fast_has_local_alias(vstack, acc_dst) {
+                    let acc_src_r = fast_materialize(eng, acc_src_v, next_temp, max_regs);
+                    eng.fast_code.push(fpack(FOP_LOAD_I32_ADD_MEM0, acc_dst, ar, acc_src_r, 0));
+                    if vstack.len == blocks[cur_b].stack_base { next_temp = blocks[cur_b].temp_base; }
+                    ip += 3;
+                    continue;
+                } else {
+                    vstack.push(acc_src_v);
+                }
+            }
+
+            var dst: i64 = -1;
+            var consumed_set = false;
+            if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
+                let ldst = eng.pool.insns[ip + 1].a as i64;
+                if !fast_has_local_alias(vstack, ldst) {
+                    dst = ldst;
+                    consumed_set = true;
+                }
+            }
+            if dst < 0 {
+                dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            }
+            if op == 0x28 || op == 0x2A {
+                eng.fast_code.push(fpack(FOP_LOAD_I32_MEM0, dst, ar, has_off, off_ci));
+            } else if op == 0x29 || op == 0x2B {
+                eng.fast_code.push(fpack(FOP_LOAD_I64_MEM0, dst, ar, has_off, off_ci));
+            } else {
+                let sub = (op - 0x2C) as i64;
+                eng.fast_code.push(fpack(FOP_LOAD_SUB_MEM0, dst, ar, sub | (has_off << 4), off_ci));
+            }
+            if !consumed_set {
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            } else if vstack.len == blocks[cur_b].stack_base {
+                next_temp = blocks[cur_b].temp_base;
+            }
+            ip += if consumed_set { 2 } else { 1 };
+        } else if op >= 0x36 && op <= 0x3E {
+            // Memory 0 stores
+            if ins.b != 0 { ok_all = false; break; }
+            let vv = vstack.pop();
+            let av = vstack.pop();
+            let vr = fast_materialize(eng, vv, next_temp, max_regs);
+            let ar = fast_materialize(eng, av, next_temp, max_regs);
+            let has_off: i64 = if ins.u64_val != 0 { 1 } else { 0 };
+            let off_ci: i64 = if has_off != 0 { fast_add_const(eng, ins.u64_val) } else { 0 };
+            if op == 0x36 || op == 0x38 {
+                eng.fast_code.push(fpack(FOP_STORE_I32_MEM0, ar, vr, has_off, off_ci));
+            } else if op == 0x37 || op == 0x39 {
+                eng.fast_code.push(fpack(FOP_STORE_I64_MEM0, ar, vr, has_off, off_ci));
+            } else {
+                var sub: i64 = 0;
+                if op == 0x3B || op == 0x3D { sub = 1; }
+                else if op == 0x3E { sub = 2; }
+                eng.fast_code.push(fpack(FOP_STORE_SUB_MEM0, ar, vr, sub | (has_off << 4), off_ci));
+            }
+            if vstack.len == blocks[cur_b].stack_base {
+                next_temp = blocks[cur_b].temp_base;
+            }
+            ip += 1;
+        } else if op >= 0x45 && op <= 0x5A {
+            // Integer comparisons — fuse with immediately following `br_if` or `if`
+            let is64 = op >= 0x50;
+            let sub: i64 = if is64 { (op - 0x50) as i64 } else { (op - 0x45) as i64 };
+            // sub: 0=eqz, 1=eq, 2=ne, 3=lt_s, 4=lt_u, 5=gt_s, 6=gt_u, 7=le_s, 8=le_u, 9=ge_s, 10=ge_u
+            if sub == 0 {
+                let lv = vstack.pop();
+                let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+                eng.fast_code.push(fpack(if is64 { FOP_CMP_I64 } else { FOP_CMP_I32 }, dst, lr, 0, 0));
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+                ip += 1;
+            } else {
+                let rv = vstack.pop();
+                let lv = vstack.pop();
+
+                // Check fused cmp + br_if (0-arity target)
+                if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x0D {
+                    let br_ins = eng.pool.insns[ip + 1];
+                    let tidx_b = cur_b - (br_ins.a as i64);
+                    let target = blocks[tidx_b];
+                    let is_loop = target.opcode == 0x03;
+                    if is_loop {
+                        let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                        let tgt_ip = if is_loop { target.start_ip } else { 0 };
+                        var fused = false;
+                        if !is64 && sub == 3 && rv.kind == VK_CONST && fits_s12((rv.imm as! i32) as i64) {
+                            eng.fast_code.push(fpack(FOP_BR_IF_LT_S_I32_IMM, lr, 0, (rv.imm as! i32) as i64, tgt_ip));
+                            fused = true;
+                        } else if !is64 && sub == 9 && rv.kind == VK_CONST && fits_s12((rv.imm as! i32) as i64) {
+                            eng.fast_code.push(fpack(FOP_BR_IF_GE_S_I32_IMM, lr, 0, (rv.imm as! i32) as i64, tgt_ip));
+                            fused = true;
+                        } else if sub == 4 && rv.kind == VK_CONST {
+                            let ci = fast_add_const(eng, rv.imm);
+                            // Fold a counter update only within the same basic block.
+                            // The intervening get and const must not emit code.
+                            let prev = eng.fast_code.len - 1;
+                            if prev >= target.start_ip && ip >= ins_start + 4
+                                && eng.pool.insns[ip - 4].opcode == (if is64 { 0x7C } else { 0x6A })
+                                && eng.pool.insns[ip - 3].opcode == 0x21
+                                && eng.pool.insns[ip - 2].opcode == 0x20
+                                && eng.pool.insns[ip - 2].a == eng.pool.insns[ip - 3].a
+                                && eng.pool.insns[ip - 1].opcode == (if is64 { 0x42 } else { 0x41 }) {
+                                let w = eng.fast_code[prev];
+                                let step = s20_of(w >> 44);
+                                if (w as! u8) == (if is64 { FOP_ADD_I64_IMM } else { FOP_ADD_I32_IMM })
+                                    && ((w >> 8) & 4095) == (lr as u64)
+                                    && ((w >> 20) & 4095) == (lr as u64) && fits_s12(step) {
+                                    eng.fast_code[prev] = fpack(if is64 { FOP_STEP64 } else { FOP_STEP32 }, lr, ci, step, tgt_ip);
+                                    fused = true;
+                                }
+                            }
+                            if !fused {
+                                eng.fast_code.push(fpack(if is64 { FOP_BR_IF_LT_U_I64_CONST } else { FOP_BR_IF_LT_U_I32_CONST }, lr, ci, 0, tgt_ip));
+                                fused = true;
+                            }
+                        } else if is64 && sub == 3 && rv.kind == VK_CONST {
+                            let ci = fast_add_const(eng, rv.imm);
+                            eng.fast_code.push(fpack(FOP_BR_IF_LT_S_I64_CONST, lr, ci, 0, tgt_ip));
+                            fused = true;
+                        } else if !is64 && (sub == 1 || sub == 2 || sub == 3 || sub == 4 || sub == 9) {
+                            let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                            let fop: u8 = if sub == 1 { FOP_BR_IF_EQ_I32 }
+                                else if sub == 2 { FOP_BR_IF_NE_I32 }
+                                else if sub == 3 { FOP_BR_IF_LT_S_I32 }
+                                else if sub == 4 { FOP_BR_IF_LT_U_I32 }
+                                else { FOP_BR_IF_GE_S_I32 };
+                            eng.fast_code.push(fpack(fop, lr, rr, 0, tgt_ip));
+                            fused = true;
+                        } else if is64 && sub == 4 {
+                            let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                            eng.fast_code.push(fpack(FOP_BR_IF_LT_U_I64, lr, rr, 0, tgt_ip));
+                            fused = true;
+                        }
+                        if fused {
+                            if vstack.len == blocks[cur_b].stack_base { next_temp = blocks[cur_b].temp_base; }
+                            ip += 2;
+                            continue;
+                        }
+                    }
+                }
+
+                // Check fused cmp + `if` (inverted branch to else!)
+                if vstack.len == 0 && ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x04 && eng.pool.insns[ip + 1].imm_kind != wdec::IMM_BLOCK_TYPE {
+                    let if_ins = eng.pool.insns[ip + 1];
+                    let bt = if_ins.u64_val as! i64;
+                    if bt == -64 || (bt >= -4 && bt <= -1) {
+                        let arity: i64 = if bt == -64 { 0 } else { 1 };
+                        var else_fx: i64 = -1;
+                        if !is64 && sub == 3 && rv.kind == VK_CONST && fits_s12((rv.imm as! i32) as i64) {
+                            // if (lr <s imm) -> jump to else if lr >=s imm
+                            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                            else_fx = eng.fast_code.len;
+                            eng.fast_code.push(fpack(FOP_BR_IF_GE_S_I32_IMM, lr, 0, (rv.imm as! i32) as i64, 0));
+                        } else if !is64 && sub == 9 && rv.kind == VK_CONST && fits_s12((rv.imm as! i32) as i64) {
+                            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                            else_fx = eng.fast_code.len;
+                            eng.fast_code.push(fpack(FOP_BR_IF_LT_S_I32_IMM, lr, 0, (rv.imm as! i32) as i64, 0));
+                        } else if !is64 && sub == 1 {
+                            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                            let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                            else_fx = eng.fast_code.len;
+                            eng.fast_code.push(fpack(FOP_BR_IF_NE_I32, lr, rr, 0, 0));
+                        } else if !is64 && sub == 2 {
+                            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                            let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                            else_fx = eng.fast_code.len;
+                            eng.fast_code.push(fpack(FOP_BR_IF_EQ_I32, lr, rr, 0, 0));
+                        } else if !is64 && sub == 3 {
+                            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                            let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                            else_fx = eng.fast_code.len;
+                            eng.fast_code.push(fpack(FOP_BR_IF_GE_S_I32, lr, rr, 0, 0));
+                        }
+                        if else_fx >= 0 {
+                            var res_r: i64 = -1;
+                            if arity == 1 {
+                                res_r = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+                            }
+                            blocks.push(LowerBlock {
+                                opcode: 0x04,
+                                arity: arity,
+                                res_reg: res_r,
+                                stack_base: vstack.len,
+                                temp_base: next_temp,
+                                start_ip: eng.fast_code.len,
+                                else_fixup: else_fx,
+                                ..
+                            });
+                            ip += 2;
+                            continue;
+                        }
+                    }
+                }
+
+                // General comparison
+                let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+                eng.fast_code.push(fpack(if is64 { FOP_CMP_I64 } else { FOP_CMP_I32 }, dst, lr, rr, sub));
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+                ip += 1;
+            }
+        } else if (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) {
+            // Integer binary ops (with immediate fusion & destination steering!)
+            let is64 = op >= 0x7C;
+            let k: i64 = if is64 { (op - 0x7C) as i64 } else { (op - 0x6A) as i64 };
+            // k: 0=add, 1=sub, 2=mul, 3=div_s, 4=div_u, 5=rem_s, 6=rem_u, 7=and, 8=or, 9=xor, 10=shl, 11=shr_s, 12=shr_u, 13=rotl, 14=rotr
+            let rv = vstack.pop();
+            let lv = vstack.pop();
+
+            // Peephole: `i32.add` immediately followed by `i32.store` (offset 0)
+            if !is64 && k == 0 && vstack.len > blocks[cur_b].stack_base
+                && ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x36
+                && eng.pool.insns[ip + 1].b == 0 && eng.pool.insns[ip + 1].u64_val == 0 {
+                let av = vstack.pop();
+                let ar = fast_materialize(eng, av, next_temp, max_regs);
+                let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                eng.fast_code.push(fpack(FOP_ADD_I32_STORE_MEM0, ar, rr, lr, 0));
+                if vstack.len == blocks[cur_b].stack_base { next_temp = blocks[cur_b].temp_base; }
+                ip += 2;
+                continue;
+            }
+
+            // Steer destination straight into immediately following `local.set` if safe
+            var dst: i64 = -1;
+            var consumed_set = false;
+            if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
+                let ldst = eng.pool.insns[ip + 1].a as i64;
+                if !fast_has_local_alias(vstack, ldst) {
+                    dst = ldst;
+                    consumed_set = true;
+                }
+            }
+            if dst < 0 {
+                dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            }
+
+            // Immediate add/sub fusion
+            var emitted = false;
+            if (k == 0 || k == 1) && rv.kind == VK_CONST {
+                let sv: i64 = if is64 { rv.imm as! i64 } else { (rv.imm as! i32) as i64 };
+                if fits_s20(sv) {
+                    let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                    let fop: u8 = if is64 {
+                        if k == 0 { FOP_ADD_I64_IMM } else { FOP_SUB_I64_IMM }
+                    } else {
+                        if k == 0 { FOP_ADD_I32_IMM } else { FOP_SUB_I32_IMM }
+                    };
+                    eng.fast_code.push(fpack(fop, dst, lr, 0, sv));
+                    emitted = true;
+                }
+            }
+            if !emitted {
+                let lr = fast_materialize(eng, lv, next_temp, max_regs);
+                let rr = fast_materialize(eng, rv, next_temp, max_regs);
+                if k == 0 { eng.fast_code.push(fpack(if is64 { FOP_ADD_I64 } else { FOP_ADD_I32 }, dst, lr, rr, 0)); }
+                else if k == 1 { eng.fast_code.push(fpack(if is64 { FOP_SUB_I64 } else { FOP_SUB_I32 }, dst, lr, rr, 0)); }
+                else if k == 2 { eng.fast_code.push(fpack(if is64 { FOP_MUL_I64 } else { FOP_MUL_I32 }, dst, lr, rr, 0)); }
+                else if k >= 3 && k <= 6 { eng.fast_code.push(fpack(if is64 { FOP_DIV_REM_I64 } else { FOP_DIV_REM_I32 }, dst, lr, rr, k - 3)); }
+                else if k == 7 { eng.fast_code.push(fpack(if is64 { FOP_AND_I64 } else { FOP_AND_I32 }, dst, lr, rr, 0)); }
+                else if k == 8 { eng.fast_code.push(fpack(if is64 { FOP_OR_I64 } else { FOP_OR_I32 }, dst, lr, rr, 0)); }
+                else if k == 9 { eng.fast_code.push(fpack(if is64 { FOP_XOR_I64 } else { FOP_XOR_I32 }, dst, lr, rr, 0)); }
+                else if k == 10 { eng.fast_code.push(fpack(if is64 { FOP_SHL_I64 } else { FOP_SHL_I32 }, dst, lr, rr, 0)); }
+                else if k == 11 { eng.fast_code.push(fpack(if is64 { FOP_SHR_S_I64 } else { FOP_SHR_S_I32 }, dst, lr, rr, 0)); }
+                else if k == 12 { eng.fast_code.push(fpack(if is64 { FOP_SHR_U_I64 } else { FOP_SHR_U_I32 }, dst, lr, rr, 0)); }
+                else if k == 13 { eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, rr, 3)); }
+                else { eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, rr, 4)); }
+            }
+            if !consumed_set {
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            } else if vstack.len == blocks[cur_b].stack_base {
+                next_temp = blocks[cur_b].temp_base;
+            }
+            ip += if consumed_set { 2 } else { 1 };
+        } else if op == 0x67 || op == 0x68 || op == 0x69 || op == 0x79 || op == 0x7A || op == 0x7B {
+            let is64 = op >= 0x79;
+            let sub: i64 = if is64 { (op - 0x79) as i64 } else { (op - 0x67) as i64 };
+            let lv = vstack.pop();
+            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, 0, sub));
+            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            ip += 1;
+        } else if op == 0xA7 || op == 0xAC || op == 0xAD || (op >= 0xC0 && op <= 0xC4) {
+            // Integer conversions & sign extensions
+            let lv = vstack.pop();
+            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            var sub: i64 = 0;
+            if op == 0xA7 { sub = 0; }      // i32.wrap_i64
+            else if op == 0xAC { sub = 1; } // i64.extend_i32_s
+            else if op == 0xAD { sub = 2; } // i64.extend_i32_u
+            else if op == 0xC0 { sub = 3; } // i32.extend8_s
+            else if op == 0xC1 { sub = 4; } // i32.extend16_s
+            else if op == 0xC2 { sub = 5; } // i64.extend8_s
+            else if op == 0xC3 { sub = 6; } // i64.extend16_s
+            else { sub = 7; }               // i64.extend32_s
+            eng.fast_code.push(fpack(FOP_CONV, dst, lr, 0, sub));
+            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            ip += 1;
+        } else {
+            // Unsupported op (floats, SIMD, GC, exceptions, table, indirect call, etc.) -> fall back cleanly
+            ok_all = false;
+            break;
+        }
+    }
+
+    // Bound the extra scratch space per active frame, even for long sequences of temporaries.
+    if !ok_all || blocks.len != 0 || eng.fast_consts.len > 4096 || max_regs > 256 {
+        eng.fast_code.resize(code_start, 0);
+        eng.fast_fns[g_bi].entry = -2;
+        return false;
+    }
+
+    eng.fast_fns[g_bi].entry = code_start;
+    eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
+    eng.fast_fns[g_bi].nparams = st.len1;
+    eng.fast_fns[g_bi].nlocals = body.locals_len;
+    eng.fast_fns[g_bi].nresults = st.len2;
+    eng.fast_fns[g_bi].res_kind = res_kind;
+    return true;
+}
+
+// Use the patch list as a work queue. A cycle reaches an already lowered
+// body. If any target is unsupported, discard this whole batch before the
+// invocation can change guest state. Previously published entries stay valid.
+fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
+    let me = eng.modules[mod_id];
+    if eng.fast_fns.len < eng.pool.bodies.len {
+        eng.fast_fns.resize(eng.pool.bodies.len, FastFunction {});
+    }
+    if eng.fast_fns[root_idx].entry != -1 { return; }
+    let code_start = eng.fast_code.len;
+    let const_start = eng.fast_consts.len;
+    var call_patches: CallPatch[>..] = [];
+    var current = root_idx;
+    var cursor: i64 = 0;
+    while true {
+        if current > 0xFFFFF || !fast_compile_body(eng, mod_id, current - me.bodies_start, call_patches) {
+            for cp in call_patches {
+                if eng.fast_fns[cp.callee_body_idx].entry >= code_start {
+                    eng.fast_fns[cp.callee_body_idx].entry = -1;
+                }
+            }
+            eng.fast_fns[root_idx].entry = -2;
+            eng.fast_code.resize(code_start, 0);
+            eng.fast_consts.resize(const_start, 0);
+            return;
+        }
+        if cursor == call_patches.len { break; }
+        current = call_patches[cursor].callee_body_idx;
+        cursor += 1;
+    }
+    for cp in call_patches {
+        let callee_entry = eng.fast_fns[cp.callee_body_idx].entry;
+        let caller_nregs = eng.fast_fns[cp.caller_idx].nregs;
+        if cp.is_single_arg && eng.fast_fns[cp.callee_body_idx].nregs <= 64 && eng.fast_fns[cp.callee_body_idx].nlocals == 0 && callee_entry <= 0xFFFFF {
+            eng.fast_code[cp.code_idx] = fpack(FOP_CALL1_FAST, cp.dst_reg, cp.arg0_reg, caller_nregs, callee_entry);
+        } else {
+            eng.fast_code[cp.code_idx] = fpack(FOP_CALL_BODY, cp.dst_reg, cp.arg0_reg, caller_nregs, cp.callee_body_idx);
+        }
+    }
+}
+
+// ---- Fast Register-Bytecode Execution Loop ----
+
+fn fast_try_invoke(
+    eng: Engine&,
+    s: Store&,
+    func_addr: u32,
+    args: const wtype::Value[:],
+) -> RunOutcome, bool {
+    if s.fuel_active || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
+        || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
+        || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
+        || s.limits.max_total_locals < eng.config.limits.max_total_locals { return RunOutcome {}, false; }
+    let fi0 = s.funcs[func_addr];
+    if fi0.is_host { return RunOutcome {}, false; }
+    let mod_id = fi0.mod_id;
+    let inst_id = fi0.inst_id;
+
+    // Fast tier requires flat memory 0 if module has memory
+    let inst = s.instances[inst_id];
+    var mem0_bytes: u64 = 0;
+    var mem0_is64 = false;
+    if inst.mems_len > 0 {
+        let maddr0 = s.inst_u32s[inst.mems_start];
+        if maddr0 != 0 || !s.mems[0].is_flat0 {
+            return RunOutcome {}, false;
+        }
+        mem0_bytes = s.mems[0].byte_len;
+        mem0_is64 = s.mems[0].ty.index_type == wtype::IndexType.I64;
+    }
+
+    // Avoid lowering straight-line exports that execute only once.
+    let body = eng.pool.bodies[eng.modules[mod_id].bodies_start + fi0.local_idx];
+    var hot = false;
+    for i in body.insns_start..body.insns_start + body.insns_len {
+        if eng.pool.insns[i].opcode == 0x03 || eng.pool.insns[i].opcode == 0x10 { hot = true; break; }
+    }
+    if !hot { return RunOutcome {}, false; }
+    let me = eng.modules[mod_id];
+    let g_bi = me.bodies_start + fi0.local_idx;
+    fast_compile_reachable(eng, mod_id, g_bi);
+    let entry_ip = eng.fast_fns[g_bi].entry;
+    if entry_ip < 0 {
+        return RunOutcome {}, false;
+    }
+
+    // Validate argument count and types before entering guest code.
+    let st0 = eng.pool.subtypes[me.subtypes_start + (fi0.type_idx as i64)];
+    if args.len != st0.len1 {
+        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. }, true;
+    }
+    for i in 0..st0.len1 {
+        if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. }, true;
+        }
+    }
+
+    let max_depth = s.limits.max_call_depth - 1;
+    if s.fast_regs.len < 512 { s.fast_regs.resize(512, 0); }
+    if s.fast_ret_ip.len < 64 {
+        s.fast_ret_ip.resize(64, 0);
+        s.fast_ret_fp.resize(64, 0);
+        s.fast_ret_dst.resize(64, 0);
+    }
+
+    let nparams0 = eng.fast_fns[g_bi].nparams;
+    let nlocals0 = eng.fast_fns[g_bi].nlocals;
+    for i in 0..nparams0 {
+        s.fast_regs[i] = args[i].lo;
+    }
+    for i in nparams0..nparams0 + nlocals0 {
+        s.fast_regs[i] = 0;
+    }
+
+    var ip: i64 = entry_ip;
+    var fp: i64 = 0;
+    var csp: i64 = 0;
+    var ret_val: u64 = 0;
+
+
+    while true {
+        let w = eng.fast_code[ip];
+        ip += 1;
+        let op = (w & 0xFF) as! u8;
+        let a = ((w >> 8) & 0xFFF) as i64;
+        let b = ((w >> 20) & 0xFFF) as i64;
+        let c = ((w >> 32) & 0xFFF) as i64;
+        let aux = ((w >> 44) & 0xFFFFF) as i64;
+
+        // Direct dispatch for the frequent integer and memory operations.
+        if op == FOP_STEP32 {
+            let v = (s.fast_regs[fp + a] as! u32) + (s12_of(w >> 32) as! u32);
+            s.fast_regs[fp + a] = v as u64;
+            if v < (eng.fast_consts[b] as! u32) { ip = aux; }
+            continue;
+        }
+        if op == FOP_STEP64 {
+            let v = s.fast_regs[fp + a] + (s12_of(w >> 32) as! u64);
+            s.fast_regs[fp + a] = v;
+            if v < eng.fast_consts[b] { ip = aux; }
+            continue;
+        }
+        if op == FOP_ADD_I32_STORE_MEM0 {
+            // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
+            let ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
+            if ea > mem0_bytes || 4 > mem0_bytes - ea {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+            }
+            let v = (s.fast_regs[fp + c] as! u32) + (s.fast_regs[fp + b] as! u32);
+            let wi = (ea >> 2) as i64;
+            if (ea & 3) == 0 {
+                s.fast_mem0[wi] = v;
+            } else {
+                let sh = ((ea & 3) * 8) as u32;
+                let lo_m = ((1 as u32) << sh) - 1;
+                s.fast_mem0[wi] = (s.fast_mem0[wi] & lo_m) | (v << sh);
+                s.fast_mem0[wi + 1] = (s.fast_mem0[wi + 1] & ~lo_m) | (v >> (32 - sh));
+            }
+            continue;
+        }
+        if op == FOP_LOAD_I32_ADD_MEM0 {
+            // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
+            let ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
+            if ea > mem0_bytes || 4 > mem0_bytes - ea {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+            }
+            let wi = (ea >> 2) as i64;
+            var loaded: u32 = 0;
+            if (ea & 3) == 0 {
+                loaded = s.fast_mem0[wi];
+            } else {
+                let sh = ((ea & 3) * 8) as u32;
+                loaded = (s.fast_mem0[wi] >> sh) | (s.fast_mem0[wi + 1] << (32 - sh));
+            }
+            s.fast_regs[fp + a] = ((s.fast_regs[fp + c] as! u32) + loaded) as u64;
+            continue;
+        }
+        if op == FOP_ADD_I32 { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) + (s.fast_regs[fp + c] as! u32)) as u64; continue; }
+        if op == FOP_SUB_I32 { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) - (s.fast_regs[fp + c] as! u32)) as u64; continue; }
+        if op == FOP_MUL_I32 { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) * (s.fast_regs[fp + c] as! u32)) as u64; continue; }
+        if op == FOP_ADD_I64 { s.fast_regs[fp + a] = s.fast_regs[fp + b] + s.fast_regs[fp + c]; continue; }
+        if op == FOP_SUB_I64 { s.fast_regs[fp + a] = s.fast_regs[fp + b] - s.fast_regs[fp + c]; continue; }
+        if op == FOP_MUL_I64 { s.fast_regs[fp + a] = s.fast_regs[fp + b] * s.fast_regs[fp + c]; continue; }
+
+        match op {
+            1 => { s.fast_regs[fp + a] = s.fast_regs[fp + b]; },
+            2 => { s.fast_regs[fp + a] = s20_of(w >> 44) as! u64; },
+            3 => { s.fast_regs[fp + a] = eng.fast_consts[aux]; },
+            4 => { ip = aux; },
+            5 => { if (s.fast_regs[fp + a] as! u32) != 0 { ip = aux; } },
+            6 => { if (s.fast_regs[fp + a] as! u32) == 0 { ip = aux; } },
+            7 => { if (s.fast_regs[fp + a] as! i32) < (s12_of(w >> 32) as! i32) { ip = aux; } },
+            8 => { if (s.fast_regs[fp + a] as! i32) >= (s12_of(w >> 32) as! i32) { ip = aux; } },
+            9 => { if (s.fast_regs[fp + a] as! u32) < (eng.fast_consts[b] as! u32) { ip = aux; } },
+            10 => { if s.fast_regs[fp + a] < eng.fast_consts[b] { ip = aux; } },
+            11 => { if (s.fast_regs[fp + a] as! i64) < (eng.fast_consts[b] as! i64) { ip = aux; } },
+            12 => { if (s.fast_regs[fp + a] as! i32) < (s.fast_regs[fp + b] as! i32) { ip = aux; } },
+            13 => { if (s.fast_regs[fp + a] as! i32) >= (s.fast_regs[fp + b] as! i32) { ip = aux; } },
+            14 => { if (s.fast_regs[fp + a] as! u32) < (s.fast_regs[fp + b] as! u32) { ip = aux; } },
+            15 => { if s.fast_regs[fp + a] < s.fast_regs[fp + b] { ip = aux; } },
+            16 => { if (s.fast_regs[fp + a] as! u32) == (s.fast_regs[fp + b] as! u32) { ip = aux; } },
+            17 => { if (s.fast_regs[fp + a] as! u32) != (s.fast_regs[fp + b] as! u32) { ip = aux; } },
+            18 => {
+                // FOP_RET0
+                if csp == 0 { break; }
+                csp -= 1;
+                fp = s.fast_ret_fp[csp];
+                ip = s.fast_ret_ip[csp];
+            },
+            19 => {
+                // FOP_RET1
+                let rv = s.fast_regs[fp + a];
+                if csp == 0 {
+                    ret_val = rv;
+                    break;
+                }
+                csp -= 1;
+                s.fast_regs[s.fast_ret_dst[csp]] = rv;
+                fp = s.fast_ret_fp[csp];
+                ip = s.fast_ret_ip[csp];
+            },
+            20 => {
+                // FOP_CALL1_FAST: a=dst, b=arg0, c=caller_nregs, aux=callee_entry_ip (0 declared locals)
+                if csp >= max_depth {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted"), .. }, true;
+                }
+                let nfp = fp + c;
+                if nfp + 64 >= s.fast_regs.len {
+                    s.fast_regs.resize(s.fast_regs.len * 2 + 64, 0);
+                }
+                if csp >= s.fast_ret_ip.len {
+                    let nl = s.fast_ret_ip.len * 2;
+                    s.fast_ret_ip.resize(nl, 0);
+                    s.fast_ret_fp.resize(nl, 0);
+                    s.fast_ret_dst.resize(nl, 0);
+                }
+                s.fast_regs[nfp] = s.fast_regs[fp + b];
+                s.fast_ret_ip[csp] = ip;
+                s.fast_ret_fp[csp] = fp;
+                s.fast_ret_dst[csp] = fp + a;
+                csp += 1;
+                fp = nfp;
+                ip = aux;
+            },
+            21 => {
+                // FOP_CALL_BODY: a=dst(4095=void), b=arg_base, c=caller_nregs, aux=callee_body_idx
+                if csp >= max_depth {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "call stack exhausted"), .. }, true;
+                }
+                let nfp = fp + c;
+                let cnregs = eng.fast_fns[aux].nregs;
+                let cnparams = eng.fast_fns[aux].nparams;
+                let cnlocals = eng.fast_fns[aux].nlocals;
+                if nfp + cnregs + 16 >= s.fast_regs.len {
+                    s.fast_regs.resize(s.fast_regs.len * 2 + cnregs + 64, 0);
+                }
+                if csp >= s.fast_ret_ip.len {
+                    let nl = s.fast_ret_ip.len * 2;
+                    s.fast_ret_ip.resize(nl, 0);
+                    s.fast_ret_fp.resize(nl, 0);
+                    s.fast_ret_dst.resize(nl, 0);
+                }
+                for k in 0..cnparams {
+                    s.fast_regs[nfp + k] = s.fast_regs[fp + b + k];
+                }
+                for k in cnparams..cnparams + cnlocals {
+                    s.fast_regs[nfp + k] = 0;
+                }
+                s.fast_ret_ip[csp] = ip;
+                s.fast_ret_fp[csp] = fp;
+                s.fast_ret_dst[csp] = fp + a;
+                csp += 1;
+                fp = nfp;
+                ip = eng.fast_fns[aux].entry;
+            },
+            25 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) + (s20_of(w >> 44) as! u32)) as u64; },
+            26 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) - (s20_of(w >> 44) as! u32)) as u64; },
+            27 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) & (s.fast_regs[fp + c] as! u32)) as u64; },
+            28 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) | (s.fast_regs[fp + c] as! u32)) as u64; },
+            29 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) ^ (s.fast_regs[fp + c] as! u32)) as u64; },
+            30 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) << ((s.fast_regs[fp + c] as! u32) & 31)) as u64; },
+            31 => { s.fast_regs[fp + a] = (((s.fast_regs[fp + b] as! i32) >> ((s.fast_regs[fp + c] as! u32) & 31)) as! u32) as u64; },
+            32 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! u32) >> ((s.fast_regs[fp + c] as! u32) & 31)) as u64; },
+            33 => {
+                let x = s.fast_regs[fp + b] as! u32;
+                let y = s.fast_regs[fp + c] as! u32;
+                var r: u32 = 0;
+                var te = wtype::err_ok();
+                if aux == 0 { let v, e = i32_div_s(x as! i32, y as! i32); r = v as! u32; te = e; }
+                else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
+                else if aux == 2 { let v, e = i32_rem_s(x as! i32, y as! i32); r = v as! u32; te = e; }
+                else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
+                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                s.fast_regs[fp + a] = r as u64;
+            },
+            34 => {
+                let x = s.fast_regs[fp + b] as! u32;
+                let y = s.fast_regs[fp + c] as! u32;
+                var r = false;
+                if aux == 0 { r = x == 0; }
+                else if aux == 1 { r = x == y; }
+                else if aux == 2 { r = x != y; }
+                else if aux == 3 { r = (x as! i32) < (y as! i32); }
+                else if aux == 4 { r = x < y; }
+                else if aux == 5 { r = (x as! i32) > (y as! i32); }
+                else if aux == 6 { r = x > y; }
+                else if aux == 7 { r = (x as! i32) <= (y as! i32); }
+                else if aux == 8 { r = x <= y; }
+                else if aux == 9 { r = (x as! i32) >= (y as! i32); }
+                else { r = x >= y; }
+                s.fast_regs[fp + a] = if r { 1 } else { 0 };
+            },
+            38 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] + (s20_of(w >> 44) as! u64); },
+            39 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] - (s20_of(w >> 44) as! u64); },
+            40 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] & s.fast_regs[fp + c]; },
+            41 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] | s.fast_regs[fp + c]; },
+            42 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] ^ s.fast_regs[fp + c]; },
+            43 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] << ((s.fast_regs[fp + c] as! u32) & 63); },
+            44 => { s.fast_regs[fp + a] = ((s.fast_regs[fp + b] as! i64) >> ((s.fast_regs[fp + c] as! u32) & 63)) as! u64; },
+            45 => { s.fast_regs[fp + a] = s.fast_regs[fp + b] >> ((s.fast_regs[fp + c] as! u32) & 63); },
+            46 => {
+                let x = s.fast_regs[fp + b];
+                let y = s.fast_regs[fp + c];
+                var r: u64 = 0;
+                var te = wtype::err_ok();
+                if aux == 0 { let v, e = i64_div_s(x as! i64, y as! i64); r = v as! u64; te = e; }
+                else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
+                else if aux == 2 { let v, e = i64_rem_s(x as! i64, y as! i64); r = v as! u64; te = e; }
+                else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
+                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                s.fast_regs[fp + a] = r;
+            },
+            47 => {
+                let x = s.fast_regs[fp + b];
+                let y = s.fast_regs[fp + c];
+                var r = false;
+                if aux == 0 { r = x == 0; }
+                else if aux == 1 { r = x == y; }
+                else if aux == 2 { r = x != y; }
+                else if aux == 3 { r = (x as! i64) < (y as! i64); }
+                else if aux == 4 { r = x < y; }
+                else if aux == 5 { r = (x as! i64) > (y as! i64); }
+                else if aux == 6 { r = x > y; }
+                else if aux == 7 { r = (x as! i64) <= (y as! i64); }
+                else if aux == 8 { r = x <= y; }
+                else if aux == 9 { r = (x as! i64) >= (y as! i64); }
+                else { r = x >= y; }
+                s.fast_regs[fp + a] = if r { 1 } else { 0 };
+            },
+            48 => {
+                // FOP_LOAD_I32_MEM0
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
+                if c != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                if ea > mem0_bytes || 4 > mem0_bytes - ea {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                }
+                let wi = (ea >> 2) as i64;
+                if (ea & 3) == 0 {
+                    s.fast_regs[fp + a] = s.fast_mem0[wi] as u64;
+                } else {
+                    let sh = ((ea & 3) * 8) as u32;
+                    s.fast_regs[fp + a] = ((s.fast_mem0[wi] >> sh) | (s.fast_mem0[wi + 1] << (32 - sh))) as u64;
+                }
+            },
+            49 => {
+                // FOP_LOAD_I64_MEM0
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
+                if c != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                if ea > mem0_bytes || 8 > mem0_bytes - ea {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                }
+                if (ea & 3) == 0 {
+                    let wi = (ea >> 2) as i64;
+                    s.fast_regs[fp + a] = (s.fast_mem0[wi] as u64) | ((s.fast_mem0[wi + 1] as u64) << 32);
+                } else {
+                    let v, _ = mem_load_u64(s, 0, ea);
+                    s.fast_regs[fp + a] = v;
+                }
+            },
+            50 => {
+                // FOP_LOAD_SUB_MEM0
+                let sub = c & 0xF;
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
+                if (c & 0x10) != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                var te = wtype::err_ok();
+                var rv: u64 = 0;
+                if sub == 0 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = ((v as! i8) as! i32 as! u32) as u64; }
+                else if sub == 1 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = v as u64; }
+                else if sub == 2 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = ((v as! i16) as! i32 as! u32) as u64; }
+                else if sub == 3 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
+                else if sub == 4 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = ((v as! i8) as! i64) as! u64; }
+                else if sub == 5 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = v as u64; }
+                else if sub == 6 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = ((v as! i16) as! i64) as! u64; }
+                else if sub == 7 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
+                else if sub == 8 { let v, e = mem_load_u32(s, 0, ea); te = e; rv = ((v as! i32) as! i64) as! u64; }
+                else { let v, e = mem_load_u32(s, 0, ea); te = e; rv = v as u64; }
+                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                s.fast_regs[fp + a] = rv;
+            },
+            51 => {
+                // FOP_STORE_I32_MEM0
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
+                if c != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                if ea > mem0_bytes || 4 > mem0_bytes - ea {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                }
+                let v = s.fast_regs[fp + b] as! u32;
+                let wi = (ea >> 2) as i64;
+                if (ea & 3) == 0 {
+                    s.fast_mem0[wi] = v;
+                } else {
+                    let sh = ((ea & 3) * 8) as u32;
+                    let lo_m = ((1 as u32) << sh) - 1;
+                    s.fast_mem0[wi] = (s.fast_mem0[wi] & lo_m) | (v << sh);
+                    s.fast_mem0[wi + 1] = (s.fast_mem0[wi + 1] & ~lo_m) | (v >> (32 - sh));
+                }
+            },
+            52 => {
+                // FOP_STORE_I64_MEM0
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
+                if c != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                if ea > mem0_bytes || 8 > mem0_bytes - ea {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                }
+                let v = s.fast_regs[fp + b];
+                if (ea & 3) == 0 {
+                    let wi = (ea >> 2) as i64;
+                    s.fast_mem0[wi] = v as! u32;
+                    s.fast_mem0[wi + 1] = (v >> 32) as! u32;
+                } else {
+                    let _ = mem_store_u64(s, 0, ea, v);
+                }
+            },
+            53 => {
+                let sub = c & 0xF;
+                var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
+                if (c & 0x10) != 0 {
+                    let sum = ea + eng.fast_consts[aux];
+                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    ea = sum;
+                }
+                let v = s.fast_regs[fp + b];
+                var te = wtype::err_ok();
+                if sub == 0 { te = mem_store_u8(s, 0, ea, v as! u8); }
+                else if sub == 1 { te = mem_store_u16(s, 0, ea, v as! u16); }
+                else { te = mem_store_u32(s, 0, ea, v as! u32); }
+                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+            },
+            56 => {
+                s.fast_regs[fp + a] = if (s.fast_regs[fp + c] as! u32) != 0 { s.fast_regs[fp + b] } else { s.fast_regs[fp + aux] };
+            },
+            57 => {
+                let x = s.fast_regs[fp + b];
+                if aux == 0 { s.fast_regs[fp + a] = x & 0xFFFFFFFF; }
+                else if aux == 1 { s.fast_regs[fp + a] = ((x as! i32) as i64) as! u64; }
+                else if aux == 2 { s.fast_regs[fp + a] = x & 0xFFFFFFFF; }
+                else if aux == 3 { s.fast_regs[fp + a] = ((x as! i8) as! i32 as! u32) as u64; }
+                else if aux == 4 { s.fast_regs[fp + a] = ((x as! i16) as! i32 as! u32) as u64; }
+                else if aux == 5 { s.fast_regs[fp + a] = ((x as! i8) as i64) as! u64; }
+                else if aux == 6 { s.fast_regs[fp + a] = ((x as! i16) as i64) as! u64; }
+                else { s.fast_regs[fp + a] = ((x as! i32) as i64) as! u64; }
+            },
+            58 => {
+                let x = s.fast_regs[fp + b] as! u32;
+                let y = s.fast_regs[fp + c] as! u32;
+                var r: u32 = 0;
+                if aux == 0 { r = clz32(x); }
+                else if aux == 1 { r = ctz32(x); }
+                else if aux == 2 { r = popcnt32(x); }
+                else if aux == 3 { r = rotl32(x, y); }
+                else { r = rotr32(x, y); }
+                s.fast_regs[fp + a] = r as u64;
+            },
+            59 => {
+                let x = s.fast_regs[fp + b];
+                let y = s.fast_regs[fp + c];
+                var r: u64 = 0;
+                if aux == 0 { r = clz64(x); }
+                else if aux == 1 { r = ctz64(x); }
+                else if aux == 2 { r = popcnt64(x); }
+                else if aux == 3 { r = rotl64(x, y); }
+                else { r = rotr64(x, y); }
+                s.fast_regs[fp + a] = r;
+            },
+            _ => {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"), .. }, true;
+            },
+        }
+    }
+
+    let rstart = s.last_results.len;
+    let nres = eng.fast_fns[g_bi].nresults;
+    if nres == 1 {
+        let rk = eng.fast_fns[g_bi].res_kind;
+        if rk == 0 { s.last_results.push(wtype::val_u32(ret_val as! u32)); }
+        else if rk == 1 { s.last_results.push(wtype::val_u64(ret_val)); }
+        else if rk == 2 { s.last_results.push(wtype::val_f32_bits(ret_val as! u32)); }
+        else { s.last_results.push(wtype::val_f64_bits(ret_val)); }
+    }
+    return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: nres, .. }, true;
+}

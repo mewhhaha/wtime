@@ -1,4 +1,5 @@
 import std;
+import decode.module;
 import os;
 import types.error;
 import types.features;
@@ -20,7 +21,8 @@ fn main() {
     var idx: i64 = 1;
     var after_sep = false;
 
-    var eng = wrt::Engine {};
+    var module_pool = wdec::Module {};
+    var eng = wrt::Engine { pool: module_pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     var store = wrt::Store {};
     wrt::store_init(store, eng);
@@ -58,7 +60,7 @@ fn main() {
     }
 
     let t0 = clock_ns();
-    let mod_id, ec = wrt::engine_compile_module(eng, raw);
+    let mod_id, ec = wrt::engine_compile_single(eng, raw);
     if !wtype::err_is_ok(ec) {
         var msg: u8[>..] = [];
         msg.append("wtime-goose: ");

@@ -743,13 +743,64 @@ fn push_import(m: Module&, imp: ImportRec) {
 }
 
 fn decode_module(bytes: const u8[:], features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&, m: Module&) -> wtype::Error {
+    return decode_module_opt(bytes, features, limits, m, false);
+}
+
+fn decode_single_body_into(
+    bytes: const u8[:],
+    features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&,
+    m: Module&,
+    bi: i64,
+    total_locals: i64&,
+) -> wtype::Error {
+    let sp = m.bodies[bi].body_span;
+    var b = Reader { data: bytes[sp.start..sp.end], pos: 0, base: sp.start, features: features };
+    let n_local_decls, enld = r_count(b);
+    if !wtype::err_is_ok(enld) { return enld; }
+    let locs_start = m.local_types.len;
+    var fn_locals: i64 = 0;
+    for _ in 0..n_local_decls {
+        let cnt_u32, ecnt = r_u32(b);
+        if !wtype::err_is_ok(ecnt) { return ecnt; }
+        let vt, evt = decode_val_type(b);
+        if !wtype::err_is_ok(evt) { return evt; }
+        let cnt: i64 = cnt_u32;
+        fn_locals += cnt;
+        total_locals += cnt;
+        if fn_locals > limits.max_locals || total_locals > limits.max_total_locals {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit, "local count exceeds limit");
+        }
+        for _ in 0..cnt {
+            m.local_types.push(vt);
+        }
+    }
+    let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
+    if !wtype::err_is_ok(eexpr) { return eexpr; }
+    let efin = r_finish(b);
+    if !wtype::err_is_ok(efin) { return efin; }
+    m.bodies[bi].locals_start = locs_start;
+    m.bodies[bi].locals_len = fn_locals;
+    m.bodies[bi].insns_start = expr_sp.start;
+    m.bodies[bi].insns_len = expr_sp.len;
+    return wtype::err_ok();
+}
+
+fn decode_module_opt(
+    bytes: const u8[:],
+    features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&,
+    m: Module&,
+    skip_code_insns: bool,
+) -> wtype::Error {
     if bytes.len > limits.max_module_bytes {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit, "module exceeds max_module_bytes");
     }
     let ef_check = wtype::features_validate(features);
     if !wtype::err_is_ok(ef_check) { return ef_check; }
 
-    m.bytes.append(bytes);
+    // Streaming callers retain the input and use absolute name spans.
+    if !skip_code_insns { m.bytes.append(bytes); }
     var r = reader_new(bytes, features);
 
     let header, eh = r_take(r, 8);
@@ -1078,41 +1129,16 @@ fn decode_module(bytes: const u8[:], features: const wtype::FeatureSet&, limits:
                 let body_len_u32, ebl = r_u32(s);
                 if !wtype::err_is_ok(ebl) { return ebl; }
                 let body_start = r_offset(s);
-                var b, ebc = r_child(s, body_len_u32);
+                let _, ebc = r_take(s, body_len_u32);
                 if !wtype::err_is_ok(ebc) { return ebc; }
-                let body_end = body_start + body_len_u32;
-
-                let n_local_decls, enld = r_count(b);
-                if !wtype::err_is_ok(enld) { return enld; }
-                let locs_start = m.local_types.len;
-                var fn_locals: i64 = 0;
-                for _ in 0..n_local_decls {
-                    let cnt_u32, ecnt = r_u32(b);
-                    if !wtype::err_is_ok(ecnt) { return ecnt; }
-                    let vt, evt = decode_val_type(b);
-                    if !wtype::err_is_ok(evt) { return evt; }
-                    let cnt: i64 = cnt_u32;
-                    fn_locals += cnt;
-                    total_locals += cnt;
-                    if fn_locals > limits.max_locals || total_locals > limits.max_total_locals {
-                        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "local count exceeds limit");
-                    }
-                    for _ in 0..cnt {
-                        m.local_types.push(vt);
-                    }
-                }
-                let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
-                if !wtype::err_is_ok(eexpr) { return eexpr; }
-                let efin = r_finish(b);
-                if !wtype::err_is_ok(efin) { return efin; }
-
                 m.bodies.push(FunctionBodyRec {
-                    locals_start: locs_start,
-                    locals_len: fn_locals,
-                    insns_start: expr_sp.start,
-                    insns_len: expr_sp.len,
-                    body_span: wtype::Span { start: body_start, end: body_end },
+                    body_span: wtype::Span { start: body_start, end: body_start + body_len_u32 },
+                    ..
                 });
+                if !skip_code_insns {
+                    let eb = decode_single_body_into(bytes, features, limits, m, m.bodies.len - 1, total_locals);
+                    if !wtype::err_is_ok(eb) { return eb; }
+                }
             }
         } else if id == 11 {
             // Data section

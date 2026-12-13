@@ -51,7 +51,7 @@ fn goose_bind_module_imports(eng: const wrt::Engine&, mod_id: i64, s: wrt::Store
     wwasi::wasi_register_imports(s);
     let me = eng.modules[mod_id];
     for i in me.imports_start..me.imports_start + me.imports_len {
-        let imp = eng.imports[i];
+        let imp = eng.pool.imports[i];
         if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc {
             continue;
         }
@@ -60,11 +60,11 @@ fn goose_bind_module_imports(eng: const wrt::Engine&, mod_id: i64, s: wrt::Store
         let _, already = wrt::store_lookup_link(s, mname, iname);
         if already { continue; }
 
-        let st = eng.subtypes[me.subtypes_start + (imp.type_idx as i64)];
+        let st = eng.pool.subtypes[me.subtypes_start + (imp.type_idx as i64)];
         var params: wtype::ValType[>..] = [];
-        for p in 0..st.len1 { params.push(eng.val_types[st.start1 + p]); }
+        for p in 0..st.len1 { params.push(eng.pool.val_types[st.start1 + p]); }
         var results: wtype::ValType[>..] = [];
-        for r in 0..st.len2 { results.push(eng.val_types[st.start2 + r]); }
+        for r in 0..st.len2 { results.push(eng.pool.val_types[st.start2 + r]); }
 
         var hid: u32 = G_NOOP_VOID;
         if mname == "goose" {

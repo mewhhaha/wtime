@@ -11,7 +11,8 @@ import runtime.exec;
 // C99 / Wasm cdylib embedding ABI exports for wtime
 // Uses scalar numeric ABI so it compiles identically to Wasm32/Wasm64, wtime-aot --cdylib, and native C.
 
-var g_engine = wrt::Engine {};
+var module_pool = wdec::Module {};
+var g_engine = wrt::Engine { pool: module_pool, .. };
 var g_store = wrt::Store {};
 var g_initialized = false;
 var g_wasm_buf: u8[>..] = [];

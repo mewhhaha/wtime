@@ -60,29 +60,23 @@ struct ModuleEntry {
 root struct Engine {
     config: wtype::Config = wtype::Config {},
     modules: ModuleEntry[>..] = [],
-    bytes: u8[>..] = [],
-    subtypes: wtype::SubTypeRec[>..] = [],
-    type_groups: wtype::TypeGroupRec[>..] = [],
-    val_types: wtype::ValType[>..] = [],
-    fields: wtype::FieldType[>..] = [],
-    imports: wdec::ImportRec[>..] = [],
-    functions: u32[>..] = [],
-    tables: wdec::TableDefRec[>..] = [],
-    memories: wtype::MemoryType[>..] = [],
-    globals: wdec::GlobalDefRec[>..] = [],
-    exports: wdec::ExportRec[>..] = [],
-    elements: wdec::ElementRec[>..] = [],
-    elem_exprs: wdec::ExprSpan[>..] = [],
-    data: wdec::DataRec[>..] = [],
-    bodies: wdec::FunctionBodyRec[>..] = [],
-    tags: wtype::TagType[>..] = [],
-    insns: wdec::Instruction[>..] = [],
+    pool: wdec::Module&,
     ctrl_else: i64[>..] = [],
     ctrl_end: i64[>..] = [],
-    u32_pool: u32[>..] = [],
-    catches: wdec::CatchRec[>..] = [],
-    resume_handlers: wdec::ResumeHandlerRec[>..] = [],
-    local_types: wtype::ValType[>..] = [],
+
+    // Fast register-bytecode tier (compiled on demand per module/body)
+    fast_code: u64[>..] = [],
+    fast_consts: u64[>..] = [],
+    fast_fns: FastFunction[>..] = [],
+}
+
+struct FastFunction {
+    entry: i64 = -1, // -1 uncompiled, -2 ineligible
+    nregs: i64 = 0,
+    nparams: i64 = 0,
+    nlocals: i64 = 0,
+    nresults: i64 = 0,
+    res_kind: u8 = 0,
 }
 
 fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
@@ -94,7 +88,7 @@ fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
 
 fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:] {
     let base = eng.modules[mod_id].bytes_start;
-    eng.bytes[base + sp.start..base + sp.end]
+    eng.pool.bytes[base + sp.start..base + sp.end]
 }
 
 fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
@@ -105,7 +99,7 @@ fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
     open_op.push(0x00);
     for off in 0..ins_len {
         let ip = ins_start + off;
-        let op = eng.insns[ip].opcode;
+        let op = eng.pool.insns[ip].opcode;
         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
             open_ip.push(ip);
             open_op.push(op);
@@ -127,6 +121,53 @@ fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
     }
 }
 
+fn module_entry(m: const wdec::Module&) -> ModuleEntry {
+    ModuleEntry {
+        bytes_len: m.bytes.len,
+        subtypes_len: m.subtypes.len,
+        val_types_len: m.val_types.len,
+        fields_len: m.fields.len,
+        imports_len: m.imports.len,
+        functions_len: m.functions.len,
+        tables_len: m.tables.len,
+        memories_len: m.memories.len,
+        globals_len: m.globals.len,
+        exports_len: m.exports.len,
+        has_start: m.has_start,
+        start_func: m.start_func,
+        elements_len: m.elements.len,
+        elem_exprs_len: m.elem_exprs.len,
+        data_len: m.data.len,
+        bodies_len: m.bodies.len,
+        tags_len: m.tags.len,
+        insns_len: m.insns.len,
+        imported_funcs: m.imported_funcs,
+        imported_tables: m.imported_tables,
+        imported_memories: m.imported_memories,
+        imported_globals: m.imported_globals,
+        imported_tags: m.imported_tags,
+        ..
+    }
+}
+
+// Single-module tools own a fresh engine for one invocation. Decode directly
+// into its pool so neither the bytes nor decoded instructions need copying.
+// On failure the caller discards the engine with its partially filled pool.
+fn engine_compile_single(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
+    let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
+    if !wtype::err_is_ok(ed) { return -1, ed; }
+    let ev = wval::validate_module(eng.pool, eng.config.features, eng.config.limits);
+    if !wtype::err_is_ok(ev) { return -1, ev; }
+    eng.ctrl_else.resize(eng.pool.insns.len, -1);
+    eng.ctrl_end.resize(eng.pool.insns.len, -1);
+    for bi in eng.pool.bodies.len {
+        let body = eng.pool.bodies[bi];
+        build_body_control_map(eng, body.insns_start, body.insns_len);
+    }
+    eng.modules.push(module_entry(eng.pool));
+    return 0, wtype::err_ok();
+}
+
 fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     var m = wdec::Module {};
     let e_dec = wdec::decode_module(raw, eng.config.features, eng.config.limits, m);
@@ -135,28 +176,28 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     if !wtype::err_is_ok(e_val) { return -1, e_val; }
 
     let mod_id = eng.modules.len;
-    let b_base = eng.bytes.len;
-    let st_base = eng.subtypes.len;
-    let vt_base = eng.val_types.len;
-    let fld_base = eng.fields.len;
-    let imp_base = eng.imports.len;
-    let fn_base = eng.functions.len;
-    let tb_base = eng.tables.len;
-    let mem_base = eng.memories.len;
-    let gl_base = eng.globals.len;
-    let exp_base = eng.exports.len;
-    let el_base = eng.elements.len;
-    let ee_base = eng.elem_exprs.len;
-    let da_base = eng.data.len;
-    let bo_base = eng.bodies.len;
-    let tg_base = eng.tags.len;
-    let in_base = eng.insns.len;
-    let u32_base = eng.u32_pool.len;
-    let cat_base = eng.catches.len;
-    let res_base = eng.resume_handlers.len;
-    let loc_base = eng.local_types.len;
+    let b_base = eng.pool.bytes.len;
+    let st_base = eng.pool.subtypes.len;
+    let vt_base = eng.pool.val_types.len;
+    let fld_base = eng.pool.fields.len;
+    let imp_base = eng.pool.imports.len;
+    let fn_base = eng.pool.functions.len;
+    let tb_base = eng.pool.tables.len;
+    let mem_base = eng.pool.memories.len;
+    let gl_base = eng.pool.globals.len;
+    let exp_base = eng.pool.exports.len;
+    let el_base = eng.pool.elements.len;
+    let ee_base = eng.pool.elem_exprs.len;
+    let da_base = eng.pool.data.len;
+    let bo_base = eng.pool.bodies.len;
+    let tg_base = eng.pool.tags.len;
+    let in_base = eng.pool.insns.len;
+    let u32_base = eng.pool.u32_pool.len;
+    let cat_base = eng.pool.catches.len;
+    let res_base = eng.pool.resume_handlers.len;
+    let loc_base = eng.pool.local_types.len;
 
-    eng.bytes.append(m.bytes);
+    eng.pool.bytes.append(m.bytes);
     for st in m.subtypes {
         var r = st;
         if r.comp_kind == wtype::CompositeKind.Func {
@@ -165,111 +206,88 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         } else if r.comp_kind == wtype::CompositeKind.Struct || r.comp_kind == wtype::CompositeKind.Array {
             r.start1 += fld_base;
         }
-        eng.subtypes.push(r);
+        eng.pool.subtypes.push(r);
     }
-    for tg in m.type_groups { eng.type_groups.push(tg); }
-    for vt in m.val_types { eng.val_types.push(vt); }
-    for f in m.fields { eng.fields.push(f); }
-    for imp in m.imports { eng.imports.push(imp); }
-    for fn_t in m.functions { eng.functions.push(fn_t); }
+    for tg in m.type_groups { eng.pool.type_groups.push(tg); }
+    for vt in m.val_types { eng.pool.val_types.push(vt); }
+    for f in m.fields { eng.pool.fields.push(f); }
+    for imp in m.imports { eng.pool.imports.push(imp); }
+    for fn_t in m.functions { eng.pool.functions.push(fn_t); }
     for tb in m.tables {
         var r = tb;
         r.init.start += in_base;
-        eng.tables.push(r);
+        eng.pool.tables.push(r);
     }
-    for mem in m.memories { eng.memories.push(mem); }
+    for mem in m.memories { eng.pool.memories.push(mem); }
     for gl in m.globals {
         var r = gl;
         r.init.start += in_base;
-        eng.globals.push(r);
+        eng.pool.globals.push(r);
     }
-    for exp in m.exports { eng.exports.push(exp); }
+    for exp in m.exports { eng.pool.exports.push(exp); }
     for el in m.elements {
         var r = el;
         r.offset_expr.start += in_base;
         r.items_start += ee_base;
-        eng.elements.push(r);
+        eng.pool.elements.push(r);
     }
     for ee in m.elem_exprs {
-        eng.elem_exprs.push(wdec::ExprSpan { start: ee.start + in_base, len: ee.len });
+        eng.pool.elem_exprs.push(wdec::ExprSpan { start: ee.start + in_base, len: ee.len });
     }
     for d in m.data {
         var r = d;
         r.offset_expr.start += in_base;
-        eng.data.push(r);
+        eng.pool.data.push(r);
     }
     for b in m.bodies {
         var r = b;
         r.locals_start += loc_base;
         r.insns_start += in_base;
-        eng.bodies.push(r);
+        eng.pool.bodies.push(r);
     }
-    for t in m.tags { eng.tags.push(t); }
+    for t in m.tags { eng.pool.tags.push(t); }
     for ins in m.insns {
         var r = ins;
         if r.imm_kind == wdec::IMM_BR_TABLE { r.pool_start += u32_base; }
         else if r.imm_kind == wdec::IMM_TYPES { r.pool_start += vt_base; }
         else if r.imm_kind == wdec::IMM_TRY_TABLE { r.pool_start += cat_base; }
         else if r.imm_kind == wdec::IMM_RESUME { r.pool_start += res_base; }
-        eng.insns.push(r);
+        eng.pool.insns.push(r);
         eng.ctrl_else.push(-1);
         eng.ctrl_end.push(-1);
     }
-    for u in m.u32_pool { eng.u32_pool.push(u); }
-    for c in m.catches { eng.catches.push(c); }
-    for rh in m.resume_handlers { eng.resume_handlers.push(rh); }
-    for lt in m.local_types { eng.local_types.push(lt); }
+    for u in m.u32_pool { eng.pool.u32_pool.push(u); }
+    for c in m.catches { eng.pool.catches.push(c); }
+    for rh in m.resume_handlers { eng.pool.resume_handlers.push(rh); }
+    for lt in m.local_types { eng.pool.local_types.push(lt); }
 
-    for bi in bo_base..eng.bodies.len {
-        let body = eng.bodies[bi];
+    for bi in bo_base..eng.pool.bodies.len {
+        let body = eng.pool.bodies[bi];
         build_body_control_map(eng, body.insns_start, body.insns_len);
     }
 
-    eng.modules.push(ModuleEntry {
-        bytes_start: b_base,
-        bytes_len: m.bytes.len,
-        subtypes_start: st_base,
-        subtypes_len: m.subtypes.len,
-        val_types_start: vt_base,
-        val_types_len: m.val_types.len,
-        fields_start: fld_base,
-        fields_len: m.fields.len,
-        imports_start: imp_base,
-        imports_len: m.imports.len,
-        functions_start: fn_base,
-        functions_len: m.functions.len,
-        tables_start: tb_base,
-        tables_len: m.tables.len,
-        memories_start: mem_base,
-        memories_len: m.memories.len,
-        globals_start: gl_base,
-        globals_len: m.globals.len,
-        exports_start: exp_base,
-        exports_len: m.exports.len,
-        has_start: m.has_start,
-        start_func: m.start_func,
-        elements_start: el_base,
-        elements_len: m.elements.len,
-        elem_exprs_start: ee_base,
-        elem_exprs_len: m.elem_exprs.len,
-        data_start: da_base,
-        data_len: m.data.len,
-        bodies_start: bo_base,
-        bodies_len: m.bodies.len,
-        tags_start: tg_base,
-        tags_len: m.tags.len,
-        insns_start: in_base,
-        insns_len: m.insns.len,
-        u32_pool_start: u32_base,
-        catches_start: cat_base,
-        resume_start: res_base,
-        locals_start: loc_base,
-        imported_funcs: m.imported_funcs,
-        imported_tables: m.imported_tables,
-        imported_memories: m.imported_memories,
-        imported_globals: m.imported_globals,
-        imported_tags: m.imported_tags,
-    });
+    var entry = module_entry(m);
+    entry.bytes_start = b_base;
+    entry.subtypes_start = st_base;
+    entry.val_types_start = vt_base;
+    entry.fields_start = fld_base;
+    entry.imports_start = imp_base;
+    entry.functions_start = fn_base;
+    entry.tables_start = tb_base;
+    entry.memories_start = mem_base;
+    entry.globals_start = gl_base;
+    entry.exports_start = exp_base;
+    entry.elements_start = el_base;
+    entry.elem_exprs_start = ee_base;
+    entry.data_start = da_base;
+    entry.bodies_start = bo_base;
+    entry.tags_start = tg_base;
+    entry.insns_start = in_base;
+    entry.u32_pool_start = u32_base;
+    entry.catches_start = cat_base;
+    entry.resume_start = res_base;
+    entry.locals_start = loc_base;
+    eng.modules.push(entry);
     return mod_id, wtype::err_ok();
 }
 
@@ -304,6 +322,7 @@ struct MemInst {
     ty: wtype::MemoryType = wtype::MemoryType {},
     cur_pages: u64 = 0,
     byte_len: u64 = 0,
+    is_flat0: bool = false,
 }
 
 struct TableInst {
@@ -454,6 +473,8 @@ root struct Store {
     host_val_types: wtype::ValType[>..] = [],
     mems: MemInst[>..] = [],
     // Paged linear memory chunks (64 KiB each) + open-addressed lookup table
+    // Plus direct flat u32 array for memory 0 when <= 1 MiB
+    fast_mem0: u32[>..] = [],
     mem_chunks: u8[>..] = [],
     mem_keys: u64[>..<] = [],
     mem_vals: i64[>..<] = [],
@@ -493,6 +514,12 @@ root struct Store {
     frames: CallFrame[>..<] = [],
     labels: LabelFrame[>..<] = [],
     last_results: wtype::Value[>..] = [],
+
+    // Fast register-bytecode execution stacks
+    fast_regs: u64[>..] = [],
+    fast_ret_ip: i64[>..] = [],
+    fast_ret_fp: i64[>..] = [],
+    fast_ret_dst: i64[>..] = [],
 
     // Fuel
     fuel_active: bool = false,
@@ -615,6 +642,10 @@ fn mem_effective_addr(base: u64, offset: u64, is_mem64: bool) -> u64, bool {
 }
 
 fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
+    if mem_addr == 0 && s.mems[0].is_flat0 {
+        let w = s.fast_mem0[(ea >> 2) as i64];
+        return ((w >> (((ea & 3) * 8) as u32)) & 0xFF) as! u8;
+    }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     let base = mem_find_chunk(s, mem_addr, cidx);
@@ -623,6 +654,13 @@ fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
 }
 
 fn mem_write_u8(s: Store&, mem_addr: u32, ea: u64, val: u8) {
+    if mem_addr == 0 && s.mems[0].is_flat0 {
+        let wi = (ea >> 2) as i64;
+        let sh = ((ea & 3) * 8) as u32;
+        let mask = ~((0xFF as u32) << sh);
+        s.fast_mem0[wi] = (s.fast_mem0[wi] & mask) | ((val as u32) << sh);
+        return;
+    }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     let existing = mem_find_chunk(s, mem_addr, cidx);
@@ -655,6 +693,17 @@ fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 4) {
         return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
     }
+    if mem_addr == 0 && s.mems[0].is_flat0 {
+        let wi = (ea >> 2) as i64;
+        let rem = (ea & 3) as u32;
+        if rem == 0 {
+            return s.fast_mem0[wi], wtype::err_ok();
+        }
+        let sh = rem * 8;
+        let lo = s.fast_mem0[wi] >> sh;
+        let hi = s.fast_mem0[wi + 1] << (32 - sh);
+        return lo | hi, wtype::err_ok();
+    }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     if coff <= 65532 {
@@ -675,6 +724,10 @@ fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
 fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 8) {
         return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    if mem_addr == 0 && s.mems[0].is_flat0 && (ea & 3) == 0 {
+        let wi = (ea >> 2) as i64;
+        return (s.fast_mem0[wi] as u64) | ((s.fast_mem0[wi + 1] as u64) << 32), wtype::err_ok();
     }
     let lo, e1 = mem_load_u32(s, mem_addr, ea);
     if !wtype::err_is_ok(e1) { return 0, e1; }
@@ -704,6 +757,20 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 4) {
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
     }
+    if mem_addr == 0 && s.mems[0].is_flat0 {
+        let wi = (ea >> 2) as i64;
+        let rem = (ea & 3) as u32;
+        if rem == 0 {
+            s.fast_mem0[wi] = v;
+            return wtype::err_ok();
+        }
+        let sh = rem * 8;
+        let inv = 32 - sh;
+        let lo_mask = ((1 as u32) << sh) - 1;
+        s.fast_mem0[wi] = (s.fast_mem0[wi] & lo_mask) | (v << sh);
+        s.fast_mem0[wi + 1] = (s.fast_mem0[wi + 1] & ~lo_mask) | (v >> inv);
+        return wtype::err_ok();
+    }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     if coff <= 65532 {
@@ -724,6 +791,12 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
 fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 8) {
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+    }
+    if mem_addr == 0 && s.mems[0].is_flat0 && (ea & 3) == 0 {
+        let wi = (ea >> 2) as i64;
+        s.fast_mem0[wi] = v as! u32;
+        s.fast_mem0[wi + 1] = (v >> 32) as! u32;
+        return wtype::err_ok();
     }
     let e1 = mem_store_u32(s, mem_addr, ea, v as! u32);
     if !wtype::err_is_ok(e1) { return e1; }
@@ -766,7 +839,12 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
         return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "store memory budget exceeded");
     }
     let addr = s.mems.len as u32;
-    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len });
+    var flat0 = false;
+    if addr == 0 && byte_len <= 1048576 && (byte_len & 3) == 0 {
+        flat0 = true;
+        s.fast_mem0.resize((byte_len >> 2) as i64, 0);
+    }
+    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len, is_flat0: flat0 });
     s.total_mem_bytes += byte_len;
     return addr, wtype::err_ok();
 }
@@ -783,10 +861,30 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     let page_bytes: u64 = (1 as u64) << mi.ty.page_size_log2;
     if delta > 0 && page_bytes > (s.limits.max_memory_bytes - mi.byte_len) / delta { return 0, false; }
     let add_bytes = delta * page_bytes;
-    if mi.byte_len + add_bytes > s.limits.max_memory_bytes { return 0, false; }
+    let new_bytes = mi.byte_len + add_bytes;
+    if new_bytes > s.limits.max_memory_bytes { return 0, false; }
     if s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
+    if mem_addr == 0 && mi.is_flat0 {
+        if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
+            s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
+        } else {
+            // Migrate non-zero flat words to sparse chunk table before exceeding 1 MiB
+            s.mems[0].is_flat0 = false;
+            for wi in s.fast_mem0.len {
+                let w = s.fast_mem0[wi];
+                if w != 0 {
+                    let ea = (wi as u64) << 2;
+                    mem_write_u8(s, 0, ea, (w & 0xFF) as! u8);
+                    mem_write_u8(s, 0, ea + 1, ((w >> 8) & 0xFF) as! u8);
+                    mem_write_u8(s, 0, ea + 2, ((w >> 16) & 0xFF) as! u8);
+                    mem_write_u8(s, 0, ea + 3, ((w >> 24) & 0xFF) as! u8);
+                }
+            }
+            s.fast_mem0.clear();
+        }
+    }
     s.mems[mem_addr].cur_pages = new_pages;
-    s.mems[mem_addr].byte_len += add_bytes;
+    s.mems[mem_addr].byte_len = new_bytes;
     s.total_mem_bytes += add_bytes;
     return old_pages, true;
 }

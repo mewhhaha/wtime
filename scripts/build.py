@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import stat
@@ -92,11 +93,31 @@ def run(cmd: list[str], cwd: Path = ROOT) -> None:
 def write_launcher(launcher: Path, elf_name: str) -> None:
     launcher.write_text(
         "#!/bin/sh\n"
-        'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+        'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
         f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
         encoding="utf-8",
     )
     launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def display_path(path: Path) -> Path:
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path) -> bool:
+    """Reuse an intact ELF only if its compiler, input and backend still match."""
+    stamp = elf.with_suffix(".elf.sha256")
+    key = f"{backend} {compiler_hash} {digest(wasm)}"
+    if elf.is_file() and stamp.is_file() and stamp.read_bytes() == f"{key} {digest(elf)}".encode():
+        return False
+
+    run([compiler, str(wasm), "--backend", backend, "-o", str(elf)])
+    stamp.write_text(f"{key} {digest(elf)}", encoding="ascii")
+    return True
 
 
 def main() -> int:
@@ -145,14 +166,15 @@ def main() -> int:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     t_all = time.monotonic()
-    for name, src in selected:
-        run([goosew, "--check", src])
-    print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
-
+    # Normal Wasm compilation already type-checks its input.
     if args.check_only:
+        for _, src in selected:
+            run([goosew, "--check", src])
+        print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
 
     prev_aot = find_prev_wtime_aot(args.wtime_aot)
+    compiler_hash = digest(Path(prev_aot))
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "goosew-cache"
     cache_dir.mkdir(exist_ok=True)
@@ -177,36 +199,28 @@ def main() -> int:
             ]
         )
         elf_path = out_dir / f"{name}.elf"
-        run(
-            [
-                prev_aot,
-                str(wasm_path),
-                "--backend",
-                args.backend,
-                "-o",
-                str(elf_path),
-            ]
-        )
+        rebuilt = compile_native(prev_aot, compiler_hash, wasm_path, args.backend, elf_path)
         elf_path.chmod(
             elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         )
         write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(
-            f"built {name} -> {elf_path.relative_to(ROOT)} "
+            f"{'built' if rebuilt else 'reused'} {name} -> {display_path(elf_path)} "
             f"({elf_path.stat().st_size // 1024} KiB, {dt:.0f} ms)"
         )
 
     # Also emit libwtime_c_api.so via our freshly compiled Goose wtime-aot --cdylib!
     goose_aot_launcher = out_dir / "wtime-aot"
     capi_wasm = out_dir / "wtime-c-api.wasm"
-    if goose_aot_launcher.is_file() and capi_wasm.is_file():
+    needs_library = any(name in {"wtime-aot", "wtime-c-api"} for name, _ in selected)
+    if needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend, "--cdylib", "-o", str(so_path)])
-        print(f"built {so_path.relative_to(ROOT)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
+        print(f"built {display_path(so_path)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
 
     total_s = time.monotonic() - t_all
-    print(f"all {len(selected)} targets compiled via goosew + previous wtime-aot in {total_s:.2f}s")
+    print(f"all {len(selected)} targets ready via goosew + previous wtime-aot in {total_s:.2f}s")
     return 0
 
 

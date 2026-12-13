@@ -132,6 +132,91 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
     print("  [PASS] wtime-cli")
 
 
+def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
+    cli = str(build_dir / "wtime-cli")
+    conf = str(build_dir / "wtime-conformance")
+    aot = str(build_dir / "wtime-aot")
+
+    def encode(name: str, wat: str) -> str:
+        src = tmp / f"{name}.wat"
+        dst = tmp / f"{name}.wasm"
+        src.write_text(wat)
+        run([conf, "encode", str(src), "-o", str(dst)])
+        return str(dst)
+
+    def verify(wasm: str, result: int) -> None:
+        run([cli, "check", wasm])
+        args = ["run", wasm, "_start"]
+        expected = f"I32({result})"
+        assert run([cli, *args]).stdout.strip() == expected
+        # Fuel forces the source interpreter and must still count individual instructions.
+        assert run([cli, "--fuel", "100000", *args]).stdout.strip() == expected
+        run([cli, "--fuel", "3", *args], expect=5)
+        if rust_oracle:
+            assert run([rust_oracle, *args]).stdout.strip() == expected
+        native = tmp / "optimized.elf"
+        run([aot, wasm, "--backend", "x64", "-o", str(native)])
+        native.chmod(0o700)
+        run([str(native)], expect=result)
+
+    # Read the induction variable on both sides of its update. Cover even
+    # and odd trip counts, first-step wrap, overshoot, and a single iteration.
+    for width, start, stride, bound in [(32, 1, 3, 14), (64, 4, 2, 15), (64, -1, 1, 4), (32, 9, 2, 4)]:
+        index, before, after = start, 0, 0
+        while True:
+            before += index
+            index = (index + stride) % (1 << width)
+            after -= index
+            if index >= bound:
+                break
+        t = f"i{width}"
+        wasm = encode(f"steps{width}_{bound}", f"""(module
+          (func (export "_start") (result i32)
+            (local $i {t}) (local $before {t}) (local $after {t})
+            (local.set $i ({t}.const {start}))
+            (loop $again
+              (local.set $before ({t}.add (local.get $before) (local.get $i)))
+              (local.set $i ({t}.add (local.get $i) ({t}.const {stride})))
+              (local.set $after ({t}.sub (local.get $after) (local.get $i)))
+              (br_if $again ({t}.lt_u (local.get $i) ({t}.const {bound}))))
+            (i32.and ({t}.eq (local.get $i) ({t}.const {index}))
+              (i32.and ({t}.eq (local.get $before) ({t}.const {before}))
+                       ({t}.eq (local.get $after) ({t}.const {after}))))))""")
+        verify(wasm, 1)
+
+    verify(encode("recursion", """(module
+      (func $choose (param $n i32) (result i32)
+        (if (result i32) (i32.le_s (local.get $n) (i32.const 0))
+          (then (i32.const 1))
+          (else (i32.add (call $choose (i32.sub (local.get $n) (i32.const 2)))
+                         (call $choose (i32.sub (local.get $n) (i32.const 3)))))))
+      (func (export "_start") (result i32) (call $choose (i32.const 8))))"""), 12)
+
+    # Unaligned accesses overlap two words. An unsupported callee reached
+    # transitively must force fallback before guest side effects begin.
+    verify(encode("memory", """(module (memory 1)
+      (func $roundtrip (param $i i32) (result i32)
+        (i32.store (local.get $i) (i32.add (local.get $i) (i32.const 27)))
+        (i32.add (i32.const 12) (i32.load (local.get $i))))
+      (func (export "_start") (result i32) (call $roundtrip (i32.const 3))))"""), 42)
+    verify(encode("fallback", """(module (memory 1)
+      (func (export "_start") (result i32) (call $a))
+      (func $a (result i32) (call $b))
+      (func $b (result i32) (memory.size)))"""), 1)
+    grow = encode("grow", """(module (memory 1)
+      (func (export "grow") (result i32)
+        (i32.store (i32.const 3) (i32.const 42))
+        (drop (memory.grow (i32.const 16)))
+        (i32.load (i32.const 3))))""")
+    assert run([cli, "run", grow, "grow"]).stdout.strip() == "I32(42)"
+
+    # Reject malformed bodies in both streaming metadata commands and full decode.
+    invalid = encode("bad_types", """(module (func (result i64) (i32.const 42)))""")
+    for command in ["check", "exports", "hints"]:
+        run([cli, command, invalid], expect=2)
+    print("  [PASS] optimized CLI, source interpreter and native x64 execution")
+
+
 def test_wtime_conformance(build_dir: Path) -> None:
     conf = str(build_dir / "wtime-conformance")
     r = run(
@@ -389,6 +474,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="wtime-goose-test-") as td:
         tmp = Path(td)
         test_wtime_cli(build_dir, tmp, args.rust_oracle)
+        test_optimized_execution(build_dir, tmp, args.rust_oracle)
         test_wtime_conformance(build_dir)
         test_wtime_aot(build_dir, tmp)
         test_wtime_wasi_and_run(build_dir, tmp)

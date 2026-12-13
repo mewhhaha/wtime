@@ -105,7 +105,8 @@ fn main() {
         if argv.len < 3 { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
         if !read_file(argv[2], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
-        var eng = wrt::Engine {};
+        var module_pool = wdec::Module {};
+        var eng = wrt::Engine { pool: module_pool, .. };
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
         var store = wrt::Store {};
         wrt::store_init(store, eng);
@@ -114,7 +115,7 @@ fn main() {
         for i in 3..argv.len {
             if argv[i] != "--" { wwasi::wasi_add_arg(store, argv[i]); }
         }
-        let mod_id, ec = wrt::engine_compile_module(eng, raw);
+        let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
         let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch(store, hk, hid) };
         if !wtype::err_is_ok(ei) { write_stderr("wtime-run: instantiate failed\n"); exit(1); }

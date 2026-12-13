@@ -12,9 +12,9 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | --- | --- | --- |
 | `src/types/{error,features,types}.goose` | `wtype` | Value/heap/composite types, `FeatureSet`, `ResourceLimits`, fixed-size `Error` |
 | `src/decode/{reader,module,decoder}.goose` | `wdec` | Bounded LEB128/UTF-8 decoder, flat-arena `Module`, branch-hint inspection |
-| `src/validate/{subtype,validator}.goose` | `wval` | Recursive type group subtyping, constant expression checks, polymorphic body validator |
-| `src/runtime/{numeric,v128,store,exec}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, lazy 64 KiB paged memory, GC, exceptions, continuations, interpreter |
-| `src/aot/{elf,x64_asm,x64_codegen,a64_codegen,c_codegen,rust_codegen}.goose` | `waot` | Direct x86-64 & AArch64 ELF64 (`ET_EXEC` + `ET_DYN` ABI 8) compilers, plus C99 & safe-Rust backends |
+| `src/validate/{subtype,validator,streaming}.goose` | `wval` | Recursive type group subtyping, constant expression checks, polymorphic body validator |
+| `src/runtime/{numeric,v128,store,exec,fast}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, flat or sparse memory, GC, exceptions, continuations, stack and register interpreters |
+| `src/aot/{elf,x64_asm,x64_codegen,x64_loops,x64_scalar,a64_codegen,c_codegen,rust_codegen}.goose` | `waot` | Direct x86-64 & AArch64 ELF64 (`ET_EXEC` + `ET_DYN` ABI 8) compilers, plus C99 & safe-Rust backends |
 | `src/wasi/preview1.goose` | `wwasi` | WASI Preview 1 host functions |
 | `src/goose_host/host.goose` | `wgoose` | Goose-to-Wasm host imports (`goose.*`, `env.gs_os_*`, timing JSON) |
 | `src/conformance/{sexpr,wat,wast}.goose` | `wconf` | S-expression parser, WAT->Wasm encoder, `.wast` runner with `spectest` host |
@@ -38,3 +38,19 @@ python3 -B scripts/test.py
 ```
 
 Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`.
+
+## Comparing performance
+
+Build the previous Rust release binaries together in one directory and pass that directory to the comparison script. For a three-way comparison, supply the build directory of an earlier Goose revision and keep the validation input fixed across runs.
+
+```sh
+python3 -B scripts/compare.py /path/to/rust/release --runs 9 \
+    --before-build /path/to/earlier/build --module /path/to/fixed.wasm
+```
+
+The script rotates execution order and discards two warmups. It reports median elapsed and child CPU time in milliseconds, including process startup. It runs the Goose ELFs directly, checks CLI results against Rust and checks the exit status of both native programs. The native loop tests a case that x64 can reduce to arithmetic, so its time includes very little guest execution. Compare other loop shapes before extrapolating.
+
+* `check` and `exports` validate common bodies directly from the input. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
+* Single-module tools decode into the engine's own storage. The CLI lowers eligible loops and their reachable calls to register bytecode. Fuel, host calls and unsupported instructions use the source interpreter. Small first memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound.
+* The x64 compiler optimizes independent integer inductions and sums in counted loops. It also uses a private register convention for eligible unary recursive functions. The external ABI is unchanged.
+* A normal build runs `goosew` with its input cache. It reuses the native executable only when the bootstrap compiler, backend, Wasm and executable contents match the previous build. Use a fresh output directory to time cold builds. An unchanged rebuild measures cache reuse. Edit a source file to measure the cost of recompiling changed code.

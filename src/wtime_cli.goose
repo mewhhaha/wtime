@@ -7,8 +7,10 @@ import types.types;
 import decode.module;
 import decode.decoder;
 import validate.validator;
+import validate.streaming;
 import runtime.store;
 import runtime.exec;
+import runtime.fast;
 
 let WTIME_VERSION: const u8[:] = "0.14.0-goose";
 
@@ -178,13 +180,18 @@ fn main() {
         fail_wtime(wtype::err_new(wtype::ErrorKind.ResourceLimit, "module exceeds max_module_bytes"));
     }
 
-    // Metadata-only commands: decode + validate directly
+    // Metadata-only commands: fast streaming validate for check/exports, full decode for hints
     if cmd == "check" || cmd == "exports" || cmd == "hints" {
         var m = wdec::Module {};
-        let ed = wdec::decode_module(raw, cfg.features, cfg.limits, m);
-        if !wtype::err_is_ok(ed) { fail_wtime(ed); }
-        let ev = wval::validate_module(m, cfg.features, cfg.limits);
-        if !wtype::err_is_ok(ev) { fail_wtime(ev); }
+        if cmd == "hints" {
+            let ed = wdec::decode_module(raw, cfg.features, cfg.limits, m);
+            if !wtype::err_is_ok(ed) { fail_wtime(ed); }
+            let ev = wval::validate_module(m, cfg.features, cfg.limits);
+            if !wtype::err_is_ok(ev) { fail_wtime(ev); }
+        } else {
+            let ev = wval::validate_module_streaming(raw, cfg.features, cfg.limits, m);
+            if !wtype::err_is_ok(ev) { fail_wtime(ev); }
+        }
 
         if cmd == "check" {
             write_stdout("valid\n");
@@ -212,10 +219,10 @@ fn main() {
         // Insertion sort by name bytes
         for i in 1..order.len {
             let key = order[i];
-            let kname = wdec::mod_slice(m, m.exports[key].name);
+            let kname = raw[m.exports[key].name.start..m.exports[key].name.end];
             var j = i - 1;
             while j >= 0 {
-                let jname = wdec::mod_slice(m, m.exports[order[j]].name);
+                let jname = raw[m.exports[order[j]].name.start..m.exports[order[j]].name.end];
                 // Bytewise comparison
                 var less = false;
                 let min_l = if kname.len < jname.len { kname.len } else { jname.len };
@@ -240,17 +247,18 @@ fn main() {
         var out: u8[>..] = [];
         for idx_e in order {
             let ex = m.exports[idx_e];
-            format(out, wdec::mod_slice(m, ex.name), "\t", wtype::external_kind_name(ex.kind), "(", ex.index, ")\n");
+            format(out, raw[ex.name.start..ex.name.end], "\t", wtype::external_kind_name(ex.kind), "(", ex.index, ")\n");
         }
         write_stdout(out);
         exit(0);
     }
 
     // run command
-    var eng = wrt::Engine {};
+    var module_pool = wdec::Module {};
+    var eng = wrt::Engine { pool: module_pool, .. };
     let ei = wrt::engine_init(eng, cfg);
     if !wtype::err_is_ok(ei) { fail_wtime(ei); }
-    let mod_id, ec = wrt::engine_compile_module(eng, raw);
+    let mod_id, ec = wrt::engine_compile_single(eng, raw);
     if !wtype::err_is_ok(ec) { fail_wtime(ec); }
 
     var store = wrt::Store {};
@@ -270,7 +278,8 @@ fn main() {
         fail_cli(1, msg);
     }
 
-    let outcome = wrt::invoke_func(eng, store, ext.addr, run_args);
+    var outcome, handled = wrt::fast_try_invoke(eng, store, ext.addr, run_args);
+    if !handled { outcome = wrt::invoke_func(eng, store, ext.addr, run_args); }
     match outcome.kind {
         Returned => {
             var out: u8[>..] = [];
