@@ -767,13 +767,17 @@ fn decode_single_body_into(
         if !wtype::err_is_ok(evt) { return evt; }
         let cnt: i64 = cnt_u32;
         fn_locals += cnt;
+        // Check the binary format limit before reporting a runtime budget
+        // error. Finish reading groups without expanding oversized runs.
+        if fn_locals > 0xFFFFFFFF { return r_err(b, "too many locals"); }
         total_locals += cnt;
-        if fn_locals > limits.max_locals || total_locals > limits.max_total_locals {
-            return wtype::err_new(wtype::ErrorKind.ResourceLimit, "local count exceeds limit");
-        }
+        if fn_locals > limits.max_locals || total_locals > limits.max_total_locals { continue; }
         for _ in 0..cnt {
             m.local_types.push(vt);
         }
+    }
+    if fn_locals > limits.max_locals || total_locals > limits.max_total_locals {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "local count exceeds limit");
     }
     let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
     if !wtype::err_is_ok(eexpr) { return eexpr; }

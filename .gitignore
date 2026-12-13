@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 *.wasm
 !examples/memory64-table64.wasm
+/.cache/

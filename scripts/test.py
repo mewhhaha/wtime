@@ -217,7 +217,7 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
     print("  [PASS] optimized CLI, source interpreter and native x64 execution")
 
 
-def test_wtime_conformance(build_dir: Path) -> None:
+def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     conf = str(build_dir / "wtime-conformance")
     r = run(
         [
@@ -226,9 +226,24 @@ def test_wtime_conformance(build_dir: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/scalar.wast"),
             str(ROOT / "tests/fixtures/conformance/core_suite.wast"),
             str(ROOT / "tests/fixtures/conformance/store_calls.wast"),
+            str(ROOT / "tests/fixtures/conformance/literals.wast"),
         ]
     )
-    assert "failed=0" in r.stdout, r.stdout
+    assert "failed=0 unsupported=0" in r.stdout, r.stdout
+    # The harness itself must reject false positives, especially when
+    # the encoder fails before a validation assertion reaches the engine.
+    negative = tmp / "wrong_expectations.wast"
+    negative.write_text("""(module
+      (func (export "trap") unreachable)
+      (func (export "signal") (result f32) (f32.const nan:0x1)))
+    (assert_trap (invoke "trap") "integer overflow")
+    (assert_return (invoke "signal") (f32.const nan:arithmetic))
+    (assert_invalid (module binary "\\00") "type mismatch")
+    (assert_malformed (module (func (result i32))) "bad binary")
+    (unknown_directive)
+    """)
+    rejected = run([conf, "run", str(negative)], expect=1)
+    assert "total: passed=0 failed=4 unsupported=1 setup=1" in rejected.stdout, rejected.stdout
     print(f"  [PASS] wtime-conformance ({r.stdout.strip().splitlines()[-1]})")
 
 
@@ -482,7 +497,7 @@ def main() -> int:
         tmp = Path(td)
         test_wtime_cli(build_dir, tmp, args.rust_oracle)
         test_optimized_execution(build_dir, tmp, args.rust_oracle)
-        test_wtime_conformance(build_dir)
+        test_wtime_conformance(build_dir, tmp)
         test_wtime_aot(build_dir, tmp)
         test_wtime_wasi_and_run(build_dir, tmp)
         test_wtime_goose(build_dir, tmp, goosew)

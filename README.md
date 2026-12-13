@@ -2,6 +2,8 @@
 
 **A WebAssembly Core 3.0 + Phase 3–5 runtime, ahead-of-time compiler, WASI host, Component Model toolkit, and conformance runner — rewritten entirely in [Goose](https://github.com/aardappel/goose), compiled with [`goosew`](https://github.com/mewhhaha/goose-to-wasm) and the previous `wtime-aot`.**
 
+**Conformance is in progress.** The Goose implementation does not yet match the Rust v0.15.0 release. The [locked corpus comparison](docs/development.md#locked-conformance-suites) measures the remaining gaps. Historical release evidence in `docs/verification` describes Rust.
+
 Zero Rust toolchain required · Zero external C/LLVM runtime dependencies · Direct `goosew` -> Wasm64 -> `wtime-aot` native ELF64 bootstrap
 
 ---
@@ -14,8 +16,8 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 | --- | --- | --- |
 | **`wtime-types`** | `src/types/` | Core 3.0 + Phase 3–5 types, `FeatureSet`, `ResourceLimits`, structured `Error`, `Value` |
 | **`wtime-decode`** | `src/decode/` | Bounded LEB128/UTF-8 binary decoder, all Core 3.0 + Phase 3–5 opcodes, compact imports, branch-hint metadata |
-| **`wtime-validate`** | `src/validate/` | Full spec validator with recursive type groups, GC subtyping, custom descriptors, polymorphic stack checker, feature gating |
-| **`wtime-runtime`** | `src/runtime/` | Lazy 64 KiB paged linear memory (`memory32`/`memory64`/multi-memory/custom page sizes), exact IEEE-754 numeric + wide 128-bit arithmetic, complete 236+20 software SIMD, GC heap, exceptions (`try_table`/`throw`/`throw_ref`), stack switching continuations, atomics, fuel metering |
+| **`wtime-validate`** | `src/validate/` | WebAssembly validator with recursive type groups, GC subtyping, custom descriptors, polymorphic stack checker, feature gating |
+| **`wtime-runtime`** | `src/runtime/` | Lazy 64 KiB paged linear memory (`memory32`/`memory64`/multi-memory/custom page sizes), floating-point and wide 128-bit arithmetic, software SIMD, GC heap, exceptions (`try_table`/`throw`/`throw_ref`), stack switching continuations, atomics, fuel metering |
 | **`wtime-cli`** | `src/wtime_cli.goose` | CLI for `check`, `exports`, `hints`, and `run` with `--profile`, `--fuel`, and exit codes `0..5` |
 | **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend c`, `--backend rust`, and content-addressed `build --cache` |
 | **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |

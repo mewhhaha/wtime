@@ -185,6 +185,9 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             }
             continue;
         }
+        // A single semicolon is punctuation in annotation payloads. Always
+        // consume it, even when it does not begin a comment.
+        if b == ';' { pos += 1; continue; }
         // Atom
         let tstart = doc.text.len;
         while pos < src.len {

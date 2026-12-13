@@ -39,6 +39,19 @@ python3 -B scripts/test.py
 
 Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`.
 
+## Locked conformance suites
+
+The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from `main` (v0.15.0 at `2fe6f48`). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.
+
+```sh
+python3 -B scripts/conformance.py --suite core3 --fetch --oracle /path/to/rust/wtime-conformance
+python3 -B scripts/conformance.py --suite core3 --filter f32 --filter f64 --oracle /path/to/rust/wtime-conformance --report build/float-checks.json
+```
+
+Use `--cache DIR` to reuse an existing corpus checkout. The script checks selected file hashes against `docs/architecture/corpus-lock.json`. It runs files separately with a timeout and records diagnostics in `build/<suite>.json`. A failure, unsupported directive, missing result or count mismatch fails the comparison. Without `--oracle` the script only checks Goose results.
+
+`matched_in_clean_files` includes only assertions from files where Goose reported no problems and matched the reference count. Setup directives are counted separately. This metric cannot prove that the two implementations reject every input for the same reason. The historical Rust reports include instrumentation and compatibility handling that the Goose runner does not yet reproduce.
+
 ## Automatic optimization
 
 All Store callers use the same execution policy. The engine records loops and direct calls while mapping control flow. On first invocation of a candidate it lowers the reachable guest functions to register bytecode and caches the result by function body. If a target is unsupported, the Store uses the general interpreter before any guest instructions run. Metered execution also uses the general interpreter. A trap after execution begins preserves earlier writes and never triggers a retry.
