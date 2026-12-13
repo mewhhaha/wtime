@@ -229,7 +229,7 @@ For repeated instantiation, create a `ComponentPre` with a dedicated empty `Comp
 
 Use `call_interface` with an empty interface name for top-level functions. The caller supplies a callback for both instantiation and invocation. It receives the registered callback ID, any pending destructor, the arguments and an output slot. The [canonical adapters](../src/component/canonical.goose) cross core Store boundaries using reentrant guest calls, support scalar and resource arguments, and restore temporary loans on return. They also invoke guest or host destructors after removing the handle. The separate table helper `invoke_dtor` uses a core call without imports.
 
-The [execution tests](../src/test_instance.goose) run 18 scenarios using 16 binaries captured from Rust component and component-host tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. The tests compare prepared and direct link diagnostics. Each successful plan creates instances in two different Stores without growing the compiled module list. Start callbacks must run once in each Store. The tests consume existing composition output. Building compositions, async builtins and Preview 3 remain open.
+The [execution tests](../src/test_instance.goose) run 18 scenarios using 16 binaries captured from Rust component and component-host tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. The tests compare prepared and direct link diagnostics. Each successful plan creates instances in two different Stores without growing the compiled module list. Start callbacks must run once in each Store. The tests consume existing composition output. Building compositions remains open. See the Preview 3 checks below for async execution coverage.
 
 `wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. The same call-scoped storage holds nested result fields. Indirect results support scalar payloads, lists, records, tuples, tagged cases and strings. The adapter calls the guest's `cabi_realloc` for nonempty buffers, checks the resulting alignment and bounds, and writes the pointer and length. The [list adapter](../src/component/canonical.goose) uses the element's aligned memory layout to lift nested records, tuples, lists, tagged payloads, strings and handles. The outgoing UDP packet list exercises a byte list and an optional socket address inside each record.
 
@@ -389,6 +389,29 @@ Use `--access-log` to print one line per request on stderr. The listener reports
 Run `python3 -B scripts/check_http_errors.py /path/to/rust-checkout` to compare response failures against Rust `2fe6f48`. The [test](../scripts/check_http_errors.py) instruments a temporary copy of the Rust integration client to print the payload before its helper discards it. It compares all seven codes and payloads, covering the 8,192-byte limit on fixed and chunked responses, the 512-byte header and trailer limits, an unsupported transfer coding, invalid UTF-8 and premature EOF. The original implementation matched one case. All seven now match. Separate embedding tests feed a chunk that crosses the request quota and check that read and skip errors retain the limit after dropping the input stream, consuming the trailer future and changing the host configuration. These last checks use the Goose host alone.
 
 Remaining HTTP work includes nonblocking flush progress, TLS, HTTP/2, other error payloads, exact debug strings for underlying I/O failures and Preview 3. These checks cover part of the 52 functions.
+
+## WASI Preview 3 and asynchronous component calls
+
+The command runner selects Preview 3 when a component exports a compatible `wasi:cli/run@0.3.0` instance or imports a Preview 3 WASI interface without exporting a Preview 2 command. It looks up the interface's `run` first and then a top-level `run`. It shares environment, terminal and exit handling with Preview 2. The random interfaces have separate rules for seed handling and request limits.
+
+Run the paired CLI checks with the original Rust host built from `2fe6f48`.
+
+```sh
+python3 -B scripts/check_wasip3.py --runner build/wtime-run \
+  --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
+```
+
+All six CLI results matched the Rust status, stdout and stderr. Two execute commands. Four are libraries whose expected diagnostic is a missing run export after successful linking. The [embedding checks](../src/test_preview3.goose) in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
+
+| Fixture | Rust source | Checks |
+| --- | --- | --- |
+| `p3-hello` | `v070_production_server.rs` | A byte stream sent to stdout, a completion future and an async command result |
+| `p3-cli` | `wasi_p3.rs` | Score 321 from three arguments, two environment entries and no cwd. Input, stdout and stderr bytes, zero remaining handles and buffered items, then exit 42 from the same instance |
+| `p3-random`, `p3-entropy` | `wasi_p3.rs` | Stable seed pairs and independent Stores, OS entropy under deterministic seeds, equal seeded insecure words and a 16 MiB clamp including a request for the largest u64 |
+| `p3-clocks`, `p3-timers` | `wasi_p3.rs` | Signed seconds and nanoseconds, positive resolutions, no terminals by default. Six Stores wait for 40 ms on one thread. Each reports at least 30 ms and the group finishes in under 210 ms |
+| `p3-task` | `component_async_03.rs` | A missing task return on a void call and a duplicate return both fail. Each error unwinds its task frame |
+
+[Polling](../src/component/tasks.goose) keeps each invocation's interpreter frames in its Store and resumes after the timer import. Only top-level asynchronous lifts can use this scheduler. Direct calls wait inline. The channel implementation supports byte streams and immediate scalar futures, including CLI completion results. The CLI embedding test supplies buffered stdin. Inherited Preview 3 stdin still needs a direct guest test. Outstanding areas include callback-driven lifts, waitable sets, cancellation, nested handle namespaces, general asynchronous I/O, filesystem, HTTP and sockets. These results cover interpreted components on Linux x64. Native component artifacts remain separate work.
 
 ## Binding generator
 

@@ -120,7 +120,12 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
     let sub = wcomp::linker_func(l, streams, "[method]output-stream.subscribe", out, ctx.own_poll, P2_OUT_SUBSCRIBE);
     if sub.kind != wcomp::ComponentErrorKind.None { return sub; }
 
-    let env = wcomp::linker_instance(l, 0, "wasi:cli/environment@0.2.0");
+    return add_environment(l, ctx);
+}
+
+fn add_environment(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
+    let unit: i64[0] = [];
+    let env = wcomp::linker_instance(l, 0, if ctx.preview3 { "wasi:cli/environment@0.3.0" } else { "wasi:cli/environment@0.2.0" });
     let first = l.fields.len;
     for _i in 2 { l.fields.push(wcomp::TypeField { ty: wcomp::STRING, .. }); }
     let pair = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x6f, first: first, end: l.fields.len, .. });
@@ -140,10 +145,12 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
     ctx.terminal_out = unary_type(l, 0x6b, wcomp::handle_type(l, out_id, true));
     let interfaces = ["wasi:cli/terminal-input@0.2.0", "wasi:cli/terminal-output@0.2.0",
         "wasi:cli/terminal-stdin@0.2.0", "wasi:cli/terminal-stdout@0.2.0", "wasi:cli/terminal-stderr@0.2.0"];
+    let interfaces3 = ["wasi:cli/terminal-input@0.3.0", "wasi:cli/terminal-output@0.3.0",
+        "wasi:cli/terminal-stdin@0.3.0", "wasi:cli/terminal-stdout@0.3.0", "wasi:cli/terminal-stderr@0.3.0"];
     let methods = ["get-terminal-stdin", "get-terminal-stdout", "get-terminal-stderr"];
     for i in 5 {
         let is_in = i == 0 || i == 2;
-        let group = wcomp::linker_instance(l, 0, interfaces[i]);
+        let group = wcomp::linker_instance(l, 0, if ctx.preview3 { interfaces3[i] } else { interfaces[i] });
         let res = wcomp::linker_resource(l, group, if is_in { "terminal-input" } else { "terminal-output" }, if is_in { in_id } else { out_id });
         if res.kind != wcomp::ComponentErrorKind.None { return res; }
         if i >= 2 {
@@ -214,7 +221,11 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     if sockets.kind != wcomp::ComponentErrorKind.None { return sockets; }
     let http = add_http(l, ctx);
     if http.kind != wcomp::ComponentErrorKind.None { return http; }
-    let exits = wcomp::linker_instance(l, 0, "wasi:cli/exit@0.2.0");
+    return add_exit(l, ctx);
+}
+
+fn add_exit(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
+    let exits = wcomp::linker_instance(l, 0, if ctx.preview3 { "wasi:cli/exit@0.3.0" } else { "wasi:cli/exit@0.2.0" });
     let status: i64[1] = [ctx.unit_result];
     let e = wcomp::linker_func(l, exits, "exit", status, 0, P2_EXIT);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }

@@ -1,0 +1,66 @@
+namespace wcomp;
+
+import os;
+import runtime.exec;
+import runtime.store;
+import component.canonical;
+import component.linker;
+import component.error;
+
+// Poll one top-level async lift per Store. The core interpreter retains
+// checked frames, fuel, labels and live roots while a host timer is pending.
+// A nonnegative deadline means the caller should poll this instance again.
+fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, interface: const u8[:],
+    name: const u8[:], args: const ComponentVal[:], result: ComponentVal&) -> i64, ComponentError {
+    if s.store_id != inst.store_id || s.engine_id != eng.engine_id { return -1, link_error("component belongs to another Store"); }
+    if inst.call_depth != 0 { return -1, canon_error("cannot poll a nested component call"); }
+    if !inst.parked {
+        if s.frames.len != 0 || s.locals.len != 0 || s.labels.len != 0 || s.stack.len != 0 || s.quantum != 0 {
+            return -1, canon_error("async call requires an idle Store");
+        }
+        let id, err = get_func(inst, name, interface);
+        if err.kind != ComponentErrorKind.None { return -1, err; }
+        if !inst.bindings.funcs[id].options.asynchronous { return -1, canon_error("expected an async lift"); }
+        inst.error = ComponentError {};
+        inst.cooperative = true;
+        let e = invoke_component(eng, s, inst, id, args, result, H);
+        inst.cooperative = false;
+        return inst.wake_ns, e;
+    }
+    if !s.cancelled && clock_ns() < inst.wake_ns { return inst.wake_ns, ComponentError {}; }
+    inst.wake_ns = -1;
+    inst.parked = false;
+    inst.call_depth += 1;
+    inst.cooperative = true;
+    let out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
+        wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
+    };
+    inst.cooperative = false;
+    inst.call_depth -= 1;
+    let e = finish_task(inst, out, result);
+    return inst.wake_ns, e;
+}
+
+// Poll due calls and sleep once for the earliest pending timer. Each slot
+// owns a distinct Store and instance supplied by the embedding callback.
+fn run_concurrent<Poll>(n: i64, results: ComponentVal[:], errors: ComponentError[:]) {
+    var deadlines: i64[>..] = [];
+    deadlines.resize(n, 0);
+    var active = n;
+    while active > 0 {
+        var next: i64 = 9223372036854775807;
+        for i in n {
+            if deadlines[i] < 0 { continue; }
+            if deadlines[i] <= clock_ns() {
+                let deadline, err = Poll(i, &results[i]);
+                errors[i] = err;
+                deadlines[i] = if err.kind == ComponentErrorKind.None { deadline } else { -1 };
+                if deadlines[i] < 0 { active -= 1; continue; }
+            }
+            if deadlines[i] < next { next = deadlines[i]; }
+        }
+        if active == 0 { break; }
+        let delay = next-clock_ns();
+        if delay > 0 { sleep_ms((delay-1)/1000000+1); }
+    }
+}

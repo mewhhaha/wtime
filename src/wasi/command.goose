@@ -9,10 +9,45 @@ import component.resource;
 import component.error;
 import component.instance;
 import component.canonical;
+import component.sections;
+import component.reader;
+import component.semver;
+import wasi.preview3;
 import wasi.preview2;
 import wasi.context;
 import wasi.filesystem;
 import wasi.sockets;
+
+fn uses_preview3(c: const wcomp::Component&) -> bool {
+    var p2 = false;
+    var imported = false;
+    var section: i64 = 0;
+    while section < c.sections.len {
+        let sec = c.sections[section];
+        section = sec.next;
+        if sec.id != 10 && sec.id != 11 { continue; }
+        var i = sec.first;
+        while i < sec.end {
+            let item = c.items[i];
+            i = item.next;
+            let name = wcomp::comp_name(c, item.name);
+            if sec.id == 11 && item.sort == 5 {
+                if wcomp::wit_candidate(P3_RUN, name, "") { return true; }
+                if wcomp::wit_candidate(P2_RUN, name, "") { p2 = true; }
+            } else if sec.id == 10 && name.len >= 10 && name[..5] == "wasi:" {
+                let at = wcomp::split_at(name, '@');
+                if at+5 <= name.len && name[at..at+5] == "@0.3." { imported = true; }
+            }
+        }
+    }
+    return imported && !p2;
+}
+
+fn command_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
+    args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    if ctx.preview3 { return preview3_call(ctx, s, inst, event, args, result); }
+    return preview2_call(ctx, s, inst, event, args, result);
+}
 
 fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, bool, wcomp::ComponentError {
     var ctx = Preview2 { detect_terminals: true, .. };
@@ -24,7 +59,12 @@ fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, boo
 fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&, limits: wrt::ExecutionLimits = wrt::ExecutionLimits {}) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var l = wcomp::ComponentLinker {};
-    let registered = add_preview2(l, ctx);
+    var c = wcomp::Component {};
+    let policy = wcomp::ComponentLimits {};
+    let decoded = wcomp::read_component(raw, c, policy);
+    if decoded.kind != wcomp::ComponentErrorKind.None { return 1, false, decoded; }
+    ctx.preview3 = uses_preview3(c);
+    let registered = if ctx.preview3 { add_preview3(l, ctx) } else { add_preview2(l, ctx) };
     if registered.kind != wcomp::ComponentErrorKind.None { return 1, false, registered; }
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
@@ -32,19 +72,33 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
     wrt::set_execution_limits(s,limits);
     ctx.epoch_deadline = s.epoch_deadline;
     ctx.epoch_expired = false;
-    let linked = wcomp::instantiate_component(eng, s, l, raw, inst) { event, params, out =>
-        preview2_call(ctx, s, inst, event, params, out)
+    let linked = wcomp::instantiate_decoded(eng, s, l, c, inst, policy) { event, params, out =>
+        command_call(ctx, s, inst, event, params, out)
     };
     if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
     let argv: wcomp::ComponentVal[0] = [];
     var result = wcomp::ComponentVal {};
-    let err = wcomp::call_interface(eng, s, inst, P2_RUN, "run", argv, result) { event, params, out =>
-        preview2_call(ctx, s, inst, event, params, out)
+    var interface: const u8[:] = P2_RUN;
+    if ctx.preview3 {
+        interface = P3_RUN;
+        let id, _ = wcomp::get_func(inst, "run", P3_RUN);
+        if id < 0 {
+            let top, _ = wcomp::get_func(inst, "run");
+            if top < 0 { return 1, true, wcomp::link_error("component does not export 'wasi:cli/run@0.3.0::run'"); }
+            interface = "";
+        }
+    }
+    let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result) { event, params, out =>
+        command_call(ctx, s, inst, event, params, out)
     };
     close_sockets(ctx);
     if ctx.exited { return ctx.code, true, wcomp::ComponentError {}; }
     if err.kind != wcomp::ComponentErrorKind.None { return 1, true, wcomp::component_error(err.kind, err.message); }
     if result.ty == 0 { return 0, true, wcomp::ComponentError {}; }
+    if ctx.preview3 {
+        if result.ty >= 128 && bindings.types[result.ty-128].tag == 0x6a { return result.bits as i32, true, wcomp::ComponentError {}; }
+        return 1, true, wcomp::canon_error("unexpected return value from wasi:cli/run@0.3.0::run");
+    }
     if result.ty == ctx.unit_result { return result.bits as i32, true, wcomp::ComponentError {}; }
     return 1, true, wcomp::canon_error("unexpected return value from wasi:cli/run@0.2.0::run");
 }

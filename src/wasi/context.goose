@@ -253,7 +253,17 @@ fn io_deadline(ctx: const Preview2&, deadline: i64) -> i64 {
     return if ctx.epoch_deadline >= 0 && ctx.epoch_deadline < deadline { ctx.epoch_deadline } else { deadline };
 }
 
+struct CliStreams {
+    stream: i64 = 0,
+    completion: i64 = 0,
+    status: i64 = 0,
+    stdin: i64 = 0,
+    cwd: i64 = 0,
+}
+
 root struct Preview2 {
+    preview3: bool = false,
+    cli: CliStreams = CliStreams {},
     epoch_deadline: i64 = -1,
     epoch_expired: bool = false,
     next_error: u64 = 0,

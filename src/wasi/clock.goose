@@ -36,6 +36,7 @@ fn wasi_deterministic_random(s: wrt::Store&, seed: u64) {
     s.wasi_seed = seed;
     s.wasi_insecure_state = 0;
     s.wasi_has_seed_pair = false;
+    s.wasi_p3_seeded = false;
 }
 
 // SplitMix64, with a new little-endian word for each partial final chunk.

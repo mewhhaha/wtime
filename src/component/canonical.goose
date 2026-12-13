@@ -8,6 +8,7 @@ import decode.reader;
 import runtime.exec;
 import component.linker;
 import component.indirect;
+import component.channels;
 import component.strings;
 import component.resource;
 import component.transfers;
@@ -65,7 +66,7 @@ fn lift_scalar(l: const ComponentLinker&, ty: i64, core: wtype::Value) -> Compon
 }
 
 fn direct_value(l: const ComponentLinker&, ty: i64) -> bool {
-    if (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 { return true; }
+    if (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 || channel_type(l, ty) { return true; }
     return (discriminants(l, ty) > 0 || single_flags(l, ty)) && abi_layout(l, ty).flat == 1;
 }
 
@@ -300,6 +301,129 @@ fn check_core_func(eng: const wrt::Engine&, s: const wrt::Store&, addr: i64, lab
         eng.pool.val_types[t.start2..t.start2+t.len2]);
 }
 
+fn async_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&,
+    c: const Component&, it: CompItem, opts: CanonOptions) -> ComponentError {
+    var params: wtype::ValType[>..] = [];
+    var results: wtype::ValType[>..] = [];
+    var target: i64 = 0;
+    let op = it.tag;
+    if op == 9 {
+        if it.options-it.results == 1 { target = runtime_valtype(v, c.fields[it.results].value); }
+        else if it.options > it.results { target = runtime_fields(inst.bindings, v, c, it.results, it.options, 0x72); }
+        if abi_layout(inst.bindings, target).flat > 16 { params.push(wtype::vt_i32()); }
+        else if target != 0 && !flat_params(inst.bindings, target, params, inst.limits.max_type_depth) {
+            return canon_error("unsupported task.return type");
+        }
+    } else if op == 10 || op == 11 {
+        target = it.index;
+        if op == 10 { results.push(wtype::vt_i32()); }
+        else { params.push(wtype::vt_i32()); }
+    } else if op >= 14 && op <= 27 {
+        target = lookup(v, 3, it.index);
+        if !channel_type(inst.bindings, target) { return canon_error("expected a stream or future type"); }
+        let action = (op-14)%7;
+        if action == 0 { results.push(wtype::vt_i64()); }
+        else {
+            params.push(wtype::vt_i32());
+            if action <= 2 {
+                params.push(wtype::vt_i32());
+                if op < 21 { params.push(wtype::vt_i32()); }
+            }
+            if action < 5 { results.push(wtype::vt_i32()); }
+        }
+    } else { return canon_error("unsupported canonical builtin"); }
+    let addr, err = wrt::store_create_host_func(eng, s, wrt::HOST_COMPONENT, s.funcs.len as u32, params, results);
+    if !wtype::err_is_ok(err) { return runtime_error(err); }
+    inst.adapters.push(Adapter { op: op, address: addr, target: target, inputs: params.len, options: opts, .. });
+    push_index(v, CORE_FUNC, addr as i64);
+    return ComponentError {};
+}
+
+fn task_return(inst: ComponentInstance&, s: wrt::Store&, a: Adapter, base: i64) -> ComponentError {
+    let i = inst.tasks.len-1;
+    if i < 0 { return canon_error("canon task.return called with no active async task"); }
+    if inst.tasks[i].returned { return canon_error("canon task.return called more than once for the active async task"); }
+    if inst.tasks[i].expected != a.target { return canon_error("canon task.return result type does not match active async task signature"); }
+    if a.target != 0 {
+        let mark = inst.transfers.len;
+        let depth = inst.limits.max_type_depth;
+        if abi_layout(inst.bindings, a.target).flat > 16 {
+            let value, err = lift_memory(inst, s, a.options, a.target, s.stack[base].lo, depth);
+            finish_transfers(inst, mark, err.kind != ComponentErrorKind.None);
+            if err.kind != ComponentErrorKind.None { return err; }
+            inst.tasks[i].value = value;
+        } else {
+            let value, err = lift_flat(inst, s, a.options, a.target, base, depth);
+            finish_transfers(inst, mark, err.kind != ComponentErrorKind.None);
+            if err.kind != ComponentErrorKind.None { return err; }
+            inst.tasks[i].value = value;
+        }
+    }
+    inst.tasks[i].returned = true;
+    s.stack.resize(base, wtype::Value {});
+    return ComponentError {};
+}
+
+fn async_builtin<H>(s: wrt::Store&, inst: ComponentInstance&, a: Adapter) -> ComponentError {
+    let base = s.stack.len-a.inputs;
+    let op = a.op;
+    if op == 9 { return task_return(inst, s, a, base); }
+    let handle: u32 = if a.inputs > 0 { s.stack[base].lo as! u32 } else { 0 };
+    let ptr: u64 = if a.inputs > 1 { s.stack[base+1].lo & 0xffffffff } else { 0 };
+    let count: i64 = if a.inputs > 2 { (s.stack[base+2].lo & 0xffffffff) as i64 } else { 0 };
+    s.stack.resize(base, wtype::Value {});
+    if op == 10 || op == 11 {
+        let i = inst.tasks.len-1;
+        if op == 10 {
+            let value = if i < 0 { inst.sync_slots[a.target] } else { inst.tasks[i].slots[a.target] };
+            s.stack.push(wtype::val_u32(value));
+        } else if i < 0 { inst.sync_slots[a.target] = handle; }
+        else { inst.tasks[i].slots[a.target] = handle; }
+        return ComponentError {};
+    }
+    let action = (op-14)%7;
+    if action == 0 {
+        let index, e = new_channel(inst, a.target);
+        if e.kind != ComponentErrorKind.None { return e; }
+        let ch = inst.channels[index];
+        s.stack.push(wtype::val_u64((ch.reader as u64) | ((ch.writer as u64)<<32)));
+        return ComponentError {};
+    }
+    let read = action%2 == 1;
+    let index = find_channel(inst, a.target, handle, read);
+    if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
+    if action >= 5 {
+        close_endpoint(inst, index, read);
+        if op < 21 && inst.channels[index].host != 0 && inst.channels[index].host_reads != read {
+            return pump_stream(inst, index, 0, H);
+        }
+        return ComponentError {};
+    }
+    if action > 2 { return canon_error("no pending operation to cancel"); }
+    if op < 21 {
+        let status, e = transfer_stream(s, inst, index, read, a.options.memory, ptr, count, H);
+        if e.kind != ComponentErrorKind.None { return e; }
+        s.stack.push(wtype::val_u32(status));
+    } else if read {
+        let status, e = read_future(s, inst, index, a.options.memory, ptr);
+        if e.kind != ComponentErrorKind.None { return e; }
+        s.stack.push(wtype::val_u32(status));
+    } else {
+        let ty = channel_element(inst, a.target);
+        var value = ComponentVal {};
+        if ty != 0 {
+            if !direct_value(inst.bindings, ty) || handle_kind(inst.bindings, ty) != 0 { return canon_error("unsupported future payload"); }
+            let val, e = lift_memory(inst, s, a.options, ty, ptr, inst.limits.max_type_depth);
+            if e.kind != ComponentErrorKind.None { return e; }
+            value = val;
+        }
+        let status, e = resolve_future(inst, index, value);
+        if e.kind != ComponentErrorKind.None { return e; }
+        s.stack.push(wtype::val_u32(status));
+    }
+    return ComponentError {};
+}
+
 fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
     let l = &inst.bindings;
     if it.tag >= 2 && it.tag <= 4 {
@@ -317,10 +441,9 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
         push_index(v, CORE_FUNC, addr as i64);
         return ComponentError {};
     }
-    if it.tag > 4 { return canon_error("unsupported canonical builtin"); }
     var opts = check_options(c, v, it);
     if rejected(v) { return runtime_error(v.err); }
-    if opts.asynchronous { return canon_error("async canonical calls are unavailable"); }
+    if opts.callback >= 0 { return canon_error("async callbacks are unavailable"); }
     if opts.memory >= 0 {
         opts.memory = lookup(v, CORE_MEMORY, opts.memory);
         if s.mems[opts.memory].ty.index_type == wtype::IndexType.I64 {
@@ -333,13 +456,15 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
         let e = check_core_func(eng, s, opts.realloc, "canonical realloc", four, four[..1]);
         if e.kind != ComponentErrorKind.None { return e; }
     }
+    if it.tag > 4 { return async_decl(eng, s, inst, v, c, it, opts); }
     let lift = it.tag == 0;
     let target = lookup(v, if lift { CORE_FUNC } else { 1 }, it.index);
     let signature = if lift { lookup(v, 3, it.aux) } else { l.funcs[target].signature };
     if signature < 128 { return link_error("invalid canonical signature"); }
     let sig = l.types[signature-128];
     if sig.tag != 0x40 && sig.tag != 0x43 { return link_error("invalid canonical signature"); }
-    let spill = abi_layout(l, signature).flat > 16;
+    let async_lower = opts.asynchronous && !lift;
+    let spill = abi_layout(l, signature).flat > (if async_lower { 4 } else { 16 });
     var params: wtype::ValType[>..] = [];
     var results: wtype::ValType[>..] = [];
     if spill { params.push(wtype::vt_i32()); }
@@ -349,8 +474,13 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
             if !flat_params(l, p, params, inst.limits.max_type_depth) { return canon_error("unsupported canonical parameter type"); }
         }
     }
-    let indirect = abi_layout(l, sig.result).flat > 1;
-    if indirect {
+    let indirect = abi_layout(l, sig.result).flat > (if async_lower { 0 } else { 1 });
+    if async_lower {
+        if indirect { params.push(wtype::vt_i32()); }
+        results.push(wtype::vt_i32());
+    } else if opts.asynchronous {
+        // An async lift delivers its result via task.return.
+    } else if indirect {
         if lift { results.push(wtype::vt_i32()); }
         else { params.push(wtype::vt_i32()); }
     }
@@ -489,9 +619,24 @@ recursive fn lower_params<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentI
     return ComponentError {};
 }
 
+fn finish_task(inst: ComponentInstance&, out: wrt::RunOutcome, result: ComponentVal&) -> ComponentError {
+    if out.kind == wrt::OutcomeKind.Paused && inst.cooperative && inst.wake_ns >= 0 {
+        inst.parked = true;
+        return ComponentError {};
+    }
+    let task = inst.tasks.pop();
+    inst.wake_ns = -1;
+    inst.parked = false;
+    if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
+    if !task.returned { return canon_error("async lifted function exited without calling task.return or task.cancel"); }
+    result = task.value;
+    return ComponentError {};
+}
+
 recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64,
     args: const ComponentVal[:], result: ComponentVal&) -> ComponentError {
     if s.store_id != inst.store_id || s.engine_id != eng.engine_id { return link_error("component belongs to another Store"); }
+    if inst.parked { return canon_error("component instance has a parked call"); }
     if id < 0 || id >= inst.bindings.funcs.len { return link_error("unknown component function"); }
     let f = inst.bindings.funcs[id];
     let sig = inst.bindings.types[f.signature-128];
@@ -524,10 +669,14 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     let lowered = lower_params(eng, s, inst, f, first, raw[..n], H);
     inst.arguments.resize(first, ComponentVal {});
     if lowered.kind != ComponentErrorKind.None { finish_transfers(inst, base, true); return lowered; }
+    if f.options.asynchronous { inst.tasks.push(TaskFrame { expected: sig.result, .. }); }
     inst.call_depth += 1;
     let out = call_core(eng, s, inst, f.address, raw[..n], H);
     inst.call_depth -= 1;
     finish_transfers(inst, base, false);
+    if f.options.asynchronous {
+        return finish_task(inst, out, result);
+    }
     if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
     let count: i64 = if sig.result == 0 { 0 } else { 1 };
     if out.results_len != count { return canon_error("unexpected core result count"); }
@@ -596,6 +745,14 @@ recursive fn discard_result<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
     value: ComponentVal, depth: i64) {
     if depth <= 0 || value.ty < 128 || value.ty-128 >= inst.bindings.types.len { return; }
     let ty = inst.bindings.types[value.ty-128];
+    if channel_type(inst.bindings, value.ty) {
+        let i = find_channel(inst, value.ty, value.bits as! u32, true);
+        if i >= 0 {
+            close_endpoint(inst, i, true);
+            if ty.tag == 0x66 && inst.channels[i].host != 0 { let _ = pump_stream(inst, i, 0, H); }
+        }
+        return;
+    }
     if ty.tag == 0x69 {
         let pending, err = drop_handle(inst.resources, ty.resource, value.bits as! u32);
         if err.kind == ComponentErrorKind.None {
@@ -748,6 +905,11 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     for idx in inst.adapters.len {
         let adapter = inst.adapters[idx];
         if adapter.address != addr { continue; }
+        if adapter.op > 4 {
+            let err = async_builtin(s, inst, adapter, H);
+            if err.kind != ComponentErrorKind.None { return adapter_failure(inst, err); }
+            return wtype::err_ok();
+        }
         if adapter.op != 1 {
             let err = resource_builtin(eng, s, inst, adapter, H);
             if err.kind != ComponentErrorKind.None { return adapter_failure(inst, err); }
@@ -763,7 +925,7 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     let n = sig.end-sig.first;
     let first = inst.arguments.len;
     let layout = abi_layout(inst.bindings, inst.bindings.funcs[target].signature);
-    let spill = layout.flat > 16;
+    let spill = layout.flat > (if adapter.options.asynchronous { 4 } else { 16 });
     let base = s.stack.len-adapter.inputs;
     let mark = inst.transfers.len;
     let start = inst.bytes.len;
@@ -818,6 +980,13 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     inst.bytes.resize(start, 0);
     inst.children.resize(children, ComponentVal {});
     if stored.kind != ComponentErrorKind.None { return adapter_failure(inst, stored); }
+    if adapter.options.asynchronous {
+        // SubtaskState::Returned. A timer may park the caller until
+        // completion, with the status on its checked operand stack.
+        s.stack.push(wtype::val_u32(2));
+        if inst.cooperative && inst.wake_ns >= 0 { s.pause_after_host = true; }
+        return wtype::err_ok();
+    }
     if adapter.indirect_result { return wtype::err_ok(); }
     if handle_kind(inst.bindings, sig.result) != 0 {
         let value, moved = pass_handle(inst, sig.result, result.bits as! u32, true);

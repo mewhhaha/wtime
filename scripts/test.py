@@ -1071,6 +1071,15 @@ def main() -> int:
         run([str(random_host), "--allow-files", str(fixtures), "--",
              str(fixtures / "random-store.wasm"), str(fixtures / "random-terminal.wasm")])
         print("  [PASS] Preview 2 per-Store random streams, seed pairs, byte cap and terminal overrides")
+        p3 = build_test(tmp, "preview3", goosew, bootstrap)
+        guests = ("cli", "random", "entropy", "task", "clocks", "timers")
+        output = run([str(p3), "--allow-files", str(fixtures), "--",
+                      *(str(fixtures / f"p3-{name}.wasm") for name in guests)])
+        if (output.stdout, output.stderr) != ("ECHO:hello-p3-stdin", "ERR:ok"):
+            raise AssertionError(f"Preview 3 stream mismatch {output.stdout!r} {output.stderr!r}")
+        print("  [PASS] Preview 3 CLI, entropy, task returns, clocks and concurrent timers")
+        commands = run([sys.executable, "-B", "scripts/check_wasip3.py", "--runner", str(build_dir / "wtime-run")])
+        print("  [P3] " + commands.stdout.strip())
         test_validation_access(tmp, goosew)
         print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)

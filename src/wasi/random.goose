@@ -14,12 +14,14 @@ let P2_INSECURE_WORD: u32 = 35;
 let P2_INSECURE_SEED: u32 = 36;
 let MAX_RANDOM_BYTES: u64 = 16777216;
 
-fn add_random(l: wcomp::ComponentLinker&, bytes: i64, pair: i64&) -> wcomp::ComponentError {
+fn add_random(l: wcomp::ComponentLinker&, bytes: i64, pair: i64&, preview3: bool = false) -> wcomp::ComponentError {
     let size: i64[1] = [wcomp::U64];
     let unit: i64[0] = [];
     for i in 2 {
         let group = wcomp::linker_instance(l, 0,
-            if i == 0 { "wasi:random/random@0.2.0" } else { "wasi:random/insecure@0.2.0" });
+            if preview3 {
+                if i == 0 { "wasi:random/random@0.3.0" } else { "wasi:random/insecure@0.3.0" }
+            } else if i == 0 { "wasi:random/random@0.2.0" } else { "wasi:random/insecure@0.2.0" });
         let get_bytes = wcomp::linker_func(l, group,
             if i == 0 { "get-random-bytes" } else { "get-insecure-random-bytes" },
             size, bytes, if i == 0 { P2_RANDOM_BYTES } else { P2_INSECURE_BYTES });
@@ -29,11 +31,11 @@ fn add_random(l: wcomp::ComponentLinker&, bytes: i64, pair: i64&) -> wcomp::Comp
             unit, wcomp::U64, if i == 0 { P2_RANDOM_WORD } else { P2_INSECURE_WORD });
         if get_word.kind != wcomp::ComponentErrorKind.None { return get_word; }
     }
-    let seed = wcomp::linker_instance(l, 0, "wasi:random/insecure-seed@0.2.0");
+    let seed = wcomp::linker_instance(l, 0, if preview3 { "wasi:random/insecure-seed@0.3.0" } else { "wasi:random/insecure-seed@0.2.0" });
     let start = l.fields.len;
     for _ in 2 { l.fields.push(wcomp::TypeField { ty: wcomp::U64, .. }); }
     pair = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x6f, first: start, end: l.fields.len, .. });
-    return wcomp::linker_func(l, seed, "insecure-seed", unit, pair, P2_INSECURE_SEED);
+    return wcomp::linker_func(l, seed, if preview3 { "get-insecure-seed" } else { "insecure-seed" }, unit, pair, P2_INSECURE_SEED);
 }
 
 fn random_error() -> wcomp::ComponentError {

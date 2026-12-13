@@ -14,22 +14,6 @@ import component.scope;
 import component.resource;
 import component.canonical;
 
-fn runtime_valtype(v: const CompState&, raw: i64) -> i64 {
-    if raw < 0 { return raw+128; }
-    return lookup(v, 3, raw);
-}
-
-fn runtime_fields(l: ComponentLinker&, v: const CompState&, c: const Component&, first: i64, end: i64, tag: u8, result: i64 = 0) -> i64 {
-    let start = l.fields.len;
-    for i in first..end {
-        let f = c.fields[i];
-        var name = wtype::Span {};
-        if tag != 0x40 && tag != 0x43 { name = save_name(l, comp_name(c, f.name)); }
-        l.fields.push(TypeField { name: name, ty: runtime_valtype(v, f.value) });
-    }
-    return intern_type(l, RuntimeType { tag: tag, first: start, end: l.fields.len, result: result, .. });
-}
-
 fn runtime_type(inst: ComponentInstance&, v: const CompState&, c: const Component&, id: i64) -> i64 {
     let it = c.items[id];
     let l = &inst.bindings;
@@ -324,6 +308,13 @@ fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const Compon
     var c = Component {};
     let e = read_component(bytes, c, limits);
     if e.kind != ComponentErrorKind.None { return e; }
+    return instantiate_decoded(eng, s, src, c, inst, limits, H);
+}
+
+fn instantiate_decoded<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, c: const Component&,
+    inst: ComponentInstance&, limits: ComponentLimits) -> ComponentError {
+    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
     let empty: i64[0] = [];
     return link_component(eng, s.store_id, src, c, inst, limits, empty) { kind, target, scope, it =>
         execute_item(eng, s, c, kind, target, scope, it, H)

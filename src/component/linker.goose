@@ -7,6 +7,7 @@ import component.resource;
 import component.semver;
 import component.reader;
 import component.sections;
+import component.scope;
 import component.validation_canon;
 
 // Component primitive types have their wire opcode as ID. Zero denotes
@@ -69,6 +70,9 @@ struct Binding {
 }
 
 struct ComponentHostCall {
+    // A host-backed stream requests input, drains output or closes its peer.
+    channel: i64 = -1,
+    requested: i64 = 0,
     id: u32,
     destructor: PendingDtor = PendingDtor {},
 }
@@ -86,6 +90,27 @@ struct Adapter {
     address: u32,
     target: i64,
     options: CanonOptions,
+}
+
+struct TaskFrame {
+    expected: i64 = 0,
+    returned: bool = false,
+    value: ComponentVal = ComponentVal {},
+    slots: u32[2] = [0; 2],
+}
+
+struct Channel {
+    ty: i64 = 0,
+    reader: u32 = 0,
+    writer: u32 = 0,
+    first: i64 = 0,
+    length: i64 = 0,
+    ready: bool = false,
+    consumed: bool = false,
+    value: ComponentVal = ComponentVal {},
+    host: u32 = 0,
+    host_reads: bool = false,
+    completion: i64 = -1,
 }
 
 // Group zero contains host definitions. Instantiation copies them so that
@@ -115,6 +140,16 @@ struct Transfer {
 }
 
 root struct ComponentInstance {
+    cooperative: bool = false,
+    wake_ns: i64 = -1,
+    parked: bool = false,
+    tasks: TaskFrame[>..] = [],
+    sync_slots: u32[2] = [0; 2],
+    channels: Channel[>..] = [],
+    channel_bytes: u8[>..] = [],
+    next_channel: u64 = 1,
+    live_handles: i64 = 0,
+    buffered_items: i64 = 0,
     transfers: Transfer[>..] = [],
     arguments: ComponentVal[>..] = [],
     children: ComponentVal[>..] = [],
@@ -363,4 +398,26 @@ fn single_flags(l: const ComponentLinker&, ty: i64) -> bool {
     if ty < 128 || ty-128 >= l.types.len { return false; }
     let t = l.types[ty-128];
     return t.tag == 0x6e && t.end-t.first <= 32;
+}
+
+fn channel_type(l: const ComponentLinker&, ty: i64) -> bool {
+    if ty < 128 || ty-128 >= l.types.len { return false; }
+    let tag = l.types[ty-128].tag;
+    return tag == 0x65 || tag == 0x66;
+}
+
+fn runtime_valtype(v: const CompState&, raw: i64) -> i64 {
+    if raw < 0 { return raw+128; }
+    return lookup(v, 3, raw);
+}
+
+fn runtime_fields(l: ComponentLinker&, v: const CompState&, c: const Component&, first: i64, end: i64, tag: u8, result: i64 = 0) -> i64 {
+    let start = l.fields.len;
+    for i in first..end {
+        let f = c.fields[i];
+        var name = wtype::Span {};
+        if tag != 0x40 && tag != 0x43 { name = save_name(l, comp_name(c, f.name)); }
+        l.fields.push(TypeField { name: name, ty: runtime_valtype(v, f.value) });
+    }
+    return intern_type(l, RuntimeType { tag: tag, first: start, end: l.fields.len, result: result, .. });
 }

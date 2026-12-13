@@ -223,7 +223,7 @@ fn main() {
             wwasi::close_files(ctx);
             if err.kind != wcomp::ComponentErrorKind.None {
                 var msg: u8[>..] = [];
-                format(msg, "wtime-run: ", if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
+                format(msg, "wtime-run: ", if linked && ctx.preview3 { "WASI Preview 3 execution failed" } else if linked { "WASI Preview 2 execution failed" } else { "failed to instantiate component" },
                     ": ");
                 if err.kind != wcomp::ComponentErrorKind.Runtime { format(msg,wcomp::component_error_name(err.kind),": "); }
                 msg.append(err.message);

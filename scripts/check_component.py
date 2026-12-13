@@ -101,6 +101,7 @@ def check_call_fixtures(binaries):
     paths = sorted((root / "component").glob("*.wasm"))
     paths.append(root / "conformance/spin.wasm")
     paths.append(root / "wasi/open-return.wasm")
+    paths.extend(sorted((root / "wasi").glob("p3-*.wasm")))
     paths.extend(root / f"wasi/http-{side}.wasm" for side in ("incoming", "outgoing", "server", "keep", "old", "info", "client", "options", "sse", "framing", "hash", "multi", "drain", "cancel", "limits", "metrics", "missing"))
     for path in paths:
         if path.read_bytes().hex() not in binaries:

@@ -553,6 +553,7 @@ root struct Store {
     // Memory addresses stay stable when a shared export crosses scopes.
     scope: i64 = 0,
     quantum: i64 = 0,
+    pause_after_host: bool = false,
     waiters: AtomicWaiter[>..] = [],
     parked_values: wtype::Value[>..] = [],
     link_revision: u64 = 0,
@@ -625,6 +626,9 @@ root struct Store {
     wasi_seed: u64 = 0,
     // These are instance data even when multiple Stores share one linker.
     wasi_insecure_state: u64 = 0,
+    wasi_p3_seeded: bool = false,
+    wasi_p3_seed_pair: u64[2] = [0; 2],
+    wasi_p3_insecure: u64 = 0,
     wasi_has_seed_pair: bool = false,
     wasi_seed_pair: u64[2] = [0; 2],
     wasi_exited: bool = false,

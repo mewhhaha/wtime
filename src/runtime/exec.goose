@@ -1134,6 +1134,14 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 } else {
                     step_err = push_guest_frame(eng, s, callee_addr, arg_start);
                 }
+                // A cooperative host may park a completed call. The result
+                // is already checked and the caller points past the call.
+                if cfi.is_host && s.pause_after_host {
+                    s.pause_after_host = false;
+                    if event.kind == OutcomeKind.Returned && wtype::err_is_ok(step_err) {
+                        return RunOutcome { kind: OutcomeKind.Paused, .. };
+                    }
+                }
                 // A direct straight-line leaf is accounted for in the
                 // caller's block. Dynamic targets always pay entry fuel.
                 if s.budget.has_fuel && (op == 0x10 || op == 0x12) && !cfi.is_host &&

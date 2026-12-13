@@ -108,7 +108,7 @@ fn store_payload(s: wrt::Store&, inst: ComponentInstance&, mem: i64, ptr: u64, v
         let handle, e = pass_handle(inst, current.ty, bits as! u32, true);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, 0, e; }
         bits = handle as u64;
-    } else if !single_flags(l, current.ty) && (current.ty < CHAR || current.ty > BOOL) { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
+    } else if !channel_type(l, current.ty) && !single_flags(l, current.ty) && (current.ty < CHAR || current.ty > BOOL) { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
     for i in abi_layout(l, current.ty).size {
         wrt::mem_write_u8(s, mem as u32, cursor+(i as u64), (bits >> ((i*8) as u64)) as! u8);
     }
