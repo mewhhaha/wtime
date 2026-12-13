@@ -64,6 +64,22 @@ def main():
     parser.add_argument("--guest-execution", action="store_true", help="Compile a wasm32 guest and execute it with Node")
     args = parser.parse_args()
     programs = {
+        "cross-borrow": """interface handles { resource fd; type ref = borrow<fd>; }
+            interface messages { use handles.{ref as file}; variant msg { data(file), stop } }
+            world app { use messages.{msg}; export fetch: async func() -> future<list<msg>>; }""",
+        "borrow-sibling": """interface api { resource r;
+            send: async func(h: borrow<r>, input: stream<u8>) -> future<u32>; }""",
+        "borrow-nested": """interface api { resource file;
+            type handle = borrow<file>;
+            record data { body: option<future<stream<handle>>> } }""",
+        "gates": """@since(version = 1.0.0) interface api {
+            resource r { @unstable(feature = dev) get: func() -> u32; }
+            @deprecated(version = 1.1.0) @since(version = 1.0.0) count: func();
+        }
+        world app { @since(version = 1.0.0) import api; }""",
+        "unfinished-comment": "/* A /* B */",
+        "broken-method": "interface api { resource r { f: func(,); } }",
+        "broken-world": "world app { export run: func(: u32); }",
         "rename-type": """interface colors { enum color { red, blue } }
             world base { use colors.{color}; export paint: func(x: color); }
             world child { include base with { color as tone } export ink: func(x: tone); }""",

@@ -40,32 +40,11 @@ fn wit_generic(ty: const u8[:], name: const u8[:]) -> bool {
 }
 
 fn resolve_type(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:]) -> i64 {
-    if scope >= 0 {
-        let iface = doc.interfaces[scope];
-        for i in iface.types_start..iface.types_start+iface.types_len {
-            if wcomp::wit_str(doc, doc.typedefs[i].name) == ty { return i; }
-        }
-        for i in iface.uses_start..iface.uses_start+iface.uses_len {
-            if wcomp::wit_str(doc, doc.uses[i].local) == ty { return doc.uses[i].definition; }
-        }
-    } else {
-        let w = doc.worlds[-1-scope];
-        for i in w.uses_start..w.uses_start+w.uses_len {
-            let item = doc.world_uses[i];
-            if wcomp::wit_str(doc, item.local) == ty {
-                return item.definition;
-            }
-        }
-    }
-    return -1;
+    return wcomp::wit_resolve_type(doc, scope, ty);
 }
 
 fn definition_scope(doc: const wcomp::WitDoc&, id: i64) -> i64 {
-    for i in doc.interfaces.len {
-        let iface = doc.interfaces[i];
-        if id >= iface.types_start && id < iface.types_start+iface.types_len { return i; }
-    }
-    return -1;
+    return wcomp::wit_definition_scope(doc, id);
 }
 
 // Records are structural WIT types. Share one Rust definition among

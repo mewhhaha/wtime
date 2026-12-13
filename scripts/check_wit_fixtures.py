@@ -39,6 +39,30 @@ def fixtures(tmp, tests):
                 yield name + "/single.wit"
 
 
+def integration_fixtures(tmp, root):
+    for suite in ("component_model", "component_async"):
+        text = (root / f"{suite}.rs").read_text()
+        cases = re.findall(
+            r"^fn (wit_\w+|remediation_reject_transitive_borrow_in_future_and_stream_wit_and_binary)"
+            r"\(\) \{(.*?)(?=^\})", text, re.S | re.M)
+        for name, body in cases:
+            inputs = re.findall(r'r#"(.*?)"#', body, re.S)
+            inputs += [source(x) for x in re.findall(r'parse_wit\(("(?:\\.|[^"\\])*")', body)]
+            if name == "wit_parse_with_external_context_and_component_types":
+                # Supply the external interface through the CLI dependency directory.
+                dep, consumer = inputs
+                bundle = tmp / name
+                (bundle / "deps").mkdir(parents=True)
+                (bundle / "deps/base.wit").write_text(dep)
+                (bundle / "consumer.wit").write_text(consumer)
+                yield name
+            else:
+                for i, contents in enumerate(inputs):
+                    filename = f"{name}-{i}.wit"
+                    (tmp / filename).write_text(contents)
+                    yield filename
+
+
 def run(tmp, tool, path):
     result = subprocess.run([tool, path], cwd=tmp, capture_output=True, timeout=15)
     return result.returncode, result.stdout, result.stderr
@@ -59,6 +83,10 @@ def main():
         paths = list(fixtures(tmp, tests))
         if (len(tests), len(paths)) != (10, 19):
             raise SystemExit(f"Unexpected coverage of {len(tests)} tests and {len(paths)} WIT inputs")
+        extra = list(integration_fixtures(tmp, args.reference / "tools/wtime-component/tests"))
+        if len(extra) != 8:
+            raise SystemExit(f"Unexpected integration coverage of {len(extra)} WIT inputs")
+        paths.extend(extra)
         for path in paths:
             expected = run(tmp, rust, path)
             actual = run(tmp, goose, path)
@@ -70,7 +98,7 @@ def main():
                 if left != right:
                     offset = next((i for i, (x, y) in enumerate(zip(left, right)) if x != y), min(len(left), len(right)))
                     print(label, offset, left[offset:offset+100], right[offset:offset+100])
-    print(f"Matched {passed}/{len(paths)} inputs from {len(tests)} component WIT tests")
+    print(f"Matched {passed}/{len(paths)} inputs from component WIT unit and integration tests")
     if passed != len(paths):
         raise SystemExit(1)
 

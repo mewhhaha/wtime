@@ -124,7 +124,7 @@ fn is_wit_ident(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '%'
 }
 
-fn wit_skip_ws(src: const u8[:], pos: i64&) {
+fn wit_skip_trivia(src: const u8[:], pos: i64&) -> i64 {
     while pos < src.len {
         let b = src[pos];
         if b == ' ' || b == '\t' || b == '\r' || b == '\n' { pos += 1; continue; }
@@ -134,12 +134,47 @@ fn wit_skip_ws(src: const u8[:], pos: i64&) {
             continue;
         }
         if b == '/' && pos + 1 < src.len && src[pos + 1] == '*' {
+            let start = pos;
             pos += 2;
-            while pos + 1 < src.len && !(src[pos] == '*' && src[pos + 1] == '/') { pos += 1; }
-            if pos + 1 < src.len { pos += 2; }
+            var depth: i64 = 1;
+            while pos + 1 < src.len && depth > 0 {
+                if src[pos] == '/' && src[pos+1] == '*' { pos += 2; depth += 1; }
+                else if src[pos] == '*' && src[pos+1] == '/' { pos += 2; depth -= 1; }
+                else { pos += 1; }
+            }
+            if depth > 0 { pos = src.len; return start; }
             continue;
         }
         break;
+    }
+    return -1;
+}
+
+fn wit_skip_ws(src: const u8[:], pos: i64&) {
+    let _ = wit_skip_trivia(src, pos);
+}
+
+// A block comment cannot span files, even in a multi-file package.
+fn wit_check_comments(src: const u8[:], files: const WitSource[:], paths: const u8[:], err: u8[>..]&) {
+    for i in if files.len > 0 { files.len } else { 1 } {
+        let start = if files.len > 0 { files[i].start } else { 0 };
+        let end = if i+1 < files.len { files[i+1].start } else { src.len };
+        let text = src[start..end];
+        var pos: i64 = 0;
+        while pos < text.len {
+            if text[pos] == '/' {
+                let unfinished = wit_skip_trivia(text, pos);
+                if unfinished >= 0 {
+                    if files.len > 0 {
+                        let path = files[i].path;
+                        format(err, "in '", paths[path.start..path.start+path.len], "': ");
+                    }
+                    format(err, "unterminated block comment at offset ", unfinished);
+                    return;
+                }
+            }
+            pos += 1;
+        }
     }
 }
 
@@ -184,7 +219,59 @@ fn wit_expect_char(src: const u8[:], pos: i64&, ch: u8) -> bool {
     return false;
 }
 
-fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan, asynchronous: bool = false, receiver: WitSpan = WitSpan {}) -> bool {
+// Gates precede declarations. Only skip them at item boundaries, since
+// qualified package paths also use '@' to introduce a version.
+fn wit_skip_gates(src: const u8[:], pos: i64&, err: u8[>..]&) -> bool {
+    wit_skip_ws(src, pos);
+    while pos < src.len && src[pos] == '@' {
+        pos += 1;
+        if wit_read_ident(src, pos).len == 0 { err.append("expected gate name"); return false; }
+        if wit_expect_char(src, pos, '(') {
+            var depth: i64 = 1;
+            while depth > 0 {
+                wit_skip_ws(src, pos);
+                if pos == src.len { err.append("unterminated gate annotation"); return false; }
+                if src[pos] == '(' { depth += 1; }
+                else if src[pos] == ')' { depth -= 1; }
+                pos += 1;
+            }
+        }
+        wit_skip_ws(src, pos);
+    }
+    return true;
+}
+
+struct WitContext {
+    file: const u8[:],
+    base: i64,
+    name: WitSpan,
+    world: bool,
+}
+
+fn wit_punctuation(src: const u8[:], pos: i64) -> const u8[:] {
+    if pos >= src.len { return "Eof"; }
+    if pos+1 < src.len && src[pos..pos+2] == "->" { return "Arrow"; }
+    let b = src[pos];
+    if b == ',' { return "Comma"; }
+    if b == ':' { return "Colon"; }
+    if b == ';' { return "Semicolon"; }
+    if b == '(' { return "LParen"; }
+    if b == ')' { return "RParen"; }
+    if b == '{' { return "LBrace"; }
+    if b == '}' { return "RBrace"; }
+    if b == '<' { return "LAngle"; }
+    if b == '>' { return "RAngle"; }
+    if b == '=' { return "Equals"; }
+    if b == '@' { return "At"; }
+    if b == '.' { return "Dot"; }
+    if b == '/' { return "Slash"; }
+    if b == '*' { return "Star"; }
+    if b == '+' { return "Plus"; }
+    return "";
+}
+
+fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, ctx: WitContext, err: u8[>..]&,
+    name: WitSpan, asynchronous: bool = false, receiver: WitSpan = WitSpan {}) -> bool {
     if !wit_expect_char(src, pos, '(') { return false; }
     let pstart = doc.params.len;
     if receiver.len > 0 {
@@ -194,10 +281,15 @@ fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan, 
     }
     while true {
         wit_skip_ws(src, pos);
-        if pos >= src.len { return false; }
-        if src[pos] == ')' { pos += 1; break; }
+        if pos < src.len && src[pos] == ')' { pos += 1; break; }
+        let found = wit_punctuation(src, pos);
+        if found.len != 0 {
+            format(err, "in '", ctx.file, "' (", if ctx.world { "world" } else { "interface" }, " '", wit_str(doc, ctx.name),
+                   "'): expected identifier, found ", found, " at offset ", pos-ctx.base);
+            return false;
+        }
         let pname = wit_read_ident(src, pos);
-        if !wit_expect_char(src, pos, ':') { return false; }
+        if pname.len == 0 || !wit_expect_char(src, pos, ':') { return false; }
         let pty = wit_read_type_expr(src, pos);
         doc.params.push(WitParam { name: pname, ty: pty });
         wit_skip_ws(src, pos);
@@ -242,13 +334,15 @@ fn wit_use(src: const u8[:], pos: i64&, uses: WitUse[>..]&) -> bool {
     return wit_expect_char(src, pos, ';');
 }
 
-fn wit_resource(doc: WitDoc&, src: const u8[:], pos: i64&) -> bool {
+fn wit_resource(doc: WitDoc&, src: const u8[:], pos: i64&, ctx: WitContext, err: u8[>..]&) -> bool {
     let name = wit_read_ident(src, pos);
     if name.len == 0 { return false; }
     doc.typedefs.push(WitTypeDef { kind: WitItemKind.Resource, name: name, .. });
     if wit_expect_char(src, pos, ';') { return true; }
     if !wit_expect_char(src, pos, '{') { return false; }
-    while !wit_expect_char(src, pos, '}') {
+    while true {
+        if !wit_skip_gates(src, pos, err) { return false; }
+        if wit_expect_char(src, pos, '}') { break; }
         let m = wit_read_ident(src, pos);
         if m.len == 0 { return false; }
         let method = src[m.start..m.start+m.len];
@@ -270,7 +364,7 @@ fn wit_resource(doc: WitDoc&, src: const u8[:], pos: i64&) -> bool {
         if !ctor { doc.src.push('.'); doc.src.append(method); }
         let canonical = WitSpan { start: start, len: doc.src.len-start };
         let receiver = if is_static || ctor { WitSpan {} } else { name };
-        if !wit_parse_func_sig(doc, src, pos, canonical, asynchronous, receiver) { return false; }
+        if !wit_parse_func_sig(doc, src, pos, ctx, err, canonical, asynchronous, receiver) { return false; }
         if ctor {
             doc.funcs[doc.funcs.len-1].has_result = true;
             doc.funcs[doc.funcs.len-1].result_ty = name;
@@ -279,13 +373,13 @@ fn wit_resource(doc: WitDoc&, src: const u8[:], pos: i64&) -> bool {
     return true;
 }
 
-fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, path: WitSpan, inline_item: bool, err: u8[>..]&) -> bool {
+fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, path: WitSpan, inline_item: bool, ctx: WitContext, err: u8[>..]&) -> bool {
     if !wit_expect_char(src, pos, '{') { err.append("expected '{' after interface name"); return false; }
     let ustart = doc.uses.len;
     let fstart = doc.funcs.len;
     let tstart = doc.typedefs.len;
     while true {
-        wit_skip_ws(src, pos);
+        if !wit_skip_gates(src, pos, err) { return false; }
         if pos >= src.len { err.append("unclosed interface"); return false; }
         if src[pos] == '}' { pos += 1; break; }
         let item_kw = wit_read_ident(src, pos);
@@ -330,7 +424,7 @@ fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, path
         } else if ik == "use" {
             if !wit_use(src, pos, doc.uses) { err.append("invalid interface use"); return false; }
         } else if ik == "resource" {
-            if !wit_resource(doc, src, pos) { err.append("invalid resource declaration"); return false; }
+            if !wit_resource(doc, src, pos, ctx, err) { if err.len == 0 { err.append("invalid resource declaration"); } return false; }
         } else {
             // func declaration: `name: func(...) -> ...;`
             if !wit_expect_char(src, pos, ':') { err.append("expected ':' in interface item"); return false; }
@@ -339,7 +433,10 @@ fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, path
             if asynchronous { fk = wit_read_ident(src, pos); }
             let fks = src[fk.start..fk.start + fk.len];
             if fks == "func" {
-                if !wit_parse_func_sig(doc, src, pos, item_kw, asynchronous) { err.append("invalid func signature"); return false; }
+                if !wit_parse_func_sig(doc, src, pos, ctx, err, item_kw, asynchronous) {
+                    if err.len == 0 { err.append("invalid func signature"); }
+                    return false;
+                }
             } else {
                 while pos < src.len && src[pos] != ';' { pos += 1; }
                 let _ = wit_expect_char(src, pos, ';');
@@ -586,11 +683,13 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
     var file: i64 = 0;
     var path = WitSpan { start: 0, len: paths.len };
     var err: u8[>..] = [];
+    wit_check_comments(src, files, paths, err);
+    if err.len > 0 { return false, err; }
     doc.src.append(src);
     var pos: i64 = 0;
 
     while true {
-        wit_skip_ws(src, pos);
+        if !wit_skip_gates(src, pos, err) { return false, err; }
         if pos >= src.len { break; }
         while file < files.len && files[file].start <= pos {
             path = files[file].path;
@@ -598,6 +697,7 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
             doc.has_package = doc.package_name.len != 0;
             file += 1;
         }
+        let base = if file > 0 { files[file-1].start } else { 0 };
         let kw = wit_read_ident(src, pos);
         let kws = src[kw.start..kw.start + kw.len];
         if kws == "package" {
@@ -606,7 +706,6 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
             let name = wit_str(doc, doc.package_name);
             let at = split_at(name, '@');
             if at < name.len && parse_semver(name[at+1..]).major.len == 0 {
-                let base = if file > 0 { files[file-1].start } else { 0 };
                 if file > 0 { format(err, "in '", paths[path.start..path.start+path.len], "': "); }
                 if at+1 == name.len { err.append("expected semver version after '@'"); }
                 else { format(err, "invalid semver version '", name[at+1..], "' after '@'"); }
@@ -626,9 +725,11 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
         } else if kws == "interface" {
             let iname = wit_read_ident(src, pos);
             if !wit_declare(doc, declarations, paths, path, iname, false, err) { return false, err; }
-            if !wit_interface(doc, src, pos, iname, path, false, err) { return false, err; }
+            let ctx = WitContext { file: paths[path.start..path.start+path.len], base: base, name: iname, world: false };
+            if !wit_interface(doc, src, pos, iname, path, false, ctx, err) { return false, err; }
         } else if kws == "world" {
             let wname = wit_read_ident(src, pos);
+            let ctx = WitContext { file: paths[path.start..path.start+path.len], base: base, name: wname, world: true };
             if !wit_declare(doc, declarations, paths, path, wname, true, err) { return false, err; }
             if !wit_expect_char(src, pos, '{') { err.append("expected '{' after world name"); return false, err; }
             let ustart = doc.world_uses.len;
@@ -637,7 +738,7 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
             var imp_cnt: i64 = 0;
             var exp_items: WitWorldItem[>..] = [];
             while true {
-                wit_skip_ws(src, pos);
+                if !wit_skip_gates(src, pos, err) { return false, err; }
                 if pos >= src.len { err.append("unclosed world"); return false, err; }
                 if src[pos] == '}' { pos += 1; break; }
                 let ik = wit_read_ident(src, pos);
@@ -679,13 +780,13 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
                         if asynchronous { kind = wit_read_ident(src, pos); }
                         if src[kind.start..kind.start + kind.len] == "func" {
                             item.func = doc.funcs.len;
-                            if !wit_parse_func_sig(doc, src, pos, name, asynchronous) {
-                                err.append("invalid world function signature");
+                            if !wit_parse_func_sig(doc, src, pos, ctx, err, name, asynchronous) {
+                                if err.len == 0 { err.append("invalid world function signature"); }
                                 return false, err;
                             }
                         } else if src[kind.start..kind.start + kind.len] == "interface" {
                             item.iface = doc.interfaces.len;
-                            if !wit_interface(doc, src, pos, name, path, true, err) { return false, err; }
+                            if !wit_interface(doc, src, pos, name, path, true, ctx, err) { return false, err; }
                             let _ = wit_expect_char(src, pos, ';');
                         } else {
                             // Preserve qualified paths for the interface resolver.
@@ -760,6 +861,7 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
         }
     }
     wit_expand_includes(doc, paths, err);
+    if err.len == 0 { wit_check_payloads(doc, paths, files, err); }
     if err.len > 0 { return false, err; }
     return true, err;
 }
@@ -970,5 +1072,131 @@ fn wit_expand_includes(doc: WitDoc&, paths: const u8[:], err: u8[>..]&) {
             wit_unresolved(doc, doc.includes[edge].target, doc.worlds[pending].package_name, "world include", err);
             return;
         }
+    }
+}
+
+fn wit_resolve_type(doc: const WitDoc&, scope: i64, ty: const u8[:]) -> i64 {
+    if scope >= 0 {
+        let iface = doc.interfaces[scope];
+        for i in iface.types_start..iface.types_start+iface.types_len {
+            if wit_str(doc, doc.typedefs[i].name) == ty { return i; }
+        }
+        for i in iface.uses_start..iface.uses_start+iface.uses_len {
+            if wit_str(doc, doc.uses[i].local) == ty { return doc.uses[i].definition; }
+        }
+    } else {
+        let w = doc.worlds[-1-scope];
+        for i in w.uses_start..w.uses_start+w.uses_len {
+            let item = doc.world_uses[i];
+            if wit_str(doc, item.local) == ty {
+                return item.definition;
+            }
+        }
+    }
+    return -1;
+}
+
+fn wit_definition_scope(doc: const WitDoc&, id: i64) -> i64 {
+    for i in doc.interfaces.len {
+        let iface = doc.interfaces[i];
+        if id >= iface.types_start && id < iface.types_start+iface.types_len { return i; }
+    }
+    return -1;
+}
+
+// Follow type references in the defining interface, including aliases and
+// imported records. Visit each declaration at most once per payload.
+struct WitTypeUse {
+    scope: i64,
+    expr: WitSpan,
+}
+
+fn wit_contains_borrow(doc: const WitDoc&, scope: i64, payload: WitSpan) -> bool {
+    var work: WitTypeUse[>..] = [];
+    var visited: bool[>..] = [];
+    visited.resize(doc.typedefs.len, false);
+    work.push(WitTypeUse { scope: scope, expr: payload });
+    var cursor: i64 = 0;
+    while cursor < work.len {
+        let item = work[cursor];
+        cursor += 1;
+        let src = wit_str(doc, item.expr);
+        var pos: i64 = 0;
+        while pos < src.len {
+            let name = wit_read_ident(src, pos);
+            if name.len == 0 { pos += 1; continue; }
+            let token = src[name.start..name.start+name.len];
+            if wit_expect_char(src, pos, '<') {
+                if token == "borrow" { return true; }
+                continue;
+            }
+            let id = wit_resolve_type(doc, item.scope, token);
+            if id < 0 || visited[id] { continue; }
+            visited[id] = true;
+            let def = doc.typedefs[id];
+            let owner = wit_definition_scope(doc, id);
+            for j in def.fields_start..def.fields_start+def.fields_len {
+                work.push(WitTypeUse { scope: owner, expr: doc.params[j].ty });
+            }
+        }
+    }
+    return false;
+}
+
+// Validate inner payloads first, at the byte offset of the type constructor.
+fn wit_check_expr(doc: const WitDoc&, scope: i64, expr: WitSpan, paths: const u8[:],
+    files: const WitSource[:], err: u8[>..]&) {
+    if expr.len == 0 || err.len > 0 { return; }
+    let src = wit_str(doc, expr);
+    var pos: i64 = 0;
+    var depth: i64 = 0;
+    var payloads: WitSpan[>..] = [];
+    var levels: i64[>..] = [];
+    while pos < src.len {
+        wit_skip_ws(src, pos);
+        if pos >= src.len { break; }
+        if src[pos] == '>' {
+            if levels.len > 0 && levels[levels.len-1] == depth {
+                let name = payloads[payloads.len-1];
+                var start = name.start+name.len;
+                let _ = wit_expect_char(src, start, '<');
+                let inner = WitSpan { start: expr.start+start, len: pos-start };
+                if wit_contains_borrow(doc, scope, inner) {
+                    if scope >= 0 { wit_interface_error(doc, paths, doc.interfaces[scope], err); }
+                    else { wit_world_error(doc, paths, doc.worlds[-1-scope], err); }
+                    var base: i64 = 0;
+                    for file in files { if file.start <= expr.start { base = file.start; } }
+                    format(err, src[name.start..name.start+name.len], " payload type cannot transitively contain a borrow handle at offset ", expr.start+name.start-base);
+                    return;
+                }
+                levels.resize(levels.len-1, 0);
+                payloads.resize(payloads.len-1, WitSpan {});
+            }
+            depth -= 1;
+            pos += 1;
+            continue;
+        }
+        let name = wit_read_ident(src, pos);
+        if name.len == 0 { pos += 1; continue; }
+        if !wit_expect_char(src, pos, '<') { continue; }
+        depth += 1;
+        let token = src[name.start..name.start+name.len];
+        if token == "future" || token == "stream" { levels.push(depth); payloads.push(name); }
+    }
+}
+
+fn wit_check_payloads(doc: const WitDoc&, paths: const u8[:], files: const WitSource[:], err: u8[>..]&) {
+    for id in doc.typedefs.len {
+        let def = doc.typedefs[id];
+        let scope = wit_definition_scope(doc, id);
+        for j in def.fields_start..def.fields_start+def.fields_len {
+            wit_check_expr(doc, scope, doc.params[j].ty, paths, files, err);
+        }
+    }
+    for f in doc.funcs {
+        for j in f.params_start..f.params_start+f.params_len {
+            wit_check_expr(doc, f.scope, doc.params[j].ty, paths, files, err);
+        }
+        if f.has_result { wit_check_expr(doc, f.scope, f.result_ty, paths, files, err); }
     }
 }
