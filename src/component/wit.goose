@@ -240,10 +240,12 @@ fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
                 } else {
                     // func declaration: `name: func(...) -> ...;`
                     if !wit_expect_char(src, pos, ':') { err.append("expected ':' in interface item"); return false, err; }
-                    let fk = wit_read_ident(src, pos);
+                    var fk = wit_read_ident(src, pos);
+                    let asynchronous = src[fk.start..fk.start + fk.len] == "async";
+                    if asynchronous { fk = wit_read_ident(src, pos); }
                     let fks = src[fk.start..fk.start + fk.len];
                     if fks == "func" {
-                        if !wit_parse_func_sig(doc, src, pos, item_kw) { err.append("invalid func signature"); return false, err; }
+                        if !wit_parse_func_sig(doc, src, pos, item_kw, asynchronous) { err.append("invalid func signature"); return false, err; }
                     } else {
                         while pos < src.len && src[pos] != ';' { pos += 1; }
                         let _ = wit_expect_char(src, pos, ';');

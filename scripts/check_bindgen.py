@@ -28,6 +28,15 @@ def main():
             import log: func(msg: string);
         }""",
         "async-in": "world demo { import get: async func() -> string; }",
+        "interface": """package test:demo@0.1.0;
+            interface math { square: func(n: s64) -> s64; }
+            world calc { export math; }""",
+        "async-interface": """package demo:async@0.1.0;
+            interface net { get: async func(path: string) -> string; }
+            world app { import net; }""",
+        "async-export": """package demo:async@0.1.0;
+            interface svc { serve: async func(x: u32) -> u32; }
+            world app { export svc; }""",
         "collisions": """world demo {
             export instance: func();
             export request: async func(input: u8);
@@ -47,6 +56,8 @@ def main():
              ["demo.wit", "--module-prefix", "demo::api"], ["scalar.wit", "--async-exports"],
              ["multi.wit", "--world", "beta"], ["async.wit", "--guest"],
              ["async-in.wit", "--guest"], ["imports.wit", "--async-imports"],
+             ["interface.wit", "--async-exports", "--async-imports"],
+             ["async-interface.wit", "--guest"], ["async-export.wit", "--guest"],
              ["scalar.wit", "--module-prefix", "  "],
              *[[name + ".wit"] for name in programs]]
     passed = 0

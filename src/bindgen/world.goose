@@ -49,9 +49,9 @@ fn signature(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc) {
 fn typed(f: wcomp::WitFunc) -> bool { !f.asynchronous && f.params_len <= 4 }
 
 fn emit_method(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, prefix: const u8[:],
-    method: const u8[:], field: const u8[:], asynchronous: bool) {
+    method: const u8[:], field: const u8[:], asynchronous: bool, iface: const u8[:] = "") {
     let name = wcomp::wit_str(doc, f.name);
-    let call = if asynchronous { "call_async" } else { "call" };
+    let call = if iface.len > 0 { "call_interface" } else { "call" };
     let wait = if asynchronous { ".await" } else { "" };
     format(out, "    /// Invokes exported WIT function \x60", name, "\x60 ");
     if asynchronous { out.append("asynchronously on a managed guest fiber.\n    pub async fn "); }
@@ -73,8 +73,8 @@ fn emit_method(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, pref
     rust_type(out, result_ty);
     out.append("> {\n");
     if typed(f) {
-        format(out, "        if let ::core::option::Option::Some(ref __wtime_tf) = self.fn_", field, " {\n");
-        format(out, "            return __wtime_tf.", call, "(store, ");
+        format(out, "        if let ::core::option::Option::Some(ref __wtime_tf) = self.", if iface.len > 0 { "funcs." } else { "" }, "fn_", field, " {\n");
+        format(out, "            return __wtime_tf.", if asynchronous { "call_async" } else { "call" }, "(store, ");
         if f.params_len != 1 { out.push('('); }
         for i in f.params_len {
             if i > 0 { out.append(", "); }
@@ -95,7 +95,11 @@ fn emit_method(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, pref
         }
         out.append("        ];\n");
     }
-    format(out, "        let __wtime_raw_ret = self.instance.", call, "(store, \"", name, "\", &__wtime_args)", wait, "?;\n");
+    format(out, "        let __wtime_raw_ret = self.instance.", call);
+    if asynchronous { out.append("_async"); }
+    out.append("(store, ");
+    if iface.len > 0 { format(out, "\"", iface, "\", "); }
+    format(out, "\"", name, "\", &__wtime_args)", wait, "?;\n");
     if f.has_result {
         format(out, "        let __wtime_raw_val = __wtime_raw_ret.ok_or_else(|| ", prefix, "::component_err(", prefix,
             "::ComponentError::canon(\"missing return value from '", name, "'\")))?;\n");
@@ -130,6 +134,19 @@ fn emit_world(out: u8[>..]&, doc: const wcomp::WitDoc&, w: wcomp::WitWorld, opts
         if has_async { emit_trait(out, doc, imports, prefix, true); }
         out.append("}\n\n");
     }
+    var interface_fields: u8[>..] = [];
+    var interface_init: u8[>..] = [];
+    var interface_args: u8[>..] = [];
+    var accessors: u8[>..] = [];
+    for i in w.exports_start..w.exports_start + w.exports_len {
+        let item = doc.world_items[i];
+        if item.func >= 0 { continue; }
+        for iface in doc.interfaces {
+            if iface.types_len > 0 || wcomp::wit_str(doc, item.name) != wcomp::wit_str(doc, iface.name) { continue; }
+            emit_export_interface(doc, iface, opts, world, out, interface_fields, interface_init, interface_args, accessors, err);
+            if err.len > 0 { return; }
+        }
+    }
     var methods = Names {};
     unique(methods, "instantiate");
     unique(methods, "instance");
@@ -146,6 +163,7 @@ fn emit_world(out: u8[>..]&, doc: const wcomp::WitDoc&, w: wcomp::WitWorld, opts
             out.append(">>,\n");
         }
     }
+    out.append(interface_fields);
     format(out, "}\n\n#[allow(dead_code, unused_variables, clippy::all)]\nimpl<T: ::core::marker::Send + 'static> ", world, "<T> {\n");
     out.append("    /// Instantiates \x60component\x60 using \x60linker\x60 and pre-binds all eligible zero-allocation \x60TypedComponentFunc\x60 handles.\n    pub fn instantiate(\n");
     format(out, "        store: &mut ", prefix, "::Store<T>,\n        component: &", prefix, "::NativeComponent,\n");
@@ -158,22 +176,16 @@ fn emit_world(out: u8[>..]&, doc: const wcomp::WitDoc&, w: wcomp::WitWorld, opts
         signature(out, doc, f);
         format(out, ">(&*store, \"", wcomp::wit_str(doc, f.name), "\").ok();\n");
     }
+    out.append(interface_init);
     out.append("        ::core::result::Result::Ok(Self {\n            instance,\n");
     for i in functions.len {
         if typed(doc.funcs[functions[i]]) { format(out, "            fn_", plain(at_name(methods, i + 2)), ",\n"); }
     }
+    out.append(interface_args);
     out.append("        })\n    }\n\n");
     format(out, "    /// Returns the underlying [\x60", prefix, "::NativeComponentInstance\x60].\n    pub fn instance(&self) -> &", prefix, "::NativeComponentInstance<T> {\n        &self.instance\n    }\n\n");
-    for i in functions.len {
-        let f = doc.funcs[functions[i]];
-        emit_method(out, doc, f, prefix, at_name(methods, i + 2), plain(at_name(methods, i + 2)), false);
-        if f.asynchronous || opts.async_exports {
-            var base: u8[>..] = [];
-            format(base, plain(at_name(methods, i + 2)), "_async");
-            let idx = unique(methods, base);
-            emit_method(out, doc, f, prefix, at_name(methods, idx), plain(at_name(methods, i + 2)), true);
-        }
-    }
+    out.append(accessors);
+    emit_methods(out, doc, functions, opts, methods, 2, "");
     out.append("}\n\n");
 }
 
@@ -212,6 +224,20 @@ fn generate_host(doc: const wcomp::WitDoc&, opts: Options, out: u8[>..]&, err: u
             if opts.selected && opts.world != name { continue; }
             for i in w.imports_start..w.exports_start + w.exports_len {
                 let item = doc.world_items[i];
+                if item.func < 0 {
+                    for iface in doc.interfaces {
+                        if wcomp::wit_str(doc, item.name) != wcomp::wit_str(doc, iface.name) { continue; }
+                        for fi in iface.funcs_start..iface.funcs_start + iface.funcs_len {
+                            let f = doc.funcs[fi];
+                            if f.asynchronous {
+                                err.append("unsupported WIT feature: guest bindings do not yet support Component Model async function \x60");
+                                interface_id(doc, iface, err);
+                                format(err, "#", wcomp::wit_str(doc, f.name), "\x60 (\x60async func\x60)");
+                                return;
+                            }
+                        }
+                    }
+                }
                 if item.func >= 0 && doc.funcs[item.func].asynchronous {
                     format(err, "unsupported WIT feature: guest bindings do not yet support Component Model async function \x60",
                         if i < w.exports_start { "$root" } else { name }, "#", wcomp::wit_str(doc, item.name), "\x60 (\x60async func\x60)");
@@ -225,7 +251,11 @@ fn generate_host(doc: const wcomp::WitDoc&, opts: Options, out: u8[>..]&, err: u
     out.append("// @generated by wtime-bindgen v0.15.0\n");
     if doc.has_package { format(out, "// WIT package: ", wcomp::wit_str(doc, doc.package_name), "\n"); }
     out.append("// Do not edit by hand.\n\n");
-    if doc.interfaces.len > 0 { generate_rust_bindings(doc, out); }
+    for iface in doc.interfaces {
+        if iface.types_len > 0 { emit_rust_types(doc, iface, out); }
+        else { emit_interface(doc, iface, opts, out, err); }
+        if err.len > 0 { return; }
+    }
     for idx in order {
         let w = doc.worlds[idx];
         if opts.selected && opts.world != wcomp::wit_str(doc, w.name) { continue; }
@@ -316,7 +346,7 @@ fn emit_callback(out: u8[>..]&, doc: const wcomp::WitDoc&, f: wcomp::WitFunc, me
     out.append("\n                },\n            )?;\n        }\n");
 }
 
-fn emit_trait(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:], prefix: const u8[:], asynchronous: bool) {
+fn emit_trait(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:], prefix: const u8[:], asynchronous: bool, iface: const u8[:] = "") {
     let trait_name = if asynchronous { "AsyncHost" } else { "Host" };
     if asynchronous {
         out.append("    /// Asynchronous host implementation trait for imported functions.\n    pub trait AsyncHost: ::core::marker::Send {\n");
@@ -352,7 +382,9 @@ fn emit_trait(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:],
     if asynchronous { out.append("_async"); }
     format(out, "<T, F>(\n        linker: &mut ", prefix, "::NativeComponentLinker<T>,\n        get_host: F,\n    ) -> ", prefix, "::Result<()>\n");
     format(out, "    where\n        T: ::core::marker::Send + 'static,\n        F: for<'h> Fn(&'h mut T) -> &'h mut (dyn ", trait_name,
-        " + 'h) + ::core::marker::Send + ::core::marker::Sync + ::core::clone::Clone + 'static,\n    {\n        let __wtime_target = linker;\n");
+        " + 'h) + ::core::marker::Send + ::core::marker::Sync + ::core::clone::Clone + 'static,\n    {\n        let __wtime_target = linker");
+    if iface.len > 0 { format(out, ".instance(\"", iface, "\")"); }
+    out.append(";\n");
     for i in functions.len {
         emit_callback(out, doc, doc.funcs[functions[i]], at_name(methods, i), prefix, asynchronous);
     }
@@ -363,17 +395,114 @@ fn collect_functions(doc: const wcomp::WitDoc&, start: i64, count: i64, function
     for i in start..start + count {
         let id = doc.world_items[i].func;
         if id < 0 { continue; }
-        let f = doc.funcs[id];
-        for k in f.params_start..f.params_start + f.params_len {
-            if !primitive(wcomp::wit_str(doc, doc.params[k].ty)) { err.append("unsupported WIT feature: non-scalar function parameter"); return; }
-        }
-        if f.has_result && !primitive(wcomp::wit_str(doc, f.result_ty)) { err.append("unsupported WIT feature: non-scalar function result"); return; }
-        var j = functions.len;
-        functions.push(id);
-        while j > 0 && earlier(wcomp::wit_str(doc, f.name), wcomp::wit_str(doc, doc.funcs[functions[j-1]].name)) {
-            functions[j] = functions[j-1];
-            j -= 1;
-        }
-        functions[j] = id;
+        add_function(doc, id, functions, err);
+        if err.len > 0 { return; }
     }
+}
+
+fn add_function(doc: const wcomp::WitDoc&, id: i64, functions: i64[>..]&, err: u8[>..]&) {
+    let f = doc.funcs[id];
+    for k in f.params_start..f.params_start + f.params_len {
+        if !primitive(wcomp::wit_str(doc, doc.params[k].ty)) { err.append("unsupported WIT feature: non-scalar function parameter"); return; }
+    }
+    if f.has_result && !primitive(wcomp::wit_str(doc, f.result_ty)) { err.append("unsupported WIT feature: non-scalar function result"); return; }
+    var j = functions.len;
+    functions.push(id);
+    while j > 0 && earlier(wcomp::wit_str(doc, f.name), wcomp::wit_str(doc, doc.funcs[functions[j-1]].name)) {
+        functions[j] = functions[j-1];
+        j -= 1;
+    }
+    functions[j] = id;
+}
+
+fn emit_methods(out: u8[>..]&, doc: const wcomp::WitDoc&, functions: const i64[:], opts: Options, methods: Names&, start: i64, iface: const u8[:]) {
+    let prefix = opts.prefix;
+    for i in functions.len {
+        let f = doc.funcs[functions[i]];
+        emit_method(out, doc, f, prefix, at_name(methods, i + start), plain(at_name(methods, i + start)), false, iface);
+        if f.asynchronous || opts.async_exports {
+            var base: u8[>..] = [];
+            format(base, plain(at_name(methods, i + start)), "_async");
+            let idx = unique(methods, base);
+            emit_method(out, doc, f, prefix, at_name(methods, idx), plain(at_name(methods, i + start)), true, iface);
+        }
+    }
+}
+
+fn interface_id(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, out: u8[>..]&) {
+    let pkg = wcomp::wit_str(doc, doc.package_name);
+    var at = pkg.len;
+    for i in pkg.len { if pkg[i] == '@' { at = i; break; } }
+    if at > 0 { out.append(pkg[..at]); out.push('/'); }
+    out.append(wcomp::wit_str(doc, iface.name));
+    out.append(pkg[at..]);
+}
+
+fn interface_functions(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, ids: i64[>..]&, err: u8[>..]&) {
+    for id in iface.funcs_start..iface.funcs_start + iface.funcs_len {
+        add_function(doc, id, ids, err);
+        if err.len != 0 { return; }
+    }
+}
+
+fn emit_interface(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, opts: Options, out: u8[>..]&, err: u8[>..]&) {
+    var link: u8[>..] = [];
+    interface_id(doc, iface, link);
+    var ids: i64[>..] = [];
+    interface_functions(doc, iface, ids, err);
+    if err.len > 0 { return; }
+    format(out, "/// Generated bindings for WIT interface \x60", link, "\x60.\n#[allow(dead_code, unused_imports, unused_variables, clippy::all)]\npub mod ");
+    module_ident(out, link);
+    format(out, " {\n    /// Canonical WIT interface identifier used during component linking.\n    pub const INTERFACE_NAME: &str = \"", link, "\";\n\n");
+    if ids.len > 0 {
+        emit_trait(out, doc, ids, opts.prefix, false, link);
+        var need_async = opts.async_imports;
+        for id in ids { if doc.funcs[id].asynchronous { need_async = true; } }
+        if need_async { emit_trait(out, doc, ids, opts.prefix, true, link); }
+    }
+    out.append("}\n\n");
+}
+
+fn emit_export_interface(doc: const wcomp::WitDoc&, iface: wcomp::WitInterface, opts: Options, world: const u8[:],
+    out: u8[>..]&, fields: u8[>..]&, init: u8[>..]&, args_out: u8[>..]&, access: u8[>..]&, err: u8[>..]&) {
+    var ids: i64[>..] = [];
+    interface_functions(doc, iface, ids, err);
+    if err.len > 0 { return; }
+    var link: u8[>..] = [];
+    var local: u8[>..] = [];
+    var ty: u8[>..] = [];
+    var field: u8[>..] = [];
+    interface_id(doc, iface, link);
+    module_ident(local, link);
+    format(field, "exports_", plain(local));
+    ty.append(world);
+    rust_ident(ty, plain(local), IdentCase.Camel);
+    ty.append("Exports");
+    format(fields, "    ", field, ": ", ty, ",\n");
+    format(args_out, "            ", field, ",\n");
+    format(init, "        let ", field, " = ", ty, " {\n");
+    format(out, "/// Pre-bound typed handles for exported interface \x60", link, "\x60 on \x60", world, "\x60.\n#[allow(dead_code, clippy::all)]\npub struct ", ty, " {\n");
+    var methods = Names {};
+    for id in ids {
+        let f = doc.funcs[id];
+        var base: u8[>..] = [];
+        method_ident(base, wcomp::wit_str(doc, f.name));
+        let idx = unique(methods, base);
+        if !typed(f) { continue; }
+        let method = plain(at_name(methods, idx));
+        format(out, "    fn_", method, ": ::core::option::Option<", opts.prefix, "::TypedComponentFunc<");
+        signature(out, doc, f);
+        out.append(">>,\n");
+        format(init, "            fn_", method, ": instance.get_interface_typed_func::<");
+        signature(init, doc, f);
+        format(init, ">(&*store, \"", link, "\", \"", wcomp::wit_str(doc, f.name), "\").ok(),\n");
+    }
+    init.append("        };\n");
+    format(out, "}\n\n/// Borrowed accessor for exported interface \x60", link, "\x60 on \x60", world, "\x60.\n#[allow(dead_code, clippy::all)]\npub struct ", ty, "Ref<'a, T> {\n");
+    format(out, "    instance: &'a ", opts.prefix, "::NativeComponentInstance<T>,\n    funcs: &'a ", ty, ",\n}\n\n");
+    format(out, "#[allow(dead_code, unused_variables, clippy::all)]\nimpl<'a, T: ::core::marker::Send + 'static> ", ty, "Ref<'a, T> {\n");
+    emit_methods(out, doc, ids, opts, methods, 0, link);
+    out.append("}\n\n");
+    format(access, "    /// Returns a typed accessor for the exported interface \x60", link, "\x60.\n    pub fn ", local, "(&self) -> ", ty, "Ref<'_, T> {\n");
+    format(access, "        ", ty, "Ref {\n            instance: &self.instance,\n            funcs: &self.", field, ",\n        }\n    }\n\n");
 }

@@ -200,7 +200,7 @@ The Linux x64 build uses `--init-export _start` for the Goose C API library. Thi
 
 ## Binding generator
 
-The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. For world-level functions with primitive parameters and results, the Rust output includes sync and async host callbacks, linker registration, typed handles for eligible exports, and dynamic calls. The generated Rust code targets the Rust component host API. The generator runs entirely in Goose.
+The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. For world-level functions and named interfaces with primitive parameters and results, the Rust output includes sync and async host callbacks, linker registration, typed handles for eligible exports, and dynamic calls. The generated Rust code targets the Rust component host API. The generator runs entirely in Goose.
 
 Build the Rust oracle and, optionally, the reference component host library in a checkout at `2fe6f48`. Run the following from the Goose tree.
 
@@ -211,9 +211,11 @@ python3 -B scripts/check_bindgen.py --oracle "$RUST/tools/wtime-bindgen/target/d
   --component-host "$RUST/tools/wtime-component-host/target/debug/libwtime_component_host.rlib"
 ```
 
-The [comparison](../scripts/check_bindgen.py) initially matched 0/27 invocations. All 33 now match stdout, stderr, output files and exit status, including reserved identifiers, collisions and async imports. The optional library argument also checks generated Rust with the 2024 edition and warnings denied. The [identifier tests](../src/test_bindgen.goose) port the Rust unit test. The original CLI integration test passed when recompiled with `CARGO_BIN_EXE_wtime-bindgen` set to the Goose launcher.
+The [comparison](../scripts/check_bindgen.py) initially matched 0/27 invocations. All 39 now match stdout, stderr, output files and exit status, including reserved identifiers, collisions and async imports. The optional library argument also checks generated Rust with the 2024 edition and warnings denied. The [identifier tests](../src/test_bindgen.goose) port the Rust unit test. The original CLI integration test passed when recompiled with `CARGO_BIN_EXE_wtime-bindgen` set to the Goose launcher.
 
-The existing interface generator is incomplete. Referenced types and interface exports can be missing from the result. Full package resolution, directory inputs, resource and aggregate types, serde derives and wasm32 guest bindings remain open. The `--guest` tests currently check rejection of async imports and exports. No macro integration or complete Rust API parity is implied.
+Run `python3 -B scripts/check_bindgen_fixtures.py "$RUST"` for the wider [Rust fixture comparison](../scripts/check_bindgen_fixtures.py). It reads the WIT inputs from all 13 integration tests at `2fe6f48`, expands the wide flags fixture and reconstructs the multi-file package. It compares 24 CLI invocations including host and guest output for async declarations. The first run matched 7/24. Named scalar interfaces raised this to 12/24. The script exits with failure until the remaining 12 match. This measures source and diagnostic equivalence. Rust API calls, source file tracking and execution of generated bindings require further tests.
+
+The interface generator is incomplete. Referenced types and interface exports can be missing from the result. Full package resolution, directory inputs, resource and aggregate types, serde derives and wasm32 guest bindings remain open. The `--guest` tests currently check rejection of async imports and exports. No macro integration or complete Rust API parity is implied.
 
 ## Direct Goose interpreter host
 
