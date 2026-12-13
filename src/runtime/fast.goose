@@ -858,6 +858,7 @@ fn fast_compile_body(
         return false;
     }
 
+    eng.fast_body_order.push(g_bi);
     eng.fast_fns[g_bi].entry = code_start;
     eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
     eng.fast_fns[g_bi].nparams = st.len1;
@@ -874,6 +875,7 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
     let me = eng.modules[mod_id];
     if eng.fast_fns[root_idx].entry != -1 { return; }
     let code_start = eng.fast_code.len;
+    let order_start = eng.fast_body_order.len;
     let const_start = eng.fast_consts.len;
     var call_patches: CallPatch[>..] = [];
     var current = root_idx;
@@ -887,6 +889,7 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
             }
             eng.fast_fns[root_idx].entry = -2;
             eng.fast_code.resize(code_start, 0);
+            eng.fast_body_order.resize(order_start, 0);
             eng.fast_consts.resize(const_start, 0);
             return;
         }
@@ -906,6 +909,29 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
 }
 
 // ---- Fast Register-Bytecode Execution Loop ----
+
+// Look up fault and return PCs only on traps. Compiled body entries are
+// ordered by emission, independent of the order of guest definitions.
+fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err: wtype::Error) -> RunOutcome, bool {
+    if err.kind == wtype::ErrorKind.Trap {
+        let me = eng.modules[s.instances[inst_id].mod_id];
+        var depth = csp;
+        while depth >= 0 {
+            let pc = if depth == csp { ip - 1 } else { s.fast_ret_ip[depth] - 1 };
+            var lo: i64 = 0;
+            var hi = eng.fast_body_order.len;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if eng.fast_fns[eng.fast_body_order[mid]].entry <= pc { lo = mid; }
+                else { hi = mid; }
+            }
+            let idx = eng.fast_body_order[lo] - me.bodies_start + me.imported_funcs;
+            s.trap_funcs.push(store_inst_func(s, inst_id, idx as u32));
+            depth -= 1;
+        }
+    }
+    return RunOutcome { kind: OutcomeKind.Error, err: err, .. }, true;
+}
 
 fn fast_try_invoke(
     eng: Engine&,
@@ -990,7 +1016,7 @@ fn fast_try_invoke(
             // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
             let ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
             if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
             }
             let v = (s.fast_regs[fp + c] as! u32) + (s.fast_regs[fp + b] as! u32);
             let wi = (ea >> 2) as i64;
@@ -1008,7 +1034,7 @@ fn fast_try_invoke(
             // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
             let ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
             if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
             }
             let wi = (ea >> 2) as i64;
             var loaded: u32 = 0;
@@ -1136,7 +1162,7 @@ fn fast_try_invoke(
                 else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
                 else if aux == 2 { let v, e = i32_rem_s(x as! i32, y as! i32); r = v as! u32; te = e; }
                 else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
-                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
                 s.fast_regs[fp + a] = r as u64;
             },
             34 => {
@@ -1173,7 +1199,7 @@ fn fast_try_invoke(
                 else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
                 else if aux == 2 { let v, e = i64_rem_s(x as! i64, y as! i64); r = v as! u64; te = e; }
                 else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
-                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
                 s.fast_regs[fp + a] = r;
             },
             47 => {
@@ -1198,11 +1224,11 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
                 }
                 let wi = (ea >> 2) as i64;
                 if (ea & 3) == 0 {
@@ -1217,11 +1243,11 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
                 }
                 if (ea & 3) == 0 {
                     let wi = (ea >> 2) as i64;
@@ -1237,7 +1263,7 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 var te = wtype::err_ok();
@@ -1252,7 +1278,7 @@ fn fast_try_invoke(
                 else if sub == 7 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
                 else if sub == 8 { let v, e = mem_load_u32(s, 0, ea); te = e; rv = ((v as! i32) as! i64) as! u64; }
                 else { let v, e = mem_load_u32(s, 0, ea); te = e; rv = v as u64; }
-                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
                 s.fast_regs[fp + a] = rv;
             },
             51 => {
@@ -1260,11 +1286,11 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
                 }
                 let v = s.fast_regs[fp + b] as! u32;
                 let wi = (ea >> 2) as i64;
@@ -1282,11 +1308,11 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true;
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
                 }
                 let v = s.fast_regs[fp + b];
                 if (ea & 3) == 0 {
@@ -1302,7 +1328,7 @@ fn fast_try_invoke(
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"), .. }, true; }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
                     ea = sum;
                 }
                 let v = s.fast_regs[fp + b];
@@ -1310,7 +1336,7 @@ fn fast_try_invoke(
                 if sub == 0 { te = mem_store_u8(s, 0, ea, v as! u8); }
                 else if sub == 1 { te = mem_store_u16(s, 0, ea, v as! u16); }
                 else { te = mem_store_u32(s, 0, ea, v as! u32); }
-                if !wtype::err_is_ok(te) { return RunOutcome { kind: OutcomeKind.Error, err: te, .. }, true; }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
             },
             56 => {
                 s.fast_regs[fp + a] = if (s.fast_regs[fp + c] as! u32) != 0 { s.fast_regs[fp + b] } else { s.fast_regs[fp + aux] };
@@ -1349,7 +1375,7 @@ fn fast_try_invoke(
                 s.fast_regs[fp + a] = r;
             },
             _ => {
-                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"), .. }, true;
+                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"));
             },
         }
     }

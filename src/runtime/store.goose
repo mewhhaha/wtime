@@ -30,6 +30,8 @@ struct ModuleEntry {
     memories_len: i64 = 0,
     globals_start: i64 = 0,
     globals_len: i64 = 0,
+    customs_start: i64 = 0,
+    customs_len: i64 = 0,
     exports_start: i64 = 0,
     exports_len: i64 = 0,
     has_start: bool = false,
@@ -67,6 +69,7 @@ root struct Engine {
     // Fast register-bytecode tier (compiled on demand per module/body)
     fast_code: u64[>..] = [],
     fast_consts: u64[>..] = [],
+    fast_body_order: i64[>..] = [],
     fast_fns: FastFunction[>..] = [],
 }
 
@@ -133,6 +136,7 @@ fn module_entry(m: const wdec::Module&) -> ModuleEntry {
         tables_len: m.tables.len,
         memories_len: m.memories.len,
         globals_len: m.globals.len,
+        customs_len: m.customs.len,
         exports_len: m.exports.len,
         has_start: m.has_start,
         start_func: m.start_func,
@@ -186,6 +190,7 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     let tb_base = eng.pool.tables.len;
     let mem_base = eng.pool.memories.len;
     let gl_base = eng.pool.globals.len;
+    let custom_base = eng.pool.customs.len;
     let exp_base = eng.pool.exports.len;
     let el_base = eng.pool.elements.len;
     let ee_base = eng.pool.elem_exprs.len;
@@ -231,6 +236,7 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         r.init.start += in_base;
         eng.pool.globals.push(r);
     }
+    for custom in m.customs { eng.pool.customs.push(custom); }
     for exp in m.exports { eng.pool.exports.push(exp); }
     for el in m.elements {
         var r = el;
@@ -283,6 +289,7 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     entry.tables_start = tb_base;
     entry.memories_start = mem_base;
     entry.globals_start = gl_base;
+    entry.customs_start = custom_base;
     entry.exports_start = exp_base;
     entry.elements_start = el_base;
     entry.elem_exprs_start = ee_base;
@@ -545,6 +552,7 @@ root struct Store {
     locals: wtype::Value[>..<] = [],
     frames: CallFrame[>..<] = [],
     labels: LabelFrame[>..<] = [],
+    trap_funcs: u32[>..] = [],
     last_results: wtype::Value[>..] = [],
 
     // Fast register-bytecode execution stacks

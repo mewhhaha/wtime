@@ -678,11 +678,12 @@ fn invoke_func_with_host<H>(
     let start_locals = s.locals.len;
     let start_labels = s.labels.len;
 
+    s.trap_funcs.resize(0, 0);
     let fi0 = s.funcs[func_addr];
     // Validate argument count & types against signature
     if fi0.is_host {
         if args.len != fi0.host_params_len {
-            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. };
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
         }
         for i in 0..args.len {
             if args[i].kind != s.host_val_types[fi0.host_params_start + i].kind {
@@ -692,7 +693,7 @@ fn invoke_func_with_host<H>(
     } else {
         let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
         if args.len != st0.len1 {
-            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. };
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
         }
         for i in 0..args.len {
             if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
@@ -752,7 +753,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 s.stack.resize(start_stack, wtype::Value {});
                 return RunOutcome {
                     kind: OutcomeKind.Error,
-                    err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "all fuel consumed"),
+                    err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "fuel exhausted"),
                     ..
                 };
             }
@@ -2215,6 +2216,13 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         }
 
         if !wtype::err_is_ok(step_err) {
+            if step_err.kind == wtype::ErrorKind.Trap {
+                var depth = s.frames.len;
+                while depth > start_frames {
+                    depth -= 1;
+                    s.trap_funcs.push(s.frames[depth].func_addr);
+                }
+            }
             s.frames.resize(start_frames, CallFrame {});
             s.locals.resize(start_locals, wtype::Value {});
             s.labels.resize(start_labels, LabelFrame {});
@@ -2258,7 +2266,7 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64,
         let ext, ok = store_lookup_link(s, mname, iname);
         if !ok {
             var msg: u8[>..] = [];
-            format(msg, "unknown import ", mname, ".", iname);
+            format(msg, "missing import ", mname, ".", iname);
             return -1, wtype::err_new(wtype::ErrorKind.Link, msg);
         }
         match imp.kind {

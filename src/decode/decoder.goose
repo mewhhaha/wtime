@@ -808,12 +808,10 @@ fn decode_module_opt(
     var r = reader_new(bytes, features);
 
     let header, eh = r_take(r, 8);
-    if !wtype::err_is_ok(eh) { return r_err(r, "truncated module header"); }
-    if header[0] != 0x00 || header[1] != 0x61 || header[2] != 0x73 || header[3] != 0x6D {
-        return wtype::err_at(wtype::ErrorKind.Decode, "magic header not detected", 0);
-    }
-    if header[4] != 0x01 || header[5] != 0x00 || header[6] != 0x00 || header[7] != 0x00 {
-        return wtype::err_at(wtype::ErrorKind.Decode, "unknown binary version", 4);
+    if !wtype::err_is_ok(eh) { return r_err(r, "length exceeds input"); }
+    if header[0] != 0x00 || header[1] != 0x61 || header[2] != 0x73 || header[3] != 0x6D
+        || header[4] != 0x01 || header[5] != 0x00 || header[6] != 0x00 || header[7] != 0x00 {
+        return r_err(r, "invalid WebAssembly magic or version");
     }
 
     var last_rank: u32 = 0;

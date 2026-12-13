@@ -30,7 +30,10 @@ fn r_err(r: const Reader&, msg: const u8[:]) -> wtype::Error {
 
 fn r_feature(r: const Reader&, enabled: bool, msg: const u8[:]) -> wtype::Error {
     if !enabled {
-        return wtype::err_at(wtype::ErrorKind.DisabledFeature, msg, r_offset(r));
+        var reason: u8[>..] = [];
+        reason.append(msg);
+        reason.append(" disabled");
+        return wtype::err_at(wtype::ErrorKind.DisabledFeature, reason, r_offset(r));
     }
     return wtype::err_ok();
 }

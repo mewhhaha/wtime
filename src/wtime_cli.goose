@@ -1,6 +1,6 @@
 import std;
 import os;
-import binary;
+import conformance.literals;
 import types.error;
 import types.features;
 import types.types;
@@ -10,8 +10,9 @@ import validate.validator;
 import validate.streaming;
 import runtime.store;
 import runtime.exec;
+import runtime.backtrace;
 
-let WTIME_VERSION: const u8[:] = "0.15.0-goose";
+let WTIME_VERSION: const u8[:] = "0.15.0";
 
 let HELP_TEXT: const u8[:] =
     "wtime-cli [--profile mvp|stable-core|all-phase3-core|untrusted-worker] [--fuel N] [--] <COMMAND> MODULE.wasm [ARGS...]\n\nCommands:\n  check   MODULE.wasm                      Validate a binary WebAssembly module.\n  exports MODULE.wasm                      List declared exports (metadata-only; does not instantiate).\n  hints   MODULE.wasm                      Inspect branch-hinting custom metadata.\n  run     MODULE.wasm EXPORT [TYPE:VAL...] Instantiate and invoke an exported function.\n\nOptions:\n  --profile PROFILE  Feature profile: mvp, stable-core (default), all-phase3-core, or untrusted-worker.\n  --fuel N           Instruction fuel budget (overrides profile default).\n  -h, --help         Print this help message.\n  -V, --version      Print version information.\n\nExit codes:\n  0  Success\n  1  CLI usage, I/O, or host/link error\n  2  Malformed, invalid, unsupported, or disabled-feature module\n  3  Guest trap\n  4  Uncaught guest exception or suspension\n  5  Resource limit or cancellation\n";
@@ -30,6 +31,26 @@ fn fail_wtime(e: wtype::Error) {
     out.push('\n');
     write_stderr(out);
     exit(wtype::cli_exit_code(e.kind));
+}
+
+// CLI numbers allow a leading decimal point, signed infinity and NaN.
+// WAT also accepts hex, digit separators and NaN payloads, which must
+// stay confined to the text-format reader.
+fn cli_float_bits(s: const u8[:], width: i64, bias: i64) -> u64, bool {
+    if s.len == 0 { return 0, false; }
+    let first: i64 = if s[0] == '+' || s[0] == '-' { 1 } else { 0 };
+    var normalized: u8[>..] = [];
+    for i in s.len {
+        let c = s[i];
+        if c == '_' || c == ':' || c == 'x' || c == 'X' { return 0, false; }
+        if i == first && c == '.' {
+            if i + 1 >= s.len || s[i + 1] < '0' || s[i + 1] > '9' { return 0, false; }
+            normalized.push('0');
+        }
+        normalized.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c });
+    }
+    if normalized[first..] == "infinity" { normalized.resize(first + 3, 0); }
+    return wconf::parse_wat_float(normalized, width, bias, true);
 }
 
 fn parse_cli_value(s: const u8[:]) -> wtype::Value, bool {
@@ -54,16 +75,21 @@ fn parse_cli_value(s: const u8[:]) -> wtype::Value, bool {
         return wtype::val_i64(v), true;
     }
     if kind == "f32" {
-        let v, ok = parse_flt(data);
-        if !ok { return wtype::Value {}, false; }
-        return wtype::val_f32_bits(binary::bits_of_f32(v as! f32)), true;
+        let v, ok = cli_float_bits(data, 23, 127);
+        return wtype::val_f32_bits(v as! u32), ok;
     }
     if kind == "f64" {
-        let v, ok = parse_flt(data);
-        if !ok { return wtype::Value {}, false; }
-        return wtype::val_f64_bits(binary::bits_of_f64(v)), true;
+        let v, ok = cli_float_bits(data, 52, 1023);
+        return wtype::val_f64_bits(v), ok;
     }
     return wtype::Value {}, false;
+}
+
+fn fail_invocation(eng: const wrt::Engine&, store: const wrt::Store&, e: wtype::Error) {
+    var msg: u8[>..] = [];
+    wtype::format_error(msg, e);
+    if e.kind == wtype::ErrorKind.Trap { wrt::format_backtrace(eng, store, msg); }
+    fail_cli(wtype::cli_exit_code(e.kind), msg);
 }
 
 fn main() {
@@ -162,7 +188,14 @@ fn main() {
             let v, ok = parse_cli_value(argv[pos_indices[pi]]);
             if !ok {
                 var msg: u8[>..] = [];
-                format(msg, "invalid argument ", argv[pos_indices[pi]]);
+                let arg = argv[pos_indices[pi]];
+                let colon = find(arg, ":");
+                let ty = if colon < 0 { "i32" } else { arg[..colon] };
+                if ty == "i32" || ty == "i64" || ty == "f32" || ty == "f64" {
+                    format(msg, "invalid ", ty, " argument");
+                } else {
+                    format(msg, "unknown value type ", ty);
+                }
                 fail_cli(1, msg);
             }
             run_args.push(v);
@@ -172,11 +205,15 @@ fn main() {
     var raw: u8[>..] = [];
     if !read_file(path, raw) {
         var msg: u8[>..] = [];
-        format(msg, path, ": failed to read file");
+        if is_dir(path) { format(msg, path, ": Is a directory (os error 21)"); }
+        else if !file_exists(path) { format(msg, path, ": No such file or directory (os error 2)"); }
+        else { format(msg, path, ": failed to read file"); }
         fail_cli(1, msg);
     }
     if raw.len > cfg.limits.max_module_bytes {
-        fail_wtime(wtype::err_new(wtype::ErrorKind.ResourceLimit, "module exceeds max_module_bytes"));
+        var msg: u8[>..] = [];
+        format(msg, "ResourceLimit: module exceeds max_module_bytes (", cfg.limits.max_module_bytes, ")");
+        fail_cli(5, msg);
     }
 
     // Metadata-only commands: fast streaming validate for check/exports, full decode for hints
@@ -263,13 +300,11 @@ fn main() {
     var store = wrt::Store {};
     wrt::store_init(store, eng);
     let inst_id, einst = wrt::instantiate_module(eng, store, mod_id);
-    if !wtype::err_is_ok(einst) { fail_wtime(einst); }
+    if !wtype::err_is_ok(einst) { fail_invocation(eng, store, einst); }
 
     let ext, found = wrt::store_instance_export(store, inst_id, export_name);
     if !found {
-        var msg: u8[>..] = [];
-        format(msg, "Link: export not found: ", export_name);
-        fail_cli(1, msg);
+        fail_cli(1, "Link: unknown export");
     }
     if ext.kind != wtype::ExternalKind.Func {
         var msg: u8[>..] = [];
@@ -300,7 +335,7 @@ fn main() {
             fail_cli(4, msg);
         },
         Error => {
-            fail_wtime(outcome.err);
+            fail_invocation(eng, store, outcome.err);
         },
     }
 }

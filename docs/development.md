@@ -63,6 +63,34 @@ Each explicit profile uses the Rust conformance limits of 10 million fuel per in
 
 The report counts `compatibility_assertions` separately within the total. These include historical invalid cases rejected by disabled features, segment traps and the expectation changes from Rust v0.15.0 in [compatibility.goose](../src/conformance/compatibility.goose). The latter require the original SHA-256 digest and directive byte offset. They check current behavior for padded indices, unreachable code, writes before a segment trap and stack-switching tags. No assertion is skipped. When using `--oracle`, each file must also match Rust's compatibility count.
 
+## Reference tests and CLI comparisons
+
+Use the release tools from a separate checkout of Rust v0.15.0 (`2fe6f48`). Build them with `cargo build --locked --release -p wtime-cli -p wtime-conformance`. After building the Goose tools, run the following in the Goose checkout.
+
+```sh
+python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
+python3 -B scripts/check_cli.py /path/to/rust/target/release
+```
+
+The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 186 comparisons include metadata on unlinked modules, feature and fuel overrides, errors, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility. The standalone bootstrap lacks the ranged file read import. Goose currently enforces the module byte limit after reading the file, so the oversized input check only establishes the visible diagnostic and exit code.
+
+The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the eight generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
+
+### Rust test inventory
+
+On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in the reference checkout ran 698 passing tests and ignored two. Both ignored decoder tests passed separately with the ledger environment from `tools/checks/opcode_coverage.py` and `WTIME_DECODE_CORPUS` pointing to the eight generated modules. The table counts Rust tests, including documentation tests. A pass in the reference checkout establishes the behavior to reproduce in Goose.
+
+| Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
+| --- | ---: | --- |
+| wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
+| wtime-conformance | 54 | All locked scripts pass. Reference report generation, instrumentation and embedding interactions remain open. |
+| wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
+| wtime-runtime | 499 | Scripts cover guest behavior. Host APIs, collection, ownership, cancellation and cross-instance behavior still need direct tests. |
+| wtime-types | 15 | Public type contracts and diagnostics need separate checks. |
+| wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
+
+The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
+
 ## Automatic optimization
 
 All Store callers use the same execution policy. The engine records loops and direct calls while mapping control flow. On first invocation of a candidate it lowers the reachable guest functions to register bytecode and caches the result by function body. If a target is unsupported, the Store uses the general interpreter before any guest instructions run. Metered execution also uses the general interpreter. A trap after execution begins preserves earlier writes and never triggers a retry.

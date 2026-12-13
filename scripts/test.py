@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -28,13 +29,52 @@ def run(cmd: list[str], cwd: Path = ROOT, expect: int | None = 0) -> subprocess.
     return proc
 
 
+def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> None:
+    ledger = json.loads((ROOT / "docs/architecture/opcodes.json").read_bytes())
+    assigned = [row["encoding"] for row in ledger["instructions"]]
+    reserved = []
+    for group in ledger["reserved"]:
+        prefix = group["prefix"]
+        # Match main's explicit entries and endpoints of reserved ranges.
+        for value in [*group["values"], *(v for pair in group.get("ranges", []) for v in pair)]:
+            reserved.append(f"{value:02x}" if prefix is None else f"{prefix:02x}:{value}")
+    keys = assigned + reserved
+    records = bytearray()
+    for i, key in enumerate(keys):
+        first, _, sub = key.partition(":")
+        data = bytearray.fromhex(first)
+        if sub:
+            n = int(sub)
+            while n >= 128:
+                data.append(128 | (n & 127))
+                n >>= 7
+            data.append(n)
+        data.extend(bytes(64))
+        records.extend([int(i < len(assigned)), len(data)])
+        records.extend(data)
+    cases = tmp / "dispatch.bin"
+    cases.write_bytes(records)
+    wasm = tmp / "decoder.wasm"
+    elf = tmp / "decoder.elf"
+    run([goosew, "src/test_decoder.goose", "--target", "wasm-direct", "--wasm-memory64",
+         "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)])
+    run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])
+    elf.chmod(elf.stat().st_mode | stat.S_IXUSR)
+    modules = sorted(build_dir.glob("wtime-*.wasm"))
+    result = run([str(elf), "--allow-files", "/", "--", str(cases), *map(str, modules)], expect=None)
+    if result.returncode:
+        failures = [keys[int(i)] for i in re.findall(r"opcode mismatch (\d+)", result.stdout)]
+        raise AssertionError(f"decoder audit failed for {failures}\n{result.stdout}{result.stderr}")
+    print(f"  [PASS] decoder ({len(assigned)} assigned, {len(reserved)} reserved, {len(modules)} modules)")
+
+
 def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
     cli = str(build_dir / "wtime-cli")
     conf = str(build_dir / "wtime-conformance")
 
     # Help & version
     r = run([cli, "--version"])
-    assert "wtime-cli 0.15.0-goose" in r.stdout, r.stdout
+    assert r.stdout == "wtime-cli 0.15.0\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -50,6 +90,26 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
     assert run([cli, "check", str(add_wasm)]).stdout.strip() == "valid"
     assert run([cli, "exports", str(add_wasm)]).stdout.strip() == "run\tFunc(0)"
     assert run([cli, "run", str(add_wasm), "run"]).stdout.strip() == "I32(42)"
+
+    # Numeric CLI display preserves the exact bits and the Rust decimal tie rule.
+    numbers = tmp / "numbers.wat"
+    numbers.write_text("""(module
+      (func (export "f32") (param f32) (result f32) local.get 0)
+      (func (export "f64") (param f64) (result f64) local.get 0)
+      (func (export "fail") (result i32) i32.const 5 call 3)
+      (func (param i32) (result i32) local.get 0 i32.const 0 i32.div_u))""")
+    binary = str(numbers.with_suffix(".wasm"))
+    run([conf, "encode", str(numbers), "-o", binary])
+    for arg, expected in [
+        ("f32:4096193.25", "F32(4096193.3 [0x4a7a0305])"),
+        ("f32:-0", "F32(-0 [0x80000000])"),
+        ("f64:NaN", "F64(NaN [0x7ff8000000000000])"),
+        ("f64:1e-14", "F64(0.00000000000001 [0x3d06849b86a12b9b])"),
+    ]:
+        assert run([cli, "run", binary, arg[:3], arg]).stdout == expected + "\n"
+    for flags in ([], ["--fuel", "100"]):
+        err = run([cli, *flags, "run", binary, "fail"], expect=3).stderr
+        assert err.endswith("wasm backtrace:\n  0: func[3] (instance 0)\n  1: fail (func 2, instance 0)\n"), err
 
     # Parameterized 2-arg add(i32, i32) -> i32 module
     add2_wat = tmp / "add2.wat"
@@ -542,6 +602,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="wtime-goose-test-") as td:
         tmp = Path(td)
+        test_decoder(build_dir, tmp, goosew, build_mod.find_prev_wtime_aot(args.wtime_aot))
         test_wtime_cli(build_dir, tmp, args.rust_oracle)
         test_optimized_execution(build_dir, tmp, args.rust_oracle)
         test_wtime_conformance(build_dir, tmp)

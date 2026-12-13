@@ -324,6 +324,66 @@ fn append_hex_padded(out: u8[>..]&, v: u64, width: i64) {
     }
 }
 
+// Two shortest decimals can be equally close to the exact binary value.
+// Goose picks the even final digit. Rust Display picks the larger magnitude.
+// For odd m and x = m * 2^e, x * 10^k is a half-integer iff e + k = -1.
+// Its numerator m * 5^k has the same low two bits as m, so a remainder
+// of one modulo four is the case where ties-to-even rounded down.
+fn round_display_tie(text: u8[>..]&, bits: u64, width: u32, bias: i64) {
+    let implicit = (1 as u64) << width;
+    let field = ((bits >> width) & ((2 * bias + 1) as u64)) as i64;
+    if field == 0 || field > 2 * bias { return; }
+    var m = (bits & (implicit - 1)) | implicit;
+    var e = field - bias - (width as i64);
+    while (m & 1) == 0 { m >>= 1; e += 1; }
+    if e >= -1 || (m & 3) != 1 { return; }
+    let dot = find(text, ".");
+    if dot < 0 { return; }
+    let exp = find(text, "e");
+    var last = text.len - 1;
+    var shift: i64 = 0;
+    if exp >= 0 {
+        let n, _ = parse_int(text[exp + 1..]);
+        shift = n;
+        last = exp - 1;
+    }
+    if e + last - dot - shift == -1 { text[last] += 1; }
+}
+
+// The CLI prints the shortest decimal digits without an exponent or a
+// trailing ".0". Goose's formatter provides the digits and decimal scale.
+fn append_decimal(out: u8[>..]&, text: const u8[:]) {
+    if text == "nan" || text == "-nan" { out.append("NaN"); return; }
+    var start: i64 = 0;
+    if text[0] == '-' { out.push('-'); start += 1; }
+    let e = find(text, "e");
+    if e < 0 {
+        if ends_with(text, ".0") { out.append(text[start..text.len - 2]); }
+        else { out.append(text[start..]); }
+        return;
+    }
+    let exp, _ = parse_int(text[e + 1..]);
+    var digits: u8[>..] = [];
+    var point = e - start + exp;
+    for i in start..e {
+        if text[i] == '.' { point = i - start + exp; }
+        else { digits.push(text[i]); }
+    }
+    while digits.len > 1 && digits[digits.len - 1] == '0' { let _ = digits.pop(); }
+    if point <= 0 {
+        out.append("0.");
+        for _ in 0..(0 - point) { out.push('0'); }
+        out.append(digits);
+    } else if point < digits.len {
+        out.append(digits[..point]);
+        out.push('.');
+        out.append(digits[point..]);
+    } else {
+        out.append(digits);
+        for _ in digits.len..point { out.push('0'); }
+    }
+}
+
 fn format_value(out: u8[>..]&, v: Value) {
     match v.kind {
         I32 => {
@@ -335,26 +395,47 @@ fn format_value(out: u8[>..]&, v: Value) {
         F32 => {
             let bits = val_as_f32_bits(v);
             let f = binary::f32_of_bits(bits);
-            format(out, "F32(", f, " [0x");
+            var text: u8[>..] = [];
+            format(text, f);
+            out.append("F32(");
+            round_display_tie(text, bits, 23, 127);
+            append_decimal(out, text);
+            out.append(" [0x");
             append_hex_padded(out, bits, 8);
             out.append("])");
         },
         F64 => {
             let bits = val_as_f64_bits(v);
             let f = binary::f64_of_bits(bits);
-            format(out, "F64(", f, " [0x");
+            var text: u8[>..] = [];
+            format(text, f);
+            out.append("F64(");
+            round_display_tie(text, bits, 52, 1023);
+            append_decimal(out, text);
+            out.append(" [0x");
             append_hex_padded(out, bits, 16);
             out.append("])");
         },
         V128 => {
-            out.append("V128(0x");
-            append_hex_padded(out, v.hi, 16);
-            append_hex_padded(out, v.lo, 16);
-            out.append(")");
+            out.append("V128(V128([");
+            for i in 16 {
+                if i > 0 { out.append(", "); }
+                let half = if i < 8 { v.lo } else { v.hi };
+                format(out, (half >> ((i % 8) * 8)) & 255);
+            }
+            out.append("]))");
         },
         Ref => {
             match v.ref_val.kind {
-                Null => { out.append("Ref(Null)"); },
+                Null => {
+                    let heap = v.ref_val.heap;
+                    var name: u8[>..] = [];
+                    format(name, heap.kind);
+                    out.append("Ref(Null(");
+                    out.append(name[find(name, ".") + 1..]);
+                    if heap.kind == HeapKind.Defined || heap.kind == HeapKind.ExactDefined { format(out, "(", heap.idx, ")"); }
+                    out.append("))");
+                },
                 Func => { format(out, "Ref(Func(", v.ref_val.idx, "))"); },
                 Extern => { format(out, "Ref(Extern(", v.ref_val.idx, "))"); },
                 I31 => { format(out, "Ref(I31(", v.ref_val.idx, "))"); },

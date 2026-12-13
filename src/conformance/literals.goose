@@ -53,7 +53,7 @@ fn literal_round(n: u32[>..]&, d: u32[>..]&, scale: i64, sticky: bool, width: i6
         literal_mul_add(n, 2, 0);
         exp -= 1;
     }
-    if exp > bias { return 0, false; }
+    if exp > bias { return ((2 * bias + 1) as u64) << (width as u32), false; }
     let base = if exp < 1 - bias { 1 - bias } else { exp };
     let bits = width + 1 + exp - base;
     if bits < 0 { return 0, true; }
@@ -109,7 +109,7 @@ fn parse_wat_i64(s: const u8[:]) -> i64, bool {
     parse_wat_int(s, 64)
 }
 
-fn parse_wat_float(s: const u8[:], width: i64, bias: i64) -> u64, bool {
+fn parse_wat_float(s: const u8[:], width: i64, bias: i64, allow_overflow: bool = false) -> u64, bool {
     if s.len == 0 { return 0, false; }
     var i: i64 = 0;
     let sign_bit: u64 = if width == 23 { 0x80000000 } else { 0x8000000000000000 };
@@ -194,7 +194,7 @@ fn parse_wat_float(s: const u8[:], width: i64, bias: i64) -> u64, bool {
     if n.len == 0 { return sign, true; }
     var d: u32[>..] = [1];
     if !hex {
-        if digits + scale > 309 { return 0, false; }
+        if digits + scale > 309 { return sign | inf, allow_overflow; }
         if digits + scale < -323 { return sign, true; }
         if scale > 0 {
             for _ in scale { literal_mul_add(n, 5, 0); }
@@ -203,7 +203,7 @@ fn parse_wat_float(s: const u8[:], width: i64, bias: i64) -> u64, bool {
         }
     }
     let bits, ok = literal_round(n, d, scale, sticky, width, bias);
-    return sign | bits, ok;
+    return sign | bits, ok || (allow_overflow && bits == inf);
 }
 
 fn parse_wat_f64_bits(s: const u8[:]) -> u64, bool {
