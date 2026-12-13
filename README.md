@@ -49,6 +49,10 @@ python3 -B scripts/test.py
 
 ---
 
+## Optimization
+
+The Store automatically selects register bytecode for eligible loops and direct calls across the CLI and embedded hosts. The x64 compiler optimizes each function independently. No mode selection is required. See [automatic optimization](docs/development.md#automatic-optimization) for fallback and compatibility details.
+
 ## Quick Start
 
 ```sh

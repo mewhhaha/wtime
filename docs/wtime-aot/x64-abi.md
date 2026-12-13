@@ -179,9 +179,11 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
 
 ### Baseline compilation
 
-`--baseline` selects a build-time tier. It preserves ABI 8, including stack
+The [Goose compiler](../development.md#automatic-optimization) uses one automatic policy and accepts `--baseline` as a compatibility spelling. The following tier details apply to the previous Rust bootstrap compiler.
+
+In the Rust compiler, `--baseline` selects a build-time tier. It preserves ABI 8, including stack
 limits, trap propagation, and the calling convention between functions in
-different tiers. The [baseline guide](../../tools/wtime-aot/README.md#fast-x64-cold-builds)
+different tiers. The [baseline guide](https://github.com/mewhhaha/wtime/blob/2fe6f48/tools/wtime-aot/README.md#fast-x64-cold-builds)
 lists eligibility rules and profile options.
 
 - `module::needs_admission` controls both the projection and the admission

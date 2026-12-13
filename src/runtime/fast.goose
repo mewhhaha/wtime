@@ -872,9 +872,6 @@ fn fast_compile_body(
 // invocation can change guest state. Previously published entries stay valid.
 fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
     let me = eng.modules[mod_id];
-    if eng.fast_fns.len < eng.pool.bodies.len {
-        eng.fast_fns.resize(eng.pool.bodies.len, FastFunction {});
-    }
     if eng.fast_fns[root_idx].entry != -1 { return; }
     let code_start = eng.fast_code.len;
     let const_start = eng.fast_consts.len;
@@ -913,16 +910,18 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
 fn fast_try_invoke(
     eng: Engine&,
     s: Store&,
-    func_addr: u32,
+    fi0: FuncInst,
     args: const wtype::Value[:],
 ) -> RunOutcome, bool {
-    if s.fuel_active || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
+    if s.fuel_active || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
         || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
         || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
         || s.limits.max_total_locals < eng.config.limits.max_total_locals { return RunOutcome {}, false; }
-    let fi0 = s.funcs[func_addr];
-    if fi0.is_host { return RunOutcome {}, false; }
     let mod_id = fi0.mod_id;
+    let g_bi = eng.modules[mod_id].bodies_start + fi0.local_idx;
+    // A straight-line callee may have cached code. Keep the same policy
+    // for direct invocation regardless of which export was called first.
+    if !eng.fast_fns[g_bi].has_loop_or_call { return RunOutcome {}, false; }
     let inst_id = fi0.inst_id;
 
     // Fast tier requires flat memory 0 if module has memory
@@ -938,31 +937,9 @@ fn fast_try_invoke(
         mem0_is64 = s.mems[0].ty.index_type == wtype::IndexType.I64;
     }
 
-    // Avoid lowering straight-line exports that execute only once.
-    let body = eng.pool.bodies[eng.modules[mod_id].bodies_start + fi0.local_idx];
-    var hot = false;
-    for i in body.insns_start..body.insns_start + body.insns_len {
-        if eng.pool.insns[i].opcode == 0x03 || eng.pool.insns[i].opcode == 0x10 { hot = true; break; }
-    }
-    if !hot { return RunOutcome {}, false; }
-    let me = eng.modules[mod_id];
-    let g_bi = me.bodies_start + fi0.local_idx;
     fast_compile_reachable(eng, mod_id, g_bi);
     let entry_ip = eng.fast_fns[g_bi].entry;
-    if entry_ip < 0 {
-        return RunOutcome {}, false;
-    }
-
-    // Validate argument count and types before entering guest code.
-    let st0 = eng.pool.subtypes[me.subtypes_start + (fi0.type_idx as i64)];
-    if args.len != st0.len1 {
-        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. }, true;
-    }
-    for i in 0..st0.len1 {
-        if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
-            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. }, true;
-        }
-    }
+    if entry_ip < 0 { return RunOutcome {}, false; }
 
     let max_depth = s.limits.max_call_depth - 1;
     if s.fast_regs.len < 512 { s.fast_regs.resize(512, 0); }

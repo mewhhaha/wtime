@@ -10,9 +10,8 @@ import validate.validator;
 import validate.streaming;
 import runtime.store;
 import runtime.exec;
-import runtime.fast;
 
-let WTIME_VERSION: const u8[:] = "0.14.0-goose";
+let WTIME_VERSION: const u8[:] = "0.15.0-goose";
 
 let HELP_TEXT: const u8[:] =
     "wtime-cli [--profile mvp|stable-core|all-phase3-core|untrusted-worker] [--fuel N] [--] <COMMAND> MODULE.wasm [ARGS...]\n\nCommands:\n  check   MODULE.wasm                      Validate a binary WebAssembly module.\n  exports MODULE.wasm                      List declared exports (metadata-only; does not instantiate).\n  hints   MODULE.wasm                      Inspect branch-hinting custom metadata.\n  run     MODULE.wasm EXPORT [TYPE:VAL...] Instantiate and invoke an exported function.\n\nOptions:\n  --profile PROFILE  Feature profile: mvp, stable-core (default), all-phase3-core, or untrusted-worker.\n  --fuel N           Instruction fuel budget (overrides profile default).\n  -h, --help         Print this help message.\n  -V, --version      Print version information.\n\nExit codes:\n  0  Success\n  1  CLI usage, I/O, or host/link error\n  2  Malformed, invalid, unsupported, or disabled-feature module\n  3  Guest trap\n  4  Uncaught guest exception or suspension\n  5  Resource limit or cancellation\n";
@@ -278,8 +277,7 @@ fn main() {
         fail_cli(1, msg);
     }
 
-    var outcome, handled = wrt::fast_try_invoke(eng, store, ext.addr, run_args);
-    if !handled { outcome = wrt::invoke_func(eng, store, ext.addr, run_args); }
+    let outcome = wrt::invoke_func(eng, store, ext.addr, run_args);
     match outcome.kind {
         Returned => {
             var out: u8[>..] = [];

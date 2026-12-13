@@ -121,7 +121,7 @@ fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: wtype::Val
 
 fn run_wast_invoke(
     doc: const SExprDoc&,
-    eng: const wrt::Engine&,
+    eng: wrt::Engine&,
     s: wrt::Store&,
     inv_node: i64,
     last_inst: i64,

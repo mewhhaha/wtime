@@ -11,6 +11,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.fast;
 
 // ---- Subtype / runtime type matching helpers over Engine ----
 
@@ -470,7 +471,7 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32) -> bool {
 // ---- Main execution loop ----
 
 fn invoke_func_with_host<H>(
-    eng: const Engine&,
+    eng: Engine&,
     s: Store&,
     func_addr: u32,
     args: const wtype::Value[:],
@@ -494,13 +495,17 @@ fn invoke_func_with_host<H>(
     } else {
         let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
         if args.len != st0.len1 {
-            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
+            return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument count mismatch"), .. };
         }
         for i in 0..args.len {
             if args[i].kind != eng.pool.val_types[st0.start1 + i].kind {
                 return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
             }
         }
+        // Decide once for the whole call graph before changing guest state.
+        // A trap from register execution is final and must never be replayed.
+        let outcome, handled = fast_try_invoke(eng, s, fi0, args);
+        if handled { return outcome; }
     }
     for a in args { s.stack.push(a); }
 
@@ -2083,7 +2088,7 @@ fn invoke_func_with_host<H>(
     return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
 }
 
-fn invoke_func(eng: const Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
+fn invoke_func(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
     invoke_func_with_host(eng, s, func_addr, args) { hk, hid =>
         let _ = hk;
         let _ = hid;
@@ -2093,7 +2098,7 @@ fn invoke_func(eng: const Engine&, s: Store&, func_addr: u32, args: const wtype:
 
 // ---- Module instantiation ----
 
-fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
+fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
     let me = eng.modules[mod_id];
     let inst_id = s.instances.len;
 
@@ -2354,7 +2359,7 @@ fn instantiate_module_with_host<H>(eng: const Engine&, s: Store&, mod_id: i64) -
     return inst_id, wtype::err_ok();
 }
 
-fn instantiate_module(eng: const Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
+fn instantiate_module(eng: Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {
     instantiate_module_with_host(eng, s, mod_id) { hk, hid =>
         let _ = hk;
         let _ = hid;

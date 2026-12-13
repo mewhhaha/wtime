@@ -77,6 +77,7 @@ struct FastFunction {
     nlocals: i64 = 0,
     nresults: i64 = 0,
     res_kind: u8 = 0,
+    has_loop_or_call: bool = false,
 }
 
 fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
@@ -93,16 +94,15 @@ fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:
 
 fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
     var open_ip: i64[>..<] = [];
-    var open_op: u16[>..<] = [];
+    var has_loop_or_call = false;
     // Push synthetic root function block at ins_start - 1
     open_ip.push(-1);
-    open_op.push(0x00);
     for off in 0..ins_len {
         let ip = ins_start + off;
         let op = eng.pool.insns[ip].opcode;
+        if op == 0x03 || op == 0x10 { has_loop_or_call = true; }
         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
             open_ip.push(ip);
-            open_op.push(op);
         } else if op == 0x05 {
             let top = open_ip[open_ip.len - 1];
             if top >= 0 {
@@ -110,7 +110,6 @@ fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
             }
         } else if op == 0x0B {
             let top = open_ip.pop();
-            let _ = open_op.pop();
             if top >= 0 {
                 eng.ctrl_end[top] = ip;
                 if eng.ctrl_else[top] >= 0 {
@@ -119,6 +118,8 @@ fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
             }
         }
     }
+    // Both compilation paths visit bodies in pool order, independent of exports.
+    eng.fast_fns.push(FastFunction { has_loop_or_call: has_loop_or_call, .. });
 }
 
 fn module_entry(m: const wdec::Module&) -> ModuleEntry {

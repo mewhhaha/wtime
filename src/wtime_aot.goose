@@ -12,10 +12,10 @@ import aot.a64_codegen;
 import aot.c_codegen;
 import aot.rust_codegen;
 
-let WTIME_AOT_VERSION: const u8[:] = "0.14.0-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
 
 let AOT_HELP: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib] [--baseline]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib] [--baseline]\n";
+    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\n";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];

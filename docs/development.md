@@ -39,6 +39,12 @@ python3 -B scripts/test.py
 
 Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`.
 
+## Automatic optimization
+
+All Store callers use the same execution policy. The engine records loops and direct calls while mapping control flow. On first invocation of a candidate it lowers the reachable guest functions to register bytecode and caches the result by function body. If a target is unsupported, the Store uses the general interpreter before any guest instructions run. Metered execution also uses the general interpreter. A trap after execution begins preserves earlier writes and never triggers a retry.
+
+The x64 AOT compiler validates the entire module, then emits each function in definition order. Export order does not select optimizations. Direct compilation and `build --cache` use the same compiler. The Goose CLI accepts `--baseline` for compatibility and uses the same output and cache key. The former Rust Store settings `ShortRun` and `FastCompile` require no Goose equivalent. Feature profiles, output backends and the bootstrap compiler’s own optimization flags remain separate.
+
 ## Comparing performance
 
 Build the previous Rust release binaries together in one directory and pass that directory to the comparison script. For a three-way comparison, supply the build directory of an earlier Goose revision and keep the validation input fixed across runs.
@@ -51,6 +57,6 @@ python3 -B scripts/compare.py /path/to/rust/release --runs 9 \
 The script rotates execution order and discards two warmups. It reports median elapsed and child CPU time in milliseconds, including process startup. It runs the Goose ELFs directly, checks CLI results against Rust and checks the exit status of both native programs. The native loop tests a case that x64 can reduce to arithmetic, so its time includes very little guest execution. Compare other loop shapes before extrapolating.
 
 * `check` and `exports` validate common bodies directly from the input. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
-* Single-module tools decode into the engine's own storage. The CLI lowers eligible loops and their reachable calls to register bytecode. Fuel, host calls and unsupported instructions use the source interpreter. Small first memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound.
+* Single-module tools decode into the engine's own storage. Small first memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound.
 * The x64 compiler optimizes independent integer inductions and sums in counted loops. It also uses a private register convention for eligible unary recursive functions. The external ABI is unchanged.
 * A normal build runs `goosew` with its input cache. It reuses the native executable only when the bootstrap compiler, backend, Wasm and executable contents match the previous build. Use a fresh output directory to time cold builds. An unchanged rebuild measures cache reuse. Edit a source file to measure the cost of recompiling changed code.

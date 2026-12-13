@@ -34,7 +34,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert "wtime-cli 0.14.0-goose" in r.stdout, r.stdout
+    assert "wtime-cli 0.15.0-goose" in r.stdout, r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -225,6 +225,7 @@ def test_wtime_conformance(build_dir: Path) -> None:
             "run",
             str(ROOT / "tests/fixtures/conformance/scalar.wast"),
             str(ROOT / "tests/fixtures/conformance/core_suite.wast"),
+            str(ROOT / "tests/fixtures/conformance/store_calls.wast"),
         ]
     )
     assert "failed=0" in r.stdout, r.stdout
@@ -336,7 +337,13 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     r1 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     r2 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     assert r1.stdout.strip() == r2.stdout.strip()
-    assert Path(r1.stdout.strip()).is_file()
+    # The compatibility spelling must not select different code or a new cache entry.
+    legacy = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--baseline"])
+    assert legacy.stdout == r1.stdout
+    assert Path(r1.stdout.strip()).read_bytes() == fib_elf.read_bytes()
+    legacy_elf = tmp / "fib_legacy"
+    run([aot, str(fib_wasm), "--baseline", "-o", str(legacy_elf)])
+    assert legacy_elf.read_bytes() == fib_elf.read_bytes()
 
     # 6. --backend aarch64 ELF64 header check (EM_AARCH64 = 183)
     a64_elf = tmp / "fib_a64"
