@@ -1,8 +1,10 @@
 """Compile Rust wasip2 guests and compare their raw component execution."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pty
 import select
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -169,6 +171,38 @@ def check_files(runner, stdlib, eco):
                     b"" if code == 1 else line, line if code == 1 else b"", code)
 
 
+def check_network(runner, guest):
+    def run(flags, args, expected):
+        result = subprocess.run([runner, *flags, guest, "--", *args], capture_output=True, timeout=30)
+        if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+            raise SystemExit(f"{runner} {flags} {args}: got {result.returncode} "
+                             f"{result.stdout!r} {result.stderr!r}")
+
+    run([], ["deny"], b"DENY_VERIFIED\n")
+    run(["--allow-loopback"], ["udp-and-listener"], b"UDP_LISTENER_OK\n")
+
+    def echo(server):
+        with server.accept()[0] as conn:
+            conn.settimeout(20)
+            data = bytearray()
+            while chunk := conn.recv(4096):
+                data.extend(chunk)
+            conn.sendall(b"echo:" + data)
+            return data
+
+    # Read through EOF to verify the guest's half-close before echoing.
+    for grant in ("--allow-loopback", "--allow-net"):
+        with socket.socket() as server, ThreadPoolExecutor(max_workers=1) as pool:
+            server.settimeout(20)
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            received = pool.submit(echo, server)
+            addr = f"127.0.0.1:{server.getsockname()[1]}"
+            run([grant], ["echo", addr, "sync-hello"], b"ECHO_OK:echo:sync-hello\n")
+            if received.result() != b"sync-hello":
+                raise SystemExit(f"{runner} {grant}: incorrect client bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime checkout at 2fe6f48")
@@ -198,6 +232,8 @@ def main():
         inputs = compile_guest(args.reference, tmp, "input", INPUT)
         random_guest = compile_guest(args.reference, tmp, "entropy", entropy)
         stdlib_src = multi.split("fn full_stdlib_guest_wasm()", 1)[1].split('r#"', 1)[1].split('"#', 1)[0]
+        net_src = multi.split("fn net_guest_wasm()", 1)[1].split('r#"', 1)[1].split('"#', 1)[0]
+        net = compile_guest(args.reference, tmp, "net_client", net_src)
         ecosystem = test.with_name("v070_ecosystem_e2e.rs").read_text()
         eco_src = ecosystem.split("fn real_wasip2_multi_feature_cli_fs_utf16_buffers_and_compute_e2e()", 1)[1]
         stdlib = compile_guest(args.reference, tmp, "stdlib_cli", stdlib_src)
@@ -211,6 +247,8 @@ def main():
             ([poll], b"ready=[1, 2]\n", b""),
         ]
         for runner in filter(None, [args.oracle, args.runner]):
+            check_network(runner, net)
+            print(f"{runner}: 4 network executions matched", flush=True)
             check_files(runner, stdlib, eco)
             print(f"{runner}: 2 filesystem and 3 exit executions matched", flush=True)
             for argv, stdout, stderr in cases:

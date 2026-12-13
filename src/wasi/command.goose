@@ -11,6 +11,7 @@ import component.canonical;
 import wasi.preview2;
 import wasi.context;
 import wasi.filesystem;
+import wasi.sockets;
 
 fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, bool, wcomp::ComponentError {
     var ctx = Preview2 { detect_terminals: true, .. };
@@ -30,12 +31,13 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
     let linked = wcomp::instantiate_component(eng, s, l, raw, inst) { event, params, out =>
         preview2_call(ctx, s, inst, event, params, out)
     };
-    if linked.kind != wcomp::ComponentErrorKind.None { return 1, false, wcomp::component_error(linked.kind, linked.message); }
+    if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
     let argv: wcomp::ComponentVal[0] = [];
     var result = wcomp::ComponentVal {};
     let err = wcomp::call_interface(eng, s, inst, P2_RUN, "run", argv, result) { event, params, out =>
         preview2_call(ctx, s, inst, event, params, out)
     };
+    close_sockets(ctx);
     if ctx.exited { return ctx.code, true, wcomp::ComponentError {}; }
     if err.kind != wcomp::ComponentErrorKind.None { return 1, true, wcomp::component_error(err.kind, err.message); }
     if result.ty == 0 { return 0, true, wcomp::ComponentError {}; }

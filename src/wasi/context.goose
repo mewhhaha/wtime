@@ -39,6 +39,7 @@ let P2_SKIP: u32 = 28;
 let P2_BLOCK_SKIP: u32 = 29;
 let P2_IN_SUBSCRIBE: u32 = 30;
 let P2_TERM_ERR: u32 = 31;
+let P2_ASYNC_FLUSH: u32 = 37;
 let ZEROES_LIMIT: u64 = 16777216;
 
 struct FileAccess {
@@ -73,7 +74,74 @@ struct Output {
     permit: u64 = 0,
 }
 
+struct NetworkTypes {
+    network: u32 = 0,
+    tcp: u32 = 0,
+    udp: u32 = 0,
+    receive: u32 = 0,
+    send: u32 = 0,
+    resolver: u32 = 0,
+    wait: u32 = 0,
+    err: i64 = 0,
+    addr: i64 = 0,
+    ip: i64 = 0,
+    results: i64[52] = [0; 52],
+}
+
+struct Resolver {
+    first: u8[28] = [0; 28],
+    second: u8[28] = [0; 28],
+    error: u64 = 0,
+}
+
+let S_BINDING: u32 = 1;
+let S_BOUND: u32 = 2;
+let S_CONNECTING: u32 = 3;
+let S_CONNECTED: u32 = 4;
+let S_START_LISTEN: u32 = 5;
+let S_LISTENER: u32 = 6;
+let S_CLOSED: u32 = 7;
+
+struct Socket {
+    fd: i64 = -1,
+    family: u64 = 0,
+    udp: bool = false,
+    phase: u32 = 0,
+    error: i64 = 0,
+    refs: i64 = 1,
+    generation: u64 = 0,
+    bound: u8[28] = [0; 28],
+    peer: u8[28] = [0; 28],
+    backlog: u64 = 128,
+    buffer: i64 = -1,
+    pending: i64 = 0,
+    flushing: bool = false,
+    write_error: i64 = 0,
+    settings: u64[7] = [0,7200000000000,75000000000,9,64,65536,65536],
+}
+
+struct SocketRef {
+    key: u64 = 0,
+    generation: u64 = 0,
+    events: u32 = 0,
+    permit: u64 = 0,
+}
+
 root struct Preview2 {
+    // Network access is denied unless the embedder explicitly opts in.
+    allow_loopback: bool = false,
+    allow_net: bool = false,
+    max_sockets: i64 = 64,
+    next_net: u64 = 0,
+    sockets: dictionary<u64, Socket> = dictionary<u64, Socket> {},
+    send_buffers: u8[>..] = [],
+    free_buffers: i64[>..] = [],
+    socket_waits: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    socket_inputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    socket_outputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    datagram_streams: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    resolvers: dictionary<u64, Resolver> = dictionary<u64, Resolver> {},
+    net: NetworkTypes = NetworkTypes {},
     mounts: Mount[>..] = [],
     mount_names: u8[>..] = [],
     descriptors: dictionary<u64, FileAccess> = dictionary<u64, FileAccess> {},
@@ -99,6 +167,7 @@ root struct Preview2 {
     own_output: i64 = 0,
     next_output: u64 = 0,
     outputs: dictionary<u64, Output> = dictionary<u64, Output> {},
+    stdio_wait: u32 = 0,
     pollable: u32 = 0,
     own_poll: i64 = 0,
     indices: i64 = 0,

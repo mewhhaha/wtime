@@ -39,3 +39,22 @@ fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 {
     let _ = arg;
     return -38;
 }
+fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {
+    let _ = op;
+    let _ = fd;
+    let _ = arg;
+    let _ = data;
+    return -38;
+}
+fn native_send(fd: i64, data: const u8[:], to: const u8[:]) -> i64 {
+    let _ = fd;
+    let _ = data;
+    let _ = to;
+    return -38;
+}
+fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 {
+    let _ = fd;
+    let _ = data;
+    let _ = from;
+    return -38;
+}

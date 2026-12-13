@@ -14,7 +14,8 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
+    return name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
+        name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
         name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
         name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
@@ -31,10 +32,25 @@ fn process_import(name: const u8[:]) -> bool {
 // Bind only named imports of the compiler's own trusted support module.
 // ptrs selects which Linux syscall arguments are offsets into private memory.
 fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {
-    let regs: u8[5] = [RDI, RSI, RDX, R10, R8];
+    let regs: u8[6] = [RDI, RSI, RDX, R10, R8, R9];
     for i in argc {
         x64_mov_rm(a, true, regs[i], RSP, (argc - (i as i32)) * 8);
         if ((ptrs >> (i as u32)) & 1) != 0 { x64_add_rr(a, true, regs[i], R12); }
+    }
+    if number == 44 || number == 45 {
+        // wt_send and wt_recv checked the entire payload with guest_check.
+        // Keep sockaddr and socklen in support memory, and translate only
+        // the data pointer to the trusted runner's linear memory.
+        x64_mov_rm(a, true, RAX, R15, SAVED_BASE);
+        x64_add_rr(a, true, RSI, RAX);
+        if number == 44 {
+            // Linux requires a null destination for a connected TCP send.
+            x64_test_rr(a, true, R9, R9);
+            let addressed = x64_new_label(a);
+            x64_jcc(a, CC_NE, addressed);
+            x64_xor_rr(a, false, R8, R8);
+            x64_bind(a, addressed);
+        }
     }
     x64_mov_ri32(a, RAX, number);
     x64_syscall(a);
@@ -130,6 +146,19 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_pread" { process_syscall(a, 17, 4, 2); }
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
+    else if name == "sys_socket" { process_syscall(a, 41, 3, 0); }
+    else if name == "sys_bind" { process_syscall(a, 49, 3, 2); }
+    else if name == "sys_connect" { process_syscall(a, 42, 3, 2); }
+    else if name == "sys_listen" { process_syscall(a, 50, 2, 0); }
+    else if name == "sys_accept" { process_syscall(a, 288, 4, 6); }
+    else if name == "sys_local" { process_syscall(a, 51, 3, 6); }
+    else if name == "sys_remote" { process_syscall(a, 52, 3, 6); }
+    else if name == "sys_shutdown" { process_syscall(a, 48, 2, 0); }
+    else if name == "sys_set_option" { process_syscall(a, 54, 5, 8); }
+    else if name == "sys_sock_error" { process_syscall(a, 55, 5, 24); }
+    else if name == "sys_poll_many" { process_syscall(a, 7, 3, 1); }
+    else if name == "sys_send_guest" { process_syscall(a, 44, 6, 16); }
+    else if name == "sys_recv_guest" { process_syscall(a, 45, 6, 48); }
     else if name == "sys_lseek" { process_syscall(a, 8, 3, 0); }
     else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
     else if name == "sys_fdatasync" { process_syscall(a, 75, 1, 0); }

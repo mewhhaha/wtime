@@ -41,8 +41,51 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
-def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
+def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     import build
+
+    wasm = tmp / f"{name}.wasm"
+    elf = wasm.with_suffix(".elf")
+    build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], f"test_{name}.goose")
+    cache = tmp / "cache"
+    cache.mkdir(exist_ok=True)
+    build.link_linux_host(goosew, bootstrap, build.digest(Path(bootstrap)), cache, "-O2", wasm, elf)
+    return elf
+
+
+def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
+    import socket
+    import time
+
+    elf = build_linux_test(tmp, "preview2_network", goosew, bootstrap)
+    root = ROOT / "tests/fixtures/wasi"
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(15)
+        cmd = [elf, "--allow-files", root, "--", root / "network.wasm", root / "udp.wasm",
+               root / "tcp.wasm", str(server.getsockname()[1])]
+        with subprocess.Popen(cmd) as proc:
+            try:
+                with server.accept()[0] as conn:
+                    conn.settimeout(15)
+                    time.sleep(0.06)
+                    received = bytearray()
+                    while chunk := conn.recv(8192):
+                        received.extend(chunk)
+                        if len(received) % (256 * 1024) < len(chunk):
+                            time.sleep(0.005)
+                assert proc.wait(timeout=15) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    pattern = bytes(((i * 31) ^ (i >> 7)) & 255 for i in range(32768))
+    assert received == pattern * 64 + pattern[:137], f"TCP payload mismatch ({len(received)} bytes)"
+    print("  [PASS] Preview 2 slow TCP reader, stream quota, UDP reassociation, permits, localhost and denial")
+
+
+def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     import resource
 
     root = tmp / "mount"
@@ -53,13 +96,7 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     shutil.copyfile(ROOT / "tests/fixtures/wasi/filesystem.wasm", root / "filesystem.wasm")
     for name in ("one.txt", "two.txt"):
         (root / "sub" / name).touch()
-    wasm = tmp / "preview2-files.wasm"
-    elf = wasm.with_suffix(".elf")
-    build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], "test_preview2_files.goose")
-    cache = tmp / "cache"
-    cache.mkdir()
-    build.link_linux_host(goosew, bootstrap, build.digest(Path(bootstrap)), cache, "-O2", wasm, elf)
+    elf = build_linux_test(tmp, "preview2_files", goosew, bootstrap)
 
     def limit_descriptors():
         # Ten leaked opens would exhaust this process before it could
@@ -950,6 +987,7 @@ def main() -> int:
         print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
         if sys.platform == "linux" and os.uname().machine == "x86_64":
             test_preview2_files(tmp, goosew, bootstrap)
+            test_preview2_network(tmp, goosew, bootstrap)
         random_host = build_test(tmp, "preview2_random", goosew, bootstrap)
         fixtures = ROOT / "tests/fixtures/wasi"
         run([str(random_host), "--allow-files", str(fixtures), "--",

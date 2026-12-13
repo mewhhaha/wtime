@@ -8,3 +8,6 @@ extern fn native_mutate(path: const u8[:], dest: const u8[:], fd: i64, other: i6
 extern fn native_read(buf: u8[:], fd: i64, offset: i64, op: i64) -> i64 = "wt_read";
 extern fn native_write(buf: const u8[:], fd: i64, offset: i64, op: i64) -> i64 = "wt_write";
 extern fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 = "wt_ctl";
+extern fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 = "wt_socket";
+extern fn native_send(fd: i64, data: const u8[:], to: const u8[:]) -> i64 = "wt_send";
+extern fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 = "wt_recv";

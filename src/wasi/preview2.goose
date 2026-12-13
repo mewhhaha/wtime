@@ -14,11 +14,15 @@ import runtime.store;
 
 import wasi.context;
 import wasi.fs_types;
+import wasi.net_types;
+import wasi.sockets;
+import wasi.socket_io;
 import wasi.filesystem;
 
 fn add_poll(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64) -> wcomp::ComponentError {
     let group = wcomp::linker_instance(l, 0, "wasi:io/poll@0.2.0");
     let clock = wcomp::linker_instance(l, 0, "wasi:clocks/monotonic-clock@0.2.0");
+    ctx.stdio_wait = wcomp::fresh_resource_type_id();
     ctx.pollable = wcomp::fresh_resource_type_id();
     ctx.own_poll = wcomp::handle_type(l, ctx.pollable, true);
     let borrow = wcomp::handle_type(l, ctx.pollable, false);
@@ -98,6 +102,8 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
     if zero.kind != wcomp::ComponentErrorKind.None { return zero; }
     let blocking = wcomp::linker_func(l, streams, "[method]output-stream.blocking-write-zeroes-and-flush", zero_args, ctx.write_result, P2_ZEROES_FLUSH);
     if blocking.kind != wcomp::ComponentErrorKind.None { return blocking; }
+    let drain = wcomp::linker_func(l, streams, "[method]output-stream.flush", out, ctx.write_result, P2_ASYNC_FLUSH);
+    if drain.kind != wcomp::ComponentErrorKind.None { return drain; }
     let flush = wcomp::linker_func(l, streams, "[method]output-stream.blocking-flush", out, ctx.write_result, P2_FLUSH);
     if flush.kind != wcomp::ComponentErrorKind.None { return flush; }
     let sub = wcomp::linker_func(l, streams, "[method]output-stream.subscribe", out, ctx.own_poll, P2_OUT_SUBSCRIBE);
@@ -190,6 +196,8 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     if stdio.kind != wcomp::ComponentErrorKind.None { return stdio; }
     let files = add_filesystem(l, ctx);
     if files.kind != wcomp::ComponentErrorKind.None { return files; }
+    let sockets = add_sockets(l, ctx);
+    if sockets.kind != wcomp::ComponentErrorKind.None { return sockets; }
     let exits = wcomp::linker_instance(l, 0, "wasi:cli/exit@0.2.0");
     let status: i64[1] = [ctx.unit_result];
     let e = wcomp::linker_func(l, exits, "exit", status, 0, P2_EXIT);
@@ -198,7 +206,8 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     return wcomp::linker_func(l, exits, "exit-with-code", code, 0, P2_EXIT_CODE);
 }
 
-fn p2_emit(entry: Output&, bytes: const u8[:]) -> i64 {
+fn p2_emit(ctx: Preview2&, entry: Output&, socket: u64, blocking: bool, bytes: const u8[:]) -> i64 {
+    if socket != 0 { return tcp_write(ctx, socket, bytes, blocking, false); }
     if entry.file.fd >= 0 { return write_file_stream(entry.file, bytes); }
     let stream = entry.stream;
     if stream == P2_STDOUT { write_stdout(bytes); } else { write_stderr(bytes); }
@@ -218,11 +227,24 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key, found = wcomp::get_payload(inst.resources, ctx.output, args[0].bits as u32, ctx.output);
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
+    var socket: u64 = 0;
+    let target = ctx.socket_outputs.get(key);
+    if target {
+        if id == P2_OUT_SUBSCRIBE { return net_pollable(ctx, inst, result, target); }
+        socket = target.key;
+    }
     let entry = ctx.outputs.get(key);
     if entry {
         if id == P2_OUT_SUBSCRIBE && entry.file.fd >= 0 { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
-        if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, ctx.output, entry.stream as u64); }
+        if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
         if id == P2_CHECK_WRITE {
+            if socket != 0 {
+                let cap = tcp_capacity(ctx, socket);
+                entry.permit = if cap < 0 { 0 } else { cap as u64 };
+                if cap < 0 { return stream_failed(ctx, inst, result, ctx.check_result, cap); }
+                result = wcomp::variant_value(inst, ctx.check_result, 0, wcomp::ComponentVal { ty: wcomp::U64, bits: entry.permit, .. });
+                return wcomp::ComponentError {};
+            }
             let bit: i64 = 1 << entry.stream;
             let ready = if entry.file.fd >= 0 { 1 } else { stdio_poll(bit, 0) };
             if ready > 0 && (ready & (bit << 3)) != 0 {
@@ -234,8 +256,18 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             result = wcomp::variant_value(inst, ctx.check_result, 0, wcomp::ComponentVal { ty: wcomp::U64, bits: entry.permit, .. });
             return wcomp::ComponentError {};
         }
+        let blocking = id == P2_WRITE_FLUSH || id == P2_ZEROES_FLUSH || id == P2_FLUSH;
+        if id == P2_FLUSH || id == P2_ASYNC_FLUSH {
+            entry.permit = 0;
+            if socket != 0 {
+                let rc = tcp_write(ctx, socket, "", blocking, true);
+                if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
+            }
+            result.ty = ctx.write_result;
+            return wcomp::ComponentError {};
+        }
         let zeroes = id == P2_ZEROES || id == P2_ZEROES_FLUSH;
-        let size: u64 = if zeroes { args[1].bits } else if id == P2_FLUSH { 0 } else { args[1].length as u64 };
+        let size: u64 = if zeroes { args[1].bits } else { args[1].length as u64 };
         var msg: u8[..128] = "";
         if id == P2_WRITE || id == P2_ZEROES {
             if size > entry.permit {
@@ -257,12 +289,12 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             var remaining = size as i64;
             while remaining > 0 {
                 let n = if remaining > chunk.len { chunk.len } else { remaining };
-                let rc = p2_emit(entry, chunk[..n]);
+                let rc = p2_emit(ctx, entry, socket, blocking, chunk[..n]);
                 if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
                 remaining -= n;
             }
         } else if !zeroes && size > 0 {
-            let rc = p2_emit(entry, wcomp::byte_contents(inst, args[1]));
+            let rc = p2_emit(ctx, entry, socket, blocking, wcomp::byte_contents(inst, args[1]));
             if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
         }
         result.ty = ctx.write_result;
@@ -272,8 +304,8 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
 }
 
 fn p2_stdio_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&,
-    kind: u32, fd: u64) -> wcomp::ComponentError {
-    let h, e = wcomp::new_host_own(inst.resources, ctx.pollable, kind, fd);
+    fd: u64) -> wcomp::ComponentError {
+    let h, e = wcomp::new_host_own(inst.resources, ctx.pollable, ctx.stdio_wait, fd);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
     result.ty = ctx.own_poll;
     result.bits = h.table_id as u64;
@@ -284,9 +316,11 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key, found = wcomp::get_payload(inst.resources, ctx.input, args[0].bits as u32, ctx.input);
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
+    let target = ctx.socket_inputs.get(key);
     if id == P2_IN_SUBSCRIBE {
+        if target { return net_pollable(ctx, inst, result, target); }
         if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
-        return p2_stdio_pollable(ctx, inst, result, ctx.input, 0);
+        return p2_stdio_pollable(ctx, inst, result, 0);
     }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
     let blocking = id == P2_BLOCK_READ || id == P2_BLOCK_SKIP;
@@ -297,7 +331,12 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     var closed = ctx.closed_inputs.contains(key);
     if !closed && want > 0 {
         let file = ctx.file_inputs.get(key);
-        if file {
+        if target {
+            inst.bytes.resize(start+want, 0);
+            n = tcp_read(ctx, s, target.key, inst.bytes[start..], blocking);
+            inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
+            if n < 0 && n != -11 { return stream_failed(ctx, inst, result, ty, n); }
+        } else if file {
             inst.bytes.resize(start+want, 0);
             n = read_file_stream(file, inst.bytes[start..]);
             inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
@@ -340,6 +379,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
 }
 
 struct Subscription {
+    network: i64 = -1,
     mask: i64 = 0,
     deadline: u64 = 0,
 }
@@ -349,6 +389,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     let count: i64 = if id == P2_POLL { arg.length } else { 1 };
     if count == 0 { return wcomp::canon_error("poll list must not be empty"); }
     var events: Subscription[>..] = [];
+    var sockets: u8[>..] = [];
     var mask: i64 = 0;
     var earliest: u64 = 0xffffffffffffffff;
     var timer = false;
@@ -361,7 +402,11 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             events.push(Subscription { deadline: p.key, .. });
             if p.key < earliest { earliest = p.key; }
             timer = true;
-        } else if (p.kind == ctx.input || p.kind == ctx.output) && p.key <= 2 {
+        } else if p.kind == ctx.net.wait {
+            let pos = network_event(ctx, p.key, sockets);
+            events.push(Subscription { network: pos, .. });
+            if pos < 0 { earliest = 0; timer = true; }
+        } else if p.kind == ctx.stdio_wait && p.key <= 2 {
             let bit: i64 = 1 << (p.key as u32);
             mask |= bit;
             events.push(Subscription { mask: bit, .. });
@@ -378,10 +423,16 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             timeout = if ms > 10 { 10 } else { ms as i64 };
         }
         if mask != 0 {
-            ready = stdio_poll(mask, timeout);
+            ready = stdio_poll(mask, if sockets.len == 0 { timeout } else { 0 });
             if ready == -4 { now = wasi_peek_time(s, 1); continue; }
             if ready < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "stdio polling unavailable on this host"); }
-        } else if timeout > 0 { sleep_ms(timeout); }
+        } else if sockets.len == 0 && timeout > 0 { sleep_ms(timeout); }
+        if sockets.len > 0 {
+            let n = poll_network(sockets, if ready > 0 { 0 } else { timeout });
+            if n == -4 { now = wasi_peek_time(s, 1); continue; }
+            if n < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "socket poll failed"); }
+            if n != 0 { ready |= 64; }
+        }
         if !immediate && ready == 0 && s.wasi_virtual_clock && timer { wasi_advance(s, earliest-now); }
         now = wasi_peek_time(s, 1);
         if ready != 0 || id == P2_READY || (timer && now >= earliest) { break; }
@@ -394,7 +445,9 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         result.first = inst.children.len;
         for i in count {
             let event = events[i];
-            if (event.mask != 0 && (event.mask & ready) != 0) || (event.mask == 0 && event.deadline <= now) {
+            let active = if event.network >= 0 { sockets[event.network+6] != 0 || sockets[event.network+7] != 0 }
+                         else if event.mask != 0 { (event.mask & ready) != 0 } else { event.deadline <= now };
+            if active {
                 inst.children.push(wcomp::ComponentVal { ty: wcomp::U32, bits: i as u64, .. });
                 result.length += 1;
             }
@@ -423,12 +476,14 @@ fn p2_environment(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
 fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
+        release_socket(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_file(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         if event.destructor.payload.kind == ctx.input { let _ = ctx.closed_inputs.remove(event.destructor.payload.key); }
         if event.destructor.payload.kind == ctx.output { let _ = ctx.outputs.remove(event.destructor.payload.key); }
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if id >= NET_INSTANCE && id <= NET_SUBSCRIBE { return socket_call(ctx, inst, id, args, result); }
     if id >= FS_DIRS && id <= FS_ERROR { return file_call(ctx, s, inst, id, args, result); }
     if id >= P2_RANDOM_BYTES && id <= P2_INSECURE_SEED {
         return p2_random(s, inst, ctx.bytes_ty, ctx.seed_ty, id, args, result);
@@ -442,7 +497,7 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         ctx.next_input += 1;
         return p2_handle(inst, result, ctx.input, ctx.own_input, ctx.next_input);
     } else if id >= P2_READ && id <= P2_IN_SUBSCRIBE { return p2_read(ctx, s, inst, id, args, result); }
-    else if id == P2_WRITE_FLUSH || id == P2_ZEROES || id == P2_ZEROES_FLUSH || (id >= P2_CHECK_WRITE && id <= P2_OUT_SUBSCRIBE) {
+    else if id == P2_ASYNC_FLUSH || id == P2_WRITE_FLUSH || id == P2_ZEROES || id == P2_ZEROES_FLUSH || (id >= P2_CHECK_WRITE && id <= P2_OUT_SUBSCRIBE) {
         return p2_output(ctx, inst, id, args, result);
     } else if id == P2_POLL || id == P2_BLOCK || id == P2_READY {
         return p2_poll(ctx, s, inst, id, args[0], result);

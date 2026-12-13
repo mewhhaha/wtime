@@ -64,30 +64,6 @@ fn list_element(l: const ComponentLinker&, ty: i64) -> i64 {
     return l.fields[rt.first].ty;
 }
 
-fn lift_list(inst: ComponentInstance&, s: const wrt::Store&, mem: i64, ty: i64,
-    ptr: u64, length: u64) -> ComponentVal, ComponentError {
-    if byte_list(inst.bindings, ty) { return lift_bytes(inst, s, mem, ty, ptr, length); }
-    let elem = list_element(inst.bindings, ty);
-    if elem != U32 && handle_kind(inst.bindings, elem) == 0 { return ComponentVal {}, canon_error("unsupported list element"); }
-    if length > (inst.limits.max_list_elements as u64) {
-        return ComponentVal {}, component_error(ComponentErrorKind.LimitExceeded, "list length exceeds limit");
-    }
-    let range = check_range(s, mem, ptr, length*4, 4);
-    if range.kind != ComponentErrorKind.None { return ComponentVal {}, range; }
-    let start = inst.children.len;
-    for i in (length as i64) {
-        let raw, _ = wrt::mem_load_u32(s, mem as u32, ptr+(i as u64)*4);
-        var value = raw;
-        if elem != U32 {
-            let passed, e = pass_handle(inst, elem, raw, false);
-            if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
-            value = passed;
-        }
-        inst.children.push(ComponentVal { ty: elem, bits: value as u64, .. });
-    }
-    return ComponentVal { ty: ty, length: length as i64, first: start, .. }, ComponentError {};
-}
-
 fn variant_value(inst: ComponentInstance&, ty: i64, tag: u64, payload: ComponentVal) -> ComponentVal {
     let index = inst.children.len;
     inst.children.push(payload);

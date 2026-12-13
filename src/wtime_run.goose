@@ -21,7 +21,7 @@ import component.binary;
 fn main() {
     let argv = args();
     if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
-        write_stdout("usage: wtime-run [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
         exit(0);
     }
     let cmd = argv[1];
@@ -108,11 +108,17 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+    if cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
         var path: i64 = if cmd == "run" { 2 } else { 1 };
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
-        while path < argv.len && (mount_option(argv[path]) || argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+        while path < argv.len && (argv[path] == "--allow-net" || argv[path] == "--allow-loopback" || mount_option(argv[path]) || argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+            if argv[path] == "--allow-net" || argv[path] == "--allow-loopback" {
+                ctx.allow_net = argv[path] == "--allow-net";
+                ctx.allow_loopback = !ctx.allow_net;
+                path += 1;
+                continue;
+            }
             if mount_option(argv[path]) {
                 let opt = argv[path];
                 let ro = starts_with(opt, "--ro-dir");

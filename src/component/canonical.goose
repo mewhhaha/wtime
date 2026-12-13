@@ -108,6 +108,91 @@ recursive fn flat_params(l: const ComponentLinker&, ty: i64, params: wtype::ValT
     return true;
 }
 
+// A list stores elements in their aligned memory layout, not their flat
+// call layout. Reserve sibling slots before lifting any nested children.
+recursive fn lift_list(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions, ty: i64,
+    ptr: u64, length: u64, depth: i64) -> ComponentVal, ComponentError {
+    let mem = options.memory;
+    if byte_list(inst.bindings, ty) { return lift_bytes(inst, s, mem, ty, ptr, length); }
+    let elem = list_element(inst.bindings, ty);
+    let layout = abi_layout(inst.bindings, elem);
+    if length > (inst.limits.max_list_elements as u64) {
+        return ComponentVal {}, component_error(ComponentErrorKind.LimitExceeded, "list length exceeds limit");
+    }
+    if layout.size > 4294967295 { return ComponentVal {}, canon_error("list byte size overflow"); }
+    let range = check_range(s, mem, ptr, length*(layout.size as u64), layout.alignment);
+    if range.kind != ComponentErrorKind.None { return ComponentVal {}, range; }
+    let start = inst.children.len;
+    inst.children.resize(start+(length as i64), ComponentVal {});
+    for i in (length as i64) {
+        let v, e = lift_memory(inst, s, options, elem, ptr+((i*layout.size) as u64), depth-1);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        inst.children[start+i] = v;
+    }
+    return ComponentVal { ty: ty, length: length as i64, first: start, .. }, ComponentError {};
+}
+
+recursive fn lift_memory(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions, ty: i64,
+    ptr: u64, depth: i64) -> ComponentVal, ComponentError {
+    if depth <= 0 { return ComponentVal {}, canon_error("parameter nesting limit exceeded"); }
+    let mem = options.memory;
+    let layout = abi_layout(inst.bindings, ty);
+    let range = check_range(s, mem, ptr, layout.size as u64, layout.alignment);
+    if range.kind != ComponentErrorKind.None { return ComponentVal {}, range; }
+    if ty == STRING || list_element(inst.bindings, ty) != 0 {
+        let data, _ = wrt::mem_load_u32(s, mem as u32, ptr);
+        let n, _ = wrt::mem_load_u32(s, mem as u32, ptr+4);
+        if ty != STRING { return lift_list(inst, s, options, ty, data, n, depth); }
+        if options.encoding != 0 { return ComponentVal {}, canon_error("expected UTF-8 string encoding"); }
+        let str, e = lift_bytes(inst, s, mem, ty, data, n);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        if !wdec::is_valid_utf8(byte_contents(inst, str)) { return ComponentVal {}, canon_error("invalid UTF-8 string"); }
+        return str, ComponentError {};
+    }
+    let count = discriminants(inst.bindings, ty);
+    if count > 0 || direct_value(inst.bindings, ty) {
+        let width = if count > 0 { discriminant_size(count) } else { layout.size };
+        var bits: u64 = 0;
+        for i in width { bits |= (wrt::mem_read_u8(s, mem as u32, ptr+(i as u64)) as u64) << (8*i); }
+        if count > 0 {
+            if bits >= (count as u64) { return ComponentVal {}, canon_error("invalid variant discriminant"); }
+            let t = inst.bindings.types[ty-128];
+            let j = if t.tag == 0x6b { (bits as i64)-1 } else { bits as i64 };
+            if j >= 0 && inst.bindings.fields[t.first+j].ty != 0 {
+                let v, e = lift_memory(inst, s, options, inst.bindings.fields[t.first+j].ty, ptr+(layout.payload as u64), depth-1);
+                if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+                return variant_value(inst, ty, bits, v), ComponentError {};
+            }
+        } else if handle_kind(inst.bindings, ty) != 0 {
+            let passed, e = pass_handle(inst, ty, bits as u32, false);
+            if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+            bits = passed;
+        } else if ty == CHAR && !valid_char(bits) { return ComponentVal {}, canon_error("invalid Unicode scalar value"); }
+        else if ty == BOOL && bits != 0 { bits = 1; }
+        else if single_flags(inst.bindings, ty) {
+            let t = inst.bindings.types[ty-128];
+            bits &= ((1 as u64) << ((t.end-t.first) as u64))-1;
+        }
+        return ComponentVal { ty: ty, bits: bits, .. }, ComponentError {};
+    }
+    if ty < 128 { return ComponentVal {}, canon_error("unsupported memory parameter"); }
+    let t = inst.bindings.types[ty-128];
+    if t.tag != 0x72 && t.tag != 0x6f { return ComponentVal {}, canon_error("unsupported memory parameter"); }
+    let start = inst.children.len;
+    inst.children.resize(start+t.end-t.first, ComponentVal {});
+    var offset: i64 = 0;
+    for i in t.first..t.end {
+        let child = inst.bindings.fields[i].ty;
+        let field = abi_layout(inst.bindings, child);
+        offset = align_to(offset, field.alignment);
+        let v, e = lift_memory(inst, s, options, child, ptr+(offset as u64), depth-1);
+        if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
+        inst.children[start+i-t.first] = v;
+        offset += field.size;
+    }
+    return ComponentVal { ty: ty, length: t.end-t.first, first: start, .. }, ComponentError {};
+}
+
 recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions, ty: i64,
     cursor: i64, depth: i64) -> ComponentVal, ComponentError {
     if depth <= 0 { return ComponentVal {}, canon_error("parameter nesting limit exceeded"); }
@@ -119,7 +204,7 @@ recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: 
         return str, ComponentError {};
     }
     if list_element(inst.bindings, ty) != 0 {
-        return lift_list(inst, s, options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
+        return lift_list(inst, s, options, ty, s.stack[cursor].lo, s.stack[cursor+1].lo, depth);
     }
     if direct_value(inst.bindings, ty) || discriminants(inst.bindings, ty) != 0 {
         var arg, e = lift_scalar(inst.bindings, ty, s.stack[cursor]);

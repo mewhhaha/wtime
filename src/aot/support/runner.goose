@@ -191,3 +191,80 @@ export fn wt_write(src: i64, size: i64, fd: i64, offset: i64, op: i64) -> i64 {
     if op == 1 { return sys_write(fd, buf[..n]); }
     return sys_pwrite(fd, buf[..n], offset);
 }
+
+// Nonblocking IPv4/IPv6 operations for the trusted host only. Address
+// structures stay in the helper. Payloads use the runner's checked range.
+extern fn sys_socket(family: i64, kind: i64, proto: i64) -> i64;
+extern fn sys_bind(fd: i64, addr: u8[28]&, size: i64) -> i64;
+extern fn sys_connect(fd: i64, addr: u8[28]&, size: i64) -> i64;
+extern fn sys_listen(fd: i64, backlog: i64) -> i64;
+extern fn sys_accept(fd: i64, addr: u8[28]&, size: u32[1]&, flags: i64) -> i64;
+extern fn sys_local(fd: i64, addr: u8[28]&, size: u32[1]&) -> i64;
+extern fn sys_remote(fd: i64, addr: u8[28]&, size: u32[1]&) -> i64;
+extern fn sys_shutdown(fd: i64, how: i64) -> i64;
+extern fn sys_sock_error(fd: i64, level: i64, opt: i64, out: u32[1]&, size: u32[1]&) -> i64;
+extern fn sys_set_option(fd: i64, level: i64, opt: i64, value: u32[1]&, size: i64) -> i64;
+extern fn sys_poll_many(fds: u8[2048]&, count: i64, timeout: i64) -> i64;
+extern fn sys_send_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: i64) -> i64;
+extern fn sys_recv_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: u32[1]&) -> i64;
+
+export fn wt_socket(op: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
+    if op == 0 {
+        if (fd != 2 && fd != 10) || (arg != 1 && arg != 2) { return -22; }
+        return sys_socket(fd, arg | 0x80800, 0);
+    }
+    if op == 3 { return sys_listen(fd, arg); }
+    if op == 7 { return sys_shutdown(fd, arg); }
+    if op == 8 {
+        var err: u32[1] = [0];
+        var len: u32[1] = [4];
+        let rc = sys_sock_error(fd, 1, 4, err, len);
+        return if rc < 0 { rc } else { 0-(err[0] as i64) };
+    }
+    if op == 9 {
+        if size < 0 || size > 2048 || size%8 != 0 { return -22; }
+        var events: u8[2048] = [0; 2048];
+        guest_copy(ptr, events[..size]);
+        let rc = sys_poll_many(events, size/8, arg);
+        if rc >= 0 { guest_store(ptr, events[..size]); }
+        return rc;
+    }
+    if op == 10 || op == 11 {
+        if arg < 1 || arg > 255 { return -22; }
+        var ttl: u32[1] = [arg as u32];
+        if op == 10 { return sys_set_option(fd, 0, 2, ttl, 4); } // IP_TTL
+        return sys_set_option(fd, 41, 16, ttl, 4); // IPV6_UNICAST_HOPS
+    }
+    var addr: u8[28] = [0; 28];
+    var len: u32[1] = [28];
+    if size != 28 { return -22; }
+    if op == 1 || op == 2 {
+        guest_copy(ptr, addr);
+        if op == 1 { return sys_bind(fd, addr, 28); }
+        return sys_connect(fd, addr, 28);
+    }
+    var rc: i64 = -22;
+    if op == 4 { rc = sys_accept(fd, addr, len, 0x80800); }
+    if op == 5 { rc = sys_local(fd, addr, len); }
+    if op == 6 { rc = sys_remote(fd, addr, len); }
+    if rc >= 0 { guest_store(ptr, addr); }
+    return rc;
+}
+
+export fn wt_send(fd: i64, ptr: i64, size: i64, dest: i64, len: i64) -> i64 {
+    if len != 0 && len != 28 { return -22; }
+    guest_check(ptr, size);
+    var addr: u8[28] = [0; 28];
+    if len != 0 { guest_copy(dest, addr); }
+    return sys_send_guest(fd, ptr, size, 0x4000, addr, len); // MSG_NOSIGNAL
+}
+
+export fn wt_recv(fd: i64, ptr: i64, size: i64, src: i64, len: i64) -> i64 {
+    if len != 0 && len != 28 { return -22; }
+    guest_check(ptr, size);
+    var addr: u8[28] = [0; 28];
+    var n: u32[1] = [28];
+    let rc = sys_recv_guest(fd, ptr, size, 0, addr, n);
+    if rc >= 0 && len != 0 { guest_store(src, addr); }
+    return rc;
+}
