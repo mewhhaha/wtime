@@ -411,7 +411,21 @@ All six CLI results matched the Rust status, stdout and stderr. Two execute comm
 | `p3-clocks`, `p3-timers` | `wasi_p3.rs` | Signed seconds and nanoseconds, positive resolutions, no terminals by default. Six Stores wait for 40 ms on one thread. Each reports at least 30 ms and the group finishes in under 210 ms |
 | `p3-task` | `component_async_03.rs` | A missing task return on a void call and a duplicate return both fail. Each error unwinds its task frame |
 
-[Polling](../src/component/tasks.goose) keeps each invocation's interpreter frames in its Store and resumes after the timer import. Only top-level asynchronous lifts can use this scheduler. Direct calls wait inline. The channel implementation supports byte streams and immediate scalar futures, including CLI completion results. The CLI embedding test supplies buffered stdin. Inherited Preview 3 stdin still needs a direct guest test. Outstanding areas include callback-driven lifts, waitable sets, cancellation, nested handle namespaces, general asynchronous I/O, filesystem, HTTP and sockets. These results cover interpreted components on Linux x64. Native component artifacts remain separate work.
+[Polling](../src/component/tasks.goose) keeps each invocation's interpreter frames in its Store and resumes after the timer import. Only top-level asynchronous lifts can use this scheduler. Direct calls wait inline. The CLI embedding test supplies buffered stdin. Inherited Preview 3 stdin still needs a direct guest test.
+
+### Component Model async 0.3
+
+The [async guest checks](../src/test_component_async.goose) use six additional distinct binaries from the Rust `component_async_03.rs` tests. The host capture verifies their bytes under `tests/fixtures/component/async`. These execute in the Goose interpreter. The corresponding Rust tests run native code.
+
+| Guest | Checks |
+| --- | --- |
+| `builtins` | Typed future and stream operations, backpressure, a dropped writer event, error-context debug string and host addition. The synchronous and polled calls return 69 and 129. A synchronous import for an async declaration fails. A host that yields twice returns 89 on resumption. |
+| `callback` | WAIT on a joined reader, event delivery, callback exit and cleanup. Two calls return 104 and 204. |
+| `nested`, `realloc` | A sibling cannot drop a raw future handle. Calling a builtin during realloc fails before changing backpressure. |
+| `rollback` | Missing host results trap. An invalid Unicode argument restores the preceding owned resource. Dropping the saved handle calls the destructor once. |
+| `wait` | A blocked read commits 9876 before the guest resumes with event code 4. Waiting on an empty set traps. An empty poll zeroes both words and rejects an unaligned pointer. |
+
+The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O, Preview 3 files, sockets and HTTP, and native component artifacts.
 
 ## Binding generator
 

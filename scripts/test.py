@@ -1086,6 +1086,12 @@ def main() -> int:
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
         test_component_execution(tmp, goosew, bootstrap)
+        async_calls = build_test(tmp, "component_async", goosew, bootstrap)
+        component_guests = ROOT / "tests/fixtures/component/async"
+        calls = ("builtins", "callback", "rollback", "realloc", "nested", "wait")
+        run([str(async_calls), "--allow-files", str(component_guests), "--",
+             *(str(component_guests / f"{name}.wasm") for name in calls)])
+        print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
         command = run([sys.executable, "-B", "scripts/check_component_commands.py",
                        "--runner", str(build_dir / "wtime-run")])
         print("  [P2] " + command.stdout.strip())

@@ -98,7 +98,7 @@ def check(data):
 
 def check_call_fixtures(binaries):
     root = ROOT / "tests/fixtures"
-    paths = sorted((root / "component").glob("*.wasm"))
+    paths = sorted((root / "component").rglob("*.wasm"))
     paths.append(root / "conformance/spin.wasm")
     paths.append(root / "wasi/open-return.wasm")
     paths.extend(sorted((root / "wasi").glob("p3-*.wasm")))

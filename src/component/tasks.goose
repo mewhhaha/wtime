@@ -6,6 +6,9 @@ import runtime.store;
 import component.canonical;
 import component.linker;
 import component.error;
+import component.waitables;
+import component.transfers;
+import types.types;
 
 // Poll one top-level async lift per Store. The core interpreter retains
 // checked frames, fuel, labels and live roots while a host timer is pending.
@@ -32,6 +35,34 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
     inst.parked = false;
     inst.call_depth += 1;
     inst.cooperative = true;
+    var failed = ComponentError {};
+    if inst.lower.adapter >= 0 { failed = drive_lower(eng, s, inst, inst.lower, H); }
+    else if inst.waiting.set != 0 && !s.cancelled {
+        let target = inst.waiting;
+        inst.waiting = WaitTarget {};
+        let code, err = poll_set(s, inst, target, true);
+        s.pause_after_host = false;
+        failed = err;
+        if code != 0 { s.stack[s.stack.len-1] = wtype::val_u32(code); }
+    }
+    if failed.kind != ComponentErrorKind.None {
+        s.frames.clear();
+        s.locals.clear();
+        s.labels.clear();
+        s.stack.clear();
+        inst.call_depth -= 1;
+        inst.cooperative = false;
+        let task = inst.tasks.pop();
+        finish_transfers(inst, task.mark, false);
+        return -1, failed;
+    }
+    if inst.wake_ns >= 0 {
+        inst.call_depth -= 1;
+        inst.cooperative = false;
+        inst.parked = true;
+        return inst.wake_ns, ComponentError {};
+    }
+    inst.waiting = WaitTarget {};
     let out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
         wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
     };

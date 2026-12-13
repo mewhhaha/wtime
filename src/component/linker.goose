@@ -32,6 +32,8 @@ struct ComponentVal {
     length: i64 = 0,
     // Index into the instance's temporary children for variants and lists.
     first: i64 = -1,
+    // Set only by a cooperative host that wants to be polled again.
+    pending: bool = false,
 }
 
 struct AbiLayout {
@@ -56,6 +58,7 @@ struct TypeField {
 }
 
 struct ComponentFunc {
+    scope: i64 = 0,
     signature: i64,
     host: bool,
     address: u32,
@@ -75,6 +78,7 @@ struct ComponentHostCall {
     requested: i64 = 0,
     id: u32,
     destructor: PendingDtor = PendingDtor {},
+    poll: i64 = -1,
 }
 
 struct ResourceBinding {
@@ -84,6 +88,7 @@ struct ResourceBinding {
 }
 
 struct Adapter {
+    scope: i64 = 0,
     op: u8 = 1,
     inputs: i64 = 0,
     indirect_result: bool = false,
@@ -92,14 +97,44 @@ struct Adapter {
     options: CanonOptions,
 }
 
+struct PendingLower {
+    adapter: i64 = -1,
+    first: i64 = 0,
+    mark: i64 = 0,
+    bytes: i64 = 0,
+    children: i64 = 0,
+    retptr: u64 = 0,
+    poll: i64 = 0,
+}
+
 struct TaskFrame {
+    mark: i64 = 0,
     expected: i64 = 0,
     returned: bool = false,
     value: ComponentVal = ComponentVal {},
     slots: u32[2] = [0; 2],
 }
 
+struct WaitTarget {
+    set: u32 = 0,
+    memory: i64 = -1,
+    ptr: u64 = 0,
+    count: i64 = 0,
+}
+
+struct AsyncObject {
+    handle: u32 = 0,
+    scope: i64 = 0,
+    is_set: bool = false,
+    start: i64 = 0,
+    length: i64 = 0,
+}
+
 struct Channel {
+    scope: i64 = 0,
+    read: WaitTarget = WaitTarget {},
+    write_set: u32 = 0,
+    order: u64 = 0,
     ty: i64 = 0,
     reader: u32 = 0,
     writer: u32 = 0,
@@ -140,9 +175,16 @@ struct Transfer {
 }
 
 root struct ComponentInstance {
+    declaring_scope: i64 = 0,
+    backpressure: u32 = 0,
+    objects: AsyncObject[>..] = [],
+    debug_bytes: u8[>..] = [],
+    next_event: u64 = 1,
+    waiting: WaitTarget = WaitTarget {},
     cooperative: bool = false,
     wake_ns: i64 = -1,
     parked: bool = false,
+    lower: PendingLower = PendingLower {},
     tasks: TaskFrame[>..] = [],
     sync_slots: u32[2] = [0; 2],
     channels: Channel[>..] = [],

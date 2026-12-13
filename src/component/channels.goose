@@ -20,7 +20,7 @@ fn channel_element(inst: const ComponentInstance&, ty: i64) -> i64 {
 }
 
 // Slots are reusable. Guest-visible endpoint numbers never alias a dropped end.
-fn new_channel(inst: ComponentInstance&, ty: i64) -> i64, ComponentError {
+fn new_channel(inst: ComponentInstance&, ty: i64, scope: i64 = 0) -> i64, ComponentError {
     if !channel_type(inst.bindings, ty) { return -1, canon_error("expected a stream or future"); }
     if inst.live_handles+2 > inst.limits.max_resource_handles || inst.next_channel >= 0xffffffff {
         return -1, component_error(ComponentErrorKind.LimitExceeded, "async handle limit exceeded");
@@ -29,7 +29,7 @@ fn new_channel(inst: ComponentInstance&, ty: i64) -> i64, ComponentError {
     for i in index {
         if inst.channels[i].reader == 0 && inst.channels[i].writer == 0 { index = i; break; }
     }
-    let ch = Channel { ty: ty, reader: inst.next_channel as u32, writer: (inst.next_channel+1) as u32, .. };
+    let ch = Channel { scope: scope, ty: ty, reader: inst.next_channel as u32, writer: (inst.next_channel+1) as u32, .. };
     inst.next_channel += 2;
     inst.live_handles += 2;
     if index == inst.channels.len { inst.channels.push(ch); }
@@ -37,14 +37,32 @@ fn new_channel(inst: ComponentInstance&, ty: i64) -> i64, ComponentError {
     return index, ComponentError {};
 }
 
-fn find_channel(inst: const ComponentInstance&, ty: i64, handle: u32, read: bool) -> i64 {
+fn find_channel(inst: const ComponentInstance&, ty: i64, handle: u32, read: bool, scope: i64 = 0) -> i64 {
     if handle == 0 { return -1; }
     for i in inst.channels.len {
         let ch = inst.channels[i];
-        if ch.ty == ty && (if read { ch.reader } else { ch.writer }) == handle
+        if ch.scope == scope && ch.ty == ty && (if read { ch.reader } else { ch.writer }) == handle
             && (ch.host == 0 || ch.host_reads != read) { return i; }
     }
     return -1;
+}
+
+fn stream_width(inst: const ComponentInstance&, index: i64) -> i64 {
+    let elem = channel_element(inst, inst.channels[index].ty);
+    if elem == U8 || elem == S8 { return 1; }
+    if elem == U16 || elem == S16 { return 2; }
+    if elem == U32 || elem == S32 { return 4; }
+    if elem == U64 || elem == S64 { return 8; }
+    return 0;
+}
+
+// Mark a completed read in delivery order, whether or not its endpoint
+// has joined a set yet. The payload is committed when the event is taken.
+fn notify_reader(inst: ComponentInstance&, index: i64) {
+    if inst.channels[index].read.memory >= 0 && inst.channels[index].order == 0 {
+        inst.channels[index].order = inst.next_event;
+        inst.next_event += 1;
+    }
 }
 
 // The packed arena contains only live, unread bytes. A host stream can
@@ -56,7 +74,7 @@ fn consume_bytes(inst: ComponentInstance&, index: i64, n: i64) {
     for j in first..end { inst.channel_bytes[j] = inst.channel_bytes[j+n]; }
     inst.channel_bytes.resize(end, 0);
     inst.channels[index].length -= n;
-    inst.buffered_items -= n;
+    inst.buffered_items -= n/stream_width(inst, index);
     for i in inst.channels.len {
         if inst.channels[i].first > first { inst.channels[i].first -= n; }
     }
@@ -75,7 +93,8 @@ fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64) -> i64 {
         if i != index && inst.channels[i].first >= pos { inst.channels[i].first += n; }
     }
     inst.channels[index].length += n;
-    inst.buffered_items += n;
+    inst.buffered_items += n/stream_width(inst, index);
+    if n > 0 { notify_reader(inst, index); }
     return pos;
 }
 
@@ -87,7 +106,13 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
             inst.buffered_items -= 1;
         }
         inst.channels[index].reader = 0;
-    } else { inst.channels[index].writer = 0; }
+        inst.channels[index].read = WaitTarget {};
+        inst.channels[index].order = 0;
+    } else {
+        inst.channels[index].writer = 0;
+        inst.channels[index].write_set = 0;
+        notify_reader(inst, index);
+    }
     inst.live_handles -= 1;
 }
 
@@ -99,6 +124,7 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     if channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
     inst.channels[index].value = value;
     inst.channels[index].ready = true;
+    notify_reader(inst, index);
     inst.buffered_items += 1;
     return 0, ComponentError {};
 }
@@ -128,28 +154,30 @@ fn pump_stream<H>(inst: ComponentInstance&, index: i64, n: i64) -> ComponentErro
 fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bool,
     mem: i64, ptr: u64, count: i64) -> u32, ComponentError {
     let ch = inst.channels[index];
-    if channel_element(inst, ch.ty) != U8 { return 0, canon_error("unsupported stream element type"); }
+    let width = stream_width(inst, index);
+    if width == 0 { return 0, canon_error("unsupported stream element type"); }
     if !read && ch.reader == 0 { return CHANNEL_DROPPED, ComponentError {}; }
     if count == 0 { return 0, ComponentError {}; }
     if read && ch.length == 0 && ch.host != 0 && !ch.host_reads && ch.writer != 0 {
         let e = pump_stream(inst, index, count, H);
         if e.kind != ComponentErrorKind.None { return 0, e; }
     }
-    let available = if read { inst.channels[index].length } else { channel_capacity(inst) };
+    let available = if read { inst.channels[index].length/width } else { channel_capacity(inst) };
     if available == 0 {
         return if read && inst.channels[index].writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {};
     }
     let n = if count < available { count } else { available };
-    let range = check_range(s, mem, ptr, n as u64, 1);
+    let bytes = n*width;
+    let range = check_range(s, mem, ptr, bytes as u64, width);
     if range.kind != ComponentErrorKind.None { return 0, range; }
     if read {
         let first = inst.channels[index].first;
-        let err = wrt::mem_write_slice(s, mem as u32, ptr, inst.channel_bytes[first..first+n]);
+        let err = wrt::mem_write_slice(s, mem as u32, ptr, inst.channel_bytes[first..first+bytes]);
         if !wtype::err_is_ok(err) { return 0, runtime_error(err); }
-        consume_bytes(inst, index, n);
+        consume_bytes(inst, index, bytes);
     } else {
-        let start = reserve_bytes(inst, index, n);
-        for i in n { inst.channel_bytes[start+i] = wrt::mem_read_u8(s, mem as u32, ptr+(i as u64)); }
+        let start = reserve_bytes(inst, index, bytes);
+        for i in bytes { inst.channel_bytes[start+i] = wrt::mem_read_u8(s, mem as u32, ptr+(i as u64)); }
         if ch.host != 0 && ch.host_reads {
             let e = pump_stream(inst, index, n, H);
             if e.kind != ComponentErrorKind.None { return 0, e; }

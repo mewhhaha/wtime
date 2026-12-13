@@ -80,7 +80,13 @@ recursive fn apply_import(inst: ComponentInstance&, v: CompState&, c: const Comp
     let actual = l.members[member].index;
     if d.sort == 1 {
         let expected = lookup(v, 3, d.index);
-        if l.funcs[actual].signature != expected { return link_error("function import type mismatch"); }
+        let signature = l.funcs[actual].signature;
+        if signature != expected {
+            if expected >= 128 && signature >= 128 && l.types[signature-128].tag != l.types[expected-128].tag {
+                return link_error("function import async type mismatch");
+            }
+            return link_error("function import type mismatch");
+        }
     } else if d.sort == 5 {
         let expected = lookup(v, 3, d.index);
         if expected < 128 || l.types[expected-128].tag != 0x42 { return link_error("expected an instance type"); }
@@ -240,6 +246,7 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, inst: ComponentInstance&, v: Co
                 let it = c.items[j];
                 var err = ComponentError {};
                 if (sec.id == 2 && it.tag == 0) || (sec.id == 6 && it.tag == 1) || sec.id == 8 || sec.id == 9 {
+                    inst.declaring_scope = if imports == 0 { 0 } else { exports };
                     err = H(sec.id, inst, v, it);
                 } else if sec.id == 2 || sec.id == 5 {
                     var group = inline_bag(l, v, c, it);
