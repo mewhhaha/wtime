@@ -317,8 +317,29 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 | `tcp.wasm` | `remediation_regressions.rs` findings 7, 9 and 10 | Backlog changes before and after listen, connect after bind, nonblocking writes to a slow reader with all 2,097,289 bytes compared, and a one-socket cap held by the surviving input stream |
 | `udp.wasm` | `remediation_regressions.rs` findings 11 and 12 | Single-use batch permits, rejection of stale streams, and delivery from a different peer on the original port after disconnect |
 
-These are synchronous checks. They do not establish concurrent execution, system DNS behavior, native option parity or full coverage of socket errors. Five of the six sampled commands in the TLS capture now run. The remaining command stops at `wasi:http/types@0.2.0`. Other open work includes HTTP, TLS, Preview 3, other platforms and CLI error text.
+These are synchronous checks. They do not establish concurrent execution, system DNS behavior, native option parity or full coverage of socket errors.
 
+### Preview 2 HTTP on Linux x64
+
+The [HTTP linker](../src/wasi/http_types.goose) registers the 52 functions of `wasi:http/types` and `wasi:http/outgoing-handler` at 0.2.0. The [HTTP client](../src/wasi/http_client.goose) defaults to denied access. It supports the socket grants above, plus exact host and optional port grants from `wwasi::allow_http_host`. It resolves numeric IP addresses and localhost. It buffers the body and drives nonblocking transfers when the guest gets a future or polls it. The default limits per context are 64 active requests, 256 fields per header section, 64 KiB of headers and 16 MiB per body.
+
+Run a handler with `build/wtime-run serve --addr 127.0.0.1:8080 --no-http2 tests/fixtures/wasi/http-incoming.wasm`. The [listener](../src/wasi/http_server.goose) serves one request at a time, creates a fresh Store for each request and closes the connection after the response. The [embedding API](../src/wasi/http_handler.goose) also accepts an in-memory request. Use `wwasi::each_header` to iterate the response fields and trailers.
+
+The commands below replay four component binaries captured from Rust `2fe6f48`. The host capture compares the original bytes, allowing only the embedded loopback port to vary in the command fixture.
+
+```sh
+python3 -B scripts/test.py
+python3 -B scripts/check_http.py --oracle /path/to/rust/wtime-run
+```
+
+| Original guest | Verified behavior |
+| --- | --- |
+| `http-incoming.wasm` | Embedded POST returned 201, `x-handled: aot` and `/echo?v=4\|payload-123`. The CLI served GET and POST and rejected conflicting length and transfer coding. |
+| `http-outgoing.wasm` | The [Goose test](../src/test_preview2_http.goose) exercised header validation, default deny, loopback and exact port grants, fixed and chunked responses, trailers and protocol error 35. |
+| `http-command.wasm` | Both CLIs ran one instance of the timer and HTTP command, waited for a delayed response and printed `async-ok-0`. The original four-Store concurrency and resource-count assertions remain open. |
+| `http-server.wasm` | Both CLIs handled HEAD and status 204 without body bytes, exchanged request and response trailers and rejected missing or duplicate Host headers. The CLI comparison omits the Rust embedding test’s raised 300-header quota and host callback counter. |
+
+The [CLI comparison](../scripts/check_http.py) checks stdout, stderr and status for the command and selected status, header and body assertions for eight server exchanges. It uses explicit connection close. The remaining HTTP work includes persistent connections, streaming bodies, concurrent workers, shutdown, server options, TLS, HTTP/2, full error payloads and Preview 3. These checks cover part of the 52 functions.
 
 ## Binding generator
 

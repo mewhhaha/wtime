@@ -14,6 +14,10 @@ import runtime.store;
 
 import wasi.context;
 import wasi.fs_types;
+import wasi.http_types;
+import wasi.http_fields;
+import wasi.http;
+import wasi.http_client;
 import wasi.net_types;
 import wasi.sockets;
 import wasi.socket_io;
@@ -198,6 +202,8 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     if files.kind != wcomp::ComponentErrorKind.None { return files; }
     let sockets = add_sockets(l, ctx);
     if sockets.kind != wcomp::ComponentErrorKind.None { return sockets; }
+    let http = add_http(l, ctx);
+    if http.kind != wcomp::ComponentErrorKind.None { return http; }
     let exits = wcomp::linker_instance(l, 0, "wasi:cli/exit@0.2.0");
     let status: i64[1] = [ctx.unit_result];
     let e = wcomp::linker_func(l, exits, "exit", status, 0, P2_EXIT);
@@ -207,6 +213,7 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
 }
 
 fn p2_emit(ctx: Preview2&, entry: Output&, socket: u64, blocking: bool, bytes: const u8[:]) -> i64 {
+    if entry.http != 0 { return http_write(ctx,entry.http,bytes); }
     if socket != 0 { return tcp_write(ctx, socket, bytes, blocking, false); }
     if entry.file.fd >= 0 { return write_file_stream(entry.file, bytes); }
     let stream = entry.stream;
@@ -235,7 +242,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     }
     let entry = ctx.outputs.get(key);
     if entry {
-        if id == P2_OUT_SUBSCRIBE && entry.file.fd >= 0 { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        if id == P2_OUT_SUBSCRIBE && (entry.file.fd >= 0 || entry.http != 0) { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
         if id == P2_CHECK_WRITE {
             if socket != 0 {
@@ -246,7 +253,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                 return wcomp::ComponentError {};
             }
             let bit: i64 = 1 << entry.stream;
-            let ready = if entry.file.fd >= 0 { 1 } else { stdio_poll(bit, 0) };
+            let ready = if entry.file.fd >= 0 || entry.http != 0 { 1 } else { stdio_poll(bit, 0) };
             if ready > 0 && (ready & (bit << 3)) != 0 {
                 entry.permit = 0;
                 result = wcomp::variant_value(inst, ctx.check_result, 1, wcomp::ComponentVal { ty: ctx.stream_error, bits: 1, .. });
@@ -319,7 +326,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     let target = ctx.socket_inputs.get(key);
     if id == P2_IN_SUBSCRIBE {
         if target { return net_pollable(ctx, inst, result, target); }
-        if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        if ctx.http_inputs.contains(key) || ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         return p2_stdio_pollable(ctx, inst, result, 0);
     }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
@@ -331,7 +338,10 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     var closed = ctx.closed_inputs.contains(key);
     if !closed && want > 0 {
         let file = ctx.file_inputs.get(key);
-        if target {
+        let http = ctx.http_inputs.get(key);
+        if http {
+            n = http_read(ctx,inst,http,want,skip);
+        } else if target {
             inst.bytes.resize(start+want, 0);
             n = tcp_read(ctx, s, target.key, inst.bytes[start..], blocking);
             inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
@@ -379,6 +389,8 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
 }
 
 struct Subscription {
+    http: u64 = 0,
+    done: bool = false,
     network: i64 = -1,
     mask: i64 = 0,
     deadline: u64 = 0,
@@ -402,6 +414,8 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             events.push(Subscription { deadline: p.key, .. });
             if p.key < earliest { earliest = p.key; }
             timer = true;
+        } else if p.kind == ctx.http.wait {
+            events.push(Subscription { http: p.key, .. });
         } else if p.kind == ctx.net.wait {
             let pos = network_event(ctx, p.key, sockets);
             events.push(Subscription { network: pos, .. });
@@ -412,11 +426,22 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             events.push(Subscription { mask: bit, .. });
         } else { return wcomp::resource_error("invalid pollable"); }
     }
+    let base = sockets.len;
     var now = wasi_peek_time(s, 1);
     var ready: i64 = 0;
     loop {
         if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
-        let immediate = id == P2_READY || (timer && now >= earliest);
+        sockets.resize(base,0);
+        var http_ready = false;
+        for i in count {
+            let k = events[i].http;
+            if k != 0 {
+                events[i].done = http_progress(ctx,k);
+                if events[i].done { http_ready = true; }
+                else { http_interest(ctx,k,sockets); }
+            }
+        }
+        let immediate = http_ready || id == P2_READY || (timer && now >= earliest);
         var timeout: i64 = 0;
         if !immediate && !(s.wasi_virtual_clock && timer) {
             let ms = if timer { (earliest-now-1)/1000000+1 } else { 10 };
@@ -431,8 +456,13 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             let n = poll_network(sockets, if ready > 0 { 0 } else { timeout });
             if n == -4 { now = wasi_peek_time(s, 1); continue; }
             if n < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "socket poll failed"); }
-            if n != 0 { ready |= 64; }
+            if n != 0 {
+                for j in base/8 {
+                    if sockets[8*j+6] != 0 || sockets[8*j+7] != 0 { ready |= 64; break; }
+                }
+            }
         }
+        if http_ready { ready |= 128; }
         if !immediate && ready == 0 && s.wasi_virtual_clock && timer { wasi_advance(s, earliest-now); }
         now = wasi_peek_time(s, 1);
         if ready != 0 || id == P2_READY || (timer && now >= earliest) { break; }
@@ -445,7 +475,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         result.first = inst.children.len;
         for i in count {
             let event = events[i];
-            let active = if event.network >= 0 { sockets[event.network+6] != 0 || sockets[event.network+7] != 0 }
+            let active = if event.http != 0 { event.done } else if event.network >= 0 { sockets[event.network+6] != 0 || sockets[event.network+7] != 0 }
                          else if event.mask != 0 { (event.mask & ready) != 0 } else { event.deadline <= now };
             if active {
                 inst.children.push(wcomp::ComponentVal { ty: wcomp::U32, bits: i as u64, .. });
@@ -476,6 +506,7 @@ fn p2_environment(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
 fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
+        release_http(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_socket(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_file(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         if event.destructor.payload.kind == ctx.input { let _ = ctx.closed_inputs.remove(event.destructor.payload.key); }
@@ -483,6 +514,7 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if id >= HTTP_ERR && id <= HTTP_HANDLE { return http_call(ctx, inst, id, args, result); }
     if id >= NET_INSTANCE && id <= NET_SUBSCRIBE { return socket_call(ctx, inst, id, args, result); }
     if id >= FS_DIRS && id <= FS_ERROR { return file_call(ctx, s, inst, id, args, result); }
     if id >= P2_RANDOM_BYTES && id <= P2_INSECURE_SEED {

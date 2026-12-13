@@ -54,6 +54,45 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
+def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
+    import socket
+
+    elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
+    root = ROOT / "tests/fixtures/wasi"
+    cases = {
+        "/plain": b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",
+        "/chunked": (b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                     b"7\r\nchunked\r\n8\r\n-body-ok\r\n0\r\nx-trailer: verified\r\n\r\n"),
+        "/smuggle": b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "/allowlist": b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nallowed",
+    }
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(10)
+        port = server.getsockname()[1]
+        cmd = [elf, "--allow-files", root, "--", root / "http-incoming.wasm",
+               root / "http-outgoing.wasm", f"127.0.0.1:{port}", str(port)]
+        with subprocess.Popen(cmd) as proc:
+            try:
+                for path, response in cases.items():
+                    with server.accept()[0] as conn:
+                        conn.settimeout(5)
+                        request = bytearray()
+                        while b"\r\n\r\n" not in request:
+                            chunk = conn.recv(4096)
+                            assert chunk and len(request) < 65536, request
+                            request.extend(chunk)
+                        assert request.startswith(f"GET {path} HTTP/1.1\r\n".encode()), request
+                        assert b"\r\nx-req-test: wtime\r\n" in request.lower(), request
+                        conn.sendall(response)
+                assert proc.wait(timeout=10) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    print("  [PASS] Preview 2 HTTP incoming handler, policy, headers, chunked trailers and framing")
+
+
 def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
     import socket
     import time
@@ -995,6 +1034,9 @@ def main() -> int:
         if sys.platform == "linux" and os.uname().machine == "x86_64":
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)
+            test_preview2_http(tmp, goosew, bootstrap)
+            http = run([sys.executable, "-B", "scripts/check_http.py", "--runner", str(build_dir / "wtime-run")])
+            print("  [P2] " + http.stdout.strip())
         random_host = build_test(tmp, "preview2_random", goosew, bootstrap)
         fixtures = ROOT / "tests/fixtures/wasi"
         run([str(random_host), "--allow-files", str(fixtures), "--",

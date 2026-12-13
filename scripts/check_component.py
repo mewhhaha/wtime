@@ -100,10 +100,18 @@ def check_call_fixtures(binaries):
     root = ROOT / "tests/fixtures"
     paths = sorted((root / "component").glob("*.wasm"))
     paths.append(root / "wasi/open-return.wasm")
+    paths.extend(root / f"wasi/http-{side}.wasm" for side in ("incoming", "outgoing", "server"))
     for path in paths:
         if path.read_bytes().hex() not in binaries:
             raise SystemExit(f"{path.name} missing from Rust component-host capture")
-    print(f"Matched {len(paths)} canonical call fixtures to Rust component-host binaries")
+    # Rust embeds the ephemeral listener's port in the guest data.
+    def normalized(raw):
+        return re.sub(rb"127\.0\.0\.1:\d{5}", b"127.0.0.1:00000", raw)
+
+    command = normalized((root / "wasi/http-command.wasm").read_bytes())
+    if not any(len(raw) == 2*len(command) and normalized(bytes.fromhex(raw)) == command for raw in binaries):
+        raise SystemExit("HTTP command missing from Rust component-host capture")
+    print(f"Matched {len(paths)+1} canonical call fixtures to Rust component-host binaries")
 
 
 def replay(tmp, harness, data, host=False):

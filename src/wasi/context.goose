@@ -69,6 +69,7 @@ struct Mount {
 }
 
 struct Output {
+    http: u64 = 0,
     file: FileStream = FileStream {},
     stream: u32,
     permit: u64 = 0,
@@ -127,7 +128,89 @@ struct SocketRef {
     permit: u64 = 0,
 }
 
+struct HttpGrant {
+    host: u8[..512] = "",
+    port: i64 = 0,
+}
+
+struct HttpTypes {
+    wait: u32 = 0,
+    ids: u32[11] = [0; 11],
+    own: i64[11] = [0; 11],
+    borrow: i64[11] = [0; 11],
+    results: i64[52] = [0; 52],
+    error: i64 = 0,
+    header_error: i64 = 0,
+    pair: i64 = 0,
+}
+
+struct HttpBuf {
+    start: i64 = 0,
+    len: i64 = 0,
+    cap: i64 = 0,
+}
+
+struct HttpExchange {
+    incoming: bool = false,
+    http10: bool = false,
+    active: bool = false,
+    fd: i64 = -1,
+    addr: u8[28] = [0; 28],
+    phase: i64 = 0,
+    request: u64 = 0,
+    wire: HttpBuf = HttpBuf {},
+    sent: i64 = 0,
+    deadline: i64 = 0,
+    head: bool = false,
+    connect: bool = false,
+    line: HttpBuf = HttpBuf {},
+    framing: i64 = 0,
+    remaining: i64 = -1,
+    interim: i64 = 0,
+    count: i64 = 0,
+    total: i64 = 0,
+    chunked: bool = false,
+}
+
+// The request/response, body and stream each keep the same message alive.
+// Header snapshots and cloned fields have independent storage.
+struct HttpMessage {
+    exchange: HttpExchange = HttpExchange {},
+    refs: i64 = 1,
+    headers: HttpBuf = HttpBuf {},
+    trailers: HttpBuf = HttpBuf {},
+    body: HttpBuf = HttpBuf {},
+    method: HttpBuf = HttpBuf {},
+    path: HttpBuf = HttpBuf {},
+    scheme: HttpBuf = HttpBuf {},
+    authority: HttpBuf = HttpBuf {},
+    timeouts: u64[3] = [0; 3],
+    configured: bool[3] = [false; 3],
+    immutable: bool = false,
+    body_taken: bool = false,
+    stream_taken: bool = false,
+    finished: bool = false,
+    delivered: bool = false,
+    trailers_taken: bool = false,
+    pos: i64 = 0,
+    status: u64 = 200,
+    error: i64 = -1,
+    response: u64 = 0,
+}
+
 root struct Preview2 {
+    http: HttpTypes = HttpTypes {},
+    max_http_headers: i64 = 256,
+    max_http_header_bytes: i64 = 65536,
+    max_http_body_bytes: i64 = 16777216,
+    max_inflight_http_requests: i64 = 64,
+    inflight_http: i64 = 0,
+    http_grants: HttpGrant[>..] = [],
+    next_http: u64 = 0,
+    http_pool: u8[>..] = [],
+    http_free: HttpBuf[>..] = [],
+    messages: dictionary<u64, HttpMessage> = dictionary<u64, HttpMessage> {},
+    http_inputs: dictionary<u64, u64> = dictionary<u64, u64> {},
     // Network access is denied unless the embedder explicitly opts in.
     allow_loopback: bool = false,
     allow_net: bool = false,

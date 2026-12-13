@@ -77,6 +77,12 @@ fn release_socket(ctx: Preview2&, kind: u32, key: u64) {
 fn close_sockets(ctx: Preview2&) {
     ctx.sockets.each() { id, sock => let _ = id; close_file(sock.fd); };
     ctx.sockets.clear();
+    ctx.messages.each() { id, m => let _ = id; if m.exchange.active { close_file(m.exchange.fd); } };
+    ctx.messages.clear();
+    ctx.http_pool.clear();
+    ctx.http_free.clear();
+    ctx.http_inputs.clear();
+    ctx.inflight_http = 0;
     ctx.send_buffers.clear();
     ctx.free_buffers.clear();
     ctx.socket_waits.clear();

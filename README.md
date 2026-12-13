@@ -37,7 +37,7 @@ The build script bootstraps all nine entrypoints in two stages.
 1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
 
-The newly built Goose `wtime-aot` emits `build/libwtime_c_api.so` via `--cdylib`. On Linux x64 the `build/wtime-run` and `build/wtime-wasi` launchers use second-stage executables with [Preview 1 directory handles](docs/development.md#wasi-preview-1). The component runner also supports [standard stream polling](docs/development.md#component-execution), [Preview 2 files](docs/development.md#preview-2-files-on-linux-x64) and [opt-in TCP and UDP](docs/development.md#preview-2-sockets-on-linux-x64). The direct bootstrap executables remain available without these native imports.
+The newly built Goose `wtime-aot` emits `build/libwtime_c_api.so` via `--cdylib`. On Linux x64 the `build/wtime-run` and `build/wtime-wasi` launchers use second-stage executables with [Preview 1 directory handles](docs/development.md#wasi-preview-1). The component runner also supports [standard stream polling](docs/development.md#component-execution), [Preview 2 files](docs/development.md#preview-2-files-on-linux-x64), [opt-in TCP and UDP](docs/development.md#preview-2-sockets-on-linux-x64) and [Preview 2 HTTP/1.x](docs/development.md#preview-2-http-on-linux-x64). The direct bootstrap executables remain available without these native imports.
 
 ```sh
 # Type-check all Goose targets

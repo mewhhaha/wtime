@@ -12,6 +12,7 @@ import runtime.exec;
 import wasi.preview1;
 import wasi.preview1_files;
 import wasi.command;
+import wasi.http_server;
 import wasi.context;
 import wasi.filesystem;
 import component.error;
@@ -21,7 +22,7 @@ import component.binary;
 fn main() {
     let argv = args();
     if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
-        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+        write_stdout("usage: wtime-run [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm [-- args...]\n       wtime-run serve [--addr HOST:PORT] [--no-http2] COMPONENT.wasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
         exit(0);
     }
     let cmd = argv[1];
@@ -109,10 +110,22 @@ fn main() {
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
     if cmd == "--allow-net" || cmd == "--allow-loopback" || mount_option(cmd) || cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
-        var path: i64 = if cmd == "run" { 2 } else { 1 };
+        let serve = cmd == "serve";
+        var address: u8[..520] = "127.0.0.1:8080";
+        var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
         var store = wrt::Store {};
         var ctx = wwasi::Preview2 { detect_terminals: true, .. };
-        while path < argv.len && (argv[path] == "--allow-net" || argv[path] == "--allow-loopback" || mount_option(argv[path]) || argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+        while path < argv.len {
+            if serve && argv[path] == "--no-http2" { path += 1; continue; }
+            if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
+                var off: i64 = 7;
+                if argv[path] == "--addr" { off = 0; path += 1; }
+                if path == argv.len || argv[path].len-off > 520 { write_stderr("wtime-run: invalid --addr\n"); exit(1); }
+                address.clear();
+                address.append(argv[path][off..]);
+                path += 1;
+                continue;
+            }
             if argv[path] == "--allow-net" || argv[path] == "--allow-loopback" {
                 ctx.allow_net = argv[path] == "--allow-net";
                 ctx.allow_loopback = !ctx.allow_net;
@@ -135,6 +148,10 @@ fn main() {
                 path += 1;
                 continue;
             }
+            if argv[path] != "--env" && !starts_with(argv[path],"--env=") {
+                if serve && starts_with(argv[path],"-") { write_stderr("wtime-run: unsupported serve option\n"); exit(1); }
+                break;
+            }
             var start: i64 = 6;
             if argv[path] == "--env" {
                 path += 1;
@@ -151,6 +168,12 @@ fn main() {
         if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
+        if serve {
+            if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
+            let status = wwasi::http_listen(address,argv[path],raw,ctx,store);
+            wwasi::close_files(ctx);
+            exit(status);
+        }
         var module_pool = wdec::Module {};
         var eng = wrt::Engine { pool: module_pool, .. };
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
