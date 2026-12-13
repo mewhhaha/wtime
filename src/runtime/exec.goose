@@ -1747,7 +1747,7 @@ fn invoke_func_with_host<H>(
                 else if sub == 89 { step_err = mem_store_u16(s, mem_addr, ea, v128_get_u16(vec.lo, vec.hi, lane)); }
                 else if sub == 90 { step_err = mem_store_u32(s, mem_addr, ea, v128_get_u32(vec.lo, vec.hi, lane)); }
                 else { step_err = mem_store_u64(s, mem_addr, ea, v128_get_u64(vec.lo, vec.hi, lane)); }
-            } else if (!is_relaxed && sub == 82) || (is_relaxed && ((sub >= 5 && sub <= 12) || sub == 19)) {
+            } else if wdec::simd_ternary(op) {
                 let c = s.stack.pop();
                 let b = s.stack.pop();
                 let a = s.stack.pop();
@@ -1761,13 +1761,7 @@ fn invoke_func_with_host<H>(
                 let a = s.stack.pop();
                 let rlo, rhi = eval_simd_shift(op, a.lo, a.hi, sh);
                 s.stack.push(wtype::val_v128(rlo, rhi));
-            } else if (is_relaxed && (sub == 1 || sub == 5 || sub == 6 || sub == 7))
-                || (!is_relaxed && (sub == 77 || sub == 94 || sub == 95 || sub == 96 || sub == 97 || sub == 98
-                    || (sub >= 103 && sub <= 106) || sub == 116 || sub == 117 || (sub >= 124 && sub <= 129)
-                    || (sub >= 135 && sub <= 138) || sub == 160 || sub == 161 || (sub >= 167 && sub <= 170)
-                    || sub == 192 || sub == 193 || (sub >= 199 && sub <= 202)
-                    || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
-                    || (sub >= 248 && sub <= 255))) {
+            } else if wdec::simd_unary(op) {
                 let a = s.stack.pop();
                 let rlo, rhi = eval_simd_unary(op, a.lo, a.hi);
                 s.stack.push(wtype::val_v128(rlo, rhi));

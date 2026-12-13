@@ -10,6 +10,7 @@ import runtime.store;
 import runtime.exec;
 import conformance.sexpr;
 import conformance.literals;
+import conformance.vectors;
 import conformance.wat;
 
 // Spectest host module setup
@@ -95,18 +96,51 @@ fn parse_wast_const(doc: const SExprDoc&, node: i64) -> wtype::Value, bool {
         let b, ok = parse_wat_f64_bits(s);
         return wtype::val_f64_bits(b), ok;
     }
+    if op == "v128.const" {
+        let v, next, ok = vector_literal(doc, a, false);
+        return wtype::val_v128(v.lo, v.hi), ok && next < 0;
+    }
+    if op == "ref.extern" {
+        let id, ok = parse_wat_int(s, 32);
+        if !ok || s[0] == '-' || s[0] == '+' { return wtype::Value {}, false; }
+        return wtype::val_ref(wtype::ref_extern(id as u32)), true;
+    }
     if op == "ref.null" {
-        return wtype::val_ref(wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.Func))), true;
+        let heap, ok = wat_abstract_heap(s);
+        return wtype::val_ref(wtype::ref_null(wtype::heap_abstract(heap))), ok;
     }
     return wtype::Value {}, false;
 }
 
-fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: wtype::Value) -> bool {
+recursive fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: wtype::Value) -> bool {
     if doc.nodes[expected_node].kind != SNodeKind.List { return false; }
     let h = doc.nodes[expected_node].first_child;
     if h < 0 { return false; }
     let op = snode_text(doc, h);
     let a = doc.nodes[h].next_sibling;
+    if actual.kind == wtype::ValKind.Ref {
+        let kind = actual.ref_val.kind;
+        if op == "ref.null" { return kind == wtype::RefKind.Null; }
+        if op == "ref.extern" && a < 0 { return kind == wtype::RefKind.Extern; }
+        if op == "ref.func" && a < 0 { return kind == wtype::RefKind.Func; }
+        if op == "ref.i31" { return kind == wtype::RefKind.I31; }
+        if op == "ref.struct" { return kind == wtype::RefKind.Struct; }
+        if op == "ref.array" { return kind == wtype::RefKind.Array; }
+        if op == "ref.eq" { return kind == wtype::RefKind.I31 || kind == wtype::RefKind.Struct || kind == wtype::RefKind.Array; }
+    }
+    if op == "either" {
+        var alt = a;
+        while alt >= 0 {
+            if wast_val_matches(doc, alt, actual) { return true; }
+            alt = doc.nodes[alt].next_sibling;
+        }
+        return false;
+    }
+    if op == "v128.const" {
+        if actual.kind != wtype::ValKind.V128 { return false; }
+        let v, next, ok = vector_literal(doc, a, true);
+        return ok && next < 0 && (actual.lo & v.mask_lo) == v.lo && (actual.hi & v.mask_hi) == v.hi;
+    }
     if a >= 0 {
         let s = snode_text(doc, a);
         if s == "nan:canonical" || s == "nan:arithmetic" {
@@ -124,7 +158,8 @@ fn wast_val_matches(doc: const SExprDoc&, expected_node: i64, actual: wtype::Val
     let exp, ok = parse_wast_const(doc, expected_node);
     if !ok { return false; }
     if exp.kind != actual.kind { return false; }
-    return exp.lo == actual.lo && exp.hi == actual.hi && exp.ref_val.kind == actual.ref_val.kind;
+    return exp.lo == actual.lo && exp.hi == actual.hi && exp.ref_val.kind == actual.ref_val.kind
+        && exp.ref_val.idx == actual.ref_val.idx && exp.ref_val.gen == actual.ref_val.gen;
 }
 
 fn trap_category(msg: const u8[:]) -> const u8[:] {
@@ -333,7 +368,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, report: u8[>..]&) -> Wa
             } else {
                 let out = run_wast_invoke(doc, eng, s, act, last_inst, named_bytes, named_starts, named_lens, named_insts);
                 let exhaustion = snode_head_atom(doc, root, "assert_exhaustion");
-                let matches = if exhaustion { out.err.kind == wtype::ErrorKind.ResourceLimit } else { trap_matches(out.err, expected) };
+                let matches = if exhaustion { trap_matches(out.err, expected) && expected == "call stack exhausted" } else { trap_matches(out.err, expected) };
                 if out.kind == wrt::OutcomeKind.Error && matches {
                     res.passed += 1;
                 } else {

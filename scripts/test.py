@@ -227,6 +227,7 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
             str(ROOT / "tests/fixtures/conformance/core_suite.wast"),
             str(ROOT / "tests/fixtures/conformance/store_calls.wast"),
             str(ROOT / "tests/fixtures/conformance/literals.wast"),
+            str(ROOT / "tests/fixtures/conformance/vectors_tables.wast"),
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout
@@ -235,7 +236,12 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     negative = tmp / "wrong_expectations.wast"
     negative.write_text("""(module
       (func (export "trap") unreachable)
+      (func (export "identity") (param externref) (result externref) local.get 0)
+      (func (export "vector") (result v128) v128.const f64x2 nan:0x8000000000001 -0)
       (func (export "signal") (result f32) (f32.const nan:0x1)))
+    (assert_return (invoke "identity" (ref.extern 2)) (ref.extern 3))
+    (assert_return (invoke "vector") (v128.const f64x2 nan:canonical -0))
+    (assert_return (invoke "vector") (v128.const f64x2 nan:arithmetic 0))
     (assert_trap (invoke "trap") "integer overflow")
     (assert_return (invoke "signal") (f32.const nan:arithmetic))
     (assert_invalid (module binary "\\00") "type mismatch")
@@ -243,7 +249,7 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     (unknown_directive)
     """)
     rejected = run([conf, "run", str(negative)], expect=1)
-    assert "total: passed=0 failed=4 unsupported=1 setup=1" in rejected.stdout, rejected.stdout
+    assert "total: passed=0 failed=7 unsupported=1 setup=1" in rejected.stdout, rejected.stdout
     print(f"  [PASS] wtime-conformance ({r.stdout.strip().splitlines()[-1]})")
 
 

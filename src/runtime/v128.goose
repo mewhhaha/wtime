@@ -94,7 +94,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
     let sub = op & 0xFF;
     if op >= 0xFA00 && op <= 0xFAFF {
         // Relaxed SIMD unary: trunc_f32x4_s/u, trunc_f64x2_s/u_zero
-        if sub == 1 || sub == 5 {
+        if sub == 1 || sub == 2 {
             for i in 4 {
                 let f = binary::f32_of_bits(v128_get_u32(a_lo, a_hi, i));
                 let res: u32 = if sub == 1 { i32_trunc_sat_f64_s(f) as! u32 } else { i32_trunc_sat_f64_u(f) };
@@ -102,10 +102,10 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
             }
             return rlo, rhi;
         }
-        if sub == 6 || sub == 7 {
+        if sub == 3 || sub == 4 {
             for i in 2 {
                 let f = binary::f64_of_bits(v128_get_u64(a_lo, a_hi, i));
-                let res: u32 = if sub == 6 { i32_trunc_sat_f64_s(f) as! u32 } else { i32_trunc_sat_f64_u(f) };
+                let res: u32 = if sub == 3 { i32_trunc_sat_f64_s(f) as! u32 } else { i32_trunc_sat_f64_u(f) };
                 v128_set_u32(rlo, rhi, i, res);
             }
             return rlo, rhi;
@@ -172,8 +172,8 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         }
         return rlo, rhi;
     }
-    if sub == 116 || sub == 117 || sub == 122 || sub == 123 || sub == 148 || sub == 149 {
-        // f64x2.ceil / floor / trunc / nearest -> 116=ceil, 117=floor, 122=trunc, 123=nearest
+    if sub == 116 || sub == 117 || sub == 122 || sub == 148 {
+        // f64x2.ceil / floor / trunc / nearest
         for i in 2 {
             let b = v128_get_u64(a_lo, a_hi, i);
             var rb = b;
@@ -194,7 +194,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         for i in 8 {
             let b0 = v128_get_u8(a_lo, a_hi, i * 2);
             let b1 = v128_get_u8(a_lo, a_hi, i * 2 + 1);
-            let sum: i64 = if sub == 124 { (b0 as! i8) + (b1 as! i8) } else { b0 + b1 };
+            let sum: i64 = if sub == 124 { ((b0 as! i8) as i64) + ((b1 as! i8) as i64) } else { (b0 as i64) + (b1 as i64) };
             v128_set_u16(rlo, rhi, i, (sum as! i16) as! u16);
         }
         return rlo, rhi;
@@ -204,7 +204,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         for i in 4 {
             let h0 = v128_get_u16(a_lo, a_hi, i * 2);
             let h1 = v128_get_u16(a_lo, a_hi, i * 2 + 1);
-            let sum: i64 = if sub == 126 { (h0 as! i16) + (h1 as! i16) } else { h0 + h1 };
+            let sum: i64 = if sub == 126 { ((h0 as! i16) as i64) + ((h1 as! i16) as i64) } else { (h0 as i64) + (h1 as i64) };
             v128_set_u32(rlo, rhi, i, (sum as! i32) as! u32);
         }
         return rlo, rhi;
@@ -354,31 +354,31 @@ fn eval_simd_binary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64,
             }
             return rlo, rhi;
         }
-        if sub == 14 || sub == 15 {
+        if sub == 13 || sub == 14 {
             // f32x4.relaxed_min / relaxed_max
             for i in 4 {
                 let ab = v128_get_u32(a_lo, a_hi, i);
                 let bb = v128_get_u32(b_lo, b_hi, i);
                 let fa = binary::f32_of_bits(ab);
                 let fb = binary::f32_of_bits(bb);
-                let res = if sub == 14 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
+                let res = if sub == 13 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
                 v128_set_u32(rlo, rhi, i, res);
             }
             return rlo, rhi;
         }
-        if sub == 16 || sub == 17 {
+        if sub == 15 || sub == 16 {
             // f64x2.relaxed_min / relaxed_max
             for i in 2 {
                 let ab = v128_get_u64(a_lo, a_hi, i);
                 let bb = v128_get_u64(b_lo, b_hi, i);
                 let fa = binary::f64_of_bits(ab);
                 let fb = binary::f64_of_bits(bb);
-                let res = if sub == 16 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
+                let res = if sub == 15 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
                 v128_set_u64(rlo, rhi, i, res);
             }
             return rlo, rhi;
         }
-        if sub == 18 {
+        if sub == 17 {
             // i16x8.relaxed_q15mulr_s
             for i in 8 {
                 let x: i64 = v128_get_u16(a_lo, a_hi, i) as! i16;
@@ -387,8 +387,8 @@ fn eval_simd_binary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64,
             }
             return rlo, rhi;
         }
-        if sub == 2 || sub == 3 || sub == 4 {
-            // i16x8.relaxed_dot_i8x16_i7x16_s (sub 18 vs sub 2)
+        if sub == 18 {
+            // i16x8.relaxed_dot_i8x16_i7x16_s
             for i in 8 {
                 let a0: i64 = v128_get_u8(a_lo, a_hi, i * 2) as! i8;
                 let a1: i64 = v128_get_u8(a_lo, a_hi, i * 2 + 1) as! i8;
@@ -789,8 +789,6 @@ fn eval_simd_ternary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, c_lo: 
     var rlo: u64 = 0;
     var rhi: u64 = 0;
     let sub = op & 0xFF;
-    // Relaxed SIMD ternary: 9=f32x4.relaxed_madd, 10=f32x4.relaxed_nmadd, 11=f64x2.relaxed_madd, 12=f64x2.relaxed_nmadd,
-    // 13=i8x16/i16x8/i32x4/i64x2.relaxed_laneselect (Wait: 0xFA09..0xFA0C = laneselect, 0xFA05..0xFA08 = madd/nmadd, 0xFA13 = dot_add)
     if sub == 5 || sub == 6 {
         // f32x4.relaxed_madd / nmadd
         for i in 4 {

@@ -436,33 +436,16 @@ fn validate_simd_insn(
         return wtype::err_new(wtype::ErrorKind.DisabledFeature, "SIMD disabled");
     }
     let op = ins.opcode;
-    if op >= 0xFA00 && op <= 0xFA13 {
-        if !features.relaxed_simd {
-            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "relaxed SIMD disabled");
+    if op >= 0xFA00 && op <= 0xFA13 && !features.relaxed_simd {
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature, "relaxed SIMD disabled");
+    }
+    if wdec::simd_unary(op) || wdec::simd_ternary(op) || op < 0xFD00 {
+        let inputs: i64 = if wdec::simd_unary(op) { 1 } else if wdec::simd_ternary(op) { 3 } else { 2 };
+        for i in inputs {
+            let _, e = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(e) { return e; }
         }
-        let sub = op & 0xFF;
-        if sub == 0 || sub == 2 || sub == 3 || sub == 4 || sub == 14 || sub == 15 || sub == 16 || sub == 17 || sub == 18 {
-            // binary v128 -> v128
-            let _, e1 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e1) { return e1; }
-            let _, e2 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e2) { return e2; }
-            return push_op(st, op_val(wtype::vt_v128()), max_stack);
-        } else if sub == 1 || sub == 5 || sub == 6 || sub == 7 || sub == 8 {
-            // unary v128 -> v128
-            let _, e1 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e1) { return e1; }
-            return push_op(st, op_val(wtype::vt_v128()), max_stack);
-        } else {
-            // ternary v128 (laneselect, madd, nmadd, dot_add): sub 9..13, 19
-            let _, e1 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e1) { return e1; }
-            let _, e2 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e2) { return e2; }
-            let _, e3 = pop_expect(m, st, wtype::vt_v128());
-            if !wtype::err_is_ok(e3) { return e3; }
-            return push_op(st, op_val(wtype::vt_v128()), max_stack);
-        }
+        return push_op(st, op_val(wtype::vt_v128()), max_stack);
     }
     let sub = op & 0xFF;
     // Loads: 0..10, 92, 93
@@ -559,16 +542,6 @@ fn validate_simd_insn(
         }
         return wtype::err_ok();
     }
-    // v128.bitselect: 82
-    if sub == 82 {
-        let _, e1 = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(e1) { return e1; }
-        let _, e2 = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(e2) { return e2; }
-        let _, e3 = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(e3) { return e3; }
-        return push_op(st, op_val(wtype::vt_v128()), max_stack);
-    }
     // v128 -> i32 (any_true, all_true, bitmask): 83, 99, 100, 131, 132, 163, 164, 195, 196
     if sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196 {
         let _, e1 = pop_expect(m, st, wtype::vt_v128());
@@ -581,18 +554,6 @@ fn validate_simd_insn(
         if !wtype::err_is_ok(e1) { return e1; }
         let _, e2 = pop_expect(m, st, wtype::vt_v128());
         if !wtype::err_is_ok(e2) { return e2; }
-        return push_op(st, op_val(wtype::vt_v128()), max_stack);
-    }
-    // Unary v128 -> v128
-    if sub == 77 || sub == 94 || sub == 95 || sub == 96 || sub == 97 || sub == 98 || sub == 103 || sub == 104 || sub == 105 || sub == 106
-        || sub == 116 || sub == 117 || sub == 124 || sub == 125 || sub == 126 || sub == 127 || sub == 128 || sub == 129
-        || sub == 135 || sub == 136 || sub == 137 || sub == 138
-        || sub == 160 || sub == 161 || sub == 167 || sub == 168 || sub == 169 || sub == 170
-        || sub == 192 || sub == 193 || sub == 199 || sub == 200 || sub == 201 || sub == 202
-        || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
-        || (sub >= 248 && sub <= 255) {
-        let _, e1 = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(e1) { return e1; }
         return push_op(st, op_val(wtype::vt_v128()), max_stack);
     }
     // All remaining fixed SIMD instructions are binary (v128, v128) -> v128

@@ -299,3 +299,20 @@ fn mod_total_globals(m: const Module&) -> u32 {
 fn mod_total_tags(m: const Module&) -> u32 {
     m.imported_tags + (m.tags.len as u32)
 }
+
+// Classify operations with only vector inputs and a vector output. The
+// decoder maps the relaxed subopcodes 256..275 to 0xFA00..0xFA13.
+fn simd_unary(op: u16) -> bool {
+    if op < 0xFD00 { return op >= 0xFA01 && op <= 0xFA04; }
+    let sub = op & 0xFF;
+    return sub == 77 || (sub >= 94 && sub <= 98) || (sub >= 103 && sub <= 106)
+        || sub == 116 || sub == 117 || sub == 122 || (sub >= 124 && sub <= 129)
+        || (sub >= 135 && sub <= 138) || sub == 148 || sub == 160 || sub == 161
+        || (sub >= 167 && sub <= 170) || sub == 192 || sub == 193 || (sub >= 199 && sub <= 202)
+        || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
+        || sub >= 248;
+}
+
+fn simd_ternary(op: u16) -> bool {
+    op == 0xFD52 || (op >= 0xFA05 && op <= 0xFA0C) || op == 0xFA13
+}
