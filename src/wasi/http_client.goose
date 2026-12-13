@@ -205,7 +205,7 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
             rc = http_start_connection(ctx,m);
         }
         if rc == -1 { return false; }
-        if rc >= 0 { m.error = rc; }
+        if rc >= 0 { http_failure(ctx,m,rc); }
         request = m.exchange.request;
         let req = ctx.messages.get(request);
         if rc == -2 && m.exchange.persistent && m.exchange.framing != HTTP_UNTIL_EOF &&

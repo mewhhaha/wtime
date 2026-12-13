@@ -117,11 +117,19 @@ fn http_snapshot(ctx: Preview2&, inst: wcomp::ComponentInstance&, buf: HttpBuf, 
     return http_own(ctx,inst,out,HR_FIELDS,new_message(ctx,msg));
 }
 
-fn http_error_value(ctx: Preview2&, inst: wcomp::ComponentInstance&, code: i64) -> wcomp::ComponentVal {
+fn http_error_value(ctx: Preview2&, inst: wcomp::ComponentInstance&, code: i64,
+    limit: i64 = -1, text: const u8[:] = "") -> wcomp::ComponentVal {
     let ty = ctx.http.error;
     let payload = field_type(inst,ty,code);
     if payload == 0 { return wcomp::ComponentVal { ty: ty, bits: code as u64, .. }; }
-    return wcomp::variant_value(inst,ty,code as u64,wcomp::ComponentVal { ty: payload, .. });
+    var detail = wcomp::ComponentVal { ty: payload, .. };
+    if limit >= 0 {
+        let n = wcomp::ComponentVal { ty: field_type(inst,payload,0), bits: limit as u64, .. };
+        detail = wcomp::variant_value(inst,payload,1,n);
+    } else if code == 31 {
+        detail = wcomp::variant_value(inst,payload,1,http_scalar(inst,wcomp::STRING,text));
+    }
+    return wcomp::variant_value(inst,ty,code as u64,detail);
 }
 
 fn http_future(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: HttpMessage&, trailers: bool,
@@ -139,13 +147,13 @@ fn http_future(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: Htt
             m.delivered = true;
             if code < 0 { m.refs += 1; }
         }
-        if trailers && tr.len > 0 {
+        if code >= 0 { v = http_error_value(ctx,inst,code,m.error_limit,http_bytes(ctx,m.error_text)); }
+        else if trailers && tr.len > 0 {
             var fields = wcomp::ComponentVal {};
             err = http_snapshot(ctx,inst,tr,fields);
             v = wcomp::variant_value(inst,v.ty,1,fields);
         } else if !trailers && code < 0 { err = http_own(ctx,inst,v,HR_RESPONSE,key); }
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
-        if code >= 0 { v = http_error_value(ctx,inst,code); }
         let response = wcomp::variant_value(inst,inner,if code < 0 { 0 } else { 1 },v);
         result = wcomp::variant_value(inst,outer,0,response);
     }
@@ -177,7 +185,18 @@ fn http_end(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: HttpMe
 fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: const wcomp::ComponentVal[:],
     out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     out.ty = ctx.http.results[id-HTTP_ERR];
-    if id == HTTP_ERR { return wcomp::ComponentError {}; }
+    if id == HTTP_ERR {
+        let key, e = wcomp::get_payload(inst.resources,ctx.error_id,args[0].bits as u32,ctx.error_id);
+        if e.kind != wcomp::ComponentErrorKind.None { return e; }
+        let failure = ctx.failures.get(key);
+        if failure {
+            if failure.http >= 0 {
+                let v = http_error_value(ctx,inst,failure.http,failure.limit);
+                out = wcomp::variant_value(inst,out.ty,1,v);
+            }
+        }
+        return wcomp::ComponentError {};
+    }
     if id <= HTTP_CLONE { return http_fields(ctx,inst,id,args,out); }
     if id == HTTP_OPTIONS { return http_own(ctx,inst,out,HR_OPTIONS,new_message(ctx,HttpMessage {})); }
     if id == HTTP_REQUEST || id == HTTP_RESPONSE {

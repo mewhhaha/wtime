@@ -152,7 +152,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, raw: const u8[:], co
         if ctx.transport.pending.len > 0 { http_put(arena,peer.pending,http_bytes(ctx,ctx.transport.pending)); }
         if ctx.transport.reading { peer.keep = false; }
         if ctx.transport.read_error >= 0 {
-            code = if ctx.transport.read_error == 28 { 413 } else { 400 };
+            code = if ctx.transport.read_error == 17 { 413 } else { 400 };
         } else if err.kind != wcomp::ComponentErrorKind.None {
             code = 500;
             format(failure,"component error: ",err.message);
@@ -311,7 +311,7 @@ fn http_peer_step(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], l
         peer.requests += 1;
         peer.keep = peer.requests < options.max_requests_per_connection &&
             (options.max_requests < 0 || served < options.max_requests);
-        let status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 28 { 413 } else { 400 };
+        let status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 17 { 413 } else { 400 };
         if status == 0 && http_start_handler(arena,peer,peers,listener,raw,config,env,options) { return true; }
         http_dispatch_request(arena,peer,raw,config,env,if status == 0 { 503 } else { status },options.write_timeout_ns);
     }

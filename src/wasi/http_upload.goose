@@ -32,7 +32,8 @@ fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
             if rc < 0 && rc != -4 { code = 35; break; }
             continue;
         }
-        if n <= 0 { code = 35; break; }
+        if n == 0 { code = 25; break; }
+        if n < 0 { code = if n == -104 || n == -103 || n == -32 { 7 } else { 38 }; break; }
         var used: i64 = 0;
         code = http_feed(ctx,m,data[..n],used);
         if code == -2 {
@@ -43,7 +44,7 @@ fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
         }
         if code >= 0 { break; }
     }
-    m.error = code;
+    http_failure(ctx,m,code);
     tx.read_error = code;
     tx.reading = false;
     return true;

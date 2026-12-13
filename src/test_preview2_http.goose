@@ -19,6 +19,9 @@ import wasi.preview2;
 import wasi.http_handler;
 import wasi.http_dispatch;
 import wasi.http_fields;
+import wasi.http_wire;
+import wasi.http_types;
+import wasi.fs_types;
 import wasi.http_client;
 import wasi.http_server;
 
@@ -197,7 +200,15 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
         let elapsed = clock_ns()-start;
         if failure != 0 {
             let code = inst.children[outcome.first].bits;
-            if outcome.bits != 1 || (code != failure && !(method == 9 && failure == 7 && code == 25)) {
+            if mode == "errors" {
+                let v = inst.children[outcome.first];
+                if v.first < 0 || inst.children[v.first].bits == 0 { print("trace ",path," ",code," -"); }
+                else {
+                    let detail = inst.children[inst.children[v.first].first];
+                    if detail.ty == wcomp::STRING { print("trace ",path," ",code," ",wcomp::byte_contents(inst,detail)); }
+                    else { print("trace ",path," ",code," ",detail.bits); }
+                }
+            } else if outcome.bits != 1 || (code != failure && !(method == 9 && failure == 7 && code == 25)) {
                 print(path," expected error ",failure," got ",code); exit(1);
             }
             if failure == 9 && elapsed >= 240000000 { print("late read timeout ",elapsed); exit(1); }
@@ -227,7 +238,56 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
         }
         if retain { retained = future; } else { drop(future); }
     }
-    if mode == "pool" {
+    fn upload_failure(op: const u8[:]) {
+        var request = wwasi::HttpMessage {};
+        request.exchange.streaming = true;
+        request.exchange.incoming = true;
+        request.exchange.framing = wwasi::HTTP_CHUNK_SIZE;
+        request.exchange.consumed = 8192;
+        var pos: i64 = 0;
+        let code = wwasi::http_feed(ctx,request,"1\r\n",pos);
+        if code != 17 { print("expected request-body-size"); exit(1); }
+        wwasi::http_failure(ctx,request,code);
+        var body = wcomp::ComponentVal {};
+        success(wwasi::http_own(ctx,inst,body,wwasi::HR_BODY,wwasi::new_message(ctx,request)));
+        let stream = ok(call(types,"[method]incoming-body.stream",[body]));
+        let read = call(streams,op,[stream,word(1)]);
+        if read.bits != 1 || inst.children[read.first].bits != 0 { print("missing stream failure"); exit(1); }
+        let reason = inst.children[inst.children[read.first].first];
+        drop(stream);
+        let trailers = call(types,"[static]incoming-body.finish",[body]);
+        let ready = call(types,"[method]future-trailers.get",[trailers]);
+        if ready.bits != 1 { print("trailer failure pending"); exit(1); }
+        let outcome = ok(inst.children[ready.first]);
+        if outcome.bits != 1 || inst.children[outcome.first].bits != 17 { print("missing trailer failure"); exit(1); }
+        drop(trailers);
+        // Inspect the borrowed error after recycling its source and changing the host limits.
+        ctx.max_http_body_bytes = 32768;
+        let opt = call(types,"http-error-code",[reason]);
+        if opt.bits != 1 || inst.children[opt.first].bits != 17 { print("missing HTTP error"); exit(1); }
+        let amount = inst.children[inst.children[opt.first].first];
+        if amount.bits != 1 || inst.children[amount.first].bits != 8192 { print("wrong body limit"); exit(1); }
+        var debug = wcomp::ComponentVal {};
+        success(wwasi::preview2_call(ctx,store,inst,wcomp::ComponentHostCall { id: wwasi::P2_ERROR_DEBUG, .. },[reason],debug));
+        if wcomp::byte_contents(inst,debug) != "HTTP incoming body error: HttpRequestBodySize(Some(8192))" {
+            print("unexpected error detail ",wcomp::byte_contents(inst,debug)); exit(1);
+        }
+        var fs = wcomp::ComponentVal {};
+        success(wwasi::preview2_call(ctx,store,inst,wcomp::ComponentHostCall { id: wwasi::FS_ERROR, .. },[reason],fs));
+        if fs.bits != 0 { print("HTTP stream error reported a filesystem code"); exit(1); }
+        drop(reason);
+        ctx.max_http_body_bytes = 8192;
+    }
+    if mode == "errors" {
+        ctx.max_http_headers = 2;
+        ctx.max_http_header_bytes = 512;
+        ctx.max_http_body_bytes = 8192;
+        upload_failure("[method]input-stream.blocking-read");
+        upload_failure("[method]input-stream.skip");
+        for path in ["/fixed","/chunk","/headers","/trailers","/coding","/invalid","/incomplete"] {
+            fetch(path,0,"",1,false);
+        }
+    } else if mode == "pool" {
         for i in 5 {
             var path: u8[..32] = "";
             var expected: u8[..64] = "";
@@ -255,7 +315,7 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
         fetch("/quota-ok",0,"ok",0,false);
         drop(retained);
     }
-    if ctx.inflight_http != 0 || table.handles.count != 0 || ctx.messages.count != 0 {
+    if ctx.failures.count != 0 || ctx.inflight_http != 0 || table.handles.count != 0 || ctx.messages.count != 0 {
         print(mode," leaked transfers, handles or payloads ",ctx.inflight_http," ",table.handles.count," ",ctx.messages.count);
         exit(1);
     }

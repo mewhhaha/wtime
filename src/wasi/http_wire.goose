@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import decode.reader;
 import wasi.context;
 import wasi.http_fields;
 
@@ -148,7 +149,14 @@ fn http_serialize(ctx: Preview2&, req: HttpMessage&, x: HttpExchange&) -> i64 {
     return -1;
 }
 
-fn http_parse_field(ctx: Preview2&, x: HttpExchange&, dest: HttpBuf&, line: const u8[:], trailer: bool) -> i64 {
+fn http_failure(ctx: const Preview2&, m: HttpMessage&, code: i64) {
+    m.error = code;
+    if code == 17 || code == 28 { m.error_limit = ctx.max_http_body_bytes; }
+    if code == 26 || code == 29 { m.error_limit = ctx.max_http_header_bytes; }
+}
+
+fn http_parse_field(ctx: Preview2&, m: HttpMessage&, dest: HttpBuf&, line: const u8[:], trailer: bool) -> i64 {
+    let x = &m.exchange;
     x.total += line.len;
     x.count += 1;
     if x.total > ctx.max_http_header_bytes || x.count > ctx.max_http_headers { return if trailer { 29 } else { 26 }; }
@@ -165,7 +173,11 @@ fn http_parse_field(ctx: Preview2&, x: HttpExchange&, dest: HttpBuf&, line: cons
             x.remaining = n;
         }
         if http_eq(name,"transfer-encoding") {
-            if !http_eq(value,"chunked") { return 31; }
+            if !http_eq(value,"chunked") {
+                if !wdec::is_valid_utf8(value) { return 35; }
+                http_put(ctx,m.error_text,value);
+                return 31;
+            }
             if x.remaining >= 0 { return 35; }
             x.chunked = true;
         }
@@ -207,7 +219,7 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         m.status = status as u64;
         m.exchange.framing = HTTP_HEADER_LINE;
     } else if state == HTTP_HEADER_LINE {
-        if line.len > 0 { return http_parse_field(ctx,m.exchange,m.headers,line,false); }
+        if line.len > 0 { return http_parse_field(ctx,m,m.headers,line,false); }
         m.exchange.count = 0;
         m.exchange.total = 0;
         var expect = false;
@@ -251,7 +263,9 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         while end < line.len && line[end] != ';' { end += 1; }
         let size = http_number(http_trim(line[..end]),16);
         if size < 0 { return 35; }
-        if size > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len { return 28; }
+        if size > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len {
+            return if m.exchange.incoming { 17 } else { 28 };
+        }
         m.exchange.remaining = size;
         m.exchange.framing = if size == 0 { HTTP_TRAILER_LINE } else { HTTP_CHUNK_DATA };
     } else if state == HTTP_CHUNK_END {
@@ -259,7 +273,7 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         m.exchange.framing = HTTP_CHUNK_SIZE;
     } else if state == HTTP_TRAILER_LINE {
         if line.len == 0 { return -2; }
-        return http_parse_field(ctx,m.exchange,m.trailers,line,true);
+        return http_parse_field(ctx,m,m.trailers,line,true);
     }
     return -1;
 }
@@ -271,7 +285,9 @@ fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:], p: i64&) -> i64
         if state == HTTP_CHUNK_DATA || state == HTTP_FIXED || state == HTTP_UNTIL_EOF {
             let left = m.exchange.remaining;
             let n = if left < 0 || left > data.len-p { data.len-p } else { left };
-            if n > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len { return 28; }
+            if n > ctx.max_http_body_bytes-m.exchange.consumed-m.body.len {
+                return if m.exchange.incoming { 17 } else { 28 };
+            }
             http_put(ctx,m.body,data[p..p+n],true);
             p += n;
             if left >= 0 {
@@ -285,7 +301,10 @@ fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:], p: i64&) -> i64
             let first = p;
             while p < data.len && data[p] != 10 { p += 1; }
             let limit = if state == HTTP_CHUNK_SIZE { 1024 } else { ctx.max_http_header_bytes };
-            if m.exchange.line.len+p-first > limit+1 { return if state == HTTP_TRAILER_LINE { 29 } else { 26 }; }
+            if m.exchange.line.len+p-first > limit+1 {
+                if state == HTTP_CHUNK_SIZE { return 35; }
+                return if state == HTTP_TRAILER_LINE { 29 } else { 26 };
+            }
             http_put(ctx,m.exchange.line,data[first..p],true);
             if p == data.len { return -1; }
             p += 1;

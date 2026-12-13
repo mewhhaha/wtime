@@ -55,7 +55,7 @@ fn new_message(ctx: Preview2&, msg: HttpMessage) -> u64 {
 }
 
 fn recycle_message(ctx: Preview2&, m: const HttpMessage&) {
-    for b in [m.headers,m.trailers,m.body,m.path,m.method,m.scheme,m.authority,m.exchange.line,m.exchange.wire] {
+    for b in [m.headers,m.trailers,m.body,m.path,m.method,m.scheme,m.authority,m.error_text,m.exchange.line,m.exchange.wire] {
         if b.cap > 0 { ctx.http_free.push(b); }
     }
 }

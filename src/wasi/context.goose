@@ -42,6 +42,7 @@ let P2_TERM_ERR: u32 = 31;
 let P2_ASYNC_FLUSH: u32 = 37;
 let P2_SPLICE: u32 = 38;
 let P2_BLOCK_SPLICE: u32 = 39;
+let P2_ERROR_DEBUG: u32 = 40;
 let ZEROES_LIMIT: u64 = 16777216;
 
 struct FileAccess {
@@ -211,6 +212,8 @@ struct HttpMessage {
     pos: i64 = 0,
     status: u64 = 200,
     error: i64 = -1,
+    error_limit: i64 = -1,
+    error_text: HttpBuf = HttpBuf {},
     response: u64 = 0,
 }
 
@@ -234,7 +237,18 @@ struct HttpTransport {
     written: i64 = 0,
 }
 
+// Stream errors are owned resources. Their details must survive a drop of
+// the source stream, its message and any associated connection.
+struct StreamFailure {
+    errno: i64 = 0,
+    http: i64 = -1,
+    limit: i64 = -1,
+    http_output: bool = false,
+}
+
 root struct Preview2 {
+    next_error: u64 = 0,
+    failures: dictionary<u64, StreamFailure> = dictionary<u64, StreamFailure> {},
     transport: HttpTransport = HttpTransport {},
     http: HttpTypes = HttpTypes {},
     max_http_headers: i64 = 256,

@@ -161,6 +161,9 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     let errors = wcomp::linker_instance(l, 0, "wasi:io/error@0.2.0");
     let r = wcomp::linker_resource(l, errors, "error", err_id);
     if r.kind != wcomp::ComponentErrorKind.None { return r; }
+    let debug = wcomp::linker_func(l, errors, "[method]error.to-debug-string",
+        [wcomp::handle_type(l,err_id,false)], wcomp::STRING, P2_ERROR_DEBUG);
+    if debug.kind != wcomp::ComponentErrorKind.None { return debug; }
     let own_err = wcomp::handle_type(l, err_id, true);
     let first = l.fields.len;
     let failed = wcomp::save_name(l, "last-operation-failed");
@@ -228,10 +231,48 @@ fn p2_emit(ctx: Preview2&, entry: Output&, socket: u64, blocking: bool, bytes: c
     return 0;
 }
 
-fn stream_failed(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&, ty: i64, code: i64) -> wcomp::ComponentError {
-    var error = wcomp::ComponentVal {};
-    let e = p2_handle(inst, error, ctx.error_id, ctx.own_error, (0-code) as u64);
+fn error_debug(ctx: Preview2&, inst: wcomp::ComponentInstance&, arg: wcomp::ComponentVal,
+    result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    let key,e = wcomp::get_payload(inst.resources,ctx.error_id,arg.bits as u32,ctx.error_id);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
+    let failure = ctx.failures.get(key);
+    if failure {
+        var msg: u8[..256] = "";
+        if failure.http >= 0 {
+            msg.append("HTTP incoming body error: ");
+            match failure.http {
+                7 => msg.append("ConnectionTerminated"),
+                9 => msg.append("ConnectionReadTimeout"),
+                17 => format(msg,"HttpRequestBodySize(Some(",failure.limit,"))"),
+                25 => msg.append("HttpResponseIncomplete"),
+                29 => format(msg,"HttpResponseTrailerSectionSize(Some(",failure.limit,"))"),
+                35 => msg.append("HttpProtocolError"),
+                _ => msg.append("InternalError(None)"),
+            }
+        } else if failure.http_output && failure.errno == -27 {
+            format(msg,"HTTP response body exceeded max_http_body_bytes (",failure.limit,")");
+        } else { format(msg,"I/O error (os error ",0-failure.errno,")"); }
+        result = http_scalar(inst,wcomp::STRING,msg);
+        return wcomp::ComponentError {};
+    }
+    return wcomp::resource_error("missing stream error");
+}
+
+fn stream_failed(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&, ty: i64,
+    code: i64, input: u64 = 0, output: u64 = 0) -> wcomp::ComponentError {
+    var failure = StreamFailure { errno: code, .. };
+    if input != 0 {
+        let m = ctx.messages.get(input);
+        if m { failure.http = m.error; failure.limit = m.error_limit; }
+    } else if output != 0 {
+        failure.http_output = true;
+        failure.limit = ctx.max_http_body_bytes;
+    }
+    var error = wcomp::ComponentVal {};
+    ctx.next_error += 1;
+    let e = p2_handle(inst, error, ctx.error_id, ctx.own_error, ctx.next_error);
+    if e.kind != wcomp::ComponentErrorKind.None { return e; }
+    let _ = ctx.failures.insert(ctx.next_error,failure);
     let failed = wcomp::variant_value(inst, ctx.stream_error, 0, error);
     result = wcomp::variant_value(inst, ty, 1, failed);
     return wcomp::ComponentError {};
@@ -258,7 +299,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                     let left = http_remaining(ctx,entry.http,msg);
                     entry.permit = if left <= 0 { 0 } else if left > 65536 { 65536 } else { left as u64 };
                     if ctx.transport.key == entry.http && (left <= 0 || ctx.transport.failed) {
-                        return stream_failed(ctx,inst,result,ctx.check_result,if left <= 0 { -27 } else { -32 });
+                        return stream_failed(ctx,inst,result,ctx.check_result,if left <= 0 { -27 } else { -32 },0,entry.http);
                     }
                     result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, bits: entry.permit, .. });
                     return wcomp::ComponentError {};
@@ -295,11 +336,11 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             entry.permit = 0;
             if blocking && entry.http != 0 {
                 let rc = http_flush(ctx,entry.http);
-                if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc); }
+                if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc,0,entry.http); }
             }
             if socket != 0 {
                 let rc = tcp_write(ctx, socket, "", blocking, true);
-                if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
+                if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc, 0, entry.http); }
             }
             result.ty = ctx.write_result;
             return wcomp::ComponentError {};
@@ -328,16 +369,16 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
             while remaining > 0 {
                 let n = if remaining > chunk.len { chunk.len } else { remaining };
                 let rc = p2_emit(ctx, entry, socket, blocking, chunk[..n]);
-                if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
+                if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc, 0, entry.http); }
                 remaining -= n;
             }
         } else if !zeroes && size > 0 {
             let rc = p2_emit(ctx, entry, socket, blocking, wcomp::byte_contents(inst, args[1]));
-            if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc); }
+            if rc < 0 { return stream_failed(ctx, inst, result, ctx.write_result, rc, 0, entry.http); }
         }
         if blocking && entry.http != 0 {
             let rc = http_flush(ctx,entry.http);
-            if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc); }
+            if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc,0,entry.http); }
         }
         result.ty = ctx.write_result;
         return wcomp::ComponentError {};
@@ -378,7 +419,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         let http = ctx.http_inputs.get(key);
         if http {
             n = http_read(ctx,inst,http,want,skip,blocking);
-            if n < 0 && n != -11 { return stream_failed(ctx,inst,result,ty,n); }
+            if n < 0 && n != -11 { return stream_failed(ctx,inst,result,ty,n,http); }
         } else if target {
             inst.bytes.resize(start+want, 0);
             n = tcp_read(ctx, s, target.key, inst.bytes[start..], blocking);
@@ -463,7 +504,7 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
             if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"execution cancelled during splice"); }
             if socket != 0 {
                 let rc = tcp_write(ctx,socket,"",true,true);
-                if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc); }
+                if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc,0,dst.http); }
             } else { let _ = stdio_poll(1 << dst.stream,10); }
         }
         if want == 0 {
@@ -482,7 +523,7 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
         let bytes = wcomp::byte_contents(inst,inst.children[read.first]);
         if bytes.len > 0 {
             let rc = p2_emit(ctx,dst,socket,blocking,bytes);
-            if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc); }
+            if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc,0,dst.http); }
         }
         result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, bits: bytes.len as u64, .. });
         return wcomp::ComponentError {};
@@ -608,6 +649,7 @@ fn p2_environment(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
 fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
+        if event.destructor.payload.kind == ctx.error_id { let _ = ctx.failures.remove(event.destructor.payload.key); }
         release_http(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_socket(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_file(ctx, event.destructor.payload.kind, event.destructor.payload.key);
@@ -616,6 +658,7 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if id == P2_ERROR_DEBUG { return error_debug(ctx,inst,args[0],result); }
     if id == P2_SPLICE || id == P2_BLOCK_SPLICE { return p2_splice(ctx,s,inst,id == P2_BLOCK_SPLICE,args,result); }
     if id >= HTTP_ERR && id <= HTTP_HANDLE { return http_call(ctx, inst, id, args, result); }
     if id >= NET_INSTANCE && id <= NET_SUBSCRIBE { return socket_call(ctx, inst, id, args, result); }

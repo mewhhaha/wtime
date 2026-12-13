@@ -306,11 +306,13 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
     if id == FS_DIRS { return directories(ctx, inst, result); }
     if id == FS_SAME { return same_file(ctx, inst, args, result); }
     if id == FS_ERROR {
-        let code, err = wcomp::get_payload(inst.resources, ctx.error_id, args[0].bits as u32, ctx.error_id);
+        let failure_key, err = wcomp::get_payload(inst.resources, ctx.error_id, args[0].bits as u32, ctx.error_id);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
         result.ty = ctx.fs_error_option;
-        if code != 0 {
-            let item = wcomp::ComponentVal { ty: field_type(inst, result.ty, 0), bits: file_error(0-(code as i64)), .. };
+        let failure = ctx.failures.get(failure_key);
+        if failure {
+            if failure.http >= 0 || failure.http_output || failure.errno == 0 { return wcomp::ComponentError {}; }
+            let item = wcomp::ComponentVal { ty: field_type(inst, result.ty, 0), bits: file_error(failure.errno), .. };
             result = wcomp::variant_value(inst, result.ty, 1, item);
         }
         return wcomp::ComponentError {};

@@ -354,7 +354,9 @@ The [CLI comparison](../scripts/check_http.py) checks stdout, stderr and status 
 
 The Linux x64 listener starts a separate process for each active handler through the [private runner](../src/aot/support/runner.goose). The connection limit bounds simultaneous processes. The listener keeps idle sockets and accounts for total requests. Each worker returns any pipelined input in one local packet. This isolates blocking guest calls, at the cost of a process launch per request. It differs from Rust’s shared worker threads. The [upload decoder](../src/wasi/http_upload.goose) reads at most 8 KiB at a time and reuses the decoded buffer after consumption. Byte limits include bytes the handler has already read or discarded.
 
-Remaining HTTP work includes nonblocking flush progress, cooperative shutdown and worker configuration, TLS, HTTP/2, full error payloads and Preview 3. These checks cover part of the 52 functions.
+Run `python3 -B scripts/check_http_errors.py /path/to/rust-checkout` to compare response failures against Rust `2fe6f48`. The [test](../scripts/check_http_errors.py) instruments a temporary copy of the Rust integration client to print the payload before its helper discards it. It compares all seven codes and payloads, covering the 8,192-byte limit on fixed and chunked responses, the 512-byte header and trailer limits, an unsupported transfer coding, invalid UTF-8 and premature EOF. The original implementation matched one case. All seven now match. Separate embedding tests feed a chunk that crosses the request quota and check that read and skip errors retain the limit after dropping the input stream, consuming the trailer future and changing the host configuration. These last checks use the Goose host alone.
+
+Remaining HTTP work includes nonblocking flush progress, cooperative shutdown and worker configuration, TLS, HTTP/2, other error payloads, exact debug strings for underlying I/O failures and Preview 3. These checks cover part of the 52 functions.
 
 ## Binding generator
 
