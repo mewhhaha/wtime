@@ -5,6 +5,7 @@ import types.error;
 import types.types;
 import runtime.store;
 import runtime.exec;
+import runtime.gc;
 
 // Host handles keep identical numeric slots in different stores distinct.
 // The guest interpreter uses the local address after checking the handle.
@@ -134,5 +135,75 @@ fn store_set_global(eng: const Engine&, s: Store&, h: HostHandle, v: wtype::Valu
         return wtype::err_new(wtype::ErrorKind.Host, "global type or mutability mismatch");
     }
     s.globals[h.addr].val = v;
+    return wtype::err_ok();
+}
+
+fn store_create_tag(s: Store&, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> HostHandle, wtype::Error {
+    for j in params.len + results.len {
+        let v = if j < params.len { params[j] } else { results[j - params.len] };
+        let h = v.ref_type.heap.kind;
+        if v.kind == wtype::ValKind.Ref && (h == wtype::HeapKind.Defined || h == wtype::HeapKind.ExactDefined) {
+            return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "concrete tag references require create_module_tag");
+        }
+    }
+    if !s.features.exception_handling && !s.features.stack_switching {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.DisabledFeature, "host tag feature disabled");
+    }
+    let budget = reserve_objects(s, 1);
+    if !wtype::err_is_ok(budget) { return HostHandle {}, budget; }
+    if results.len > 0 && !s.features.stack_switching {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag type must have no results");
+    }
+    let base = s.host_val_types.len;
+    s.host_val_types.append(params);
+    s.host_val_types.append(results);
+    let st = wtype::SubTypeRec { start1: base, len1: params.len, start2: base + params.len, len2: results.len, .. };
+    let addr = s.tags.len as u32;
+    s.tags.push(TagInst { host_signature: st, .. });
+    return handle(s, wtype::ExternalKind.Tag, addr), wtype::err_ok();
+}
+
+fn store_create_module_tag(eng: const Engine&, s: Store&, mod_id: i64, type_idx: u32) -> HostHandle, wtype::Error {
+    if s.engine_id != eng.engine_id { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag module engine mismatch"); }
+    if !s.features.exception_handling && !s.features.stack_switching {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.DisabledFeature, "host tag feature disabled");
+    }
+    if mod_id < 0 || mod_id >= eng.modules.len || type_idx >= eng.modules[mod_id].subtypes_len {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag type index");
+    }
+    let st = eng_subtype(eng, mod_id, type_idx);
+    if st.comp_kind != wtype::CompositeKind.Func {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag requires function type");
+    }
+    if st.len2 > 0 && !s.features.stack_switching {
+        return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag results disabled");
+    }
+    let budget = reserve_objects(s, 1);
+    if !wtype::err_is_ok(budget) { return HostHandle {}, budget; }
+    let addr = s.tags.len as u32;
+    s.tags.push(TagInst { mod_id: mod_id, type_idx: type_idx, .. });
+    return handle(s, wtype::ExternalKind.Tag, addr), wtype::err_ok();
+}
+
+fn store_create_exception(eng: const Engine&, s: Store&, tag: HostHandle, payload: const wtype::Value[:]) -> wtype::RefVal, wtype::Error {
+    if eng.engine_id != s.engine_id || !handle_valid(s, tag, wtype::ExternalKind.Tag, s.tags.len) {
+        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+    }
+    let idx, e = allocate_exception(eng, s, tag.addr, payload);
+    if !wtype::err_is_ok(e) { return wtype::RefVal {}, e; }
+    let v = exception_value(s, idx);
+    publish_value(s, v);
+    return v.ref_val, wtype::err_ok();
+}
+
+fn store_exception_tag(s: const Store&, r: wtype::RefVal) -> HostHandle, wtype::Error {
+    if !exception_valid(s, r) { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle"); }
+    return handle(s, wtype::ExternalKind.Tag, s.exns[r.idx].tag_addr), wtype::err_ok();
+}
+
+fn store_exception_payload(s: const Store&, r: wtype::RefVal, out: wtype::Value[>..]&) -> wtype::Error {
+    if !exception_valid(s, r) { return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle"); }
+    let ex = s.exns[r.idx];
+    out.append(s.exn_vals[ex.vals_start..ex.vals_start + ex.vals_len]);
     return wtype::err_ok();
 }

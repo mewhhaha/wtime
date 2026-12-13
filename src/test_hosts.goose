@@ -58,12 +58,13 @@ fn exact_imports() {
     bytes[bytes.len - 2] = 4;
     bytes.push(0);
     let tag = compile(eng, bytes);
-    s.tags.push(wrt::TagInst { mod_id: m, type_idx: 1 });
-    s.tags.push(wrt::TagInst { mod_id: m, type_idx: 0 });
-    wrt::store_define_link(s, "h", "f", wrt::ExternVal { kind: wtype::ExternalKind.Tag, addr: 0 });
+    let subtype_tag, e1 = wrt::store_create_module_tag(eng, s, m, 1);
+    let exact_tag, e2 = wrt::store_create_module_tag(eng, s, m, 0);
+    check(wtype::err_is_ok(e1) && wtype::err_is_ok(e2), "module tags");
+    wrt::store_define_link(s, "h", "f", wrt::ExternVal { kind: wtype::ExternalKind.Tag, addr: subtype_tag.addr });
     let _, et = wrt::instantiate_module(eng, s, tag);
     check(et.kind == wtype::ErrorKind.Link && et.msg == "tag signature mismatch", "tags require exact identities");
-    wrt::store_define_link(s, "h", "f", wrt::ExternVal { kind: wtype::ExternalKind.Tag, addr: 1 });
+    wrt::store_define_link(s, "h", "f", wrt::ExternVal { kind: wtype::ExternalKind.Tag, addr: exact_tag.addr });
     let _ = instantiate(eng, s, tag);
 }
 

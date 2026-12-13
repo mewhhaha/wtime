@@ -655,6 +655,16 @@ def main() -> int:
         hosts = build_test(tmp, "hosts", goosew, bootstrap)
         run([str(hosts), "--allow-files", "/", "--"])
         print("  [PASS] typed host callbacks, exact imports, tag identity and null families")
+        # Replace the empty env.collect from the WAST driver with a real host
+        # callback. The descriptor must remain live in the captured segment.
+        fixture = (ROOT / "tests/fixtures/interactions/captured-descriptor.wast").read_text()
+        wat = tmp / "captured.wat"
+        wasm = wat.with_suffix(".wasm")
+        wat.write_text(fixture[fixture.index("(module\n"):fixture.index("(assert_return")])
+        run([str(build_dir / "wtime-conformance"), "encode", str(wat), "-o", str(wasm)])
+        gc = build_test(tmp, "gc", goosew, bootstrap)
+        run([str(gc), "--allow-files", "/", "--", str(wasm)])
+        print("  [PASS] GC, exception cycles, host roots and forced T163 collection")
         test_decoder(build_dir, tmp, goosew, bootstrap)
         profiles = build_test(tmp, "profiles", goosew, bootstrap)
         run([str(profiles), "--allow-files", "/", "--"])

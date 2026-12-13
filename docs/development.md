@@ -13,7 +13,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | `src/types/{error,features,types}.goose` | `wtype` | Value/heap/composite types, `FeatureSet`, `ResourceLimits`, fixed-size `Error` |
 | `src/decode/{reader,module,decoder}.goose` | `wdec` | Bounded LEB128/UTF-8 decoder, flat-arena `Module`, branch-hint inspection |
 | `src/validate/{subtype,validator,streaming}.goose` | `wval` | Recursive type group subtyping, constant expression checks, polymorphic body validator |
-| `src/runtime/{numeric,v128,store,exec,fast}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, flat or sparse memory, GC, exceptions, continuations, stack and register interpreters |
+| `src/runtime/{numeric,v128,store,engine,canonical,host,gc,exec,fast}.goose` | `wrt` | Exact IEEE-754 & wide arithmetic, 236+20 software SIMD, flat or sparse memory, GC, exceptions, continuations, stack and register interpreters |
 | `src/aot/{elf,x64_asm,x64_codegen,x64_loops,x64_scalar,a64_codegen,c_codegen,rust_codegen}.goose` | `waot` | Direct x86-64 & AArch64 ELF64 (`ET_EXEC` + `ET_DYN` ABI 8) compilers, plus C99 & safe-Rust backends |
 | `src/wasi/preview1.goose` | `wwasi` | WASI Preview 1 host functions |
 | `src/goose_host/host.goose` | `wgoose` | Goose-to-Wasm host imports (`goose.*`, `env.gs_os_*`, timing JSON) |
@@ -57,7 +57,7 @@ Use `--cache DIR` to reuse an existing corpus checkout. The script checks select
 
 CI runs all four suites and compares each file with [the pinned Rust results](../tests/fixtures/conformance/rust-counts.json). The baseline records the decoded runner's selected assertions and compatibility counts from the per-file oracle reports. Core and Phase 3 share 258 inputs. Their profiles differ on two expectations in `exceptions/tag.wast`. Together with MVP and the interaction fixtures there are 370 distinct scripts.
 
-The script runner interleaves worker invocations in 2,048-instruction slices. Each worker has its own names, registrations, operand stack and fuel. Workers share memory through explicitly exported shared memories. A matching atomic wait parks the invocation until notification or timeout. Each worker has a 30-second watchdog. Cancellation runs at scheduler boundaries, including while a worker is parked. This tests a deterministic schedule. Native parallel execution, cancellation during a module start function and races under other schedules need separate coverage. The descriptor interaction uses the fixture's empty `collect` function, so forced collection during suspension remains an embedding check.
+The script runner interleaves worker invocations in 2,048-instruction slices. Each worker has its own names, registrations, operand stack and fuel. Workers share memory through explicitly exported shared memories. A matching atomic wait parks the invocation until notification or timeout. Each worker has a 30-second watchdog. Cancellation runs at scheduler boundaries, including while a worker is parked. This tests a deterministic schedule. Native parallel execution, cancellation during a module start function and races under other schedules need separate coverage. The script runner uses the descriptor fixture’s empty `collect` function. The separate embedding test binds the same module to the Goose collector and forces collection while the guest is suspended.
 
 Each explicit profile uses the Rust conformance limits of 10 million fuel per invocation, 512 guest call frames and 64 MiB per memory. The runner recognizes the historical wg-1.0 corpus by the `mvp` path component, as Rust does. It supports the old NaN directives and segment syntax, permits mutable global imports and exports, and checks current instantiation traps for out-of-range segments. Ordinary scripts retain strict MVP settings.
 
@@ -118,11 +118,11 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
 | wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits run in Goose. Remaining decoder unit cases need direct comparison. |
-| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Collection, ownership, cancellation and cross-instance behavior still need broader coverage. |
+| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
 | wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
 
-Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap. GC mark work limits still need runtime enforcement.
+Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
 
 Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. `src/test_canonical.goose` covers the registry cases from Rust, including cross-engine identity, descriptor links, exact matches, hash collisions and the work and byte boundaries. The byte thresholds have been checked on x64 only.
 
@@ -131,6 +131,16 @@ Each engine interns complete recursion groups. The registry accounts for identit
 Use `store_create_host_func` for abstract signatures or bind a validated type with `store_create_module_host_func` or `store_create_typed_host_func`. The latter accepts an instance. Callbacks dispatch by kind and ID, consume arguments on the Store stack and leave their results there. The runtime validates argument and result types. [Host memory, table and global interfaces](../src/runtime/host.goose) check store identity and handle kind. Functions and instances still expose local numeric addresses. Slot retirement, general handle generations and host suspension remain open.
 
 The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
+
+## Guest heap and explicit collection
+
+Call `wrt::store_collect` to trace the Store. Live guest objects keep their slot and generation while the collector compacts their payloads. Reachable descriptor links, exception payloads, active frames, host callback arguments, saved continuations, element segments, tables and globals participate. A failed mark leaves the heap intact. The collector reuses retired slots with a new generation.
+
+Returned references remain published until the caller passes the values to `wrt::release_published`. To keep a separate registration, call `wrt::root_value` for a value or `wrt::gc_root` for a struct or array. Clone registrations with `wrt::clone_root` and explicitly call `wrt::release_root` for each registration. Copying a Goose token does not increment its registration count. This differs from Rust's automatic release on drop. Owned external references, host resumption and automatic lifetime management remain open. Explicit collection in the cooperative worker scheduler would also need to include parked workers' private stacks.
+
+[The GC harness](../src/test_gc.goose) covers the nine cases from Rust's `gc.rs`, including a 50,000-object chain, overlapping copies, cycles, generation reuse and rollback after a mark budget failure. It also checks the three t124 exception cases, individual root providers and reentrant callbacks. The x64 charge for a guest allocation is 80 bytes plus 32 per field, measured with Rust v0.15.0 `Store::gc_payload_bytes` on empty structs and arrays with 0–128 elements. These are policy units. Actual Goose allocations and retained buffer capacities can differ.
+
+The test driver extracts the importing module from [T163](../tests/fixtures/interactions/captured-descriptor.wast) and supplies a collecting host function. Against Rust 2fe6f48 on x64, the nine heap limits 79, 80, 191, 192, 303, 304, 415, 416 and 417 bytes yielded matching results and reclamation counts. At 416 bytes the collector keeps three objects, reclaims one and leaves 336 bytes charged. The guest resumes and returns 77. A second collection reclaims the remaining three objects. These checks run in `python3 -B scripts/test.py`.
 
 ## Automatic optimization
 

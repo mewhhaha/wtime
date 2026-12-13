@@ -1,0 +1,418 @@
+namespace wrt;
+
+import std;
+import types.error;
+import types.types;
+import runtime.store;
+
+// Logical x64 accounting measured with Rust Store::gc_payload_bytes.
+let GC_HEADER: i64 = 80;
+let GC_FIELD: i64 = 32;
+
+struct CollectionStats {
+    live: i64 = 0,
+    reclaimed: i64 = 0,
+}
+
+fn gc_ref(r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Struct || r.kind == wtype::RefKind.Array
+}
+
+fn gc_check(s: const Store&, r: wtype::RefVal) -> wtype::Error {
+    if r.owner != s.store_id { return wtype::err_new(wtype::ErrorKind.Host, "foreign GC reference"); }
+    if !gc_ref(r) || r.idx >= s.gc_objs.len { return wtype::err_new(wtype::ErrorKind.Host, "invalid GC reference"); }
+    let obj = s.gc_objs[r.idx];
+    if obj.continuation || !obj.alive || obj.gen != r.gen || obj.is_array != (r.kind == wtype::RefKind.Array) {
+        return wtype::err_new(wtype::ErrorKind.Host, "stale GC reference");
+    }
+    return wtype::err_ok();
+}
+
+fn gc_check_payload(s: const Store&, count: i64, array: bool) -> wtype::Error {
+    if array && (count as u64) > s.limits.max_table_elements {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "array length budget");
+    }
+    let available = s.limits.max_gc_bytes - s.gc_bytes;
+    if available < GC_HEADER || count > (available - GC_HEADER) / GC_FIELD {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "guest heap byte budget exceeded");
+    }
+    return wtype::err_ok();
+}
+
+fn gc_allocate(s: Store&, mod_id: i64, type_idx: u32, array: bool, fields: const wtype::Value[:],
+    has_desc: bool, desc: wtype::RefVal) -> wtype::RefVal, wtype::Error {
+    let budget = gc_check_payload(s, fields.len, array);
+    if !wtype::err_is_ok(budget) { return wtype::RefVal {}, budget; }
+    let limit = reserve_objects(s, 1);
+    if !wtype::err_is_ok(limit) { return wtype::RefVal {}, limit; }
+    if (s.gc_order.len as u64) >= s.limits.max_table_elements {
+        return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "guest heap object budget exceeded");
+    }
+    for v in fields {
+        if v.kind == wtype::ValKind.Ref && gc_ref(v.ref_val) {
+            let err = gc_check(s, v.ref_val);
+            if !wtype::err_is_ok(err) { return wtype::RefVal {}, err; }
+        }
+    }
+    if has_desc {
+        let err = gc_check(s, desc);
+        if !wtype::err_is_ok(err) { return wtype::RefVal {}, err; }
+    }
+    var idx = s.gc_objs.len as u32;
+    if s.gc_free.len > 0 { idx = s.gc_free.pop(); }
+    else { s.gc_objs.push(GcObjRec {}); }
+    let gen = s.gc_objs[idx].gen;
+    s.gc_objs[idx] = GcObjRec { is_array: array, mod_id: mod_id, type_idx: type_idx, fields_start: s.gc_vals.len,
+        fields_len: fields.len, has_desc: has_desc, desc_ref: desc, gen: gen, alive: true, .. };
+    s.gc_order.push(idx);
+    s.gc_vals.append(fields);
+    s.gc_bytes += GC_HEADER + fields.len * GC_FIELD;
+    let kind = if array { wtype::RefKind.Array } else { wtype::RefKind.Struct };
+    return wtype::RefVal { kind: kind, heap: wtype::heap_defined(type_idx), idx: idx, gen: gen, owner: s.store_id, .. }, wtype::err_ok();
+}
+
+fn gc_alloc_struct(eng: const Engine&, s: Store&, mod_id: i64, type_idx: u32, fields: const wtype::Value[:],
+    has_desc: bool, desc: wtype::RefVal) -> wtype::RefVal, wtype::Error {
+    if eng.engine_id != s.engine_id { return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.Host, "engine mismatch"); }
+    return gc_allocate(s, mod_id, type_idx, false, fields, has_desc, desc);
+}
+
+fn gc_alloc_array(s: Store&, mod_id: i64, type_idx: u32, elems: const wtype::Value[:]) -> wtype::RefVal, wtype::Error {
+    return gc_allocate(s, mod_id, type_idx, true, elems, false, wtype::RefVal {});
+}
+
+fn publish_value(s: Store&, v: wtype::Value) {
+    if v.kind == wtype::ValKind.Ref && v.ref_val.kind != wtype::RefKind.Null { s.published.push(v); }
+}
+
+fn release_published(s: Store&, values: const wtype::Value[:]) {
+    for v in values {
+        for j in s.published.len {
+            if s.published[j] == v { let _ = swap_remove(s.published, j); break; }
+        }
+    }
+}
+
+// Goose callers explicitly clone and release root registrations.
+fn root_value(s: Store&, value: wtype::Value, object_only: bool = false) -> RootToken, wtype::Error {
+    if object_only || (value.kind == wtype::ValKind.Ref && gc_ref(value.ref_val)) {
+        let valid = gc_check(s, value.ref_val);
+        if !wtype::err_is_ok(valid) { return RootToken {}, valid; }
+    }
+    if value.kind == wtype::ValKind.Ref {
+        let r = value.ref_val;
+        if (r.kind == wtype::RefKind.Exn && !exception_valid(s, r)) || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
+            || (r.kind == wtype::RefKind.Func && r.idx >= s.funcs.len) {
+            return RootToken {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+        }
+    }
+    if !object_only && s.roots.len >= s.limits.max_gc_mark_work {
+        return RootToken {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "host root limit");
+    }
+    if s.root_serial == 0xffffffffffffffff {
+        return RootToken {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "root identity exhaustion");
+    }
+    s.root_serial += 1;
+    s.roots.push(RootEntry { id: s.root_serial, value: value, object_only: object_only, .. });
+    return RootToken { store: s.store_id, id: s.root_serial }, wtype::err_ok();
+}
+
+fn gc_root(s: Store&, r: wtype::RefVal) -> RootToken, wtype::Error {
+    return root_value(s, wtype::val_ref(r), true);
+}
+
+fn clone_root(s: Store&, token: RootToken) -> RootToken, wtype::Error {
+    for i in s.roots.len {
+        if token.store == s.store_id && s.roots[i].id == token.id {
+            s.roots[i].registrations += 1;
+            return token, wtype::err_ok();
+        }
+    }
+    return RootToken {}, wtype::err_new(wtype::ErrorKind.Host, "invalid root");
+}
+
+fn release_root(s: Store&, token: RootToken&) -> wtype::Error {
+    for i in s.roots.len {
+        if token.store == s.store_id && s.roots[i].id == token.id {
+            s.roots[i].registrations -= 1;
+            if s.roots[i].registrations == 0 { let _ = swap_remove(s.roots, i); }
+            token = RootToken {};
+            return wtype::err_ok();
+        }
+    }
+    return wtype::err_new(wtype::ErrorKind.Host, "invalid root");
+}
+
+fn exception_value(s: const Store&, idx: u32) -> wtype::Value {
+    wtype::val_ref(wtype::RefVal { kind: wtype::RefKind.Exn, heap: wtype::heap_abstract(wtype::HeapKind.Exn),
+        idx: idx, gen: s.exns[idx].gen, owner: s.store_id, .. })
+}
+
+fn exception_valid(s: const Store&, r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Exn && r.owner == s.store_id && r.idx < s.exns.len && s.exns[r.idx].alive && s.exns[r.idx].gen == r.gen
+}
+
+// Objects retain their slot and generation. Walking allocation order lets
+// us close holes in the flat payload buffer without overwriting later data.
+fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
+    let count = s.gc_order.len;
+    var live: i64 = 0;
+    var next: i64 = 0;
+    for i in count {
+        let idx = s.gc_order[i];
+        let obj = s.gc_objs[idx];
+        if marked[idx] == 0 {
+            s.gc_objs[idx].alive = false;
+            if obj.gen != 0xffffffffffffffff {
+                s.gc_objs[idx].gen += 1;
+                s.gc_free.push(idx);
+            }
+            continue;
+        }
+        s.gc_order[live] = idx;
+        live += 1;
+        if obj.fields_start != next {
+            for j in obj.fields_len { s.gc_vals[next + j] = s.gc_vals[obj.fields_start + j]; }
+            s.gc_objs[idx].fields_start = next;
+        }
+        next += obj.fields_len;
+    }
+    s.gc_order.resize(live, 0);
+    s.gc_vals.resize(next, wtype::Value {});
+    s.gc_bytes = live * GC_HEADER + next * GC_FIELD;
+    return CollectionStats { live: live, reclaimed: count - live };
+}
+
+fn sweep_exceptions(s: Store&, marked: const u8[:]) {
+    var live: i64 = 0;
+    var next: i64 = 0;
+    for i in s.exn_order.len {
+        let idx = s.exn_order[i];
+        let ex = s.exns[idx];
+        if marked[idx] == 0 {
+            s.exns[idx].alive = false;
+            if ex.gen != 0xffffffffffffffff {
+                s.exns[idx].gen += 1;
+                s.exn_free.push(idx);
+            }
+            continue;
+        }
+        s.exn_order[live] = idx;
+        live += 1;
+        if ex.vals_start != next {
+            for j in ex.vals_len { s.exn_vals[next + j] = s.exn_vals[ex.vals_start + j]; }
+            s.exns[idx].vals_start = next;
+        }
+        next += ex.vals_len;
+    }
+    s.exn_order.resize(live, 0);
+    s.exn_vals.resize(next, wtype::Value {});
+}
+
+// Trace exceptions and the heap together so cycles across the two arenas
+// can die. All marks are temporary until the whole walk has succeeded.
+fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
+    var objects: u8[>..] = [];
+    var exceptions: u8[>..] = [];
+    var continuations: u8[>..] = [];
+    objects.resize(s.gc_objs.len, 0);
+    exceptions.resize(s.exns.len, 0);
+    continuations.resize(s.conts.len, 0);
+    var pending: wtype::RefVal[>..] = [];
+    let cap = s.limits.max_gc_mark_work;
+    var remaining = cap;
+    var providers = cap;
+    var registrations = cap;
+    fn charge(work: i64) {
+        if work > remaining {
+            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC mark work limit") from store_collect;
+        }
+        remaining -= work;
+    }
+    fn enqueue(r: wtype::RefVal) {
+        if gc_ref(r) {
+            let valid = gc_check(s, r);
+            if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from store_collect; }
+            if objects[r.idx] != 0 { return; }
+            charge(1);
+            objects[r.idx] = 1;
+        } else if r.kind == wtype::RefKind.Exn {
+            if !exception_valid(s, r) {
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from store_collect;
+            }
+            if exceptions[r.idx] != 0 { return; }
+            exceptions[r.idx] = 1;
+        } else if r.kind == wtype::RefKind.Cont {
+            if !continuation_valid(s, r) {
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "stale continuation") from store_collect;
+            }
+            if continuations[r.idx] != 0 { return; }
+            charge(1);
+            continuations[r.idx] = 1;
+            objects[s.conts[r.idx].gc_slot] = 1;
+        } else { return; }
+        pending.push(r);
+    }
+    fn provider(v: wtype::Value) {
+        if v.kind != wtype::ValKind.Ref { return; }
+        if providers == 0 {
+            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit") from store_collect;
+        }
+        providers -= 1;
+        enqueue(v.ref_val);
+    }
+    for v in s.active_roots { provider(v); }
+    for v in s.published { provider(v); }
+    for root in s.roots {
+        if root.object_only {
+            if registrations == 0 {
+                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root work limit") from store_collect;
+            }
+            registrations -= 1;
+        } else { provider(root.value); }
+    }
+    for g in s.globals { provider(g.val); }
+    for t in s.tables {
+        for j in 0..t.cur_len as i64 { provider(wtype::val_ref(s.table_slots[t.slots_start + j])); }
+    }
+    for e in s.elems {
+        if e.dropped { continue; }
+        for j in e.len { provider(wtype::val_ref(s.elem_vals[e.start + j])); }
+    }
+    for v in s.stack { provider(v); }
+    for v in s.locals { provider(v); }
+    for root in s.roots {
+        if root.object_only { charge(1); enqueue(root.value.ref_val); }
+    }
+    while pending.len > 0 {
+        let r = pending.pop();
+        if r.kind == wtype::RefKind.Exn {
+            let ex = s.exns[r.idx];
+            for j in ex.vals_len {
+                let v = s.exn_vals[ex.vals_start + j];
+                if v.kind == wtype::ValKind.Ref { enqueue(v.ref_val); }
+            }
+        } else if r.kind == wtype::RefKind.Cont {
+            let c = s.conts[r.idx];
+            if c.used { continue; }
+            let roots = s.gc_objs[c.gc_slot];
+            charge(roots.fields_len);
+            for j in roots.fields_len {
+                let v = s.gc_vals[roots.fields_start + j];
+                if gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont { charge(1); }
+                enqueue(v.ref_val);
+            }
+        } else {
+            let obj = s.gc_objs[r.idx];
+            charge(obj.fields_len);
+            for j in obj.fields_len {
+                let v = s.gc_vals[obj.fields_start + j];
+                if v.kind == wtype::ValKind.Ref {
+                    if gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont { charge(1); }
+                    enqueue(v.ref_val);
+                }
+            }
+            if obj.has_desc { charge(1); enqueue(obj.desc_ref); }
+        }
+    }
+    sweep_exceptions(s, exceptions);
+    sweep_continuations(s, continuations);
+    return gc_sweep(s, objects), wtype::err_ok();
+}
+
+fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
+    dst: wtype::RefVal, to: i64, limit: i64) -> wtype::Error {
+    let a = gc_check(s, src);
+    if !wtype::err_is_ok(a) { return a; }
+    let b = gc_check(s, dst);
+    if !wtype::err_is_ok(b) { return b; }
+    let x = s.gc_objs[src.idx];
+    let y = s.gc_objs[dst.idx];
+    if from < 0 || from > end || end > x.fields_len || to < 0 || to > limit
+        || limit > y.fields_len || end - from != limit - to {
+        return wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+    }
+    let n = end - from;
+    if dst.idx == src.idx && to > from {
+        var i = n;
+        while i > 0 {
+            i -= 1;
+            s.gc_vals[y.fields_start + to + i] = s.gc_vals[x.fields_start + from + i];
+        }
+    } else {
+        for i in n { s.gc_vals[y.fields_start + to + i] = s.gc_vals[x.fields_start + from + i]; }
+    }
+    return wtype::err_ok();
+}
+
+fn continuation_valid(s: const Store&, r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Cont && r.owner == s.store_id && r.idx < s.conts.len
+        && s.conts[r.idx].alive && r.gen == s.conts[r.idx].gen
+}
+
+fn traceable(v: wtype::Value) -> bool {
+    v.kind == wtype::ValKind.Ref && v.ref_val.kind != wtype::RefKind.Null && v.ref_val.kind != wtype::RefKind.I31
+}
+
+// Reserve the GC object before consuming a continuation or detaching frames.
+// Only references in the captured values contribute to its payload charge.
+fn reserve_continuation(s: Store&, rec: ContRec, first: const wtype::Value[:],
+    second: const wtype::Value[:]) -> u32, wtype::Error {
+    var count: i64 = 0;
+    for v in first { if traceable(v) { count += 1; } }
+    for v in second { if traceable(v) { count += 1; } }
+    let budget = gc_check_payload(s, count, false);
+    if !wtype::err_is_ok(budget) { return 0, budget; }
+    var roots: wtype::Value[>..] = [];
+    for v in first { if traceable(v) { roots.push(v); } }
+    for v in second { if traceable(v) { roots.push(v); } }
+    let obj, err = gc_allocate(s, rec.mod_id, rec.type_idx, false, roots, false, wtype::RefVal {});
+    if !wtype::err_is_ok(err) { return 0, err; }
+    s.gc_objs[obj.idx].continuation = true;
+    var c = rec;
+    c.gc_slot = obj.idx;
+    var idx = s.conts.len as u32;
+    if s.cont_free.len > 0 { idx = s.cont_free.pop(); }
+    else { s.conts.push(ContRec {}); }
+    c.gen = s.conts[idx].gen;
+    s.conts[idx] = c;
+    return idx, wtype::err_ok();
+}
+
+fn sweep_continuations(s: Store&, marked: const u8[:]) {
+    // Binding transfers a prior segment to a newer identity. The saved
+    // ranges are therefore not ordered by slot, so rebuild into fresh buffers.
+    if s.conts.len == 0 { return; }
+    var vals: wtype::Value[>..] = [];
+    var frames: CallFrame[>..] = [];
+    var labels: LabelFrame[>..] = [];
+    for i in s.conts.len {
+        let c = s.conts[i];
+        if !c.alive { continue; }
+        if marked[i] == 0 {
+            s.conts[i].alive = false;
+            if c.gen != 0xffffffffffffffff {
+                s.conts[i].gen += 1;
+                s.cont_free.push(i as u32);
+            }
+            continue;
+        }
+        if c.used { continue; }
+        s.conts[i].bound_start = vals.len;
+        vals.append(s.cont_vals[c.bound_start..c.bound_start + c.bound_len]);
+        s.conts[i].saved_stack_start = vals.len;
+        vals.append(s.cont_vals[c.saved_stack_start..c.saved_stack_start + c.saved_stack_len]);
+        s.conts[i].saved_locals_start = vals.len;
+        vals.append(s.cont_vals[c.saved_locals_start..c.saved_locals_start + c.saved_locals_len]);
+        s.conts[i].saved_frames_start = frames.len;
+        frames.append(s.cont_frames[c.saved_frames_start..c.saved_frames_start + c.saved_frames_len]);
+        s.conts[i].saved_labels_start = labels.len;
+        labels.append(s.cont_labels[c.saved_labels_start..c.saved_labels_start + c.saved_labels_len]);
+    }
+    s.cont_vals.clear();
+    s.cont_vals.append(vals);
+    s.cont_frames.clear();
+    s.cont_frames.append(frames);
+    s.cont_labels.clear();
+    s.cont_labels.append(labels);
+}

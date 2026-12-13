@@ -1,0 +1,323 @@
+import std;
+import os;
+import types.types;
+import types.error;
+import types.features;
+import decode.module;
+import runtime.store;
+import runtime.exec;
+import runtime.host;
+import runtime.gc;
+
+fn require(ok: bool, label: const u8[:]) {
+    if !ok { print("gc: ", label); exit(1); }
+}
+
+fn object(s: wrt::Store&, fields: const wtype::Value[:], desc: wtype::RefVal = wtype::RefVal {}) -> wtype::RefVal {
+    let v, err = wrt::gc_allocate(s, 0, 0, false, fields, desc.kind != wtype::RefKind.Null, desc);
+    if !wtype::err_is_ok(err) { print("alloc: ", err.msg); exit(1); }
+    return v;
+}
+
+fn root(s: wrt::Store&, r: wtype::RefVal) -> wrt::RootToken {
+    let token, err = wrt::gc_root(s, r);
+    require(wtype::err_is_ok(err), "root");
+    return token;
+}
+
+fn release(s: wrt::Store&, token: wrt::RootToken&) {
+    let e = wrt::release_root(s, token);
+    require(wtype::err_is_ok(e), "release");
+}
+
+fn collect(s: wrt::Store&, live: i64, reclaimed: i64) {
+    let stats, e = wrt::store_collect(s);
+    if !wtype::err_is_ok(e) || stats.live != live || stats.reclaimed != reclaimed {
+        print("collect expected ", live, "/", reclaimed, " got ", stats.live, "/", stats.reclaimed, " ", e.msg); exit(1);
+    }
+}
+
+fn cycles(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let x = object(s, [wtype::val_i32(1)]);
+    let y = object(s, [wtype::val_ref(x)]);
+    s.gc_vals[0] = wtype::val_ref(y);
+    var t = root(s, x);
+    collect(s, 2, 0);
+    release(s, t);
+    collect(s, 0, 2);
+    let z = object(s, [wtype::val_i32(7)]);
+    require(z.idx == y.idx && z.gen != y.gen && wrt::gc_check(s, y).kind == wtype::ErrorKind.Host, "stale after slot reuse");
+    let _, bad = wrt::gc_alloc_array(s, 0, 0, [wtype::val_ref(x)]);
+    require(bad.kind == wtype::ErrorKind.Host && s.gc_order.len == 1, "stale field");
+    var other = wrt::Store {};
+    wrt::store_init(other, eng);
+    require(wrt::gc_check(other, z).kind == wtype::ErrorKind.Host, "foreign reference");
+    let first = object(s, [wtype::val_i32(8), wtype::val_i32(9)]);
+    var keep = root(s, first);
+    collect(s, 1, 1);
+    require(s.gc_objs[first.idx].fields_start == 0 && s.gc_vals[1] == wtype::val_i32(9), "compaction in allocation order");
+    release(s, keep);
+    collect(s, 0, 1);
+}
+
+fn descriptors(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let empty: wtype::Value[>..] = [];
+    let meta = object(s, [wtype::val_i32(0)]);
+    let desc = object(s, empty, meta);
+    let a = object(s, empty, desc);
+    let b = object(s, empty, desc);
+    s.gc_vals[0] = wtype::val_ref(a);
+    var ta = root(s, a);
+    var tb = root(s, b);
+    var clone, err = wrt::clone_root(s, tb);
+    require(wtype::err_is_ok(err), "clone");
+    collect(s, 4, 0);
+    release(s, tb);
+    release(s, ta);
+    collect(s, 4, 0);
+    require(wrt::descriptor_matches(s, a, desc) && wrt::descriptor_matches(s, b, desc), "shared descriptor");
+    release(s, clone);
+    collect(s, 0, 4);
+}
+
+fn budgets(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var fields: wtype::Value[>..] = [];
+    fields.resize(16, wtype::val_i32(7));
+    s.limits.max_gc_bytes = 592;
+    let x = object(s, fields);
+    require(s.gc_bytes == 592, "16-field charge");
+    let _, failed = wrt::gc_alloc_array(s, 0, 0, fields);
+    require(failed.kind == wtype::ErrorKind.ResourceLimit && s.gc_bytes == 592, "allocation failure");
+    var token = root(s, x);
+    collect(s, 1, 0);
+    release(s, token);
+    collect(s, 0, 1);
+    require(s.gc_bytes == 0 && s.gc_vals.len == 0, "return charge");
+    s.limits.max_gc_bytes = 8192;
+    s.limits.max_store_objects = 1;
+    var child = object(s, fields);
+    let _, count = wrt::gc_alloc_array(s, 0, 0, fields);
+    require(count.kind == wtype::ErrorKind.ResourceLimit && s.gc_order.len == 1, "live count");
+    s.limits.max_store_objects = 3;
+    child.external = true;
+    fields.clear();
+    fields.resize(32, wtype::val_ref(child));
+    let parent = object(s, fields);
+    var keep = root(s, parent);
+    let dead = object(s, fields);
+    s.limits.max_gc_mark_work = 2;
+    let _, low = wrt::store_collect(s);
+    require(low.kind == wtype::ErrorKind.ResourceLimit && s.gc_order.len == 3 && s.gc_objs[dead.idx].alive, "failed mark cannot sweep");
+    s.limits.max_gc_mark_work = 100;
+    collect(s, 2, 1);
+    for _ in 10 {
+        collect(s, 2, 0);
+        require(s.gc_vals[s.gc_objs[parent.idx].fields_start].ref_val == child, "externalized identity");
+    }
+    release(s, keep);
+    collect(s, 0, 2);
+}
+
+fn deep_chain(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    var v = wtype::val_i32(3);
+    for _ in 50000 { v = wtype::val_ref(object(s, [v])); }
+    var token = root(s, v.ref_val);
+    collect(s, 50000, 0);
+    release(s, token);
+    collect(s, 0, 50000);
+}
+
+fn copies(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let a = object(s, [wtype::val_i32(1), wtype::val_i32(2), wtype::val_i32(3), wtype::val_i32(4)]);
+    let b = object(s, [wtype::val_i32(10), wtype::val_i32(20), wtype::val_i32(30), wtype::val_i32(40)]);
+    for j in 2 {
+        let dst = if j == 0 { a } else { b };
+        require(wrt::gc_copy_fields(s, a, 0, 2, dst, 2, 3).kind == wtype::ErrorKind.Trap, "length mismatch");
+        require(wrt::gc_copy_fields(s, a, 0, 5, dst, 0, 5).kind == wtype::ErrorKind.Trap, "source bounds");
+        require(wrt::gc_copy_fields(s, a, 2, 1, dst, 0, 0).kind == wtype::ErrorKind.Trap, "inverted range");
+        require(wrt::gc_copy_fields(s, a, 0, 2, dst, 3, 5).kind == wtype::ErrorKind.Trap, "target bounds");
+    }
+    for i in 4 {
+        require(s.gc_vals[i] == wtype::val_i32((i + 1) as i32) && s.gc_vals[i + 4] == wtype::val_i32(((i + 1) * 10) as i32), "unchanged on failure");
+    }
+    require(wrt::gc_copy_fields(s, a, 0, 3, a, 1, 4).kind == wtype::ErrorKind.None, "overlap");
+    require(wrt::gc_copy_fields(s, a, 1, 4, b, 0, 3).kind == wtype::ErrorKind.None, "distinct");
+    for i in 3 {
+        require(s.gc_vals[i + 1] == wtype::val_i32((i + 1) as i32) && s.gc_vals[i + 4] == s.gc_vals[i + 1], "copied fields");
+    }
+    require(s.gc_vals[7] == wtype::val_i32(40), "suffix");
+}
+
+fn providers(eng: const wrt::Engine&) {
+    let rt = wtype::RefType { heap: wtype::heap_abstract(wtype::HeapKind.Any), .. };
+    let nullval = wtype::val_ref(wtype::ref_null(rt.heap));
+    for n in 6 {
+        var s = wrt::Store {};
+        wrt::store_init(s, eng);
+        let v = wtype::val_ref(object(s, [wtype::val_i32(1)]));
+        var h = wrt::HostHandle {};
+        var token = wrt::RootToken {};
+        if n == 0 {
+            let g, err = wrt::store_create_global(eng, s, wtype::GlobalType { value: wtype::vt_ref(rt), mutable: true }, v);
+            require(wtype::err_is_ok(err), "global root");
+            h = g;
+        } else if n == 1 {
+            let t, err = wrt::store_create_table(s, wtype::TableType { limits: wtype::Limits { min: 1, .. }, element: rt, .. });
+            require(wtype::err_is_ok(err) && wrt::store_write_table(eng, s, t, 0, v).kind == wtype::ErrorKind.None, "table root");
+            h = t;
+        } else if n == 2 { s.active_roots.push(v); }
+        else if n == 3 { wrt::publish_value(s, v); }
+        else if n == 4 {
+            s.elems.push(wrt::ElemInst { ref_type: rt, len: 1, .. });
+            s.elem_vals.push(v.ref_val);
+        } else {
+            let t, err = wrt::root_value(s, v);
+            require(wtype::err_is_ok(err), "value root");
+            token = t;
+        }
+        collect(s, 1, 0);
+        if n == 0 { require(wrt::store_set_global(eng, s, h, nullval).kind == wtype::ErrorKind.None, "clear global"); }
+        else if n == 1 { require(wrt::store_write_table(eng, s, h, 0, nullval).kind == wtype::ErrorKind.None, "clear table"); }
+        else if n == 2 { let _ = s.active_roots.pop(); }
+        else if n == 3 { wrt::release_published(s, [v]); }
+        else if n == 4 { s.elems[0].dropped = true; }
+        else { release(s, token); }
+        collect(s, 0, 1);
+    }
+}
+
+fn exceptions(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let rt = wtype::RefType { heap: wtype::heap_abstract(wtype::HeapKind.Any), .. };
+    let empty: wtype::ValType[>..] = [];
+    let tag, err = wrt::store_create_tag(s, [wtype::vt_ref(rt)], empty);
+    require(wtype::err_is_ok(err), "create tag");
+    let _, bad = wrt::store_create_exception(eng, s, tag, [wtype::val_i32(0)]);
+    require(bad.kind == wtype::ErrorKind.Host, "tag payload validation");
+    var previous = wtype::RefVal {};
+    for i in 3 {
+        let v = wtype::val_ref(object(s, [wtype::val_i32(0)]));
+        let ex, new_err = wrt::store_create_exception(eng, s, tag, [v]);
+        require(wtype::err_is_ok(new_err), "allocate exception");
+        if i > 0 { require(ex.idx == previous.idx && ex.gen != previous.gen, "exception slot reuse"); }
+        var values: wtype::Value[>..] = [];
+        let read = wrt::store_exception_payload(s, ex, values);
+        require(wtype::err_is_ok(read) && values.len == 1 && values[0] == v, "exception payload");
+        if i < 2 { s.gc_vals[0] = wtype::val_ref(ex); }
+        if i == 2 { collect(s, 1, 0); }
+        wrt::release_published(s, [wtype::val_ref(ex)]);
+        if i == 1 {
+            var t = root(s, v.ref_val);
+            collect(s, 1, 0);
+            let kept, ok = wrt::store_exception_tag(s, ex);
+            require(wtype::err_is_ok(ok) && kept == tag, "rooted cycle");
+            release(s, t);
+        }
+        collect(s, 0, 1);
+        let _, stale = wrt::store_exception_tag(s, ex);
+        require(stale.kind == wtype::ErrorKind.Host, "unreachable exception");
+        previous = ex;
+    }
+}
+
+fn reentrant(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let v = wtype::val_ref(object(s, [wtype::val_i32(3)]));
+    let params: wtype::ValType[1] = [wtype::vt_ref(wtype::RefType { heap: wtype::heap_abstract(wtype::HeapKind.Any), .. })];
+    let inner, e1 = wrt::store_create_host_func(eng, s, 0, 1, params, params);
+    let outer, e2 = wrt::store_create_host_func(eng, s, 0, 2, params, params);
+    require(wtype::err_is_ok(e1) && wtype::err_is_ok(e2), "host callbacks");
+    let returned = wrt::invoke_func_with_host(eng, s, outer, [v]) { k, id =>
+        require(k == 0 && id == 2, "outer");
+        let arg = s.stack.pop();
+        let nested = wrt::invoke_func_with_host(eng, s, inner, [arg]) { k2, id2 =>
+            require(k2 == 0 && id2 == 1, "inner");
+            let input = s.stack.pop();
+            collect(s, 1, 0);
+            s.stack.push(input);
+            wtype::err_ok()
+        };
+        require(nested.kind == wrt::OutcomeKind.Returned, "nested host return");
+        collect(s, 1, 0);
+        let result = s.last_results[nested.results_start];
+        wrt::release_published(s, [result]);
+        s.stack.push(result);
+        wtype::err_ok()
+    };
+    require(returned.kind == wrt::OutcomeKind.Returned && s.last_results[returned.results_start] == v, "outer result");
+    collect(s, 1, 0);
+    wrt::release_published(s, [v]);
+    collect(s, 0, 1);
+}
+
+fn forced(eng: wrt::Engine&, path: const u8[:]) {
+    var raw: u8[>..] = [];
+    require(read_file(path, raw), "read T163");
+    let mid, ec = wrt::engine_compile_module(eng, raw);
+    require(wtype::err_is_ok(ec), "compile T163");
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let empty: wtype::ValType[>..] = [];
+    let add = wrt::store_add_host_func(eng, s, "env", "collect", 0, 1, empty, empty);
+    require(wtype::err_is_ok(add), "bind collector");
+    let inst, ei = wrt::instantiate_module(eng, s, mid);
+    require(wtype::err_is_ok(ei), "link T163");
+    let f, ok = wrt::store_instance_export(s, inst, "run");
+    require(ok, "T163 export");
+    let argv: wtype::Value[>..] = [];
+    // Rust v0.15.0 x64 charges successively for the initial continuation,
+    // descriptor, object and captured continuation. Reuse this same instance.
+    let caps: i64[9] = [79, 80, 191, 192, 303, 304, 415, 416, 417];
+    let reclaimed: i64[9] = [0, 1, 1, 2, 2, 3, 3, 3, 3];
+    for i in caps.len {
+        s.limits.max_gc_bytes = caps[i];
+        var collected = false;
+        let out = wrt::invoke_func_with_host(eng, s, f.addr, argv) { k, id =>
+            require(k == 0 && id == 1, "collector callback");
+            require(s.gc_bytes == 416, "T163 charge before collection");
+            collect(s, 3, 1);
+            require(s.gc_bytes == 336, "T163 charge after collection");
+            collected = true;
+            wtype::err_ok()
+        };
+        if caps[i] < 416 {
+            require(!collected && out.kind == wrt::OutcomeKind.Error && out.err.kind == wtype::ErrorKind.ResourceLimit
+                && out.err.msg == "guest heap byte budget exceeded", "capture or allocation exceeds byte limit");
+        } else {
+            require(collected && out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(77),
+                "descriptor across capture and collection");
+        }
+        collect(s, 0, reclaimed[i]);
+        require(s.gc_bytes == 0 && s.cont_vals.len == 0 && s.cont_frames.len == 0 && s.cont_labels.len == 0,
+            "release captured buffers");
+    }
+    require(s.conts.len == 2, "continuation slot reuse");
+}
+
+fn main() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    cycles(eng);
+    descriptors(eng);
+    budgets(eng);
+    deep_chain(eng);
+    copies(eng);
+    providers(eng);
+    exceptions(eng);
+    reentrant(eng);
+    let argv = args();
+    forced(eng, argv[1]);
+}

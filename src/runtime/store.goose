@@ -281,8 +281,9 @@ struct GlobalInst {
 }
 
 struct TagInst {
-    mod_id: i64 = 0,
+    mod_id: i64 = -1,
     type_idx: u32 = 0,
+    host_signature: wtype::SubTypeRec = wtype::SubTypeRec {},
 }
 
 struct DataInst {
@@ -342,6 +343,7 @@ struct LinkEntry {
 }
 
 struct GcObjRec {
+    continuation: bool = false,
     is_array: bool = false,
     mod_id: i64 = 0,
     type_idx: u32 = 0,
@@ -349,17 +351,34 @@ struct GcObjRec {
     fields_len: i64 = 0,
     has_desc: bool = false,
     desc_ref: wtype::RefVal = wtype::RefVal {},
-    gen: u32 = 1,
+    gen: u64 = 1,
     alive: bool = true,
 }
 
+struct RootToken {
+    store: u64 = 0,
+    id: u64 = 0,
+}
+
+struct RootEntry {
+    id: u64,
+    value: wtype::Value,
+    registrations: i64 = 1,
+    object_only: bool = false,
+}
+
 struct ExnRec {
+    gen: u64 = 1,
+    alive: bool = true,
     tag_addr: u32 = 0,
     vals_start: i64 = 0,
     vals_len: i64 = 0,
 }
 
 struct ContRec {
+    gc_slot: u32 = 0,
+    gen: u64 = 1,
+    alive: bool = true,
     func_addr: u32 = 0,
     mod_id: i64 = 0,
     type_idx: u32 = 0,
@@ -472,9 +491,19 @@ root struct Store {
     // GC & Exceptions & Continuations
     gc_objs: GcObjRec[>..] = [],
     gc_vals: wtype::Value[>..] = [],
+    gc_free: u32[>..] = [],
+    gc_order: u32[>..] = [],
+    gc_bytes: i64 = 0,
+    root_serial: u64 = 0,
+    roots: RootEntry[>..] = [],
+    published: wtype::Value[>..] = [],
+    active_roots: wtype::Value[>..] = [],
     exns: ExnRec[>..] = [],
+    exn_order: u32[>..] = [],
+    exn_free: u32[>..] = [],
     exn_vals: wtype::Value[>..] = [],
     conts: ContRec[>..] = [],
+    cont_free: u32[>..] = [],
     cont_vals: wtype::Value[>..] = [],
     cont_frames: CallFrame[>..] = [],
     cont_labels: LabelFrame[>..] = [],
@@ -975,7 +1004,7 @@ fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8
 
 fn reserve_objects(s: const Store&, count: i64) -> wtype::Error {
     let n = s.funcs.len + s.mems.len + s.tables.len + s.globals.len + s.instances.len
-        + s.tags.len + s.exns.len + s.gc_objs.len;
+        + s.tags.len + s.exn_order.len + s.gc_order.len;
     if n + count > s.limits.max_store_objects {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Store object budget");
     }
