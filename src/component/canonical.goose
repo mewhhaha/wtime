@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import runtime.store;
+import decode.reader;
 import runtime.exec;
 import component.linker;
 import component.indirect;
@@ -112,7 +113,7 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
     var results: wtype::ValType[>..] = [];
     for i in sig.first..sig.end {
         let p = l.fields[i].ty;
-        if byte_list(l, p) {
+        if list_element(l, p) != 0 {
             params.push(wtype::vt_i32());
             params.push(wtype::vt_i32());
         } else if direct_value(l, p) { params.push(core_type(p)); }
@@ -138,6 +139,16 @@ fn core_failure(inst: ComponentInstance&, outcome: wrt::RunOutcome) -> Component
     if outcome.kind == wrt::OutcomeKind.Exception { return canon_error("uncaught WebAssembly exception"); }
     if outcome.kind == wrt::OutcomeKind.Suspended { return canon_error("component call suspended on unhandled tag"); }
     return ComponentError {};
+}
+
+// Share the core interpreter specialization across normal calls, post-return,
+// guest destructors and realloc. Each distinct closure would otherwise
+// generate another copy of the interpreter for each host callback.
+recursive fn call_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, address: u32,
+    args: const wtype::Value[:]) -> wrt::RunOutcome {
+    return wrt::invoke_func_with_host(eng, s, address, args) { kind, addr =>
+        dispatch_component(eng, s, inst, kind, addr, H)
+    };
 }
 
 recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64,
@@ -176,9 +187,7 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
         } else { raw[i] = lower_scalar(args[i]); }
     }
     inst.call_depth += 1;
-    let out = wrt::invoke_func_with_host(eng, s, f.address, raw[..args.len]) { kind, addr =>
-        dispatch_component(eng, s, inst, kind, addr, H)
-    };
+    let out = call_core(eng, s, inst, f.address, raw[..args.len], H);
     inst.call_depth -= 1;
     finish_transfers(inst, base, false);
     if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
@@ -197,9 +206,7 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
         }
     }
     if f.options.post_return >= 0 {
-        let post = wrt::invoke_func_with_host(eng, s, f.options.post_return as u32, raw[..count]) { kind, addr =>
-            dispatch_component(eng, s, inst, kind, addr, H)
-        };
+        let post = call_core(eng, s, inst, f.options.post_return as u32, raw[..count], H);
         return core_failure(inst, post);
     }
     return ComponentError {};
@@ -211,9 +218,7 @@ recursive fn run_destructor<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
     if cb.kind != DestructorKind.Guest { return take_destructor(pending, H); }
     if cb.store_id != s.store_id { return resource_error("resource destructor belongs to another Store"); }
     let args: wtype::Value[1] = [wtype::val_u32(pending.rep)];
-    let out = wrt::invoke_func_with_host(eng, s, cb.id, args) { kind, addr =>
-        dispatch_component(eng, s, inst, kind, addr, H)
-    };
+    let out = call_core(eng, s, inst, cb.id, args, H);
     return core_failure(inst, out);
 }
 
@@ -251,6 +256,74 @@ fn adapter_failure(inst: ComponentInstance&, e: ComponentError) -> wtype::Error 
     return wtype::err_trap(wtype::TrapCode.Other, e.message);
 }
 
+recursive fn store_result<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, adapter: Adapter,
+    retptr: u64, result: ComponentVal, depth: i64) -> ComponentError {
+    if depth <= 0 { return canon_error("indirect result nesting limit exceeded"); }
+    let mem = adapter.options.memory;
+    let list, cursor, e = store_payload(s, inst, mem, retptr, result);
+    if e.kind != ComponentErrorKind.None || list.ty == 0 { return e; }
+    let elem = list_element(inst.bindings, list.ty);
+    if elem == 0 && list.ty != STRING {
+        let t = inst.bindings.types[list.ty-128];
+        if list.length != t.end-t.first || list.first < 0 || list.first > inst.children.len-list.length {
+            return canon_error("invalid record or tuple");
+        }
+        var offset: i64 = 0;
+        for i in list.length {
+            let field = inst.children[list.first+i];
+            if field.ty != inst.bindings.fields[t.first+i].ty { return canon_error("field type mismatch"); }
+            let layout = abi_layout(inst.bindings, field.ty);
+            offset = align_to(offset, layout.alignment);
+            let err = store_result(eng, s, inst, adapter, cursor+(offset as u64), field, depth-1, H);
+            if err.kind != ComponentErrorKind.None { return err; }
+            offset += layout.size;
+        }
+        return ComponentError {};
+    }
+    let string = list.ty == STRING;
+    let limit = if string { inst.limits.max_string_bytes } else { inst.limits.max_list_elements };
+    if list.length < 0 || list.length > limit {
+        return component_error(ComponentErrorKind.LimitExceeded, "list length exceeds limit");
+    }
+    var ptr: u32 = 0;
+    if list.length > 0 {
+        if string || elem == U8 {
+            if list.length > inst.bytes.len || list.bits > ((inst.bytes.len-list.length) as u64) {
+                return canon_error("invalid byte list");
+            }
+            if string && adapter.options.encoding != 0 { return canon_error("expected UTF-8 string encoding"); }
+            if string && !wdec::is_valid_utf8(byte_contents(inst, list)) { return canon_error("invalid UTF-8 string"); }
+        } else if list.first < 0 || list.first > inst.children.len-list.length { return canon_error("invalid list"); }
+        if adapter.options.realloc < 0 { return canon_error("missing realloc canonical option"); }
+        let layout = abi_layout(inst.bindings, if string { U8 } else { elem });
+        let align = layout.alignment;
+        if layout.size > 4294967295/list.length { return canon_error("list byte size overflow"); }
+        let size = list.length*layout.size;
+        let params: wtype::Value[4] = [wtype::val_u32(0), wtype::val_u32(0), wtype::val_u32(align as u32), wtype::val_u32(size as u32)];
+        let out = call_core(eng, s, inst, adapter.options.realloc as u32, params, H);
+        if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
+        if out.results_len != 1 || s.last_results[out.results_start].kind != wtype::vt_i32().kind {
+            return canon_error("unexpected realloc result");
+        }
+        ptr = wtype::val_as_u32(s.last_results[out.results_start]);
+        let range = check_range(s, mem, ptr as u64, size as u64, align);
+        if range.kind != ComponentErrorKind.None { return range; }
+        if string || elem == U8 {
+            let _ = wrt::mem_write_slice(s, mem as u32, ptr as u64, byte_contents(inst, list));
+        } else {
+            for i in list.length {
+                let v = inst.children[list.first+i];
+                if v.ty != elem { return canon_error("list element type mismatch"); }
+                let err = store_result(eng, s, inst, adapter, (ptr as u64)+((i*layout.size) as u64), v, depth-1, H);
+                if err.kind != ComponentErrorKind.None { return err; }
+            }
+        }
+    }
+    let _ = wrt::mem_store_u32(s, mem as u32, cursor, ptr);
+    let _ = wrt::mem_store_u32(s, mem as u32, cursor+4, list.length as u32);
+    return ComponentError {};
+}
+
 // Canonical lower adapters live in the core Store. Re-entering a different
 // lifted component must leave the outer guest's frame and operand stack intact.
 recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, kind: u32, addr: u32) -> wtype::Error {
@@ -276,12 +349,13 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     let base = s.stack.len-adapter.inputs;
     let mark = inst.transfers.len;
     let start = inst.bytes.len;
+    let children = inst.children.len;
     var cursor = base;
     for i in n {
         let ty = inst.bindings.fields[sig.first+i].ty;
         var err = ComponentError {};
-        if byte_list(inst.bindings, ty) {
-            let bytes, lifted = lift_bytes(inst, s, adapter.options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
+        if list_element(inst.bindings, ty) != 0 {
+            let bytes, lifted = lift_list(inst, s, adapter.options.memory, ty, s.stack[cursor].lo, s.stack[cursor+1].lo);
             cursor += 2;
             err = lifted;
             args[i] = bytes;
@@ -299,6 +373,7 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
         if err.kind != ComponentErrorKind.None {
             finish_transfers(inst, mark, true);
             inst.bytes.resize(start, 0);
+            inst.children.resize(children, ComponentVal {});
             return adapter_failure(inst, err);
         }
     }
@@ -307,12 +382,16 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
     var result = ComponentVal {};
     let e = invoke_component(eng, s, inst, target, args[..n], result, H);
     finish_transfers(inst, mark, false);
+    var stored = e;
+    if e.kind == ComponentErrorKind.None && adapter.indirect_result {
+        stored = store_result(eng, s, inst, adapter, retptr, result, inst.limits.max_type_depth, H);
+        finish_transfers(inst, mark, stored.kind != ComponentErrorKind.None);
+    }
     inst.bytes.resize(start, 0);
-    if e.kind != ComponentErrorKind.None { return adapter_failure(inst, e); }
-    if adapter.indirect_result {
-        let stored = store_empty_case(s, inst.bindings, adapter.options.memory, retptr, result);
-        if stored.kind != ComponentErrorKind.None { return adapter_failure(inst, stored); }
-    } else if handle_kind(inst.bindings, sig.result) != 0 {
+    inst.children.resize(children, ComponentVal {});
+    if stored.kind != ComponentErrorKind.None { return adapter_failure(inst, stored); }
+    if adapter.indirect_result { return wtype::err_ok(); }
+    if handle_kind(inst.bindings, sig.result) != 0 {
         let value, moved = pass_handle(inst, sig.result, result.bits as! u32, true);
         if moved.kind != ComponentErrorKind.None { return adapter_failure(inst, moved); }
         finish_transfers(inst, mark, false);

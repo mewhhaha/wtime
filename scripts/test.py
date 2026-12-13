@@ -871,6 +871,11 @@ def main() -> int:
         shutil.copyfile(ROOT / "tests/fixtures/wasi/preview1.wasm", harness)
         run([str(wasi_api), "--allow-files", str(wasi_root), "--", str(harness), str(wasi_root)])
         print("  [PASS] WASI Preview 1 imports, memory attachment, streams, clocks, randomness and polling")
+        preview2 = build_test(tmp, "preview2", goosew, bootstrap)
+        written = run([str(preview2), "--"])
+        if written.stdout != "permit-ok" + "\0" * 70000 or written.stderr:
+            raise AssertionError(f"Unexpected Preview 2 output ({len(written.stdout)} bytes): {written.stderr}")
+        print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
         test_validation_access(tmp, goosew)
         print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)

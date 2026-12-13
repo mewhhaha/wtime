@@ -74,6 +74,11 @@ jobs:
           python3 -B scripts/check_wit_fixtures.py .cache/rust-oracle
           python3 -B scripts/check_bindgen_fixtures.py .cache/rust-oracle --compile-guests --execute-hosts
 
+      - name: Run Rust-built Preview 2 commands on the Goose host
+        run: |
+          (cd .cache/rust-oracle && rustup target add wasm32-wasip2)
+          python3 -B scripts/check_wasip2.py .cache/rust-oracle
+
       - name: Run the original Rust proc macro tests with the Goose generator
         run: |
           (cd .cache/rust-oracle && rustup target add wasm32-unknown-unknown)

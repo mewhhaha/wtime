@@ -229,7 +229,7 @@ Use `call_interface` with an empty interface name for top-level functions. The c
 
 The [execution tests](../src/test_instance.goose) run 17 scenarios using 15 binaries captured from Rust component tests, including the three-stage chain and diamond composition outputs. The chain actually calls through all three nested components. The tests exercise missing and mismatched imports, start calls, SemVer, explicit nested arguments, guest and host destructors and borrow lifetimes. They consume existing composition output. Building compositions, general aggregate and indirect calls, async builtins and Preview 3 remain open.
 
-`wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. Indirect results currently support cases with no payload.
+`wtime-run file.wasm` and `wtime-run run file.wasm` accept Preview 1 core modules and Preview 2 commands. The [Preview 2 adapter](../src/wasi/preview2.goose) invokes `wasi:cli/run`, shares the output stream resource across stdout, stderr and the streams interface, and unwinds on explicit exit. The [indirect adapter](../src/component/indirect.goose) checks guest pointers and alignment. The host can read a lifted byte list with `byte_contents` during the callback. That storage belongs to the instance and expires on return. The same call-scoped storage holds nested result fields. Indirect results support scalar payloads, lists, records, tuples, tagged cases and UTF-8 strings. The adapter calls the guest's `cabi_realloc` for nonempty buffers, checks the resulting alignment and bounds, and writes the pointer and length. List arguments currently support bytes, unsigned 32-bit values and resource handles.
 
 Run the [command comparison](../scripts/check_component_commands.py) against the reference CLI built from the same revision as the host capture.
 
@@ -239,7 +239,16 @@ python3 -B scripts/check_component_commands.py --oracle "$RUST/tools/wtime-compo
 
 Add `--capture` to regenerate the fixture from a fresh TLS host test run, or also pass `--records DIR` to reuse its recorded binaries. The comparison covers all 11 distinct valid commands smaller than 1,000 bytes containing `wasi:cli/run@0.2` and seven variations. Exact matches went from 0/11 to 11/11 for the original commands. Five variations match exactly. For unaligned and out-of-bounds pointers the exit status, output, error and guest function match. Rust prints native code offsets and Goose prints the interpreter instance. The comparison checks both trace formats and reports the differences. Add `--strict-traces` to make both differences fail the check.
 
-Six larger programs in the same capture remain outside these counts. Four first fail to link `wasi:io/poll@0.2.12`, one needs `wasi:cli/stdin@0.2.0` and one needs `wasi:clocks/monotonic-clock@0.2.0`. These first failures do not enumerate every missing import.
+The [Rust guest comparison](../scripts/check_wasip2.py) builds three programs with `rustc --target wasm32-wasip2` from the reference toolchain. The first is the source from `real_wasip2_component_precompiled_cwasm_round_trip_and_execution`. The two additional guests exercise arguments, UTF-8 environment variables, both clocks, sleep and repeated borrowed handles in a poll. Run it with the original checkout and CLI.
+
+```sh
+(cd "$RUST" && rustup target add wasm32-wasip2)
+python3 -B scripts/check_wasip2.py "$RUST" --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
+```
+
+All four raw component runs match the reference on status, stdout and stderr. This includes `--env CWASM_WHO=track3` and the default empty environment. Precompiling and reloading the serialized `.cwasm` part of the original test remains open. The [stream tests](../src/test_preview2.goose) check that writes consume permits, excess requests trap and a 70,000-byte blocking zero-fill reaches stdout intact. The original file-backed stream case remains open. The host currently treats output as always ready with a 64 KiB write permit, and returns no terminal handles. Interactive terminals and backpressure still need native readiness checks.
+
+Six larger programs in the TLS capture remain outside the small command counts. The first Rust guest above now runs. The other five first fail on input stream reads (three), random data (one) or HTTP types (one). These first failures do not enumerate every missing import. One test keeps an empty stdin pipe open and requires a read to return immediately. The bootstrap's inherited stdin read blocks in that situation.
 
 ## Binding generator
 

@@ -10,15 +10,15 @@ import runtime.store;
 import runtime.backtrace;
 import runtime.exec;
 import wasi.preview1;
-import wasi.preview2;
+import wasi.command;
 import component.error;
 import component.wit;
 import component.binary;
 
 fn main() {
     let argv = args();
-    if argv.len < 2 {
-        write_stdout("usage: wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
+    if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
+        write_stdout("usage: wtime-run [--env K=V] MODULE.wasm [-- args...]\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n");
         exit(0);
     }
     let cmd = argv[1];
@@ -105,16 +105,34 @@ fn main() {
         exit(0);
     }
     if cmd == "--version" || cmd == "-V" { print("wtime-run 0.15.0"); return; }
-    if cmd == "run" || (cmd.len > 0 && cmd[0] != '-') {
-        let path: i64 = if cmd == "run" { 2 } else { 1 };
+    if cmd == "run" || cmd == "--env" || starts_with(cmd, "--env=") || (cmd.len > 0 && cmd[0] != '-') {
+        var path: i64 = if cmd == "run" { 2 } else { 1 };
+        var store = wrt::Store {};
+        while path < argv.len && (argv[path] == "--env" || starts_with(argv[path], "--env=")) {
+            var start: i64 = 6;
+            if argv[path] == "--env" {
+                path += 1;
+                if path == argv.len { write_stderr("wtime-run: missing value for --env\n"); exit(1); }
+                start = 0;
+            }
+            let spec = argv[path][start..];
+            var eq: i64 = 0;
+            while eq < spec.len && spec[eq] != '=' { eq += 1; }
+            if eq == 0 || eq == spec.len { write_stderr("wtime-run: expected KEY=VALUE for --env\n"); exit(1); }
+            wwasi::wasi_add_env(store, spec[..eq], spec[eq+1..]);
+            path += 1;
+        }
         if argv.len <= path { write_stderr("wtime-run: missing module path\n"); exit(1); }
         var raw: u8[>..] = [];
         if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
         var module_pool = wdec::Module {};
         var eng = wrt::Engine { pool: module_pool, .. };
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
-        var store = wrt::Store {};
         wrt::store_init(store, eng);
+        wwasi::wasi_add_arg(store, argv[path]);
+        var arg = path+1;
+        if arg < argv.len && argv[arg] == "--" { arg += 1; }
+        for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
         if wcomp::is_component_binary(raw) {
             let code, linked, err = wwasi::run_preview2(eng, store, raw);
             if err.kind != wcomp::ComponentErrorKind.None {
@@ -133,10 +151,6 @@ fn main() {
             write_stderr(hosts.msg);
             write_stderr("\n");
             exit(wtype::cli_exit_code(hosts.kind));
-        }
-        wwasi::wasi_add_arg(store, argv[path]);
-        for i in path+1..argv.len {
-            if argv[i] != "--" { wwasi::wasi_add_arg(store, argv[i]); }
         }
         let mod_id, ec = wrt::engine_compile_single(eng, raw);
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }

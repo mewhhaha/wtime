@@ -29,6 +29,8 @@ struct ComponentVal {
     ty: i64 = 0,
     bits: u64 = 0,
     length: i64 = 0,
+    // Index into the instance's temporary children for variants and lists.
+    first: i64 = -1,
 }
 
 struct AbiLayout {
@@ -114,6 +116,7 @@ struct Transfer {
 
 root struct ComponentInstance {
     transfers: Transfer[>..] = [],
+    children: ComponentVal[>..] = [],
     bytes: u8[>..] = [],
     limits: ComponentLimits = ComponentLimits {},
     bindings: ComponentLinker&,
