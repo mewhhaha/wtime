@@ -47,6 +47,9 @@ jobs:
       - name: Compare standalone file and directory operations against the bootstrap compiler
         run: python3 -B scripts/check_aot_process.py --oracle "$HOME/.local/opt/prev-wtime/wtime-aot"
 
+      - name: Exchange native profiles with the bootstrap compiler
+        run: python3 -B scripts/check_aot_profiles.py --oracle "$HOME/.local/opt/prev-wtime/wtime-aot"
+
       - name: Check release inputs, profiles and generated execution vectors
         run: |
           python3 -B -m unittest discover -s tools/checks/tests

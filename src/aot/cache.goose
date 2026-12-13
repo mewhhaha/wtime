@@ -38,14 +38,22 @@ fn x64_profile(cpu: const u8[:]) -> i32 {
     return 0;
 }
 
+fn sidecar_digest(artifact: const u8[:], digest: u8[>..]&) {
+    if artifact.len <= 262144 { wrt::sha256_hex(artifact, digest); return; }
+    var root: u8[>..] = [];
+    wrt::merkle256k(artifact, root);
+    digest.append("merkle256k:");
+    wrt::digest_hex(root, digest);
+}
+
 fn cache_hit(path: const u8[:]) -> bool {
     var sidecar: u8[>..] = [];
     format(sidecar, path, ".sha256");
     var expected: u8[>..] = [];
     var artifact: u8[>..] = [];
-    if !read_file(sidecar, expected) || expected.len != 65 || !read_file(path, artifact) { return false; }
+    if !read_file(sidecar, expected) || (expected.len != 65 && expected.len != 76) || !read_file(path, artifact) { return false; }
     var digest: u8[>..] = [];
-    wrt::sha256_hex(artifact, digest);
+    sidecar_digest(artifact, digest);
     digest.push('\n');
     return digest == expected;
 }
@@ -67,7 +75,7 @@ fn publish(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) 
         var sidecar: u8[>..] = [];
         format(sidecar, dest, ".sha256");
         var digest: u8[>..] = [];
-        wrt::sha256_hex(artifact, digest);
+        sidecar_digest(artifact, digest);
         digest.push('\n');
         if !write_file_atomic(sidecar, digest) {
             if stage { let _ = delete_file(dest); }

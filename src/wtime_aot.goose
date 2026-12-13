@@ -8,6 +8,7 @@ import decode.decoder;
 import validate.validator;
 import runtime.digest;
 import aot.cache;
+import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
 import aot.a64_codegen;
@@ -20,7 +21,7 @@ let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
 
 let AOT_HELP: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib] [--init-export NAME]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\n";
+    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib] [--init-export NAME]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\nStandalone x64 profiles use --pgo-gen PATH or --pgo-use PATH.\n";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -43,6 +44,10 @@ fn main() {
 
     var cpu: u8[>..] = [];
     cpu.append("native");
+    var pgo = waot::Pgo {};
+    var profile_path: u8[>..] = [];
+    var profile_data: u8[>..] = [];
+    var baseline = false;
     var guards = false;
     var spectre = false;
     var flat = false;
@@ -87,7 +92,13 @@ fn main() {
         } else if a == "--cdylib" || a == "--blot-cdylib" {
             cdylib = true;
             idx += 1;
+        } else if a == "--pgo-gen" || a == "--pgo-use" {
+            if idx + 1 >= argv.len || argv[idx + 1].len == 0 { fail_aot(2, "missing profile path"); }
+            if a == "--pgo-gen" { pgo.path.clear(); pgo.path.append(argv[idx + 1]); }
+            else { profile_path.clear(); profile_path.append(argv[idx + 1]); }
+            idx += 2;
         } else if a == "--baseline" || a == "--guard-pages" || a == "--spectre-mitigations" || a == "--flat-memory64" {
+            if a == "--baseline" { baseline = true; }
             if a == "--guard-pages" { guards = true; }
             if a == "--spectre-mitigations" { spectre = true; }
             if a == "--flat-memory64" { flat = true; }
@@ -123,6 +134,17 @@ fn main() {
     if guards && (!native || spectre) {
         fail_aot(2, "--guard-pages requires x64 or aarch64 without --spectre-mitigations");
     }
+    if pgo.path.len != 0 && profile_path.len != 0 { fail_aot(2, "--pgo-gen and --pgo-use are mutually exclusive"); }
+    if (pgo.path.len != 0 || profile_path.len != 0) && (backend != "x64" || cdylib) {
+        fail_aot(2, "profiling requires standalone x64");
+    }
+    if pgo.path.len >= 4096 { fail_aot(2, "profile path too long"); }
+    if profile_path.len != 0 {
+        if !read_file(profile_path, profile_data) || profile_data.len == 0 || profile_data.len > 16777216 {
+            fail_aot(2, "failed to read profile or invalid profile size");
+        }
+        pgo.mixed = baseline;
+    }
     var profile: i32 = 0;
     if backend == "x64" && (is_build || cpu != "native") {
         profile = waot::x64_profile(cpu);
@@ -141,8 +163,10 @@ fn main() {
         let _ = make_dir(cache_dir);
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        format(tag, WTIME_AOT_VERSION, "/5/", backend, "/", profile, "/", cdylib,
+        format(tag, WTIME_AOT_VERSION, "/6/", backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
+        format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
+        tag.append(profile_data);
         tag.append(raw);
         wrt::sha256_hex(tag, key);
         out_path.clear();
@@ -200,11 +224,12 @@ fn main() {
             }
         }
     }
+    if !waot::pgo_prepare(pgo, m, raw, profile_data) { fail_aot(2, "invalid, oversized or mismatched PGO profile"); }
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
     if backend == "x64" {
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact);
     } else if backend == "aarch64" {
         ce = waot::compile_aarch64_elf(m, cdylib, artifact);
     } else if backend == "c" {
@@ -233,6 +258,10 @@ fn main() {
         format(report, "wtime-aot: validate=", admitting - validating, "ns admit=", emitting - admitting,
             "ns ssa_opt=n/a regalloc=n/a emit=", writing - emitting, "ns link=included-in-emit write=",
             end - writing, "ns total=", end - start, "ns\n");
+        if pgo.mixed {
+            format(report, "x64: direct=", m.bodies.len - pgo.hot_count, "/", m.bodies.len,
+                " hot=", pgo.hot_count, " fallback=0\n");
+        }
         write_stderr(report);
     }
     exit(0);

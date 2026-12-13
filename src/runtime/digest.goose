@@ -4,7 +4,7 @@ import std;
 import binary;
 import runtime.numeric;
 
-fn sha256_hex(src: const u8[:], out: u8[>..]&) {
+fn sha256(src: const u8[:], out: u8[>..]&) {
     let k: u32[>..] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -47,8 +47,32 @@ fn sha256_hex(src: const u8[:], out: u8[>..]&) {
         state[0] += a; state[1] += b; state[2] += c; state[3] += d;
         state[4] += e; state[5] += f; state[6] += g; state[7] += h;
     }
+    for word in state { binary::write_u32be(out, word); }
+}
+
+fn digest_hex(digest: const u8[:], out: u8[>..]&) {
     let hex = "0123456789abcdef";
-    for word in state {
-        for i in 0..8 { out.push(hex[(word >> ((7 - i) * 4)) & 15]); }
+    for b in digest { out.push(hex[b >> 4]); out.push(hex[b & 15]); }
+}
+
+fn sha256_hex(src: const u8[:], out: u8[>..]&) {
+    var digest: u8[>..] = [];
+    sha256(src, digest);
+    digest_hex(digest, out);
+}
+
+// Rust wtime binds profiles and large artifact sidecars to an ordered
+// tree of 256 KiB leaves. Even a single leaf gets the domain and length.
+fn merkle256k(src: const u8[:], out: u8[>..]&) {
+    var root: u8[>..] = [];
+    root.append("WTIME-MERKLE256K-1");
+    binary::write_u64le(root, src.len as u64);
+    var at: i64 = 0;
+    while true {
+        let end = if at + 262144 < src.len { at + 262144 } else { src.len };
+        sha256(src[at..end], root);
+        if end == src.len { break; }
+        at = end;
     }
+    sha256(root, out);
 }

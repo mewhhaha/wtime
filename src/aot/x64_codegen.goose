@@ -15,6 +15,10 @@ import aot.x64_asm;
 import aot.x64_host;
 import aot.x64_loops;
 import aot.x64_scalar;
+import aot.x64_tables;
+import aot.pgo;
+import aot.x64_pgo;
+import validate.subtype;
 
 // Standalone Linux x86-64 AOT compiler & cdylib ABI 8 emitter (pure Goose, zero external tools)
 // Register conventions across compiled Wasm functions:
@@ -42,6 +46,7 @@ struct X64Block {
     end_lbl: i64 = 0,
     arity: i64 = 0,
     is_loop: bool = false,
+    position: i64 = 0,
 }
 
 fn x64_emit_trap_stub(a: X64Asm&, exit_lbl: i64, text: const u8[:]) -> i64 {
@@ -264,6 +269,8 @@ struct X64Traps {
     bounds: i64,
     overflow: i64,
     divide: i64,
+    table_bounds: i64,
+    bad_call: i64,
     unreachable: i64,
 }
 
@@ -274,6 +281,8 @@ fn x64_compile_func(
     func_lbls: const i64[:],
     traps: X64Traps,
     guards: bool,
+    dispatch: i64[>..]&,
+    pgo: Pgo&,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -285,7 +294,10 @@ fn x64_compile_func(
 
     let fn_lbl = func_lbls[(m.imported_funcs as i64) + body_idx];
     x64_bind(a, fn_lbl);
-    if x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
+    let recording = pgo.path.len != 0;
+    let optimize = !recording && (!pgo.mixed || pgo.hot[body_idx]);
+    if recording { x64_count(a, 40 + body_idx * 8); }
+    if optimize && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
     var offsets: i32[>..] = [];
     offsets.push(0);
@@ -336,7 +348,7 @@ fn x64_compile_func(
     var skip_until: i64 = 0;
     for ip in body.insns_start..body.insns_start + body.insns_len {
         if ip < skip_until { continue; }
-        if m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
+        if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
             if skip_until > ip { continue; }
         }
@@ -355,7 +367,7 @@ fn x64_compile_func(
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
             x64_bind(a, sl);
-            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: 0, is_loop: op == 0x03 });
+            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: 0, is_loop: op == 0x03, position: ip - body.insns_start });
         } else if op == 0x04 {
             let el = x64_new_label(a);
             let els = x64_new_label(a);
@@ -378,12 +390,19 @@ fn x64_compile_func(
             }
         } else if op == 0x0C {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
+            if recording && target.is_loop { x64_count_edge(a, pgo, body_idx, ip - body.insns_start, target.position); }
             x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
         } else if op == 0x0D {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
             x64_pop(a, RAX);
             x64_test_rr(a, false, RAX, RAX);
-            x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl });
+            if recording && target.is_loop {
+                let fallthrough = x64_new_label(a);
+                x64_jcc(a, CC_E, fallthrough);
+                x64_count_edge(a, pgo, body_idx, ip - body.insns_start, target.position);
+                x64_jmp(a, target.start_lbl);
+                x64_bind(a, fallthrough);
+            } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
         } else if op == 0x0E {
             x64_pop(a, RAX);
             for k in 0..ins.pool_len {
@@ -399,6 +418,51 @@ fn x64_compile_func(
         } else if op == 0x10 || op == 0x12 {
             x64_call(a, func_lbls[ins.a]);
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
+        } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
+            if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
+            else { x64_pop(a, RAX); }
+            if dispatch.len == 0 { dispatch.resize(m.subtypes.len, -1); }
+            if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
+            var likely: i64 = -1;
+            if op == 0x11 || op == 0x14 {
+                let site = pgo.next_site;
+                pgo.next_site += 1;
+                if recording { x64_count_target(a, pgo.sites_offset + 64 * site); }
+                if optimize && site < pgo.preferred.len { likely = pgo.preferred[site]; }
+            }
+            if likely >= 0 {
+                let tid, ok = wdec::mod_func_type_idx(m, likely as u32);
+                if !ok || !wval::defined_subtype(m, 0, tid, 0, ins.a) { likely = -1; }
+            }
+            if likely >= 0 {
+                let miss = x64_new_label(a);
+                let done = x64_new_label(a);
+                x64_cmp_ri(a, true, RAX, (likely + 1) as i32);
+                x64_jcc(a, CC_NE, miss);
+                x64_call(a, func_lbls[likely]);
+                x64_jmp(a, done);
+                x64_bind(a, miss);
+                x64_call(a, dispatch[ins.a]);
+                x64_bind(a, done);
+            } else { x64_call(a, dispatch[ins.a]); }
+            if op == 0x13 || op == 0x15 { x64_jmp(a, epilogue_lbl); }
+        } else if op == 0x25 || op == 0x26 {
+            x64_table_access(a, m, ins.a, op == 0x26, traps.table_bounds);
+            if op == 0x25 { x64_push(a, RAX); }
+        } else if op == 0xFC10 {
+            x64_mov_ri64(a, RAX, m.tables[ins.a].ty.limits.min);
+            x64_push(a, RAX);
+        } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
+            return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
+        } else if op == 0xD0 || op == 0xD2 {
+            x64_mov_ri64(a, RAX, if op == 0xD0 { 0 } else { (ins.a as u64) + 1 });
+            x64_push(a, RAX);
+        } else if op == 0xD1 {
+            x64_pop(a, RAX);
+            x64_test_rr(a, true, RAX, RAX);
+            x64_setcc(a, CC_E, RAX);
+            x64_movzx_r8(a, RAX, RAX);
+            x64_push(a, RAX);
         } else if op == 0x1A {
             x64_add_ri(a, true, RSP, 8);
         } else if op == 0x1B || op == 0x1C {
@@ -955,14 +1019,16 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
         }
     }
+    var dispatch: i64[>..] = [];
+    var private_pgo = Pgo {};
     for i in lib.bodies.len {
-        let e = x64_compile_func(a, lib, i, labels, traps, false);
+        let e = x64_compile_func(a, lib, i, labels, traps, false, dispatch, private_pgo);
         if !wtype::err_is_ok(e) { return e; }
     }
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], out: u8[>..]&) -> wtype::Error {
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&) -> wtype::Error {
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -979,6 +1045,8 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
         bounds: trap_lbl,
         overflow: x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n"),
         divide: x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n"),
+        table_bounds: x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n"),
+        bad_call: x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n"),
         unreachable: x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n"),
     };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
@@ -1016,10 +1084,19 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
         }
     }
 
+    if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
+    var dispatch: i64[>..] = [];
     // Compile all defined functions
     for bi in m.bodies.len {
-        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards);
+        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo);
         if !wtype::err_is_ok(e) { return e; }
+    }
+
+    for label, ty in dispatch {
+        if label >= 0 {
+            x64_bind(a, label);
+            x64_dispatch(a, m, ty as u32, func_lbls, traps.bad_call);
+        }
     }
 
     if cdylib {
@@ -1037,6 +1114,8 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
 
         // Save SysV argument registers while initializing
         x64_push(a, RDI); x64_push(a, RSI); x64_push(a, RDX); x64_push(a, RCX);
+        let te = x64_init_tables(a, m, traps.table_bounds);
+        if !wtype::err_is_ok(te) { return te; }
         x64_init_memory(a, m, guards, trap_lbl);
         x64_mov_mr(a, true, R15, 32, R12);
         x64_mov_mr(a, true, R15, 40, R13);
@@ -1140,6 +1219,8 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 1024);      // globals at R14
     host_options(a);
+    let te = x64_init_tables(a, m, traps.table_bounds);
+    if !wtype::err_is_ok(te) { return te; }
 
     x64_init_memory(a, m, guards, trap_lbl);
 
@@ -1177,6 +1258,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     }
 
     // Find entry function: `start` section, or `_start` export, or `main` export, or first 0-arg export
+    if pgo.path.len != 0 { x64_profile_init(a, pgo, trap_lbl); }
     host_timestamp(a, START_NS);
     if m.has_start {
         x64_call(a, func_lbls[m.start_func]);
@@ -1220,6 +1302,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     } else {
         x64_xor_rr(a, false, RDI, RDI);
     }
+    if pgo.path.len != 0 { x64_profile_finish(a, pgo); }
     x64_jmp(a, exit_lbl);
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
