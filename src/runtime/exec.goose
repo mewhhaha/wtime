@@ -12,6 +12,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.canonical;
 import runtime.fast;
 
 // ---- Subtype / runtime type matching helpers over Engine ----
@@ -21,7 +22,10 @@ fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec 
 }
 
 fn eng_is_supertype(eng: const Engine&, m1: i64, sub: u32, m2: i64, sup: u32) -> bool {
-    wval::defined_subtype(eng.pool, eng.modules[m1].subtypes_start, sub, eng.modules[m2].subtypes_start, sup)
+    // Both IDs belong to this engine. Registration already checked each
+    // declared chain against the engine's work budget.
+    let matches, _ = canonical_subtype(eng, canonical_id(eng, m1, sub), canonical_id(eng, m2, sup), false, eng.config.limits.max_type_work);
+    return matches;
 }
 
 fn eng_func_sig_matches(eng: const Engine&, m1: i64, t1: u32, m2: i64, t2: u32) -> bool {
@@ -43,8 +47,7 @@ fn linked_ref_matches(eng: const Engine&, m1: i64, a: wtype::RefType, m2: i64, b
     if defined1 && defined2 {
         if a.nullable && !b.nullable { return false; }
         if b.heap.kind == wtype::HeapKind.ExactDefined {
-            return a.heap.kind == b.heap.kind && wval::equivalent_type(eng.pool,
-                eng.modules[m1].subtypes_start, a.heap.idx, eng.modules[m2].subtypes_start, b.heap.idx);
+            return a.heap.kind == b.heap.kind && canonical_id(eng, m1, a.heap.idx) == canonical_id(eng, m2, b.heap.idx);
         }
         return eng_is_supertype(eng, m1, a.heap.idx, m2, b.heap.idx);
     }
@@ -66,8 +69,7 @@ fn func_inst_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: 
 
 fn exact_func_matches(eng: const Engine&, s: const Store&, fi: FuncInst, mod_id: i64, type_idx: u32) -> bool {
     if fi.is_host { return func_inst_matches(eng, s, fi, mod_id, type_idx); }
-    return wval::equivalent_type(eng.pool, eng.modules[fi.mod_id].subtypes_start, fi.type_idx,
-        eng.modules[mod_id].subtypes_start, type_idx);
+    return canonical_id(eng, fi.mod_id, fi.type_idx) == canonical_id(eng, mod_id, type_idx);
 }
 
 fn ref_matches_heap_runtime(
@@ -115,8 +117,7 @@ fn ref_matches_heap_runtime(
         ExactDefined => {
             if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
                 let obj = s.gc_objs[rv.idx];
-                return wval::equivalent_type(eng.pool, eng.modules[obj.mod_id].subtypes_start, obj.type_idx,
-                    eng.modules[mod_id].subtypes_start, target.idx);
+                return canonical_id(eng, obj.mod_id, obj.type_idx) == canonical_id(eng, mod_id, target.idx);
             }
             if rv.kind == wtype::RefKind.Func {
                 let fi = s.funcs[rv.idx];

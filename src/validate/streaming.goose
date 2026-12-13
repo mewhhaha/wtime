@@ -1382,7 +1382,7 @@ fn validate_module_streaming(
     if !wtype::err_is_ok(ed) { return ed; }
 
     var st = ValState {};
-    let es = validate_module_sections(m, features, bytes, st);
+    let es = validate_module_sections(m, features, bytes, st, limits);
     if !wtype::err_is_ok(es) { return es; }
 
     var ctx = FastValCtx {};

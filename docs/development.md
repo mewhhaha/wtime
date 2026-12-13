@@ -122,7 +122,9 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
 | wtime-validate | 99 | The script corpus exercises validation. Policy and resource tests remain open. |
 
-Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap. The canonical type and GC mark budgets are present in the configuration. Their runtime enforcement is still pending.
+Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap. GC mark work limits still need runtime enforcement.
+
+Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. `src/test_canonical.goose` covers the registry cases from Rust, including cross-engine identity, descriptor links, exact matches, hash collisions and the work and byte boundaries. The byte thresholds have been checked on x64 only.
 
 The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
 

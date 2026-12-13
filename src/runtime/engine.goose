@@ -1,0 +1,118 @@
+namespace wrt;
+
+import std;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+
+// Each engine has a separate identity space. The native bootstrap runs
+// this code on one host thread.
+var next_engine_id: u64 = 1;
+
+struct CanonicalTypeId {
+    engine: u64,
+    index: u32,
+}
+
+struct CanonicalGroup {
+    key_start: i64,
+    key_len: i64,
+    first: u32,
+    next: i64,
+}
+
+// ---- Multi-module validated pool (flat arenas) ----
+
+struct ModuleEntry {
+    bytes_start: i64 = 0,
+    bytes_len: i64 = 0,
+    subtypes_start: i64 = 0,
+    subtypes_len: i64 = 0,
+    val_types_start: i64 = 0,
+    val_types_len: i64 = 0,
+    fields_start: i64 = 0,
+    fields_len: i64 = 0,
+    imports_start: i64 = 0,
+    imports_len: i64 = 0,
+    functions_start: i64 = 0,
+    functions_len: i64 = 0,
+    tables_start: i64 = 0,
+    tables_len: i64 = 0,
+    memories_start: i64 = 0,
+    memories_len: i64 = 0,
+    globals_start: i64 = 0,
+    globals_len: i64 = 0,
+    customs_start: i64 = 0,
+    customs_len: i64 = 0,
+    exports_start: i64 = 0,
+    exports_len: i64 = 0,
+    has_start: bool = false,
+    start_func: u32 = 0,
+    elements_start: i64 = 0,
+    elements_len: i64 = 0,
+    elem_exprs_start: i64 = 0,
+    elem_exprs_len: i64 = 0,
+    data_start: i64 = 0,
+    data_len: i64 = 0,
+    bodies_start: i64 = 0,
+    bodies_len: i64 = 0,
+    tags_start: i64 = 0,
+    tags_len: i64 = 0,
+    insns_start: i64 = 0,
+    insns_len: i64 = 0,
+    u32_pool_start: i64 = 0,
+    catches_start: i64 = 0,
+    resume_start: i64 = 0,
+    locals_start: i64 = 0,
+    imported_funcs: u32 = 0,
+    imported_tables: u32 = 0,
+    imported_memories: u32 = 0,
+    imported_globals: u32 = 0,
+    imported_tags: u32 = 0,
+}
+
+root struct Engine {
+    config: wtype::Config = wtype::Config {},
+    modules: ModuleEntry[>..] = [],
+    pool: wdec::Module&,
+    ctrl_else: i64[>..] = [],
+    ctrl_end: i64[>..] = [],
+
+    // canonical_ids parallels pool.subtypes. The registry only retains
+    // one key and one range of identities per distinct recursion group.
+    engine_id: u64 = 0,
+    canonical_ids: u32[>..] = [],
+    canonical_parents: i64[>..] = [],
+    canonical_groups: CanonicalGroup[>..] = [],
+    canonical_keys: u8[>..] = [],
+    canonical_buckets: i64[>..] = [],
+    canonical_bytes: i64 = 0,
+
+    // Fast register-bytecode tier (compiled on demand per module/body)
+    fast_code: u64[>..] = [],
+    fast_consts: u64[>..] = [],
+    fast_body_order: i64[>..] = [],
+    fast_fns: FastFunction[>..] = [],
+}
+
+struct FastFunction {
+    entry: i64 = -1, // -1 uncompiled, -2 ineligible
+    nregs: i64 = 0,
+    nparams: i64 = 0,
+    nlocals: i64 = 0,
+    nresults: i64 = 0,
+    res_kind: u8 = 0,
+    has_loop_or_call: bool = false,
+}
+
+fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
+    let ef = wtype::features_validate(cfg.features);
+    if !wtype::err_is_ok(ef) { return ef; }
+    if eng.engine_id == 0 {
+        eng.engine_id = next_engine_id;
+        next_engine_id += 1;
+    }
+    eng.config = cfg;
+    return wtype::err_ok();
+}

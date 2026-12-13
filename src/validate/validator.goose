@@ -2064,11 +2064,12 @@ fn validate_module_sections(
     features: const wtype::FeatureSet&,
     bytes: const u8[:],
     st: ValState&,
+    limits: const wtype::ResourceLimits&,
 ) -> wtype::Error {
     let ef = wtype::features_validate(features);
     if !wtype::err_is_ok(ef) { return ef; }
 
-    let et = validate_types(m, features);
+    let et = validate_types(m, features, limits.max_type_work);
     if !wtype::err_is_ok(et) { return et; }
 
     let total_funcs = wdec::mod_total_funcs(m);
@@ -2278,7 +2279,7 @@ fn validate_module_sections(
 
 fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
     var st = ValState {};
-    let es = validate_module_sections(m, features, m.bytes, st);
+    let es = validate_module_sections(m, features, m.bytes, st, limits);
     if !wtype::err_is_ok(es) { return es; }
 
     // Validate every function body

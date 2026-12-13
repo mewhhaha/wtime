@@ -9,86 +9,8 @@ import decode.decoder;
 import validate.subtype;
 import validate.validator;
 
-// ---- Multi-module validated pool (flat arenas) ----
-
-struct ModuleEntry {
-    bytes_start: i64 = 0,
-    bytes_len: i64 = 0,
-    subtypes_start: i64 = 0,
-    subtypes_len: i64 = 0,
-    val_types_start: i64 = 0,
-    val_types_len: i64 = 0,
-    fields_start: i64 = 0,
-    fields_len: i64 = 0,
-    imports_start: i64 = 0,
-    imports_len: i64 = 0,
-    functions_start: i64 = 0,
-    functions_len: i64 = 0,
-    tables_start: i64 = 0,
-    tables_len: i64 = 0,
-    memories_start: i64 = 0,
-    memories_len: i64 = 0,
-    globals_start: i64 = 0,
-    globals_len: i64 = 0,
-    customs_start: i64 = 0,
-    customs_len: i64 = 0,
-    exports_start: i64 = 0,
-    exports_len: i64 = 0,
-    has_start: bool = false,
-    start_func: u32 = 0,
-    elements_start: i64 = 0,
-    elements_len: i64 = 0,
-    elem_exprs_start: i64 = 0,
-    elem_exprs_len: i64 = 0,
-    data_start: i64 = 0,
-    data_len: i64 = 0,
-    bodies_start: i64 = 0,
-    bodies_len: i64 = 0,
-    tags_start: i64 = 0,
-    tags_len: i64 = 0,
-    insns_start: i64 = 0,
-    insns_len: i64 = 0,
-    u32_pool_start: i64 = 0,
-    catches_start: i64 = 0,
-    resume_start: i64 = 0,
-    locals_start: i64 = 0,
-    imported_funcs: u32 = 0,
-    imported_tables: u32 = 0,
-    imported_memories: u32 = 0,
-    imported_globals: u32 = 0,
-    imported_tags: u32 = 0,
-}
-
-root struct Engine {
-    config: wtype::Config = wtype::Config {},
-    modules: ModuleEntry[>..] = [],
-    pool: wdec::Module&,
-    ctrl_else: i64[>..] = [],
-    ctrl_end: i64[>..] = [],
-
-    // Fast register-bytecode tier (compiled on demand per module/body)
-    fast_code: u64[>..] = [],
-    fast_consts: u64[>..] = [],
-    fast_body_order: i64[>..] = [],
-    fast_fns: FastFunction[>..] = [],
-}
-
-struct FastFunction {
-    entry: i64 = -1, // -1 uncompiled, -2 ineligible
-    nregs: i64 = 0,
-    nparams: i64 = 0,
-    nlocals: i64 = 0,
-    nresults: i64 = 0,
-    res_kind: u8 = 0,
-    has_loop_or_call: bool = false,
-}
-
-fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
-    let ef = wtype::features_validate(cfg.features);
-    if !wtype::err_is_ok(ef) { return ef; }
-    eng.config = cfg;
-    return wtype::err_ok();
-}
+import runtime.engine;
+import runtime.canonical;
 
 fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:] {
     let base = eng.modules[mod_id].bytes_start;
@@ -163,6 +85,8 @@ fn engine_compile_single(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     if !wtype::err_is_ok(ed) { return -1, ed; }
     let ev = wval::validate_module(eng.pool, eng.config.features, eng.config.limits);
     if !wtype::err_is_ok(ev) { return -1, ev; }
+    let ec = intern_module_types(eng, eng.pool);
+    if !wtype::err_is_ok(ec) { return -1, ec; }
     eng.ctrl_else.resize(eng.pool.insns.len, -1);
     eng.ctrl_end.resize(eng.pool.insns.len, -1);
     for bi in eng.pool.bodies.len {
@@ -180,6 +104,8 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     let e_val = wval::validate_module(m, eng.config.features, eng.config.limits);
     if !wtype::err_is_ok(e_val) { return -1, e_val; }
 
+    let ec = intern_module_types(eng, m);
+    if !wtype::err_is_ok(ec) { return -1, ec; }
     let mod_id = eng.modules.len;
     let b_base = eng.pool.bytes.len;
     let st_base = eng.pool.subtypes.len;

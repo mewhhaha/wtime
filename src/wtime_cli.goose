@@ -9,6 +9,7 @@ import decode.decoder;
 import validate.validator;
 import validate.streaming;
 import runtime.store;
+import runtime.canonical;
 import runtime.exec;
 import runtime.backtrace;
 
@@ -228,6 +229,12 @@ fn main() {
             let ev = wval::validate_module_streaming(raw, cfg.features, cfg.limits, m);
             if !wtype::err_is_ok(ev) { fail_wtime(ev); }
         }
+
+        // Engine::compile also enforces canonical type budgets for
+        // metadata-only requests, without retaining function bodies here.
+        var metadata = wrt::Engine { config: cfg, pool: m, .. };
+        let ec = wrt::intern_module_types(metadata, m);
+        if !wtype::err_is_ok(ec) { fail_wtime(ec); }
 
         if cmd == "check" {
             write_stdout("valid\n");

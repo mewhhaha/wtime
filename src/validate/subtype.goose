@@ -284,12 +284,13 @@ fn validate_value_type(m: const wdec::Module&, features: const wtype::FeatureSet
     return wtype::err_ok();
 }
 
-fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) -> wtype::Error {
+fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, max_work: i64) -> wtype::Error {
+    var work: i64 = 0;
     for i in m.subtypes.len {
         let st = m.subtypes[i];
         let g = m.type_groups[st.group_idx];
         let max_valid_idx = g.start + g.len;
-        if (!st.final_ || st.has_super) && !features.gc {
+        if (!st.final_ || st.has_super) && !features.gc && !features.function_references {
             return disabled_feature();
         }
         if st.has_super {
@@ -407,6 +408,8 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                     if ft.storage.kind == wtype::StorageKind.Val && !valid_group_value(m, ft.storage.val_type, max_valid_idx) {
                         return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct field type");
                     }
+                    let err = validate_value_type(m, features, wtype::storage_unpacked(ft.storage));
+                    if !wtype::err_is_ok(err) { return err; }
                 }
             },
             Array => {
@@ -417,6 +420,8 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                 if ft.storage.kind == wtype::StorageKind.Val && !valid_group_value(m, ft.storage.val_type, max_valid_idx) {
                     return wtype::err_new(wtype::ErrorKind.Validation, "invalid array element type");
                 }
+                let err = validate_value_type(m, features, wtype::storage_unpacked(ft.storage));
+                if !wtype::err_is_ok(err) { return err; }
             },
             Cont => {
                 if !features.stack_switching {
@@ -427,6 +432,11 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&) ->
                 }
             },
         }
+        work += 1;
+        if st.comp_kind == wtype::CompositeKind.Func || st.comp_kind == wtype::CompositeKind.Struct {
+            work += st.len1 + st.len2;
+        }
+        if work > max_work { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "type validation work limit"); }
     }
     return wtype::err_ok();
 }
