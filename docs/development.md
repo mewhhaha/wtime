@@ -198,6 +198,21 @@ Run `python3 -B scripts/check_aot_numbers.py --oracle /path/to/rust/wtime-aot`. 
 
 The Linux x64 build uses `--init-export _start` for the Goose C API library. This validates the named function as the module initializer and runs it once before the first guest call. The compiler reserves the declared virtual memory range up to 16 GiB for explicitly bounded memory64 modules. The library uses guard pages to commit only the current memory. Its test loads the shared library, passes in an addition module, validates, compiles, instantiates and calls it with positive and negative inputs. This exercises the scalar interface in [wtime_c_api.goose](../src/wtime_c_api.goose). Consumers of [wtime.h](../include/wtime.h) still need the opaque object API, lifecycle, snapshots, WASI and component support from Rust.
 
+## Component binary format
+
+[Decoding](../src/component/binary.goose) and [static validation](../src/component/validation.goose) are separate operations. Use `wcomp::decode_and_validate` before using component declarations. The decoder owns the binary, records byte spans and stores nested components and type declarations in preorder. Follow `next` to skip a subtree. The validator keeps separate index spaces per scope and carries type information through imports, instances, aliases and re-exports. It checks aggregate types, resource origins, transitive borrows, core signatures, canonical options, memory widths and async payloads. The [encoder](../src/component/encode.goose) writes the decoded declarations and preserves custom data and embedded core module bytes.
+
+The [component replay](../scripts/check_component.py) records all 84 decoder calls from 32 Rust tests at `2fe6f48`, covering 71 different inputs. It also validates and re-encodes each successful decode independently. Run `python3 -B scripts/check_component.py --capture` to regenerate the compressed fixture in a temporary Rust checkout. The normal `scripts/test.py` run builds the [Goose harness](../src/test_component.goose) and replays the fixture without Rust.
+
+| Component result | Matching calls |
+| --- | ---: |
+| Decode errors including category, message and offset | 13/13 |
+| Static validation errors including message | 19/19 |
+| Successful validation and outer section count | 52/52 |
+| Byte-for-byte encodings after successful decode | 71/71 |
+
+Before static validation, all 19 invalid cases passed the Goose checker. The suite also checks the Goose `wtime-run check` and `inspect` commands on components with multiple declarations per section. The Rust host has a different command surface. These results cover the binary format and exclude linking, component execution, composition and WASI Preview 2 or 3 behavior.
+
 ## Binding generator
 
 The CLI emits Rust host code by default. Use `--lang goose` for Goose interface declarations. The generator runs entirely in Goose. The emitted Rust code targets the Rust component host API and includes sync and async callbacks, linker registration, typed handles for eligible exports, and dynamic calls. Host conversions cover records, variants, enums, flags, tuples, lists, options, results, resources and async handles. The WIT reader resolves aliases, inline interfaces, resource declarations and dependencies in a package directory.

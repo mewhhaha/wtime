@@ -52,7 +52,7 @@ fn main() {
         }
         if wcomp::is_component_binary(raw) {
             var comp = wcomp::Component {};
-            let e = wcomp::decode_component(raw, comp);
+            let e = wcomp::decode_and_validate(raw, comp);
             if !wtype::err_is_ok(e) {
                 var msg: u8[>..] = [];
                 msg.append("wtime-run: ");
@@ -65,7 +65,7 @@ fn main() {
             if cmd == "check" {
                 out.append("valid component\n");
             } else {
-                format(out, "component: sections=", comp.sections.len, " core_modules=", comp.core_modules.len,
+                format(out, "component: sections=", comp.section_count, " core_modules=", comp.core_modules.len,
                     " imports=", comp.import_count, " exports=", comp.export_count, "\n");
             }
             write_stdout(out);

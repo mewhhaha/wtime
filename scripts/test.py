@@ -684,6 +684,18 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     assert "valid component" in run([wrun, "check", str(comp_wasm)]).stdout
     assert "core_modules=1" in run([wrun, "inspect", str(comp_wasm)]).stdout
 
+    # One section may hold several declarations. Inspect counts entries
+    # in the outer component and checks canonical operations before use.
+    header = bytes.fromhex("0061736d0d000100")
+    types = bytes.fromhex("07 05 01 40 00 01 00")
+    imports = bytes.fromhex("0a 0b 02 00 01 61 01 00 00 01 62 01 00")
+    exports = bytes.fromhex("0b 0d 02 00 01 78 01 00 00 00 01 79 01 01 00")
+    comp_wasm.write_bytes(header + types + imports + exports)
+    insp = run([wrun, "inspect", str(comp_wasm)]).stdout
+    assert insp.strip() == "component: sections=3 core_modules=0 imports=2 exports=2", insp
+    comp_wasm.write_bytes(header + types + imports + bytes.fromhex("08 06 01 01 00 00 01 06"))
+    err = run([wrun, "check", str(comp_wasm)], expect=2).stderr
+    assert "canon lower with async option requires an async function type" in err, err
     print("  [PASS] wtime-wasi & wtime-run (WASI P1 + WIT + Component Model)")
 
 
@@ -826,6 +838,9 @@ def main() -> int:
         incremental = build_test(tmp, "incremental", goosew, bootstrap)
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
+        component = build_test(tmp, "component", goosew, bootstrap)
+        results = run([sys.executable, "-B", "scripts/check_component.py", "--harness", str(component)])
+        print(f"  [PASS] {results.stdout.strip()}")
         frontend = build_test(tmp, "frontend", goosew, bootstrap)
         results = run([sys.executable, "-B", "scripts/check_frontend.py", "--harness", str(frontend)])
         print(f"  [PASS] {results.stdout.strip()}")
