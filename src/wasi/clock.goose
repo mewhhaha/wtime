@@ -1,0 +1,123 @@
+namespace wwasi;
+
+import std;
+import os;
+import types.error;
+import types.types;
+import runtime.store;
+import wasi.errors;
+
+fn wasi_deterministic_clock(s: wrt::Store&, realtime: u64, monotonic: u64, resolution: u64, step: u64) {
+    s.wasi_virtual_clock = true;
+    s.wasi_realtime = realtime;
+    s.wasi_monotonic = monotonic;
+    s.wasi_resolution = if resolution == 0 { 1 } else { resolution };
+    s.wasi_auto_step = step;
+}
+
+fn advance_ns(base: u64, delta: u64) -> u64 {
+    if delta > 0xffffffffffffffff - base { return 0xffffffffffffffff; }
+    return base + delta;
+}
+
+fn wasi_advance(s: wrt::Store&, ns: u64) {
+    s.wasi_monotonic = advance_ns(s.wasi_monotonic, ns);
+    s.wasi_realtime = advance_ns(s.wasi_realtime, ns);
+}
+
+fn wasi_peek_time(s: const wrt::Store&, id: u32) -> u64 {
+    if s.wasi_virtual_clock { return if id == 0 { s.wasi_realtime } else { s.wasi_monotonic }; }
+    if id == 0 { return time_ns() as! u64; }
+    return (clock_ns() as! u64) - s.wasi_clock_origin;
+}
+
+fn wasi_deterministic_random(s: wrt::Store&, seed: u64) {
+    s.wasi_seeded = true;
+    s.wasi_seed = seed;
+}
+
+// SplitMix64, with a new little-endian word for each partial final chunk.
+fn wasi_random_word(s: wrt::Store&) -> u64 {
+    s.wasi_seed += 0x9e3779b97f4a7c15;
+    var z = s.wasi_seed;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+struct PollEvent {
+    userdata: u64 = 0,
+    tag: u8 = 0,
+    error: u32 = 0,
+    nbytes: u64 = 0,
+    flags: u16 = 0,
+    delay: u64 = 0,
+}
+
+fn poll_oneoff(s: wrt::Store&, mem: u32) -> wtype::Error {
+    let count_ptr: u64 = wtype::val_as_u32(s.stack.pop());
+    let n: u64 = wtype::val_as_u32(s.stack.pop());
+    var output: u64 = wtype::val_as_u32(s.stack.pop());
+    var input: u64 = wtype::val_as_u32(s.stack.pop());
+    if n == 0 { return errno(s, ERRNO_INVAL); }
+    if n > 0xffffffff / 48 || !wrt::mem_check_range(s, mem, input, 48 * n)
+        || !wrt::mem_check_range(s, mem, output, 32 * n) || !wrt::mem_check_range(s, mem, count_ptr, 4) {
+        return errno(s, ERRNO_FAULT);
+    }
+
+    // Subscriptions may overlap the output. Read them all before writing.
+    var events: PollEvent[>..] = [];
+    var earliest: u64 = 0xffffffffffffffff;
+    for _ in n as i64 {
+        let data, _ = wrt::mem_load_u64(s, mem, input);
+        let tag = wrt::mem_read_u8(s, mem, input + 8);
+        let id, _ = wrt::mem_load_u32(s, mem, input + 16);
+        var ev = PollEvent { userdata: data, tag: tag, .. };
+        if tag == 0 {
+            if id > 3 { ev.error = ERRNO_INVAL; }
+            else {
+                let timeout, _ = wrt::mem_load_u64(s, mem, input + 24);
+                let flags, _ = wrt::mem_load_u16(s, mem, input + 40);
+                let base: u64 = if (flags & 1) != 0 { wasi_peek_time(s, id) } else { 0 };
+                if timeout > base { ev.delay = timeout - base; }
+            }
+        } else if tag == 1 || tag == 2 {
+            if id > 2 { ev.error = ERRNO_BADF; }
+            else if (tag == 1) != (id == 0) { ev.error = ERRNO_NOTCAPABLE; }
+            else if tag == 2 { ev.nbytes = 65536; }
+            else if s.wasi_inherit_stdin { ev.error = ERRNO_NOSYS; }
+            else {
+                ev.nbytes = (s.wasi_stdin.len - s.wasi_stdin_pos) as u64;
+                if ev.nbytes == 0 { ev.flags = 1; }
+            }
+        } else { return errno(s, ERRNO_INVAL); }
+        if ev.delay < earliest { earliest = ev.delay; }
+        events.push(ev);
+        input += 48;
+    }
+    if earliest > 0 {
+        if s.wasi_virtual_clock { wasi_advance(s, earliest); }
+        else {
+            let start = clock_ns();
+            while true {
+                if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled during poll_oneoff"); }
+                let elapsed = (clock_ns() - start) as! u64;
+                if elapsed >= earliest { break; }
+                let ms = (earliest - elapsed - 1) / 1000000 + 1;
+                sleep_ms(if ms > 10 { 10 } else { ms as i64 });
+            }
+        }
+    }
+    var count: u32 = 0;
+    for ev in events {
+        if ev.delay != earliest { continue; }
+        let _ = wrt::mem_store_u64(s, mem, output, ev.userdata);
+        let _ = wrt::mem_store_u64(s, mem, output + 8, (ev.error as u64) | ((ev.tag as u64) << 16));
+        let _ = wrt::mem_store_u64(s, mem, output + 16, ev.nbytes);
+        let _ = wrt::mem_store_u64(s, mem, output + 24, ev.flags);
+        output += 32;
+        count += 1;
+    }
+    let _ = wrt::mem_store_u32(s, mem, count_ptr, count);
+    return errno(s, ERRNO_SUCCESS);
+}

@@ -5,15 +5,8 @@ import os;
 import types.error;
 import types.types;
 import runtime.store;
-
-// WASI Preview 1 errno constants
-let ERRNO_SUCCESS: u32 = 0;
-let ERRNO_BADF: u32 = 8;
-let ERRNO_FAULT: u32 = 21;
-let ERRNO_INVAL: u32 = 28;
-let ERRNO_IO: u32 = 29;
-let ERRNO_NOENT: u32 = 44;
-let ERRNO_NOSYS: u32 = 52;
+import wasi.clock;
+import wasi.errors;
 
 // Host function IDs for WASI Preview 1
 let WASI_ARGS_GET: u32 = 1;
@@ -38,6 +31,10 @@ let WASI_POLL_ONEOFF: u32 = 19;
 let WASI_PROC_EXIT: u32 = 20;
 let WASI_RANDOM_GET: u32 = 21;
 let WASI_SCHED_YIELD: u32 = 22;
+let WASI_FD_TELL: u32 = 23;
+// Unsupported functions still participate in import type checking. Their
+// dispatch IDs encode how many operands to consume before returning ENOSYS.
+let WASI_NOSYS_BASE: u32 = 100;
 
 fn wasi_add_arg(s: wrt::Store&, a: const u8[:]) {
     let start = s.host_args_bytes.len;
@@ -67,11 +64,30 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     let r0: wtype::ValType[>..] = [];
     let r1: wtype::ValType[>..] = [i32_t];
 
+    s.wasi_clock_origin = clock_ns() as! u64;
+    let p_io: wtype::ValType[5] = [i32_t, i32_t, i32_t, i64_t, i32_t];
+    let p_pair: wtype::ValType[3] = [i32_t, i64_t, i64_t];
+    let p_size: wtype::ValType[2] = [i32_t, i64_t];
+    let p_hint: wtype::ValType[4] = [i32_t, i64_t, i64_t, i32_t];
+    let p_open: wtype::ValType[9] = [i32_t, i32_t, i32_t, i32_t, i32_t, i64_t, i64_t, i32_t, i32_t];
+    let p_stat: wtype::ValType[5] = [i32_t, i32_t, i32_t, i32_t, i32_t];
+    let p_times: wtype::ValType[7] = [i32_t, i32_t, i32_t, i32_t, i64_t, i64_t, i32_t];
     let modn: const u8[:] = "wasi_snapshot_preview1";
     fn bind(name: const u8[:], id: u32, params: const wtype::ValType[:], results: const wtype::ValType[:]) {
         let err = wrt::store_add_host_func(eng, s, modn, name, wrt::HOST_WASI, id, params, results);
         if !wtype::err_is_ok(err) { return err from wasi_register_imports; }
     }
+    let p_link: wtype::ValType[7] = [i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t];
+    bind("proc_raise", WASI_NOSYS_BASE + 1, p1, r1);
+    bind("sock_accept", WASI_NOSYS_BASE + 3, p3, r1);
+    bind("sock_recv", WASI_NOSYS_BASE + 6, p_ren, r1);
+    bind("sock_send", WASI_NOSYS_BASE + 5, p_stat, r1);
+    bind("sock_shutdown", WASI_NOSYS_BASE + 2, p2, r1);
+    bind("fd_filestat_set_times", WASI_NOSYS_BASE + 4, p_hint, r1);
+    bind("fd_renumber", WASI_NOSYS_BASE + 2, p2, r1);
+    bind("path_link", WASI_NOSYS_BASE + 7, p_link, r1);
+    bind("path_readlink", WASI_NOSYS_BASE + 6, p_ren, r1);
+    bind("path_symlink", WASI_NOSYS_BASE + 5, p_stat, r1);
     bind("args_get", WASI_ARGS_GET, p2, r1);
     bind("args_sizes_get", WASI_ARGS_SIZES_GET, p2, r1);
     bind("environ_get", WASI_ENVIRON_GET, p2, r1);
@@ -84,6 +100,19 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     bind("fd_prestat_dir_name", WASI_FD_PRESTAT_DIR_NAME, p3, r1);
     bind("fd_read", WASI_FD_READ, p4, r1);
     bind("fd_write", WASI_FD_WRITE, p4, r1);
+    bind("fd_pread", WASI_NOSYS_BASE + 5, p_io, r1);
+    bind("fd_pwrite", WASI_NOSYS_BASE + 5, p_io, r1);
+    bind("fd_tell", WASI_FD_TELL, p2, r1);
+    bind("fd_fdstat_set_flags", WASI_NOSYS_BASE + 2, p2, r1);
+    bind("fd_fdstat_set_rights", WASI_NOSYS_BASE + 3, p_pair, r1);
+    bind("fd_filestat_get", WASI_NOSYS_BASE + 2, p2, r1);
+    bind("fd_filestat_set_size", WASI_NOSYS_BASE + 2, p_size, r1);
+    bind("fd_readdir", WASI_NOSYS_BASE + 5, p_io, r1);
+    bind("fd_advise", WASI_NOSYS_BASE + 4, p_hint, r1);
+    bind("fd_allocate", WASI_NOSYS_BASE + 3, p_pair, r1);
+    bind("path_open", WASI_NOSYS_BASE + 9, p_open, r1);
+    bind("path_filestat_get", WASI_NOSYS_BASE + 5, p_stat, r1);
+    bind("path_filestat_set_times", WASI_NOSYS_BASE + 7, p_times, r1);
     bind("fd_seek", WASI_FD_SEEK, p_seek, r1);
     bind("fd_sync", WASI_FD_SYNC, p1, r1);
     bind("fd_datasync", WASI_FD_SYNC, p1, r1);
@@ -98,30 +127,101 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     return wtype::err_ok();
 }
 
-fn wasi_mem_addr(s: const wrt::Store&) -> u32, bool {
-    if s.mems.len == 0 { return 0, false; }
-    return 0, true;
+fn wasi_attach_instance(s: wrt::Store&, inst_id: i64) -> wtype::Error {
+    let exported, found = wrt::store_instance_export(s, inst_id, "memory");
+    if !found || exported.kind != wtype::ExternalKind.Memory {
+        return wtype::err_new(wtype::ErrorKind.Link, "WASI instance export 'memory' is not a linear memory");
+    }
+    s.wasi_memory = exported.addr;
+    return wtype::err_ok();
+}
+
+fn wasi_add_env(s: wrt::Store&, key: const u8[:], value: const u8[:]) {
+    s.wasi_env_starts.push(s.wasi_env.len);
+    s.wasi_env.append(key);
+    s.wasi_env.push('=');
+    s.wasi_env.append(value);
+    s.wasi_env.push(0);
+}
+
+fn wasi_stdin_bytes(s: wrt::Store&, data: const u8[:]) {
+    s.wasi_inherit_stdin = false;
+    s.wasi_stdin_pos = 0;
+    s.wasi_stdin.clear();
+    s.wasi_stdin.append(data);
+}
+
+// The bootstrap exposes path-based operations. Restrict mutations to
+// direct children of the selected preopen until directory handles exist.
+fn child_path(s: const wrt::Store&, fd: u32, leaf: const u8[:], out: u8[>..]&) -> u32 {
+    if fd < 3 || fd - 3 >= s.host_preopen_starts.len { return ERRNO_BADF; }
+    if leaf.len == 0 { return ERRNO_NOENT; }
+    if leaf == "." || leaf == ".." { return ERRNO_NOTCAPABLE; }
+    for b in leaf {
+        if b == 0 { return ERRNO_INVAL; }
+        if b == '/' || b == 92 { return ERRNO_NOTCAPABLE; }
+    }
+    let i = fd - 3;
+    let start = s.host_preopen_starts[i];
+    let len = s.host_preopen_lens[i];
+    if len == 0 { return ERRNO_BADF; }
+    out.append(s.host_preopen_bytes[start..start + len]);
+    if out[len - 1] != '/' { out.push('/'); }
+    out.append(leaf);
+    return ERRNO_SUCCESS;
+}
+
+struct IoVec {
+    ptr: u32,
+    len: u32,
+}
+
+fn read_iovecs(s: const wrt::Store&, mem: u32, addr: u64, count: u32, out: IoVec[>..]&) -> bool {
+    if !wrt::mem_check_range(s, mem, addr, (count as u64) * 8) { return false; }
+    for i in count as i64 {
+        let base = addr + ((i * 8) as u64);
+        let ptr, _ = wrt::mem_load_u32(s, mem, base);
+        let len, _ = wrt::mem_load_u32(s, mem, base + 4);
+        if !wrt::mem_check_range(s, mem, ptr, len) { return false; }
+        out.push(IoVec { ptr: ptr, len: len });
+    }
+    return true;
 }
 
 fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
+    let e = dispatch_preview1(s, host_kind, host_id);
+    if e.kind == wtype::ErrorKind.Trap && e.trap_code == wtype::TrapCode.MemoryOutOfBounds {
+        return errno(s, ERRNO_FAULT);
+    }
+    return e;
+}
+
+fn dispatch_preview1(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
     if host_kind != wrt::HOST_WASI {
         return wtype::err_new(wtype::ErrorKind.Host, "unexpected host kind for WASI");
     }
-    let maddr, has_mem = wasi_mem_addr(s);
+
 
     if host_id == WASI_PROC_EXIT {
         let code = wtype::val_as_i32(s.stack.pop());
         s.wasi_exited = true;
         s.wasi_exit_code = code;
-        return wtype::err_ok();
+        var msg: u8[>..] = [];
+        format(msg, "wasi proc_exit: ", code);
+        return wtype::err_trap(wtype::TrapCode.Other, msg);
     }
     if host_id == WASI_SCHED_YIELD {
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
         return wtype::err_ok();
     }
-    if !has_mem {
-        return wtype::err_new(wtype::ErrorKind.Host, "WASI module has no linear memory");
+    if host_id > WASI_NOSYS_BASE && host_id <= WASI_NOSYS_BASE + 9 {
+        for _ in (host_id - WASI_NOSYS_BASE) as i64 { let _ = s.stack.pop(); }
+        return errno(s, ERRNO_NOSYS);
     }
+    if s.wasi_memory < 0 || s.wasi_memory >= s.mems.len {
+        return wtype::err_new(wtype::ErrorKind.Host, "WASI guest memory not attached; call WasiCtx::attach_instance or WasiCtx::set_memory");
+    }
+    let maddr = s.wasi_memory as u32;
 
     if host_id == WASI_ARGS_SIZES_GET {
         let buf_sz_ptr: u64 = wtype::val_as_u32(s.stack.pop());
@@ -157,58 +257,65 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
         return wtype::err_ok();
     }
     if host_id == WASI_ENVIRON_SIZES_GET {
-        let p2: u64 = wtype::val_as_u32(s.stack.pop());
-        let p1: u64 = wtype::val_as_u32(s.stack.pop());
-        let _ = wrt::mem_store_u32(s, maddr, p1, 0);
-        let _ = wrt::mem_store_u32(s, maddr, p2, 0);
-        s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
-        return wtype::err_ok();
+        let size_ptr: u64 = wtype::val_as_u32(s.stack.pop());
+        let count_ptr: u64 = wtype::val_as_u32(s.stack.pop());
+        let e = wrt::mem_store_u32(s, maddr, count_ptr, s.wasi_env_starts.len as u32);
+        if !wtype::err_is_ok(e) { return e; }
+        let ew = wrt::mem_store_u32(s, maddr, size_ptr, s.wasi_env.len as u32);
+        if !wtype::err_is_ok(ew) { return ew; }
+        return errno(s, ERRNO_SUCCESS);
     }
     if host_id == WASI_ENVIRON_GET {
-        let _ = s.stack.pop();
-        let _ = s.stack.pop();
-        s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
-        return wtype::err_ok();
+        let buf: u64 = wtype::val_as_u32(s.stack.pop());
+        var ptr: u64 = wtype::val_as_u32(s.stack.pop());
+        for start in s.wasi_env_starts {
+            let e = wrt::mem_store_u32(s, maddr, ptr, (buf + (start as u64)) as! u32);
+            if !wtype::err_is_ok(e) { return e; }
+            ptr += 4;
+        }
+        let ew = wrt::mem_write_slice(s, maddr, buf, s.wasi_env);
+        if !wtype::err_is_ok(ew) { return ew; }
+        return errno(s, ERRNO_SUCCESS);
     }
-    if host_id == WASI_CLOCK_RES_GET {
-        let out_ptr: u64 = wtype::val_as_u32(s.stack.pop());
-        let _clk = wtype::val_as_u32(s.stack.pop());
-        let e = wrt::mem_store_u64(s, maddr, out_ptr, 1);
+    if host_id == WASI_CLOCK_RES_GET || host_id == WASI_CLOCK_TIME_GET {
+        let ptr: u64 = wtype::val_as_u32(s.stack.pop());
+        if host_id == WASI_CLOCK_TIME_GET { let _ = s.stack.pop(); }
+        let id = wtype::val_as_u32(s.stack.pop());
+        if id > 3 { return errno(s, ERRNO_INVAL); }
+        var ns: u64 = if id == 0 { 1000 } else { 1 };
+        if s.wasi_virtual_clock { ns = s.wasi_resolution; }
+        if host_id == WASI_CLOCK_TIME_GET {
+            ns = wasi_peek_time(s, id);
+            if s.wasi_virtual_clock { wasi_advance(s, s.wasi_auto_step); }
+        }
+        let e = wrt::mem_store_u64(s, maddr, ptr, ns);
         if !wtype::err_is_ok(e) { return e; }
-        s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
-        return wtype::err_ok();
-    }
-    if host_id == WASI_CLOCK_TIME_GET {
-        let out_ptr: u64 = wtype::val_as_u32(s.stack.pop());
-        let _prec = wtype::val_as_u64(s.stack.pop());
-        let clk_id = wtype::val_as_u32(s.stack.pop());
-        let ns: u64 = if clk_id == 0 { time_ns() as! u64 } else { clock_ns() as! u64 };
-        let e = wrt::mem_store_u64(s, maddr, out_ptr, ns);
-        if !wtype::err_is_ok(e) { return e; }
-        s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
-        return wtype::err_ok();
+        return errno(s, ERRNO_SUCCESS);
     }
     if host_id == WASI_FD_WRITE {
         let nwritten_ptr: u64 = wtype::val_as_u32(s.stack.pop());
         let iovs_len = wtype::val_as_u32(s.stack.pop());
         let iovs_ptr: u64 = wtype::val_as_u32(s.stack.pop());
         let fd = wtype::val_as_u32(s.stack.pop());
+        var iovs: IoVec[>..] = [];
+        if !read_iovecs(s, maddr, iovs_ptr, iovs_len, iovs) { return errno(s, ERRNO_FAULT); }
+        if fd == 0 { return errno(s, ERRNO_NOTCAPABLE); }
         if fd != 1 && fd != 2 {
             s.stack.push(wtype::val_u32(ERRNO_BADF));
             return wtype::err_ok();
         }
         var total: u32 = 0;
         var buf: u8[>..] = [];
-        for i in 0..(iovs_len as i64) {
-            let base = iovs_ptr + ((i * 8) as u64);
-            let ptr, e1 = wrt::mem_load_u32(s, maddr, base);
-            if !wtype::err_is_ok(e1) { return e1; }
-            let ln, e2 = wrt::mem_load_u32(s, maddr, base + 4);
-            if !wtype::err_is_ok(e2) { return e2; }
+        for iov in iovs {
+            let ptr = iov.ptr;
+            let ln = iov.len;
             buf.clear();
             let er = wrt::mem_read_slice(s, maddr, ptr, ln, buf);
             if !wtype::err_is_ok(er) { return er; }
             if s.host_capture_stdio {
+                let limit = if fd == 1 { s.wasi_stdout_limit } else { s.wasi_stderr_limit };
+                let used = if fd == 1 { s.host_stdout.len } else { s.host_stderr.len };
+                if limit >= 0 && buf.len > limit - used { return errno(s, ERRNO_NOSPC); }
                 if fd == 1 { s.host_stdout.append(buf); } else { s.host_stderr.append(buf); }
             } else {
                 if fd == 1 { write_stdout(buf); } else { write_stderr(buf); }
@@ -225,21 +332,28 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
         let iovs_len = wtype::val_as_u32(s.stack.pop());
         let iovs_ptr: u64 = wtype::val_as_u32(s.stack.pop());
         let fd = wtype::val_as_u32(s.stack.pop());
+        var iovs: IoVec[>..] = [];
+        if !read_iovecs(s, maddr, iovs_ptr, iovs_len, iovs) { return errno(s, ERRNO_FAULT); }
+        if fd == 1 || fd == 2 { return errno(s, ERRNO_NOTCAPABLE); }
         if fd != 0 {
             s.stack.push(wtype::val_u32(ERRNO_BADF));
             return wtype::err_ok();
         }
         var total: u32 = 0;
         var chunk: u8[>..] = [];
-        for i in 0..(iovs_len as i64) {
-            let base = iovs_ptr + ((i * 8) as u64);
-            let ptr, e1 = wrt::mem_load_u32(s, maddr, base);
-            if !wtype::err_is_ok(e1) { return e1; }
-            let ln, e2 = wrt::mem_load_u32(s, maddr, base + 4);
-            if !wtype::err_is_ok(e2) { return e2; }
+        for iov in iovs {
+            let ptr = iov.ptr;
+            let ln = iov.len;
             chunk.clear();
             if ln > 0 {
-                let _ = read_stdin(chunk, ln);
+                if s.wasi_inherit_stdin {
+                    let _ = read_stdin(chunk, ln);
+                } else {
+                    let left = s.wasi_stdin.len - s.wasi_stdin_pos;
+                    let n = if ln < left { ln as i64 } else { left };
+                    chunk.append(s.wasi_stdin[s.wasi_stdin_pos..s.wasi_stdin_pos + n]);
+                    s.wasi_stdin_pos += n;
+                }
                 let ew = wrt::mem_write_slice(s, maddr, ptr, chunk);
                 if !wtype::err_is_ok(ew) { return ew; }
                 total += chunk.len as u32;
@@ -259,8 +373,8 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
             return wtype::err_ok();
         }
         let idx = (fd - 3) as i64;
-        let _ = wrt::mem_store_u8(s, maddr, out_ptr, 0); // PREOPENTYPE_DIR
-        let _ = wrt::mem_store_u32(s, maddr, out_ptr + 4, s.host_preopen_lens[idx] as u32);
+        let e = wrt::mem_store_u64(s, maddr, out_ptr, (s.host_preopen_lens[idx] as u64) << 32);
+        if !wtype::err_is_ok(e) { return e; }
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
         return wtype::err_ok();
     }
@@ -275,10 +389,9 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
         let idx = (fd - 3) as i64;
         let st = s.host_preopen_starts[idx];
         let ln = s.host_preopen_lens[idx];
-        let copy_n = if (plen as i64) < ln { plen as i64 } else { ln };
-        for k in 0..copy_n {
-            let _ = wrt::mem_store_u8(s, maddr, pptr + (k as u64), s.host_preopen_bytes[st + k]);
-        }
+        if plen < ln { return errno(s, ERRNO_NAMETOOLONG); }
+        let e = wrt::mem_write_slice(s, maddr, pptr, s.host_preopen_bytes[st..st + ln]);
+        if !wtype::err_is_ok(e) { return e; }
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
         return wtype::err_ok();
     }
@@ -289,6 +402,7 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
             s.stack.push(wtype::val_u32(ERRNO_BADF));
             return wtype::err_ok();
         }
+        if !wrt::mem_check_range(s, maddr, out_ptr, 24) { return errno(s, ERRNO_FAULT); }
         for k in 0..24 { let _ = wrt::mem_store_u8(s, maddr, out_ptr + (k as u64), 0); }
         let ftype: u8 = if fd <= 2 { 2 } else { 3 }; // CHARACTER_DEVICE or DIRECTORY
         let _ = wrt::mem_store_u8(s, maddr, out_ptr, ftype);
@@ -298,18 +412,17 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
     if host_id == WASI_RANDOM_GET {
         let ln = wtype::val_as_u32(s.stack.pop()) as i64;
         let ptr: u64 = wtype::val_as_u32(s.stack.pop());
+        if !wrt::mem_check_range(s, maddr, ptr, ln as u64) { return errno(s, ERRNO_FAULT); }
         var buf: u8[>..] = [];
         buf.resize(ln, 0);
-        if !random_bytes(buf) {
-            var st: u64 = random_seed();
-            if st == 0 { st = 0x9E3779B97F4A7C15; }
-            for i in 0..ln {
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
-                buf[i] = (st & 0xFF) as! u8;
+        if s.wasi_seeded {
+            var word: u64 = 0;
+            for i in ln {
+                if (i & 7) == 0 { word = wasi_random_word(s); }
+                buf[i] = word as! u8;
+                word >>= 8;
             }
-        }
+        } else if ln > 0 && !random_bytes(buf) { return errno(s, ERRNO_IO); }
         let ew = wrt::mem_write_slice(s, maddr, ptr, buf);
         if !wtype::err_is_ok(ew) { return ew; }
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
@@ -320,18 +433,23 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
         s.stack.push(wtype::val_u32(ERRNO_SUCCESS));
         return wtype::err_ok();
     }
-    if host_id == WASI_FD_SEEK {
-        let _ = s.stack.pop(); let _ = s.stack.pop(); let _ = s.stack.pop(); let _ = s.stack.pop();
-        s.stack.push(wtype::val_u32(ERRNO_NOSYS));
-        return wtype::err_ok();
+    if host_id == WASI_FD_SEEK || host_id == WASI_FD_TELL {
+        let _ = s.stack.pop();
+        if host_id == WASI_FD_SEEK { let _ = s.stack.pop(); let _ = s.stack.pop(); }
+        let fd = wtype::val_as_u32(s.stack.pop());
+        return errno(s, if fd < 3 { ERRNO_SPIPE } else { ERRNO_BADF });
     }
     if host_id == WASI_PATH_CREATE_DIR || host_id == WASI_PATH_UNLINK_FILE || host_id == WASI_PATH_REMOVE_DIR {
         let plen = wtype::val_as_u32(s.stack.pop());
         let pptr: u64 = wtype::val_as_u32(s.stack.pop());
-        let _fd = wtype::val_as_u32(s.stack.pop());
-        var path: u8[>..] = [];
-        let er = wrt::mem_read_slice(s, maddr, pptr, plen, path);
+        let fd = wtype::val_as_u32(s.stack.pop());
+        var leaf: u8[>..] = [];
+        let er = wrt::mem_read_slice(s, maddr, pptr, plen, leaf);
         if !wtype::err_is_ok(er) { return er; }
+        var path: u8[>..] = [];
+        let code = child_path(s, fd, leaf, path);
+        if code != ERRNO_SUCCESS { return errno(s, code); }
+        if host_id == WASI_PATH_CREATE_DIR && is_dir(path) { return errno(s, ERRNO_EXIST); }
         var ok = false;
         if host_id == WASI_PATH_CREATE_DIR { ok = make_dir(path); }
         else if host_id == WASI_PATH_UNLINK_FILE { ok = delete_file(path); }
@@ -352,14 +470,16 @@ fn wasi_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
         if !wtype::err_is_ok(e1) { return e1; }
         let e2 = wrt::mem_read_slice(s, maddr, nptr, nlen, new_p);
         if !wtype::err_is_ok(e2) { return e2; }
-        let ok = rename_file(old_p, new_p);
+        var src: u8[>..] = [];
+        var dst: u8[>..] = [];
+        let from_code = child_path(s, _ofd, old_p, src);
+        if from_code != ERRNO_SUCCESS { return errno(s, from_code); }
+        let to_code = child_path(s, _nfd, new_p, dst);
+        if to_code != ERRNO_SUCCESS { return errno(s, to_code); }
+        let ok = rename_file(src, dst);
         s.stack.push(wtype::val_u32(if ok { ERRNO_SUCCESS } else { ERRNO_IO }));
         return wtype::err_ok();
     }
-    if host_id == WASI_POLL_ONEOFF {
-        let _ = s.stack.pop(); let _ = s.stack.pop(); let _ = s.stack.pop(); let _ = s.stack.pop();
-        s.stack.push(wtype::val_u32(ERRNO_NOSYS));
-        return wtype::err_ok();
-    }
+    if host_id == WASI_POLL_ONEOFF { return poll_oneoff(s, maddr); }
     return wtype::err_new(wtype::ErrorKind.Host, "unknown WASI function");
 }

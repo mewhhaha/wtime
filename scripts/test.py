@@ -592,6 +592,21 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     r = run([wasi, str(wasi_wasm), "--", "arg1", "arg2"], expect=3)
     assert r.stdout == "wasi-ok\n", repr(r.stdout)
 
+    # The instruction after proc_exit must never execute. A standalone
+    # unreachable without proc_exit must still be reported as a real trap.
+    for status in (0, 42, None):
+        op = "" if status is None else f"(call $exit (i32.const {status}))"
+        start = tmp / f"wasi_start_{status}.wat"
+        start.write_text(f"""(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (func (export "_start") {op} unreachable))""")
+        run([conf, "encode", str(start), "-o", str(start.with_suffix(".wasm"))])
+        result = run([wasi, str(start.with_suffix(".wasm"))], expect=3 if status is None else status)
+        if status is None:
+            assert "unreachable" in result.stderr, result.stderr
+        else:
+            assert not result.stderr, result.stderr
+
     # wtime-run on WIT, core module, and synthetic Component Model binary
     wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
     assert "valid wit" in run([wrun, "check", wit_path]).stdout
@@ -711,6 +726,13 @@ def main() -> int:
              str(ROOT / "tests/fixtures/rollback/growth.wat"), "-o", str(growth)])
         run([str(rollback), "--allow-files", "/", "--", str(growth)])
         print("  [PASS] failed instantiation, escape through imports and retained growth")
+        wasi_api = build_test(tmp, "wasi", goosew, bootstrap)
+        wasi_root = tmp / "wasi-root"
+        wasi_root.mkdir()
+        harness = wasi_root / "preview1.wasm"
+        shutil.copyfile(ROOT / "tests/fixtures/wasi/preview1.wasm", harness)
+        run([str(wasi_api), "--allow-files", str(wasi_root), "--", str(harness), str(wasi_root)])
+        print("  [PASS] WASI Preview 1 imports, memory attachment, streams, clocks, randomness and polling")
         test_validation_access(tmp, goosew)
         print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)

@@ -144,6 +144,14 @@ Use `store_create_host_func` for abstract signatures or bind a validated type wi
 
 The Rust workspace excludes standalone manifests for AOT, its runtime and host, WASI, components, bindgen, Goose hosting and the C API. Their native, integration and platform suites need independent comparisons. The release evidence under `docs/verification` belongs to the Rust implementation.
 
+## WASI Preview 1
+
+The [WASI harness](../src/test_wasi.goose) uses the [two-page module](../tests/fixtures/wasi/preview1.wasm) emitted by `build_harness_wasm` in Rust v0.15.0's `tools/wtime-wasi/tests/wasi_preview1.rs`. All 36 imports are exercised at link time. The Goose test invokes the re-exported functions for argument and UTF-8 environment layout, stream limits and EOF, scatter/gather I/O, host and deterministic clocks, seeded and OS randomness, polling, missing memory, cancellation and exit. The CLI tests include exit 0 and 42 followed by an unreachable instruction, plus an actual trap. The test checks preopen names and one level of directory creation and removal.
+
+After instantiation, `wwasi::wasi_attach_instance` binds the exported `memory` in the Store. An embedder can supply `wasi_add_env`, `wasi_stdin_bytes`, `wasi_deterministic_clock` and `wasi_deterministic_random`. The current Store holds one WASI context. Inherited stdin polling returns an event with `ENOSYS`. Captured input reports its remaining length or hangup. The system clock wait uses millisecond sleep slices.
+
+Import availability alone does not establish WASI parity. The bootstrap exposes path-based operations. Directory mutations are restricted to direct children of an explicit preopen. Nested paths, file handles, descriptor rights, file metadata and link semantics remain incomplete. Unsupported operations such as `path_open` and `fd_pread` return `ENOSYS`. The Rust filesystem and native worker tests remain separate requirements.
+
 ## Guest heap and explicit collection
 
 Call `wrt::store_collect` to trace the Store. Live guest objects keep their slot and generation while the collector compacts their payloads. Reachable descriptor links, exception payloads, active frames, host callback arguments, saved continuations, element segments, tables and globals participate. A failed mark leaves the heap intact. The collector reuses retired slots with a new generation.

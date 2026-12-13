@@ -89,6 +89,7 @@ fn main() {
     }
     let t1 = clock_ns();
 
+    let _ = wwasi::wasi_attach_instance(store, inst_id);
     let ext, found = wrt::store_instance_export(store, inst_id, "_start");
     if found && ext.kind == wtype::ExternalKind.Func {
         var no_args: wtype::Value[>..] = [];

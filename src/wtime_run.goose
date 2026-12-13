@@ -125,6 +125,7 @@ fn main() {
         if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
         let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid => wwasi::wasi_dispatch(store, hk, hid) };
         if !wtype::err_is_ok(ei) { write_stderr("wtime-run: instantiate failed\n"); exit(1); }
+        let _ = wwasi::wasi_attach_instance(store, inst_id);
         let ext, found = wrt::store_instance_export(store, inst_id, "_start");
         if found && ext.kind == wtype::ExternalKind.Func {
             var no_args: wtype::Value[>..] = [];

@@ -83,6 +83,7 @@ fn main() {
         write_stderr(msg);
         exit(wtype::cli_exit_code(ei.kind));
     }
+    let _ = wwasi::wasi_attach_instance(store, inst_id);
     let ext, found = wrt::store_instance_export(store, inst_id, "_start");
     if !found || ext.kind != wtype::ExternalKind.Func {
         write_stderr("wtime-wasi: module does not export _start\n");
