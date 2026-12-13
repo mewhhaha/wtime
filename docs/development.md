@@ -194,9 +194,13 @@ The direct interpreter and AOT hosts share the [exact decimal formatter](../src/
 
 Run `python3 -B scripts/check_aot_numbers.py --oracle /path/to/rust/wtime-aot`. Both compilers receive the same Wasm. Their native executables read signed decimal bit patterns at runtime and print the reinterpreted floats. The comparison covers 4,132 values per width, decimal input, EOF and malformed integer input.
 
-### Scalar C embedding check
+### C linking and embedding
+
+The Linux ELF shared library writer emits section headers for the link editor as well as program headers for the dynamic loader. The section table adds 712 bytes to a library with read-only data and leaves the load segments unchanged. The end-to-end suite uses `cc` to link a C99 program to a generated x64 library and checks arithmetic, persistent globals, memory and data initialization in a fresh process. Its ten-argument call exercises all six System V integer argument registers and four stack arguments during lazy initialization and on a second invocation. Floating-point parameters use a separate calling convention and are outside this check. Cached x64 and AArch64 shared libraries use a new cache revision. Only x64 has execution coverage here.
 
 The Linux x64 build uses `--init-export _start` for the Goose C API library. This validates the named function as the module initializer and runs it once before the first guest call. The compiler reserves the declared virtual memory range up to 16 GiB for explicitly bounded memory64 modules. The library uses guard pages to commit only the current memory. Its test loads the shared library, passes in an addition module, validates, compiles, instantiates and calls it with positive and negative inputs. This exercises the scalar interface in [wtime_c_api.goose](../src/wtime_c_api.goose). Consumers of [wtime.h](../include/wtime.h) still need the opaque object API, lifecycle, snapshots, WASI and component support from Rust.
+
+Run `python3 -B scripts/check_c_api.py "$RUST" --library build/libwtime_c_api.so` on Linux x64 to compare the public API with Rust `2fe6f48`. The script checks header equality, counts dynamic symbols and runs the original C99 integration test twice with the library selected by directory. The separate HTTP test calls the Rust library directly and is filtered. Rust exports all 77 public functions and runs the original client. The Goose comparison currently exits with failure at link time. Of the 71 names the client uses, 70 are missing. The only overlap, `wtime_instance_new`, has an incompatible scalar signature. Do not call it with the arguments from the public header.
 
 ## Component binary format
 

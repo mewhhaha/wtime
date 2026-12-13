@@ -1169,8 +1169,9 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
         x64_test_rr(a, true, RAX, RAX);
         x64_jcc(a, CC_NE, init_ready_lbl);
 
-        // Save SysV argument registers while initializing
+        // Save all SysV integer argument registers while initializing.
         x64_push(a, RDI); x64_push(a, RSI); x64_push(a, RDX); x64_push(a, RCX);
+        x64_push(a, R8); x64_push(a, R9);
         let te = x64_init_tables(a, m, traps.table_bounds);
         if !wtype::err_is_ok(te) { return te; }
         x64_init_memory(a, m, guards, trap_lbl);
@@ -1212,6 +1213,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
             x64_call(a, func_lbls[m.start_func]);
             x64_mov_mr(a, true, R15, 40, R13);
         }
+        x64_pop(a, R9); x64_pop(a, R8);
         x64_pop(a, RCX); x64_pop(a, RDX); x64_pop(a, RSI); x64_pop(a, RDI);
         x64_ret(a);
 
@@ -1222,7 +1224,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
 
         // Emit wtime-aot cdylib ABI 8 exports:
         //   wtime_aot_abi_version() -> 8
-        //   plus C-ABI wrapper for each exported function (SysV ABI: args in RDI, RSI, RDX, RCX -> RAX)!
+        //   plus a scalar integer wrapper for each exported function
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
 
@@ -1241,11 +1243,20 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
                 // Save callee-saved regs R12..R15
                 x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
                 x64_call(a, init_lbl);
-                // Push up to 4 SysV args onto Wasm stack
+                // Stack arguments start above the four saved registers
+                // and the caller's return address. Keep that base stable
+                // while pushing Wasm arguments in declaration order.
+                if ft.len1 > 6 { x64_mov_rr(a,true,R11,RSP); }
                 if ft.len1 >= 1 { x64_push(a, RDI); }
                 if ft.len1 >= 2 { x64_push(a, RSI); }
                 if ft.len1 >= 3 { x64_push(a, RDX); }
                 if ft.len1 >= 4 { x64_push(a, RCX); }
+                if ft.len1 >= 5 { x64_push(a, R8); }
+                if ft.len1 >= 6 { x64_push(a, R9); }
+                for i in 6..ft.len1 {
+                    x64_mov_rm(a,true,RAX,R11,(40 + (i-6)*8) as i32);
+                    x64_push(a,RAX);
+                }
                 x64_call(a, func_lbls[ex.index]);
                 x64_mov_mr(a, true, R15, 40, R13);
                 if ft.len2 >= 1 { x64_pop(a, RAX); }

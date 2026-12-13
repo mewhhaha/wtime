@@ -129,6 +129,29 @@ fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64) 
     return actual_code_off, actual_ro_off, actual_bss_off;
 }
 
+// The dynamic loader uses PT_DYNAMIC, but link editors look up exports
+// through the section table. Keep the table outside all load segments.
+root struct ElfSections {
+    names: u8[>..] = [],
+    headers: u8[>..] = [],
+}
+
+fn elf_section(t: ElfSections&, name: const u8[:], kind: u32, flags: u64,
+               off: u64, size: u64, align: u64, link: u32, info: u32, entry: u64) {
+    binary::write_u32le(t.headers,t.names.len as u32);
+    t.names.append(name);
+    t.names.push(0);
+    binary::write_u32le(t.headers,kind);
+    binary::write_u64le(t.headers,flags);
+    binary::write_u64le(t.headers,if (flags & 2) != 0 { off } else { 0 });
+    binary::write_u64le(t.headers,off);
+    binary::write_u64le(t.headers,size);
+    binary::write_u32le(t.headers,link);
+    binary::write_u32le(t.headers,info);
+    binary::write_u64le(t.headers,align);
+    binary::write_u64le(t.headers,entry);
+}
+
 fn emit_cdylib_elf64(
     machine: u16,
     code: const u8[:],
@@ -198,6 +221,25 @@ fn emit_cdylib_elf64(
     binary::write_u64le(dynamic, 0); binary::write_u64le(dynamic, 0);   // DT_NULL
     let meta_end: u64 = dynamic_off + (dynamic.len as u64);
 
+    // Exported symbols refer to .text (1). Both .dynsym and .dynamic
+    // link to .dynstr (3), and .hash indexes .dynsym (2).
+    var sections = ElfSections {};
+    elf_section(sections,"",0,0,0,0,0,0,0,0);
+    elf_section(sections,".text",1,6,actual_code_off,code_len,16,0,0,0);
+    elf_section(sections,".dynsym",11,2,dynsym_off,dynsym.len as u64,8,3,1,24);
+    elf_section(sections,".dynstr",3,2,dynstr_off,dynstr.len as u64,1,0,0,0);
+    elf_section(sections,".hash",5,2,hash_off,hash_sec.len as u64,4,2,0,4);
+    elf_section(sections,".dynamic",6,3,dynamic_off,dynamic.len as u64,8,3,0,16);
+    if ro_len > 0 { elf_section(sections,".rodata",1,2,actual_ro_off,ro_len,16,0,0,0); }
+    elf_section(sections,".data",1,3,actual_bss_off,0x1000,16,0,0,0);
+    let names_off = actual_bss_off + 0x1000;
+    elf_section(sections,".bss",8,3,names_off,0x3000,16,0,0,0);
+    let strtab = ".shstrtab";
+    let names_len = (sections.names.len + strtab.len + 1) as u64;
+    elf_section(sections,strtab,3,0,names_off,names_len,1,0,0,0);
+    let shoff = align_up(names_off + names_len,8);
+    let shnum = (sections.headers.len / 64) as u16;
+
     // ELF64 header
     out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
     out.push(2); out.push(1); out.push(1); out.push(0);
@@ -207,14 +249,14 @@ fn emit_cdylib_elf64(
     binary::write_u32le(out, 1);
     binary::write_u64le(out, 0);  // e_entry
     binary::write_u64le(out, 64); // e_phoff
-    binary::write_u64le(out, 0);  // e_shoff
+    binary::write_u64le(out, shoff);
     binary::write_u32le(out, 0);
     binary::write_u16le(out, 64);
     binary::write_u16le(out, 56);
     binary::write_u16le(out, phnum);
-    binary::write_u16le(out, 0);
-    binary::write_u16le(out, 0);
-    binary::write_u16le(out, 0);
+    binary::write_u16le(out, 64);
+    binary::write_u16le(out, shnum);
+    binary::write_u16le(out, shnum-1);
 
     // PHDR 0: metadata + .dynamic (PF_R | PF_W so ld.so can relocate DT_* pointers in place)
     binary::write_u32le(out, 1); binary::write_u32le(out, 6);
@@ -265,4 +307,7 @@ fn emit_cdylib_elf64(
     }
     push_zeros(out, (actual_bss_off as i64) - out.len);
     push_zeros(out, 0x1000);
+    out.append(sections.names);
+    push_zeros(out,(shoff as i64)-out.len);
+    out.append(sections.headers);
 }

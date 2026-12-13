@@ -742,6 +742,17 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     i32.const 131068 i32.load)
   (data (i32.const 0) "Hi")
   (global $acc (mut i32) (i32.const 10))
+  (func (export "wide") (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64)
+    local.get 0
+    local.get 1 i64.const 2 i64.mul i64.add
+    local.get 2 i64.const 3 i64.mul i64.add
+    local.get 3 i64.const 4 i64.mul i64.add
+    local.get 4 i64.const 5 i64.mul i64.add
+    local.get 5 i64.const 6 i64.mul i64.add
+    local.get 6 i64.const 7 i64.mul i64.add
+    local.get 7 i64.const 8 i64.mul i64.add
+    local.get 8 i64.const 9 i64.mul i64.add
+    local.get 9 i64.const 10 i64.mul i64.add)
   (func (export "add") (param i32 i32) (result i32)
     local.get 0 local.get 1 i32.add)
   (func (export "bump") (param i32) (result i32)
@@ -770,6 +781,30 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     assert lib.bump(27) == 42
     lib.read_hi.restype = ctypes.c_int32
     assert lib.read_hi() == (ord("H") | (ord("i") << 8))
+
+    # dlopen only needs program headers. A normal C link also needs the
+    # section table, including the relation between .dynsym and .dynstr.
+    consumer = tmp / "linked.c"
+    consumer.write_text("""#include <stdint.h>
+extern uint32_t wtime_aot_abi_version(void);
+extern int32_t add(int32_t, int32_t);
+extern int32_t bump(int32_t);
+extern int32_t read_hi(void);
+extern int64_t wide(int64_t, int64_t, int64_t, int64_t, int64_t,
+                    int64_t, int64_t, int64_t, int64_t, int64_t);
+int main(void) {
+    /* Check all six integer registers and four stack arguments during
+       lazy initialization and after the library is ready. */
+    return wide(1,2,3,4,5,6,7,8,9,10) != 385 ||
+           wide(10,9,8,7,6,5,4,3,2,1) != 220 ||
+           wtime_aot_abi_version() != 8 || add(20, 22) != 42 ||
+           bump(5) != 15 || bump(27) != 42 || read_hi() != 0x6948;
+}
+""", encoding="utf-8")
+    linked = tmp / "linked"
+    run(["cc", "-std=c99", str(consumer), "-L", str(tmp), "-ladd_aot",
+         "-Wl,-rpath,$ORIGIN", "-o", str(linked)])
+    run([str(linked)])
 
     guarded = tmp / "guarded library.so"
     run([aot, str(add_wasm), "--cdylib", "--guard-pages", "-o", str(guarded)])
