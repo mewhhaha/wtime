@@ -957,13 +957,13 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
     return RunOutcome { kind: OutcomeKind.Error, err: err, .. }, true;
 }
 
-fn fast_try_invoke(
+fn fast_try_invoke<H>(
     eng: Engine&,
     s: Store&,
     fi0: FuncInst,
     args: const wtype::Value[:],
 ) -> RunOutcome, bool {
-    if s.budget_active || s.fuel_active || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
+    if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
         || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
         || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
         || s.limits.max_total_locals < eng.config.limits.max_total_locals { return RunOutcome {}, false; }
@@ -1007,7 +1007,7 @@ fn fast_try_invoke(
         s.fast_regs[i] = 0;
     }
 
-    return fast_execute(eng,s,inst_id,g_bi,entry_ip,mem0_bytes,mem0_is64);
+    return fast_execute(eng,s,inst_id,g_bi,entry_ip,mem0_bytes,mem0_is64,H);
 }
 
 // A function that crosses the host boundary cannot run as a whole in the
@@ -1048,9 +1048,9 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i6
     return entry;
 }
 
-fn fast_try_loop(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
+fn fast_try_loop<H>(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
     let end = eng.ctrl_end[start];
-    if s.budget_active || s.fuel_active || s.quantum != 0 || eng.config.limits.max_call_depth <= 0 ||
+    if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || eng.config.limits.max_call_depth <= 0 ||
         frame.locals_count > 256 || end-start > 256 || end-start > s.limits.max_stack_height-s.stack.len {
         return false,wtype::err_ok();
     }
@@ -1078,23 +1078,48 @@ fn fast_try_loop(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool,
     if entry < 0 { return false,wtype::err_ok(); }
     if s.fast_regs.len < 512 { s.fast_regs.resize(512,0); }
     for i in frame.locals_count { s.fast_regs[i] = s.locals[frame.locals_base+i].lo; }
-    let out, _ = fast_execute(eng,s,frame.inst_id,-1,entry,size,wide);
+    let out, _ = fast_execute(eng,s,frame.inst_id,-1,entry,size,wide,H);
     // Once entered, a trap is final. In particular, never replay stores.
     if out.kind != OutcomeKind.Returned { return true,out.err; }
     for i in frame.locals_count { s.locals[frame.locals_base+i].lo = s.fast_regs[i]; }
     return true,wtype::err_ok();
 }
 
-fn fast_execute(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, entry_ip: i64,
+// Save only dispatch state at an interrupt boundary. Registers, caller
+// frames and guest writes remain in the Store. Keep the dispatch loop
+// independent of the host callback to share it across embeddings.
+struct FastCursor {
+    ip: i64,
+    fp: i64 = 0,
+    csp: i64 = 0,
+}
+
+fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, entry_ip: i64,
+    mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool {
+    var cursor = FastCursor { ip: entry_ip, .. };
+    loop {
+        let out,handled = fast_slice(eng,s,inst_id,g_bi,cursor,mem0_bytes,mem0_is64);
+        if out.kind != OutcomeKind.Paused { return out,handled; }
+        let signal = H(HOST_INTERRUPT,0 as u32);
+        if signal.kind != OutcomeKind.Returned { return signal,true; }
+    }
+}
+
+fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCursor&,
     mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool {
     let max_depth = s.limits.max_call_depth - 1;
-    var ip: i64 = entry_ip;
-    var fp: i64 = 0;
-    var csp: i64 = 0;
+    var ip = cursor.ip;
+    var fp = cursor.fp;
+    var csp = cursor.csp;
     var ret_val: u64 = 0;
-
+    var remaining = if s.poll_interrupt && s.quantum > 0 { s.quantum } else { -1 };
 
     while true {
+        if remaining == 0 {
+            cursor = FastCursor { ip: ip, fp: fp, csp: csp };
+            return RunOutcome { kind: OutcomeKind.Paused, .. }, true;
+        }
+        remaining -= 1;
         let w = eng.fast_code[ip];
         ip += 1;
         let op = (w & 0xFF) as! u8;

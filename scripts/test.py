@@ -61,6 +61,7 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
 
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
     check_http.check_prelink(elf)
+    check_http.check_prelink(elf, "missing-p3")
     check_http.check_options(elf)
     check_http.check_upload_limits(elf)
     check_http.check_metrics(elf)
@@ -1131,6 +1132,8 @@ def main() -> int:
             test_preview2_http(tmp, goosew, bootstrap)
             import check_wasip3
             check_wasip3.check_http(build_linux_test(tmp, "preview3_http", goosew, bootstrap))
+            http3 = run([sys.executable, "-B", "scripts/check_http3.py", "--runner", str(build_dir / "wtime-run")])
+            print("  [P3] " + http3.stdout.strip())
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
                           "--encoder", str(build_dir / "wtime-conformance")])
             print("  [WASI] " + limits.stdout.strip())
@@ -1141,6 +1144,10 @@ def main() -> int:
         run([str(random_host), "--allow-files", str(fixtures), "--",
              str(fixtures / "random-store.wasm"), str(fixtures / "random-terminal.wasm")])
         print("  [PASS] Preview 2 per-Store random streams, seed pairs, byte cap and terminal overrides")
+        handler = build_test(tmp, "p3_handler", goosew, bootstrap)
+        run([str(handler), "--allow-files", str(fixtures), "--", str(fixtures / "p3-handler.wasm"),
+             str(fixtures / "p3-patch.wasm"), str(fixtures / "p3-auto.wasm")])
+        print("  [PASS] Preview 3 direct HTTP 0.3.0 and 0.3.1 handlers, echo and trailers")
         p3 = build_test(tmp, "preview3", goosew, bootstrap)
         guests = ("cli", "random", "entropy", "task", "clocks", "timers", "start")
         output = run([str(p3), "--allow-files", str(fixtures), "--",

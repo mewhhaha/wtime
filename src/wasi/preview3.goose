@@ -64,6 +64,7 @@ fn add_preview3(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
 
 fn preview3_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    if event.returned { return p3_claim(ctx,s,inst,args[0]); }
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
         let p = event.destructor.payload;
         if p.kind == ctx.http.ids[HR_REQUEST] || p.kind == ctx.http.ids[HR_RESPONSE] {

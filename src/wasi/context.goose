@@ -285,6 +285,7 @@ root struct Preview2 {
     cli: CliStreams = CliStreams {},
     epoch_deadline: i64 = -1,
     epoch_expired: bool = false,
+    interrupt_fd: i64 = -1,
     next_error: u64 = 0,
     failures: dictionary<u64, StreamFailure> = dictionary<u64, StreamFailure> {},
     transport: HttpTransport = HttpTransport {},

@@ -848,7 +848,7 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         }
         // Decide once for the whole call graph before changing guest state.
         // A trap from register execution is final and must never be replayed.
-        let outcome, handled = fast_try_invoke(eng, s, fi0, args);
+        let outcome, handled = fast_try_invoke(eng, s, fi0, args, H);
         if handled { return outcome; }
     }
     for a in args { s.stack.push(a); }
@@ -883,7 +883,18 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
     var remaining = s.quantum;
     while s.frames.len > start_frames {
         if s.quantum > 0 {
-            if remaining == 0 { return RunOutcome { kind: OutcomeKind.Paused, .. }; }
+            if remaining == 0 {
+                if !s.poll_interrupt { return RunOutcome { kind: OutcomeKind.Paused, .. }; }
+                let signal = H(HOST_INTERRUPT, 0 as u32);
+                if signal.kind != OutcomeKind.Returned {
+                    s.frames.resize(start_frames, CallFrame {});
+                    s.locals.resize(start_locals, wtype::Value {});
+                    s.labels.resize(start_labels, LabelFrame {});
+                    s.stack.resize(start_stack, wtype::Value {});
+                    return signal;
+                }
+                remaining = s.quantum;
+            }
             remaining -= 1;
         }
         if s.wasi_exited || s.cancelled {
@@ -971,7 +982,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // losing the enclosing interpreter's locals or control stack.
             var lowered = false;
             if op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
-                let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],ip);
+                let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],ip,H);
                 lowered = handled;
                 step_err = err;
             }
@@ -2211,7 +2222,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         }
                         if !equal { s.stack.push(wtype::val_u32(1)); }
                         else if timeout == 0 { s.stack.push(wtype::val_u32(2)); }
-                        else if s.quantum > 0 {
+                        else if s.quantum > 0 && !s.poll_interrupt {
                             var deadline: i64 = -1;
                             let now = clock_ns();
                             if timeout > 0 && timeout <= 0x7fffffffffffffff - now { deadline = now + timeout; }

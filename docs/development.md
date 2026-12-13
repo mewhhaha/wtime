@@ -388,7 +388,7 @@ Use `--access-log` to print one line per request on stderr. The listener reports
 
 Run `python3 -B scripts/check_http_errors.py /path/to/rust-checkout` to compare response failures against Rust `2fe6f48`. The [test](../scripts/check_http_errors.py) instruments a temporary copy of the Rust integration client to print the payload before its helper discards it. It compares all seven codes and payloads, covering the 8,192-byte limit on fixed and chunked responses, the 512-byte header and trailer limits, an unsupported transfer coding, invalid UTF-8 and premature EOF. The original implementation matched one case. All seven now match. Separate embedding tests feed a chunk that crosses the request quota and check that read and skip errors retain the limit after dropping the input stream, consuming the trailer future and changing the host configuration. These last checks use the Goose host alone.
 
-Remaining HTTP work includes nonblocking flush progress, TLS, HTTP/2, other error payloads, exact debug strings for underlying I/O failures and Preview 3 serving. These checks cover part of the 52 functions.
+Remaining HTTP work includes nonblocking flush progress, TLS, HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
 
 ## WASI Preview 3 and asynchronous component calls
 
@@ -401,7 +401,7 @@ python3 -B scripts/check_wasip3.py --runner build/wtime-run \
   --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
 
-All sixteen CLI results matched the Rust status, stdout and stderr. Three execute commands. Thirteen are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose), [filesystem](../src/test_preview3_files.goose), [network](../src/test_preview3_network.goose) and [HTTP](../src/test_preview3_http.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
+All 21 CLI results matched the Rust status, stdout and stderr. Three execute commands. Eighteen are libraries whose expected diagnostic is a missing run export after successful linking. The [CLI](../src/test_preview3.goose), [filesystem](../src/test_preview3_files.goose), [network](../src/test_preview3_network.goose) and [HTTP](../src/test_preview3_http.goose) embedding checks in `scripts/test.py` exercise the actual exports. The [capture check](../scripts/check_component.py) matches the binaries under `tests/fixtures/wasi/p3-*.wasm` to the inputs from the Rust host test suite.
 
 | Fixture | Rust source | Checks |
 | --- | --- | --- |
@@ -419,6 +419,8 @@ All sixteen CLI results matched the Rust status, stdout and stderr. Three execut
 | `p3-http` | `wasi_p3.rs` | A denied request returns code 15. The guest posts `req-body-03` and reads the delayed 201 response |
 | `p3-http-api` | `wasi_p3.rs` | Re-exported HTTP functions, immutable options, header limits, body and trailer ownership, cancellation, connection reuse and timeouts |
 | `p3-http-allow` | `wasi_p3.rs` | A port-specific grant allows localhost lookup and a GET on that port. A request to an adjacent port returns code 15 |
+| `p3-handler`, `p3-patch`, `p3-auto` | `v070_production_server.rs` | Direct 0.3.0 and 0.3.1 calls, echo with and without request trailers, response fields and resource ownership |
+| `p3-live`, `p3-epoch` | `v070_production_server.rs` | Streaming HTTP/1.1 handler, live headers, chunks, trailers, keep-alive and interruption |
 | `p3-task` | `component_async_03.rs` | A missing task return on a void call and a duplicate return both fail. Each error unwinds its task frame |
 
 [Polling](../src/component/tasks.goose) keeps each invocation's interpreter frames in its Store and resumes after the timer import. Top-level asynchronous lifts and re-exported async host functions can use this scheduler. Direct calls wait inline. The CLI embedding test supplies buffered stdin. Inherited Preview 3 stdin still needs a direct guest test.
@@ -435,9 +437,9 @@ The [async guest checks](../src/test_component_async.goose) use six additional d
 | `rollback` | Missing host results trap. An invalid Unicode argument restores the preceding owned resource. Dropping the saved handle calls the destructor once. |
 | `wait` | A blocked read commits 9876 before the guest resumes with event code 4. Waiting on an empty set traps. An empty poll zeroes both words and rejects an unaligned pointer. |
 
-The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O, Preview 3 HTTP serving and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
+The host can return a pending result from a cooperative lowered call. The adapter retains the lifted arguments and transfers until completion. The scheduler supports timers and explicit polling. The current [waitable sets](../src/component/waitables.goose) deliver read events. Outstanding work includes writer events, cancellation, arbitrary payloads, callbacks that wait for an external event, per-child task state, general asynchronous I/O and native component artifacts. Preview 3 file streams use the Linux descriptor operations from Preview 2. Reads and writes progress on demand. A blocking system call can still delay other tasks. Unexercised file methods and exact error payloads remain unverified.
 
-The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 13 are in the Preview 3 fixture set. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 16 of 28 distinct binaries. The remaining candidates include HTTP clients, servers, TLS and HTTP/2. The scanner can also find names in embedded data. Neither count measures assertions passed.
+The host capture compares fixture bytes separately from execution. The 21 Rust test names starting with `wasi_p3_` use 18 distinct binaries, of which 17 are in the Preview 3 fixture set, including the missing-import check shared with Preview 2. Looking for embedded `wasi:…@0.3.` names as well includes CLI subprocesses and tests with other names. That broader check matches 22 of 28 distinct binaries. The remaining candidates include CLI subprocesses, TLS and HTTP/2. The scanner can also find names in embedded data. Neither count measures assertions passed.
 
 [Preview 3 sockets](../src/wasi/p3_sockets.goose) share address handling, resource accounting and Linux x64 I/O with Preview 2. The default policy denies network operations. The tests grant loopback only. They use the original client component plus a second binary re-exporting the socket API from four Rust tests. The Goose harness combines their cases. It uses two in-process client sockets alongside the three slots in the Rust listener quota test. After dropping the unread stream and listener, all three slots can be allocated again.
 
@@ -450,6 +452,19 @@ The [HTTP client](../src/wasi/p3_http.goose) shares HTTP/1.x framing, pooling an
 The [loopback checks](../scripts/check_wasip3.py) in `scripts/test.py` exercise the three fixtures above. They cover cases from the five plain HTTP and hostname-grant tests in Rust's `wasi_p3.rs`. The client waits for a pending trailer error before connecting and reports it to both callers. Cancelling a parked send through the Store after the request reaches the wire closes the socket and resolves the producer with connection-terminated. Four requests reuse two connections despite an unannounced close. Tests also pass stdin as a request body, read a chunk containing a literal zero-chunk delimiter after a 100 response, check the trailer, and distinguish four 80 ms gaps under a 260 ms timeout from a 450 ms stall under a 100 ms timeout.
 
 Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. Blocking input producers can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. HTTPS, external DNS, HTTP/2, general future payloads and exact error details remain open.
+
+### Preview 3 HTTP serving on Linux x64
+
+The [listener](../src/wasi/http_server.goose) selects the Preview 3 linker for a compatible `wasi:http/handler@0.3.x` export. The [handler](../src/wasi/p3_http.goose) takes ownership of the response at `task.return`. A guest can keep running to write body chunks and trailers, then await the completion future. The transport omits the final chunk if an epoch deadline interrupts a committed response. An embedding can call [run_http_handler](../src/wasi/http_dispatch.goose) directly with request fields and trailers. The [direct checks](../src/test_p3_handler.goose) run five calls and verify channel cleanup and any retained guest handles.
+
+```sh
+python3 -B scripts/check_http3.py --runner build/wtime-run \
+  --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
+```
+
+The [server comparison](../scripts/check_http3.py) checks response bytes and access logs for 29 HTTP/1.1 requests including 24 concurrent clients, a chunked upload and a HEAD between two GETs. It requires the first chunk before the guest finishes sleeping. Durations and the worker selected among four listeners can vary. Three further cases check a 60 ms Preview 3 deadline, a concurrent Preview 2 request with a 2 s deadline, and shutdown of a non-yielding Preview 2 guest without fuel or epoch limits. The CLI test uses separate processes. The Rust embedding test shares one Engine between servers, which remains unverified in Goose.
+
+At the drain deadline the listener half-closes the control channel. The interpreter checks for this event every 4,096 interpreter steps (including inside register loops) in request workers. It can unwind a CPU loop and send an HTTP 500 before the listener reaps the worker. After 100 ms the listener forcibly cancels any remaining handler, including one blocked in a host call. This extra interval can extend shutdown. General cooperative cancellation of host waits remains open.
 
 ## Binding generator
 

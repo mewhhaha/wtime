@@ -265,7 +265,42 @@ fn resource_limits() {
     check(foreign.kind == wtype::ErrorKind.Host && old.funcs.len == 0, "foreign module host context");
 }
 
+fn interrupted_recursion() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    // f(n) = n + f(n-1), f(0) = 0. Checkpoint in both descent and
+    // return paths, then interrupt a call with multiple live frames.
+    let bytes: u8[51] = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,
+                         10,22,1,20,0,32,0,4,127,32,0,32,0,65,1,107,16,0,106,5,65,0,11,11];
+    let mid = compile(eng,bytes);
+    let inst = instantiate(eng,s,mid);
+    let f,found = wrt::store_instance_export(s,inst,"f");
+    check(found,"recursive export");
+    s.poll_interrupt = true;
+    s.quantum = 7;
+    for pass in 3 {
+        var polls: i64 = 0;
+        let out = wrt::invoke_func_with_host(eng,s,f.addr,[wtype::val_i32(32)]) { kind,id =>
+            check(kind == wrt::HOST_INTERRUPT,"expected interrupt poll");
+            polls += 1;
+            if pass == 1 && polls == 4 { wtype::err_new(wtype::ErrorKind.Host,"stop") } else { wtype::err_ok() }
+        };
+        check(eng.fast_fns[eng.modules[mid].bodies_start].entry >= 0,"register execution");
+        check(s.frames.len == 0 && s.stack.len == 0 && s.locals.len == 0,"interrupted stacks");
+        if pass == 1 {
+            check(polls == 4 && out.kind == wrt::OutcomeKind.Error && out.err.msg == "stop","interrupt");
+        } else {
+            check(polls > 4 && out.kind == wrt::OutcomeKind.Returned &&
+                s.last_results[out.results_start] == wtype::val_i32(528),"resumed recursion");
+        }
+    }
+}
+
 fn main() {
+    interrupted_recursion();
     exact_imports();
     concrete_references();
     null_families();

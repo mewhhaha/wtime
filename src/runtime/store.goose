@@ -243,6 +243,7 @@ let HOST_SPECTEST: u32 = 1;
 let HOST_WASI: u32 = 2;
 let HOST_GOOSE: u32 = 3;
 let HOST_COMPONENT: u32 = 4;
+let HOST_INTERRUPT: u32 = 5;
 
 struct InstantiationCheckpoint {
     exposed: bool = false,
@@ -553,6 +554,9 @@ root struct Store {
     // Memory addresses stay stable when a shared export crosses scopes.
     scope: i64 = 0,
     quantum: i64 = 0,
+    // At a quantum boundary ask the embedding whether to interrupt,
+    // instead of handing the stacks to the cooperative scheduler.
+    poll_interrupt: bool = false,
     pause_after_host: bool = false,
     waiters: AtomicWaiter[>..] = [],
     parked_values: wtype::Value[>..] = [],

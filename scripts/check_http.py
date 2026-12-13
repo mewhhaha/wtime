@@ -15,14 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 GUESTS = ROOT / "tests/fixtures/wasi"
 
 
-def check_prelink(elf):
+def check_prelink(elf, mode="missing"):
     guest = GUESTS / "http-missing.wasm"
-    result = subprocess.run([elf, "--allow-files", GUESTS, "--", guest, "missing"],
+    result = subprocess.run([elf, "--allow-files", GUESTS, "--", guest, mode],
                             capture_output=True, timeout=5)
     assert (result.returncode, result.stdout, result.stderr) == (
         1, b"", b"wtime-run: HTTP server failed: Link: missing component import 'nonexistent:pkg/missing@0.1.0'\n"
     ), result
-    print("  [PASS] preview 2 server rejects missing imports before starting listeners")
+    print(f"  [PASS] HTTP server rejects missing imports before starting listeners ({mode})")
 
 
 def check_serve_errors(runner):

@@ -75,6 +75,8 @@ struct Binding {
 struct ComponentHostCall {
     // A host-backed stream requests input, drains output or closes its peer.
     channel: i64 = -1,
+    returned: bool = false,
+    interrupt: bool = false,
     requested: i64 = 0,
     id: u32,
     destructor: PendingDtor = PendingDtor {},
@@ -190,6 +192,7 @@ root struct ComponentInstance {
     next_event: u64 = 1,
     waiting: WaitTarget = WaitTarget {},
     cooperative: bool = false,
+    observe_return: bool = false,
     wake_ns: i64 = -1,
     parked: bool = false,
     host_func: i64 = -1,

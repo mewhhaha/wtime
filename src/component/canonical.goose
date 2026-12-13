@@ -375,7 +375,17 @@ fn task_return(inst: ComponentInstance&, s: wrt::Store&, a: Adapter, base: i64) 
 recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, a: Adapter) -> ComponentError {
     let base = s.stack.len-a.inputs;
     let op = a.op;
-    if op == 9 { return task_return(inst, s, a, base); }
+    if op == 9 {
+        let e = task_return(inst, s, a, base);
+        // The guest may keep writing streams after publishing its result.
+        if e.kind == ComponentErrorKind.None && inst.observe_return && inst.tasks.len == 1 {
+            let event = ComponentHostCall { id: 0, returned: true, .. };
+            var ignored = ComponentVal {};
+            let values: ComponentVal[1] = [inst.tasks[0].value];
+            return H(event, values, &ignored);
+        }
+        return e;
+    }
     let handle: u32 = if a.inputs > 0 { s.stack[base].lo as! u32 } else { 0 };
     let ptr: u64 = if a.inputs > 1 { s.stack[base+1].lo & 0xffffffff } else { 0 };
     let count: i64 = if a.inputs > 2 { (s.stack[base+2].lo & 0xffffffff) as i64 } else { 0 };
@@ -454,6 +464,9 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
             discard_result(eng, s, inst, value, inst.limits.max_type_depth, H);
             inst.children.resize(mark, ComponentVal {});
         } else { close_endpoint(inst, index, read); }
+        if !read && inst.channels[index].host != 0 && inst.channels[index].host_reads && inst.channels[index].reader != 0 {
+            return pump_stream(inst, index, 0, H);
+        }
         return ComponentError {};
     }
     if action > 2 { return canon_error("no pending operation to cancel"); }
@@ -524,6 +537,9 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         inst.bytes.resize(bytes, 0);
         if e.kind != ComponentErrorKind.None { return e; }
         s.stack.push(wtype::val_u32(status));
+        if status == 0 && inst.channels[index].host != 0 && inst.channels[index].host_reads {
+            return pump_stream(inst, index, 1, H);
+        }
     }
     return ComponentError {};
 }
@@ -1037,6 +1053,13 @@ recursive fn lower_list<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
 // Canonical lower adapters live in the core Store. Re-entering a different
 // lifted component must leave the outer guest's frame and operand stack intact.
 recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, kind: u32, addr: u32) -> wtype::Error {
+    if kind == wrt::HOST_INTERRUPT {
+        let empty: ComponentVal[0] = [];
+        var ignored = ComponentVal {};
+        let e = H(ComponentHostCall { id: 0, interrupt: true, .. }, empty, &ignored);
+        if e.kind != ComponentErrorKind.None { return adapter_failure(inst,e); }
+        return wtype::err_ok();
+    }
     if kind != wrt::HOST_COMPONENT { return wtype::err_new(wtype::ErrorKind.Host, "unhandled host import"); }
     if !inst.may_leave { return adapter_failure(inst, canon_error("cannot leave component instance")); }
     var selected: i64 = -1;

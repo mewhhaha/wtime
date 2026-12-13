@@ -19,6 +19,8 @@ import component.binary;
 import component.semver;
 import wasi.context;
 import wasi.preview2;
+import wasi.preview3;
+import wasi.host_call;
 import wasi.filesystem;
 import wasi.native;
 import wasi.sockets;
@@ -38,7 +40,7 @@ fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, k
     else { out.append(resp.body); }
 }
 
-// Request processes inherit the prepared component and pristine Preview 2
+// Request processes inherit the prepared component and pristine WASI
 // resource identities. Only the child creates a Store or runs guest code.
 root struct HttpTemplate {
     engine: wrt::Engine&,
@@ -63,12 +65,18 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&,
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
     wrt::set_execution_limits(store,limits);
+    if ctx.interrupt_fd >= 0 {
+        store.quantum = 4096;
+        store.poll_interrupt = true;
+    }
     ctx.epoch_deadline = store.epoch_deadline;
     let linked = wcomp::instantiate_prepared(eng,store,plan,inst) { event, params, out =>
-        preview2_call(ctx,store,inst,event,params,out)
+        host_call(ctx,store,inst,event,params,out)
     };
     if linked.kind != wcomp::ComponentErrorKind.None { return wcomp::component_error(linked.kind,linked.message); }
-    let called = invoke_http_message(eng,store,inst,ctx,req,response);
+    let called = invoke_http_message(eng,store,inst,ctx,req,response) { event, params, out =>
+        host_call(ctx,store,inst,event,params,out)
+    };
     return wcomp::component_error(called.kind,called.message);
 }
 
@@ -250,7 +258,8 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
         peer.access.sent += tx.wire_out;
         peer.access.status = if tx.committed { tx.status } else { response.status };
         peer.access.rejected = status == 400 || status == 417;
-        if tx.committed && (tx.failed || code != 0) { peer.access.error.append("HTTP response transmission failed"); }
+        if tx.committed && ctx.epoch_expired { peer.access.error.append("CanonicalAbi: HTTP request epoch_timeout expired"); }
+        else if tx.committed && (tx.failed || code != 0) { peer.access.error.append("HTTP response transmission failed"); }
         else if failure.len > 0 { peer.access.error.append(failure); }
         else if status == 400 { peer.access.error.append("malformed HTTP request"); }
         else if status == 417 { peer.access.error.append("expectation failed"); }
@@ -290,6 +299,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
+    if options.shutdown_fd >= 0 || w.channel >= 0 { template.context.interrupt_fd = fd as i64; }
     http_dispatch_request(arena,peer,template,store,plan,config,env,0,options,"");
     let rc = http_send_until(peer.fd,http_bytes(arena,peer.output),clock_ns()+options.write_timeout_ns,peer.access.sent);
     close_file(peer.fd);
@@ -473,6 +483,7 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
     var addr: u8[28] = [0;28];
     var status: i32 = 0;
     let limit = if options.max_concurrent_connections < 1 { 1 } else { options.max_concurrent_connections };
+    var interrupted = false;
     loop {
         if w.failed { status = 1; break; }
         let capped = w.stop_at >= 0 || w.capped;
@@ -517,6 +528,18 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
                 if w.failed { status = 1; break; }
             } else { w.stop_at = drain_deadline(options); }
         }
+        // Interrupt non-yielding Wasm at the drain deadline. Allow a
+        // bounded interval to unwind and report its error. A handler stuck
+        // inside a host wait still requires cancellation by the listener.
+        if w.stop_at >= 0 && now >= w.stop_at && !interrupted {
+            interrupted = true;
+            for peer in peers {
+                // Half-close only the control direction. The result packet
+                // must still reach the listener after the child unwinds.
+                if peer.worker > 0 { let _ = native_socket(7,peer.channel,1,addr); }
+            }
+            w.stop_at = now+100000000;
+        }
         var i = peers.len;
         while i > 0 {
             i -= 1;
@@ -549,7 +572,8 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, observe: bool) -> i32 {
     var linker = wcomp::ComponentLinker {};
     var ctx = Preview2 {};
-    var err = add_preview2(linker,ctx);
+    let p3 = config.preview3 || http_handler_export(plan.component) == 3;
+    var err = if p3 { add_preview3(linker,ctx) } else { add_preview2(linker,ctx) };
     if err.kind == wcomp::ComponentErrorKind.None { err = wcomp::prelink_component(eng,linker,plan); }
     if err.kind != wcomp::ComponentErrorKind.None {
         var line: u8[>..] = [];
@@ -701,7 +725,6 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
     }
     if !bind { return run_http_server(existing,eng,plan,config,env,options,observe,Make,H); }
     let version = http_handler_export(component);
-    if version == 3 { write_stderr("wtime-run: Preview 3 HTTP handlers are unavailable\n"); return 1; }
     if version == 0 {
         format(msg,"wtime-run: `",path,"` does not export 'wasi:http/incoming-handler@0.2.0' (0.2.x) or 'wasi:http/handler@0.3.0' (0.3.x)\n");
         write_stderr(msg);
@@ -727,7 +750,7 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
         return 1;
     }
     let actual = (addr[2] as i64)*256+(addr[3] as i64);
-    format(msg,"wtime-run: serving \x60",path,"\x60 (wasi:http@0.2) [HTTP/1.1] on http://",
+    format(msg,"wtime-run: serving \x60",path,"\x60 (wasi:http@0.",version,") [HTTP/1.1] on http://",
         if host == "localhost" { "127.0.0.1" } else { host },":",actual,"\n");
     write_stderr(msg);
     let status = run_http_server(listener,eng,plan,config,env,options,observe,Make,H);

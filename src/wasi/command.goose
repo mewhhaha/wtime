@@ -13,6 +13,7 @@ import component.sections;
 import component.reader;
 import component.semver;
 import wasi.preview3;
+import wasi.host_call;
 import wasi.preview2;
 import wasi.context;
 import wasi.filesystem;
@@ -43,12 +44,6 @@ fn uses_preview3(c: const wcomp::Component&) -> bool {
     return imported && !p2;
 }
 
-fn command_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
-    args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
-    if ctx.preview3 { return preview3_call(ctx, s, inst, event, args, result); }
-    return preview2_call(ctx, s, inst, event, args, result);
-}
-
 fn run_preview2(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]) -> i32, bool, wcomp::ComponentError {
     var ctx = Preview2 { detect_terminals: true, .. };
     let code, linked, e = run_preview2_with_context(eng, s, raw, ctx);
@@ -73,7 +68,7 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
     ctx.epoch_deadline = s.epoch_deadline;
     ctx.epoch_expired = false;
     let linked = wcomp::instantiate_decoded(eng, s, l, c, inst, policy) { event, params, out =>
-        command_call(ctx, s, inst, event, params, out)
+        host_call(ctx, s, inst, event, params, out)
     };
     if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
     let argv: wcomp::ComponentVal[0] = [];
@@ -89,7 +84,7 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
         }
     }
     let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result) { event, params, out =>
-        command_call(ctx, s, inst, event, params, out)
+        host_call(ctx, s, inst, event, params, out)
     };
     close_sockets(ctx);
     if ctx.exited { return ctx.code, true, wcomp::ComponentError {}; }

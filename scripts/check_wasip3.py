@@ -25,6 +25,11 @@ CASES = {
     "http": NO_RUN,
     "http-api": NO_RUN,
     "http-allow": NO_RUN,
+    "handler": NO_RUN,
+    "patch": NO_RUN,
+    "live": NO_RUN,
+    "auto": NO_RUN,
+    "epoch": NO_RUN,
 }
 
 
