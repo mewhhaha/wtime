@@ -32,10 +32,12 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 ## Building with `goosew` and the previous `wtime-aot`
 
-Every binary is compiled in two stages by `scripts/build.py`:
+The build script bootstraps all nine entrypoints in two stages.
 
 1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit.
-2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable (`build/<name>.elf` + launcher `build/<name>`) or shared library (`build/libwtime_c_api.so` via `--cdylib`).
+2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
+
+The newly built Goose `wtime-aot` emits `build/libwtime_c_api.so` via `--cdylib`. On Linux x64 it also compiles `build/wtime-run.host.elf` with [standard stream polling](docs/development.md#component-execution). Use the `build/wtime-run` launcher to run this host. The direct bootstrap executable remains available without the extra stream imports.
 
 ```sh
 # Type-check all Goose targets

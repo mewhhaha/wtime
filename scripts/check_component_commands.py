@@ -2,6 +2,7 @@
 import argparse
 import collections
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,9 @@ import tempfile
 from check_component import REVISION, ROOT, capture, read_records
 
 FIXTURE = ROOT / "tests/fixtures/conformance/component-commands.json.gz"
+# The original Rust regression test launches its subprocess with stdin
+# open and empty. Its component is recorded under the subprocess name "main".
+STDIN_SHA = "4d2156f7455a0546bb8a07d7453e77bacb758caa9e6514d229b213db99a13c50"
 EXPECTED = {
     "cli_wtime_run_plug_compose_and_compile_end_to_end": 1,
     "main": 4,
@@ -52,13 +56,36 @@ def interpreter_trace(name, expected, actual):
             and guest == b"  0: run (func 4, instance 1)\n")
 
 
+def check_pipe(runner, path):
+    for state, expected in (("open", b"OK0\n"), ("closed", b"BAD\n"), ("filled", b"BAD\n")):
+        # communicate() would close an empty pipe, changing the assertion.
+        with subprocess.Popen([runner, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as guest:
+            try:
+                if state == "closed":
+                    guest.stdin.close()
+                if state == "filled":
+                    guest.stdin.write(b"hello")
+                    guest.stdin.flush()
+                guest.wait(timeout=5)
+                got = (guest.returncode, guest.stdout.read(), guest.stderr.read())
+            finally:
+                if guest.poll() is None:
+                    guest.kill()
+            if got != (0, expected, b""):
+                raise SystemExit(f"{runner} stdin {state}: {got!r}")
+
+
 def regenerate(tmp, records, oracle):
     # The Rust CLI subprocesses that read a composed command are recorded
     # as "main". Keep the suite and subprocess captures together.
     rows = read_records(records) if records else capture(tmp, host=True)
     commands = {}
+    pipe = None
     for test, _, data, _, result in rows:
         binary = bytes.fromhex(data)
+        if hashlib.sha256(binary).hexdigest() == STDIN_SHA and result.startswith("valid "):
+            pipe = data
         if len(binary) < 1000 and b"wasi:cli/run@0.2" in binary and result.startswith("valid "):
             if test != "main" or binary not in commands:
                 commands[binary] = test
@@ -74,7 +101,7 @@ def regenerate(tmp, records, oracle):
     for name, binary in variations(output):
         path.write_bytes(binary)
         extra.append([name, binary.hex(), execute(oracle, path)])
-    return {"revision": REVISION, "commands": output, "variations": extra}
+    return {"revision": REVISION, "commands": output, "variations": extra, "pipe": pipe}
 
 
 def main():
@@ -101,6 +128,15 @@ def main():
         if (len(extra) != 7 or len({row[1] for row in commands + extra}) != 18
                 or [(r[0], bytes.fromhex(r[1])) for r in extra] != list(variations(commands))):
             raise SystemExit("unexpected Preview 2 variation coverage")
+        pipe = tmp / "stdin.wasm"
+        raw = bytes.fromhex(data["pipe"])
+        if hashlib.sha256(raw).hexdigest() != STDIN_SHA:
+            raise SystemExit("unexpected stdin regression fixture")
+        pipe.write_bytes(raw)
+        if args.oracle:
+            check_pipe(args.oracle, pipe)
+        check_pipe(args.runner, pipe)
+        print("Matched 3/3 nonblocking Preview 2 stdin cases")
         if args.capture:
             FIXTURE.write_bytes(gzip.compress(json.dumps(data).encode(), mtime=0))
         matched = 0

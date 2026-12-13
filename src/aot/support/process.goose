@@ -17,6 +17,49 @@ extern fn sys_openat2(fd: i64, path: u8[4096]&, how: i64[3]&, size: i64) -> i64;
 extern fn sys_unlinkat(fd: i64, name: u8[256]&, flags: i64) -> i64;
 extern fn sys_renameat(fd: i64, name: u8[256]&, dest: i64, new_name: u8[256]&) -> i64;
 
+extern fn read_guest_stdin(dst: i64, size: i64) -> i64;
+extern fn sys_poll(fds: u64[3]&, count: i64, timeout: i64) -> i64;
+extern fn sys_tcgets(fd: i64, request: i64, termios: u8[64]&) -> i64;
+
+export fn gs_os_is_terminal(fd: i64) -> i32 {
+    if fd < 0 || fd > 2 { return 0; }
+    var termios: u8[64] = [0; 64];
+    return if sys_tcgets(fd, 0x5401, termios) == 0 { 1 } else { 0 };
+}
+
+// Linux pollfd is { i32 fd, i16 events, i16 revents }. Restrict the guest
+// interface to stdin (POLLIN) and stdout/stderr (POLLOUT).
+export fn gs_os_poll_stdio(mask: i64, timeout: i64) -> i64 {
+    if mask < 0 || mask > 7 || timeout < 0 || timeout > 2147483647 { return -22; }
+    var fds: u64[3] = [0xffffffff; 3];
+    for i in 3 {
+        if (mask & (1 << i)) != 0 {
+            let events: u64 = if i == 0 { 1 } else { 4 };
+            fds[i] = (i as u64) | (events << 32);
+        }
+    }
+    let count = sys_poll(fds, 3, timeout);
+    if count <= 0 { return count; }
+    var ready: i64 = 0;
+    for i in 3 {
+        let flags = fds[i] >> 48;
+        if flags != 0 { ready |= 1 << i; }
+        if (flags & 0x38) != 0 { ready |= 8 << i; }
+    }
+    return ready;
+}
+
+// Read only once after readiness. Filling a larger buffer with a second
+// blocking read would hang on a pipe whose writer is still open.
+export fn gs_os_read_available(dst: i64, size: i64) -> i64 {
+    guest_check(dst, size);
+    if size == 0 { return 0; }
+    let ready = gs_os_poll_stdio(1, 0);
+    if ready < 0 { return ready; }
+    if ready == 0 { return -11; }
+    return read_guest_stdin(dst, if size > 65536 { 65536 } else { size });
+}
+
 fn random_fill(buf: u8[:]) -> bool {
     var pos: i64 = 0;
     while pos < buf.len {

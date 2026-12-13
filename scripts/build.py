@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -132,14 +133,15 @@ def write_conformance_manifest(elf: Path) -> None:
     elf.with_suffix(".elf.json").write_text(json.dumps(manifest, separators=(",", ":")))
 
 
-def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path) -> bool:
+def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path,
+                   *options: str) -> bool:
     """Reuse an intact ELF only if its compiler, input and backend still match."""
     stamp = elf.with_suffix(".elf.sha256")
-    key = f"{backend} {compiler_hash} {digest(wasm)}"
+    key = " ".join((backend, *options, compiler_hash, digest(wasm)))
     if elf.is_file() and stamp.is_file() and stamp.read_bytes() == f"{key} {digest(elf)}".encode():
         return False
 
-    run([compiler, str(wasm), "--backend", backend, "-o", str(elf)])
+    run([compiler, str(wasm), "--backend", backend, *options, "-o", str(elf)])
     stamp.write_text(f"{key} {digest(elf)}", encoding="ascii")
     return True
 
@@ -162,6 +164,22 @@ def build_goose(goosew: str, src: str, flags: list[str]) -> None:
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
             run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
+        run([goosew, str(entry), *flags])
+
+
+def build_linux_host(goosew: str, flags: list[str]) -> None:
+    """Select the stdio imports supported by the bootstrapped Goose x64 compiler."""
+    with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
+        stage = Path(tmp)
+        for directory in (ROOT / "src").iterdir():
+            if directory.is_dir() and directory.name != "wasi":
+                (stage / directory.name).symlink_to(directory, target_is_directory=True)
+        (stage / "wasi").mkdir()
+        for source in (ROOT / "src/wasi").glob("*.goose"):
+            selected = source.parent / "linux" / source.name
+            (stage / "wasi" / source.name).symlink_to(selected if selected.exists() else source)
+        entry = stage / "wtime_run.goose"
+        shutil.copyfile(ROOT / "src" / entry.name, entry)
         run([goosew, str(entry), *flags])
 
 
@@ -203,9 +221,13 @@ def main() -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
+    native_stdio = (args.backend == "x64" and sys.platform == "linux"
+                    and platform.machine() == "x86_64" and (not args.target or "wtime-run" in args.target))
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
+        if native_stdio:
+            wanted.add("wtime-aot")
         selected = [t for t in TARGETS if t[0] in wanted]
         if not selected:
             raise SystemExit(f"error: no matching targets for {args.target}")
@@ -215,6 +237,8 @@ def main() -> int:
     if args.check_only:
         for _, src in selected:
             build_goose(goosew, src, ["--check"])
+        if native_stdio:
+            build_linux_host(goosew, ["--check"])
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
 
@@ -252,6 +276,18 @@ def main() -> int:
         )
         if name == "wtime-conformance":
             write_conformance_manifest(elf_path)
+        # Keep the direct bootstrap artifact. The previous compiler has no
+        # readiness import, so the Linux launcher uses a second-stage host.
+        if name == "wtime-run" and native_stdio:
+            host_wasm = out_dir / "wtime-run.host.wasm"
+            build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                             "--wasm-max-pages", "262144", "--cache-dir", str(cache_dir),
+                             args.opt, "-o", str(host_wasm)])
+            host_compiler = out_dir / "wtime-aot"
+            identity = digest(out_dir / "wtime-aot.elf") + digest(host_compiler)
+            elf_path = out_dir / "wtime-run.host.elf"
+            rebuilt = compile_native(str(host_compiler), identity, host_wasm,
+                                     args.backend, elf_path, "--guard-pages")
         write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(
@@ -262,7 +298,7 @@ def main() -> int:
     # Also emit libwtime_c_api.so via our freshly compiled Goose wtime-aot --cdylib!
     goose_aot_launcher = out_dir / "wtime-aot"
     capi_wasm = out_dir / "wtime-c-api.wasm"
-    needs_library = any(name in {"wtime-aot", "wtime-c-api"} for name, _ in selected)
+    needs_library = not args.target or bool({"wtime-aot", "wtime-c-api"}.intersection(args.target))
     if needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []

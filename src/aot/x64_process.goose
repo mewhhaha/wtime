@@ -14,7 +14,8 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
+    return name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
+        name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
         name == "gs_trim_memory" || name == "gs_os_read_line" || name == "gs_os_read_stdin" ||
         name == "gs_os_read_stdin_max" || name == "gs_os_rename_file" ||
         name == "gs_os_remove_file" || name == "gs_os_remove_dir" ||
@@ -39,7 +40,8 @@ fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {
 }
 
 fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
-    let check = name == "guest_check";
+    let read = name == "read_guest_stdin";
+    let check = name == "guest_check" || read;
     x64_mov_rm(a, true, RDI, RSP, if check { 16 } else { 24 });
     x64_mov_rm(a, true, RCX, RSP, 8);
     x64_mov_rm(a, true, RDX, R15, SAVED_SIZE);
@@ -48,7 +50,16 @@ fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
     x64_jcc(a, CC_B, fail);
     x64_cmp_rr(a, true, RAX, RDX);
     x64_jcc(a, CC_A, fail);
-    if !check {
+    if read {
+        // Read directly into the checked range. The private support page
+        // cannot hold both a full 64 KiB input chunk and its own stack.
+        x64_mov_rm(a, true, RSI, R15, SAVED_BASE);
+        x64_add_rr(a, true, RSI, RDI);
+        x64_mov_rr(a, true, RDX, RCX);
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_xor_rr(a, false, RAX, RAX);
+        x64_syscall(a);
+    } else if !check {
         x64_mov_rm(a, true, RDX, R15, SAVED_BASE);
         x64_add_rr(a, true, RDI, RDX);
         x64_mov_rm(a, true, RSI, RSP, 16);
@@ -61,7 +72,7 @@ fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
         }
         a.code.push(0xf3); a.code.push(0xa4); // rep movsb
     }
-    host_return(a, if check { 2 } else { 3 }, false);
+    host_return(a, if check { 2 } else { 3 }, read);
 }
 
 // Switch back to the guest for its goose.reserve callback. It may grow
@@ -108,8 +119,10 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
 
 fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
-    else if name == "guest_copy" || name == "guest_store" || name == "guest_check" { process_guest_access(a, name, fail); }
+    else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "sys_read" { process_syscall(a, 0, 3, 2); }
+    else if name == "sys_poll" { process_syscall(a, 7, 3, 1); }
+    else if name == "sys_tcgets" { process_syscall(a, 16, 3, 4); }
     else if name == "sys_write" { process_syscall(a, 1, 3, 2); }
     else if name == "sys_mkdirat" { process_syscall(a, 258, 3, 2); }
     else if name == "sys_openat" { process_syscall(a, 257, 4, 2); }

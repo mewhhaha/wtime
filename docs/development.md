@@ -37,7 +37,7 @@ python3 -B scripts/build.py
 python3 -B scripts/test.py
 ```
 
-Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`.
+Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`. On Linux x64, `--target wtime-run` also builds Goose `wtime-aot` using the previous compiler. The [build script](../scripts/build.py) retains the bootstrap executable at `build/wtime-run.elf` and uses the new compiler for `build/wtime-run.host.elf`. The latter runs through the normal `build/wtime-run` launcher. This additional compilation supplies the standard stream imports missing from the previous compiler. It adds a second Wasm and native artifact and requires a Linux x64 build host. Other platforms use the bootstrap executable.
 
 ## Locked conformance suites
 
@@ -239,16 +239,18 @@ python3 -B scripts/check_component_commands.py --oracle "$RUST/tools/wtime-compo
 
 Add `--capture` to regenerate the fixture from a fresh TLS host test run, or also pass `--records DIR` to reuse its recorded binaries. The comparison covers all 11 distinct valid commands smaller than 1,000 bytes containing `wasi:cli/run@0.2` and seven variations. Exact matches went from 0/11 to 11/11 for the original commands. Five variations match exactly. For unaligned and out-of-bounds pointers the exit status, output, error and guest function match. Rust prints native code offsets and Goose prints the interpreter instance. The comparison checks both trace formats and reports the differences. Add `--strict-traces` to make both differences fail the check.
 
-The [Rust guest comparison](../scripts/check_wasip2.py) builds three programs with `rustc --target wasm32-wasip2` from the reference toolchain. The first is the source from `real_wasip2_component_precompiled_cwasm_round_trip_and_execution`. The two additional guests exercise arguments, UTF-8 environment variables, both clocks, sleep and repeated borrowed handles in a poll. Run it with the original checkout and CLI.
+The [Rust guest comparison](../scripts/check_wasip2.py) builds four programs with `rustc --target wasm32-wasip2` from the reference toolchain. The first is the source from `real_wasip2_component_precompiled_cwasm_round_trip_and_execution`. The additional guests exercise arguments, UTF-8 environment variables, both clocks, sleep and repeated borrowed handles in a poll. Run it with the original checkout and CLI.
 
 ```sh
 (cd "$RUST" && rustup target add wasm32-wasip2)
 python3 -B scripts/check_wasip2.py "$RUST" --oracle "$RUST/tools/wtime-component-host/target/debug/wtime-run"
 ```
 
-All four raw component runs match the reference on status, stdout and stderr. This includes `--env CWASM_WHO=track3` and the default empty environment. Precompiling and reloading the serialized `.cwasm` part of the original test remains open. The [stream tests](../src/test_preview2.goose) check that writes consume permits, excess requests trap and a 70,000-byte blocking zero-fill reaches stdout intact. The original file-backed stream case remains open. The host currently treats output as always ready with a 64 KiB write permit, and returns no terminal handles. Interactive terminals and backpressure still need native readiness checks.
+All four raw component runs match the reference on status, stdout and stderr. This includes `--env CWASM_WHO=track3` and the default empty environment. Precompiling and reloading the serialized `.cwasm` part of the original test remains open. The [stream tests](../src/test_preview2.goose) check that writes consume permits, excess requests trap and a 70,000-byte blocking zero-fill reaches stdout intact. The original file-backed stream case remains open. On Linux x64, the [host imports](../src/wasi/linux/stdio.goose) support standard stream readiness, terminal detection and reads of up to 64 KiB. Polling combines timers and standard streams and preserves duplicate indices. The host checks output readiness before granting a 64 KiB permit. A write can still block if less capacity is available. The [bootstrap variant](../src/wasi/stdio.goose) reports inherited stdin readiness as unavailable. Both hosts support buffered input.
 
-Six larger programs in the TLS capture remain outside the small command counts. The first Rust guest above now runs. The other five first fail on input stream reads (three), random data (one) or HTTP types (one). These first failures do not enumerate every missing import. One test keeps an empty stdin pipe open and requires a read to return immediately. The bootstrap's inherited stdin read blocks in that situation.
+The original nonblocking stdin component from the TLS capture now runs on Linux x64. The command comparison keeps an empty pipe open, repeats with a closed pipe and then with a filled pipe. All three match Rust. The Rust guest comparison also checks a 76,800-byte file split into reads of 65,536 and 11,264 bytes, delayed input on a pipe, and a pseudo-terminal. The guest must echo the input before the writer closes.
+
+Of the six larger programs in the TLS capture, the stdin and first Rust guest now run. The other four first fail on filesystem types (two), random data (one) or HTTP types (one). These first failures do not enumerate every missing import.
 
 ## Binding generator
 

@@ -1,5 +1,8 @@
 """Compile Rust wasip2 guests and compare their raw component execution."""
 import argparse
+import os
+import pty
+import select
 from pathlib import Path
 import subprocess
 import tempfile
@@ -50,6 +53,75 @@ fn main() {
 """
 
 
+INPUT = r"""
+use std::io::{self, Read, Write, IsTerminal};
+fn main() {
+    let mut buffer = vec![0u8; 70000];
+    let mut input = io::stdin().lock();
+    eprintln!("tty={}", input.is_terminal());
+    loop {
+        let n = input.read(&mut buffer).unwrap();
+        if n == 0 { break; }
+        eprintln!("read={n}");
+        io::stdout().write_all(&buffer[..n]).unwrap();
+        io::stdout().flush().unwrap();
+    }
+}
+"""
+
+
+def check_input(runner, guest):
+    # A regular file can satisfy a full 64 KiB read. Check the exact bytes
+    # and chunk sizes, including the final partial read.
+    contents = bytes(range(256)) * 300
+    with tempfile.TemporaryFile() as f:
+        f.write(contents)
+        f.seek(0)
+        run = subprocess.run([runner, guest], stdin=f, capture_output=True, timeout=30)
+        if (run.returncode, run.stdout, run.stderr) != (0, contents, b"tty=false\nread=65536\nread=11264\n"):
+            raise SystemExit(f"{runner} file input: {run.returncode}, {len(run.stdout)} bytes, {run.stderr!r}")
+
+    def expect(stream, data):
+        received = bytearray()
+        while len(received) < len(data):
+            if not select.select([stream], [], [], 15)[0]:
+                raise SystemExit(f"{runner} blocked waiting for {data!r}")
+            chunk = os.read(stream.fileno(), len(data) - len(received))
+            if not chunk:
+                break
+            received.extend(chunk)
+        if received != data:
+            raise SystemExit(f"{runner} expected {data!r}, received {received!r}")
+
+    # Wait until the guest reports readiness before writing. It must echo
+    # the complete input before the parent closes the write end.
+    for terminal in (False, True):
+        read_fd, write_fd = reversed(pty.openpty()) if terminal else os.pipe()
+        try:
+            with subprocess.Popen([runner, guest], stdin=read_fd, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0) as proc:
+                try:
+                    expect(proc.stderr, b"tty=true\n" if terminal else b"tty=false\n")
+                    os.write(write_fd, b"probe\n")
+                    expect(proc.stdout, b"probe\n")
+                    expect(proc.stderr, b"read=6\n")
+                    if terminal:
+                        os.write(write_fd, b"\x04")
+                    else:
+                        os.close(write_fd)
+                        write_fd = None
+                    rest = proc.communicate(timeout=15)
+                    if proc.returncode or rest != (b"", b""):
+                        raise SystemExit(f"{runner} EOF: {proc.returncode}, {rest!r}")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(read_fd)
+            if write_fd is not None:
+                os.close(write_fd)
+
+
 def compile_guest(reference, tmp, name, source):
     src = tmp / f"{name}.rs"
     src.write_text(source)
@@ -75,6 +147,7 @@ def main():
         hello = compile_guest(args.reference, tmp, "hello_cwasm", source)
         cli = compile_guest(args.reference, tmp, "arguments", ARGS)
         poll = compile_guest(args.reference, tmp, "poll", POLL)
+        inputs = compile_guest(args.reference, tmp, "input", INPUT)
         cases = [
             ([hello], b"hello-from-cwasm:unknown:5050\n", b""),
             (["--env", "CWASM_WHO=track3", hello], b"hello-from-cwasm:track3:5050\n", b""),
@@ -87,7 +160,8 @@ def main():
                 run = subprocess.run([runner, *argv], timeout=20, capture_output=True)
                 if (run.returncode, run.stdout, run.stderr) != (0, stdout, stderr):
                     raise SystemExit(f"{runner} {argv}: got {run.returncode} {run.stdout!r} {run.stderr!r}")
-            print(f"{runner}: {len(cases)} wasip2 guest executions matched")
+            check_input(runner, inputs)
+            print(f"{runner}: {len(cases)} command and 3 input executions matched")
 
 
 if __name__ == "__main__":

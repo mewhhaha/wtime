@@ -4,6 +4,7 @@ import std;
 import os;
 import dictionary;
 import wasi.clock;
+import wasi.stdio;
 import component.linker;
 import component.resource;
 import component.indirect;
@@ -37,6 +38,12 @@ let P2_WALL_RES: u32 = 22;
 let P2_MONO_RES: u32 = 23;
 let P2_ZEROES: u32 = 24;
 let P2_ZEROES_FLUSH: u32 = 25;
+let P2_READ: u32 = 26;
+let P2_BLOCK_READ: u32 = 27;
+let P2_SKIP: u32 = 28;
+let P2_BLOCK_SKIP: u32 = 29;
+let P2_IN_SUBSCRIBE: u32 = 30;
+let P2_TERM_ERR: u32 = 31;
 let ZEROES_LIMIT: u64 = 16777216;
 
 struct Output {
@@ -47,6 +54,13 @@ struct Output {
 root struct Preview2 {
     input: u32 = 0,
     own_input: i64 = 0,
+    next_input: u64 = 0,
+    closed_inputs: dictionary<u64, bool> = dictionary<u64, bool> {},
+    error_id: u32 = 0,
+    own_error: i64 = 0,
+    stream_error: i64 = 0,
+    bytes_ty: i64 = 0,
+    read_result: i64 = 0,
     output: u32 = 0,
     own_output: i64 = 0,
     next_output: u64 = 0,
@@ -57,6 +71,8 @@ root struct Preview2 {
     environment: i64 = 0,
     arguments: i64 = 0,
     datetime: i64 = 0,
+    terminal_in_id: u32 = 0,
+    terminal_out_id: u32 = 0,
     terminal_in: i64 = 0,
     terminal_out: i64 = 0,
     check_result: i64 = 0,
@@ -138,6 +154,17 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
     if input.kind != wcomp::ComponentErrorKind.None { return input; }
     let borrowed = wcomp::handle_type(l, ctx.output, false);
     ctx.check_result = result_type(l, wcomp::U64, stream_err);
+    ctx.read_result = result_type(l, bytes, stream_err);
+    let read_args: i64[2] = [wcomp::handle_type(l, ctx.input, false), wcomp::U64];
+    let reads = ["[method]input-stream.read", "[method]input-stream.blocking-read",
+        "[method]input-stream.skip", "[method]input-stream.blocking-skip"];
+    for i in reads.len {
+        let read = wcomp::linker_func(l, streams, reads[i], read_args,
+            if i < 2 { ctx.read_result } else { ctx.check_result }, P2_READ+(i as u32));
+        if read.kind != wcomp::ComponentErrorKind.None { return read; }
+    }
+    let subscribe = wcomp::linker_func(l, streams, "[method]input-stream.subscribe", read_args[..1], ctx.own_poll, P2_IN_SUBSCRIBE);
+    if subscribe.kind != wcomp::ComponentErrorKind.None { return subscribe; }
     let out: i64[1] = [borrowed];
     let check = wcomp::linker_func(l, streams, "[method]output-stream.check-write", out, ctx.check_result, P2_CHECK_WRITE);
     if check.kind != wcomp::ComponentErrorKind.None { return check; }
@@ -168,6 +195,8 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
 
     let in_id = wcomp::fresh_resource_type_id();
     let out_id = wcomp::fresh_resource_type_id();
+    ctx.terminal_in_id = in_id;
+    ctx.terminal_out_id = out_id;
     ctx.terminal_in = unary_type(l, 0x6b, wcomp::handle_type(l, in_id, true));
     ctx.terminal_out = unary_type(l, 0x6b, wcomp::handle_type(l, out_id, true));
     let interfaces = ["wasi:cli/terminal-input@0.2.0", "wasi:cli/terminal-output@0.2.0",
@@ -180,7 +209,7 @@ fn add_stdio(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64, bytes: i6
         if res.kind != wcomp::ComponentErrorKind.None { return res; }
         if i >= 2 {
             let f = wcomp::linker_func(l, group, methods[i-2], unit, if is_in { ctx.terminal_in } else { ctx.terminal_out },
-                if is_in { P2_TERM_IN } else { P2_TERM_OUT });
+                if is_in { P2_TERM_IN } else if i == 3 { P2_TERM_OUT } else { P2_TERM_ERR });
             if f.kind != wcomp::ComponentErrorKind.None { return f; }
         }
     }
@@ -205,6 +234,10 @@ fn add_preview2(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentE
     l.fields.push(wcomp::TypeField { ty: wcomp::U8, .. });
     let bytes = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x70, first: l.fields.len-1, end: l.fields.len, .. });
 
+    ctx.stream_error = stream_err;
+    ctx.error_id = err_id;
+    ctx.own_error = own_err;
+    ctx.bytes_ty = bytes;
     // stdout, stderr and streams expose the very same nominal resource.
     ctx.output = wcomp::fresh_resource_type_id();
     ctx.own_output = wcomp::handle_type(l, ctx.output, true);
@@ -257,9 +290,16 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
     let entry = ctx.outputs.get(key);
     if entry {
-        if id == P2_OUT_SUBSCRIBE { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, ctx.output, entry.stream as u64); }
         if id == P2_CHECK_WRITE {
-            entry.permit = 65536;
+            let bit: i64 = 1 << entry.stream;
+            let ready = stdio_poll(bit, 0);
+            if ready > 0 && (ready & (bit << 3)) != 0 {
+                entry.permit = 0;
+                result = wcomp::variant_value(inst, ctx.check_result, 1, wcomp::ComponentVal { ty: ctx.stream_error, bits: 1, .. });
+                return wcomp::ComponentError {};
+            }
+            entry.permit = if ready > 0 { 65536 } else { 0 };
             result = wcomp::variant_value(inst, ctx.check_result, 0, wcomp::ComponentVal { ty: wcomp::U64, bits: entry.permit, .. });
             return wcomp::ComponentError {};
         }
@@ -296,39 +336,129 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     return wcomp::resource_error("unknown output stream");
 }
 
+fn p2_stdio_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&,
+    kind: u32, fd: u64) -> wcomp::ComponentError {
+    let h, e = wcomp::new_host_own(inst.resources, ctx.pollable, kind, fd);
+    if e.kind != wcomp::ComponentErrorKind.None { return e; }
+    result.ty = ctx.own_poll;
+    result.bits = h.table_id as u64;
+    return wcomp::ComponentError {};
+}
+
+fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32,
+    args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    let key, found = wcomp::get_payload(inst.resources, ctx.input, args[0].bits as u32, ctx.input);
+    if found.kind != wcomp::ComponentErrorKind.None { return found; }
+    if id == P2_IN_SUBSCRIBE {
+        if !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        return p2_stdio_pollable(ctx, inst, result, ctx.input, 0);
+    }
+    let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
+    let blocking = id == P2_BLOCK_READ || id == P2_BLOCK_SKIP;
+    let ty = if skip { ctx.check_result } else { ctx.read_result };
+    let start = inst.bytes.len;
+    let want: i64 = if args[1].bits > 65536 { 65536 } else { args[1].bits as i64 };
+    var n: i64 = 0;
+    var closed = ctx.closed_inputs.contains(key);
+    if !closed && want > 0 {
+        if !s.wasi_inherit_stdin {
+            let left = s.wasi_stdin.len-s.wasi_stdin_pos;
+            n = if left < want { left } else { want };
+            if !skip { inst.bytes.append(s.wasi_stdin[s.wasi_stdin_pos..s.wasi_stdin_pos+n]); }
+            s.wasi_stdin_pos += n;
+        } else {
+            inst.bytes.resize(start+want, 0);
+            loop {
+                if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during read"); }
+                n = stdio_read(inst.bytes[start..]);
+                if n == -4 { continue; }
+                if n != -11 || !blocking { break; }
+                let ready = stdio_poll(1, 10);
+                if ready < 0 && ready != -4 { n = ready; break; }
+            }
+            inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
+            if n == -38 {
+                return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "stdin readiness unavailable on this host");
+            }
+            if n < 0 && n != -11 {
+                var error = wcomp::ComponentVal {};
+                let e = p2_handle(inst, error, ctx.error_id, ctx.own_error, (0-n) as u64);
+                if e.kind != wcomp::ComponentErrorKind.None { return e; }
+                let failed = wcomp::variant_value(inst, ctx.stream_error, 0, error);
+                result = wcomp::variant_value(inst, ty, 1, failed);
+                return wcomp::ComponentError {};
+            }
+        }
+        // Zero bytes means EOF. EAGAIN means the stream is still open.
+        if n == 0 { closed = true; let _ = ctx.closed_inputs.insert(key, true); }
+        if n == -11 { n = 0; }
+    }
+    if closed {
+        result = wcomp::variant_value(inst, ty, 1, wcomp::ComponentVal { ty: ctx.stream_error, bits: 1, .. });
+    } else {
+        let value = if skip { wcomp::ComponentVal { ty: wcomp::U64, bits: n as u64, .. } }
+            else { wcomp::ComponentVal { ty: ctx.bytes_ty, bits: start as u64, length: n, .. } };
+        result = wcomp::variant_value(inst, ty, 0, value);
+    }
+    return wcomp::ComponentError {};
+}
+
+struct Subscription {
+    mask: i64 = 0,
+    deadline: u64 = 0,
+}
+
 fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, arg: wcomp::ComponentVal,
     result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let count: i64 = if id == P2_POLL { arg.length } else { 1 };
-    if count == 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "poll requires at least one pollable"); }
-    var deadlines: u64[>..] = [];
+    if count == 0 { return wcomp::canon_error("poll list must not be empty"); }
+    var events: Subscription[>..] = [];
+    var mask: i64 = 0;
     var earliest: u64 = 0xffffffffffffffff;
+    var timer = false;
     for i in count {
         let handle = if id == P2_POLL { inst.children[arg.first+i].bits } else { arg.bits };
-        let deadline, err = wcomp::get_payload(inst.resources, ctx.pollable, handle as u32, ctx.pollable);
+        let entry, err = wcomp::owner_entry(inst.resources, ctx.pollable, handle as u32);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
-        deadlines.push(deadline);
-        if deadline < earliest { earliest = deadline; }
+        let p = entry.payload;
+        if p.kind == ctx.pollable {
+            events.push(Subscription { deadline: p.key, .. });
+            if p.key < earliest { earliest = p.key; }
+            timer = true;
+        } else if (p.kind == ctx.input || p.kind == ctx.output) && p.key <= 2 {
+            let bit: i64 = 1 << (p.key as u32);
+            mask |= bit;
+            events.push(Subscription { mask: bit, .. });
+        } else { return wcomp::resource_error("invalid pollable"); }
     }
     var now = wasi_peek_time(s, 1);
+    var ready: i64 = 0;
+    loop {
+        if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
+        let immediate = id == P2_READY || (timer && now >= earliest);
+        var timeout: i64 = 0;
+        if !immediate && !(s.wasi_virtual_clock && timer) {
+            let ms = if timer { (earliest-now-1)/1000000+1 } else { 10 };
+            timeout = if ms > 10 { 10 } else { ms as i64 };
+        }
+        if mask != 0 {
+            ready = stdio_poll(mask, timeout);
+            if ready == -4 { now = wasi_peek_time(s, 1); continue; }
+            if ready < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "stdio polling unavailable on this host"); }
+        } else if timeout > 0 { sleep_ms(timeout); }
+        if !immediate && ready == 0 && s.wasi_virtual_clock && timer { wasi_advance(s, earliest-now); }
+        now = wasi_peek_time(s, 1);
+        if ready != 0 || id == P2_READY || (timer && now >= earliest) { break; }
+    }
     if id == P2_READY {
         result.ty = wcomp::BOOL;
-        result.bits = if earliest <= now { 1 } else { 0 };
-        return wcomp::ComponentError {};
-    }
-    while now < earliest {
-        if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
-        if s.wasi_virtual_clock { wasi_advance(s, earliest-now); }
-        else {
-            let ms = (earliest-now-1)/1000000+1;
-            sleep_ms(if ms > 10 { 10 } else { ms as i64 });
-        }
-        now = wasi_peek_time(s, 1);
-    }
-    if id == P2_POLL {
+        result.bits = if ready != 0 || (timer && now >= earliest) { 1 } else { 0 };
+    } else if id == P2_POLL {
         result.ty = ctx.indices;
         result.first = inst.children.len;
         for i in count {
-            if deadlines[i] <= now {
+            let event = events[i];
+            if (event.mask != 0 && (event.mask & ready) != 0) || (event.mask == 0 && event.deadline <= now) {
                 inst.children.push(wcomp::ComponentVal { ty: wcomp::U32, bits: i as u64, .. });
                 result.length += 1;
             }
@@ -363,6 +493,7 @@ fn p2_environment(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
 fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
+        if event.destructor.payload.kind == ctx.input { let _ = ctx.closed_inputs.remove(event.destructor.payload.key); }
         if event.destructor.payload.kind == ctx.output { let _ = ctx.outputs.remove(event.destructor.payload.key); }
         return wcomp::ComponentError {};
     }
@@ -372,7 +503,10 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
         let err = p2_handle(inst, result, ctx.output, ctx.own_output, ctx.next_output);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
         let _ = ctx.outputs.insert(ctx.next_output, Output { stream: id, .. });
-    } else if id == P2_STDIN { return p2_handle(inst, result, ctx.input, ctx.own_input, 0); }
+    } else if id == P2_STDIN {
+        ctx.next_input += 1;
+        return p2_handle(inst, result, ctx.input, ctx.own_input, ctx.next_input);
+    } else if id >= P2_READ && id <= P2_IN_SUBSCRIBE { return p2_read(ctx, s, inst, id, args, result); }
     else if id == P2_WRITE_FLUSH || id == P2_ZEROES || id == P2_ZEROES_FLUSH || (id >= P2_CHECK_WRITE && id <= P2_OUT_SUBSCRIBE) {
         return p2_output(ctx, inst, id, args, result);
     } else if id == P2_POLL || id == P2_BLOCK || id == P2_READY {
@@ -399,8 +533,19 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
             p2_string(inst, s.host_args_bytes[start..start+s.host_args_lens[i]]);
         }
     } else if id == P2_ENV { p2_environment(ctx, s, inst, result); }
-    else if id == P2_TERM_IN { result.ty = ctx.terminal_in; }
-    else if id == P2_TERM_OUT { result.ty = ctx.terminal_out; }
+    else if id == P2_TERM_IN || id == P2_TERM_OUT || id == P2_TERM_ERR {
+        let fd: i64 = if id == P2_TERM_IN { 0 } else if id == P2_TERM_OUT { 1 } else { 2 };
+        let ty = if fd == 0 { ctx.terminal_in } else { ctx.terminal_out };
+        result.ty = ty;
+        if stdio_terminal(fd) {
+            let own = inst.bindings.fields[inst.bindings.types[ty-128].first].ty;
+            let resource = if fd == 0 { ctx.terminal_in_id } else { ctx.terminal_out_id };
+            var handle = wcomp::ComponentVal {};
+            let made = p2_handle(inst, handle, resource, own, fd as u64);
+            if made.kind != wcomp::ComponentErrorKind.None { return made; }
+            result = wcomp::variant_value(inst, ty, 1, handle);
+        }
+    }
     else if event.id == P2_EXIT || event.id == P2_EXIT_CODE {
         ctx.exited = true;
         ctx.code = args[0].bits as i32;
