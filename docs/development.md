@@ -531,11 +531,27 @@ With `--bin-dir`, the comparison also loads pristine images produced locally by 
 
 ### Running trusted native component bundles
 
-The runner accepts component bundles from the Rust compiler at `2fe6f48`. It verifies the bundle fingerprint against that producer and the selected CPU and execution profile. This compatibility check cannot authenticate a file. Use the same trust precautions as for native core modules. The [native component linker](../src/component/native.goose) maps each core image and gives each instance its own context and stack. Calls from native code to component imports pass through the existing canonical ABI. HTTP workers create fresh instances per request and release their mappings on completion.
+The runner accepts component bundles from the Rust compiler at `2fe6f48` and from the Goose compiler below. It checks the bundle fingerprint against the supported producers and the selected execution profile. Rust bundles also depend on the CPU feature mask. This compatibility check cannot authenticate a file. Use the same trust precautions as for native core modules. The [native component linker](../src/component/native.goose) maps each core image and gives each instance its own context and stack. Calls from native code to component imports pass through the existing canonical ABI. HTTP workers create fresh instances per request and release their mappings on completion.
 
 The same comparison checks 25 Preview 2 command results, including the default, fuel and Spectre profiles, and serves the original Preview 3 handler with HTTP/2 disabled and enabled. A Node client runs three concurrent streams on a pooled server with two workers. The checks include HTTP/1.1, request echo, streamed output, a trailer, access logs and graceful shutdown.
 
-The loader supports integer function signatures and one private memory with 64 KiB pages, which other core instances in the component may import. It mirrors up to 256 MiB into the Goose Store on callbacks. Component instances have a combined 256 MiB limit on native frames and cannot use core start sections. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery, deeper native backtraces and generating Store ABI 5 code with Goose remain open.
+The loader supports integer function signatures and one private memory with 64 KiB pages, which other core instances in the component may import. It mirrors up to 256 MiB into the Goose Store on callbacks. Component instances have a combined 256 MiB limit on native frames and cannot use core start sections. Native tables, GC, exceptions, continuations, threads, epoch interruption, signal recovery and deeper native backtraces remain open.
+
+### Compiling Store images on Linux x64
+
+`wtime-run compile` uses the [Goose Store emitter](../src/aot/store_compile.goose) to generate position-independent x64 code. It takes raw Wasm, validates it and writes the artifact atomically. Core images use the `WTMS0003` envelope and a source SHA-256 digest. The [bundle writer](../src/component/compile.goose) compiles the modules of a component in depth-first order. Goose uses a distinct producer identity for bundles, so a Rust-only component consumer will reject that fingerprint. Core modules can be exchanged in either direction.
+
+```sh
+build/wtime-run compile --fuel tests/fixtures/precompiled/p1.wasm -o build/hello.cwasm
+build/wtime-run --allow-precompiled --fuel 14 build/hello.cwasm
+# Expect hello-cwasm-p1 and exit status 7.
+build/wtime-run compile tests/fixtures/precompiled/p2.wasm --output=build/command.cwasm
+build/wtime-run --allow-precompiled build/command.cwasm
+```
+
+The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default and fuel profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts, cache management, composition with `--plug`, and the epoch and Spectre compiler options.
+
+With `--bin-dir`, [the comparison](../scripts/check_precompiled.py) also runs Goose-generated core images under both CLIs, including all 37 fuel boundaries. It builds the original `v070_integration.rs` with `CARGO_BIN_EXE_wtime-run` pointing to the Goose launcher. The selected test compiles all three fixtures, checks trust errors and runs the two commands and the HTTP server. The Rust host library and its dependencies are required for this test only.
 
 ## Binding generator
 

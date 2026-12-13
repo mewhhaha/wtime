@@ -1,0 +1,218 @@
+namespace waot;
+
+import std;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+import decode.decoder;
+import validate.validator;
+import aot.x64_asm;
+import aot.x64_codegen;
+import aot.pgo;
+import aot.store_calls;
+import aot.store_encode;
+import aot.store_object;
+import aot.serialized;
+import runtime.digest;
+import runtime.budget;
+import runtime.store;
+
+fn store_supported(m: const wdec::Module&) -> bool {
+    for ty in m.subtypes {
+        if ty.len1 > 64 || ty.len2 > 1 { return false; }
+    }
+    for t in m.val_types {
+        if t.kind != wtype::ValKind.I32 && t.kind != wtype::ValKind.I64 { return false; }
+    }
+    for t in m.local_types {
+        if t.kind != wtype::ValKind.I32 && t.kind != wtype::ValKind.I64 { return false; }
+    }
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.index_type == wtype::IndexType.I64 { return false; }
+    }
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
+    }
+    for g in m.globals {
+        if g.init.len != 2 || (m.insns[g.init.start].opcode != 0x41 && m.insns[g.init.start].opcode != 0x42) { return false; }
+    }
+    for d in m.data {
+        if d.mode != wdec::SegmentModeKind.Active || d.offset_expr.len != 2 { return false; }
+        let op = m.insns[d.offset_expr.start].opcode;
+        if op != 0x41 && op != 0x42 { return false; }
+    }
+    for ins in m.insns {
+        let op = ins.opcode;
+        if op >= 2 && op <= 4 {
+            let bt = ins.u64_val as! i64;
+            if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && bt != -1 && bt != -2) { return false; }
+        } else if op > 5 && (op < 0x0b || op > 0x10) && op != 0x12 && (op < 0x1a || op > 0x1c) &&
+            (op < 0x20 || op > 0x24) && (op < 0x28 || op > 0x42) &&
+            (op < 0x45 || op > 0x5a) && (op < 0x67 || op > 0x8a) &&
+            op != 0xa7 && op != 0xac && op != 0xad && (op < 0xc0 || op > 0xc4) && op != 0xfc0b { return false; }
+    }
+    return true;
+}
+
+fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i64, done: i64,
+    start_debit: u64, fuel_trap: i64) {
+    store_save(a);
+    x64_mov_rr(a,true,RBX,RSP);
+    x64_mov_rr(a,true,R15,RDI);
+    store_mem_regs(a);
+    x64_mov_rr(a,true,R14,R15);
+    x64_add_ri(a,true,R14,256);
+    for g,i in m.globals {
+        x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init));
+        x64_mov_mr(a,true,R14,(i*8) as i32,RAX);
+    }
+    for d in m.data {
+        let pos = eval_simple_const_u64(m,d.offset_expr);
+        let b = wdec::mod_slice(m,d.bytes);
+        let n = b.len as u64;
+        if pos > 0xffffffffffffffff-n { x64_jmp(a,trap); continue; }
+        x64_mov_ri64(a,RAX,pos+n);
+        x64_cmp_rr(a,true,RAX,R13);
+        x64_jcc(a,CC_A,trap);
+        if n == 0 { continue; }
+        let at = x64_add_rodata(a,b);
+        x64_mov_ri64(a,RDI,pos);
+        x64_add_rr(a,true,RDI,R12);
+        x64_lea_rip(a,RSI,2,at);
+        x64_mov_ri64(a,RCX,n);
+        a.code.append("\xf3\xa4"); // rep movsb
+    }
+    if m.has_start {
+        let skip = x64_new_label(a);
+        x64_mov_rm(a,false,RAX,R15,224);
+        x64_test_rr(a,false,RAX,RAX);
+        x64_jcc(a,CC_NE,skip);
+        store_debit(a,start_debit,fuel_trap);
+        x64_call(a,labels[m.start_func]);
+        x64_bind(a,skip);
+    }
+    x64_xor_rr(a,false,R11,R11);
+    x64_bind(a,done);
+    x64_mov_rr(a,false,RAX,R11);
+    x64_mov_rr(a,true,RSP,RBX);
+    store_restore(a);
+}
+
+fn store_emit(eng: const wrt::Engine&, fuel: bool, elf: u8[>..]&) -> bool {
+    let m = eng.pool;
+    var a = X64Asm {};
+    var plan = StorePlan {};
+    if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata) { return false; }
+    let n = a.rodata.len;
+    let first = x64_new_label(a);
+    let end = x64_new_label(a);
+    let init = x64_new_label(a);
+    let done = x64_new_label(a);
+    let fuel_trap = if fuel { x64_new_label(a) } else { -1 };
+    var costs: u64[>..] = [];
+    if fuel {
+        costs.resize(m.insns.len,0);
+        for b,i in m.bodies {
+            let start = b.insns_start;
+            let limit = start+b.insns_len-1;
+            let arity = m.subtypes[m.functions[i]].len2;
+            costs[start] = wrt::block_fuel(eng,0,start,limit,true,arity);
+            for j in start..limit {
+                if m.insns[j].opcode == 3 {
+                    costs[j+1] = wrt::block_fuel(eng,0,j+1,limit,false,arity);
+                }
+            }
+        }
+    }
+    let stack = x64_new_label(a);
+    let init_done = x64_new_label(a);
+    let traps = X64Traps { x64_new_label(a),x64_new_label(a),x64_new_label(a),-1,-1,x64_new_label(a) };
+    var labels: i64[>..] = [];
+    var defs: i64[>..] = [];
+    var hosts: i64[>..] = [];
+    var exports: i64[>..] = [];
+    for i in plan.func_types.len { labels.push(x64_new_label(a)); }
+    var start_debit: u64 = 0;
+    x64_bind(a,first);
+    for id,i in m.functions {
+        let lbl = x64_new_label(a);
+        x64_bind(a,lbl);
+        defs.push(lbl);
+        let idx = m.imported_funcs+(i as u32);
+        if fuel && wrt::inline_leaf(eng,0,idx) >= 0 {
+            // Direct leaf calls were already charged in the caller's block.
+            // Exported calls enter via the definition and pay here instead.
+            let start = m.bodies[i].insns_start;
+            let go = x64_new_label(a);
+            x64_mov_rm(a,true,R10,R15,144);
+            x64_mov_rm(a,true,RAX,R10,232);
+            x64_sub_ri(a,true,RAX,costs[start] as i32);
+            x64_jcc(a,CC_AE,go);
+            x64_mov_ri32(a,R11,0x7fff0004);
+            x64_ret(a);
+            x64_bind(a,go);
+            x64_mov_mr(a,true,R10,232,RAX);
+            if m.has_start && m.start_func == idx { start_debit = costs[start]; }
+            costs[start] = 0;
+        }
+        store_definition(a,m.subtypes[id],labels[idx],done);
+    }
+    var dispatch: i64[>..] = [];
+    var pgo = Pgo {};
+    for i in m.functions.len {
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs);
+        if !wtype::err_is_ok(err) { return false; }
+    }
+    for i in m.imported_funcs {
+        x64_bind(a,labels[i]);
+        store_import(a,m.subtypes[plan.func_types[i]],i,done);
+    }
+    let faults: i64[5] = [traps.unreachable,traps.bounds,traps.divide,traps.overflow,stack];
+    let codes: u32[5] = [1,2,5,6,8];
+    for lbl,i in faults {
+        x64_bind(a,lbl);
+        x64_mov_ri32(a,R11,codes[i]);
+        x64_jmp(a,done);
+    }
+    if fuel {
+        x64_bind(a,fuel_trap);
+        x64_mov_ri32(a,R11,0x7fff0004);
+    }
+    x64_bind(a,done);
+    let success = x64_new_label(a);
+    x64_test_rr(a,false,R11,R11);
+    x64_jcc(a,CC_E,success);
+    x64_mov_rr(a,false,RAX,R11);
+    x64_bind(a,success);
+    x64_mov_rr(a,true,RSP,RBX);
+    store_restore(a);
+    x64_bind(a,end);
+    for id in plan.signatures {
+        let h = x64_new_label(a);
+        let ex = x64_new_label(a);
+        hosts.push(h);
+        exports.push(ex);
+        x64_bind(a,h);
+        store_host_tramp(a,m.subtypes[id]);
+        x64_bind(a,ex);
+        store_export(a,m.subtypes[id]);
+    }
+    x64_bind(a,init);
+    store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap);
+    let getter = store_getter(a,plan.ctx_bytes,m.has_start,first,end,init,n,defs,hosts,exports);
+    return store_object(a,getter,elf);
+}
+
+fn store_compile(raw: const u8[:], fuel: bool, elf: u8[>..]&, error: u8[>..]&) -> bool {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    let _, err = wrt::engine_compile_single(eng,raw);
+    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
+    if !store_emit(eng,fuel,elf) {
+        error.append("unsupported x64 Store module");
+        return false;
+    }
+    return true;
+}

@@ -23,6 +23,7 @@ import wasi.filesystem;
 import component.error;
 import component.wit;
 import component.binary;
+import component.compile;
 
 fn main() {
     let argv = args();
@@ -31,6 +32,7 @@ fn main() {
         exit(0);
     }
     let cmd = argv[1];
+    if cmd == "compile" { compile_command(argv); return; }
     if cmd == "check" || cmd == "inspect" {
         if argv.len < 3 {
             write_stderr("wtime-run: missing file path\n");
@@ -373,5 +375,72 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compile [--fuel] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+}
+
+fn compile_command(argv: u8[:][:]) {
+    var input: i64 = -1;
+    var output: i64 = -1;
+    var skip: i64 = 0;
+    var fuel = false;
+    var i: i64 = 2;
+    var msg: u8[>..] = [];
+    while i < argv.len {
+        let arg = argv[i];
+        if arg == "--help" || arg == "-h" { write_stdout(usage()); return; }
+        if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
+        if arg == "--fuel" { fuel = true; }
+        else if starts_with(arg,"--fuel=") {
+            let _, valid = parse_uint(arg[7..]);
+            if arg.len == 7 { msg.append("empty value for --fuel"); break; }
+            if !valid { format(msg,"invalid integer \x60",arg[7..],"\x60 for --fuel"); break; }
+            fuel = true;
+        } else if arg == "-o" || arg == "--output" {
+            i += 1;
+            if i == argv.len { format(msg,"missing value for ",arg); break; }
+            if starts_with(argv[i],"-") {
+                format(msg,"missing value for ",arg," (got option \x60",argv[i],"\x60; use \x60",arg,"=",argv[i],"\x60 for a dash-prefixed path)");
+                break;
+            }
+            output = i;
+            skip = 0;
+        } else if starts_with(arg,"-o=") || starts_with(arg,"--output=") {
+            output = i;
+            skip = if arg[1] == 'o' { 3 } else { 9 };
+            if skip == arg.len { format(msg,"empty value for ",arg[..skip-1]); break; }
+        } else if starts_with(arg,"-") { format(msg,"unknown compile option \x60",arg,"\x60"); break; }
+        else if input >= 0 { format(msg,"unexpected extra argument \x60",arg,"\x60 for compile"); break; }
+        else { input = i; }
+        i += 1;
+    }
+    if msg.len == 0 && input < 0 { msg.append("missing <input.wasm> argument for compile"); }
+    if msg.len == 0 && output < 0 { msg.append("missing required \x60-o <output.cwasm>\x60 option for compile"); }
+    if msg.len > 0 {
+        write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n\n"); write_stderr(usage());
+        exit(2);
+    }
+    let path = argv[input];
+    let dest = argv[output][skip..];
+    var raw: u8[>..] = [];
+    if !read_file(path,raw) {
+        format(msg,"failed to read \x60",path,"\x60");
+    } else {
+        let kind = waot::detect_precompiled_kind(raw);
+        if kind != waot::PrecompiledKind.None {
+            format(msg,"\x60",path,"\x60 is already a precompiled ",
+                if kind == waot::PrecompiledKind.CoreModule { "Core WebAssembly module" } else { "WebAssembly Component" },
+                " artifact; \x60wtime-run compile\x60 expects a Core WebAssembly module or Component Model binary");
+        } else if !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
+            format(msg,"\x60",path,"\x60 is not a recognized Core WebAssembly module or Component Model binary");
+        } else {
+            var out: u8[>..] = [];
+            var error: u8[>..] = [];
+            if !wcomp::compile_artifact(raw,fuel,out,error) {
+                format(msg,"failed to compile \x60",path,"\x60: ",error);
+            } else if !write_file_atomic(dest,out) { format(msg,"failed to write \x60",dest,"\x60"); }
+        }
+    }
+    if msg.len > 0 {
+        write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
+    }
 }

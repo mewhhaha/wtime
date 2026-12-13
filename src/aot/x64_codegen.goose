@@ -13,6 +13,7 @@ import aot.x64_process;
 import aot.elf;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.store_calls;
 import aot.x64_loops;
 import aot.x64_scalar;
 import aot.x64_tables;
@@ -283,6 +284,9 @@ fn x64_compile_func(
     guards: bool,
     dispatch: i64[>..]&,
     pgo: Pgo&,
+    store_stack_trap: i64 = -1,
+    fuel_trap: i64 = -1,
+    costs: const u64[:] = [],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -295,7 +299,8 @@ fn x64_compile_func(
     let fn_lbl = func_lbls[(m.imported_funcs as i64) + body_idx];
     x64_bind(a, fn_lbl);
     let recording = pgo.path.len != 0;
-    let optimize = !recording && (!pgo.mixed || pgo.hot[body_idx]);
+    let store = store_stack_trap >= 0;
+    let optimize = !store && !recording && (!pgo.mixed || pgo.hot[body_idx]);
     if recording { x64_count(a, 40 + body_idx * 8); }
     if optimize && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
@@ -311,6 +316,16 @@ fn x64_compile_func(
     var result_slots = fn_ty.len2;
     for i in fn_ty.len2 {
         if m.val_types[fn_ty.start2 + i].kind == wtype::ValKind.V128 { result_slots += 1; }
+    }
+    // A Store may re-enter through an import. Bound the locals, saved
+    // control heights and operand stack before entering this frame.
+    if store {
+        let needed = (frame_bytes as i64)+16*body.insns_len+4096;
+        x64_mov_rr(a,true,RAX,RSP);
+        x64_sub_ri(a,true,RAX,needed as i32);
+        x64_mov_rm(a,true,RDX,R15,40);
+        x64_cmp_rr(a,true,RAX,RDX);
+        x64_jcc(a,CC_B,store_stack_trap);
     }
     // Prologue: save RBP, set RBP = RSP, allocate local slots
     x64_push(a, RBP);
@@ -334,6 +349,7 @@ fn x64_compile_func(
         }
     }
 
+    if store { x64_sub_ri(a,true,RSP,(body.insns_len*8) as i32); }
     let epilogue_lbl = x64_new_label(a);
     var blocks: X64Block[>..<] = [];
     blocks.push(X64Block {
@@ -355,6 +371,9 @@ fn x64_compile_func(
         let ins = m.insns[ip];
         let op = ins.opcode;
 
+        if fuel_trap >= 0 { store_debit(a,costs[ip],fuel_trap); }
+        let save_slot = -frame_bytes - (blocks.len * 8) as i32;
+        let arity: i64 = if store && (ins.u64_val as! i64) != -64 { 1 } else { 0 };
         if op == 0x00 {
             x64_jmp(a, traps.unreachable);
         } else if op >= 0xfd00 && op <= 0xfdff {
@@ -366,15 +385,18 @@ fn x64_compile_func(
         } else if op == 0x02 || op == 0x03 {
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
+            if store { x64_mov_mr(a,true,RBP,save_slot,RSP); }
             x64_bind(a, sl);
-            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: 0, is_loop: op == 0x03, position: ip - body.insns_start });
+            if store && op == 0x03 { x64_mov_rm(a,true,RSP,RBP,save_slot); }
+            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03, position: ip - body.insns_start });
         } else if op == 0x04 {
             let el = x64_new_label(a);
             let els = x64_new_label(a);
             x64_pop(a, RAX);
+            if store { x64_mov_mr(a,true,RBP,save_slot,RSP); }
             x64_test_rr(a, false, RAX, RAX);
             x64_jcc(a, CC_E, els);
-            blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: 0, is_loop: false });
+            blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: arity, is_loop: false });
         } else if op == 0x05 {
             let bidx = blocks.len - 1;
             x64_jmp(a, blocks[bidx].end_lbl);
@@ -387,6 +409,13 @@ fn x64_compile_func(
             }
             if blocks.len > 0 {
                 x64_bind(a, blk.end_lbl);
+                if store {
+                    // A branch discards intermediate operands while
+                    // retaining the label's result, if present.
+                    if blk.arity == 1 { x64_pop(a,RAX); }
+                    x64_mov_rm(a,true,RSP,RBP,save_slot+8);
+                    if blk.arity == 1 { x64_push(a,RAX); }
+                }
             }
         } else if op == 0x0C {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
@@ -415,6 +444,24 @@ fn x64_compile_func(
             x64_jmp(a, if def_t.is_loop { def_t.start_lbl } else { def_t.end_lbl });
         } else if op == 0x0F {
             x64_jmp(a, epilogue_lbl);
+        } else if store && op == 0x12 {
+            let target, _ = wdec::mod_func_type_idx(m,ins.a);
+            let argc = m.subtypes[target].len1;
+            // Keep the original return address. Copy high slots first
+            // when the next activation needs more argument space.
+            let dest = 16+param_bytes-(8*argc) as i32;
+            x64_mov_rm(a,true,R11,RBP,8);
+            x64_mov_rm(a,true,R10,RBP,0);
+            for i in argc {
+                let pos = ((argc-1-i)*8) as i32;
+                x64_mov_rm(a,true,RAX,RSP,pos);
+                x64_mov_mr(a,true,RBP,dest+pos,RAX);
+            }
+            x64_mov_rr(a,true,RSP,RBP);
+            x64_add_ri(a,true,RSP,dest);
+            x64_mov_rr(a,true,RBP,R10);
+            x64_push(a,R11);
+            x64_jmp(a,func_lbls[ins.a]);
         } else if op == 0x10 || op == 0x12 {
             x64_call(a, func_lbls[ins.a]);
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
@@ -531,6 +578,12 @@ fn x64_compile_func(
             else if op == 0x37 || op == 0x39 { x64_store_idx64(a, R12, RAX, RCX); }
             else if op == 0x3A || op == 0x3C { x64_store_idx8(a, R12, RAX, RCX); }
             else { x64_store_idx16(a, R12, RAX, RCX); }
+        } else if store && op == 0x3F {
+            x64_mov_rr(a,true,RAX,R13);
+            x64_shift_imm(a,true,5,RAX,16);
+            x64_push(a,RAX);
+        } else if store && op == 0x40 {
+            store_grow(a,mem0_is64);
         } else if op == 0x3F {
             x64_mov_rm(a, true, RAX, R15, 0);
             x64_push(a, RAX);

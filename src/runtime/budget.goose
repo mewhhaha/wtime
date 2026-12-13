@@ -233,10 +233,7 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
     return cost;
 }
 
-fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> wtype::Error {
-    if !s.budget.has_fuel { return charge(s,0); }
-    let cached = eng.block_costs.get(ip as u64);
-    if cached { return charge(s,cached); }
+fn block_fuel(eng: const Engine&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> u64 {
     var cost: u64 = 0;
     if entry {
         if arity != 0 || !dead_region(eng,mid,ip,end,true) { cost = block_cost(eng,mid,ip,end); }
@@ -248,6 +245,14 @@ fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: boo
             if cost == 0 { cost = 1; }
         }
     }
+    return cost;
+}
+
+fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> wtype::Error {
+    if !s.budget.has_fuel { return charge(s,0); }
+    let cached = eng.block_costs.get(ip as u64);
+    if cached { return charge(s,cached); }
+    let cost = block_fuel(eng,mid,ip,end,entry,arity);
     let _ = eng.block_costs.insert(ip as u64,cost);
     return charge(s,cost);
 }
