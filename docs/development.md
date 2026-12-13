@@ -198,6 +198,12 @@ Run `python3 -B scripts/check_aot_numbers.py --oracle /path/to/rust/wtime-aot`. 
 
 The Linux x64 build uses `--init-export _start` for the Goose C API library. This validates the named function as the module initializer and runs it once before the first guest call. The compiler reserves the declared virtual memory range up to 16 GiB for explicitly bounded memory64 modules. The library uses guard pages to commit only the current memory. Its test loads the shared library, passes in an addition module, validates, compiles, instantiates and calls it with positive and negative inputs. This exercises the scalar interface in [wtime_c_api.goose](../src/wtime_c_api.goose). Consumers of [wtime.h](../include/wtime.h) still need the opaque object API, lifecycle, snapshots, WASI and component support from Rust.
 
+## Direct Goose interpreter host
+
+Build the Rust oracle in the 2fe6f48 checkout with `cargo build --locked --manifest-path tools/wtime-goose/Cargo.toml`. Run `python3 -B scripts/check_goose_host.py --oracle /path/to/rust/tools/wtime-goose/target/debug/wtime-goose` in the Goose checkout. It compares process exit codes and both byte streams for the same Wasm binaries. For timing reports it checks field names, value types, engine and tier labels and the sum of phase durations.
+
+The first run matched 1/30 cases. After aligning argument parsing, tier diagnostics, timing, entrypoints, traps and unsupported imports, all 30 match. Three additional memory and abort cases also pass. As in the Rust default build only the decoded tier name is accepted for execution. The runtime keeps its automatic execution policy. The bootstrap exposes file operations as booleans, so only common file errors can be inferred. The six Rust numeric and path unit tests and the complete guest import surface require further checks.
+
 ## WASI Preview 1
 
 The [WASI harness](../src/test_wasi.goose) uses the [two-page module](../tests/fixtures/wasi/preview1.wasm) emitted by `build_harness_wasm` in Rust v0.15.0's `tools/wtime-wasi/tests/wasi_preview1.rs`. All 36 imports are exercised at link time. The Goose test invokes the re-exported functions for argument and UTF-8 environment layout, stream limits and EOF, scatter/gather I/O, host and deterministic clocks, seeded and OS randomness, polling, missing memory, cancellation and exit. The CLI tests include exit 0 and 42 followed by an unreachable instruction, plus an actual trap. The test checks preopen names and one level of directory creation and removal.

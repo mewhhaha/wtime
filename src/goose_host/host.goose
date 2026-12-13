@@ -42,10 +42,9 @@ let G_F64_TO_BITS: u32 = 33;
 let G_SQRT: u32 = 34;
 let G_SQRTF: u32 = 35;
 let G_NOOP_VOID: u32 = 90;
-let G_NOOP_ZERO_I32: u32 = 91;
-let G_NOOP_ZERO_I64: u32 = 92;
-let G_NOOP_ZERO_F32: u32 = 93;
-let G_NOOP_ZERO_F64: u32 = 94;
+let G_RESOURCE_DIR: u32 = 91;
+let G_OS_IS_DIR: u32 = 92;
+let G_OS_APPEND_FILE: u32 = 93;
 
 fn goose_bind_module_imports(eng: wrt::Engine&, mod_id: i64, s: wrt::Store&) -> wtype::Error {
     let wasi = wwasi::wasi_register_imports(eng, s);
@@ -62,7 +61,7 @@ fn goose_bind_module_imports(eng: wrt::Engine&, mod_id: i64, s: wrt::Store&) -> 
         if already { continue; }
 
         let st = eng.pool.subtypes[me.subtypes_start + (imp.type_idx as i64)];
-        var hid: u32 = G_NOOP_VOID;
+        var hid: u32 = 0;
         if mname == "goose" {
             if iname == "write" || iname == "print_str" || iname == "print_bytes" { hid = G_WRITE; }
             else if iname == "print_i64" { hid = G_PRINT_I64; }
@@ -85,6 +84,10 @@ fn goose_bind_module_imports(eng: wrt::Engine&, mod_id: i64, s: wrt::Store&) -> 
             else if iname == "gs_os_random_u64" { hid = G_OS_RANDOM_U64; }
             else if iname == "gs_os_file_exists" { hid = G_OS_FILE_EXISTS; }
             else if iname == "gs_os_write_file" { hid = G_OS_WRITE_FILE; }
+            else if iname == "gs_os_append_file" { hid = G_OS_APPEND_FILE; }
+            else if iname == "gs_os_is_dir" { hid = G_OS_IS_DIR; }
+            else if iname == "gs_os_resource_dir" { hid = G_RESOURCE_DIR; }
+            else if iname == "bench_sink" || iname == "emscripten_notify_memory_growth" { hid = G_NOOP_VOID; }
             else if iname == "bench_barrier" { hid = G_BENCH_BARRIER; }
             else if iname == "system" { hid = G_SYSTEM; }
             else if iname == "gs_f32_from_bits" { hid = G_F32_FROM_BITS; }
@@ -95,11 +98,10 @@ fn goose_bind_module_imports(eng: wrt::Engine&, mod_id: i64, s: wrt::Store&) -> 
             else if iname == "gs_sqrtf" { hid = G_SQRTF; }
             else if iname == "exit" || iname == "gs_exit" { hid = G_OS_EXIT; }
         }
-        if hid == G_NOOP_VOID && st.len2 == 1 {
-            if eng.pool.val_types[st.start2].kind == wtype::ValKind.I64 { hid = G_NOOP_ZERO_I64; }
-            else if eng.pool.val_types[st.start2].kind == wtype::ValKind.F32 { hid = G_NOOP_ZERO_F32; }
-            else if eng.pool.val_types[st.start2].kind == wtype::ValKind.F64 { hid = G_NOOP_ZERO_F64; }
-            else { hid = G_NOOP_ZERO_I32; }
+        if hid == 0 {
+            var msg: u8[>..] = [];
+            format(msg, "unsupported direct host import: ", mname, ".", iname);
+            return wtype::err_new(wtype::ErrorKind.Link, msg);
         }
         let packed_id: u32 = ((st.len1 as! u32) << 16) | (hid & 0xFFFF);
         let addr, err = wrt::store_create_module_host_func(eng, s, mod_id, imp.type_idx, wrt::HOST_GOOSE, packed_id);
@@ -137,10 +139,15 @@ fn goose_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error 
     if host_kind == wrt::HOST_WASI {
         return wwasi::wasi_dispatch(s, host_kind, host_id);
     }
-    let maddr: u32 = 0;
+    let maddr = s.wasi_memory as! u32;
     let n_params: i64 = (host_id >> 16) as i64;
     let hid: u32 = host_id & 0xFFFF;
 
+    if (hid == G_WRITE || hid == G_ABORT || hid == G_FORMAT_F64 || hid == G_FORMAT_F32 ||
+        hid == G_OS_WRITE_STDOUT || hid == G_OS_WRITE_STDERR || hid == G_OS_FILE_EXISTS ||
+        hid == G_OS_IS_DIR || hid == G_OS_WRITE_FILE || hid == G_OS_APPEND_FILE) && s.wasi_memory < 0 {
+        return wtype::err_new(wtype::ErrorKind.Host, "host memory is unavailable during module initialization");
+    }
     if hid == G_PRINT_I64 {
         let v = wtype::val_as_i64(s.stack.pop());
         var out: u8[>..] = [];
@@ -249,7 +256,7 @@ fn goose_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error 
         } else {
             msg.append("goose abort");
         }
-        return wtype::err_trap(wtype::TrapCode.Other, msg);
+        return wtype::err_new(wtype::ErrorKind.Host, msg);
     }
     if hid == G_OS_EXIT {
         let v = s.stack.pop();
@@ -274,14 +281,15 @@ fn goose_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error 
         s.stack.push(wtype::val_u64(random_seed()));
         return wtype::err_ok();
     }
-    if hid == G_OS_FILE_EXISTS {
+    if hid == G_OS_FILE_EXISTS || hid == G_OS_IS_DIR {
         var path: u8[>..] = [];
         let e = goose_pop_slice(s, maddr, n_params >= 2, path);
         if !wtype::err_is_ok(e) { return e; }
-        s.stack.push(wtype::val_u32(if file_exists(path) { 1 } else { 0 }));
+        let exists = if hid == G_OS_IS_DIR { is_dir(path) } else { file_exists(path) };
+        s.stack.push(wtype::val_u32(if exists { 1 } else { 0 }));
         return wtype::err_ok();
     }
-    if hid == G_OS_WRITE_FILE {
+    if hid == G_OS_WRITE_FILE || hid == G_OS_APPEND_FILE {
         let wide = n_params >= 4;
         var data: u8[>..] = [];
         let e1 = goose_pop_slice(s, maddr, wide, data);
@@ -289,7 +297,8 @@ fn goose_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error 
         var path: u8[>..] = [];
         let e2 = goose_pop_slice(s, maddr, wide, path);
         if !wtype::err_is_ok(e2) { return e2; }
-        s.stack.push(wtype::val_u32(if write_file(path, data) { 1 } else { 0 }));
+        let ok = if hid == G_OS_APPEND_FILE { append_file(path, data) } else { write_file(path, data) };
+        s.stack.push(wtype::val_u32(if ok { 1 } else { 0 }));
         return wtype::err_ok();
     }
     if hid == G_BENCH_BARRIER {
@@ -331,25 +340,10 @@ fn goose_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error 
         s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(sqrt(f))));
         return wtype::err_ok();
     }
-    // Generic NOOP fallback: pop exact declared param count to keep stack balanced
-    for _ in 0..n_params {
-        let _ = s.stack.pop();
-    }
-    if hid == G_NOOP_ZERO_I32 {
-        s.stack.push(wtype::val_u32(0));
+    if hid == G_NOOP_VOID || hid == G_RESOURCE_DIR {
+        for _ in 0..n_params { let _ = s.stack.pop(); }
+        if hid == G_RESOURCE_DIR { s.stack.push(wtype::val_i32(0)); }
         return wtype::err_ok();
     }
-    if hid == G_NOOP_ZERO_I64 {
-        s.stack.push(wtype::val_u64(0));
-        return wtype::err_ok();
-    }
-    if hid == G_NOOP_ZERO_F32 {
-        s.stack.push(wtype::val_f32_bits(0));
-        return wtype::err_ok();
-    }
-    if hid == G_NOOP_ZERO_F64 {
-        s.stack.push(wtype::val_f64_bits(0));
-        return wtype::err_ok();
-    }
-    return wtype::err_ok();
+    return wtype::err_new(wtype::ErrorKind.Host, "unknown Goose host function");
 }
