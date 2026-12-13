@@ -26,6 +26,7 @@ struct WitParam {
 }
 
 struct WitFunc {
+    asynchronous: bool = false,
     name: WitSpan = WitSpan {},
     params_start: i64 = 0,
     params_len: i64 = 0,
@@ -48,6 +49,11 @@ struct WitInterface {
     types_len: i64 = 0,
 }
 
+struct WitWorldItem {
+    name: WitSpan = WitSpan {},
+    func: i64 = -1,
+}
+
 struct WitWorld {
     name: WitSpan = WitSpan {},
     imports_start: i64 = 0,
@@ -65,7 +71,7 @@ root struct WitDoc {
     funcs: WitFunc[>..] = [],
     params: WitParam[>..] = [],
     typedefs: WitTypeDef[>..] = [],
-    world_items: WitParam[>..] = [],
+    world_items: WitWorldItem[>..] = [],
 }
 
 fn wit_str(d: const WitDoc&, sp: WitSpan) -> const u8[:] {
@@ -135,7 +141,7 @@ fn wit_expect_char(src: const u8[:], pos: i64&, ch: u8) -> bool {
     return false;
 }
 
-fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan) -> bool {
+fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan, asynchronous: bool = false) -> bool {
     if !wit_expect_char(src, pos, '(') { return false; }
     let pstart = doc.params.len;
     while true {
@@ -159,7 +165,7 @@ fn wit_parse_func_sig(doc: WitDoc&, src: const u8[:], pos: i64&, name: WitSpan) 
         res_ty = wit_read_type_expr(src, pos);
     }
     let _ = wit_expect_char(src, pos, ';');
-    doc.funcs.push(WitFunc { name: name, params_start: pstart, params_len: plen, has_result: has_res, result_ty: res_ty });
+    doc.funcs.push(WitFunc { name: name, asynchronous: asynchronous, params_start: pstart, params_len: plen, has_result: has_res, result_ty: res_ty });
     return true;
 }
 
@@ -200,6 +206,7 @@ fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
                         if pos >= src.len { err.append("unclosed type definition"); return false, err; }
                         if src[pos] == '}' { pos += 1; break; }
                         let fname = wit_read_ident(src, pos);
+                        if fname.len == 0 { err.append("expected field name"); return false, err; }
                         var fty = WitSpan {};
                         wit_skip_ws(src, pos);
                         if pos < src.len && src[pos] == ':' {
@@ -255,7 +262,7 @@ fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
             if !wit_expect_char(src, pos, '{') { err.append("expected '{' after world name"); return false, err; }
             let imp_start = doc.world_items.len;
             var imp_cnt: i64 = 0;
-            var exp_items: WitParam[>..] = [];
+            var exp_items: WitWorldItem[>..] = [];
             while true {
                 wit_skip_ws(src, pos);
                 if pos >= src.len { err.append("unclosed world"); return false, err; }
@@ -263,14 +270,30 @@ fn wit_parse(src: const u8[:], doc: WitDoc&) -> bool, u8[>..] {
                 let ik = wit_read_ident(src, pos);
                 let iks = src[ik.start..ik.start + ik.len];
                 if iks == "import" || iks == "export" {
-                    let target = wit_read_type_expr(src, pos);
-                    let _ = wit_expect_char(src, pos, ';');
+                    let name = wit_read_ident(src, pos);
+                    if name.len == 0 { err.append("expected world item name"); return false, err; }
+                    var item = WitWorldItem { name: name, .. };
+                    if wit_expect_char(src, pos, ':') {
+                        var kind = wit_read_ident(src, pos);
+                        let asynchronous = src[kind.start..kind.start + kind.len] == "async";
+                        if asynchronous { kind = wit_read_ident(src, pos); }
+                        if src[kind.start..kind.start + kind.len] == "func" {
+                            item.func = doc.funcs.len;
+                            if !wit_parse_func_sig(doc, src, pos, name, asynchronous) {
+                                err.append("invalid world function signature");
+                                return false, err;
+                            }
+                        } else {
+                            // Preserve qualified paths for the interface resolver.
+                            pos = name.start;
+                            item.name = wit_read_type_expr(src, pos);
+                            let _ = wit_expect_char(src, pos, ';');
+                        }
+                    } else { let _ = wit_expect_char(src, pos, ';'); }
                     if iks == "import" {
-                        doc.world_items.push(WitParam { name: ik, ty: target });
+                        doc.world_items.push(item);
                         imp_cnt += 1;
-                    } else {
-                        exp_items.push(WitParam { name: ik, ty: target });
-                    }
+                    } else { exp_items.push(item); }
                 } else {
                     while pos < src.len && src[pos] != ';' && src[pos] != '}' { pos += 1; }
                     if pos < src.len && src[pos] == ';' { pos += 1; }

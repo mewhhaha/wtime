@@ -25,7 +25,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 | **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
 | **`wtime-probe`** | `src/wtime_probe.goose` | Development tool for [isolated validation and execution comparisons](docs/development.md#probe-and-feature-profiles) |
 | **`wtime-run`** | `src/wtime_run.goose` | Component Model binary decoder/validator (`0x0d`), WIT parser, Canonical ABI helpers, and runner |
-| **`wtime-bindgen`** | `src/wtime_bindgen.goose` | WIT-to-Goose and WIT-to-Rust host/guest bindings generator |
+| **`wtime-bindgen`** | `src/wtime_bindgen.goose` | [WIT bindings](docs/development.md#binding-generator) for scalar Rust host functions and Goose interface declarations |
 | **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | Exported C99 embedding ABI compiled to `libwtime_c_api.so` |
 
 ---

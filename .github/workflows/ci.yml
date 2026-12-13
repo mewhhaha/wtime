@@ -65,6 +65,12 @@ jobs:
           python3 -B scripts/check_goose_host.py --oracle "$oracle"
           python3 -B scripts/check_goose_imports.py --oracle "$oracle"
 
+      - name: Compare bindgen CLI and generated host source against Rust v0.15.0
+        run: |
+          reference=.cache/rust-oracle/tools/wtime-bindgen
+          cargo build --locked --manifest-path "$reference/Cargo.toml"
+          python3 -B scripts/check_bindgen.py --oracle "$reference/target/debug/wtime-bindgen"
+
       - name: Check release inputs, profiles and generated execution vectors
         run: |
           python3 -B -m unittest discover -s tools/checks/tests
