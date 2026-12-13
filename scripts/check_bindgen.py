@@ -64,6 +64,22 @@ def main():
     parser.add_argument("--guest-execution", action="store_true", help="Compile a wasm32 guest and execute it with Node")
     args = parser.parse_args()
     programs = {
+        "rename-type": """interface colors { enum color { red, blue } }
+            world base { use colors.{color}; export paint: func(x: color); }
+            world child { include base with { color as tone } export ink: func(x: tone); }""",
+        "shared-import": """package test:merge; interface api { read: func(); }
+            world base { import api; } world app { import api; include base; }""",
+        "type-conflict": """interface types { enum a { y } enum b { z } }
+            world base { use types.{a}; }
+            world child { use types.{b}; include base with { a as b } }""",
+        "rename": """package demo:inc;
+            world base { export a: func(x: u32) -> u64; import b: func(); }
+            world derived { include base with { a as renamed, b as other } }""",
+        "cycle": "world a { include b; } world b { include a; }",
+        "missing-member": "interface foo {} interface z { use foo.{aa}; }",
+        "missing-alias": "use missing as foo; interface z { use foo.{aa}; }",
+        "missing-known": "package pkg:x; interface z { use pkg:x/foo.{aa}; }",
+        "opaque": "package pkg:x; interface z { use abc:y/foo.{aa}; f: func(x: aa); }",
         "demo": """package demo:cli@0.1.0;
             world cli-world { export greet: func(name: string) -> string; }""",
         "scalar": """package demo:math;
@@ -250,6 +266,7 @@ def main():
                   (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
     cases.extend([[name + ".wit", "--guest", "--derive-serde"]
                   for name in ("flags8", "flags33", "flags65", "records", "handles")])
+    cases.extend([["rename.wit", "--world", "derived"], ["rename.wit", "--guest", "--world", "derived"]])
     cases.extend([["inline.wit", "--guest", "--world", "b"], ["shared.wit", "--guest", "--world", "client"],
                   ["demo.wit", "--guest", "-o", "out.rs"], ["directory", "--guest"], ["directory"], ["packages", "--guest"]])
     passed = 0

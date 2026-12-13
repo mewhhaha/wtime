@@ -16,6 +16,7 @@ fn emit_host_types(out: u8[>..]&, registrations: u8[>..]&, doc: const wcomp::Wit
     for i in ids.len {
         let td = doc.typedefs[ids[i]];
         let origin = type_origin(doc, ids[i]);
+        if origin.owner < 0 { err.append("unresolved WIT type import"); return; }
         let name = wcomp::wit_str(doc, labels[i]);
         if origin.owner == index && name == wcomp::wit_str(doc, origin.name) {
             var rust: u8[>..] = [];

@@ -89,13 +89,28 @@ fn same_named_type(doc: const wcomp::WitDoc&, left: i64, right: i64) -> bool {
     return true;
 }
 
+// Bindings include root interfaces and dependency interfaces exposed by
+// root worlds. Other packages can supply definitions without owning a
+// generated module.
+fn emitted_interface(doc: const wcomp::WitDoc&, idx: i64) -> bool {
+    let root = wcomp::wit_str(doc, doc.package_name);
+    if wcomp::wit_str(doc, doc.interfaces[idx].package_name) == root { return true; }
+    for w in doc.worlds {
+        if wcomp::wit_str(doc, w.package_name) != root { continue; }
+        for i in w.imports_start..w.exports_start+w.exports_len {
+            if doc.world_items[i].iface == idx { return true; }
+        }
+    }
+    return false;
+}
+
 fn type_origin(doc: const wcomp::WitDoc&, definition: i64) -> TypeOrigin {
     // Match the reference order by function count, module and WIT name.
     var best = TypeOrigin {};
     var best_module: u8[>..] = [];
     for idx in doc.interfaces.len {
         let iface = doc.interfaces[idx];
-        if wcomp::wit_str(doc, iface.package_name) != wcomp::wit_str(doc, doc.package_name) { continue; }
+        if !emitted_interface(doc, idx) { continue; }
         var label = wcomp::WitSpan {};
         for i in iface.types_start..iface.types_start+iface.types_len {
             if !same_named_type(doc, definition, i) { continue; }

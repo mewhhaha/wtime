@@ -1,6 +1,7 @@
 namespace wcomp;
 
 import std;
+import component.semver;
 
 enum WitItemKind {
     Interface,
@@ -52,6 +53,8 @@ struct WitUse {
 }
 
 struct WitInterface {
+    source: WitSpan = WitSpan {},
+    link_name: WitSpan = WitSpan {},
     inline_item: bool = false,
     package_name: WitSpan = WitSpan {},
     uses_start: i64 = 0,
@@ -69,7 +72,24 @@ struct WitWorldItem {
     iface: i64 = -1,
 }
 
+struct WitInclude {
+    target: WitSpan,
+    start: i64,
+    count: i64,
+    world: i64 = -1,
+}
+
+struct WitAlias {
+    package_name: WitSpan,
+    original: WitSpan,
+    local: WitSpan,
+}
+
 struct WitWorld {
+    package_name: WitSpan = WitSpan {},
+    source: WitSpan = WitSpan {},
+    includes_start: i64 = 0,
+    includes_len: i64 = 0,
     uses_start: i64 = 0,
     uses_len: i64 = 0,
     name: WitSpan = WitSpan {},
@@ -85,6 +105,9 @@ root struct WitDoc {
     package_name: WitSpan = WitSpan {},
     interfaces: WitInterface[>..] = [],
     worlds: WitWorld[>..] = [],
+    includes: WitInclude[>..] = [],
+    renames: WitAlias[>..] = [],
+    aliases: WitAlias[>..] = [],
     uses: WitUse[>..] = [],
     world_uses: WitUse[>..] = [],
     funcs: WitFunc[>..] = [],
@@ -256,7 +279,7 @@ fn wit_resource(doc: WitDoc&, src: const u8[:], pos: i64&) -> bool {
     return true;
 }
 
-fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, inline_item: bool, err: u8[>..]&) -> bool {
+fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, path: WitSpan, inline_item: bool, err: u8[>..]&) -> bool {
     if !wit_expect_char(src, pos, '{') { err.append("expected '{' after interface name"); return false; }
     let ustart = doc.uses.len;
     let fstart = doc.funcs.len;
@@ -325,6 +348,8 @@ fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, inli
     }
     for i in fstart..doc.funcs.len { doc.funcs[i].scope = doc.interfaces.len; }
     doc.interfaces.push(WitInterface {
+        source: path,
+        link_name: WitSpan {},
         inline_item: inline_item,
         package_name: doc.package_name,
         uses_start: ustart,
@@ -339,6 +364,7 @@ fn wit_interface(doc: WitDoc&, src: const u8[:], pos: i64&, iname: WitSpan, inli
 }
 
 fn wit_interface_id(doc: const WitDoc&, iface: WitInterface, out: u8[>..]&) {
+    if iface.link_name.len > 0 { out.append(wit_str(doc, iface.link_name)); return; }
     let pkg = wit_str(doc, iface.package_name);
     var at = pkg.len;
     for i in pkg.len { if pkg[i] == '@' { at = i; break; } }
@@ -347,41 +373,161 @@ fn wit_interface_id(doc: const WitDoc&, iface: WitInterface, out: u8[>..]&) {
     if !iface.inline_item { out.append(pkg[at..]); }
 }
 
-fn wit_resolve_interface(doc: const WitDoc&, name: WitSpan, pkg: WitSpan) -> i64 {
+fn wit_resolve_alias(doc: const WitDoc&, name: WitSpan, pkg: WitSpan) -> WitSpan {
+    var current = name;
+    for depth in doc.aliases.len {
+        var changed = false;
+        for alias in doc.aliases {
+            if wit_str(doc, alias.package_name) == wit_str(doc, pkg) && wit_str(doc, current) == wit_str(doc, alias.local) {
+                current = alias.original;
+                changed = true;
+                break;
+            }
+        }
+        if !changed { break; }
+    }
+    return current;
+}
+
+fn wit_resolve_interface(doc: const WitDoc&, target: WitSpan, pkg: WitSpan) -> i64 {
+    let name = wit_resolve_alias(doc, target, pkg);
+    var best: u8[>..] = [];
+    var selected: i64 = -1;
     for j in doc.interfaces.len {
         let iface = doc.interfaces[j];
-        if iface.inline_item { continue; }
+        if iface.inline_item || iface.link_name.len > 0 { continue; }
         if wit_str(doc, pkg) == wit_str(doc, iface.package_name) && wit_str(doc, name) == wit_str(doc, iface.name) { return j; }
         var link: u8[>..] = [];
         wit_interface_id(doc, iface, link);
         if wit_str(doc, name) == link { return j; }
+        if wit_candidate(wit_str(doc, name), link, best) { best.clear(); best.append(link); selected = j; }
     }
+    return selected;
+}
+
+// A versioned import keeps its requested linker key even when its types
+// come from a compatible declaration. Share the declaration's ranges.
+fn wit_link_interface(doc: WitDoc&, id: i64, target: WitSpan) -> i64 {
+    let name = wit_str(doc, target);
+    if split_at(name, '@') == name.len { return id; }
+    var iface = doc.interfaces[id];
+    var key: u8[>..] = [];
+    wit_interface_id(doc, iface, key);
+    if name == key { return id; }
+    for i in doc.interfaces.len {
+        if wit_str(doc, doc.interfaces[i].link_name) == name { return i; }
+    }
+    iface.link_name = target;
+    // Function signatures refer to the module in which they are emitted.
+    let first = doc.funcs.len;
+    for i in iface.funcs_start..iface.funcs_start+iface.funcs_len {
+        var f = doc.funcs[i];
+        f.scope = doc.interfaces.len;
+        doc.funcs.push(f);
+    }
+    iface.funcs_start = first;
+    doc.interfaces.push(iface);
+    return doc.interfaces.len-1;
+}
+
+fn wit_external(doc: const WitDoc&, target: WitSpan) -> bool {
+    let name = wit_str(doc, target);
+    let slash = split_at(name, '/');
+    if slash == name.len { return false; }
+    for iface in doc.interfaces {
+        let pkg = wit_str(doc, iface.package_name);
+        if pkg[..split_at(pkg, '@')] == name[..slash] { return false; }
+    }
+    for world in doc.worlds {
+        let pkg = wit_str(doc, world.package_name);
+        if pkg[..split_at(pkg, '@')] == name[..slash] { return false; }
+    }
+    return true;
+}
+
+fn wit_definition(doc: WitDoc&, item: WitUse, id: i64, err: u8[>..]&) -> i64 {
+    if id < 0 {
+        // Out-of-tree types are opaque resources until their package is supplied.
+        doc.typedefs.push(WitTypeDef { kind: WitItemKind.Resource, name: item.local, .. });
+        return doc.typedefs.len-1;
+    }
+    let iface = doc.interfaces[id];
+    let name = wit_str(doc, item.original);
+    for i in iface.types_start..iface.types_start+iface.types_len {
+        if wit_str(doc, doc.typedefs[i].name) == name { return i; }
+    }
+    for i in iface.uses_start..iface.uses_start+iface.uses_len {
+        if wit_str(doc, doc.uses[i].local) == name { return doc.uses[i].definition; }
+    }
+    format(err, "interface '", wit_str(doc, item.source), "' does not export type '", name, "'");
     return -1;
 }
 
-fn wit_definition(doc: const WitDoc&, item: WitUse, pkg: WitSpan) -> i64 {
-    var current = item;
-    var owner = pkg;
-    // Bound alias traversal by the number of declarations, including on cycles.
-    for depth in doc.uses.len + 1 {
-        let id = wit_resolve_interface(doc, current.source, owner);
-        if id < 0 { return -1; }
-        let iface = doc.interfaces[id];
-        for i in iface.types_start..iface.types_start + iface.types_len {
-            if wit_str(doc, doc.typedefs[i].name) == wit_str(doc, current.original) { return i; }
+fn wit_unresolved(doc: const WitDoc&, raw: WitSpan, pkg: WitSpan, kind: const u8[:], err: u8[>..]&) {
+    let name = wit_str(doc, raw);
+    let target = wit_str(doc, wit_resolve_alias(doc, raw, pkg));
+    format(err, "unresolved WIT ", kind, " '", name, "'");
+    if target != name { format(err, " (aliased to '", target, "')"); }
+}
+
+fn wit_interface_error(doc: const WitDoc&, paths: const u8[:], iface: WitInterface, err: u8[>..]&) {
+    format(err, "in '", paths[iface.source.start..iface.source.start+iface.source.len], "' (interface '", wit_str(doc, iface.name), "'): ");
+}
+
+// Bind declarations before looking up members. A use of a local interface
+// depends on its entire type environment, even when the member is direct.
+fn wit_resolve_uses(doc: WitDoc&, paths: const u8[:], err: u8[>..]&) {
+    var done: bool[>..] = [];
+    var targets: i64[>..] = [];
+    done.resize(doc.interfaces.len, false);
+    targets.resize(doc.uses.len, -1);
+    for iface in doc.interfaces {
+        for i in iface.uses_start..iface.uses_start+iface.uses_len {
+            let raw = doc.uses[i].source;
+            let id = wit_resolve_interface(doc, raw, iface.package_name);
+            if id < 0 && !wit_external(doc, wit_resolve_alias(doc, raw, iface.package_name)) { targets[i] = -2; }
+            else { targets[i] = id; }
         }
-        var found = false;
-        for i in iface.uses_start..iface.uses_start + iface.uses_len {
-            if wit_str(doc, doc.uses[i].local) == wit_str(doc, current.original) {
-                current = doc.uses[i];
-                owner = iface.package_name;
-                found = true;
-                break;
-            }
-        }
-        if !found { break; }
     }
-    return -1;
+    while true {
+        var pending: i64 = -1;
+        var edge: i64 = -1;
+        var progress = false;
+        for id in doc.interfaces.len {
+            if done[id] { continue; }
+            let iface = doc.interfaces[id];
+            var ready = true;
+            for i in iface.uses_start..iface.uses_start+iface.uses_len {
+                let target = targets[i];
+                if target == -2 || (target >= 0 && !done[target]) {
+                    if pending < 0 { pending = id; edge = i; }
+                    ready = false;
+                    break;
+                }
+            }
+            if !ready { continue; }
+            for i in iface.uses_start..iface.uses_start+iface.uses_len {
+                let item = doc.uses[i];
+                var message: u8[>..] = [];
+                let definition = wit_definition(doc, item, targets[i], message);
+                if definition < 0 {
+                    wit_interface_error(doc, paths, iface, err);
+                    err.append(message);
+                    return;
+                }
+                doc.uses[i].definition = definition;
+            }
+            done[id] = true;
+            progress = true;
+        }
+        if pending < 0 { return; }
+        if !progress {
+            let iface = doc.interfaces[pending];
+            wit_interface_error(doc, paths, iface, err);
+            wit_unresolved(doc, doc.uses[edge].source, iface.package_name, "interface reference", err);
+            return;
+        }
+    }
 }
 
 // Offsets are relative to the concatenated WIT input. A package header
@@ -457,15 +603,36 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
         if kws == "package" {
             doc.has_package = true;
             doc.package_name = wit_package(src, pos);
+            let name = wit_str(doc, doc.package_name);
+            let at = split_at(name, '@');
+            if at < name.len && parse_semver(name[at+1..]).major.len == 0 {
+                let base = if file > 0 { files[file-1].start } else { 0 };
+                if file > 0 { format(err, "in '", paths[path.start..path.start+path.len], "': "); }
+                if at+1 == name.len { err.append("expected semver version after '@'"); }
+                else { format(err, "invalid semver version '", name[at+1..], "' after '@'"); }
+                format(err, " at offset ", doc.package_name.start-base+at+1);
+                return false, err;
+            }
+        } else if kws == "use" {
+            let item = wit_target(src, pos);
+            var local = item;
+            let rename = wit_read_ident(src, pos);
+            if rename.len > 0 {
+                if wit_str(doc, rename) != "as" { err.append("invalid top-level alias"); return false, err; }
+                local = wit_read_ident(src, pos);
+            }
+            if item.len == 0 || local.len == 0 || !wit_expect_char(src, pos, ';') { err.append("invalid top-level use"); return false, err; }
+            doc.aliases.push(WitAlias { package_name: doc.package_name, original: item, local: local });
         } else if kws == "interface" {
             let iname = wit_read_ident(src, pos);
             if !wit_declare(doc, declarations, paths, path, iname, false, err) { return false, err; }
-            if !wit_interface(doc, src, pos, iname, false, err) { return false, err; }
+            if !wit_interface(doc, src, pos, iname, path, false, err) { return false, err; }
         } else if kws == "world" {
             let wname = wit_read_ident(src, pos);
             if !wit_declare(doc, declarations, paths, path, wname, true, err) { return false, err; }
             if !wit_expect_char(src, pos, '{') { err.append("expected '{' after world name"); return false, err; }
             let ustart = doc.world_uses.len;
+            let includes_start = doc.includes.len;
             let imp_start = doc.world_items.len;
             var imp_cnt: i64 = 0;
             var exp_items: WitWorldItem[>..] = [];
@@ -475,7 +642,32 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
                 if src[pos] == '}' { pos += 1; break; }
                 let ik = wit_read_ident(src, pos);
                 let iks = src[ik.start..ik.start + ik.len];
-                if iks == "use" {
+                if iks == "include" {
+                    let target = wit_target(src, pos);
+                    if target.len == 0 { err.append("missing world name in include"); return false, err; }
+                    let start = doc.renames.len;
+                    if !wit_expect_char(src, pos, ';') {
+                        let keyword = wit_read_ident(src, pos);
+                        if wit_str(doc, keyword) != "with" || !wit_expect_char(src, pos, '{') {
+                            err.append("expected ';' or 'with' after world include"); return false, err;
+                        }
+                        while !wit_expect_char(src, pos, '}') {
+                            let original = wit_read_ident(src, pos);
+                            let as_kw = wit_read_ident(src, pos);
+                            let local = wit_read_ident(src, pos);
+                            if original.len == 0 || wit_str(doc, as_kw) != "as" || local.len == 0 {
+                                err.append("invalid include rename"); return false, err;
+                            }
+                            doc.renames.push(WitAlias { package_name: doc.package_name, original: original, local: local });
+                            if !wit_expect_char(src, pos, ',') {
+                                if !wit_expect_char(src, pos, '}') { err.append("unclosed include rename"); return false, err; }
+                                break;
+                            }
+                        }
+                        let _ = wit_expect_char(src, pos, ';');
+                    }
+                    doc.includes.push(WitInclude { target: target, start: start, count: doc.renames.len-start, .. });
+                } else if iks == "use" {
                     if !wit_use(src, pos, doc.world_uses) { err.append("invalid world use"); return false, err; }
                 } else if iks == "import" || iks == "export" {
                     let name = wit_read_ident(src, pos);
@@ -493,7 +685,7 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
                             }
                         } else if src[kind.start..kind.start + kind.len] == "interface" {
                             item.iface = doc.interfaces.len;
-                            if !wit_interface(doc, src, pos, name, true, err) { return false, err; }
+                            if !wit_interface(doc, src, pos, name, path, true, err) { return false, err; }
                             let _ = wit_expect_char(src, pos, ';');
                         } else {
                             // Preserve qualified paths for the interface resolver.
@@ -514,6 +706,10 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
             let exp_start = doc.world_items.len;
             for ei in exp_items { doc.world_items.push(ei); }
             doc.worlds.push(WitWorld {
+                package_name: doc.package_name,
+                source: path,
+                includes_start: includes_start,
+                includes_len: doc.includes.len-includes_start,
                 uses_start: ustart,
                 uses_len: doc.world_uses.len - ustart,
                 name: wname,
@@ -527,22 +723,252 @@ fn wit_parse_sources(src: const u8[:], doc: WitDoc&, files: const WitSource[:], 
             return false, err;
         }
     }
-    // Resolve named world references after all interfaces, including forward declarations.
-    for i in doc.world_items.len {
-        let item = doc.world_items[i];
-        if item.func != -1 || item.iface != -1 { continue; }
-        let id = wit_resolve_interface(doc, item.name, doc.package_name);
-        doc.world_items[i].iface = id;
-    }
-    for iface in doc.interfaces {
-        for i in iface.uses_start..iface.uses_start + iface.uses_len {
-            let definition = wit_definition(doc, doc.uses[i], iface.package_name);
-            doc.uses[i].definition = definition;
+    wit_resolve_uses(doc, paths, err);
+    if err.len > 0 { return false, err; }
+    for idx in doc.worlds.len {
+        let w = doc.worlds[idx];
+        for i in w.imports_start..w.exports_start+w.exports_len {
+            let item = doc.world_items[i];
+            if item.func != -1 || item.iface != -1 { continue; }
+            let id = wit_resolve_interface(doc, item.name, w.package_name);
+            let target = wit_resolve_alias(doc, item.name, w.package_name);
+            if id >= 0 {
+                let link = wit_link_interface(doc, id, target);
+                doc.world_items[i].iface = link;
+            } else if !wit_external(doc, target) {
+                wit_world_error(doc, paths, w, err);
+                wit_unresolved(doc, item.name, w.package_name, "interface reference", err);
+                return false, err;
+            }
+        }
+        for i in w.uses_start..w.uses_start+w.uses_len {
+            let item = doc.world_uses[i];
+            let id = wit_resolve_interface(doc, item.source, w.package_name);
+            if id < 0 && !wit_external(doc, wit_resolve_alias(doc, item.source, w.package_name)) {
+                wit_world_error(doc, paths, w, err);
+                wit_unresolved(doc, item.source, w.package_name, "interface reference", err);
+                return false, err;
+            }
+            var message: u8[>..] = [];
+            let definition = wit_definition(doc, item, id, message);
+            if definition < 0 {
+                wit_world_error(doc, paths, w, err);
+                err.append(message);
+                return false, err;
+            }
+            doc.world_uses[i].definition = definition;
         }
     }
-    for i in doc.world_uses.len {
-        let definition = wit_definition(doc, doc.world_uses[i], doc.package_name);
-        doc.world_uses[i].definition = definition;
-    }
+    wit_expand_includes(doc, paths, err);
+    if err.len > 0 { return false, err; }
     return true, err;
+}
+
+fn wit_target(src: const u8[:], pos: i64&) -> WitSpan {
+    wit_skip_ws(src, pos);
+    let st = pos;
+    while pos < src.len {
+        let c = src[pos];
+        if !is_wit_ident(c) && c != ':' && c != '/' && c != '@' && c != '.' && c != '+' { break; }
+        pos += 1;
+    }
+    return WitSpan { start: st, len: pos-st };
+}
+
+fn wit_world_id(doc: const WitDoc&, target: WitSpan, pkg: WitSpan) -> i64 {
+    let name = wit_str(doc, wit_resolve_alias(doc, target, pkg));
+    var best: u8[>..] = [];
+    var selected: i64 = -1;
+    for i in doc.worlds.len {
+        let w = doc.worlds[i];
+        if wit_str(doc, pkg) == wit_str(doc, w.package_name) && wit_str(doc, w.name) == name { return i; }
+        var link: u8[>..] = [];
+        wit_interface_id(doc, WitInterface { package_name: w.package_name, name: w.name, .. }, link);
+        if name == link { return i; }
+        if wit_candidate(name, link, best) { best.clear(); best.append(link); selected = i; }
+    }
+    return selected;
+}
+
+fn wit_world_error(doc: const WitDoc&, paths: const u8[:], w: WitWorld, err: u8[>..]&) {
+    format(err, "in '", paths[w.source.start..w.source.start+w.source.len], "' (world '", wit_str(doc, w.name), "'): ");
+}
+
+fn wit_include_items(doc: WitDoc&, path_bytes: const u8[:], w: WitWorld, inc: WitInclude,
+    exports: bool, dest: i64, err: u8[>..]&) {
+    let base = doc.worlds[inc.world];
+    let start = if exports { base.exports_start } else { base.imports_start };
+    let count = if exports { base.exports_len } else { base.imports_len };
+    let first = doc.world_items.len;
+    for i in start..start+count {
+        var item = doc.world_items[i];
+        var renamed = false;
+        for j in inc.start..inc.start+inc.count {
+            let rename = doc.renames[j];
+            if wit_str(doc, item.name) != wit_str(doc, rename.original) { continue; }
+            renamed = true;
+            item.name = rename.local;
+            if item.func >= 0 {
+                var function = doc.funcs[item.func];
+                function.name = item.name;
+                item.func = doc.funcs.len;
+                doc.funcs.push(function);
+            }
+            break;
+        }
+        var shared = false;
+        for j in dest..doc.world_items.len {
+            if wit_str(doc, item.name) != wit_str(doc, doc.world_items[j].name) { continue; }
+            if j < first && !exports && !renamed && item.iface >= 0 && item.iface == doc.world_items[j].iface {
+                shared = true;
+                break;
+            }
+            wit_world_error(doc, path_bytes, w, err);
+            let kind = if exports { "export" } else { "import" };
+            if j < first {
+                format(err, "conflicting ", kind, " '", wit_str(doc, item.name), "' when including world '", wit_str(doc, inc.target), "'");
+            } else {
+                format(err, "conflicting ", kind, " destination '", wit_str(doc, item.name), "' in 'include ", wit_str(doc, inc.target), " with'");
+            }
+            return;
+        }
+        if !shared { doc.world_items.push(item); }
+    }
+}
+
+fn wit_include_types(doc: WitDoc&, paths: const u8[:], w: WitWorld, inc: WitInclude, dest: i64, err: u8[>..]&) {
+    let base = doc.worlds[inc.world];
+    let first = doc.world_uses.len;
+    for i in base.uses_start..base.uses_start+base.uses_len {
+        var item = doc.world_uses[i];
+        var renamed = false;
+        for j in inc.start..inc.start+inc.count {
+            let rename = doc.renames[j];
+            if wit_str(doc, item.local) != wit_str(doc, rename.original) { continue; }
+            item.local = rename.local;
+            renamed = true;
+            break;
+        }
+        var shared = false;
+        for j in dest..doc.world_uses.len {
+            let existing = doc.world_uses[j];
+            if wit_str(doc, item.local) != wit_str(doc, existing.local) { continue; }
+            if j < first && !renamed && item.definition == existing.definition {
+                shared = true;
+                break;
+            }
+            wit_world_error(doc, paths, w, err);
+            if j < first {
+                format(err, "conflicting type '", wit_str(doc, item.local), "' when including world '", wit_str(doc, inc.target), "'");
+            } else {
+                format(err, "conflicting type destination '", wit_str(doc, item.local), "' in 'include ", wit_str(doc, inc.target), " with'");
+            }
+            return;
+        }
+        if !shared { doc.world_uses.push(item); }
+    }
+}
+
+fn wit_expand_world(doc: WitDoc&, paths: const u8[:], id: i64, err: u8[>..]&) {
+    var w = doc.worlds[id];
+    for i in w.includes_start..w.includes_start+w.includes_len {
+        let inc = doc.includes[i];
+        let base = doc.worlds[inc.world];
+        for j in inc.start..inc.start+inc.count {
+            let key = wit_str(doc, doc.renames[j].original);
+            for k in inc.start..j {
+                if wit_str(doc, doc.renames[k].original) == key {
+                    wit_world_error(doc, paths, w, err);
+                    format(err, "duplicate rename entry '", key, "' in 'include ", wit_str(doc, inc.target), " with { ... }'");
+                    return;
+                }
+            }
+            var found = false;
+            for k in base.imports_start..base.exports_start+base.exports_len {
+                if wit_str(doc, doc.world_items[k].name) == key { found = true; break; }
+            }
+            for k in base.uses_start..base.uses_start+base.uses_len {
+                if wit_str(doc, doc.world_uses[k].local) == key { found = true; break; }
+            }
+            if !found {
+                wit_world_error(doc, paths, w, err);
+                format(err, "world '", wit_str(doc, inc.target), "' does not declare '", key, "' referenced in 'include ... with'");
+                return;
+            }
+        }
+    }
+    let uses_start = doc.world_uses.len;
+    for i in w.uses_start..w.uses_start+w.uses_len {
+        let item = doc.world_uses[i];
+        doc.world_uses.push(item);
+    }
+    for i in w.includes_start..w.includes_start+w.includes_len {
+        let inc = doc.includes[i];
+        wit_include_types(doc, paths, w, inc, uses_start, err);
+        if err.len > 0 { return; }
+    }
+    w.uses_start = uses_start;
+    w.uses_len = doc.world_uses.len-uses_start;
+    for side in 2 {
+        let dest = doc.world_items.len;
+        let start = if side == 0 { w.imports_start } else { w.exports_start };
+        let count = if side == 0 { w.imports_len } else { w.exports_len };
+        for i in start..start+count {
+            let item = doc.world_items[i];
+            doc.world_items.push(item);
+        }
+        for i in w.includes_start..w.includes_start+w.includes_len {
+            let inc = doc.includes[i];
+            wit_include_items(doc, paths, w, inc, side == 1, dest, err);
+            if err.len > 0 { return; }
+        }
+        if side == 0 { w.imports_start = dest; w.imports_len = doc.world_items.len-dest; }
+        else { w.exports_start = dest; w.exports_len = doc.world_items.len-dest; }
+    }
+    doc.worlds[id] = w;
+}
+
+// Resolve after all files have been read. Only copy from fully expanded
+// worlds. A pass without progress indicates an absent world or a cycle.
+fn wit_expand_includes(doc: WitDoc&, paths: const u8[:], err: u8[>..]&) {
+    if doc.includes.len == 0 { return; }
+    var done: bool[>..] = [];
+    done.resize(doc.worlds.len, false);
+    for id in doc.worlds.len {
+        let w = doc.worlds[id];
+        done[id] = w.includes_len == 0;
+        for i in w.includes_start..w.includes_start+w.includes_len {
+            let base = wit_world_id(doc, doc.includes[i].target, w.package_name);
+            doc.includes[i].world = base;
+        }
+    }
+    while true {
+        var progress = false;
+        var pending: i64 = -1;
+        var edge: i64 = -1;
+        for id in doc.worlds.len {
+            if done[id] { continue; }
+            let w = doc.worlds[id];
+            var ready = true;
+            for i in w.includes_start..w.includes_start+w.includes_len {
+                let base = doc.includes[i].world;
+                if base < 0 || !done[base] {
+                    if pending < 0 { pending = id; edge = i; }
+                    ready = false;
+                    break;
+                }
+            }
+            if !ready { continue; }
+            wit_expand_world(doc, paths, id, err);
+            if err.len > 0 { return; }
+            done[id] = true;
+            progress = true;
+        }
+        if pending < 0 { return; }
+        if !progress {
+            wit_world_error(doc, paths, doc.worlds[pending], err);
+            wit_unresolved(doc, doc.includes[edge].target, doc.worlds[pending].package_name, "world include", err);
+            return;
+        }
+    }
 }

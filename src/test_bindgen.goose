@@ -4,6 +4,7 @@ import os;
 import bindgen.ident;
 import bindgen.api;
 import component.wit;
+import component.semver;
 import component.wit_path;
 
 fn check(name: const u8[:], expected: const u8[:], style: wbind::IdentCase = wbind::IdentCase.Snake) {
@@ -19,6 +20,7 @@ fn method(name: const u8[:], expected: const u8[:]) {
 }
 
 fn main() {
+    check_versions();
     check_wit();
     check_api();
     check("type", "r#type");
@@ -95,4 +97,51 @@ fn check_wit() {
     if wcomp::wit_str(d, read.name) != "[method]channel.read" || read.params_len != 1 { exit(1); }
     if wcomp::wit_str(d, d.params[read.params_start].ty) != "borrow<channel>" { exit(1); }
     if wcomp::wit_str(d, open.name) != "[static]channel.open" || !open.asynchronous || open.params_len != 0 { exit(1); }
+}
+
+// Compatibility ranges, prerelease ordering and overflow cases from
+// wtime-component/src/linker.rs.
+fn compatible(a: const u8[:], b: const u8[:], want: bool) {
+    let x = wcomp::parse_semver(a);
+    let y = wcomp::parse_semver(b);
+    if wcomp::semver_compatible(x, y) != want || wcomp::semver_compatible(y, x) != want {
+        print("unexpected compatibility for ", a, " and ", b);
+        exit(1);
+    }
+}
+
+fn newer(a: const u8[:], b: const u8[:]) {
+    let x = wcomp::parse_semver(a);
+    let y = wcomp::parse_semver(b);
+    if !wcomp::semver_newer(x, y) || wcomp::semver_newer(y, x) {
+        print("expected ", a, " to sort after ", b);
+        exit(1);
+    }
+}
+
+fn check_versions() {
+    compatible("0.2.12", "0.2.0", true);
+    compatible("1.0.0", "1.9.4", true);
+    compatible("0.0.1", "0.0.1", true);
+    compatible("0.3.0-rc-2026-03-15", "0.3.0-rc-2026-03-15", true);
+    compatible("0.2.0", "0.3.0", false);
+    compatible("0.2.0", "1.0.0", false);
+    compatible("1.0.0", "2.0.0", false);
+    compatible("0.0.1", "0.0.2", false);
+    compatible("0.2.0", "0.2.0-rc.1", false);
+    compatible("0.3.0-rc-2026-03-15", "0.3.0-rc-2026-03-16", false);
+    compatible("0.2.18446744073709551616", "0.2.1", true);
+    compatible("18446744073709551616.0.1", "18446744073709551617.0.1", false);
+    newer("1.0.0-alpha", "1.0.0-1");
+    newer("1.0.0-alpha.1", "1.0.0-alpha");
+    newer("1.0.0-alpha.2", "1.0.0-alpha.1");
+    newer("1.0.0-alpha.10", "1.0.0-alpha.2");
+    newer("1.0.0-alpha.beta", "1.0.0-alpha.10");
+    newer("1.0.0-beta", "1.0.0-alpha.beta");
+    newer("1.0.0-beta.2", "1.0.0-beta");
+    newer("1.0.0-beta.11", "1.0.0-beta.2");
+    newer("1.0.0-rc.1", "1.0.0-beta.11");
+    newer("1.0.0", "1.0.0-rc.1");
+    newer("1.2.3+build.2", "1.2.3+build.1");
+    newer("0.2.18446744073709551616", "0.2.18446744073709551615");
 }

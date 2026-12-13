@@ -169,6 +169,7 @@ fn select_worlds(doc: const wcomp::WitDoc&, opts: Options, order: i64[>..]&, err
     if !opts.guest && opts.prefix.len == 0 { err.append("invalid bindgen option: module_prefix must not be empty"); return; }
     var found = false;
     for i in doc.worlds.len {
+        if wcomp::wit_str(doc, doc.worlds[i].package_name) != wcomp::wit_str(doc, doc.package_name) { continue; }
         let name = wcomp::wit_str(doc, doc.worlds[i].name);
         if name == opts.world { found = true; }
         var j = order.len;
