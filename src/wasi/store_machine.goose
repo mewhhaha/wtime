@@ -104,7 +104,8 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&)
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     var total: u64 = 0;
     for t,i in m.tables {
-        if t.ty.element.heap.kind != wtype::HeapKind.Func || !t.ty.element.nullable { return false; }
+        let kind = t.ty.element.heap.kind;
+        if !t.ty.element.nullable || (kind != wtype::HeapKind.Func && kind != wtype::HeapKind.Extern) { return false; }
         total += meta.table_caps[i];
         if total > 10000000 { return false; }
     }

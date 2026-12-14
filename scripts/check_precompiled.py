@@ -391,6 +391,26 @@ def check_generator(tmp, rust, runner, conf):
             "ref.null func i32.const 1 table.grow 0 i32.const -1 i32.ne if unreachable end "
             "table.size 0 i32.const 5 i32.ne if unreachable end "
             "i32.const 7 i32.const 4 call_indirect (type $ty) i32.const 14 i32.ne if unreachable end"),
+        "passive elements and fill": (
+            "(type $ty (func (result i32))) (table 5 funcref) "
+            "(func $f (type $ty) i32.const 77) (elem $e funcref (ref.func $f) (ref.null func))",
+            "i32.const 1 ref.func $f i32.const 3 table.fill 0 "
+            "i32.const 2 i32.const 0 i32.const 2 table.init $e "
+            "elem.drop $e elem.drop $e "
+            "i32.const 5 i32.const 0 i32.const 0 table.init $e "
+            "i32.const 0 table.get 0 ref.is_null i32.eqz if unreachable end "
+            "i32.const 1 call_indirect (type $ty) i32.const 77 i32.ne if unreachable end "
+            "i32.const 2 call_indirect (type $ty) i32.const 77 i32.ne if unreachable end "
+            "i32.const 3 table.get 0 ref.is_null i32.eqz if unreachable end"),
+        "mixed table32 and table64": (
+            "(type $ty (func (result i32))) (table $src 1 funcref) (table $dst i64 3 3 funcref) "
+            "(func $f (type $ty) i32.const 77) (elem $e func $f)",
+            "i32.const 0 i32.const 0 i32.const 1 table.init $src $e "
+            "i64.const 2 i32.const 0 i32.const 1 table.copy $dst $src "
+            "i64.const 2 call_indirect $dst (type $ty) i32.const 77 i32.ne if unreachable end "
+            "i64.const 0 ref.func $f i64.const 2 table.fill $dst "
+            "i64.const 0 i64.const 1 i64.const 2 table.copy $dst $dst "
+            "i64.const 0 call_indirect $dst (type $ty) i32.const 77 i32.ne if unreachable end"),
         "indirect spilled arguments": (
             "(type $ty (func (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32))) "
             "(func $pick (type $ty) local.get 1 local.get 7 i32.add) "

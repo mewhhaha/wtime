@@ -142,7 +142,7 @@ fn native_table_links(eng: wrt::Engine&, s: const wrt::Store&, inst: ComponentIn
         }
         let table = inst.native_tables[ext.addr];
         let t = imp.table_type;
-        if t.element.heap.kind != wtype::HeapKind.Func || !t.element.nullable || t.index_type != table.ty.index_type ||
+        if t.element.heap.kind != table.ty.element.heap.kind || !t.element.nullable || t.index_type != table.ty.index_type ||
             t.limits.min > table.ty.limits.min || (t.limits.has_max &&
             (!table.ty.limits.has_max || table.ty.limits.max > t.limits.max)) { return link_error("incompatible native table import"); }
         wwasi::put64(f,next,table.ptr);

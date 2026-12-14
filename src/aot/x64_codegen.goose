@@ -293,6 +293,7 @@ fn x64_compile_func(
     spectre: bool = false,
     interrupt_exit: i64 = -1,
     store_slots: const u32[:] = [],
+    segments: const i64[:] = [],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -519,6 +520,12 @@ fn x64_compile_func(
                 x64_mov_rm(a,false,RAX,RDX,8);
             } else { x64_mov_ri64(a, RAX, m.tables[ins.a].ty.limits.min); }
             x64_push(a, RAX);
+        } else if store && op == 0xFC0C {
+            store_table_init(a,m,ins.a,ins.b,segments[ins.a],traps.table_bounds,spectre);
+        } else if store && op == 0xFC0D {
+            store_elem_drop(a,m,ins.a);
+        } else if store && (op == 0xFC0E || op == 0xFC11) {
+            store_table_bulk(a,m,ins.a,ins.b,op == 0xFC11,traps.table_bounds,spectre);
         } else if store && op == 0xFC0F {
             store_table_grow(a,m,ins.a);
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
@@ -911,27 +918,10 @@ fn x64_compile_func(
                 if !mem0_is64 { x64_mov_rr(a, false, RCX, RCX); x64_mov_rr(a, false, RSI, RSI); x64_mov_rr(a, false, RDI, RDI); }
                 x64_mov_rr(a, true, R8, RSI); x64_add_rr(a, true, R8, RCX); x64_jcc(a, CC_B, trap_lbl); x64_cmp_rr(a, true, R8, R13); x64_jcc(a, CC_A, trap_lbl);
                 x64_mov_rr(a, true, R8, RDI); x64_add_rr(a, true, R8, RCX); x64_jcc(a, CC_B, trap_lbl); x64_cmp_rr(a, true, R8, R13); x64_jcc(a, CC_A, trap_lbl);
-                // Both ranges must be valid before writing. Copy backwards
-                // only when the destination begins inside the source.
-                let forward = x64_new_label(a);
-                let done = x64_new_label(a);
                 if spectre { store_fence(a); }
                 x64_add_rr(a,true,RSI,R12);
                 x64_add_rr(a,true,RDI,R12);
-                x64_mov_rr(a,true,RAX,RDI);
-                x64_sub_rr(a,true,RAX,RSI);
-                x64_jcc(a,CC_BE,forward);
-                x64_cmp_rr(a,true,RAX,RCX);
-                x64_jcc(a,CC_AE,forward);
-                x64_add_rr(a,true,RSI,RCX);
-                x64_add_rr(a,true,RDI,RCX);
-                x64_sub_ri(a,true,RSI,1);
-                x64_sub_ri(a,true,RDI,1);
-                a.code.append("\xfd\xf3\xa4\xfc"); // std; rep movsb; cld
-                x64_jmp(a,done);
-                x64_bind(a,forward);
-                a.code.append("\xf3\xa4");
-                x64_bind(a,done);
+                x64_memmove(a);
             }
         }
     }

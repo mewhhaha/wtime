@@ -85,13 +85,20 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
 }
 
 fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
-    if !ty.element.nullable || ty.element.heap.kind != wtype::HeapKind.Func || ty.limits.min > 1048576 { return false; }
-    out.append("\x01\x00"); // nullable funcref
+    if !ty.element.nullable || ty.limits.min > 1048576 { return false; }
+    if ty.element.heap.kind == wtype::HeapKind.Func { out.append("\x01\x00"); }
+    else if ty.element.heap.kind == wtype::HeapKind.Extern { out.append("\x01\x01"); }
+    else { return false; }
     binary::write_u64le(out,ty.limits.min);
     out.push(if ty.limits.has_max { 1 } else { 0 });
     if ty.limits.has_max { binary::write_u64le(out,ty.limits.max); }
     out.push(if ty.index_type == wtype::IndexType.I64 { 1 } else { 0 });
     return true;
+}
+
+// ABI 5 stores one drop flag per segment after the defined globals.
+fn store_drop_base(m: const wdec::Module&) -> u32 {
+    return 256+8*(m.globals.len as u32);
 }
 
 fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&) -> bool {
@@ -100,7 +107,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
-    plan.ctx_bytes = (256+8*(m.globals.len as u64)+4095)&0xfffffffffffff000;
+    plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+4095)&0xfffffffffffff000;
+    if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
     binary::write_u32le(out,5);
     out.append("\x00\x00\x00"); // GC, exceptions, threads
@@ -182,7 +190,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,t.limits.min as u32);
         binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
         out.push(if t.index_type == wtype::IndexType.I64 { 1 } else { 0 });
-        out.append("\x01\x00"); // function table, Func reference family
+        if t.element.heap.kind == wtype::HeapKind.Func { out.append("\x01\x00"); }
+        else { out.append("\x00\x01"); } // Extern reference family
         if !store_table_type(out,t) { return false; }
     }
     for i in 2 { binary::write_u32le(out,0); } // tags, tag layouts
@@ -210,8 +219,9 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             }
         }
     }
-    for i in 2 { binary::write_u32le(out,0); } // tag exports, passive elements
-    out.push(0); // no dropped-element bitmap
+    for i in 2 { binary::write_u32le(out,0); } // tag exports, passive GC ranges
+    out.push(if m.elements.len > 0 { 1 } else { 0 });
+    if m.elements.len > 0 { binary::write_u32le(out,store_drop_base(m)); }
     for side in 2 {
         binary::write_u32le(out,plan.signatures.len as u32);
         out.append(sigs);

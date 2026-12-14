@@ -50,8 +50,8 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && (bt < -4 || bt > -1)) { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
-            (op < 0xfc00 || op > 0xfc07) && op != 0xfc0a && op != 0xfc0b &&
-            (op < 0xd0 || op > 0xd2) && op != 0xfc0f && op != 0xfc10 { return false; }
+            (op < 0xfc00 || op > 0xfc07) && (op < 0xfc0a || op > 0xfc11) &&
+            (op < 0xd0 || op > 0xd2) { return false; }
     }
     return true;
 }
@@ -110,6 +110,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     var plan = StorePlan {};
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata) { return false; }
     let n = a.rodata.len;
+    var segments: i64[>..] = [];
+    if !store_segments(a,m,segments) { return false; }
     let first = x64_new_label(a);
     let end = x64_new_label(a);
     let init = x64_new_label(a);
@@ -166,7 +168,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         store_definition(a,m.subtypes[id],labels[idx],done);
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {

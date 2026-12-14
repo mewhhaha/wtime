@@ -479,3 +479,24 @@ fn x64_patch_fixups_pic(a: X64Asm&, code_vaddr: u64, rodata_vaddr: u64, bss_vadd
 fn x64_patch_fixups(a: X64Asm&, rodata_vaddr: u64) {
     x64_patch_fixups_pic(a, 0, rodata_vaddr, 0);
 }
+
+// RSI and RDI are checked source and destination pointers. RCX is the
+// byte count. Use addresses so distinct imports of one table can alias.
+fn x64_memmove(a: X64Asm&) {
+    let forward = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_mov_rr(a,true,RAX,RDI);
+    x64_sub_rr(a,true,RAX,RSI);
+    x64_jcc(a,CC_BE,forward);
+    x64_cmp_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_AE,forward);
+    x64_add_rr(a,true,RSI,RCX);
+    x64_add_rr(a,true,RDI,RCX);
+    x64_sub_ri(a,true,RSI,1);
+    x64_sub_ri(a,true,RDI,1);
+    a.code.append("\xfd\xf3\xa4\xfc"); // std; rep movsb; cld
+    x64_jmp(a,done);
+    x64_bind(a,forward);
+    a.code.append("\xf3\xa4");
+    x64_bind(a,done);
+}

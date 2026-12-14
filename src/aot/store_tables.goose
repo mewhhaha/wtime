@@ -1,6 +1,8 @@
 namespace waot;
 
+import binary;
 import types.types;
+import aot.store_encode;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_tables;
@@ -35,9 +37,11 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         x64_mov_rm(a,false,RCX,RDX,8);
         a.code.append("\xf3\x48\xab"); // rep stosq
     }
-    for el in m.elements {
+    for el,i in m.elements {
+        if el.mode == wdec::SegmentModeKind.Passive { continue; }
+        store_elem_drop(a,m,i as u32);
         if el.mode == wdec::SegmentModeKind.Declarative { continue; }
-        if el.mode != wdec::SegmentModeKind.Active || el.offset_expr.len != 2 { return false; }
+        if el.offset_expr.len != 2 { return false; }
         let ins = m.insns[el.offset_expr.start];
         if ins.opcode != 0x41 && ins.opcode != 0x42 { return false; }
         let offset = if ins.opcode == 0x41 { ins.a as u64 } else { ins.u64_val };
@@ -101,4 +105,113 @@ fn store_table_grow(a: X64Asm&, m: const wdec::Module&, idx: u32) {
     x64_mov_rr(a,true,RSP,RBP);
     x64_pop(a,RBP);
     x64_push(a,RAX);
+}
+
+// A passive function segment is immutable, apart from the per-instance
+// dropped flag. Store indices plus one in the image (zero denotes null)
+// and resolve against the instance's function references on table.init.
+fn store_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&) -> bool {
+    if m.elem_exprs.len > 2097152 { return false; }
+    for el in m.elements {
+        offsets.push(a.rodata.len);
+        if el.mode != wdec::SegmentModeKind.Passive { continue; }
+        for j in el.items_len {
+            let v,ok = table_ref(m,m.elem_exprs[el.items_start+j]);
+            if !ok { return false; }
+            binary::write_u32le(a.rodata,v as u32);
+        }
+    }
+    return true;
+}
+
+fn store_elem_drop(a: X64Asm&, m: const wdec::Module&, seg: u32) {
+    x64_mov_ri32(a,RDX,store_drop_base(m)+seg);
+    x64_mov_ri32(a,RAX,1);
+    x64_store_idx8(a,R15,RDX,RAX);
+}
+
+// Check [index,index+RCX) before replacing the index with a slot pointer.
+// Only the index and scratch registers R8..R10 are modified.
+fn store_table_range(a: X64Asm&, table: u32, index: u8, wide: bool, trap: i64) {
+    if !wide { x64_mov_rr(a,false,index,index); }
+    store_table_desc(a,table,R8);
+    x64_mov_rm(a,false,R9,R8,8);
+    x64_mov_rr(a,true,R10,index);
+    x64_add_rr(a,true,R10,RCX);
+    x64_jcc(a,CC_B,trap);
+    x64_cmp_rr(a,true,R10,R9);
+    x64_jcc(a,CC_A,trap);
+    x64_mov_rm(a,true,R8,R8,0);
+    x64_shift_imm(a,true,4,index,3);
+    x64_add_rr(a,true,index,R8);
+}
+
+fn store_table_bulk(a: X64Asm&, m: const wdec::Module&, dst: u32, src: u32, fill: bool, trap: i64, spectre: bool) {
+    let dt,_ = wdec::mod_table_type(m,dst);
+    let dst64 = dt.index_type == wtype::IndexType.I64;
+    var src64 = true;
+    if !fill {
+        let st,_ = wdec::mod_table_type(m,src);
+        src64 = st.index_type == wtype::IndexType.I64;
+    }
+    x64_pop(a,RCX);
+    if !dst64 || !src64 { x64_mov_rr(a,false,RCX,RCX); }
+    x64_pop(a,if fill { RAX } else { RSI });
+    x64_pop(a,RDI);
+    store_table_range(a,dst,RDI,dst64,trap);
+    if !fill { store_table_range(a,src,RSI,src64,trap); }
+    if spectre { store_fence(a); }
+    if fill { a.code.append("\xf3\x48\xab"); } // rep stosq
+    else {
+        x64_shift_imm(a,true,4,RCX,3);
+        x64_memmove(a);
+    }
+}
+
+fn store_table_init(a: X64Asm&, m: const wdec::Module&, seg: u32, dst: u32,
+    offset: i64, trap: i64, spectre: bool) {
+    let dt,_ = wdec::mod_table_type(m,dst);
+    let done = x64_new_label(a);
+    let ready = x64_new_label(a);
+    let loop_lbl = x64_new_label(a);
+    let write = x64_new_label(a);
+    x64_pop(a,RCX);
+    x64_mov_rr(a,false,RCX,RCX);
+    x64_pop(a,RSI);
+    x64_mov_rr(a,false,RSI,RSI);
+    x64_pop(a,RDI);
+    store_table_range(a,dst,RDI,dt.index_type == wtype::IndexType.I64,trap);
+    // Source and length are always i32. A dropped segment behaves as
+    // an empty segment, including for a zero-length copy at offset zero.
+    x64_mov_ri32(a,RDX,store_drop_base(m)+seg);
+    x64_load_idx8_zx(a,RAX,R15,RDX);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_NE,ready);
+    x64_mov_ri32(a,RDX,m.elements[seg].items_len as u32);
+    x64_bind(a,ready);
+    x64_mov_rr(a,true,R8,RSI);
+    x64_add_rr(a,true,R8,RCX);
+    x64_cmp_rr(a,true,R8,RDX);
+    x64_jcc(a,CC_A,trap);
+    x64_test_rr(a,true,RCX,RCX);
+    x64_jcc(a,CC_E,done);
+    if spectre { store_fence(a); }
+    x64_lea_rip(a,RDX,2,offset);
+    x64_shift_imm(a,true,4,RSI,2);
+    x64_add_rr(a,true,RSI,RDX);
+    x64_mov_rm(a,true,RDX,R15,160);
+    x64_bind(a,loop_lbl);
+    x64_mov_rm(a,false,RAX,RSI,0);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_E,write);
+    x64_sub_ri(a,true,RAX,1);
+    x64_shift_imm(a,true,4,RAX,3);
+    x64_load_idx64(a,RAX,RDX,RAX);
+    x64_bind(a,write);
+    a.code.append("\x48\xab"); // stosq
+    x64_add_ri(a,true,RSI,4);
+    x64_sub_ri(a,true,RCX,1);
+    x64_jcc(a,CC_NE,loop_lbl);
+    x64_bind(a,done);
 }
