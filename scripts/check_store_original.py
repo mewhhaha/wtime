@@ -153,6 +153,10 @@ HOST_PORTS = (
     "packed_i8_array_has_zeroed_padding_after_collection",
     "weak_anyref_ephemeron_chains_weakmap_table_and_externref_finalization",
     "generational_minor_gc_weakmap_ephemeron_and_externref_semantics",
+    "large_byte_array_2gib_plus_16_survives_gc",
+    "gc_semispace_stays_bounded_under_garbage_and_shrinks_after_burst",
+    "warm_semispace_reuse_zero_initializes_large_arrays",
+    "reclaim_inactive_gc_space_preserves_live_objects_and_subsequent_gcs",
 )
 STORE_CASES = (
     SPILL,

@@ -12,6 +12,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.packed;
 import runtime.gc;
 import runtime.rollback;
 import runtime.canonical;
@@ -1806,6 +1807,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let n = wtype::val_as_u32(s.stack.pop()) as i64;
                 let off = wtype::val_as_u32(s.stack.pop()) as i64;
                 var dst: i64 = 0;
+                var dest_obj = GcObjRec {};
                 if init {
                     let start = wtype::val_as_u32(s.stack.pop()) as i64;
                     let array = s.stack.pop().ref_val;
@@ -1816,7 +1818,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         if start > obj.fields_len || n > obj.fields_len - start {
                             step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
                         }
-                        dst = obj.fields_start + start;
+                        dst = start;
+                        dest_obj = obj;
                     }
                 }
                 // Source bounds take precedence over a new object's allocation budget.
@@ -1866,7 +1869,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     }
                 }
                 if init && wtype::err_is_ok(step_err) {
-                    for k in 0..n { s.gc_vals[dst + k] = evals[k]; }
+                    for k in 0..n { array_write(s,dest_obj,dst+k,evals[k]); }
                 } else if wtype::err_is_ok(step_err) {
                     let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
                     step_err = e;
@@ -1882,7 +1885,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if idx >= obj.fields_len {
                         step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
                     } else {
-                        let v = s.gc_vals[obj.fields_start + idx];
+                        let v = array_read(s,obj,idx);
                         let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
                         if sub == 11 { s.stack.push(v); }
                         else if sub == 12 {
@@ -1905,7 +1908,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if idx >= obj.fields_len {
                         step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
                     } else {
-                        s.gc_vals[obj.fields_start + idx] = v;
+                        array_write(s,obj,idx,v);
                     }
                 }
             } else if sub == 15 {
@@ -1928,7 +1931,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if d > obj.fields_len || n > obj.fields_len - d {
                         step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array.fill");
                     } else {
-                        for k in 0..n { s.gc_vals[obj.fields_start + d + k] = val; }
+                        for k in 0..n { array_write(s,obj,d+k,val); }
                     }
                 }
             } else if sub == 17 {

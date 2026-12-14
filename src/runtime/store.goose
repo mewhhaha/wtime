@@ -392,6 +392,9 @@ struct WeakEntry {
 }
 
 struct GcObjRec {
+    // Nonzero for byte arrays. fields_start indexes byte_pages instead
+    // of gc_vals, and the raw handle selects an old or nursery slot.
+    byte_handle: u32 = 0,
     weak_table: bool = false,
     continuation: bool = false,
     is_array: bool = false,
@@ -599,6 +602,12 @@ root struct Store {
     gc_promoted: i64 = 0,
     gc_major_count: u64 = 0,
     gc_minor_count: u64 = 0,
+    byte_pages: i64[>..] = [],
+    byte_data: u8[>..] = [],
+    byte_free: i64[>..] = [],
+    byte_old: u32[>..] = [],
+    byte_old_free: u32[>..] = [],
+    byte_young: u32[>..] = [],
     host_nursery_limit: i64 = 0,
     host_nursery_used: i64 = 0,
     root_serial: u64 = 0,

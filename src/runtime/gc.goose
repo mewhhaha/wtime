@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.packed;
 import runtime.externals;
 
 // Logical x64 accounting measured with Rust Store::gc_payload_bytes.
@@ -167,10 +168,13 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
     let count = s.gc_order.len;
     var live: i64 = 0;
     var next: i64 = 0;
+    var pages: i64 = 0;
+    var packed_bytes: i64 = 0;
     for i in count {
         let idx = s.gc_order[i];
         let obj = s.gc_objs[idx];
         if marked[idx] == 0 {
+            if obj.byte_handle != 0 { byte_release(s,obj); }
             s.gc_objs[idx].alive = false;
             if obj.gen != 0xffffffffffffffff {
                 s.gc_objs[idx].gen += 1;
@@ -180,6 +184,20 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
         }
         s.gc_order[live] = idx;
         live += 1;
+        if obj.byte_handle != 0 {
+            let count_pages = byte_page_count(obj.fields_len);
+            if obj.fields_start != pages {
+                for j in count_pages { s.byte_pages[pages+j] = s.byte_pages[obj.fields_start+j]; }
+                s.gc_objs[idx].fields_start = pages;
+            }
+            if (obj.byte_handle & BYTE_YOUNG) != 0 {
+                let handle = byte_register(s,idx,false);
+                s.gc_objs[idx].byte_handle = handle;
+            }
+            packed_bytes += obj.fields_len;
+            pages += count_pages;
+            continue;
+        }
         if obj.fields_start != next {
             for j in obj.fields_len { s.gc_vals[next + j] = s.gc_vals[obj.fields_start + j]; }
             s.gc_objs[idx].fields_start = next;
@@ -190,7 +208,9 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
     s.gc_promoted = live;
     s.host_nursery_used = 0;
     s.gc_vals.resize(next, wtype::Value {});
-    s.gc_bytes = live * GC_HEADER + next * GC_FIELD;
+    s.byte_pages.resize(pages,-1);
+    s.byte_young.clear();
+    s.gc_bytes = live * GC_HEADER + next * GC_FIELD + packed_bytes;
     return CollectionStats { live: live, reclaimed: count - live };
 }
 
@@ -380,6 +400,12 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             let kind = if obj.is_array { wtype::RefKind.Array } else { wtype::RefKind.Struct };
             enqueue(wtype::RefVal { kind: kind, idx: idx, gen: obj.gen, owner: s.store_id, .. });
         }
+        // Oversized byte arrays bypass the nursery on allocation.
+        for j in s.gc_promoted..s.gc_order.len {
+            let idx = s.gc_order[j];
+            let h = s.gc_objs[idx].byte_handle;
+            if h != 0 && (h & BYTE_YOUNG) == 0 { objects[idx] = 1; }
+        }
         for c,i in s.conts {
             if c.alive && objects[c.gc_slot] != 0 {
                 enqueue(wtype::RefVal { kind: wtype::RefKind.Cont, idx: i as u32, gen: c.gen, owner: s.store_id, .. });
@@ -437,6 +463,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             }
         } else {
             let obj = s.gc_objs[r.idx];
+            if obj.byte_handle != 0 { continue; }
             charge(obj.fields_len);
             if obj.weak_table {
                 maps.push(r.idx);
@@ -482,7 +509,12 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     }
     sweep_exceptions(s, exceptions);
     sweep_continuations(s, continuations);
-    return gc_sweep(s, objects), wtype::err_ok();
+    let stats = gc_sweep(s,objects);
+    if !minor && s.host_nursery_limit > 0 && s.byte_data.len/2 > s.host_nursery_limit
+        && s.byte_free.len*BYTE_PAGE >= s.byte_data.len/2 {
+        reclaim_inactive_gc_space(s);
+    }
+    return stats,wtype::err_ok();
 }
 
 fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
@@ -502,10 +534,14 @@ fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
         var i = n;
         while i > 0 {
             i -= 1;
-            s.gc_vals[y.fields_start + to + i] = s.gc_vals[x.fields_start + from + i];
+            let v = array_read(s,x,from+i);
+            array_write(s,y,to+i,v);
         }
     } else {
-        for i in n { s.gc_vals[y.fields_start + to + i] = s.gc_vals[x.fields_start + from + i]; }
+        for i in n {
+            let v = array_read(s,x,from+i);
+            array_write(s,y,to+i,v);
+        }
     }
     return wtype::err_ok();
 }

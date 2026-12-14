@@ -10,6 +10,7 @@ import runtime.exec;
 import runtime.host;
 import runtime.host_gc;
 import runtime.gc;
+import runtime.packed;
 import runtime.externals;
 
 fn check(ok: bool, label: const u8[:]) {
@@ -425,6 +426,7 @@ fn scoped_objects() {
 fn main() {
     weak_references();
     young_references();
+    packed_storage();
     scoped_objects();
     wide_callback();
     interrupted_recursion();
@@ -699,4 +701,121 @@ fn young_references() {
     major();
     check(drops == 30 && !weak_alive(s,wl) && !succeeded(wrt::gc_check(s,promoted)),"major releases old generation");
     check(succeeded(wrt::close_roots(s,old)),"close old roots");
+}
+
+fn packed_storage() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var config = wtype::config_all_phase3();
+    config.limits.max_gc_bytes = 3*1024*1024*1024;
+    config.limits.max_table_elements = 0xffffffff;
+    let _ = wrt::engine_init(eng,config);
+    // (array (mut i8)) with an edit function spanning the page boundary.
+    // Fill [4092,4102), init_data "ABC" at 4094, copy it one byte to
+    // the right, set byte 4093 to 20, and return byte 4096.
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,10,2,94,120,1,96,1,100,0,1,127,3,2,1,1,7,8,1,4,101,100,105,116,0,0,
+        12,1,1,10,64,1,62,0,32,0,65,252,31,65,255,1,65,10,251,16,0,32,0,65,254,31,65,0,65,3,251,18,0,0,
+        32,0,65,255,31,32,0,65,254,31,65,3,251,17,0,0,32,0,65,253,31,65,20,251,14,0,32,0,65,128,32,251,13,
+        0,11,11,6,1,1,3,65,66,67]);
+    let layout,el = wrt::gc_layout(eng,m,0);
+    check(succeeded(el),"packed layout");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = instantiate(eng,s,m);
+    var scope = wrt::RootScope {};
+    fn alloc(n: i64, v: u8) -> wrt::RootToken {
+        let t,e = wrt::scope_i8_fill(eng,s,scope,layout,n,v);
+        check(succeeded(e),"allocate packed array");
+        let o,eo = wrt::rooted_object(eng,s,t);
+        check(succeeded(eo) && o.fields_len == n,"packed array length");
+        return t;
+    }
+    fn get(t: wrt::RootToken, i: i64) -> u64 {
+        let v,e = wrt::host_field(eng,s,t,i);
+        check(succeeded(e),"packed array read");
+        return v.lo;
+    }
+    fn raw(t: wrt::RootToken) -> u32 {
+        let o,e = wrt::rooted_object(eng,s,t);
+        let r,err = wrt::byte_from_raw(s,o.byte_handle);
+        check(succeeded(e) && o.byte_handle != 0 && (o.byte_handle&1) == 0
+            && succeeded(err) && r == raw_ref(s,t),"compressed handle round trip");
+        return o.byte_handle;
+    }
+    fn close() { check(succeeded(wrt::close_roots(s,scope)),"close packed scope"); }
+    check(succeeded(wrt::set_host_nursery(s,1024*1024)),"packed nursery");
+    let n: i64 = 2147483664;
+    let big = alloc(n,0);
+    let before = raw(big);
+    check(succeeded(wrt::host_set_field(eng,s,big,16,wtype::val_i32(0x5a)))
+        && succeeded(wrt::host_set_field(eng,s,big,n-1,wtype::val_i32(0xa5))),"write either side of 2 GiB");
+    let small = alloc(64,0x33);
+    let small_before = raw(small);
+    for pass in 2 {
+        if pass == 1 { check_gc(s); }
+        check(get(big,16) == 0x5a && get(big,n-1) == 0xa5 && get(big,0) == 0 && get(big,15) == 0
+            && get(big,17) == 0 && get(big,1073741824) == 0 && get(big,n-2) == 0,"sparse bytes across 2 GiB");
+    }
+    check(raw(big) == before && ((raw(small)^small_before)&0x80000000) != 0 && get(small,63) == 0x33,"pin large and promote small");
+    let _,stale = wrt::byte_from_raw(s,small_before);
+    check(!succeeded(stale),"retire nursery handle");
+    let result = wrt::invoke_func(eng,s,wrt::store_inst_func(s,inst,0),[wtype::val_ref(raw_ref(s,big))]);
+    check(result.kind == wrt::OutcomeKind.Returned && s.last_results[result.results_start].lo == 66
+        && get(big,4092) == 255 && get(big,4093) == 20 && get(big,4094) == 65 && get(big,4095) == 65
+        && get(big,4097) == 67 && get(big,4098) == 255,"guest fill, init, overlapping copy, set and get");
+    close();
+    check_gc(s);
+    wrt::reclaim_inactive_gc_space(s);
+    check(s.gc_bytes == 0 && s.byte_data.len == 0,"reclaim oversized payload");
+    s.limits.max_gc_bytes = 16*1024*1024;
+    check(succeeded(wrt::set_host_nursery(s,128*1024)),"bounded nursery");
+    let initial = s.gc_minor_count;
+    for pass in 200 { let _ = alloc(32*1024,7); close(); }
+    check(s.gc_minor_count-initial >= 10 && s.byte_data.len <= 256*1024,"bounded short lived arrays");
+    let burst = alloc(4*1024*1024,9);
+    check(get(burst,4*1024*1024-1) == 9,"burst");
+    close();
+    check_gc(s);
+    check_gc(s);
+    let after = s.gc_minor_count;
+    for pass in 40 { let _ = alloc(32*1024,1); close(); }
+    check(s.gc_minor_count > after && s.byte_data.len <= 256*1024,"shrink after burst");
+
+    check_gc(s);
+    check(succeeded(wrt::set_host_nursery(s,1024*1024)),"warm nursery");
+    let warm = s.gc_minor_count;
+    for pass in 40 {
+        let dirty = alloc(256*1024,0x5a);
+        check(get(dirty,123456) == 0x5a,"dirty pages");
+        close();
+    }
+    check(s.gc_minor_count-warm >= 3,"warm collections");
+    let lengths: i64[2] = [1500000,3000000];
+    for length in lengths {
+        let zero = alloc(length,0);
+        var buf: u8[>..] = [];
+        buf.resize(length,255);
+        check(succeeded(wrt::copy_to_i8_slice(eng,s,zero,buf)),"bulk zero read");
+        for b in buf { check(b == 0,"fresh and reused bytes are zero"); }
+        close();
+    }
+    check_gc(s);
+    var held = wrt::RootScope {};
+    let _,ek = wrt::scope_i8_fill(eng,s,held,layout,4096,0x3c);
+    check(succeeded(ek),"hold small array");
+    for pass in 16 { let _ = alloc(256*1024,0x77); close(); }
+    check(succeeded(wrt::close_roots(s,held)),"release temporary array");
+    let token = alloc(8192,0x55);
+    var kept,e = wrt::clone_root(s,token);
+    check(succeeded(e),"retain survivor");
+    close();
+    check_gc(s);
+    wrt::reclaim_inactive_gc_space(s);
+    wrt::reclaim_inactive_gc_space(s);
+    check(s.byte_data.len == 8192,"only live pages remain");
+    for pass in 20 { let _ = alloc(256*1024,0x11); close(); }
+    check_gc(s);
+    let obj,eo = wrt::rooted_object(eng,s,kept);
+    check(succeeded(eo) && obj.fields_len == 8192 && get(kept,0) == 0x55 && get(kept,8191) == 0x55,"survivor after reclaim");
+    check(succeeded(wrt::release_root(s,kept)),"release survivor");
 }

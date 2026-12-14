@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.packed;
 import runtime.exec;
 import runtime.gc;
 
@@ -131,7 +132,7 @@ fn host_field(eng: const Engine&, s: const Store&, token: RootToken, index: i64)
     }
     let ty = eng_subtype(eng,obj.mod_id,obj.type_idx);
     let field = eng.pool.fields[ty.start1+(if obj.is_array { 0 } else { index })];
-    let value = s.gc_vals[obj.fields_start+index];
+    let value = array_read(s,obj,index);
     if field.storage.kind == wtype::StorageKind.I8 { return wtype::val_u32(value.lo as! u8),wtype::err_ok(); }
     if field.storage.kind == wtype::StorageKind.I16 { return wtype::val_u32(value.lo as! u16),wtype::err_ok(); }
     return value,wtype::err_ok();
@@ -146,7 +147,7 @@ fn host_set_field(eng: const Engine&, s: Store&, token: RootToken, index: i64, v
     if !field.mutable || !value_matches(eng,s,obj.mod_id,v,wtype::storage_unpacked(field.storage)) {
         return wtype::err_new(wtype::ErrorKind.Host,"field not writable or type mismatch");
     }
-    s.gc_vals[obj.fields_start+index] = v;
+    array_write(s,obj,index,v);
     return wtype::err_ok();
 }
 
@@ -158,18 +159,63 @@ fn packed_type(eng: const Engine&, layout: GcLayout, kind: wtype::StorageKind) -
     return ty.comp_kind == wtype::CompositeKind.Array && eng.pool.fields[ty.start1].storage.kind == kind;
 }
 
+fn scope_i8_fill(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayout,
+                 n: i64, fill: u8) -> RootToken, wtype::Error {
+    if !packed_type(eng,layout,wtype::StorageKind.I8) || s.engine_id != layout.engine
+        || (scope.owner != 0 && scope.owner != s.store_id) {
+        return RootToken {},wtype::err_new(wtype::ErrorKind.Host,"expected local i8 array layout and scope");
+    }
+    if n < 0 || n > 0xffffffff || (n as u64) > s.limits.max_table_elements
+        || n+GC_HEADER > s.limits.max_gc_bytes || s.root_serial == 0xffffffffffffffff {
+        return RootToken {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"byte array limit");
+    }
+    let size = (n+15)& -8;
+    let nursery = s.host_nursery_limit == 0 || size <= s.host_nursery_limit;
+    if nursery && s.host_nursery_limit > 0 && size > s.host_nursery_limit-s.host_nursery_used {
+        let _,collected = store_collect_minor(s);
+        if !wtype::err_is_ok(collected) { return RootToken {},collected; }
+    }
+    if s.host_nursery_limit > 0 && s.gc_bytes > s.limits.max_gc_bytes-GC_HEADER-n {
+        let _,collected = store_collect(s);
+        if !wtype::err_is_ok(collected) { return RootToken {},collected; }
+    }
+    if s.gc_bytes > s.limits.max_gc_bytes-GC_HEADER-n || s.gc_order.len >= 0x3fffffff {
+        return RootToken {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"guest heap byte budget exceeded");
+    }
+    let r,err = gc_alloc_array(s,layout.mod_id,layout.type_idx,[]);
+    if !wtype::err_is_ok(err) { return RootToken {},err; }
+    let handle = byte_register(s,r.idx,nursery);
+    let at = s.byte_pages.len;
+    s.gc_objs[r.idx].byte_handle = handle;
+    s.gc_objs[r.idx].fields_start = at;
+    s.gc_objs[r.idx].fields_len = n;
+    s.gc_bytes += n;
+    if nursery && s.host_nursery_limit > 0 { s.host_nursery_used += size; }
+    let count = byte_page_count(n);
+    s.byte_pages.resize(at+count,-1);
+    if fill != 0 {
+        for j in count {
+            let base = byte_page(s,at+j);
+            for k in BYTE_PAGE { s.byte_data[base+k] = fill; }
+        }
+    }
+    let token,e = gc_root(s,r);
+    if wtype::err_is_ok(e) {
+        scope.owner = s.store_id;
+        scope.tokens.push(token);
+    }
+    return token,e;
+}
+
 fn scope_i8_array(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayout,
                   bytes: const u8[:], padded: bool = false) -> RootToken, wtype::Error {
-    if !packed_type(eng,layout,wtype::StorageKind.I8) {
-        return RootToken {},wtype::err_new(wtype::ErrorKind.Host,"expected i8 array");
-    }
     let n = if padded { (bytes.len+7)& -8 } else { bytes.len };
-    let err = gc_check_payload(s,n,true);
-    if !wtype::err_is_ok(err) { return RootToken {},err; }
-    var values: wtype::Value[>..] = [];
-    for b in bytes { values.push(wtype::val_u32(b)); }
-    values.resize(n,wtype::val_u32(0));
-    return scope_object(eng,s,scope,layout,values);
+    let token,e = scope_i8_fill(eng,s,scope,layout,n,0);
+    if !wtype::err_is_ok(e) { return token,e; }
+    let obj,read = rooted_object(eng,s,token);
+    if !wtype::err_is_ok(read) { return RootToken {},read; }
+    for b,i in bytes { array_write(s,obj,i,wtype::val_u32(b)); }
+    return token,e;
 }
 
 fn scope_i16_array(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayout,
@@ -197,7 +243,16 @@ fn copy_to_i8_slice(eng: const Engine&, s: const Store&, token: RootToken, dst: 
     let obj,err = packed_object(eng,s,token,wtype::StorageKind.I8);
     if !wtype::err_is_ok(err) { return err; }
     if obj.fields_len != dst.len { return wtype::err_trap(wtype::TrapCode.Other,"out of bounds array access"); }
-    for i in dst.len { dst[i] = s.gc_vals[obj.fields_start+i].lo as! u8; }
+    if obj.byte_handle == 0 {
+        for i in dst.len { dst[i] = s.gc_vals[obj.fields_start+i].lo as! u8; }
+        return wtype::err_ok();
+    }
+    for j in byte_page_count(dst.len) {
+        let start = j*BYTE_PAGE;
+        let base = s.byte_pages[obj.fields_start+j];
+        let count = if dst.len-start < BYTE_PAGE { dst.len-start } else { BYTE_PAGE };
+        for k in count { dst[start+k] = if base < 0 { 0 } else { s.byte_data[base+k] }; }
+    }
     return wtype::err_ok();
 }
 
