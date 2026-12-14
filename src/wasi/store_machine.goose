@@ -156,13 +156,17 @@ fn native_gc_extra(m: const wdec::Module&) -> i64 {
     return bytes;
 }
 
-fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: bool = false) -> FrameBounds {
-    // Linked modules use the active caller's StoreState. A tail transfer
-    // in a peer may need a wider signature than any in this module.
-    var spill: i64 = if shared { 64 } else { 0 };
+fn native_tail_bytes(m: const wdec::Module&) -> i64 {
+    var spill: i64 = 0;
     for ty in m.subtypes {
         if ty.comp_kind == wtype::CompositeKind.Func && ty.len1 > 6 && ty.len1-6 > spill { spill = ty.len1-6; }
     }
+    return 16*spill;
+}
+
+fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: bool = false,
+                 peer_tail: i64 = 0) -> FrameBounds {
+    let local = native_tail_bytes(m);
     let canon = (CTX+(meta.ctx_bytes as! i64)+7)& -8;
     var end = canon+4*(meta.canon_count as i64);
     if meta.gc {
@@ -182,7 +186,7 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: b
     limit += 4*(m.imported_tags+m.tags.len);
     let elements = (limit+15)& -16;
     let tail = elements+(meta.elem_bytes as i64)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
-    let floor = tail+16*spill+65536;
+    let floor = tail+(if local > peer_tail { local } else { peer_tail })+waot::STORE_CALL_BYTES;
     return FrameBounds { canon,refs,funcs,hosts,memories,tables,tags,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
@@ -248,7 +252,7 @@ fn native_type_map(m: const wdec::Module&, meta: const waot::StoreMeta&, ids: co
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
-    linked: const u64[:] = [], shared: bool = false) -> bool {
+    linked: const u64[:] = [], shared: bool = false, peer_tail: i64 = 0) -> bool {
     if shared && linked.len != m.imported_funcs+m.imported_globals {
         error.append("invalid native component links");
         return false;
@@ -262,7 +266,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
         error.append("invalid native Store context size");
         return false;
     }
-    let bounds = native_bounds(m,meta,shared);
+    let bounds = native_bounds(m,meta,shared,peer_tail);
     let canon = bounds.canon;
     let refs = bounds.refs;
     let funcs = bounds.funcs;
@@ -334,7 +338,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
             at += 24+8*(cap as i64);
         }
     }
-    if bounds.tail+65536 < bounds.floor { put64(f,216,base+(tail as u64)); }
+    if bounds.tail+waot::STORE_CALL_BYTES < bounds.floor { put64(f,216,base+(tail as u64)); }
     if memory != 0 {
         put64(f,MEM_DESC,memory as u64);
         put64(f,MEM_DESC+8,s.mems[0].byte_len);
@@ -495,19 +499,28 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let child = floor < base || floor-base >= (f.len as u64);
     let input = binary::u64le(f,272);
     let output = binary::u64le(f,280);
+    // Keep only a fixed-size transfer window live across a recursive
+    // callback. The child stack may contain many more than 64 values.
     var buffer: u8[512] = [0;512];
     let args = (input-base) as! i64;
     let results = (output-base) as! i64;
     if child {
         if input < floor || input > ceiling || output < floor || output > ceiling ||
             ceiling-input < (8*func.host_params_len) as u64 || ceiling-output < (8*func.host_results_len) as u64 { return false; }
-        if func.host_params_len > 64 || func.host_results_len > 64 { return false; }
-        if func.host_params_len > 0 && native_store_sync_page(buffer[..8*func.host_params_len],input as i64,0) != 0 { return false; }
     } else if !binary::range_ok(f,args,8*func.host_params_len) || !binary::range_ok(f,results,8*func.host_results_len) { return false; }
     if !sync_memories(s,memories,0) { return false; }
     let top = s.stack.len;
     for i in func.host_params_len {
-        let bits = if child { binary::u64le(buffer,8*i) } else { binary::u64le(f,args+8*i) };
+        let at = (8*i)%buffer.len;
+        if child && at == 0 {
+            let left = 8*(func.host_params_len-i);
+            let n = if left < buffer.len { left } else { buffer.len };
+            if native_store_sync_page(buffer[..n],(input as i64)+8*i,0) != 0 {
+                s.stack.resize(top,wtype::Value {});
+                return false;
+            }
+        }
+        let bits = if child { binary::u64le(buffer,at) } else { binary::u64le(f,args+8*i) };
         s.stack.push(native_value(s.host_val_types[func.host_params_start+i].kind,bits));
     }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(f,232); }
@@ -516,8 +529,13 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
     if !wtype::err_is_ok(err) || s.stack.len != top+func.host_results_len { return false; }
     if child {
-        for v,i in s.stack[top..] { put64(buffer,8*i,v.lo); }
-        if func.host_results_len > 0 && native_store_sync_page(buffer[..8*func.host_results_len],output as i64,1) != 0 { return false; }
+        for v,i in s.stack[top..] {
+            let at = (8*i)%buffer.len;
+            put64(buffer,at,v.lo);
+            if at+8 == buffer.len || i+1 == func.host_results_len {
+                if native_store_sync_page(buffer[..at+8],(output as i64)+8*i-at,1) != 0 { return false; }
+            }
+        }
         put64(current,CTX+40,floor);
     } else {
         for v,i in s.stack[top..] { put64(current,results+8*i,v.lo); }

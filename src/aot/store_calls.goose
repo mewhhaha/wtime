@@ -271,7 +271,18 @@ fn store_push_arguments(a: X64Asm&, args: const StoreSlot[:], padding: i32) -> b
     return true;
 }
 
-fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64) {
+// A Wasm body checks its frame on entry, after the ABI adapter has
+// already moved the arguments. Large adapters can exceed the caller's
+// 4 KiB reserve. Check before writing any spill slots.
+fn store_bridge_guard(a: X64Asm&, bytes: i32, exhausted: i64) {
+    if bytes <= 3072 { return; }
+    x64_lea_disp(a,R10,RSP,-bytes-1024);
+    x64_mov_rm(a,true,R11,R15,40);
+    x64_cmp_rr(a,true,R10,R11);
+    x64_jcc(a,CC_B,exhausted);
+}
+
+fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, stack: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
     let ab = store_layout(m,ty,false,args);
@@ -280,11 +291,12 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     x64_mov_rr(a,true,RBX,RSP);
     store_mem_regs(a);
     x64_lea_disp(a,R14,R15,256);
+    let bytes = store_bytes(args);
+    let incoming = if a.tail_args > bytes { a.tail_args } else { bytes };
+    store_bridge_guard(a,incoming,stack);
     if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
     if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
     if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
-    let bytes = store_bytes(args);
-    let incoming = if a.tail_args > bytes { a.tail_args } else { bytes };
     if !store_push_arguments(a,args,incoming-bytes) {
         if incoming > 0 { x64_sub_ri(a,true,RSP,incoming); }
         store_unpack(a,args,RSP,incoming-bytes,true,R11);
@@ -310,6 +322,19 @@ fn store_export(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     let frame = ab+rb+24;
     store_save(a);
     x64_mov_rr(a,true,R15,RDI);
+    // A continuation can enter an export directly on a small stack.
+    // Include a possible host trampoline's flat buffers in this check.
+    let needed = frame+store_bytes(args)+store_bytes(rets);
+    if needed > 3072 {
+        let overflow = x64_new_label(a);
+        let ok = x64_new_label(a);
+        store_bridge_guard(a,needed,overflow);
+        x64_jmp(a,ok);
+        x64_bind(a,overflow);
+        x64_mov_ri32(a,RAX,8);
+        store_restore(a);
+        x64_bind(a,ok);
+    }
     x64_mov_rr(a,true,R12,RSI);
     x64_mov_rr(a,true,R11,RDX);
     x64_mov_rr(a,true,RBX,RCX);
@@ -424,7 +449,7 @@ fn store_import_guard(a: X64Asm&, exit: i64, last: i64&) {
     }
 }
 
-fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64, shared: i64) {
+fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64, shared: i64, stack: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
     let ab = store_layout(m,ty,false,args);
@@ -433,6 +458,8 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     let frame = chain+48;
     let padding = if index >= 0 && a.tail_args > 0 { a.tail_args-store_bytes(args) } else { 0 };
     let dest = 16+padding+store_bytes(args)-store_bytes(rets);
+    let below = if dest < 0 { -dest } else { 0 };
+    store_bridge_guard(a,below+frame+store_bytes(args)+store_bytes(rets),stack);
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     // Leave room for return values extending below the old frame.

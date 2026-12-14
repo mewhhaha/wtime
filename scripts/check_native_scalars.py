@@ -241,6 +241,20 @@ def reference_cases(tmp, conformance):
     subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
     cases.append({"type": "module", "filename": wasm.name, "line": 1})
     case("answer", "i32", 42, "i32", 42)
+    # Exercise the C export trampoline itself. A no-argument _start that
+    # calls a wide function internally never uses this flat-buffer ABI.
+    for width in (64, 65, 257, 2048, 4097, 8192):
+        types = "i32 " * width
+        body = " ".join(f"local.get {i}" for i in reversed(range(width)))
+        wat = tmp / f"reverse-{width}.wat"
+        wat.write_text(f'(module (func (export "reverse") (param {types}) (result {types}) {body}))')
+        wasm = wat.with_suffix(".wasm")
+        subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+        values = [{"type": "i32", "value": (i * 991123) & 0xffffffff} for i in range(width)]
+        cases.append({"type": "module", "filename": wasm.name, "line": 1})
+        cases.append({"type": "assert_return", "line": len(cases),
+                      "action": {"type": "invoke", "field": "reverse", "args": values},
+                      "expected": values[::-1]})
     fixture.write_text(json.dumps({"commands": cases}))
     return fixture
 
@@ -378,7 +392,7 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None, diagno
               "See the separate 4 GiB Rust Store replay.")
     return (not counts["failures"] and (reservations, counts["blocked"]) in ((0, 0), (21, 22))
             and counts["passed"] + counts["blocked"] == counts["actions"]
-            and not extra["failures"] and extra["passed"] == extra["actions"] == 34)
+            and not extra["failures"] and extra["passed"] == extra["actions"] == 40)
 
 
 TABLE_SUITES = ("call_indirect", "table_grow", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init")

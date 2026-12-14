@@ -70,6 +70,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     var gc = false;
     var extra: i64 = 0;
     var sizes: i64[>..] = [];
+    var spills: i64[>..] = [];
     var callbacks: bool[>..] = [];
     for image in images {
         if (image.isa & (mask as u32)) != image.isa { return link_error("unsupported native CPU features"); }
@@ -99,7 +100,8 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if meta.continuations { inst.native_continuations = true; }
         extra += wwasi::native_gc_extra(m);
         let bounds = wwasi::native_bounds(m,meta,true);
-        sizes.push(bounds.floor);
+        spills.push(bounds.floor-bounds.tail-waot::STORE_CALL_BYTES);
+        sizes.push(bounds.tail+waot::STORE_CALL_BYTES);
         // An import or a reference can reach another module or host.
         // Count conservatively even if the guest never makes the call.
         var linked = m.imports.len > 0 || m.tables.len > 0 || m.globals.len > 0 || meta.continuations || meta.gc;
@@ -124,10 +126,16 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     var size: i64 = 0;
     var parked: i64 = 0;
     var leaf: i64 = 0;
+    // A tail call in a peer still uses the active caller's StoreState.
+    // Reserve the largest spill area among instantiated modules only.
     for id in order {
         if id < 0 || id >= sizes.len { return link_error("unknown native module"); }
-        if sizes[id] > budget-size { return link_error("native Store frame limit exceeded"); }
-        size += sizes[id];
+        if spills[id] > inst.native_tail_bytes { inst.native_tail_bytes = spills[id]; }
+    }
+    for id in order {
+        let extent = sizes[id]+inst.native_tail_bytes;
+        if extent > budget-size { return link_error("native Store frame limit exceeded"); }
+        size += extent;
         if callbacks[id] { parked += 1; } else { leaf = 1; }
     }
     // Reserve a root stack per possible parked invocation plus one for
@@ -390,7 +398,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     // its frame alive because its table entries may already be visible.
     let index = inst.native_layouts.len;
     let pos = inst.native_offsets[index];
-    var bounds = wwasi::native_bounds(m,meta,true);
+    var bounds = wwasi::native_bounds(m,meta,true,inst.native_tail_bytes);
     let extent = bounds.floor;
     if extent > inst.native_stack_base-pos { return link_error("native Store frame limit exceeded"); }
     // Instantiation is serial. Initializers and top-level exports always
@@ -405,7 +413,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     var tags: u32[>..] = [];
     let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories,tags);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
-    let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true);
+    let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true,inst.native_tail_bytes);
     if ready {
         message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories));
     }
@@ -487,9 +495,9 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
             let slot = meta.export_slots[i];
             let sig = meta.export_sigs[slot];
             let direct = requires_native_peer(m,ty);
-            if ty.len1 > 64 || ty.len2 > 64 || (!direct &&
+            if !direct &&
                 (!wwasi::native_params(m,ty.start1,ty.len1,sig.params) ||
-                 !wwasi::native_params(m,ty.start2,ty.len2,sig.results,true))) {
+                 !wwasi::native_params(m,ty.start2,ty.len2,sig.results,true)) {
                 return link_error("unsupported native export signature");
             }
             let err = wrt::reserve_objects(s,1);
@@ -596,23 +604,26 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     // instance waits for its import. Preserve the parked stack switch and
     // put nested argument/result buffers below its saved registers.
     var parked: u8[104] = [0;104];
-    var offset = inst.native_offsets[ex.index+1]-at-65536;
+    let func = s.funcs[ex.handle];
+    let input_bytes = 8*func.host_params_len;
+    let bytes = input_bytes+8*func.host_results_len;
+    if bytes > waot::STORE_CALL_BYTES { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"native call buffer exhausted"); }
+    var offset = inst.native_offsets[ex.index+1]-at-waot::STORE_CALL_BYTES;
     if nested {
         let sp = binary::u64le(f,256);
-        if sp < layout.base+(layout.floor as u64)+65536 || sp > binary::u64le(f,288) {
+        if sp < layout.base+(layout.floor as u64)+(waot::STORE_CALL_BYTES as u64) || sp > binary::u64le(f,288) {
             return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted");
         }
-        offset = (((sp-layout.base) as i64)-1024)& -16;
+        offset = (((sp-layout.base) as i64)-bytes)& -16;
         for i in parked.len { parked[i] = f[248+i]; }
     }
     let args = layout.base+(offset as u64);
     if nested { wwasi::put64(f,288,args); }
-    let func = s.funcs[ex.handle];
     let base = s.stack.len-func.host_params_len;
     for i in func.host_params_len { wwasi::put64(f,offset+8*i,s.stack[base+i].lo); }
     s.stack.resize(base,wtype::Value {});
     wwasi::put64(f,320,args);
-    wwasi::put64(f,328,args+512);
+    wwasi::put64(f,328,args+(input_bytes as u64));
     if s.budget.has_fuel {
         let n = s.budget.fuel;
         wwasi::put64(f,232,if n > 0x7fffffffffffffff { 0x7fffffffffffffff } else { n });
@@ -651,7 +662,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         return wtype::err_new(wtype::ErrorKind.Host,msg);
     }
     for i in func.host_results_len {
-        let bits = binary::u64le(finished,offset+512+8*i);
+        let bits = binary::u64le(finished,offset+input_bytes+8*i);
         let vt = s.host_val_types[func.host_results_start+i];
         if vt.kind != wtype::ValKind.Ref {
             s.stack.push(wwasi::native_value(vt.kind,bits));

@@ -348,7 +348,9 @@ fn x64_compile_func(
     let control_bytes = 8*(body.maximum_nesting as i64);
     if checked {
         if store { store_poll_interrupt(a,interrupt_exit); }
-        let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4096;
+        // Mapped direct calls can reserve space for a wider tail target
+        // before the callee checks its own stack.
+        let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4096+a.tail_args;
         x64_lea_disp(a,RAX,RSP,-(needed as i32));
         x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
         x64_cmp_rr(a,true,RAX,RDX);

@@ -3,6 +3,9 @@ namespace waot;
 import types.types;
 import decode.module;
 
+// Flat argument and return storage reserved at the end of a Store frame.
+let STORE_CALL_BYTES: i64 = 65536;
+
 fn store_scalar(kind: wtype::ValKind) -> u8 {
     if kind == wtype::ValKind.I32 { return 0; }
     if kind == wtype::ValKind.I64 { return 1; }

@@ -132,8 +132,8 @@ def check_selection(tmp, runner, oracle):
         raw = b"\0asm\x01\0\0\0" + bytes([section]) + size(len(payload)) + payload
         return b"\x01" + size(len(raw)) + raw
 
-    # A valid, unused 65-argument type exceeds the Goose native signature
-    # limit. Discard earlier images and run once unless a later error wins.
+    # A valid, unused 65-argument type used to force interpreter fallback.
+    # Check that a later module error still wins before any command runs.
     wide = module(1, b"\x01\x60\x41" + b"\x7f" * 65 + b"\0")
     limit = module(5, b"\x41" + b"\0\0" * 65)
     over = module(5, b"\x42" + b"\0\0" * 66)

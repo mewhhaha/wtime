@@ -777,6 +777,98 @@ def check_linked_component(tmp, rust, runner, name):
     print(f"Preview 2 {name} passed raw, both producers, mixed modules and fuel {limit-1}/{limit}")
 
 
+def check_wide_calls(tmp, rust, runner, conf):
+    """Call across the old 64-value boundary, through both Store adapters."""
+    from check_bindings import uleb
+    from check_run_limits import encode, execute
+
+    def encode_section(tag, data):
+        return bytes([tag]) + uleb(len(data)) + data
+
+    # Keep the canonical lift, wiring and CLI exports from wide.wasm.
+    # Only replace the provider and consumer core sections.
+    template = (INPUTS / "wide.wasm").read_bytes()
+
+    def component(provider, consumer):
+        parts = iter((provider, consumer))
+        out = bytearray(template[:8])
+        pos = 8
+        while pos < len(template):
+            section = template[pos]
+            pos += 1
+            length = shift = 0
+            while True:
+                byte = template[pos]
+                pos += 1
+                length |= (byte & 127) << shift
+                if byte < 128:
+                    break
+                shift += 7
+            data = next(parts) if section == 1 else template[pos:pos+length]
+            out.extend(encode_section(section, data))
+            pos += length
+        assert pos == len(template) and next(parts, None) is None
+        return out
+
+    def check(name, data, linked):
+        source = tmp / f"{name}.wasm"
+        image = source.with_suffix(".cwasm")
+        source.write_bytes(data)
+        for compiler in (rust, runner):
+            image.unlink(missing_ok=True)
+            subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)
+            # Rust requires its own bundle fingerprint for components.
+            for host in ((runner,) if linked and compiler == runner else (rust, runner)):
+                actual = execute(host, image, "--allow-precompiled")
+                assert actual == (0, b"", b""), (name, compiler, host, actual)
+
+    widths = (64, 65, 129, 257, 512, 1024, 1025, 2048, 4096, 4097, 8192)
+    for width in widths:
+        types = "i32 " * width
+        signature = f"(param {types}) (result {types})"
+        body = " ".join(f"local.get {i}" for i in range(width))
+        args = " ".join(f"i32.const {i+3}" for i in range(width))
+        verify = " ".join(f"i32.const {i+3} i32.ne if unreachable end" for i in reversed(range(width)))
+        provider = f'(func $mix (export "mix") {signature} {body})'
+        call = f"{args} call $mix {verify}"
+        core = encode(conf, tmp, provider, call).read_bytes()
+        check(f"core-{width}", core, False)
+        consumer = (f'(import "num" "mix" (func $mix {signature})) '
+                    f'(func (export "run") (result i32) {call} i32.const 0)')
+        app = encode(conf, tmp, consumer, "").read_bytes()
+        check(f"linked-{width}", component(core, app), True)
+    # The command has no wide signature. Its active Store still needs
+    # space for the provider's wide indirect tail call.
+    width = 513
+    params = "i64 " * width
+    args = " ".join(f"i64.const {i}" for i in range(width))
+    verify = " ".join(f"local.get {i} i64.const {i} i64.ne if unreachable end" for i in range(width))
+    provider = f"""(type $ty (func (param {params}) (result i32)))
+        (table 1 funcref) (elem (i32.const 0) $check)
+        (func $check (type $ty) {verify} i32.const 0)
+        (func (export "mix") (result i32) {args} i32.const 0 return_call_indirect (type $ty))"""
+    consumer = """(import "num" "mix" (func $mix (result i32)))
+        (func (export "run") (result i32) call $mix)"""
+    lib = encode(conf, tmp, provider, "").read_bytes()
+    app = encode(conf, tmp, consumer, "").read_bytes()
+    check("linked-tail", component(lib, app), True)
+    # One type, referenced by 1,001 imports, expands to 16,016,000
+    # parameters without creating a huge input or running the guest.
+    source = tmp / "expanded.wasm"
+    image = source.with_suffix(".cwasm")
+    signature = b"\x01\x60" + uleb(16000) + b"\x7f" * 16000 + b"\0"
+    imports = uleb(1001) + b"\x01m\x01f\0\0" * 1001
+    source.write_bytes(b"\0asm\1\0\0\0" + encode_section(1, signature) + encode_section(2, imports))
+    expected = (f"wtime-run: failed to compile `{source}`: wtime-aot x64 compile failed: "
+                "x64: module expanded signature arity exceeds cap 16000000\n").encode()
+    for host in (rust, runner):
+        result = subprocess.run([host, "compile", source, "-o", image], capture_output=True, timeout=30)
+        assert (result.returncode, result.stdout, result.stderr) == (1, b"", expected), result
+        assert not image.exists()
+    print(f"Wide calls passed at {len(widths)} widths through {max(widths):,} inputs and results plus a linked tail call")
+
+
+
 def check_segment_offsets(tmp, rust, runner):
     """Distinguish folded offsets from those that depend on the importing instance."""
     from check_run_limits import execute
@@ -935,6 +1027,7 @@ if __name__ == "__main__":
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             for name in LINKED_FUEL:
                 check_linked_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", name)
+            check_wide_calls(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_segment_offsets(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             check_incompatible_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)

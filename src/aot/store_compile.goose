@@ -63,12 +63,44 @@ fn store_check_offsets(m: const wdec::Module&, error: u8[>..]&) -> bool {
     return true;
 }
 
+// The flat component entry buffer does not constrain calls between
+// native functions. Budget declarations and their repeated use by
+// imports and definitions separately, as in the Store ABI 5 compiler.
+fn store_check_signatures(m: const wdec::Module&, error: u8[>..]&) -> bool {
+    let limit: i64 = 16000000;
+    var declared: i64 = 0;
+    for ty in m.subtypes {
+        if ty.comp_kind == wtype::CompositeKind.Func { declared += ty.len1+ty.len2; }
+        else if ty.comp_kind == wtype::CompositeKind.Struct { declared += ty.len1; }
+        else { declared += 1; }
+    }
+    if declared > limit {
+        format(error,"wtime-aot x64 compile failed: x64: total type-section signature arity exceeds cap (",limit,")");
+        return false;
+    }
+    var expanded: i64 = 0;
+    for index in m.functions {
+        let ty = m.subtypes[index];
+        expanded += ty.len1+ty.len2;
+    }
+    for imp in m.imports {
+        if imp.kind != wdec::ImportKindTag.Func { continue; }
+        let ty = m.subtypes[imp.type_idx];
+        expanded += ty.len1+ty.len2;
+    }
+    if expanded > limit {
+        format(error,"wtime-aot x64 compile failed: x64: module expanded signature arity exceeds cap ",limit);
+        return false;
+    }
+    return true;
+}
+
 fn store_supported(m: const wdec::Module&) -> bool {
     for ty,i in m.subtypes {
         if store_type_depth(m.subtypes,i) < 0 { return false; }
         if ty.comp_kind == wtype::CompositeKind.Struct {
             if ty.len1 > 4096 { return false; }
-        } else if ty.len1 > 64 || ty.len2 > 64 { return false; }
+        }
     }
     for t in m.val_types {
         if store_value_type(t) == 255 { return false; }
@@ -329,7 +361,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         let save = a.code.len;
-        store_definition(a,m,m.subtypes[id],labels[idx],done);
+        store_definition(a,m,m.subtypes[id],labels[idx],done,stack);
         let body = a.code.len;
         if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
@@ -344,12 +376,12 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
-        store_import(a,m,m.subtypes[plan.func_types[i]],i,done,shared);
+        store_import(a,m,m.subtypes[plan.func_types[i]],i,done,shared,stack);
     }
     for lbl,i in dispatch {
         if lbl < 0 { continue; }
         x64_bind(a,lbl);
-        store_import(a,m,m.subtypes[i],-1,done,shared);
+        store_import(a,m,m.subtypes[i],-1,done,shared,stack);
     }
     if shared >= 0 {
         x64_bind(a,shared);
@@ -514,7 +546,10 @@ fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const
         format(error,"wtime-aot x64 compile failed: x64: memory count (",memories,") exceeds cap 65");
         return CompileOutcome.Failed;
     }
-    if !store_check_offsets(eng.pool,error) { return CompileOutcome.Failed; }
+    if !store_check_signatures(eng.pool,error) { return CompileOutcome.Failed; }
+    // Components follow wtime-run's static linking policy. Standalone
+    // Store embedders resolve imported globals during initialization.
+    if component && !store_check_offsets(eng.pool,error) { return CompileOutcome.Failed; }
     var order: u32[>..] = [];
     if pgo_data.len != 0 {
         var hints = Pgo {};

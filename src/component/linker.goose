@@ -262,6 +262,7 @@ root struct ComponentInstance {
     native_tags: u32[>..] = [], // canonical signature by Store-wide tag ID
     native_active: i64 = -1,
     native_stack_base: i64 = 0,
+    native_tail_bytes: i64 = 0,
     native_depth: i64 = 0,
     native_cross_calls: bool = false,
     native_memories: wwasi::NativeMemory[>..] = [],
