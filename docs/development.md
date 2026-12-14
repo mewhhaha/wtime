@@ -151,13 +151,25 @@ Run `python3 -B scripts/check_tiers.py /path/to/rust-checkout` with the bootstra
 
 Rust seed `0x0400_5eed_cafe_beef` generates 20 modules each for scalar, SIMD, multiple memories, GC descriptors, exceptions and atomics. Each runs once without fuel limits and once with the generated budget of 3 to 47 units. Against `2fe6f48` on Linux x64, Goose matched 240 of 240 outcomes (86 returns, 148 errors and six exceptions). The first run matched 214. Of the differences, 25 were trap messages. The remaining SIMD case first diverged at `f64x2.sub` when Goose discarded a NaN payload later consumed by integer instructions. These results cover one fixed sequence and Goose's default execution path.
 
+### Runtime limits and exception types
+
+Run `python3 -B scripts/check_runtime_limits.py /path/to/rust-checkout`. The [adapter](../scripts/check_runtime_limits.py) runs seven Rust proposal cases, four cross-tier regressions and three unit tests for active labels and locals. The [Goose harness](../src/test_runtime_limits.goose) reads the original binary fixtures or captures from the Rust generators. The replay covers byte pages, memory64, prechecked mixed-width copies, wide arithmetic, GC under tight budgets, 4,096-field structs, worker policy, cancellation and tail calls. Nine of the first eleven cases passed before the fixes.
+
+- A guest throwing a typed null through an imported tag uses its own module to resolve the payload's type index. The tag's module defines the expected type. The harness checks a caught and an uncaught throw with both an exported tag and a host-created module tag.
+- Each live local slot counts as 32 bytes and each structured control label as 64 bytes under Rust's 64-bit policy. The two budgets apply independently. Both also enforce the larger of `max_locals` and `max_total_locals`. The interpreter excludes its function-return sentinels. Compiled interpreter loops and calls defer to per-instruction checks when their maximum live depth could exceed the limit.
+- The tests check cleanup after 5,000 nested blocks, 100 try tables with 2,000 catches each, recursion with 50,000 locals, a tail-recursive countdown and repeated branch returns. Two supplementary modules check 63 and 64 bytes for two local slots and 127 and 128 bytes for two labels.
+
 ### Store ownership and core exceptions
 
 Import `runtime.invoke` to call core functions from an embedder. Use `store_export_func` to get a `FuncHandle`, then pass it to `invoke_handle` or `invoke_handle_with_outcome`. The latter accepts the same callback dispatcher as `invoke_func_with_outcome`. Both check the Store identity, slot and generation before dispatch. Use `store_export_handle` for other exports such as memories and tags.
 
 The [core API harness](../src/test_core_api.goose) creates two Stores that both export `add` at slot zero. Reusing the bare address in the other Store returned 3 for inputs 1 and 2. Passing the first Store's handle to the second now returns a Host error. A second check retains an export from a failing start callback. A new function at the same slot gets a different generation, so only its new handle succeeds. Instance indices and the bare addresses used by `store_instance_export` and `invoke_func` are still local to one Store. Keep the original Store with those indices.
 
-Run `python3 -B scripts/check_core_api.py /path/to/rust-checkout` for the ten core, five exception and one caught-reference tests in a default Rust build. The [adapter](../scripts/check_core_api.py) runs each Rust test target and passes the same fixture directory to Goose. Coverage includes unaligned accesses, growth before atomic access, every fuel budget from 0 to 24 for the fused instruction pairs, exception identity and payloads, and a guest catching a host exception. The caught reference survives collection before any other runtime operation, returns 91 on read and is reclaimed after explicit release. The optional Rust reference executor variant is excluded.
+Run `python3 -B scripts/check_core_api.py /path/to/rust-checkout` for the ten core, five exception and one caught-reference tests in a default Rust build. The [adapter](../scripts/check_core_api.py) runs each Rust test target and passes the same fixture directory to Goose. Coverage includes unaligned accesses, growth before atomic access, every fuel budget from 0 to 24 for the fused instruction pairs, exception identity and payloads, and a guest catching a host exception. The caught reference survives collection before any other runtime operation, returns 91 on read and is reclaimed after explicit release. The adapter also runs the caught-reference test with all Rust features to exercise both the decoded and reference executors against the same ownership assertions.
+
+Four more tests from Rust's `performance/p020.rs` check observable instruction boundaries. The [Goose harness](../src/test_core_api.goose) checks the first four bytes of memory for every fuel budget from zero through seven. The store takes effect at three units and the function returns at six. A separate callback cancels execution before the next write. With the operand stack limited to two, the caller retains a value while the callee pushes two more. Fuel exhaustion wins at four units and the operand stack limit wins at five. The last case compares 1,024 ordinary and tail calls at a call depth limit of 16.
+
+The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. Goose keeps definitions in the Engine and has no separate Rust Module handle to drop. The default Rust configuration omits the optional dispatch counter assertion.
 
 ### Typed core functions
 
@@ -190,9 +202,26 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
 | wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Optional instrumentation, additional text diagnostics and native thread parity remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
-| wtime-runtime | 499 | All 28 feature profile cases and [240 deterministic executions](#deterministic-execution-comparison) pass. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
+| wtime-runtime | 499 | All 28 feature profile cases and [240 deterministic executions](#deterministic-execution-comparison) pass. See [runtime limits and exception types](#runtime-limits-and-exception-types) for proposal and cross-tier coverage. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |
 | wtime-validate | 99 | 93 tests contribute calls to replay, including projection and function bounds checks. Two subtype tests and the deferred call test run separately. Three compile-fail checks cover the scoped validation API. The Linux x64 CLI uses [native validation workers](#parallel-validation-on-linux-x64). Persistent immutable certificates and parallel validation on other hosts remain open. |
+
+#### Runtime integration targets
+
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the nine [p020 and p023 cases](#store-ownership-and-core-exceptions).
+
+| Rust target | Cases | Goose verification |
+| --- | ---: | --- |
+| `core` | 10 | [Core API](../scripts/check_core_api.py) with the original binaries |
+| `exceptions` | 5 | [Core API](../scripts/check_core_api.py) with guest and host exceptions |
+| `exception_root_safety` | 2 | Rust decoded and reference policies, one [Goose ownership case](../src/test_core_api.goose) |
+| `feature_profiles` | 28 | [Profile tests](../src/test_profiles.goose) in the end-to-end suite |
+| `multi_tier_fuzz` | 1 | [240 generated executions](#deterministic-execution-comparison) |
+| `proposals` | 7 | [Runtime limits](../scripts/check_runtime_limits.py) with fixtures and generated binaries |
+| `register_parity_regressions` | 4 | [Runtime limits](../scripts/check_runtime_limits.py) on the default Goose engine |
+| `typed_api` | 3 | [Typed core functions](#typed-core-functions) with the original Wasm inputs |
+
+#### Runtime implementation notes
 
 Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
 

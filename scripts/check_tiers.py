@@ -2,13 +2,12 @@
 """Replay all 240 deterministic Rust execution cases on a Goose Store."""
 import argparse
 from collections import Counter
-import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 import build
+from runtime_fixture import capture_test
 from test import build_test
 
 
@@ -37,30 +36,17 @@ OBSERVE = r"""
 """
 
 
-def capture(reference, tmp):
-    root = reference.resolve() / "crates/wtime-runtime"
-    name = "multi_tier_fuzz"
-    result = subprocess.run(
-        ["cargo", "test", "--locked", "--all-features", "--test", name, "--no-run", "--message-format=json"],
-        cwd=root, stdout=subprocess.PIPE, text=True, check=True,
-    )
-    artifacts = [json.loads(line) for line in result.stdout.splitlines()]
-    targets = {a["target"]["name"]: a for a in artifacts if a["reason"] == "compiler-artifact"}
-    subprocess.run([targets[name]["executable"]], cwd=root, check=True, timeout=120)
-    source = (root / f"tests/{name}.rs").read_text()
+def observe(source):
     marker = "let expected = eval_policy(ExecutionPolicy::Decoded, &wasm, fuel);"
     if source.count(marker) != 1:
         raise AssertionError("Rust observation point has changed")
-    path = tmp / "capture.rs"
-    path.write_text(source.replace(marker, marker + OBSERVE))
-    lib = next(Path(p) for p in targets["wtime_runtime"]["filenames"] if p.endswith(".rlib"))
-    cmd = ["rustc", "--edition=2024", "--test", str(path), "-o", str(tmp / "capture"),
-           "-L", f"dependency={lib.parent}", "--extern", f"wtime_runtime={lib}"]
-    for feature in ("register-executor", "compact-executor", "execution-reference"):
-        cmd.extend(["--cfg", f'feature="{feature}"'])
-    subprocess.run(cmd, cwd=root, check=True)
-    subprocess.run([tmp / "capture"], cwd=root, check=True, timeout=120,
-                   env={**os.environ, "WTIME_MODULES": str(tmp)})
+    return source.replace(marker, marker + OBSERVE)
+
+
+def capture(reference, tmp):
+    root = reference.resolve() / "crates/wtime-runtime"
+    name = "multi_tier_fuzz"
+    capture_test(root, tmp, name, observe)
     cases = {}
     for family in ("scalar", "simd", "multi_memory", "gc_descriptors", "exceptions", "atomics"):
         for i in range(20):

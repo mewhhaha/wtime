@@ -1369,5 +1369,21 @@ fn store_func_ref(s: const Store&, addr: u32) -> wtype::RefVal {
     return r;
 }
 
+// The reference runtime accounts for live locals and control labels
+// independently, at 32 bytes per Value and 64 bytes per Label on 64-bit.
+fn active_limit(limits: const wtype::ResourceLimits&, width: u64) -> i64 {
+    let count = if limits.max_locals > limits.max_total_locals { limits.max_locals } else { limits.max_total_locals };
+    let by_bytes = (limits.max_store_memory_bytes / width) as i64;
+    return if count < by_bytes { count } else { by_bytes };
+}
+
+fn local_slot_limit(limits: const wtype::ResourceLimits&) -> i64 { active_limit(limits,32) }
+fn control_label_limit(limits: const wtype::ResourceLimits&) -> i64 { active_limit(limits,64) }
+
+// Goose keeps one function-return sentinel per frame outside this budget.
+fn remaining_labels(s: const Store&) -> i64 {
+    return control_label_limit(s.limits) - (s.labels.len - s.frames.len);
+}
+
 fn store_cancel(s: Store&) { s.cancelled = true; }
 fn store_reset_cancellation(s: Store&) { s.cancelled = false; }

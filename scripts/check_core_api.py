@@ -16,8 +16,12 @@ def main():
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
     root = args.reference.resolve() / "crates/wtime-runtime"
-    for name, count in (("core", 10), ("exceptions", 5), ("exception_root_safety", 1)):
-        p = subprocess.run(["cargo", "test", "--locked", "--test", name], cwd=root,
+    for name, count, features in (("core", 10, []), ("exceptions", 5, []),
+                                  ("exception_root_safety", 1, []),
+                                  ("exception_root_safety", 2, ["--all-features"]),
+                                  ("performance", 4, ["p020::"]),
+                                  ("performance", 5, ["p023::"])):
+        p = subprocess.run(["cargo", "test", "--locked", "--test", name, *features], cwd=root,
                            stdout=subprocess.PIPE, text=True)
         print(p.stdout, end="", flush=True)
         p.check_returncode()
@@ -26,7 +30,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         exe = build_test(Path(directory), "core_api", build.find_goosew(args.goosew),
                          build.find_prev_wtime_aot(args.wtime_aot))
-        subprocess.run([exe, "--allow-files", "/", "--", root / "tests/fixtures"],
+        subprocess.run([exe, "--allow-files", "/", "--", root / "tests/fixtures", root / "examples"],
                        timeout=60, check=True)
 
 

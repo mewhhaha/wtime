@@ -21,10 +21,10 @@ fn expect(e: wtype::Error) {
     if !wtype::err_is_ok(e) { print(e.kind," ",e.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&, s: wrt::Store&, label: const u8[:]) -> i64 {
+fn load(eng: wrt::Engine&, s: wrt::Store&, label: const u8[:], directory: i64 = 1) -> i64 {
     let argv = args();
     var path: u8[>..] = [];
-    format(path,argv[1],"/",label,".wasm");
+    format(path,argv[directory],"/",label,".wasm");
     var bytes: u8[>..] = [];
     require(read_file(path,bytes),label);
     let m,ec = wrt::engine_compile_module(eng,bytes);
@@ -262,7 +262,125 @@ fn failed_start() {
     print("failed start and function slot reuse");
 }
 
+// p020 in wtime-runtime/tests/performance covers observable state at instruction boundaries.
+fn accounting(test: const u8[:], fuel: u64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = wtype::config_default();
+    if test == "tail" || test == "ordinary" {
+        cfg = wtype::config_all_phase3();
+        cfg.limits.max_call_depth = 16;
+    } else if test != "cancel" {
+        cfg.limits.has_fuel = true;
+        cfg.limits.fuel = fuel;
+        if test == "stack" { cfg.limits.max_stack_height = 2; }
+    }
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    if test == "cancel" || test == "store" {
+        var inst: i64 = 0;
+        var expected: u8 = 0;
+        if test == "cancel" {
+            let empty: wtype::ValType[0] = [];
+            expect(wrt::store_add_host_func(eng,s,"host","stop",0,0,empty,empty));
+            inst = load(eng,s,"performance/accounting/host_then_store");
+            let out = wrt::invoke_handle_with_outcome(eng,s,func(s,inst,"run"),EMPTY) { k,id =>
+                require(k == 0 && id == 0,"cancel callback");
+                wrt::store_cancel(s);
+                wrt::RunOutcome {}
+            };
+            require(out.err.msg == "execution cancelled","stop before store");
+        } else {
+            inst = load(eng,s,"performance/cursor/store_successor");
+            let out = wrt::invoke_handle(eng,s,func(s,inst,"run"),EMPTY);
+            if fuel < 6 {
+                require(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "fuel exhausted","fuel before return");
+            } else { require(result(s,out) == i(7),"successor"); }
+            if fuel >= 3 { expected = 7; }
+        }
+        let mem = item(s,inst,"memory");
+        var buf: u8[>..] = [];
+        expect(wrt::store_read_memory(s,mem,0,4,buf));
+        require(bytes_equal(buf,[expected,0,0,0]),"completed store");
+    } else if test == "stack" {
+        let inst = load(eng,s,"performance/accounting/transient_stack");
+        let out = wrt::invoke_handle(eng,s,func(s,inst,"run"),EMPTY);
+        if fuel == 4 { require(out.err.msg == "fuel exhausted","fuel before stack"); }
+        else { require(out.err.msg == "operand stack limit",out.err.msg); }
+    } else {
+        let inst = load(eng,s,if test == "tail" { "performance/accounting/tail_calls" } else { "performance/accounting/ordinary_recursion" });
+        let out = wrt::invoke_handle(eng,s,func(s,inst,"run"),[i(1024)]);
+        if test == "tail" {
+            var n: u32 = 1;
+            for _ in 1024 { n = n*3+1; }
+            require(result(s,out) == i(n as! i32),"tail depth");
+        } else {
+            require(out.err.kind == wtype::ErrorKind.ResourceLimit && find(out.err.msg,"call depth") >= 0,out.err.msg);
+        }
+    }
+}
+
+fn instruction_boundaries() {
+    for fuel in 8 { accounting("store",fuel as u64); }
+    accounting("cancel",0);
+    accounting("tail",0);
+    accounting("ordinary",0);
+    accounting("stack",4);
+    accounting("stack",5);
+    print("p020 fuel, cancellation, transient stack and tail recursion");
+}
+
+fn borrowed_inputs() {
+    // The Rust test drops its Module handle here. Goose instances refer to
+    // immutable definitions in the live Engine, without a separate handle.
+    for budget in 7 {
+        var pool = wdec::Module {};
+        var eng = wrt::Engine {pool: pool,..};
+        var cfg = wtype::config_all_phase3();
+        cfg.limits.has_fuel = budget < 6;
+        cfg.limits.fuel = budget as u64;
+        expect(wrt::engine_init(eng,cfg));
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let inst = load(eng,s,"performance/borrow/vector_immediates");
+        let select = func(s,inst,"select");
+        if budget < 6 {
+            let out = wrt::invoke_handle(eng,s,select,[i(1)]);
+            if budget < 5 {
+                require(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "fuel exhausted","select fuel");
+            } else { require(result(s,out) == i(7),"select exact fuel"); }
+            continue;
+        }
+        let table = func(s,inst,"table");
+        let indices: i32[6] = [0,17,31,32,999,-1];
+        for index in indices {
+            let out = wrt::invoke_handle(eng,s,table,[i(index)]);
+            require(result(s,out) == i(42),"branch table");
+        }
+        let conditions: i32[3] = [0,1,-1];
+        for cond in conditions {
+            let out = wrt::invoke_handle(eng,s,select,[i(cond)]);
+            require(result(s,out) == i(if cond == 0 { 9 } else { 7 }),"typed select");
+        }
+        let cross = load(eng,s,"exceptions/cross_call");
+        let caught = wrt::invoke_handle(eng,s,func(s,cross,"f"),EMPTY);
+        require(result(s,caught) == i(42),"cross-call unwind");
+        let guest = load(eng,s,"suspension",2);
+        let suspended = wrt::invoke_handle(eng,s,func(s,guest,"run"),EMPTY);
+        require(suspended.kind == wrt::OutcomeKind.Suspended && suspended.results_len == 1
+            && s.last_results[suspended.results_start] == i(7),"payload before collection");
+        let _,ec = wrt::store_collect(s);
+        expect(ec);
+        let resumed = wrt::invoke_handle(eng,s,func(s,guest,"resume"),[wtype::val_ref(suspended.continuation)]);
+        require(result(s,resumed) == i(9),"resume after collection");
+    }
+    print("p023 branch table, typed select, exceptions, suspension and fuel");
+}
+
 fn main() {
+    borrowed_inputs();
+    instruction_boundaries();
     core();
     grow_atomic();
     fused_pairs();

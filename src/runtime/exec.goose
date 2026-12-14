@@ -41,13 +41,13 @@ fn pooled_ref(eng: const Engine&, mod_id: i64, ty: wtype::RefType) -> wtype::Ref
     return result;
 }
 
-fn null_matches(eng: const Engine&, mod_id: i64, source: wtype::HeapType, expected: wtype::RefType) -> bool {
+fn null_matches(eng: const Engine&, source_mod: i64, source: wtype::HeapType, target_mod: i64, expected: wtype::RefType) -> bool {
     if !expected.nullable { return false; }
     if source.kind == wtype::HeapKind.Defined || source.kind == wtype::HeapKind.ExactDefined {
-        if mod_id < 0 || source.idx >= eng.modules[mod_id].subtypes_len { return false; }
+        if source_mod < 0 || source.idx >= eng.modules[source_mod].subtypes_len { return false; }
     }
-    let actual = pooled_ref(eng, mod_id, wtype::RefType { heap: source, .. });
-    return wval::heap_top_kind(eng.pool, actual.heap) == wval::heap_top_kind(eng.pool, pooled_ref(eng, mod_id, expected).heap);
+    let actual = pooled_ref(eng, source_mod, wtype::RefType { heap: source, .. });
+    return wval::heap_top_kind(eng.pool, actual.heap) == wval::heap_top_kind(eng.pool, pooled_ref(eng, target_mod, expected).heap);
 }
 
 fn convert_extern(r: wtype::RefVal&, external: bool) {
@@ -281,7 +281,7 @@ fn block_param_result_counts(eng: const Engine&, mod_id: i64, ins: wdec::Instruc
 
 fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -> wtype::Error {
     if s.frames.len >= s.limits.max_call_depth {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted");
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted");
     }
     let fi = s.funcs[faddr];
     let st = eng_subtype(eng, fi.mod_id, fi.type_idx);
@@ -290,8 +290,8 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
 
     let locs_base = s.locals.len;
     let total_locs = st.len1 + body.locals_len;
-    if locs_base + total_locs > s.limits.max_total_locals {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active local slots exceed limit");
+    if total_locs > local_slot_limit(s.limits) - locs_base {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active local slots limit");
     }
     // Move params from stack[arg_start..arg_start+len1] into locals
     for i in 0..st.len1 {
@@ -444,7 +444,7 @@ fn tag_matches(eng: const Engine&, s: const Store&, tag: TagInst, mod_id: i64, t
     return true;
 }
 
-fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: const wtype::Value[:]) -> u32, wtype::Error {
+fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: const wtype::Value[:], source_mod: i64 = -1) -> u32, wtype::Error {
     let budget = reserve_objects(s, 1);
     if !wtype::err_is_ok(budget) { return 0, budget; }
     let tg = s.tags[tag_addr];
@@ -453,7 +453,7 @@ fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: con
     if ty.len1 != payload.len { return 0, wtype::err_new(wtype::ErrorKind.Host, "exception payload type mismatch"); }
     for j in ty.len1 {
         let expected = if tg.mod_id < 0 { s.host_val_types[ty.start1 + j] } else { eng.pool.val_types[ty.start1 + j] };
-        if !value_matches(eng, s, tg.mod_id, payload[j], expected) {
+        if !value_matches(eng, s, tg.mod_id, payload[j], expected, source_mod) {
             return 0, wtype::err_new(wtype::ErrorKind.Host, "exception payload type mismatch");
         }
     }
@@ -469,9 +469,9 @@ fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: con
     return idx, wtype::err_ok();
 }
 
-fn exception_from_stack(eng: const Engine&, s: Store&, tag_addr: u32) -> u32, wtype::Error {
+fn exception_from_stack(eng: const Engine&, s: Store&, source_mod: i64, tag_addr: u32) -> u32, wtype::Error {
     let base = s.stack.len - tag_signature(eng, s.tags[tag_addr]).len1;
-    let idx, err = allocate_exception(eng, s, tag_addr, s.stack[base..]);
+    let idx, err = allocate_exception(eng, s, tag_addr, s.stack[base..], source_mod);
     if wtype::err_is_ok(err) { s.stack.resize(base, wtype::Value {}); }
     return idx, err;
 }
@@ -605,11 +605,16 @@ fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: Tag
 
 // Host callbacks consume their arguments on the Store stack. Validate both
 // boundaries, including calls through guest code and resumed continuations.
-fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType) -> bool {
+fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType, source_mod: i64 = -1) -> bool {
     if v.kind != ty.kind { return false; }
     if v.kind != wtype::ValKind.Ref { return true; }
     let r = v.ref_val;
-    if r.kind == wtype::RefKind.Null { return null_matches(eng, mod_id, r.heap, ty.ref_type); }
+    if r.kind == wtype::RefKind.Null {
+        // Guest throws carry type indices from the throwing module. For a
+        // host-created exception the tag owner supplies both type spaces.
+        let owner = if source_mod < 0 { mod_id } else { source_mod };
+        return null_matches(eng, owner, r.heap, mod_id, ty.ref_type);
+    }
     if validate_reference(s, r).kind != wtype::ErrorKind.None { return false; }
     return ref_matches_heap_runtime(eng, s, mod_id, r, ty.ref_type.nullable, ty.ref_type.heap);
 }
@@ -748,9 +753,14 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
     let base = s.stack.len - argc;
     let bound = if throwing { 0 } else { c.bound_len };
     let gap = c.saved_stack_len + bound;
-    if first + c.saved_frames_len > s.limits.max_call_depth || s.locals.len + c.saved_locals_len > s.limits.max_total_locals
-        || s.stack.len + gap > s.limits.max_stack_height {
+    if first + c.saved_frames_len > s.limits.max_call_depth || s.stack.len + gap > s.limits.max_stack_height {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation exceeds stack limits");
+    }
+    if c.saved_locals_len > local_slot_limit(s.limits) - s.locals.len {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active local slots limit");
+    }
+    if c.saved_labels_len - c.saved_frames_len > remaining_labels(s) {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active control labels limit");
     }
     // Insert the captured stack and bound arguments just below the supplied arguments.
     if gap > 0 {
@@ -944,7 +954,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             s.stack.resize(start_stack, wtype::Value {});
             return RunOutcome {
                 kind: OutcomeKind.Error,
-                err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "operand stack limit exceeded"),
+                err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "operand stack limit"),
                 ..
             };
         }
@@ -974,6 +984,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         }
         if s.budget_active && !wtype::err_is_ok(step_err) {
             // Unwind through the same path as an instruction trap.
+        } else if ((op >= 0x02 && op <= 0x04) || op == 0x1F) && remaining_labels(s) < 1 {
+            step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "active control labels limit");
         } else if op == 0x20 {
             // local.get
             s.stack.push(s.locals[locs_base + (ins.a as i64)]);
@@ -1085,7 +1097,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         } else if op == 0x08 {
             // throw
             let tag_addr = store_inst_tag(s, inst_id, ins.a);
-            let exn_idx, err = exception_from_stack(eng, s, tag_addr);
+            let exn_idx, err = exception_from_stack(eng, s, mod_id, tag_addr);
             step_err = err;
             if wtype::err_is_ok(err) && !unwind_exception(eng, s, exn_idx, start_frames) {
                 return publish_exception(s, exn_idx);
@@ -2445,7 +2457,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if op == 0xE3 {
                         n = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func).len1;
                     } else if op == 0xE4 {
-                        let idx, err = exception_from_stack(eng, s, store_inst_tag(s, inst_id, ins.b));
+                        let idx, err = exception_from_stack(eng, s, mod_id, store_inst_tag(s, inst_id, ins.b));
                         exn = idx;
                         step_err = err;
                     } else {

@@ -257,7 +257,7 @@ fn fast_compile_body(
         if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
     }
     let total_locs = st.len1 + body.locals_len;
-    if total_locs > 256 || total_locs > eng.config.limits.max_total_locals / eng.config.limits.max_call_depth {
+    if total_locs > 256 || total_locs > local_slot_limit(eng.config.limits) / eng.config.limits.max_call_depth {
         eng.fast_fns[g_bi].entry = -2;
         return false;
     }
@@ -308,10 +308,12 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
     var ip = ins_start;
     var ok_all = true;
 
+    let labels_per_frame = control_label_limit(eng.config.limits) / eng.config.limits.max_call_depth;
     while ip < ins_end {
         // Even at maximum recursion, the fast path must fit the source
         // operand and local budgets. Otherwise defer to per-op accounting.
         if next_temp > 256 || eng.fast_code.len >= 900000 || eng.fast_consts.len > 4096
+            || (!region && blocks.len - 1 > labels_per_frame)
             || vstack.len > eng.config.limits.max_stack_height / eng.config.limits.max_call_depth {
             ok_all = false;
             break;
@@ -966,7 +968,8 @@ fn fast_try_invoke<H>(
     if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
         || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
         || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
-        || s.limits.max_total_locals < eng.config.limits.max_total_locals { return RunOutcome {}, false; }
+        || control_label_limit(s.limits) < control_label_limit(eng.config.limits)
+        || local_slot_limit(s.limits) < local_slot_limit(eng.config.limits) { return RunOutcome {}, false; }
     let mod_id = fi0.mod_id;
     let g_bi = eng.modules[mod_id].bodies_start + fi0.local_idx;
     // A straight-line callee may have cached code. Keep the same policy
@@ -1050,8 +1053,10 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i6
 
 fn fast_try_loop<H>(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
     let end = eng.ctrl_end[start];
+    // fast_compile_loop only accepts one block around one loop.
     if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || eng.config.limits.max_call_depth <= 0 ||
-        frame.locals_count > 256 || end-start > 256 || end-start > s.limits.max_stack_height-s.stack.len {
+        frame.locals_count > 256 || end-start > 256 || remaining_labels(s) < 2
+        || end-start > s.limits.max_stack_height-s.stack.len {
         return false,wtype::err_ok();
     }
     let inst = s.instances[frame.inst_id];
@@ -1223,7 +1228,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
             20 => {
                 // FOP_CALL1_FAST: a=dst, b=arg0, c=caller_nregs, aux=callee_entry_ip (0 declared locals)
                 if csp >= max_depth {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted"), .. }, true;
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true;
                 }
                 let nfp = fp + c;
                 if nfp + 64 >= s.fast_regs.len {
@@ -1246,7 +1251,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
             21 => {
                 // FOP_CALL_BODY: a=dst(4095=void), b=arg_base, c=caller_nregs, aux=callee_body_idx
                 if csp >= max_depth {
-                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call stack exhausted"), .. }, true;
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true;
                 }
                 let nfp = fp + c;
                 let cnregs = eng.fast_fns[aux].nregs;
