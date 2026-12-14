@@ -16,6 +16,17 @@ import wasi.store_machine;
 import wasi.store_cont;
 import wasi.store_collect;
 
+// ABI 5 records the outstanding exception on StoreState. Format it
+// before releasing the owning slab. An exception has no trap backtrace.
+fn append_command_failure(error: u8[>..]&, status: i64, frame: const u8[:]) {
+    error.append(native_trap(status));
+    if status == 255 {
+        error.append(" (0x");
+        store_hex(error,binary::u64le(frame,128));
+        error.push(')');
+    }
+}
+
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
@@ -50,7 +61,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     fn get_fibers() -> FiberStore { return fibers; }
     let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
-    if init != 0 { error.append(native_trap(init)); return 1; }
+    if init != 0 { append_command_failure(error,init,frame); return 1; }
     error.clear();
     error.append("WASI Preview 1 execution failed: ");
     for ex, i in m.exports {
@@ -70,8 +81,8 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI,trace,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
         if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
         if status == 0 { error.clear(); return 0; }
-        error.append(native_trap(status));
-        if func >= code.first {
+        append_command_failure(error,status,frame);
+        if status != 255 && func >= code.first {
             error.append("\nwasm backtrace:\n    0: module[1]+0x");
             store_hex(error,func-code.first);
             format(error," - func[",ex.index,"] \x60_start\x60+0x0\n");
@@ -129,7 +140,13 @@ fn run_trusted_core(path: const u8[:], data: const u8[:], files: Preview1Files&,
         error.push(')');
         return 1;
     }
-    let raw = data[image.start..image.start+image.length];
+    return run_core_image(data[image.start..image.start+image.length],files,s,limits,error);
+}
+
+// Called only with the compiler's own image or an explicitly trusted
+// artifact after checking its envelope, host ISA and configuration.
+fn run_core_image(raw: const u8[:], files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits,
+    error: u8[>..]&) -> i32 {
     var elf = waot::StoreElf {};
     if !waot::store_elf(raw,elf) { error.append("invalid native Store ELF"); return 1; }
     var desc: u8[96] = [0;96];

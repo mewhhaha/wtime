@@ -4,6 +4,7 @@ import std;
 import wasi.store_machine;
 import aot.serialized;
 import aot.store_compile;
+import aot.store_incremental;
 import os;
 import types.error;
 import types.features;
@@ -292,14 +293,7 @@ fn run_command(argv: u8[:][:]) {
         let profile = waot::StoreProfile { spectre: spectre,fuel: options.limits.has_fuel,
             epoch: options.limits.timeout_ns >= 0, .. };
         if !wcomp::compile_artifact(raw,profile,generated,error,cache) {
-            if cache.len == 0 { write_stderr("wtime-run: failed to compile module: "); }
-            else {
-                write_stderr("wtime-run: failed to compile \x60");
-                write_stderr(argv[path]);
-                write_stderr("\x60: ");
-            }
-            write_stderr(error); write_stderr("\n");
-            exit(1);
+            command_compile_error(argv[path],error);
         }
         raw.clear();
         raw.append(generated);
@@ -364,6 +358,32 @@ fn run_command(argv: u8[:][:]) {
         }
     }
     ctx.mounts.clear();
+    var generated: u8[>..] = [];
+    var mod_id: i64 = -1;
+    if kind == waot::PrecompiledKind.None {
+        let native = wwasi::native_store_cpu() >= 0;
+        let mid,ec = wrt::engine_compile_single(eng,raw,native,options.limits.has_fuel);
+        if !wtype::err_is_ok(ec) {
+            var diagnostic: u8[>..] = [];
+            if native { waot::format_invalid_module(diagnostic,ec); }
+            else { wtype::format_error(diagnostic,ec); }
+            command_compile_error(argv[path],diagnostic);
+        }
+        mod_id = mid;
+        if native && native_command(eng.pool,explicit_limit) {
+            var session = waot::StoreSession {};
+            var error: u8[>..] = [];
+            let profile = waot::StoreProfile { fuel: options.limits.has_fuel,epoch: options.limits.timeout_ns >= 0, .. };
+            let result = waot::compile_validated_store(session,eng,raw,profile,generated,error,false,[],[],"");
+            if result == waot::CompileOutcome.Failed { command_compile_error(argv[path],error); }
+            if result == waot::CompileOutcome.Unsupported { generated.clear(); }
+            else if profile.epoch {
+                let word = wwasi::watch_native_store(-1,options.limits.timeout_ns);
+                if word <= 0 { write_stderr("wtime-run: cannot start native Store deadline watcher\n"); exit(1); }
+                options.limits.interrupt_word = word as u64;
+            }
+        }
+    }
     let hosts = wwasi::wasi_register_imports(eng, store);
     if !wtype::err_is_ok(hosts) {
         write_stderr("wtime-run: ");
@@ -371,15 +391,14 @@ fn run_command(argv: u8[:][:]) {
         write_stderr("\n");
         exit(wtype::cli_exit_code(hosts.kind));
     }
-    if kind == waot::PrecompiledKind.CoreModule {
+    if kind == waot::PrecompiledKind.CoreModule || generated.len != 0 {
         var error: u8[>..] = [];
-        let status = wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error);
+        let status = if generated.len != 0 { wwasi::run_core_image(generated,files,store,options.limits,error) }
+            else { wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error) };
         wwasi::p1_close_all(files);
         if error.len != 0 { write_stderr("wtime-run: "); write_stderr(error); write_stderr("\n"); }
         exit(status);
     }
-    let mod_id, ec = wrt::engine_compile_single(eng, raw);
-    if !wtype::err_is_ok(ec) { write_stderr("wtime-run: compile failed\n"); exit(2); }
     wrt::set_execution_limits(store,options.limits);
     let link = wwasi::link_threads(eng,store,threads,explicit_limit);
     if !wtype::err_is_ok(link) { command_error(eng,store,"failed to register wasi:threads imports",link); }
@@ -397,6 +416,33 @@ fn run_command(argv: u8[:][:]) {
         command_error(eng,store,"WASI Preview 1 execution failed",err);
     }
     exit(0);
+}
+
+fn command_compile_error(path: const u8[:], message: const u8[:]) {
+    write_stderr("wtime-run: failed to compile \x60");
+    write_stderr(path);
+    write_stderr("\x60: ");
+    write_stderr(message);
+    write_stderr("\n");
+    exit(1);
+}
+
+// The cooperative thread scheduler owns shared imports and worker
+// lifetimes. Choose it before instantiation so a start is never retried.
+fn native_command(m: const wdec::Module&, explicit_limit: bool) -> bool {
+    if m.imported_funcs != m.imports.len { return false; }
+    for imp in m.imports {
+        if wdec::mod_slice(m,imp.module_span) == "wasi" && wdec::mod_slice(m,imp.name_span) == "thread-spawn" {
+            return false;
+        }
+    }
+    for ex in m.exports {
+        if explicit_limit && wdec::mod_slice(m,ex.name) == "wasi_thread_start" { return false; }
+        if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs && wdec::mod_slice(m,ex.name) == "_start" {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Source commands can compile directly into a native plan without a
@@ -417,14 +463,7 @@ fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx:
     var error: u8[>..] = [];
     var selected = limits;
     let result = wcomp::compile_component_images(c,profile,plan.native_bytes,plan.native_images,error,-1,false);
-    if result == waot::CompileOutcome.Failed {
-        write_stderr("wtime-run: failed to compile \x60");
-        write_stderr(path);
-        write_stderr("\x60: ");
-        write_stderr(error);
-        write_stderr("\n");
-        exit(1);
-    }
+    if result == waot::CompileOutcome.Failed { command_compile_error(path,error); }
     if result == waot::CompileOutcome.Compiled {
         wwasi::finish_native_plan(eng,plan);
         if profile.epoch {

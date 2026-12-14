@@ -412,6 +412,11 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
     return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data) == CompileOutcome.Compiled;
 }
 
+fn format_invalid_module(error: u8[>..]&, err: const wtype::Error&) {
+    error.append("wtime-aot x64 compile failed: invalid wasm: ");
+    wtype::format_error(error,err);
+}
+
 // An unsupported lowering is recoverable for an in-memory source
 // command. Validation errors and native resource limits are final.
 enum CompileOutcome { Compiled, Unsupported, Failed }
@@ -426,7 +431,19 @@ fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StorePro
     let ready = wrt::engine_init(eng,cfg);
     if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
     let _, err = wrt::engine_compile_single(eng,raw,true,profile.fuel);
-    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return CompileOutcome.Failed; }
+    if !wtype::err_is_ok(err) {
+        if component { wtype::format_error(error,err); }
+        else { format_invalid_module(error,err); }
+        return CompileOutcome.Failed;
+    }
+    return compile_validated_store(session,eng,raw,profile,elf,error,component,defined_order,inlines,pgo_data);
+}
+
+// Source commands validate a fresh module once. The Store compiler needs
+// the module's own type directory before any host signatures are interned.
+fn compile_validated_store(session: StoreSession&, eng: const wrt::Engine&, raw: const u8[:], profile: StoreProfile,
+                          elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> CompileOutcome {
     // ABI 5 has no exactness bit on function imports. Never weaken the
     // link requirement by serializing such a declaration as a plain import.
     for imp in eng.pool.imports {

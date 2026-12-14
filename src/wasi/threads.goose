@@ -186,6 +186,12 @@ fn run_threads(eng: wrt::Engine&, s: wrt::Store&, mod_id: i64, g: ThreadGroup&, 
         }
         if s.wasi_exited { return wtype::err_ok(); }
         if out.kind == wrt::OutcomeKind.Error { return out.err; }
+        if out.kind == wrt::OutcomeKind.Exception {
+            return wtype::err_trap(wtype::TrapCode.Other,"uncaught wasm exception");
+        }
+        if out.kind == wrt::OutcomeKind.Suspended {
+            return wtype::err_trap(wtype::TrapCode.Other,"unhandled exception");
+        }
         if out.kind == wrt::OutcomeKind.Paused {
             g.workers[id].fuel = s.budget.fuel;
             wrt::park_stack(s,g.workers[id].stack,g.frames,g.labels);
