@@ -1,0 +1,200 @@
+"""Run selected original Store integration tests with each compiler on the Rust Store."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+# Change module construction alone. Leave the host's copying collector,
+# RootScope and element-by-element reads, writes and checks intact.
+ADAPTER = r"""
+fn compile_image(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Module> {
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("test.wasm");
+    let dst = dir.join("test.cwasm");
+    std::fs::write(&src, wasm).unwrap();
+    if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+    let status = std::process::Command::new(std::env::var_os("GOOSE_RUN").unwrap())
+        .arg("compile").arg(&src).arg("-o").arg(&dst).status().unwrap();
+    assert!(status.success());
+    // The test directory is private and the compiler is the local build.
+    let bytes = std::fs::read(dst).unwrap();
+    unsafe { Module::deserialize(engine, &bytes) }
+}
+"""
+
+
+ROOT_CHECK = r"""
+#[test]
+fn nested_roots() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying).wasm_gc(true).gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let wasm = wat::parse_file(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
+    for module in [Module::new(&engine, &wasm).unwrap(), compile_image(&engine, &wasm).unwrap()] {
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+        let before = store.gc_count();
+        assert_eq!(run.call(&mut store, 20000).unwrap(), 40044);
+        assert!(store.gc_count() > before);
+    }
+}
+"""
+
+
+SPILL = "integer_spill_operands_match_wrapping_reference"
+OUTLINE = "outlined_fixed_allocations_keep_roots_and_unwind_on_oom"
+# Emit the failures in CI. Only the exact known failure in each of these
+# tests may pass the optional baseline check.
+LAYOUT_GAPS = {
+    SPILL: "assertion failed: text.len() + 32 < wave1_bytes",
+    OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
+}
+UNSUPPORTED = (
+    "cross_instance_tail_calls_preserve_the_suspended_callers_context",
+    "local_indirect_tail_calls_reuse_frames_and_stack_arguments",
+    "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
+    "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
+    "exact_defined_enforced_in_host_global_table_and_imports",
+    "host_and_guest_notifications_share_one_wait_queue",
+    "shared_memory_multithreaded_atomics_wait_notify_and_grow",
+)
+STORE_CASES = (
+    "compact_v3_large_frame_roots_survive_minor_and_major_gc",
+    "multi_module_r_and_p_linking_globals_tables_memory_and_multivalue",
+    "generational_minor_gc_write_barriers_preserve_old_to_young_edges",
+    "store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state",
+    "store_snapshot_portable_bytes_roundtrip_across_engines_with_shifted_canon_ids",
+    "store_snapshot_with_externs_roundtrips_host_payloads_and_weak_handles_across_engines",
+    "restore_discards_initial_data_in_aliasable_private_pages",
+    "serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips",
+    "interrupt_finite_compute_and_reuse_store",
+    "interrupt_handle_preempts_infinite_wasm_loop_and_recovers",
+    "aggregate_linear_memory_budget_tracks_guest_growth_and_last_owner",
+    "host_import_preserves_callee_saved_xmm8_13_across_c_abi",
+    "snapshot_restore_preserves_grown_imports_without_replaying_start",
+    "loop_list_scheduler_preserves_call_result_raw_dependencies",
+    "tail_argument_area_can_grow_on_each_trip_through_a_cycle",
+    "reentrant_host_wasm_gc_stack_walking_and_cycles",
+    "store_memoryless_transitive_cross_module_call_preserves_r13_r14_gc_and_scalars",
+    "recoverable_gc_oom_and_bulk_i8_array_copy",
+    "single_local_gc_alloc_loop_and_spilled_folded_batch_survive_minor_gc",
+    "minor_gc_preserves_nursery_headroom_for_large_array_alloc",
+    "dynamic_array_traps_and_nullable_join_recover",
+    "dynamic_array_segment_initializers_return_the_array_base",
+    "outlined_constant_arrays_collect_at_non_loop_sites",
+    "edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore",
+    *LAYOUT_GAPS,
+    *UNSUPPORTED,
+)
+
+
+def spill_values(source):
+    # Keep the original test. Add a second copy so a size failure cannot
+    # prevent the independent numerical checks from running on both widths.
+    start = source.index(f"fn {SPILL}()")
+    layout = source.index("        let wave1_bytes =", start)
+    values = source.index("        let mut store =", layout)
+    end = source.index("\n}", values) + 2
+    assert "assert!(text.len() + 32 < wave1_bytes);" in source[layout:values]
+    assert "assert_eq!(actual, acc);" in source[values:end]
+    return ("\n#[test]\n" + source[start:layout].replace(SPILL, "spill_values")
+            + '        println!("{ty} text length {} bytes", text.len());\n'
+            + source[values:end])
+
+
+def outline_values(source):
+    # The original checks the call opcode and exact helper prologue
+    # before running the allocation, collection and recovery assertions.
+    start = source.index(f"fn {OUTLINE}()")
+    layout = source.index("        let f = module.functions()", start)
+    values = source.index("        let mut store =", layout)
+    end = source.index("\n}", values) + 2
+    assert "assert_eq!(calls, expected," in source[layout:values]
+    assert "Trap::AllocationTooLarge" in source[values:end]
+    return ("\n#[test]\n" + source[start:layout].replace(OUTLINE, "outline_values")
+            + source[values:end])
+
+
+def check_gaps(binary, host, env, allow_known):
+    failures = []
+    for case in (*LAYOUT_GAPS, *UNSUPPORTED):
+        result = subprocess.run([binary, "--exact", case], cwd=host, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        print(result.stdout, flush=True)
+        if result.returncode == 0:
+            assert "1 passed" in result.stdout, case
+            continue
+        marker = LAYOUT_GAPS.get(case, "unsupported x64 Store module")
+        if result.returncode != 101 or marker not in result.stdout:
+            result.check_returncode()
+        failures.append(case)
+    print(f"Goose failed {len(failures)} of {len(STORE_CASES)} selected Store tests", flush=True)
+    for case in failures:
+        print(f"KNOWN FAILURE: {case}", flush=True)
+    if failures and not allow_known:
+        raise SystemExit(1)
+
+
+def compare(host, runner, tmp, suite, cases, allow_known=False):
+    result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
+                             "--message-format=json", "--no-run"], cwd=host,
+                            check=True, stdout=subprocess.PIPE)
+    libs = {}
+    for line in result.stdout.splitlines():
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        if record["target"]["name"] == suite:
+            original = Path(record["executable"])
+        for path in record["filenames"]:
+            if path.endswith(".rlib"):
+                libs[record["target"]["name"]] = Path(path)
+    source = (host / f"tests/{suite}.rs").read_text()
+    if suite == "gc_array_bulk":
+        assert source.count("Module::new(") == source.count("#[test]") == 2
+    for case in cases:
+        assert f"fn {case}()" in source, case
+    adapted = tmp / f"{suite}.rs"
+    extra = ROOT_CHECK if suite == "store_suite" else ""
+    if extra:
+        source += spill_values(source) + outline_values(source)
+    adapted.write_text(source.replace("Module::new(", "compile_image(") + ADAPTER + extra)
+    binary = tmp / suite
+    cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
+           f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
+    for name in ("wtime_aot_host", "wat", "wtime_aot"):
+        cmd += ["--extern", f"{name}={libs[name]}"]
+    subprocess.run(cmd, check=True, cwd=host)
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
+    env = dict(os.environ, IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
+    for label, exe in (("Rust", original), ("Goose", binary)):
+        print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
+        selected = cases if exe == original else [
+            case for case in cases if case not in LAYOUT_GAPS and case not in UNSUPPORTED
+        ]
+        subprocess.run([exe, "--test-threads=1", "--exact", *selected],
+                       cwd=host, env=env, check=True, timeout=120)
+    if extra:
+        print("Checking nested stack roots on both compilers", flush=True)
+        subprocess.run([binary, "--exact", "nested_roots"], cwd=host, env=env, check=True, timeout=30)
+        # All module compilations use the same private input and output paths.
+        subprocess.run([binary, "--test-threads=1", "--exact", "spill_values", "outline_values", "--nocapture"],
+                       cwd=host, env=env, check=True, timeout=30)
+        check_gaps(binary, host, env, allow_known)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rust_store", type=Path)
+    parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
+    parser.add_argument("--allow-known", action="store_true",
+                        help="accept only the listed x64 compiler gaps after reporting all failures")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as work:
+        host = args.rust_store.resolve() / "tools/wtime-aot/host"
+        runner = args.runner.resolve(strict=True)
+        compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
+        compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES, args.allow_known)

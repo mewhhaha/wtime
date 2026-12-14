@@ -36,6 +36,10 @@ root struct ValState {
     collect_bounds: bool = false,
     record_vectors: bool = false,
     vector_ops: i64[>..] = [],
+    record_roots: bool = false,
+    root_work: i64 = 0,
+    root_maps: wdec::RootMap[>..] = [],
+    root_words: u32[>..] = [],
     current: FunctionBounds = FunctionBounds {},
     bounds: FunctionBounds[>..] = [],
     type_work_left: i64 = 0,
@@ -1161,6 +1165,32 @@ fn validate_body_inner(
     return wtype::err_ok();
 }
 
+fn traced_value(m: const wdec::Module&, vt: wtype::ValType) -> bool {
+    if vt.kind != wtype::ValKind.Ref { return false; }
+    let top = heap_top_kind(m,vt.ref_type.heap);
+    return top == wtype::HeapKind.Any || top == wtype::HeapKind.Extern;
+}
+
+fn record_operands(m: const wdec::Module&, st: ValState&, ip: i64) {
+    // Bound the extra work independently of validation. If the projection
+    // gets too large, omit all maps and retain checked allocation failure.
+    st.root_work -= 1+st.stack.len;
+    if st.root_work < 0 {
+        st.record_roots = false;
+        st.root_maps.clear();
+        st.root_words.clear();
+        return;
+    }
+    let start = st.root_words.len;
+    var words: u32 = 0;
+    for i in st.stack.len {
+        let value = st.stack[st.stack.len-1-i];
+        if !value.unknown && traced_value(m,value.vt) { st.root_words.push(words); }
+        words += if value.vt.kind == wtype::ValKind.V128 { 2 } else { 1 };
+    }
+    st.root_maps.push(wdec::RootMap { ip,words,start,st.root_words.len });
+}
+
 // A streamed projection feeds this same validator one instruction at a time.
 fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&, max_stack: i64,
                      st: ValState&, start_ip: i64, count_ops: i64) -> wtype::Error {
@@ -1168,6 +1198,10 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
         st.instruction = ip;
         let ins = m.insns[ip];
         let op = ins.opcode;
+        if st.record_roots && (op == 0x10 || op == 0x11 || op == 0x14 || op == 0xfb00 || op == 0xfb01 ||
+            (op >= 0xfb06 && op <= 0xfb0a)) {
+            record_operands(m,st,ip);
+        }
 
         if op == 0x00 {
             set_unreachable(st);
@@ -2351,8 +2385,17 @@ fn validate_module_sections(
 // width. Preserve that information for the native stack emitter.
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
     var st = ValState { record_vectors: true, collect_bounds: true, .. };
+    for ty in m.subtypes {
+        if ty.comp_kind == wtype::CompositeKind.Array || ty.comp_kind == wtype::CompositeKind.Struct {
+            st.record_roots = true;
+            st.root_work = 16777216;
+            break;
+        }
+    }
     let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE);
     if wtype::err_is_ok(err) {
+        m.root_maps.append(st.root_maps);
+        m.root_words.append(st.root_words);
         for ip in st.vector_ops { m.insns[ip].aux = 1; }
         for b,i in st.bounds {
             m.bodies[i].stack_peak = b.stack_peak as u32;

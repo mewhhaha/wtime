@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import binary;
 import types.types;
 import decode.module;
 import aot.x64_asm;
@@ -175,6 +176,13 @@ fn store_mem_regs(a: X64Asm&) {
     x64_mov_rm(a,true,R13,R10,8);
 }
 
+fn store_safepoint(a: X64Asm&, pc: i64, frame: u32, start: i64) {
+    binary::write_u32le(a.safepoints,pc as u32);
+    binary::write_u32le(a.safepoints,frame);
+    binary::write_u32le(a.safepoints,start as u32);
+    binary::write_u32le(a.safepoints,(a.roots.len-start) as u32);
+}
+
 fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
@@ -188,9 +196,14 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
     if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
     if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
-    if ty.len1 > 0 { x64_sub_ri(a,true,RSP,store_bytes(args)); }
-    store_unpack(a,args,RSP,0,true,R11);
+    let bytes = store_bytes(args);
+    let incoming = if a.tail_args > bytes { a.tail_args } else { bytes };
+    if incoming > 0 { x64_sub_ri(a,true,RSP,incoming); }
+    store_unpack(a,args,RSP,incoming-bytes,true,R11);
     x64_call(a,body);
+    // Arguments have been copied to traced locals in the body. Walk
+    // past the original copies and the six saved registers to the caller.
+    if a.collect >= 0 { store_safepoint(a,a.code.len,(48+incoming) as u32,a.roots.len); }
     store_pack(a,rets,RSP,0,true,RBP);
     x64_xor_rr(a,false,R11,R11);
     x64_jmp(a,done);
@@ -212,10 +225,21 @@ fn store_export(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     x64_mov_rm(a,true,RAX,R15,24);
     x64_mov_rm(a,true,R13,RAX,8);
     x64_sub_ri(a,true,RSP,frame);
-    if ab+rb > 0 { x64_mov_rm(a,true,RBP,R15,144); }
+    if ab+rb > 0 || a.collect >= 0 { x64_mov_rm(a,true,RBP,R15,144); }
     store_spills(a,RBP,ab,rb,ab+rb,false);
     store_pack(a,args,R11,0,false,RSP);
+    if a.collect >= 0 {
+        x64_mov_rm(a,true,R10,RBP,64);
+        x64_mov_mr(a,true,RSP,ab+rb+16,R10);
+        x64_mov_rr(a,true,R10,RSP);
+        x64_sub_ri(a,true,R10,8);
+        x64_mov_mr(a,true,RBP,64,R10);
+    }
     a.code.append("\x41\xff\xd4"); // call r12
+    if a.collect >= 0 {
+        x64_mov_rm(a,true,R10,RSP,ab+rb+16);
+        x64_mov_mr(a,true,RBP,64,R10);
+    }
     store_spills(a,RBP,ab,rb,ab+rb,true);
     if ty.len2 > 0 {
         let skip = x64_new_label(a);
@@ -285,7 +309,8 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     let rb = store_layout(m,ty,true,rets);
     let chain = ab+rb;
     let frame = chain+48;
-    let dest = 16+store_bytes(args)-store_bytes(rets);
+    let padding = if index >= 0 && a.tail_args > 0 { a.tail_args-store_bytes(args) } else { 0 };
+    let dest = 16+padding+store_bytes(args)-store_bytes(rets);
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     // Leave room for return values extending below the old frame.
@@ -308,7 +333,7 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_add_ri(a,true,RAX,chain);
     x64_mov_mr(a,true,R12,72,RAX);
     store_spills(a,R12,ab,rb,chain+32,false);
-    store_pack(a,args,RBP,16,true,RSP);
+    store_pack(a,args,RBP,16+padding,true,RSP);
     if index < 0 { x64_mov_rm(a,true,R10,RSP,chain+24); }
     else {
         x64_mov_rm(a,true,R10,R15,160);

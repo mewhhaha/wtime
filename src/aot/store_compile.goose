@@ -28,9 +28,6 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if ty.len1 > 4096 { return false; }
         } else if ty.len1 > 64 || ty.len2 > 64 { return false; }
     }
-    for field in m.fields {
-        if field.storage.val_type.kind == wtype::ValKind.V128 { return false; }
-    }
     for t in m.val_types {
         if store_value_type(t) == 255 { return false; }
     }
@@ -63,7 +60,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         } else if op >= 0xfb14 && op <= 0xfb19 {
             let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 && h.kind != wtype::HeapKind.ExactDefined { return false; }
-        } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
+        } else if op > 5 && (op < 0x0b || op > 0x12) && op != 0x14 && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) { return false; }
@@ -129,6 +126,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_test_rr(a,false,RAX,RAX);
         x64_jcc(a,CC_NE,skip);
         store_debit(a,start_debit,fuel_trap);
+        if a.tail_args > 0 { x64_sub_ri(a,true,RSP,a.tail_args); }
         x64_call(a,labels[m.start_func]);
         x64_bind(a,skip);
     }
@@ -185,6 +183,20 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     var start_debit: u64 = 0;
     var dispatch: i64[>..] = [];
     var pgo = Pgo {};
+    if plan.mapped {
+        a.collect = x64_new_label(a);
+        // Keep the caller's return slot at a fixed offset even when a
+        // tail call replaces its arguments with a wider signature.
+        for ins in m.insns {
+            if ins.opcode != 0x12 { continue; }
+            for id in plan.func_types {
+                let t = m.subtypes[id];
+                let bytes = (8*x64_value_slots(m,t.start1,t.len1)) as i32;
+                if bytes > a.tail_args { a.tail_args = bytes; }
+            }
+            break;
+        }
+    }
     x64_bind(a,first);
     for id,i in m.functions {
         let lbl = x64_new_label(a);
@@ -241,6 +253,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     x64_bind(a,success);
     x64_mov_rr(a,true,RSP,RBX);
     store_restore(a);
+    if a.collect >= 0 { store_collect_stub(a); }
     x64_bind(a,end);
     for id in plan.signatures {
         let h = x64_new_label(a);
@@ -252,9 +265,13 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
         x64_bind(a,ex);
         store_export(a,m,m.subtypes[id]);
     }
+    a.collect = -1; // constant expressions use a separate initializer stack
     x64_bind(a,init);
     if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,plan) { return false; }
-    let getter = store_getter(a,plan.ctx_bytes,m.has_start,first,end,init,n,defs,hosts,exports);
+    var flags: u32 = if m.has_start { 8 } else { 0 };
+    if plan.gc { flags = flags|1; }
+    if plan.threads { flags = flags|4; }
+    let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);
 }
 

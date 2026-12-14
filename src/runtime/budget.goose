@@ -186,7 +186,7 @@ fn field_receiver(eng: const Engine&, start: i64, ip: i64) -> i64 {
 recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64 {
     var cost: u64 = 0;
     var last_expr: i64 = -1;
-    var written_global: i64 = -1;
+    var known_global: i64 = -1;
     var receiver: i64 = -1;
     var field_write: i64 = -1;
     var linear_end: i64 = -1;
@@ -195,16 +195,19 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
         let op = eng.pool.insns[ip].opcode;
         let next = eng.pool.insns[ip+1].opcode;
         if (op >= 0x10 && op <= 0x15) || op == 0x03 {
-            written_global = -1;
+            known_global = -1;
             field_write = -1;
         }
         if op == 0x01 || op == 0x02 || op == 0x20 || op == 0x1a {
             // nop, block, local.get and drop emit no instruction.
         } else if op == 0x24 {
-            written_global = eng.pool.insns[ip].a;
+            known_global = eng.pool.insns[ip].a;
             cost += 1;
-        } else if op == 0x23 && eng.pool.insns[ip].a == written_global {
-            // Memory and table operations preserve a just-written global.
+        } else if op == 0x23 {
+            // A second read in the same straight-line region can use
+            // the last loaded or assigned value, including object refs.
+            if eng.pool.insns[ip].a != known_global { cost += 1; }
+            known_global = eng.pool.insns[ip].a;
         } else if op == 0xfb05 {
             receiver = field_receiver(eng,start,ip);
             field_write = ip;

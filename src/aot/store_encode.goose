@@ -13,6 +13,8 @@ import aot.store_layout;
 root struct StorePlan {
     ctx_bytes: u64 = 0,
     gc: bool = false,
+    threads: bool = false,
+    mapped: bool = false,
     elem_bytes: i64 = 0,
     elem_offsets: i64[>..] = [],
     func_types: u32[>..] = [],
@@ -74,7 +76,8 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
                     }
                     types.push(if field.mutable { 1 } else { 0 });
                     let width = gc_width(m,field.storage) as u32;
-                    let mask = width-1;
+                    // ABI 5 packs 16-byte vectors on 8-byte boundaries.
+                    let mask = if width == 16 { 7 } else { width-1 };
                     pos = (pos+mask)&(0xffffffff-mask);
                     plan.fields[at] = pos;
                     pos += width;
@@ -128,7 +131,7 @@ fn store_name(out: u8[>..]&, name: const u8[:]) {
 }
 
 fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
-    if mt.shared || mt.page_size_log2 != 16 { return false; }
+    if mt.page_size_log2 != 16 { return false; }
     let wide = mt.index_type == wtype::IndexType.I64;
     let limit: u64 = if wide { 281474976710656 } else { 65536 };
     binary::write_u64le(out,mt.limits.min);
@@ -136,7 +139,7 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
     out.push(if mt.limits.has_max { 1 } else { 0 });
     if mt.limits.has_max { binary::write_u64le(out,mt.limits.max); }
     out.push(if wide { 1 } else { 0 });
-    out.push(0);
+    out.push(if mt.shared { 1 } else { 0 });
     return true;
 }
 
@@ -165,6 +168,9 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
+    for mt in m.memories {
+        if mt.shared { plan.threads = true; }
+    }
     for ins in m.insns {
         if ins.opcode == 0xfb1a { plan.gc = true; }
     }
@@ -172,6 +178,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if g.ty.value.kind == wtype::ValKind.Ref { plan.gc = true; }
     }
     for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.shared { plan.threads = true; }
         if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { plan.gc = true; }
         if imp.kind == wdec::ImportKindTag.Table && store_heap_tag(imp.table_type.element.heap.kind) >= 3 { plan.gc = true; }
     }
@@ -191,16 +198,19 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if el.items_len > 0 { ranges += 1; }
         } else { plan.elem_offsets.push(-1); }
     }
-    // Only the component linker guarantees all peers use the same
-    // non-moving heap. Arbitrary host calls still need stack maps.
-    if plan.gc && !component && m.imports.len > 0 && !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
+    plan.mapped = plan.gc && m.root_maps.len > 0;
+    // Callback re-entry can trigger moving GC while the caller is
+    // suspended. Only publish such calls with maps for the entire module.
+    if plan.gc && !component && !plan.mapped && m.imports.len > 0 &&
+        !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
     let size = x64_global_layout(m,256,store_drop_base(m)+((m.elements.len+m.data.len) as u32),plan.vectors);
     plan.ctx_bytes = ((size as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
     binary::write_u32le(out,5);
     out.push(if plan.gc { 1 } else { 0 });
-    out.append("\x00\x00"); // exceptions, threads
+    out.push(0); // exceptions
+    out.push(if plan.threads { 1 } else { 0 });
     binary::write_u64le(out,plan.ctx_bytes);
     binary::write_u64le(out,((plan.elem_bytes+4095)& -4096) as u64);
     binary::write_u32le(out,m.imported_funcs);

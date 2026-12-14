@@ -33,6 +33,26 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
         if fx.kind == 1 || fx.kind == 3 || (fx.kind == 0 && a.labels[fx.label] < 0) { return false; }
     }
     x64_patch_fixups_pic(a,code,STORE_RO,0);
+    // Keep wt_store_get_desc discoverable both by the dynamic loader
+    // and by tools inspecting a serialized image's section directory.
+    let name = "\x00wt_store_get_desc\x00";
+    let phnum: u16 = 5;
+    let sym: u64 = 64+56*(phnum as u64);
+    let hash = sym+48;
+    let names = hash+20;
+    var sections = ElfSections {};
+    elf_section(sections,"",0,0,0,0,0,0,0,0);
+    elf_section(sections,".text",1,6,code,size,16,0,0,0);
+    elf_section(sections,".dynsym",11,2,sym,48,8,3,1,24);
+    elf_section(sections,".dynstr",3,2,names,name.len as u64,1,0,0,0);
+    elf_section(sections,".hash",5,2,hash,20,4,2,0,4);
+    elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16);
+    elf_section(sections,".rodata",1,2,STORE_RO,ro_end-STORE_RO,16,0,0,0);
+    let shstr = ".shstrtab";
+    let length = (sections.names.len+shstr.len+1) as u64;
+    elf_section(sections,shstr,3,0,rw+96,length,1,0,0,0);
+    let shoff = align_up(rw+96+length,8);
+    let shnum = (sections.headers.len/64) as u16;
     out.append("\x7fELF\x02\x01\x01");
     push_zeros(out,9);
     binary::write_u16le(out,ET_DYN);
@@ -40,28 +60,27 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
     binary::write_u32le(out,1);
     binary::write_u64le(out,0);
     binary::write_u64le(out,64);
-    push_zeros(out,12);
+    binary::write_u64le(out,shoff);
+    push_zeros(out,4);
     binary::write_u16le(out,64);
     binary::write_u16le(out,56);
-    binary::write_u16le(out,5);
-    push_zeros(out,6);
+    binary::write_u16le(out,phnum);
+    binary::write_u16le(out,64);
+    binary::write_u16le(out,shnum);
+    binary::write_u16le(out,shnum-1);
     store_segment(out,1,4,0,ro_end,4096);
     store_segment(out,1,5,code,size,4096);
     store_segment(out,1,6,rw,96,4096);
     store_segment(out,2,6,rw,96,8);
     store_segment(out,0x6474e551,6,0,0,16);
-    let sym = out.len as u64;
     push_zeros(out,24);
     binary::write_u32le(out,1);
     binary::write_u32le(out,0x10012);
     let pos = a.labels[entry] as u64;
     binary::write_u64le(out,code+pos);
     binary::write_u64le(out,size-pos);
-    let hash = out.len as u64;
     let words: u32[5] = [1,2,1,0,0];
     for word in words { binary::write_u32le(out,word); }
-    let names = out.len as u64;
-    let name = "\x00wt_store_get_desc\x00";
     out.append(name);
     out.resize(STORE_RO as i64,0);
     out.append(a.rodata);
@@ -74,6 +93,9 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
     store_dynamic(out,10,name.len as u64);
     store_dynamic(out,11,24);
     store_dynamic(out,0,0);
+    out.append(sections.names);
+    out.resize(shoff as i64,0);
+    out.append(sections.headers);
     return true;
 }
 
@@ -93,9 +115,65 @@ fn store_finish_table(a: X64Asm&, at: i64, count: i64) {
     }
 }
 
-fn store_getter(a: X64Asm&, ctx_bytes: u64, has_start: bool, first: i64, end: i64, init: i64,
+// ABI 5 compact V3. Each return PC indexes a byte stream of word
+// deltas. Unusual frame alignments and large root counts use separate
+// sorted overflow tables. All live references are in stack slots.
+fn store_write_maps(a: X64Asm&) {
+    var entries: u8[>..] = [];
+    var frames: u8[>..] = [];
+    var counts: u8[>..] = [];
+    var stream: u8[>..] = [];
+    let n = a.safepoints.len/16;
+    for i in n {
+        let frame = binary::u32le(a.safepoints,i*16+4);
+        let start = binary::u32le(a.safepoints,i*16+8);
+        let count = binary::u32le(a.safepoints,i*16+12);
+        binary::write_u32le(entries,binary::u32le(a.safepoints,i*16));
+        binary::write_u32le(entries,stream.len as u32);
+        if frame%16 == 8 && frame/16 < 2047 {
+            binary::write_u16le(entries,(frame/16) as u16);
+        } else {
+            binary::write_u16le(entries,2047);
+            binary::write_u32le(frames,i as u32);
+            binary::write_u32le(frames,frame);
+        }
+        if count < 2047 { binary::write_u16le(entries,count as u16); }
+        else {
+            binary::write_u16le(entries,2047);
+            binary::write_u32le(counts,i as u32);
+            binary::write_u32le(counts,count);
+        }
+        var prev: u32 = 0;
+        for off in a.roots[start..start+count] {
+            if off >= prev && off-prev < 255*8 { stream.push(((off-prev)/8) as u8); }
+            else {
+                stream.push(255);
+                binary::write_u32le(stream,off);
+            }
+            prev = off;
+        }
+    }
+    let roots = 28+entries.len+frames.len+counts.len;
+    binary::write_u32le(a.rodata,n as u32);
+    binary::write_u32le(a.rodata,4);
+    binary::write_u32le(a.rodata,28);
+    binary::write_u32le(a.rodata,roots as u32);
+    binary::write_u32le(a.rodata,(roots+4+stream.len) as u32);
+    binary::write_u32le(a.rodata,(frames.len/8) as u32);
+    binary::write_u32le(a.rodata,(counts.len/8) as u32);
+    a.rodata.append(entries);
+    a.rodata.append(frames);
+    a.rodata.append(counts);
+    binary::write_u32le(a.rodata,stream.len as u32);
+    a.rodata.append(stream);
+    while (a.rodata.len&3) != 0 { a.rodata.push(0); }
+}
+
+fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, init: i64,
     meta_len: i64, defs: const i64[:], hosts: const i64[:], exports: const i64[:]) -> i64 {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
+    let maps = a.rodata.len;
+    if a.safepoints.len > 0 { store_write_maps(a); }
     let d = store_relative_table(a,defs);
     let h = store_relative_table(a,hosts);
     let e = store_relative_table(a,exports);
@@ -104,7 +182,7 @@ fn store_getter(a: X64Asm&, ctx_bytes: u64, has_start: bool, first: i64, end: i6
     store_finish_table(a,e,exports.len);
     let entry = x64_new_label(a);
     x64_bind(a,entry);
-    x64_mov_ri64(a,RAX,if has_start { 0x800000005 } else { 5 });
+    x64_mov_ri64(a,RAX,5|((flags as u64)<<32));
     x64_mov_mr(a,true,RDI,0,RAX);
     x64_mov_ri64(a,RAX,ctx_bytes);
     x64_mov_mr(a,true,RDI,8,RAX);
@@ -112,7 +190,8 @@ fn store_getter(a: X64Asm&, ctx_bytes: u64, has_start: bool, first: i64, end: i6
     x64_mov_mr(a,true,RDI,16,RAX);
     x64_lea_rip(a,RAX,0,end);
     x64_mov_mr(a,true,RDI,24,RAX);
-    x64_xor_rr(a,false,RAX,RAX);
+    if a.safepoints.len > 0 { x64_lea_rip(a,RAX,2,maps); }
+    else { x64_xor_rr(a,false,RAX,RAX); }
     x64_mov_mr(a,true,RDI,32,RAX);
     x64_lea_rip(a,RAX,2,0);
     x64_mov_mr(a,true,RDI,40,RAX);

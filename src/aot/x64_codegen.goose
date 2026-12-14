@@ -249,14 +249,17 @@ fn x64_compile_func(
     if optimize && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
     var offsets: i32[>..] = [];
+    var local_roots: u32[>..] = [];
     offsets.push(0);
     for i in total_locs {
-        let kind = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i].kind }
-            else { m.local_types[body.locals_start + i - fn_ty.len1].kind };
-        offsets.push(offsets[i] + (if kind == wtype::ValKind.V128 { 16 } else { 8 }));
+        let vt = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i] }
+            else { m.local_types[body.locals_start + i - fn_ty.len1] };
+        offsets.push(offsets[i] + (if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
+        if a.collect >= 0 && wval::traced_value(m,vt) { local_roots.push(offsets[i+1] as u32); }
     }
     let frame_bytes = offsets[total_locs];
     let param_bytes = offsets[fn_ty.len1];
+    let incoming = if a.tail_args > param_bytes { a.tail_args } else { param_bytes };
     var result_slots = fn_ty.len2;
     for i in fn_ty.len2 {
         if m.val_types[fn_ty.start2 + i].kind == wtype::ValKind.V128 { result_slots += 1; }
@@ -282,7 +285,7 @@ fn x64_compile_func(
     }
     // Caller and local slots have the same ordering, including vector halves.
     for i in 0..(param_bytes / 8) {
-        let src_disp = 16 + param_bytes - ((i + 1) * 8) as i32;
+        let src_disp = 16 + incoming - ((i + 1) * 8) as i32;
         let dst_disp = (0 - (i + 1) * 8) as! i32;
         x64_mov_rm(a, true, RAX, RBP, src_disp);
         x64_mov_mr(a, true, RBP, dst_disp, RAX);
@@ -317,6 +320,8 @@ fn x64_compile_func(
         }
         let ins = m.insns[ip];
         let op = ins.opcode;
+        var call_padding: i32 = 0;
+        var replaced: u32 = 0;
 
         var memory: u32 = 0;
         var memory64 = primary64;
@@ -419,7 +424,7 @@ fn x64_compile_func(
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             // Keep the original return address. Copy high slots first
             // when the next activation needs more argument space.
-            let dest = 16+param_bytes-(8*argc) as i32;
+            let dest = 16+incoming-(8*argc) as i32;
             x64_mov_rm(a,true,R11,RBP,8);
             x64_mov_rm(a,true,R10,RBP,0);
             for i in argc {
@@ -428,19 +433,32 @@ fn x64_compile_func(
                 x64_mov_mr(a,true,RBP,dest+pos,RAX);
             }
             x64_mov_rr(a,true,RSP,RBP);
-            x64_add_ri(a,true,RSP,dest);
+            x64_add_ri(a,true,RSP,if a.tail_args > 0 { 16 } else { dest });
             x64_mov_rr(a,true,RBP,R10);
             x64_push(a,R11);
             x64_jmp(a,func_lbls[ins.a]);
         } else if op == 0x10 || op == 0x12 {
+            if a.tail_args > 0 {
+                let target,_ = wdec::mod_func_type_idx(m,ins.a);
+                let ty = m.subtypes[target];
+                let words = x64_value_slots(m,ty.start1,ty.len1);
+                call_padding = a.tail_args-(8*words) as i32;
+                if call_padding > 0 { x64_sub_ri(a,true,RSP,call_padding); }
+                // A defined callee traces its own parameters. These
+                // original copies can be reused by its tail callees.
+                if ins.a >= m.imported_funcs { replaced = words as u32; }
+            }
             x64_call(a, func_lbls[ins.a]);
+            if a.collect >= 0 { a.collect_return = a.code.len; }
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
-        } else if store && op == 0x11 {
-            store_table_access(a,m,ins.b,false,traps.table_bounds,spectre);
+        } else if store && (op == 0x11 || op == 0x14) {
+            if op == 0x11 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
+            else { x64_pop(a,RAX); }
             store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
             if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
             x64_call(a,dispatch[ins.a]);
+            if a.collect >= 0 { a.collect_return = a.code.len; }
         } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
             if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
             else { x64_pop(a, RAX); }
@@ -978,6 +996,29 @@ fn x64_compile_func(
                 x64_memmove(a);
             }
         }
+        if a.collect_return >= 0 {
+            if a.next_map >= m.root_maps.len || m.root_maps[a.next_map].instruction != ip ||
+                a.roots.len+local_roots.len > 16777216 {
+                return wtype::err_new(wtype::ErrorKind.ResourceLimit,"invalid or oversized native root map");
+            }
+            let layout = m.root_maps[a.next_map];
+            // The indirect selector or array length was consumed before
+            // the call. Segment constructors still have their source offset.
+            let popped: u32 = if op == 0x11 || op == 0x14 || (op >= 0xfb06 && op <= 0xfb0a && op != 0xfb08) { 1 } else { 0 };
+            if layout.words >= popped {
+                let base = (frame_bytes as u32)+(control_bytes as u32)+8*(layout.words-popped)+(call_padding as u32);
+                let start = a.roots.len;
+                for word in m.root_words[layout.start..layout.end] {
+                    if word >= popped+replaced { a.roots.push(8*(word-popped)+(call_padding as u32)); }
+                }
+                // Locals grow downward. Emit increasing displacements
+                // after the operands for the compact root stream.
+                for j in local_roots.len { a.roots.push(base-local_roots[local_roots.len-1-j]); }
+                store_safepoint(a,a.collect_return,base+8,start);
+            }
+            a.next_map += 1;
+            a.collect_return = -1;
+        }
         if memory != 0 { store_mem_regs(a); }
     }
 
@@ -986,12 +1027,12 @@ fn x64_compile_func(
         if result_slots == 1 { x64_pop(a, RAX); }
         x64_mov_rr(a, true, RSP, RBP);
         x64_pop(a, RBP);
-        host_return(a, param_bytes / 8, result_slots == 1);
+        host_return(a, incoming / 8, result_slots == 1);
     } else {
         // Copy from high to low addresses in case results overlap the frame.
         x64_mov_rm(a, true, R11, RBP, 8);
         x64_mov_rm(a, true, R10, RBP, 0);
-        let dest = 16 + param_bytes - (result_slots * 8) as i32;
+        let dest = 16 + incoming - (result_slots * 8) as i32;
         for i in result_slots {
             let off = ((result_slots - 1 - i) * 8) as i32;
             x64_mov_rm(a, true, RAX, RSP, off);

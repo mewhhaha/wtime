@@ -38,7 +38,16 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         let op = ins.opcode;
         if op == 0xd0 { x64_xor_rr(a,false,RAX,RAX); }
         else if op == 0xd2 { store_ref(a,ins.a); }
-        else if op == 0x23 { store_global_get(a,m,ins.a); }
+        else if op == 0xfd0c {
+            x64_mov_ri64(a,RAX,ins.u64_val2);
+            x64_push(a,RAX);
+            x64_mov_ri64(a,RAX,ins.u64_val);
+        } else if op == 0x23 && plan.vectors[ins.a] != 0 {
+            store_vector_global(a,plan.vectors[ins.a],ins.a < m.imported_globals,false);
+            x64_sub_ri(a,true,RSP,16);
+            x64_vector_move(a,true,0,RSP,0);
+            continue;
+        } else if op == 0x23 { store_global_get(a,m,ins.a); }
         else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
         else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
         else if op == 0xfb00 || op == 0xfb01 {

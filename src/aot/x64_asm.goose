@@ -47,6 +47,13 @@ root struct X64Asm {
     rodata: u8[>..] = [],
     labels: i64[>..] = [],
     fixups: X64Fixup[>..] = [],
+    // Store ABI 5 return addresses and frame-relative root displacements.
+    collect: i64 = -1,
+    tail_args: i32 = 0,
+    collect_return: i64 = -1,
+    next_map: i64 = 0,
+    safepoints: u8[>..] = [],
+    roots: u32[>..] = [],
 }
 
 fn x64_new_label(a: X64Asm&) -> i64 {

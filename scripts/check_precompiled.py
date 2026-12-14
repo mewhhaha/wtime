@@ -543,7 +543,7 @@ def check_generator(tmp, rust, runner, conf):
 # exhaustion separately so a guest failing to run cannot look like a win.
 LINKED_FUEL = {
     "float": 19, "shared": 23, "wide": 22, "vector": 22, "memories": 9, "gc": 27, "gc-call": 19,
-    "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9,
+    "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9, "gc-vector": 13,
 }
 
 

@@ -6,6 +6,25 @@ import aot.x64_asm;
 import aot.store_calls;
 import aot.store_layout;
 
+// ABI 5 minor collections revisit old objects whose header card is
+// dirty. Mark the object itself even for a write far into a large array.
+// RDI still points to the header. Clobbers R9, R10 and R11 only.
+fn gc_mark_card(a: X64Asm&) {
+    let done = x64_new_label(a);
+    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R10,R11,40); // nursery base, zero for fixed heaps
+    x64_cmp_rr(a,true,RDI,R10);
+    x64_jcc(a,CC_AE,done);
+    x64_mov_rm(a,true,R10,R11,16); // old space base
+    x64_mov_rr(a,true,R9,RDI);
+    x64_sub_rr(a,true,R9,R10);
+    x64_shift_imm(a,true,5,R9,9);
+    x64_mov_rm(a,true,R10,R11,32); // one byte per 512 bytes
+    x64_mov_ri32(a,R11,1);
+    x64_store_idx8(a,R10,R9,R11);
+    x64_bind(a,done);
+}
+
 // The low two bits distinguish aligned heap pointers from immediate
 // values. The heap base is aligned to 8 GiB, so dropping bit zero
 // leaves the remaining address offset in one u32.
@@ -45,29 +64,83 @@ fn gc_expand(a: X64Asm&, external: bool) {
     x64_bind(a,done);
 }
 
+// Scalars travel in RAX, both vector halves travel together in XMM0.
+fn gc_pop(a: X64Asm&, width: u8) {
+    if width == 16 {
+        x64_vector_move(a,false,0,RSP,0);
+        x64_add_ri(a,true,RSP,16);
+    } else { x64_pop(a,RAX); }
+}
+
 fn gc_write(a: X64Asm&, width: u8) {
     if width == 1 { x64_store_idx8(a,RDI,RCX,RAX); }
     else if width == 2 { x64_store_idx16(a,RDI,RCX,RAX); }
     else if width == 4 { x64_store_idx32(a,RDI,RCX,RAX); }
-    else { x64_store_idx64(a,RDI,RCX,RAX); }
+    else if width == 16 {
+        // movdqu [rdi+rcx],xmm0 preserves the fixed constructor's flags.
+        a.code.append("\xf3\x0f\x7f");
+        x64_modrm_sib(a,0,RDI,RCX);
+    } else { x64_store_idx64(a,RDI,RCX,RAX); }
+}
+
+// StoreState.collect(state, requested bytes, address of the return PC).
+// The walker expects the five canonical saved registers immediately
+// below that PC. Keep the requested size and array length across SysV.
+fn store_collect_stub(a: X64Asm&) {
+    x64_bind(a,a.collect);
+    let regs: u8[7] = [RBX,RBP,R12,R13,R14,RCX,RSI];
+    for r in regs { x64_push(a,r); }
+    x64_mov_rr(a,true,RBP,RSP);
+    x64_mov_rr(a,true,RDX,RSP);
+    x64_add_ri(a,true,RDX,56);
+    x64_mov_rr(a,true,RSI,RCX);
+    x64_mov_rr(a,true,RDI,R11);
+    a.code.append("\x48\x83\xe4\xf0"); // and rsp,-16
+    x64_sub_ri(a,true,RSP,96);
+    store_host_xmm(a,0,true);
+    x64_mov_rm(a,true,RAX,RDI,136);
+    a.code.append("\xff\xd0"); // call rax
+    store_host_xmm(a,0,false);
+    x64_mov_rr(a,true,RSP,RBP);
+    for i in regs.len { x64_pop(a,regs[regs.len-1-i]); }
+    x64_ret(a);
 }
 
 // Reserve RCX aligned bytes. Structs keep the upper header word
 // zero while arrays overwrite it with their length.
-fn gc_allocate(a: X64Asm&, failed: i64, spectre: bool) {
+fn gc_allocate(a: X64Asm&, failed: i64, spectre: bool, mapped: bool = false) {
     x64_mov_rm(a,true,R11,R15,144);
     x64_mov_rm(a,true,RDX,R11,0);
     x64_add_rr(a,true,RCX,RDX);
     x64_jcc(a,CC_B,failed);
     x64_mov_rm(a,true,R10,R11,8);
     x64_cmp_rr(a,true,RCX,R10);
-    x64_jcc(a,CC_A,failed);
+    if mapped && a.collect >= 0 {
+        let fits = x64_new_label(a);
+        x64_jcc(a,CC_BE,fits);
+        x64_mov_rm(a,true,R10,R11,64);
+        x64_test_rr(a,true,R10,R10);
+        x64_jcc(a,CC_E,failed);
+        x64_sub_rr(a,true,RCX,RDX);
+        x64_call(a,a.collect);
+        a.collect_return = a.code.len;
+        x64_test_rr(a,false,RAX,RAX);
+        x64_jcc(a,CC_NE,failed);
+        x64_mov_rm(a,true,R11,R15,144);
+        x64_mov_rm(a,true,RDX,R11,0);
+        x64_add_rr(a,true,RCX,RDX);
+        x64_jcc(a,CC_B,failed);
+        x64_mov_rm(a,true,R10,R11,8);
+        x64_cmp_rr(a,true,RCX,R10);
+        x64_jcc(a,CC_A,failed);
+        x64_bind(a,fits);
+    } else { x64_jcc(a,CC_A,failed); }
     if spectre { store_fence(a); }
     x64_mov_mr(a,true,R11,0,RCX);
 }
 
 fn gc_reserve(a: X64Asm&, slot: u32, count: u32, failed: i64, spectre: bool) {
-    gc_allocate(a,failed,spectre);
+    gc_allocate(a,failed,spectre,true);
     x64_mov_rm(a,true,R10,R15,152);
     x64_mov_rm(a,false,RAX,R10,(4*(count+slot)) as i32);
     x64_mov_mr(a,true,RDX,0,RAX);
@@ -85,11 +158,17 @@ fn gc_read(m: const wdec::Module&, a: X64Asm&, storage: wtype::StorageType, sign
     } else if width == 4 {
         x64_load_idx32(a,RAX,RDI,RCX);
         if gc_compressed(m,storage) { gc_expand(a,storage.val_type.ref_type.heap.kind == wtype::HeapKind.Extern); }
+    } else if width == 16 {
+        x64_add_rr(a,true,RDI,RCX);
+        x64_vector_move(a,false,0,RDI,0);
+        x64_sub_ri(a,true,RSP,16);
+        x64_vector_move(a,true,0,RSP,0);
+        return;
     } else { x64_load_idx64(a,RAX,RDI,RCX); }
     x64_push(a,RAX);
 }
 
-// ABI 5 aligns each field to its own width in declaration order.
+// ABI 5 aligns fields in declaration order up to eight bytes.
 // All offsets are computed once when lowering the type section.
 fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     offsets: const u32[:], slot: u32, count: u32, failed: i64, spectre: bool) {
@@ -113,7 +192,7 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         for j in ty.len1 {
             let at = ty.start1+ty.len1-1-j;
             let storage = m.fields[at].storage;
-            x64_pop(a,RAX);
+            gc_pop(a,gc_width(m,storage));
             if gc_compressed(m,storage) { gc_compress(a,RAX); }
             x64_mov_ri32(a,RCX,offsets[at]);
             gc_write(a,gc_width(m,storage));
@@ -127,14 +206,17 @@ fn store_struct_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     let at = m.subtypes[ins.a].start1+ins.b;
     let storage = m.fields[at].storage;
     let write = ins.opcode == 0xfb05;
-    if write { x64_pop(a,RAX); }
+    if write { gc_pop(a,gc_width(m,storage)); }
     x64_pop(a,RDI);
     x64_test_rr(a,true,RDI,RDI);
     x64_jcc(a,CC_E,null_trap);
     if spectre { store_fence(a); }
     x64_mov_ri32(a,RCX,offsets[at]);
     if write {
-        if gc_compressed(m,storage) { gc_compress(a,RAX); }
+        if gc_compressed(m,storage) {
+            gc_mark_card(a);
+            gc_compress(a,RAX);
+        }
         gc_write(a,gc_width(m,storage));
     } else { gc_read(m,a,storage,ins.opcode == 0xfb03); }
 }

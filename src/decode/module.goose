@@ -154,6 +154,15 @@ struct ElementRec {
     items_len: i64 = 0,
 }
 
+// Typed operand layout just before a call or allocation. Offsets count
+// eight-byte words from the top. Locals are shared by all sites in a body.
+struct RootMap {
+    instruction: i64,
+    words: u32,
+    start: i64,
+    end: i64,
+}
+
 struct FunctionBodyRec {
     locals_start: i64 = 0,
     locals_len: i64 = 0,
@@ -225,6 +234,8 @@ root struct Module {
     catches: CatchRec[>..] = [],
     resume_handlers: ResumeHandlerRec[>..] = [],
     local_types: wtype::ValType[>..] = [],
+    root_maps: RootMap[>..] = [],
+    root_words: u32[>..] = [],
 
     // Precomputed import counts
     imported_funcs: u32 = 0,

@@ -59,6 +59,7 @@ fn gc_width(m: const wdec::Module&, s: wtype::StorageType) -> u8 {
     if s.kind == wtype::StorageKind.I8 { return 1; }
     if s.kind == wtype::StorageKind.I16 { return 2; }
     let v = s.val_type;
+    if v.kind == wtype::ValKind.V128 { return 16; }
     if v.kind == wtype::ValKind.I64 || v.kind == wtype::ValKind.F64 ||
         (v.kind == wtype::ValKind.Ref && store_function_ref(m,v.ref_type.heap)) { return 8; }
     return 4;

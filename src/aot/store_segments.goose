@@ -124,7 +124,7 @@ fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     x64_mov_rr(a,false,RCX,RCX);
     x64_pop(a,RSI);
     x64_mov_rr(a,false,RSI,RSI);
-    if init { array_range(a,RDI,width,null_trap,bounds,spectre); }
+    if init { array_range(a,RDI,width,null_trap,bounds,spectre,gc_compressed(m,storage)); }
     // Check the entire source before allocating or modifying the destination.
     segment_range(a,m,seg,size as u32,if data { width } else { 1 },bounds,spectre);
     if !init {
