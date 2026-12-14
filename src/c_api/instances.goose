@@ -88,8 +88,8 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
     return true;
 }
 
-fn drop_slot(slot: u64) {
-    drop_fibers(load(slot+FIBERS));
+fn drop_slot(slot: u64, eng: u64) {
+    drop_fibers(load(slot+FIBERS),eng);
     let extra = load(slot+EXTRA_MEMORIES);
     if extra != 0 {
         for i in 1..load(extra) {
@@ -126,7 +126,7 @@ export fn wtime_store_delete(s: u64) {
             save(slot+MEMORY,0);
         }
         release_instance(eng);
-        drop_slot(slot);
+        drop_slot(slot,eng);
         slot = prev;
     }
     if load(s+HAS_POOL_SLOT) != 0 { save(eng+ACTIVE_STORES,load(eng+ACTIVE_STORES)-1); }
@@ -196,7 +196,8 @@ fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     var roots: wwasi::RootRange[>..] = [];
     var images: wwasi::TraceImage[>..] = [];
     var maps: u8[>..] = [];
-    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps };
+    var pins: u64[>..] = [];
+    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins };
     wwasi::trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements);
     let prefix = bounds.elements+(meta.elem_bytes as i64);
     var mirror: u8[>..] = [];
@@ -226,7 +227,7 @@ fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
 
 // Load the persisted scheduler once, on the first suspension or GC.
 // Subsequent collections must see the live stacks and bindings.
-fn resume_fibers(slot: u64, f: u64, host_error: u64&, initial: i64) -> i64 {
+fn resume_fibers(slot: u64, f: u64, host_error: u64&, initial: i64, eng: u64) -> i64 {
     fn drive(fs: wwasi::FiberStore&) -> i64 {
         var root: i64 = -1;
         var current: i64 = -1;
@@ -240,7 +241,10 @@ fn resume_fibers(slot: u64, f: u64, host_error: u64&, initial: i64) -> i64 {
             } else {
                 if load(slot+FIBERS) == 0 { return 1; }
                 copy_in(f,header);
+                // Host callbacks may run other Stores sharing this Engine.
+                read_stack_pool(eng,fs.pool);
                 resume = wwasi::fiber_transition(fs,header,0,header.len,root,current,status);
+                write_stack_pool(eng,fs.pool);
                 copy_out(f,header);
             }
             status = enter_guest(slot,f,resume as u64,host_error);
@@ -248,7 +252,7 @@ fn resume_fibers(slot: u64, f: u64, host_error: u64&, initial: i64) -> i64 {
         if root >= 0 { fs.stacks[root] = wwasi::Fiber {}; }
         return status;
     }
-    return with_fibers(slot+FIBERS,drive);
+    return with_fibers(slot+FIBERS,eng,drive);
 }
 
 fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, debit: bool) -> u64 {
@@ -276,12 +280,15 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     }
     var host_error: u64 = 0;
     var status = enter_guest(slot,f,0,host_error);
-    if status == -3 || status == -4 { status = resume_fibers(slot,f,host_error,status); }
+    if status == -3 || status == -4 { status = resume_fibers(slot,f,host_error,status,eng); }
     if fuel {
         let left = load(f+232);
         save(s+BALANCE,if status == 0x7fff0004 || left > 0x7fffffffffffffff { 0 } else { excess+left });
     }
     if host_error != 0 { return host_error; }
+    if status == (wwasi::FIBER_LIMIT as i64) {
+        return error(str("maximum concurrent stacks limit of ",load(eng+POOL_LIMIT)," reached"));
+    }
     if status != 0 { return error(wwasi::native_trap(status)); }
     return 0;
 }
@@ -482,7 +489,7 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
     if e != 0 {
         if !published {
             release_instance(load(s+STORE_ENGINE));
-            drop_slot(slot);
+            drop_slot(slot,load(s+STORE_ENGINE));
         }
         release(handle);
         return propagate(err,e);

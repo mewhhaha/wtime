@@ -413,6 +413,13 @@ export fn wt_store_image(ptr: i64, size: i64, desc: i64, n: i64, rx: i64, end: i
     return base;
 }
 
+extern fn store_advise(base: i64, size: i64, advice: i64) -> i64;
+
+// Discard private anonymous pages before returning a stack to its pool.
+export fn wt_store_discard(base: i64, size: i64) -> i64 {
+    return store_advise(base,size,4);
+}
+
 export fn wt_store_heap(size: i64) -> i64 { return alloc_buffer(size); }
 export fn wt_store_release(base: i64, size: i64) -> i64 { return free_buffer(base,size); }
 

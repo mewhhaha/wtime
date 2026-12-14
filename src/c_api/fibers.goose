@@ -7,6 +7,8 @@ import aot.store_metadata;
 import aot.store_elf;
 import wasi.store_cont;
 import c_api.native;
+import c_api.layout;
+import c_api.handles;
 
 // A C Store outlives the Goose activation that created it. Keep the
 // scheduler's flat arrays in private, slot-owned storage between calls.
@@ -43,7 +45,8 @@ fn empty_fibers<Drive>() -> i64 {
     var handles: wwasi::FiberHandle[>..] = [];
     var generation: u64 = 0;
     var bound: u8[>..] = [];
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound };
+    var pool = wwasi::FiberPool {};
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound,pool };
     return Drive(fs);
 }
 
@@ -54,21 +57,38 @@ fn init_fibers(ptr: u64, m: const wdec::Module&, meta: const waot::StoreMeta&, c
     return empty_fibers(init) == 0;
 }
 
-fn drop_fibers(image: u64) {
+fn read_stack_pool(eng: u64, pool: wwasi::FiberPool&) {
+    pool.bytes = load(eng+CONT_STACK) as! i64;
+    if load(eng+POOL) != 0 { pool.limit = load(eng+POOL_LIMIT) as i64; }
+    pool.active = load(eng+ACTIVE_STACKS) as i64;
+    pool.head = load(eng+WARM_STACKS);
+    pool.warm = load(eng+WARM_STACK_COUNT) as i64;
+}
+
+fn write_stack_pool(eng: u64, pool: const wwasi::FiberPool&) {
+    save(eng+ACTIVE_STACKS,pool.active as u64);
+    save(eng+WARM_STACKS,pool.head);
+    save(eng+WARM_STACK_COUNT,pool.warm as u64);
+}
+
+fn drop_fibers(image: u64, eng: u64) {
     if image == 0 { return; }
     var bytes: u8[>..] = [];
     bytes.resize((load(image+16)-64) as i64,0);
     copy_in(image+64,bytes);
     let stacks,ok = from_bytes<wwasi::Fiber[>..]>(bytes);
     if ok {
+        var pool = wwasi::FiberPool {};
+        read_stack_pool(eng,pool);
         for stack in stacks {
-            if stack.floor != 0 { let _ = unmap(stack.floor,wwasi::FIBER_RESERVE as u64); }
+            if stack.floor != 0 { wwasi::fiber_release(pool,stack); }
         }
+        write_stack_pool(eng,pool);
     }
     release(image);
 }
 
-fn with_fibers<Drive>(ptr: u64) -> i64 {
+fn with_fibers<Drive>(ptr: u64, eng: u64) -> i64 {
     let image = load(ptr);
     if image == 0 { return empty_fibers(Drive); }
     var data: u8[>..] = [];
@@ -88,12 +108,15 @@ fn with_fibers<Drive>(ptr: u64) -> i64 {
     if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return 1; }
     var bound: u8[>..] = [];
     bound.append(data[bound_at..]);
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound };
+    var pool = wwasi::FiberPool {};
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound,pool };
     let status = Drive(fs);
     if !fiber_image(ptr,fs) {
         release(image);
         save(ptr,0);
+        read_stack_pool(eng,fs.pool);
         wwasi::release_fibers(fs);
+        write_stack_pool(eng,fs.pool);
         return 12;
     }
     return status;

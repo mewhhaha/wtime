@@ -40,7 +40,12 @@ struct NativeTrace {
     roots: RootRange[>..]&,
     images: TraceImage[>..]&,
     maps: u8[>..]&,
+    pins: u64[>..]&,
 }
+
+// Field offsets are at most the size of the managed heap. A continuation
+// field carries an uncompressed handle rather than a compressed pointer.
+let CONT_FIELD: u32 = 0x80000000;
 
 fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
     code: const waot::StoreCode&, ids: const u32[:], begin: i64, tables: i64, elements: i64) {
@@ -61,6 +66,8 @@ fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::Sto
             let width = waot::gc_width(m,storage) as u32;
             pos = waot::gc_field_offset(pos,width);
             if waot::gc_compressed(m,storage) { t.fields.push(pos); }
+            else if storage.kind == wtype::StorageKind.Val && storage.val_type.kind == wtype::ValKind.Ref &&
+                waot::store_cont_ref(m,storage.val_type.ref_type.heap) { t.fields.push(pos|CONT_FIELD); }
             pos += width;
         }
         let size = if array { pos-8 } else { (pos+7)&0xfffffff8 };
@@ -220,6 +227,18 @@ root struct Evacuation {
     bound_values: u64[>..] = [],
     payloads: u64[>..] = [],
     updates: u64[>..] = [],
+    pins: u64[>..] = [],
+    sweep: bool = false,
+    keys: u64[>..] = [],
+    marked: bool[>..] = [],
+    work: i64[>..] = [],
+}
+
+fn trace_handle(e: Evacuation&, key: u64) {
+    let slot = (key&0xffffffff) as i64 - 1;
+    if slot < 0 || slot >= e.keys.len || e.keys[slot] != key || e.marked[slot] { return; }
+    e.marked[slot] = true;
+    e.work.push(slot);
 }
 
 fn heap_copy(data: u8[:], address: u64, write: i64) -> bool {
@@ -244,6 +263,7 @@ fn heap_size(t: NativeTrace&, header: u32, length: u32) -> i64 {
 }
 
 fn evacuate(t: NativeTrace&, e: Evacuation&, old: u64) -> u64 {
+    if e.sweep { trace_handle(e,old); }
     // Includes null, tagged i31 and extern immediates, and references
     // owned by other arenas (functions, continuations and exceptions).
     if old < e.base || old >= e.limit || (old&3) != 0 { return old; }
@@ -264,8 +284,7 @@ fn evacuate(t: NativeTrace&, e: Evacuation&, old: u64) -> u64 {
 
 // Cheney scan. Newly discovered objects extend the work queue in place.
 // Never hold a slice into the queue across an evacuation.
-fn trace_objects(t: NativeTrace&, e: Evacuation&) -> bool {
-    var scan: i64 = 0;
+fn trace_objects(t: NativeTrace&, e: Evacuation&, scan: i64&) -> bool {
     while scan < e.live.len {
         let header = binary::u32le(e.live,scan);
         let length = binary::u32le(e.live,scan+4);
@@ -275,8 +294,13 @@ fn trace_objects(t: NativeTrace&, e: Evacuation&) -> bool {
             let layout = t.layouts[header>>3];
             let n = if layout.array && layout.count != 0 { length as i64 } else { layout.count };
             for i in n {
-                let off = if layout.array { 8+4*i } else { t.fields[layout.start+i] as i64 };
+                let field = t.fields[layout.start+(if layout.array { 0 } else { i })];
+                let off = if layout.array { 8+layout.size*i } else { (field&0x7fffffff) as i64 };
                 let at = scan+off;
+                if (field&CONT_FIELD) != 0 {
+                    if e.sweep { trace_handle(e,binary::u64le(e.live,at)); }
+                    continue;
+                }
                 let word = binary::u32le(e.live,at);
                 if word == 0 || (word&3) != 0 { continue; }
                 let old = (e.base&0xfffffffe00000000)+((word as u64)<<1);
@@ -354,12 +378,24 @@ fn trace_fiber(t: NativeTrace&, e: Evacuation&, frames: const u8[:], base: u64, 
     if low >= base && stack.top-base <= (frames.len as u64) {
         return (sp == 0 || trace_stack(t,frames,base,sp,stop,e.slots)) && trace_chain(t,frames,base,chain,e.slots);
     }
-    if stack.top-low > (STACK_BYTES as u64) { return false; }
+    if stack.top-low > 0x7fffffffffffffff { return false; }
     var data: u8[>..] = [];
     data.resize((stack.top-low) as i64,0);
     var slots: i64[>..] = [];
-    if !heap_copy(data,low,0) || (sp != 0 && !trace_stack(t,data,low,sp,stop,slots)) ||
-        !trace_chain(t,data,low,chain,slots) { return false; }
+    if !heap_copy(data,low,0) { return false; }
+    if e.sweep {
+        // Store maps describe managed pointers, but omit contref locals
+        // and saves. Keep matching generation-checked keys conservatively.
+        if sp < low || stop < sp { return false; }
+        let start = if sp-low >= 64 { (sp-low) as i64 - 64 } else { 0 };
+        var at = start;
+        while at+8 <= (stop-low) as i64 {
+            trace_handle(e,binary::u64le(data,at));
+            at += 8;
+        }
+        if e.base == 0 { return true; }
+    }
+    if (sp != 0 && !trace_stack(t,data,low,sp,stop,slots)) || !trace_chain(t,data,low,chain,slots) { return false; }
     for at in slots {
         if !binary::range_ok(data,at,8) { return false; }
         let old = binary::u64le(data,at);
@@ -373,41 +409,66 @@ fn trace_fiber(t: NativeTrace&, e: Evacuation&, frames: const u8[:], base: u64, 
     return true;
 }
 
-fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&, fs: FiberStore&, callback: bool) -> bool {
-    let base = binary::u64le(frames,begin+CTX+144)-(begin as u64);
-    // Only the active stack has up-to-date saves in the Store header.
-    let active = fiber_park(frames[begin..]);
-    let pc = if callback { 0 } else { binary::u64le(frames,begin+272) };
-    if !trace_fiber(t,e,frames,base,active,pc) { return false; }
-    for stack in fs.stacks {
-        if stack.floor == 0 || stack.top == active.top { continue; }
-        // Word zero of a suspension payload is the mapped return slot.
-        var word: u8[8] = [0;8];
-        if stack.payload < stack.saved || stack.payload >= stack.top || stack.top-stack.payload < 8 ||
-            native_store_sync_page(word,stack.payload as i64,0) != 0 { return false; }
-        let sp = binary::u64le(word,0);
-        if sp == 0 || !trace_fiber(t,e,frames,base,stack,sp) { return false; }
-    }
-    for h in fs.handles {
-        if h.key == 0 || h.bound.start == h.bound.end { continue; }
-        if h.sig < 0 || h.sig >= fs.types.len { return false; }
-        let span = fs.types[h.sig].refs;
-        for off in fs.offsets[span.start..span.end] {
-            let at = h.bound.start+(off as i64);
-            if at >= h.bound.end { break; }
-            let old = binary::u64le(fs.bound,at);
-            let ptr = evacuate(t,e,old);
-            if ptr == 0 && old != 0 { return false; }
-            if ptr != old {
-                e.bound_slots.push(at);
-                e.bound_values.push(ptr);
-            }
+fn trace_parked(t: NativeTrace&, e: Evacuation&, frames: const u8[:], base: u64, stack: Fiber) -> bool {
+    // Word zero of a suspension payload is the mapped return slot.
+    var word: u8[8] = [0;8];
+    if stack.payload < stack.saved || stack.payload >= stack.top || stack.top-stack.payload < 8 ||
+        native_store_sync_page(word,stack.payload as i64,0) != 0 { return false; }
+    let sp = binary::u64le(word,0);
+    return sp != 0 && trace_fiber(t,e,frames,base,stack,sp);
+}
+
+fn trace_bound(t: NativeTrace&, e: Evacuation&, fs: FiberStore&, h: FiberHandle) -> bool {
+    if h.bound.start == h.bound.end { return true; }
+    if h.sig < 0 || h.sig >= fs.types.len { return false; }
+    let span = fs.types[h.sig].refs;
+    for off in fs.offsets[span.start..span.end] {
+        let at = h.bound.start+(off as i64);
+        if at >= h.bound.end { break; }
+        let old = binary::u64le(fs.bound,at);
+        let ptr = evacuate(t,e,old);
+        if ptr == 0 && old != 0 { return false; }
+        if ptr != old {
+            e.bound_slots.push(at);
+            e.bound_values.push(ptr);
         }
+    }
+    return true;
+}
+
+enum CollectionSite {
+    Allocation,
+    Callback,
+    Idle,
+}
+
+fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&, fs: FiberStore&, site: CollectionSite) -> bool {
+    let base = binary::u64le(frames,begin+CTX+144)-(begin as u64);
+    if e.sweep {
+        for h in fs.handles { e.keys.push(h.key); }
+        e.marked.resize(fs.handles.len,false);
+    } else {
+        // Only the active stack has up-to-date saves in the Store header.
+        let active = fiber_park(frames[begin..]);
+        let pc = if site == CollectionSite.Callback { 0 } else { binary::u64le(frames,begin+272) };
+        if !trace_fiber(t,e,frames,base,active,pc) { return false; }
+        for stack in fs.stacks {
+            if stack.floor != 0 && stack.top != active.top && !trace_parked(t,e,frames,base,stack) { return false; }
+        }
+        for h in fs.handles {
+            if h.key != 0 && !trace_bound(t,e,fs,h) { return false; }
+        }
+    }
+    for old in t.pins {
+        let ptr = evacuate(t,e,old);
+        if ptr == 0 && old != 0 { return false; }
+        e.pins.push(ptr);
     }
     for img in t.images {
         let f = img.state;
         let head = binary::u64le(frames,f+464);
         if head != 0 && !trace_exceptions(t,e,head) { return false; }
+        if e.sweep { continue; }
         if f != begin && !trace_chain(t,frames,base,binary::u64le(frames,f+72),e.slots) { return false; }
         let init = binary::u64le(frames,f+80);
         let count = binary::u64le(frames,f+88);
@@ -422,6 +483,7 @@ fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&,
         for i in n {
             let at = r.at+8*i;
             let value = binary::u64le(frames,at);
+            if e.sweep { trace_handle(e,value); }
             if value >= e.base && value < e.limit { e.slots.push(at); }
         }
     }
@@ -432,21 +494,50 @@ fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&,
         if ptr == 0 && old != 0 { return false; }
         e.values.push(ptr);
     }
+    // A continuation can reference a managed object and vice versa.
+    // Drain both queues to a fixed point before releasing any mapping.
+    var scan: i64 = 0;
+    var index: i64 = 0;
+    while true {
+        if !trace_objects(t,e,scan) { return false; }
+        if index == e.work.len { break; }
+        let h = fs.handles[e.work[index]];
+        index += 1;
+        if !trace_bound(t,e,fs,h) { return false; }
+        var id = h.inner;
+        while id >= 0 {
+            if !trace_parked(t,e,frames,base,fs.stacks[id]) { return false; }
+            if id == h.outer { break; }
+            id = fs.stacks[id].parent;
+        }
+    }
     return true;
 }
 
-fn collect_native(t: NativeTrace&, frames: u8[:], begin: i64, capacity: i64, fs: FiberStore&, callback: bool = false) -> u64 {
+fn collect_native(t: NativeTrace&, frames: u8[:], begin: i64, capacity: i64, fs: FiberStore&,
+    site: CollectionSite = CollectionSite.Allocation) -> u64 {
+    var e = Evacuation {};
+    return compact_native(t,frames,begin,capacity,fs,site,e);
+}
+
+fn compact_native(t: NativeTrace&, frames: u8[:], begin: i64, capacity: i64, fs: FiberStore&,
+    site: CollectionSite, e: Evacuation&) -> u64 {
     let limit = binary::u64le(frames,begin+8);
     let cursor = binary::u64le(frames,begin);
-    let requested = if callback { 0 } else { binary::u64le(frames,begin+264) };
-    if limit <= (capacity as u64) || requested > (capacity as u64) { return 12; }
+    let requested = if site == CollectionSite.Allocation { binary::u64le(frames,begin+264) } else { 0 };
+    if capacity == 0 {
+        if site != CollectionSite.Idle || limit != 0 { return 12; }
+    } else if limit <= (capacity as u64) || requested > (capacity as u64) { return 12; }
     let base = limit-(capacity as u64);
     if cursor < base || cursor > limit || (cursor&7) != 0 { return 12; }
-    var e = Evacuation { base: base,limit: cursor, .. };
+    e.base = base;
+    e.limit = cursor;
+    e.sweep = site == CollectionSite.Idle;
     e.moved.resize(((cursor-base)/8) as i64,0);
-    if !trace_roots(t,frames,begin,e,fs,callback) || !trace_objects(t,e) { return 12; }
+    if !trace_roots(t,frames,begin,e,fs,site) { return 12; }
     let next = base+(e.live.len as u64);
     if requested > limit-next || !heap_copy(e.live,base,1) { return 12; }
+    for value,i in e.pins { t.pins[i] = value; }
     for at,i in e.bound_slots { put64(fs.bound,at,e.bound_values[i]); }
     for at,i in e.slots { put64(frames,at,e.values[i]); }
     var word: u8[8] = [0;8];

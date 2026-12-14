@@ -140,6 +140,12 @@ export fn wtime_engine_delete(eng: u64) {
             release(node);
             node = next;
         }
+        node = load(eng+WARM_STACKS);
+        while node != 0 {
+            let next = load(node);
+            let _ = unmap(node,load(node+8));
+            node = next;
+        }
         release(load(eng+CACHE));
         release(eng);
     } else { save(eng+REFS,n); }

@@ -133,8 +133,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=65, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 15 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=67, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 17 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -274,6 +274,8 @@ def callback_fixtures(root, tmp, conf):
     for keys, name in (
         (("chained",), "cont_bind_chained_with_gc_structs_and_v128"),
         (("callback",), "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw"),
+        (("pool",), "pooling_total_stacks_enforced_and_reclaimed_on_abandoned_drop_and_snapshot_guard"),
+        (("reclaim",), "discarded_continuations_are_reclaimed_by_top_level_gc_while_reachable_ones_survive"),
         (("relocation",), "gc_relocation_across_suspended_continuation_and_bound_args"),
         (("callee", "caller"), "cross_module_gc_caller_into_cont_only_module_preserves_gc_roots_and_externref"),
     ):
@@ -373,6 +375,91 @@ def c_callbacks(library, fixtures):
     print(f"{library}: 4 calls and 5 callback events matched, no forced collection")
 
 
+def stack_lifetime(client, fixtures, cases):
+    """Use the original guests for discard, reachable roots and two nested workers."""
+    def check(module, commands, expected):
+        path = module.with_suffix(".cwasm")
+        p = subprocess.run([client, "--allow-files", client.parent, "--", "--allow-precompiled",
+                            f"instantiate\t{path}", *commands], timeout=30, capture_output=True, text=True)
+        assert p.returncode == 0 and p.stdout.splitlines() == ["ok", *expected], (path, p.returncode, p.stdout, p.stderr)
+
+    discard = "invoke\tpark_and_discard\t1"
+    check(fixtures["reclaim"], ["stack-budget\t2", *([discard, "collect", "stacks"] * 8)],
+          ["ok i32:1", "stacks 0"] * 8)
+    check(fixtures["reclaim"], ["stack-budget\t6", "invoke\tpark_into_global\t0", "invoke\tpark_into_table\t0",
+                      "inspect\tpark_into_struct\t1\tpin", "invoke\tpark_bound_in_cont\t0",
+                      discard, discard, "stacks", "collect", "stacks", "collect", "stacks",
+                      discard, discard, "stacks", "collect", "stacks",
+                      "invoke\tresume_global\t1", "invoke\tresume_table\t1",
+                      "inspect\tresume_from_struct\t1\tpinned", "invoke\tresume_bound_outer\t1", "stacks"],
+          ["ok", "ok", "ok structref:nonnull", "ok", "ok i32:1", "ok i32:1", "stacks 6", "stacks 4", "stacks 4",
+           "ok i32:1", "ok i32:1", "stacks 6", "stacks 4", "ok i32:101", "ok i32:202", "ok i32:303", "ok i32:404",
+           "stacks 0"])
+    check(fixtures["pool"], ["stack-budget\t2", "invoke\texceed_three_fibers\t1", "stacks",
+                   "invoke\tpark_two_fibers\t1", "collect", "stacks", "invoke\tfinish_parked\t1", "stacks"],
+          ["trap maximum concurrent stacks limit of 2 reached", "stacks 0", "ok i32:1", "stacks 2",
+           "ok i32:42", "stacks 0"])
+    loop = cases["original-cont_stack_size_high_frequency_yield_loop_reuses_compact_pooled_stack"]
+    module = next(file for _, op, _, file in loop if op == "module")
+    check(module, ["stack-budget\t4", "stack-size\t65536",
+                   *(["invoke\tdrive\t1\ti32:1000", "stacks", "warm-stacks"] * 2)],
+          ["ok i32:500500", "stacks 0", "warm 1"] * 2)
+    print(f"{client}: idle collection preserved global, table, struct, bound and nested continuation roots")
+    print(f"{client}: two 1,000-yield calls left one scrubbed 64 KiB stack and no active stacks")
+
+
+def c_pool(library, image):
+    """The stack budget belongs to the Engine, including parked stacks in other Stores."""
+    lib = bindings(library)
+    for name, result, *args in (("new", c.c_void_p), ("delete", None, c.c_void_p),
+                                ("pooling", None, c.c_void_p, c.c_bool, c.c_uint32),
+                                ("cont_stack_size", None, c.c_void_p, c.c_size_t)):
+        fn = getattr(lib, "wtime_config_" + name)
+        fn.argtypes, fn.restype = args, result
+    err = c.c_void_p()
+    cfg = lib.wtime_config_new()
+    lib.wtime_config_pooling(cfg, True, 2)
+    lib.wtime_config_cont_stack_size(cfg, 256 * 1024)
+    engine = lib.wtime_engine_new(cfg, c.byref(err))
+    lib.wtime_config_delete(cfg)
+    assert engine, message(lib, err)
+    stores, instances = [], []
+    mod = None
+    limit = "maximum concurrent stacks limit of 2 reached"
+
+    def call(i, name, want):
+        out = Val()
+        status = lib.wtime_instance_call(stores[i], instances[i], name.encode(), None, 0, c.byref(out), 1)
+        actual = message(lib, status) if status else out.bits
+        assert actual == want, (library, i, name, actual, want)
+
+    try:
+        mod = lib.wtime_module_deserialize(engine, image, len(image), c.byref(err))
+        assert mod, message(lib, err)
+        for _ in range(2):
+            stores.append(lib.wtime_store_new(engine, c.byref(err)))
+            assert stores[-1], message(lib, err)
+            instances.append(lib.wtime_instance_new(stores[-1], mod, c.byref(err)))
+            assert instances[-1], message(lib, err)
+        call(0, "exceed_three_fibers", limit)
+        call(0, "park_two_fibers", 1)
+        call(1, "park_two_fibers", limit)
+        call(0, "finish_parked", 42)
+        call(1, "park_two_fibers", 1)
+        lib.wtime_instance_delete(instances.pop())
+        lib.wtime_store_delete(stores.pop())
+        call(0, "park_two_fibers", 1)
+        call(0, "finish_parked", 42)
+    finally:
+        for instance in instances:
+            lib.wtime_instance_delete(instance)
+        for store in stores:
+            lib.wtime_store_delete(store)
+        lib.wtime_module_delete(mod)
+        lib.wtime_engine_delete(engine)
+    print(f"{library}: shared stack limit, unwind, resume and abandonment passed")
+
+
 def c_lifetime(library, image):
     """Interleave two Stores, rebind a suspended handle and abandon a live stack."""
     lib = bindings(library)
@@ -447,6 +534,7 @@ if __name__ == "__main__":
             replay(rust, cases)
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
+            stack_lifetime(goose, fixtures, cases)
             if not other:
                 for key in ("callee", "caller"):
                     image = fixtures[key].with_suffix(".cwasm")
@@ -457,3 +545,4 @@ if __name__ == "__main__":
                 c_calls(library, cases)
                 c_lifetime(library, fixtures["lifetime"].with_suffix(".cwasm").read_bytes())
                 c_callbacks(library, fixtures)
+                c_pool(library, fixtures["pool"].with_suffix(".cwasm").read_bytes())

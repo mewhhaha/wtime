@@ -37,7 +37,9 @@ fn release_native(inst: ComponentInstance&) {
         wwasi::release_exceptions(inst.native_frames[i*inst.native_stride..]);
     }
     var fibers = native_fibers(inst);
+    fibers.pool.limit = -1;
     wwasi::release_fibers(fibers);
+    let _ = wwasi::take_warm_stack(fibers.pool,0);
     inst.native_tags.clear();
     inst.native_layouts.clear();
     inst.gc_layouts.clear();
@@ -91,6 +93,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         inst.native_ids.append(eng.canonical_ids[first..]);
         eng.canonical_ids.resize(first,0);
         if meta.gc { gc = true; }
+        if meta.continuations { inst.native_continuations = true; }
         extra += wwasi::native_gc_extra(m);
         let size = wwasi::native_bounds(m,meta,true).size;
         if size > stride { stride = size; }
@@ -367,7 +370,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     inst.native_busy[index] = true;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
-    if inst.native_heap != 0 {
+    if inst.native_heap != 0 || inst.native_continuations {
         wwasi::trace_register(trace,m,meta,code,inst.native_ids[entry.types..entry.types+m.subtypes.len],pos,bounds.tables,bounds.elements);
     }
     let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
@@ -560,6 +563,9 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     inst.native_busy[ex.index] = nested;
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,previous); }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
+    if result == (wwasi::FIBER_LIMIT as i64) {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",inst.fiber_pool.limit," reached"));
+    }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
     }
@@ -603,12 +609,12 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
 }
 
 fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
-    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps };
+    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps,inst.native_pins };
 }
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
     return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
-        inst.fiber_handles,inst.fiber_generation,inst.fiber_bound };
+        inst.fiber_handles,inst.fiber_generation,inst.fiber_bound,inst.fiber_pool };
 }
 
 // A host import may request a full collection while its caller is parked.
@@ -621,8 +627,28 @@ fn collect_native_caller(inst: ComponentInstance&) -> wtype::Error {
     if inst.native_heap == 0 { return wtype::err_ok(); }
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
-    if wwasi::collect_native(trace,inst.native_frames,index*inst.native_stride,wwasi::GC_HEAP_BYTES,fs,true) != 0 {
+    if wwasi::collect_native(trace,inst.native_frames,index*inst.native_stride,wwasi::GC_HEAP_BYTES,fs,wwasi::CollectionSite.Callback) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
+    return wtype::err_ok();
+}
+
+// Unlisted contref locals can still be live during a host callback.
+// Only an idle Store can reclaim detached continuation chains.
+fn collect_native_store(inst: ComponentInstance&) -> wtype::Error {
+    for active in inst.native_busy {
+        if active { return wtype::err_new(wtype::ErrorKind.Host,"native Store is active"); }
+    }
+    if inst.native_layouts.len == 0 || (inst.native_heap == 0 && inst.fiber_handles.len == 0) { return wtype::err_ok(); }
+    var trace = native_trace(inst);
+    var fs = native_fibers(inst);
+    let capacity = if inst.native_heap == 0 { 0 } else { wwasi::GC_HEAP_BYTES };
+    wwasi::put64(inst.native_frames,0,inst.native_cursor);
+    var e = wwasi::Evacuation {};
+    if wwasi::compact_native(trace,inst.native_frames,0,capacity,fs,wwasi::CollectionSite.Idle,e) != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
+    }
+    inst.native_cursor = binary::u64le(inst.native_frames,0);
+    wwasi::fiber_sweep(fs,e.marked);
     return wtype::err_ok();
 }

@@ -56,6 +56,17 @@ struct FiberHandle {
     bound: wtype::Span = wtype::Span {},
 }
 
+// Only separate continuation mappings consume the stack budget. The
+// root stack belongs to the entry frame and never occupies a pool slot.
+struct FiberPool {
+    active: i64 = 0,
+    limit: i64 = -1,
+    bytes: i64 = 2097152,
+    max_warm: i64 = 100,
+    warm: i64 = 0,
+    head: u64 = 0,
+}
+
 struct FiberStore {
     types: FiberType[>..]&,
     tags: FiberTag[>..]&,
@@ -64,6 +75,7 @@ struct FiberStore {
     handles: FiberHandle[>..]&,
     generation: u64&,
     bound: u8[>..]&,
+    pool: FiberPool&,
 }
 
 fn fiber_words(m: const wdec::Module&, at: i64, n: i64) -> i64 {
@@ -124,7 +136,8 @@ fn fiber_type(fs: const FiberStore&, ctx: u64, index: u32) -> i64 {
     return -1;
 }
 
-let FIBER_RESERVE: i64 = STACK_BYTES+131072+160;
+let FIBER_BUFFERS: i64 = 131072+160;
+let FIBER_LIMIT: u64 = 0x7fff0013;
 let FIBER_NULL: u64 = 0x7fff0010;
 let FIBER_CONSUMED: u64 = 0x7fff0011;
 let FIBER_UNHANDLED: u64 = 0x7fff0012;
@@ -137,9 +150,47 @@ fn fiber_slot(fs: FiberStore&, fiber: Fiber) -> i64 {
     return fs.stacks.len-1;
 }
 
+// Keep the free list in the first two words of the unused mappings.
+// All pages, including the argument and result buffers, are discarded
+// on return. Erase the two bookkeeping words before guest entry.
+fn take_warm_stack(pool: FiberPool&, size: i64) -> i64 {
+    while pool.head != 0 {
+        let base = pool.head as i64;
+        var link: u8[16] = [0;16];
+        if native_store_sync_page(link,base,0) != 0 { return -1; }
+        pool.head = binary::u64le(link,0);
+        pool.warm -= 1;
+        let stored = binary::u64le(link,8) as i64;
+        if stored == size {
+            var zero: u8[16] = [0;16];
+            if native_store_sync_page(zero,base,1) == 0 { return base; }
+        }
+        let _ = native_store_release(base,stored);
+    }
+    return 0;
+}
+
+fn fiber_release(pool: FiberPool&, stack: Fiber) {
+    let base = stack.floor as i64;
+    let size = ((stack.top-stack.floor) as i64)+FIBER_BUFFERS;
+    pool.active -= 1;
+    if pool.limit >= 0 && pool.warm < pool.limit && pool.warm < pool.max_warm &&
+        native_store_discard(base,size) == 0 {
+        var link: u8[16] = [0;16];
+        put64(link,0,pool.head);
+        put64(link,8,size as u64);
+        if native_store_sync_page(link,base,1) == 0 {
+            pool.head = stack.floor;
+            pool.warm += 1;
+            return;
+        }
+    }
+    let _ = native_store_release(base,size);
+}
+
 fn release_fibers(fs: FiberStore&) {
     for stack in fs.stacks {
-        if stack.floor != 0 { let _ = native_store_release(stack.floor as i64,FIBER_RESERVE); }
+        if stack.floor != 0 { fiber_release(fs.pool,stack); }
     }
 }
 
@@ -229,11 +280,16 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     if sig.entry == 0 || args.len != sig.args*8 || args.len > 65536 || sig.results > 8192 { return 1; }
     var record: u8[24] = [0;24];
     if native_store_sync_page(record,h.func as i64,0) != 0 { return 1; }
-    let base = native_store_heap(FIBER_RESERVE);
+    if fs.pool.limit >= 0 && fs.pool.active >= fs.pool.limit { return FIBER_LIMIT; }
+    let bytes = fs.pool.bytes;
+    if bytes < 0 || bytes > 0x7fffffffffffffff-FIBER_BUFFERS-4095 { return 12; }
+    let size = if bytes < 65536 { 65536 } else { (bytes+4095)& -4096 };
+    var base = take_warm_stack(fs.pool,size+FIBER_BUFFERS);
+    if base == 0 { base = native_store_heap(size+FIBER_BUFFERS); }
     if base <= 0 { return 12; }
-    let top = base+STACK_BYTES;
+    let top = base+size;
     if args.len != 0 && native_store_sync_page(args,top,1) != 0 {
-        let _ = native_store_release(base,FIBER_RESERVE);
+        let _ = native_store_release(base,size+FIBER_BUFFERS);
         return 1;
     }
     var child = Fiber { parent: parent,floor: base as u64,top: top as u64,results: sig.results, .. };
@@ -253,6 +309,7 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     child.state[8] = top as u64;
     child.state[9] = (top+65536) as u64;
     current = fiber_slot(fs,child);
+    fs.pool.active += 1;
     return 0;
 }
 
@@ -265,7 +322,7 @@ fn fiber_finish(fs: FiberStore&, current: i64&, status: i64) -> u64 {
         if native_store_sync_page(values,(child.top+65536) as i64,0) != 0 ||
             !fiber_reply(fs.stacks[child.parent],values) { result = 1; }
     }
-    let _ = native_store_release(child.floor as i64,FIBER_RESERVE);
+    fiber_release(fs.pool,child);
     fs.stacks[current] = Fiber {};
     current = child.parent;
     return result;
@@ -443,4 +500,31 @@ fn fiber_transition(fibers: FiberStore&, frames: u8[>..]&, begin: i64, end: i64,
     let next = fibers.stacks[current];
     fiber_restore(frames,begin,end-begin,next,response);
     return if next.saved == 0 { 0 } else { 1 };
+}
+
+// A detached handle owns a disjoint chain. Repack the live bound
+// prefixes in one pass so releasing many handles is linear.
+fn fiber_sweep(fs: FiberStore&, marked: const bool[:]) {
+    var bound: u8[>..] = [];
+    for h,i in fs.handles {
+        if h.key == 0 { continue; }
+        if marked[i] {
+            let span = h.bound;
+            fs.handles[i].bound.start = bound.len;
+            bound.append(fs.bound[span.start..span.end]);
+            fs.handles[i].bound.end = bound.len;
+            continue;
+        }
+        var id = h.inner;
+        while id >= 0 {
+            let stack = fs.stacks[id];
+            fiber_release(fs.pool,stack);
+            fs.stacks[id] = Fiber {};
+            if id == h.outer { break; }
+            id = stack.parent;
+        }
+        fs.handles[i] = FiberHandle {};
+    }
+    fs.bound.clear();
+    fs.bound.append(bound);
 }

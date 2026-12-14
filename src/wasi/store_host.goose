@@ -44,7 +44,8 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var roots: RootRange[>..] = [];
     var images: TraceImage[>..] = [];
     var maps: u8[>..] = [];
-    var trace = NativeTrace { layouts,tags,fields,roots,images,maps };
+    var pins: u64[>..] = [];
+    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins };
     if meta.gc { trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements); }
     fn get_fibers() -> FiberStore { return fibers; }
     let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
@@ -99,7 +100,8 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     var handles: FiberHandle[>..] = [];
     var generation: u64 = 0;
     var bound: u8[>..] = [];
-    var fibers = FiberStore { types,tags,offsets,stacks,handles,generation,bound };
+    var pool = FiberPool {};
+    var fibers = FiberStore { types,tags,offsets,stacks,handles,generation,bound,pool };
     let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt);
     release_fibers(fibers);
     if frame.len >= CTX { release_exceptions(frame); }

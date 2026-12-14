@@ -73,9 +73,15 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     var code = waot::StoreCode {};
     if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { exit(15); }
     let ty = m.subtypes[meta.func_types[ex.func_index]];
-    if ty.len2 != 1 || m.val_types[ty.start2].kind != wtype::ValKind.Ref { exit(16); }
+    let pinned = arg == "pinned";
+    if ty.len2 != 1 || m.val_types[ty.start2].kind != (if pinned { wtype::ValKind.I32 } else { wtype::ValKind.Ref }) { exit(16); }
     var external: u64 = 0;
-    if arg.len > 10 && arg[..10] == "externref:" {
+    if pinned {
+        if ty.len1 != 1 || m.val_types[ty.start1].kind != wtype::ValKind.Ref || inst.native_pins.len != 1 { exit(17); }
+        external = inst.native_pins[0];
+    } else if arg == "pin" {
+        if ty.len1 != 0 || inst.native_pins.len != 0 { exit(17); }
+    } else if arg.len > 10 && arg[..10] == "externref:" {
         if ty.len1 != 1 || m.val_types[ty.start1].ref_type.heap.kind != wtype::HeapKind.Extern ||
             m.val_types[ty.start2].ref_type.heap.kind != wtype::HeapKind.Extern { exit(17); }
         external = number(arg[10..])+1;
@@ -104,6 +110,12 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     wcomp::activate_native(inst,-1);
     if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
     let value = binary::u64le(inst.native_frames,at+offset+512);
+    if pinned {
+        inst.native_pins.clear();
+        print("ok i32:",value as! u32);
+        return;
+    }
+    if arg == "pin" { inst.native_pins.push(value); }
     if external != 0 {
         if value == 0 { print("ok externref:null"); }
         else { print("ok externref:",value-1); }
@@ -162,6 +174,28 @@ fn main() {
             let types: wtype::ValType[2] = [wtype::vt_i32();2];
             let err = wrt::store_add_host_func(eng,s,"env","host_add",wrt::HOST_COMPONENT,1,types,types[..1]);
             if !wtype::err_is_ok(err) { exit(22); }
+        } else if op == "collect" {
+            let err = wcomp::collect_native_store(inst);
+            if !wtype::err_is_ok(err) { print("error ",err.msg); continue; }
+        } else if op == "stack-budget" {
+            inst.fiber_pool.limit = number(word(line,at)) as i64;
+        } else if op == "stack-size" {
+            inst.fiber_pool.bytes = number(word(line,at)) as i64;
+        } else if op == "warm-stacks" {
+            // Inspect the free mapping, excluding its two link words.
+            let pool = inst.fiber_pool;
+            if pool.warm != 1 || pool.head == 0 { exit(24); }
+            var data: u8[>..] = [];
+            data.resize(pool.bytes+wwasi::FIBER_BUFFERS,0);
+            if !wwasi::heap_copy(data,pool.head,0) || binary::u64le(data,0) != 0 ||
+                binary::u64le(data,8) != (data.len as u64) { exit(25); }
+            for byte in data[16..] { if byte != 0 { exit(26); } }
+            print("warm ",inst.fiber_pool.warm);
+        } else if op == "stacks" {
+            var n: i64 = 0;
+            for stack in inst.fiber_stacks { if stack.floor != 0 { n += 1; } }
+            if n != inst.fiber_pool.active { exit(23); }
+            print("stacks ",n);
         } else if op == "gc-count" {
             var count: u64 = 0;
             for i in inst.native_layouts.len { count += binary::u64le(inst.native_frames,i*inst.native_stride+56); }

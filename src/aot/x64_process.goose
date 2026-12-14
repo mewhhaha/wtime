@@ -16,7 +16,7 @@ let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
     return name == "wt_view" || name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
-        name == "wt_store_heap" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
+        name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_store_sync_page" || name == "wt_pool" || name == "wt_parallelism" ||
         name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
@@ -155,6 +155,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
         a.code.append([0x86,0x07,0x0f,0xb6,0xc0]); // xchg [rdi],al / movzx eax,al
         host_return(a,2,true);
     }
+    else if name == "store_advise" { process_syscall(a,28,3,0); }
     else if name == "store_protect" { process_syscall(a,10,3,0); }
     else if name == "store_address" {
         x64_mov_rm(a,true,RAX,R15,SAVED_BASE);
