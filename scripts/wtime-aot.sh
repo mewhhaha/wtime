@@ -37,7 +37,7 @@ case "${1-}" in
             "plan "*) ;;
             *) printf '%s' "$reply"; exit 0 ;;
         esac
-        read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg <<EOF
+        read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg duration <<EOF
 ${reply#plan }
 EOF
         i=0
@@ -56,6 +56,22 @@ EOF
         ;;
     *) input=$1 ;;
 esac
+# Bound the whole cached build as a group. This includes the external
+# compiler probes, every object and the final link. The child reparses
+# argv itself, and handles TERM via its normal staging cleanup traps.
+if [ "${1-}" = build ] && [ "$limit_arg" -gt 0 ] && [ -f "$input" ]; then
+    if [ "${WTIME_AOT_TIMER-}" != "$PPID" ]; then
+        status=0
+        timeout --kill-after=5 "$limit" sh -c 'WTIME_AOT_TIMER=$PPID; export WTIME_AOT_TIMER; exec sh "$0" "$@"' "$0" "$@" || status=$?
+        if [ "$status" = 124 ]; then
+            printf 'wtime-aot build: the build exceeded its time limit of %s\n' "$duration" >&2
+            exit 1
+        fi
+        exit "$status"
+    fi
+    trap 'exit 124' TERM
+fi
+unset WTIME_AOT_TIMER
 # goosew's file API cannot inspect size before reading. Preserve the
 # spelling of the module name separately from its resolved input file.
 unset WTIME_INPUT_SIZE WTIME_INPUT_REAL WTIME_CACHE_ROOT WTIME_CACHE_REFRESH
@@ -72,10 +88,10 @@ if [ -n "$input" ]; then
     fi
     export WTIME_INPUT_SIZE
 fi
-if [ "${1-}" = build ]; then
+if [ "${1-}" = build ] && [ -f "$input" ]; then
     umask 077
     uid=$(id -u)
-    if [ -n "$cache" ] && [ -f "$input" ]; then
+    if [ -n "$cache" ]; then
         root=$(realpath -m -- "$cache" && printf .)
         lexical=$(realpath -ms -- "$cache" && printf .)
         if [ "$root" != "$lexical" ]; then
@@ -187,7 +203,11 @@ case "$reply" in
         dest=${reply#rust }
         set -- build --release --quiet --offline --manifest-path "$WTIME_RUST_STAGE/Cargo.toml" --target-dir "$WTIME_RUST_STAGE/target"
         if [ -n "$jobs" ] && [ "$jobs" != 0 ]; then set -- "$@" --jobs "$jobs"; fi
-        rust_tool timeout --kill-after=5 "$limit" cargo "$@" </dev/null
+        if [ "$limit_arg" -le 0 ]; then
+            rust_tool timeout --kill-after=5 "$limit" cargo "$@" </dev/null
+        else
+            rust_tool cargo "$@" </dev/null
+        fi
         case "$dest" in
             */library.so) file=libaot_guest.so ;;
             */program) file=aot-guest ;;

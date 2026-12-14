@@ -93,6 +93,7 @@ fn main() {
         waot::read_pgo_file(argv[options.profile],is_build,profile_data);
     }
     waot::check_target(options);
+    if is_build { waot::check_time(options,start); }
     if plan { waot::launcher_plan(options); exit(0); }
     let backend=options.backend[..];
     let native=backend=="x64" || backend=="aarch64";
@@ -149,7 +150,9 @@ fn main() {
     }
 
     var raw: u8[>..] = [];
+    waot::check_time(options,start,input_path);
     read_module(input_path,native,is_build,launcher,raw);
+    waot::check_time(options,start,input_path);
     if backend=="c" && !cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
 
     if is_build {
@@ -192,7 +195,9 @@ fn main() {
         if !make_dir(out_path) { fail_aot(1,"failed to create cache entry"); }
         out_path.append(if cdylib { "/library.so" } else { "/program" });
         var refresh: u8[>..]=[];
+        waot::check_time(options,start);
         if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(out_path) {
+            waot::check_time(options,start);
             if launcher { write_stdout("hit "); } else { out_path.push('\n'); }
             write_stdout(out_path);
             exit(0);
@@ -249,6 +254,7 @@ fn main() {
     }
     if native && !cdylib { waot::check_entry(options,m); }
     if !waot::pgo_prepare(pgo, m, raw, profile_data) { fail_aot(2, "invalid, oversized or mismatched PGO profile"); }
+    waot::check_time(options,start);
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
@@ -317,6 +323,7 @@ fn main() {
         fail_aot(2, msg);
     }
 
+    waot::check_time(options,start);
     let writing = clock_ns();
     if !waot::publish(out_path, artifact, is_build, launcher && (native || is_build)) {
         var msg: u8[>..] = [];

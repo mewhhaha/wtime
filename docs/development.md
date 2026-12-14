@@ -178,7 +178,9 @@ Run `python3 -B scripts/check_aot_options.py --oracle "$RUST_AOT" --aot build/wt
 
 For direct native output, `--debug-info` emits DWARF line rows keyed by Wasm body offsets and unwind records for guest frames. The checks compare offsets and verify that each record starts at a line address inside native text. They do not test debugger stepping, host stubs or unwinding through return sequences. With `--opt-size`, small read-only payloads share the executable's first page and shared libraries use zero-filled memory for the writable context. Larger executables may retain their original layout.
 
-The numeric checks exercise `frexp`, `ldexp` and signed and unsigned conversions under memory32 and memory64. The compiler itself uses both host calls to parse fractional time limits. Matching syntax and diagnostics leaves separate work on deadline enforcement across all build phases, parallel jobs, per-function reuse in standalone incremental builds, Rust guest training and profiling outside standalone x64.
+The numeric checks exercise `frexp`, `ldexp` and signed and unsigned conversions under memory32 and memory64. The compiler itself uses both host calls to parse fractional time limits.
+
+The adapter compares 24 expired deadlines, deliberately stalls a C compiler probe and then builds with a working compiler in the same cache. An explicit `build --time-limit` uses GNU `timeout` to supervise the launcher and external tools after option parsing. Goose also checks its monotonic clock around module reads, cache lookup, emission and native publication. Direct generation can still run past the limit during a whole-file read or source emission. Exact timeout phase diagnostics, interruption during publication, parallel jobs, per-function reuse in standalone incremental builds, Rust guest training and profiling outside standalone x64 remain open.
 
 #### Linux x64 shared libraries
 

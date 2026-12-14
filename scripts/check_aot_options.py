@@ -266,6 +266,45 @@ def debug_outputs(oracle, goose, tmp, qemu):
     print("Matched DWARF line offsets and checked native unwind ranges")
 
 
+def deadlines(oracle, goose, tmp):
+    # Use a duration shorter than the first clock check. Larger limits
+    # depend on host load and can expire at a different compilation phase.
+    count = 0
+    for backend in ("x64", "aarch64", "rust", "c"):
+        for budget in ("1e-10", "0.000000001", "0.0000000035"):
+            flags = ["sample.wasm", "--backend", backend, "--time-limit", budget, "--cdylib"]
+            for args in ([*flags, "-o", "untouched"], ["build", *flags, "--cache", "late-cache"]):
+                reference = run(oracle, args, tmp)
+                actual = run(goose, args, tmp)
+                assert actual == reference and actual[0] == 1, (args, reference, actual)
+                count += 1
+    assert not (tmp / "untouched").exists()
+    assert not (tmp / "late-cache").exists()
+    print(f"Matched {count} expired deadline checks on all four backends")
+
+    # A slow compiler probe must consume the same budget as linking.
+    # This process would sleep past the outer test timeout without a timer.
+    fake = tmp / "bin"
+    fake.mkdir()
+    cc = fake / "cc"
+    cc.write_text("#!/bin/sh\ntouch started\nexec sleep 30\n")
+    cc.chmod(0o755)
+    cache = tmp / "slow-cache"
+    command = [goose, "build", "library.wasm", "--backend", "c", "--cdylib",
+               "--cache", cache, "--time-limit", "1.25"]
+    proc = subprocess.run(command, env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"},
+                          capture_output=True, timeout=10, cwd=tmp)
+    assert (tmp / "started").exists() and proc.returncode == 1, proc
+    assert not proc.stdout and b"exceeded its time limit of 1.25s" in proc.stderr, proc
+    assert not list(cache.rglob("library.so")), proc
+    assert not list(cache.rglob("*.stage-*")), proc
+    # Reuse the same destination with a real toolchain and a sufficient budget.
+    success = run(goose, [*command[1:-1], "60"], tmp)
+    assert success[0] == 0 and Path(os.fsdecode(success[1]).strip()).is_file(), success
+    print("Interrupted a slow C toolchain probe and rebuilt successfully in the same cache")
+
+
+
 def defaults(compiler, tmp):
     project = tmp / "output"
     subprocess.run([compiler, "sample.wasm", "-o", project], cwd=tmp, check=True, timeout=30)
@@ -315,6 +354,7 @@ def main():
         library = tmp / "library.wat"
         library.write_text('(module (memory 1 1) (func (export "result") (result i32) i32.const 42))')
         subprocess.run(["wat2wasm", library], cwd=tmp, check=True)
+        deadlines(args.oracle.resolve(), args.aot.resolve(), tmp)
         for i, compiler in enumerate((args.oracle, args.aot)):
             folder = tmp / str(i)
             folder.mkdir()

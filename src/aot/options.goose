@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import binary;
 import os;
 import types.types;
 import decode.module;
@@ -25,6 +26,7 @@ root struct Options {
     init: i64 = 0,
     cpu: i64 = 0,
     limit: i64 = 0,
+    budget_ns: i64 = 3600000000000,
     jobs: i64 = 0,
     toolchain: i64 = 0,
     generate: i64 = 0,
@@ -178,6 +180,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
                 bad_syntax(build,"--time-limit takes a positive number of seconds");
             }
             o.limit=i;
+            o.budget_ns = duration_ns(seconds);
         } else if a=="--target-cpu" {
             if !cpu_name(v) { bad_syntax(build,if build { "--target-cpu takes a CPU name" } else { "--target-cpu takes a valid CPU name" }); }
             o.cpu=i;
@@ -247,7 +250,71 @@ fn launcher_plan(o: const Options&) {
     var msg: u8[>..]=[];
     format(msg,"plan ",o.backend," ",if o.cdylib { 1 } else { 0 }," ",o.input-1," ",o.cache-1," ",o.rt-1,
            " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1);
+    msg.push(' ');
+    duration_text(msg,o.budget_ns);
     write_stdout(msg);
+}
+
+// Convert a positive binary64 duration to nanoseconds, rounding once
+// to the nearest even nanosecond. The exact product needs 83 bits.
+// Saturate at the range of the signed monotonic clock.
+fn duration_ns(seconds: f64) -> i64 {
+    let bits = binary::bits_of_f64(seconds);
+    var shift = 1075 - ((bits>>52) as i64);
+    if shift > 83 { return 0; }
+    if shift < 19 { return 0x7fffffffffffffff; }
+    let mantissa = (bits&0xfffffffffffff)|0x10000000000000;
+    let low = (mantissa&0xffffffff)*1000000000;
+    let high = (mantissa>>32)*1000000000 + (low>>32);
+    var word = (high<<32)|(low&0xffffffff);
+    var top = high>>32;
+    var sticky = false;
+    if shift >= 64 {
+        shift -= 32;
+        sticky = (low&0xffffffff) != 0;
+        word = high;
+        top = 0;
+    }
+    var n = (top<<(64-shift))|(word>>shift);
+    let half = (1 as u64)<<(shift-1);
+    let tail = word&((half<<1)-1);
+    if tail > half || (tail == half && (sticky || (n&1) != 0)) { n += 1; }
+    if n > 0x7fffffffffffffff { return 0x7fffffffffffffff; }
+    return n as i64;
+}
+
+fn duration_text(out: u8[>..]&, ns: i64) {
+    let unit: i64 = if ns >= 1000000000 { 1000000000 } else if ns >= 1000000 { 1000000 }
+        else if ns >= 1000 { 1000 } else { 1 };
+    format(out,ns/unit);
+    var rem = ns%unit;
+    if rem != 0 {
+        out.push('.');
+        var d = unit;
+        while rem != 0 {
+            d /= 10;
+            out.push('0'+((rem/d) as u8));
+            rem %= d;
+        }
+    }
+    out.append(if unit == 1 { "ns" } else if unit == 1000 { "µs" } else if unit == 1000000 { "ms" } else { "s" });
+}
+
+fn check_time(o: const Options&, start: i64, reading: const u8[:] = "") {
+    if clock_ns()-start < o.budget_ns { return; }
+    var msg: u8[>..] = [];
+    if reading.len > 0 {
+        format(msg,reading,": exceeded build time limit while reading input");
+        if !o.build && o.backend != "x64" && o.backend != "aarch64" {
+            msg.push('\n');
+            write_stderr(msg);
+            exit(1);
+        }
+    } else if o.build {
+        msg.append("the build exceeded its time limit of ");
+        duration_text(msg,o.budget_ns);
+    } else { msg.append("compilation time limit exceeded"); }
+    option_error(o.build,1,msg);
 }
 
 fn signature_type(out: u8[>..]&, ty: wtype::ValType) {
