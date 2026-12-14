@@ -99,11 +99,17 @@ fn run_planned_command(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, limits
 fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, l: wcomp::ComponentLinker&,
     inst: wcomp::ComponentInstance&, plan: wcomp::ComponentPre&) -> i32, bool, wcomp::ComponentError {
     var linked = wcomp::prelink_component(eng,l,plan);
-    if linked.kind == wcomp::ComponentErrorKind.None && ctx.pool_limit > 0 &&
-        plan.core_instances > ctx.pool_limit-ctx.pool_used {
-        close_sockets(ctx);
-        return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
-            str("maximum concurrent core instances limit of ",ctx.pool_limit," reached"));
+    if linked.kind == wcomp::ComponentErrorKind.None && ctx.pool_limit > 0 {
+        var name: const u8[:] = "";
+        if plan.core_instances > ctx.pool_limit-ctx.pool_used { name = "core instances"; }
+        else if plan.memories > ctx.pool_limit-ctx.pool_memories { name = "memories"; }
+        else if plan.tables > ctx.pool_limit-ctx.pool_tables { name = "tables"; }
+        if name.len != 0 {
+            close_sockets(ctx);
+            return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
+                str("maximum concurrent ",name," limit of ",ctx.pool_limit," reached"));
+        }
+        ctx.bridge_full = plan.memories == ctx.pool_limit-ctx.pool_memories;
     }
     if linked.kind == wcomp::ComponentErrorKind.None {
         linked = wcomp::instantiate_prepared(eng,s,plan,inst,H);

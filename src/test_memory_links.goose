@@ -96,16 +96,16 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
         }
     }
     if trampoline == 0 { exit(19); }
-    let at = ex.index*inst.native_stride;
+    let at = inst.native_offsets[ex.index];
     let layout = inst.native_layouts[ex.index];
-    let offset = layout.floor-65536;
+    let offset = inst.native_offsets[ex.index+1]-at-65536;
     wwasi::put64(inst.native_frames,at+320,layout.base+(offset as u64));
     wwasi::put64(inst.native_frames,at+328,layout.base+(offset as u64)+512);
     wwasi::put64(inst.native_frames,at+offset,external);
     wcomp::activate_native(inst,ex.index);
     fn get_fibers() -> wwasi::FiberStore { return wcomp::native_fibers(inst); }
     var trace = wcomp::native_trace(inst);
-    let status = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,
+    let status = wwasi::native_call(inst.native_frames,at,at+layout.floor+wcomp::ROOT_STACK,s,inst.native_memories,
         trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,reject);
     wcomp::activate_native(inst,-1);
     if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
@@ -151,7 +151,9 @@ fn main() {
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings,resources: table, .. };
-    let mapped = wcomp::native_modules(eng,inst,bytes,images,images.len);
+    var order: i64[>..] = [];
+    for i in images.len { order.push(i); }
+    let mapped = wcomp::native_modules(eng,inst,bytes,images,order);
     if mapped.kind != wcomp::ComponentErrorKind.None { write_stderr(mapped.message); exit(6); }
     var groups: i64[>..] = [];
     var group: i64 = -1;
@@ -198,7 +200,7 @@ fn main() {
             print("stacks ",n);
         } else if op == "gc-count" {
             var count: u64 = 0;
-            for i in inst.native_layouts.len { count += binary::u64le(inst.native_frames,i*inst.native_stride+56); }
+            for i in inst.native_layouts.len { count += binary::u64le(inst.native_frames,inst.native_offsets[i]+56); }
             print("collections ",count);
         } else if op == "memory-budget" {
             s.limits.max_store_memory_bytes = number(word(line,at));

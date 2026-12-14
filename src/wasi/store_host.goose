@@ -111,8 +111,9 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     var handles: FiberHandle[>..] = [];
     var free_head: u64 = 0;
     var bound: u8[>..] = [];
+    var frame_offsets: i64[>..] = [];
     var pool = FiberPool {};
-    var fibers = FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool };
+    var fibers = FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets };
     let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt);
     release_fibers(fibers);
     if frame.len >= CTX { release_exceptions(frame); }

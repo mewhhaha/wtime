@@ -53,7 +53,7 @@ export fn wtime_component_new(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
     var bundle: u8[>..] = [];
     var cache: u8[>..] = [];
     engine_cache(eng,cache);
-    if !wcomp::compile_artifact(raw,profile(eng),bundle,msg,cache,true) { return fail(err,msg); }
+    if !wcomp::compile_artifact(raw,profile(eng),bundle,msg,cache,true,load(eng+POOL) != 0) { return fail(err,msg); }
     return component_handle(eng,bundle,err);
 }
 
@@ -96,6 +96,10 @@ export fn wtime_component_deserialize(eng: u64, ptr: u64, n: u64, err: u64) -> u
     var limits = wrt::ExecutionLimits { has_fuel: load(eng+FUEL) != 0,.. };
     if load(eng+EPOCH) != 0 { limits.interrupt_word = eng+INTERRUPT; }
     if !wwasi::load_trusted_component(runtime,raw,limits,false,plan,msg) { return fail(err,msg); }
+    if load(eng+POOL) != 0 {
+        let problem = wcomp::pool_module_error(c);
+        if problem.len != 0 { return fail(err,problem); }
+    }
     return component_handle(eng,raw,err);
 }
 
@@ -150,10 +154,19 @@ fn component_command(eng: u64, handle: u64, cfg: u64, out: u64, preview: i64) ->
     if load(eng+POOL) != 0 {
         ctx.pool_limit = load(eng+POOL_LIMIT) as i64;
         ctx.pool_used = load(eng+ACTIVE_INSTANCES) as i64;
+        ctx.pool_memories = load(eng+ACTIVE_MEMORIES) as i64;
+        ctx.pool_tables = load(eng+ACTIVE_TABLES) as i64;
     }
     let status, linked, result = wwasi::run_component_command(runtime,s,bundle,ctx,limits,true,false,preview);
     wwasi::close_files(ctx);
-    if result.kind != wcomp::ComponentErrorKind.None { return error(result.message); }
+    if result.kind != wcomp::ComponentErrorKind.None {
+        // The C interface exposes the error's Display text. The CLI
+        // prints the native backtrace separately.
+        let trace = find(result.message,"\nwasm backtrace:\n");
+        let text = result.message[..if trace < 0 { result.message.len } else { trace }];
+        if result.kind == wcomp::ComponentErrorKind.Runtime { return error(text); }
+        return error(str(wcomp::component_error_name(result.kind),": ",text));
+    }
     return wasi_result(cfg,out,status,ctx.stdout,ctx.stderr);
 }
 

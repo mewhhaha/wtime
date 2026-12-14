@@ -261,9 +261,11 @@ root struct ComponentInstance {
     native_globals: NativeGlobal[>..] = [],
     native_tags: u32[>..] = [], // canonical signature by Store-wide tag ID
     native_active: i64 = -1,
+    native_stack_base: i64 = 0,
+    native_depth: i64 = 0,
     native_cross_calls: bool = false,
     native_memories: wwasi::NativeMemory[>..] = [],
-    native_stride: i64 = 0,
+    native_offsets: i64[>..] = [], // one start per published frame and a final end offset
     declaring_scope: i64 = 0,
     backpressure: u32 = 0,
     objects: AsyncObject[>..] = [],

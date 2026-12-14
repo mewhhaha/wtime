@@ -72,6 +72,50 @@ def native_trace(runner, path, expected, actual):
     return execute(runner, image, "--allow-precompiled") == actual
 
 
+def frame_cases():
+    """Keep the original P2 command live across many unequal core instances."""
+    header = b"\0asm\1\0\0\0"
+    command = (ROOT / "tests/fixtures/precompiled/p2.wasm").read_bytes()
+
+    def module(body):
+        data = header + body
+        assert len(data) < 128
+        return bytes([1, len(data)]) + data
+
+    def tables(n):
+        return module(bytes([4, 1 + 3*n, n]) + b"\x70\0\1" * n)
+
+    # Instantiate core module 3 repeatedly, then optionally instantiate
+    # module 2. Unused declarations must not inflate unrelated frames.
+    instance = b"\2\4\1\0"
+    exported = module(b"\1\4\1\x60\0\0\3\2\1\0\7\5\1\1f\0\0\x0a\4\1\2\0\x0b")
+    for name, large, small, count, used in (
+        ("unused", 24, module(b""), 16, False),
+        ("empty", 4, module(b""), 90, True),
+        ("tables", 4, tables(1), 60, True),
+        ("exports", 4, exported, 60, True),
+    ):
+        data = command + tables(large) + small + (instance + b"\3\0") * count
+        yield name, data + (instance + b"\2\0" if used else b"")
+
+
+def check_frames(tmp, runner, oracle):
+    expected = [0, b"hello-cwasm-p2\n".hex(), ""]
+    source = tmp / "frames.wasm"
+    image = tmp / "frames.cwasm"
+    for name, data in frame_cases():
+        source.write_bytes(data)
+        for tool in (oracle, runner):
+            if not tool:
+                continue
+            image.unlink(missing_ok=True)
+            subprocess.run([tool, "compile", source, "-o", image], check=True, timeout=30)
+            for result in (execute(tool, source), execute(runner, image, "--allow-precompiled")):
+                if result != expected:
+                    raise SystemExit(f"{name} frames ({tool}): {result} != {expected}")
+    print("Matched unused, empty, table-only and callable module frame cases")
+
+
 def check_selection(tmp, runner, oracle):
     # Append a second module after the command. Its declaration can change
     # the compilation outcome before any output from the command is visible.
@@ -207,6 +251,7 @@ def main():
             FIXTURE.write_bytes(gzip.compress(json.dumps(data).encode(), mtime=0))
         if native:
             check_selection(tmp, args.runner, args.oracle)
+            check_frames(tmp, args.runner, args.oracle)
         matched = 0
         traces = []
         for i, (name, binary, expected) in enumerate(commands + extra):

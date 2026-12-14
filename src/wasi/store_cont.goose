@@ -79,6 +79,7 @@ struct FiberStore {
     free_head: u64&,
     bound: u8[>..]&,
     pool: FiberPool&,
+    frame_offsets: i64[>..]&,
 }
 
 fn fiber_words(m: const wdec::Module&, at: i64, n: i64) -> i64 {
@@ -255,15 +256,19 @@ fn fiber_park(f: const u8[:]) -> Fiber {
     return stack;
 }
 
-fn fiber_restore(frames: u8[:], begin: i64, stride: i64, stack: Fiber, response: u64) {
-    let f = frames[begin..begin+stride];
+fn fiber_restore(frames: u8[:], begin: i64, end: i64, stack: Fiber, response: u64, offsets: const i64[:]) {
+    let f = frames[begin..end];
     for off,i in FIBER_FIELDS { put64(f,off,stack.state[i]); }
     put64(f,256,stack.saved);
     put64(f,288,stack.top);
     put64(f,336,response);
     let base = binary::u64le(f,CTX+144);
-    for i in frames.len/stride {
-        let ctx = i*stride+CTX;
+    // Rebind every published peer which currently uses this stack.
+    // Single-module hosts have no peer directory.
+    put64(f,CTX+40,stack.floor);
+    for pos,i in offsets {
+        if i+1 == offsets.len { break; }
+        let ctx = pos+CTX;
         if binary::u64le(frames,ctx+144) == base { put64(frames,ctx+40,stack.floor); }
     }
     // A suspended call may have been started by a different module.
@@ -519,7 +524,7 @@ fn fiber_transition(fibers: FiberStore&, frames: u8[>..]&, begin: i64, end: i64,
         response = fiber_finish(fibers,current,result);
     }
     let next = fibers.stacks[current];
-    fiber_restore(frames,begin,end-begin,next,response);
+    fiber_restore(frames,begin,end,next,response,fibers.frame_offsets);
     return if next.saved == 0 { 0 } else { 1 };
 }
 

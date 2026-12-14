@@ -97,6 +97,8 @@ export fn wtime_run_wasi_p1(eng: u64, mod: u64, cfg: u64, out: u64) -> u64 {
     var limits = wrt::ExecutionLimits {};
     let e = command_budget(eng,cfg,limits);
     if e != 0 { wwasi::p1_close_all(files); return e; }
+    let resources = check_resources(eng,mod);
+    if resources != 0 { wwasi::p1_close_all(files); return resources; }
     var msg: u8[>..] = [];
     let status = wwasi::native_instance(m,meta,code,files,s,limits,msg,eng+INTERRUPT);
     wwasi::p1_close_all(files);

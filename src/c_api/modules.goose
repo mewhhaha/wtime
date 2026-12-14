@@ -26,7 +26,9 @@ let RAW_SIZE: u64 = 40;
 let CODE: u64 = 48;
 let EXPORTS: u64 = 56;
 let DESCRIPTOR: u64 = 64;
-let MOD_SIZE: u64 = 160;
+let MOD_MEMORIES: u64 = 160;
+let MOD_TABLES: u64 = 168;
+let MOD_SIZE: u64 = 176;
 
 fn profile(eng: u64) -> waot::StoreProfile {
     waot::StoreProfile { fuel: load(eng+FUEL) != 0, epoch: load(eng+EPOCH) != 0, .. }
@@ -161,6 +163,13 @@ fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
     if !descriptor(mod,raw,m,meta,code) { return "invalid native Store descriptor"; }
+    if load(load(mod+MOD_ENGINE)+POOL) != 0 {
+        if meta.ctx_bytes > 67108864 { return "pool max_core_instance_size exceeded"; }
+        if wdec::mod_total_memories(m) > 4 { return "pool max_memories_per_module exceeded"; }
+        if wdec::mod_total_tables(m) > 4 { return "pool max_tables_per_module exceeded"; }
+    }
+    save(mod+MOD_MEMORIES,m.memories.len as u64);
+    save(mod+MOD_TABLES,m.tables.len as u64);
     var directory: u8[>..] = [];
     if !export_directory(m,meta,code,directory) { return "unsupported Store export signature"; }
     let buf = alloc(directory.len as u64);

@@ -341,6 +341,7 @@ root struct ComponentPre {
     modules: i64[>..] = [],
     native_images: waot::ModuleImage[>..] = [],
     native_bytes: u8[>..] = [],
+    native_order: i64[>..] = [],
     bundle_version: u8[>..] = [],
     limits: ComponentLimits = ComponentLimits {},
     engine_id: u64 = 0,
@@ -385,6 +386,7 @@ fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: Compon
     var inst = ComponentInstance { bindings: bindings, resources: table, .. };
     // Count actual instantiations, including repeated uses of one module
     // and nested components. Imported resources belong to their provider.
+    pre.native_order.clear();
     var instances: i64 = 0;
     var memories: i64 = 0;
     var tables: i64 = 0;
@@ -396,6 +398,7 @@ fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: Compon
                 // Native module IDs are local to the plan, independent of
                 // any interpreter modules registered on the same engine.
                 if id < 0 || id >= pre.component.module_resources.len { return link_error("unknown native module"); }
+                pre.native_order.push(id);
                 memories += pre.component.module_resources[id].memories;
                 tables += pre.component.module_resources[id].tables;
             } else if id >= 0 && id < eng.modules.len {
@@ -426,7 +429,7 @@ fn instantiate_prepared<H>(eng: wrt::Engine&, s: wrt::Store&, pre: const Compone
     if pre.engine_id != eng.engine_id || s.engine_id != eng.engine_id { return link_error("component plan and store require the same engine"); }
     if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
     if pre.native_images.len != 0 {
-        let mapped = native_modules(eng,inst,pre.native_bytes,pre.native_images,pre.core_instances);
+        let mapped = native_modules(eng,inst,pre.native_bytes,pre.native_images,pre.native_order);
         if mapped.kind != ComponentErrorKind.None { release_native(inst); return mapped; }
     }
     return link_component(eng, s.store_id, pre.host, pre.component, inst, pre.limits, pre.modules) { kind, target, scope, it =>

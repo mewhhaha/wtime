@@ -272,14 +272,18 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
                     *, entrypoint: str = "c_api_linux.goose") -> None:
     # Keep both the native-pointer imports and the tool that links them
     # private. The shipped wtime-aot has no resolver for these imports.
-    flags = ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", "262144",
-             "--cache-dir", str(cache_dir), opt, "-o"]
+    # Give the library enough virtual space for a 256 MiB native
+    # component frame arena. goosew partitions memory among region owners.
+    def flags(pages: int, output: Path) -> list[str]:
+        return ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", str(pages),
+                "--cache-dir", str(cache_dir), opt, "-o", str(output)]
+
     with tempfile.TemporaryDirectory(prefix="wtime-embedding-") as tmp:
         stage = Path(tmp)
         library = stage / "library.wasm"
         linker = stage / "linker"
-        build_linux_host(goosew, [*flags, str(library)], entrypoint)
-        build_goose(goosew, "src/c_api_link.goose", [*flags, str(stage / "linker.wasm")])
+        build_linux_host(goosew, flags(4194304, library), entrypoint)
+        build_goose(goosew, "src/c_api_link.goose", flags(262144, stage / "linker.wasm"))
         run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
         linker.chmod(0o700)
         run([str(linker), "--allow-files", "/", "--", str(library), str(dest)])

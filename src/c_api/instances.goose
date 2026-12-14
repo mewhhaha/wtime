@@ -59,6 +59,20 @@ fn release_instance(eng: u64) {
     if load(eng+POOL) != 0 { save(eng+ACTIVE_INSTANCES,load(eng+ACTIVE_INSTANCES)-1); }
 }
 
+// Imports are already owned by their providers. Check capacity after
+// resolving imports and charge only when the instance is published.
+fn check_resources(eng: u64, mod: u64) -> u64 {
+    if load(eng+POOL) == 0 { return 0; }
+    let limit = load(eng+POOL_LIMIT);
+    if load(mod+MOD_MEMORIES) > limit-load(eng+ACTIVE_MEMORIES) {
+        return error(str("maximum concurrent memories limit of ",limit," reached"));
+    }
+    if load(mod+MOD_TABLES) > limit-load(eng+ACTIVE_TABLES) {
+        return error(str("maximum concurrent tables limit of ",limit," reached"));
+    }
+    return 0;
+}
+
 fn acquire_memory(eng: u64) -> i64 {
     let node = load(eng+WARM_MEMORY);
     if node == 0 { return reserve(0,RESERVATION,0,0x22,-1,0); }
@@ -124,6 +138,11 @@ export fn wtime_store_delete(s: u64) {
         let mem = load(slot+MEMORY);
         if mem != 0 && load(eng+POOL) != 0 && recycle_memory(eng,mem,load(load(slot+FRAME)+MEM_BYTES)) {
             save(slot+MEMORY,0);
+        }
+        if load(eng+POOL) != 0 {
+            let mod = load(slot+MODULE);
+            save(eng+ACTIVE_MEMORIES,load(eng+ACTIVE_MEMORIES)-load(mod+MOD_MEMORIES));
+            save(eng+ACTIVE_TABLES,load(eng+ACTIVE_TABLES)-load(mod+MOD_TABLES));
         }
         release_instance(eng);
         drop_slot(slot,eng);
@@ -411,6 +430,8 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
         let invalid = resolve_imports(linker,m,state,bindings);
         if invalid != 0 { return invalid; }
     }
+    let resources = check_resources(load(s+STORE_ENGINE),mod);
+    if resources != 0 { return resources; }
     var memory: i64 = 0;
     if m.memories.len > 0 {
         let mt = m.memories[0];
@@ -446,6 +467,10 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
     // The guest can publish effects in its start function. A trap from
     // this point retains the slot, its bindings and its allocation.
+    if load(eng+POOL) != 0 {
+        save(eng+ACTIVE_MEMORIES,load(eng+ACTIVE_MEMORIES)+load(mod+MOD_MEMORIES));
+        save(eng+ACTIVE_TABLES,load(eng+ACTIVE_TABLES)+load(mod+MOD_TABLES));
+    }
     save(slot+PRIOR,load(s+INSTANCES));
     save(s+INSTANCES,slot);
     published = true;

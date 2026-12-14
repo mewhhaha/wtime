@@ -25,7 +25,7 @@ fn run(eng: wrt::Engine&, bytes: const u8[:], images: const waot::ModuleImage[:]
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings,resources: table, .. };
-    check(wcomp::native_modules(eng,inst,bytes,images,1));
+    check(wcomp::native_modules(eng,inst,bytes,images,[0]));
     let group = wcomp::new_bag(inst.bindings);
     var counter = initial;
     fn next(kind: u32, addr: u32) -> wtype::Error {

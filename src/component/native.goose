@@ -34,7 +34,7 @@ fn release_native(inst: ComponentInstance&) {
     inst.native_tables.clear();
     inst.native_globals.clear();
     for i in inst.native_layouts.len {
-        wwasi::release_exceptions(inst.native_frames[i*inst.native_stride..]);
+        wwasi::release_exceptions(inst.native_frames[inst.native_offsets[i]..]);
     }
     var fibers = native_fibers(inst);
     fibers.pool.limit = -1;
@@ -58,8 +58,10 @@ fn release_native(inst: ComponentInstance&) {
     wwasi::release_memories(inst.native_memories);
 }
 
+let ROOT_STACK: i64 = wwasi::STACK_BYTES+16;
+
 fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:], images: const waot::ModuleImage[:],
-    instances: i64) -> ComponentError {
+    order: const i64[:]) -> ComponentError {
     let mask = wwasi::native_store_cpu();
     if mask < 0 { return link_error("native Store requires Linux x64"); }
     // Intern complete recursion groups before publishing any pointers.
@@ -67,7 +69,8 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     // from native image indices to canonical IDs.
     var gc = false;
     var extra: i64 = 0;
-    var stride: i64 = 0;
+    var sizes: i64[>..] = [];
+    var callbacks: bool[>..] = [];
     for image in images {
         if (image.isa & (mask as u32)) != image.isa { return link_error("unsupported native CPU features"); }
         let raw = bytes[image.start..image.start+image.length];
@@ -95,8 +98,13 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if meta.gc { gc = true; }
         if meta.continuations { inst.native_continuations = true; }
         extra += wwasi::native_gc_extra(m);
-        let size = wwasi::native_bounds(m,meta,true).size;
-        if size > stride { stride = size; }
+        let bounds = wwasi::native_bounds(m,meta,true);
+        sizes.push(bounds.floor);
+        // An import or a reference can reach another module or host.
+        // Count conservatively even if the guest never makes the call.
+        var linked = m.imports.len > 0 || m.tables.len > 0 || m.globals.len > 0 || meta.continuations || meta.gc;
+        for v in m.val_types { if v.kind == wtype::ValKind.Ref { linked = true; break; } }
+        callbacks.push(linked && meta.func_types.len > 0);
     }
     let zeros: u8[4096] = [0;4096];
     var budget: i64 = 268435456;
@@ -111,13 +119,28 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if heap <= 0 { return link_error("failed to reserve native managed heap"); }
         inst.native_heap = heap;
     }
-    if stride > 0 && instances > budget/stride { return link_error("native Store frame limit exceeded"); }
-    // Reserve all frames before publishing any pointers into their storage.
-    inst.native_stride = stride;
-    let size = instances*stride;
-    for i in size/4096 { inst.native_frames.append(zeros); }
-    inst.native_frames.append(zeros[..size%4096]);
-    inst.native_busy.resize(instances,false);
+    // A module may occur many times or never. Reserve exactly the
+    // planned frames up front so embedded addresses remain stable.
+    var size: i64 = 0;
+    var parked: i64 = 0;
+    var leaf: i64 = 0;
+    for id in order {
+        if id < 0 || id >= sizes.len { return link_error("unknown native module"); }
+        if sizes[id] > budget-size { return link_error("native Store frame limit exceeded"); }
+        size += sizes[id];
+        if callbacks[id] { parked += 1; } else { leaf = 1; }
+    }
+    // Reserve a root stack per possible parked invocation plus one for
+    // calls which cannot re-enter. Only simultaneous calls consume slots.
+    let available = (budget-size)/ROOT_STACK;
+    if available == 0 && order.len > 0 { return link_error("native Store frame limit exceeded"); }
+    let slots = if parked+leaf < available { parked+leaf } else { available };
+    inst.native_stack_base = size;
+    inst.native_offsets.push(0);
+    let bytes_needed = size+slots*ROOT_STACK;
+    for i in bytes_needed/4096 { inst.native_frames.append(zeros); }
+    inst.native_frames.append(zeros[..bytes_needed%4096]);
+    inst.native_busy.resize(order.len,false);
     return ComponentError {};
 }
 
@@ -133,7 +156,7 @@ fn native_table_type(t: wtype::TableType, ids: const u32[:]) -> wtype::TableType
 
 fn native_types(inst: ComponentInstance&, id: i64,
     m: const wdec::Module&, meta: const waot::StoreMeta&, pos: i64, bounds: wwasi::FrameBounds) -> ComponentError {
-    let f = inst.native_frames[pos..pos+inst.native_stride];
+    let f = inst.native_frames[pos..pos+bounds.size];
     let start = inst.native_modules[id].types;
     let ids = inst.native_ids[start..start+m.subtypes.len];
     wwasi::native_type_map(m,meta,ids,f,bounds);
@@ -307,7 +330,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     }
     fn initialize(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
         index: i64, pos: i64, bounds: wwasi::FrameBounds) -> ComponentError {
-        let f = inst.native_frames[pos..pos+inst.native_stride];
+        let f = inst.native_frames[pos..pos+bounds.size];
         if s.budget.has_fuel {
             if s.budget.fuel == 0 { return component_error(ComponentErrorKind.Runtime,"out of fuel"); }
             if !m.has_start { s.budget.fuel -= 1; }
@@ -325,8 +348,10 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         if inst.native_heap != 0 || inst.native_continuations {
             wwasi::trace_register(trace,m,meta,code,inst.native_ids[inst.native_modules[id].types..inst.native_modules[id].types+m.subtypes.len],pos,bounds.tables,bounds.elements);
         }
-        let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
-        let finished = inst.native_frames[pos..pos+inst.native_stride];
+        inst.native_depth += 1;
+        let result = wwasi::native_call(inst.native_frames,pos,pos+bounds.size,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
+        inst.native_depth -= 1;
+        let finished = inst.native_frames[pos..pos+bounds.size];
         inst.native_busy[index] = false;
         activate_native(inst,previous);
         if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
@@ -364,8 +389,15 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     // A failed link publishes no frame. A trapping initializer keeps
     // its frame alive because its table entries may already be visible.
     let index = inst.native_layouts.len;
-    let pos = index*inst.native_stride;
-    let f = inst.native_frames[pos..pos+inst.native_stride];
+    let pos = inst.native_offsets[index];
+    var bounds = wwasi::native_bounds(m,meta,true);
+    let extent = bounds.floor;
+    if extent > inst.native_stack_base-pos { return link_error("native Store frame limit exceeded"); }
+    // Instantiation is serial. Initializers and top-level exports always
+    // enter on the first stack, after all persistent frame data.
+    bounds.floor = inst.native_stack_base-pos;
+    bounds.size = bounds.floor+ROOT_STACK;
+    let f = inst.native_frames[pos..pos+bounds.size];
     var message: u8[>..] = [];
     var refs: u64[>..] = [];
     var tables: u64[>..] = [];
@@ -373,18 +405,19 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     var tags: u32[>..] = [];
     let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories,tags);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
-    let bounds = wwasi::native_bounds(m,meta,true);
     let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true);
     if ready {
         message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories));
     }
     if !ready || message.len != 0 {
         // The next link can reuse this frame with a different layout.
-        for i in bounds.floor { if i >= f.len { break; } f[i] = 0; }
+        for i in extent { f[i] = 0; }
         return link_error(message);
     }
     // All frames in the same component use the first frame's wait queue.
     wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-(pos as u64)+440);
+    wwasi::put64(f,wwasi::CTX+40,binary::u64le(f,wwasi::CTX+144)+(bounds.floor as u64));
+    inst.native_offsets.push(pos+extent);
     inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs,false });
     for ptr,i in tables { wwasi::put64(f,bounds.tables+8*i,ptr); }
     // Separate declarations with identical signatures have distinct
@@ -401,7 +434,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
     let initialized = Initialize(m,meta,code,index,pos,bounds);
     if initialized.kind != ComponentErrorKind.None { return initialized; }
-    let finished = inst.native_frames[pos..pos+inst.native_stride];
+    let finished = inst.native_frames[pos..pos+bounds.size];
     for ex, i in m.exports {
         let name = wdec::mod_slice(m,ex.name);
         if ex.kind == wtype::ExternalKind.Memory {
@@ -521,16 +554,16 @@ fn activate_native(inst: ComponentInstance&, index: i64) {
     // Hand the bump pointer to the next stack on every transition.
     if inst.native_heap != 0 {
         if inst.native_active >= 0 {
-            inst.native_cursor = binary::u64le(inst.native_frames,inst.native_active*inst.native_stride);
+            inst.native_cursor = binary::u64le(inst.native_frames,inst.native_offsets[inst.native_active]);
         }
-        if index >= 0 { wwasi::put64(inst.native_frames,index*inst.native_stride,inst.native_cursor); }
+        if index >= 0 { wwasi::put64(inst.native_frames,inst.native_offsets[index],inst.native_cursor); }
     }
     inst.native_active = index;
     if index < 0 || !inst.native_cross_calls { return; }
     let active = inst.native_layouts[index];
     for layout,i in inst.native_layouts {
-        let at = i*inst.native_stride;
-        let f = inst.native_frames[at..at+inst.native_stride];
+        let at = inst.native_offsets[i];
+        let f = inst.native_frames[at..inst.native_offsets[i+1]];
         wwasi::put64(f,wwasi::CTX+144,active.base);
         wwasi::put64(f,wwasi::CTX+40,active.base+(active.floor as u64));
         for j in layout.imports { wwasi::put64(f,layout.hosts+32*j+16,active.base); }
@@ -542,14 +575,28 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     let ex = inst.native_funcs[id];
     if ex.trampoline == 0 { return wtype::err_new(wtype::ErrorKind.Host,"reference call requires a native peer"); }
     let nested = inst.native_busy[ex.index];
-    let at = ex.index*inst.native_stride;
-    let f = inst.native_frames[at..at+inst.native_stride];
+    let at = inst.native_offsets[ex.index];
+    // Distinct instances can park one another via canonical lowerings.
+    // Re-entry into this instance instead uses its own saved stack.
+    if !nested {
+        let start = inst.native_stack_base+inst.native_depth*ROOT_STACK;
+        if start > inst.native_frames.len-ROOT_STACK {
+            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted");
+        }
+        inst.native_layouts[ex.index].floor = start-at;
+    }
     let layout = inst.native_layouts[ex.index];
+    let end = at+layout.floor+ROOT_STACK;
+    let f = inst.native_frames[at..end];
+    if !nested {
+        wwasi::put64(f,wwasi::CTX+40,layout.base+(layout.floor as u64));
+        wwasi::put64(f,288,(layout.base+((layout.floor+ROOT_STACK) as u64))&0xfffffffffffffff0);
+    }
     // A canonical lowering can call the guest's realloc while that same
     // instance waits for its import. Preserve the parked stack switch and
     // put nested argument/result buffers below its saved registers.
     var parked: u8[104] = [0;104];
-    var offset = layout.floor-65536;
+    var offset = inst.native_offsets[ex.index+1]-at-65536;
     if nested {
         let sp = binary::u64le(f,256);
         if sp < layout.base+(layout.floor as u64)+65536 || sp > binary::u64le(f,288) {
@@ -575,8 +622,10 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     inst.native_busy[ex.index] = true;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
-    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,H);
-    let finished = inst.native_frames[at..at+inst.native_stride];
+    if !nested { inst.native_depth += 1; }
+    let result = wwasi::native_call(inst.native_frames,at,end,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,H);
+    if !nested { inst.native_depth -= 1; }
+    let finished = inst.native_frames[at..end];
     let pc = binary::u64le(finished,344);
     if nested {
         for i in parked.len { finished[248+i] = parked[i]; }
@@ -635,7 +684,7 @@ fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
     return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
-        inst.fiber_handles,inst.fiber_free_head,inst.fiber_bound,inst.fiber_pool };
+        inst.fiber_handles,inst.fiber_free_head,inst.fiber_bound,inst.fiber_pool,inst.native_offsets };
 }
 
 // A host import may request a full collection while its caller is parked.
@@ -648,7 +697,7 @@ fn collect_native_caller(inst: ComponentInstance&) -> wtype::Error {
     if inst.native_heap == 0 { return wtype::err_ok(); }
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
-    if wwasi::collect_native(trace,inst.native_frames,index*inst.native_stride,wwasi::GC_HEAP_BYTES,fs,wwasi::CollectionSite.Callback) != 0 {
+    if wwasi::collect_native(trace,inst.native_frames,inst.native_offsets[index],wwasi::GC_HEAP_BYTES,fs,wwasi::CollectionSite.Callback) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
     return wtype::err_ok();

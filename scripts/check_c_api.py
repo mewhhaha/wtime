@@ -1,11 +1,16 @@
 """Check Linux shared libraries against v0.15.0's unchanged C99 client and public header."""
 import argparse
+import ctypes as c
+import gzip
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
+from check_component_commands import FIXTURE, REVISION, frame_cases, variations
+from check_native_scalars import Bytes, bindings, message
 from check_run_original import dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -200,6 +205,75 @@ def compare_core(tmp, source, libraries):
             print(f"{producer} to {reader} core module and identical snapshot passed, {result[0].splitlines()[0]}")
 
 
+class WasiResult(c.Structure):
+    _fields_ = [("exit_code", c.c_int32), ("stdout_bytes", Bytes), ("stderr_bytes", Bytes)]
+
+
+def command_results(library, cases):
+    lib = bindings(library)
+    ptr = c.c_void_p
+    for name, result, *args in (
+        ("component_new", ptr, ptr, c.c_char_p, c.c_size_t, c.POINTER(ptr)),
+        ("component_delete", None, ptr),
+        ("wasi_config_new", ptr),
+        ("wasi_config_capture_stdout", None, ptr, c.c_bool),
+        ("wasi_config_capture_stderr", None, ptr, c.c_bool),
+        ("wasi_config_delete", None, ptr),
+        ("run_wasi_p2_command", ptr, ptr, ptr, ptr, c.POINTER(WasiResult)),
+        ("wasi_result_delete", None, c.POINTER(WasiResult)),
+    ):
+        fn = getattr(lib, "wtime_" + name)
+        fn.argtypes = args
+        fn.restype = result
+    err = ptr()
+    engine = lib.wtime_engine_new(None, c.byref(err))
+    if not engine or err:
+        raise RuntimeError(f"{library} engine: {message(lib, err)}")
+    cfg = lib.wtime_wasi_config_new()
+    results = []
+    try:
+        lib.wtime_wasi_config_capture_stdout(cfg, True)
+        lib.wtime_wasi_config_capture_stderr(cfg, True)
+        for name, data in cases:
+            component = lib.wtime_component_new(engine, data, len(data), c.byref(err))
+            if not component or err:
+                raise RuntimeError(f"{library} {name}: {message(lib, err)}")
+            out = WasiResult()
+            try:
+                error = lib.wtime_run_wasi_p2_command(engine, component, cfg, c.byref(out))
+                streams = tuple(c.string_at(b.data, b.len) if b.len else b""
+                                for b in (out.stdout_bytes, out.stderr_bytes))
+                results.append((message(lib, error), out.exit_code, *streams))
+            finally:
+                lib.wtime_wasi_result_delete(c.byref(out))
+                lib.wtime_component_delete(component)
+    finally:
+        lib.wtime_wasi_config_delete(cfg)
+        lib.wtime_engine_delete(engine)
+    return results
+
+
+def compare_commands(rust, candidate):
+    fixture = json.loads(gzip.decompress(FIXTURE.read_bytes()))
+    commands = fixture["commands"]
+    cases = [(name, bytes.fromhex(raw)) for name, raw, _ in commands] + list(variations(commands))
+    if fixture["revision"] != REVISION or len(cases) != 18 or len({data for _, data in cases}) != 18:
+        raise RuntimeError("Unexpected Preview 2 command coverage")
+    reference = command_results(rust, cases)
+    actual = command_results(candidate, cases)
+    for (name, _), expected, got in zip(cases, reference, actual, strict=True):
+        if expected != got:
+            raise RuntimeError(f"{name} C result differs from Rust: {got!r} vs {expected!r}")
+    errors = sum(row[0] is not None for row in reference)
+    print(f"Matched {len(cases)} Preview 2 C command results including {errors} errors")
+    frames = list(frame_cases())
+    for library in (rust, candidate):
+        for (name, _), result in zip(frames, command_results(library, frames), strict=True):
+            if result != (None, 0, b"hello-cwasm-p2\n", b""):
+                raise RuntimeError(f"{name} C frame result from {library}: {result!r}")
+    print("Matched four Preview 2 C commands with unequal instance sizes")
+
+
 def compare(tmp, checkout, candidate, core):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
@@ -234,6 +308,7 @@ def compare(tmp, checkout, candidate, core):
         raise RuntimeError("Rust C99 reference failed")
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
+    compare_commands(rust, candidate)
 
 
 if __name__ == "__main__":

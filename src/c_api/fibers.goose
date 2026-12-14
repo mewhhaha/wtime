@@ -61,8 +61,9 @@ fn empty_fibers<Drive>() -> i64 {
     var handles: wwasi::FiberHandle[>..] = [];
     var free_head: u64 = 0;
     var bound: u8[>..] = [];
+    var frame_offsets: i64[>..] = [];
     var pool = wwasi::FiberPool {};
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool };
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets };
     return Drive(fs);
 }
 
@@ -123,8 +124,9 @@ fn read_fibers<Drive>(image: u64) -> i64 {
     if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return 1; }
     var bound: u8[>..] = [];
     bound.append(data[bound_at..]);
+    var frame_offsets: i64[>..] = [];
     var pool = wwasi::FiberPool {};
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool };
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets };
     return Drive(fs);
 }
 

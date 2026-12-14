@@ -1283,17 +1283,17 @@ fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
     }
 }
 
-fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64, runner: bool = false) {
+fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64, private_host: bool) {
     var init_pages: u64 = 0;
     let shift: u8 = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
     var max_pages: u64 = (67108864 as u64)>>shift;
     if m.memories.len > 0 {
         init_pages = m.memories[0].limits.min;
-        // goosew partitions memory64 into fixed regions. Only the private
-        // runner linker needs the wider address range for large Store images.
+        // goosew partitions memory64 into fixed regions. Private hosts
+        // need larger regions for Store images and native component frames.
         if m.memories[0].limits.has_max {
             max_pages = m.memories[0].limits.max;
-            let cap = (if runner { 549755813888 as u64 } else { 17179869184 as u64 })>>shift;
+            let cap = (if private_host { 549755813888 as u64 } else { 17179869184 as u64 })>>shift;
             if max_pages > cap { max_pages = cap; }
         }
         if init_pages > ((0xffffffffffffffff as u64)-131072)>>shift {
@@ -1311,7 +1311,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
     x64_mov_ri32(a, RDX, if guards { 0 } else { 3 });
-    x64_mov_ri32(a, R10, if runner { 0x4022 } else { 0x22 }); // MAP_NORESERVE for sparse host regions
+    x64_mov_ri32(a, R10, if private_host { 0x4022 } else { 0x22 }); // MAP_NORESERVE for sparse host regions
     x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
     x64_xor_rr(a, false, R9, R9);
     x64_syscall(a);
@@ -1547,7 +1547,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_push(a, R8); x64_push(a, R9);
         let te = x64_init_tables(a, m, traps.table_bounds);
         if !wtype::err_is_ok(te) { return te; }
-        x64_init_memory(a, m, guards, trap_lbl);
+        x64_init_memory(a, m, guards, trap_lbl, embedding);
         x64_mov_mr(a, true, R15, 32, R12);
         x64_mov_mr(a, true, R15, 40, R13);
 

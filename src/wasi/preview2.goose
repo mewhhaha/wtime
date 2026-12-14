@@ -289,6 +289,22 @@ fn stream_failed(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp:
     return wcomp::ComponentError {};
 }
 
+// The reference host allocates one scratch memory lazily for the
+// Preview 1 bridge. Direct Goose calls use host buffers, but must still
+// respect that slot before observing any I/O effects.
+fn uses_bridge(id: u32) -> bool {
+    if id == P2_ENV || id == P2_ARGS || id == P2_EXIT || id == P2_EXIT_CODE { return true; }
+    if id == P2_NOW || id == P2_TIMER || id == P2_WALL || id == P2_WALL_RES || id == P2_MONO_RES { return true; }
+    if id >= P2_RANDOM_BYTES && id <= P2_INSECURE_SEED { return true; }
+    if id == FS_DIRS { return true; }
+    return id >= FS_FLAGS && id <= FS_SAME && id != FS_LIST && id != FS_NEXT;
+}
+
+fn bridge_limit(ctx: const Preview2&) -> wcomp::ComponentError {
+    return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
+        str("maximum concurrent memories limit of ",ctx.pool_limit," reached"));
+}
+
 fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: const wcomp::ComponentVal[:],
     result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key, found = wcomp::get_payload(inst.resources, ctx.output, args[0].bits as u32, ctx.output);
@@ -303,6 +319,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     if entry {
         if id == P2_OUT_SUBSCRIBE && (entry.file.fd >= 0 || entry.http != 0) { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
+        if ctx.bridge_full && entry.http == 0 { return bridge_limit(ctx); }
         if entry.http != 0 {
             let msg = ctx.messages.get(entry.http);
             if msg {
@@ -418,6 +435,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         return p2_stdio_pollable(ctx, inst, result, 0);
     }
+    if ctx.bridge_full && !target && !ctx.http_inputs.contains(key) { return bridge_limit(ctx); }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
     let blocking = id == P2_BLOCK_READ || id == P2_BLOCK_SKIP;
     let ty = if skip { ctx.check_result } else { ctx.read_result };
@@ -693,6 +711,7 @@ fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInsta
         return wcomp::ComponentError {};
     }
     let id = event.id;
+    if ctx.bridge_full && uses_bridge(id) { return bridge_limit(ctx); }
     if id == P2_ERROR_DEBUG { return error_debug(ctx,inst,args[0],result); }
     if id == P2_SPLICE || id == P2_BLOCK_SPLICE { return p2_splice(ctx,s,inst,id == P2_BLOCK_SPLICE,args,result); }
     if id >= HTTP_ERR && id <= HTTP_HANDLE { return http_call(ctx, inst, id, args, result); }
