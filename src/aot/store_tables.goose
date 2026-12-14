@@ -30,7 +30,7 @@ fn store_global_get(a: X64Asm&, m: const wdec::Module&, index: u32) {
 
 // Evaluate each initializer exactly once. Nested constructors use the
 // same stack representation and allocation rules as function bodies.
-fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
+fn store_const_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
     plan: const StorePlan&, failed: i64, null_trap: i64, spectre: bool) -> bool {
     if expr.len < 2 || expr.len > 4096 { return false; }
     for j in expr.start..expr.start+expr.len-1 {
@@ -50,7 +50,16 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         } else if op == 0x23 { store_global_get(a,m,ins.a); }
         else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
         else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
-        else if op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21 {
+        else if (op >= 0x6a && op <= 0x6c) || (op >= 0x7c && op <= 0x7e) {
+            // Extended constant expressions may read imported globals.
+            // Keep the Wasm operand order and wrap at the declared width.
+            let wide = op >= 0x7c;
+            x64_pop(a,RCX);
+            x64_pop(a,RAX);
+            if op == 0x6a || op == 0x7c { x64_add_rr(a,wide,RAX,RCX); }
+            else if op == 0x6b || op == 0x7d { x64_sub_rr(a,wide,RAX,RCX); }
+            else { x64_imul_rr(a,wide,RAX,RCX); }
+        } else if op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21 {
             store_struct_new(a,m,ins,plan.fields,plan.slots[ins.a],plan.canon_count,failed,null_trap,spectre);
         } else if op >= 0xfb06 && op <= 0xfb08 {
             store_array_new(a,m,ins,plan.slots[ins.a],plan.canon_count,failed,spectre);
@@ -70,7 +79,7 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
     plan: const StorePlan&, failed: i64, null_trap: i64) -> bool {
     for table,i in m.tables {
         if !table.has_init { continue; }
-        if !store_ref_expr(a,m,table.init,plan,failed,null_trap,spectre) { return false; }
+        if !store_const_expr(a,m,table.init,plan,failed,null_trap,spectre) { return false; }
         store_table_desc(a,m.imported_tables+(i as u32),RDX);
         x64_mov_rm(a,true,RDI,RDX,0);
         x64_mov_rm(a,false,RCX,RDX,8);
@@ -81,7 +90,7 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
             let at = plan.elem_offsets[i];
             if at >= 0 {
                 for j in el.items_len {
-                    if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
+                    if !store_const_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
                     x64_mov_rm(a,true,RDI,R15,184);
                     x64_mov_mr(a,true,RDI,(at+8*j) as i32,RAX);
                 }
@@ -90,23 +99,25 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         }
         store_segment_drop(a,m,i as u32);
         if el.mode == wdec::SegmentModeKind.Declarative { continue; }
-        if el.offset_expr.len != 2 { return false; }
-        let ins = m.insns[el.offset_expr.start];
-        if ins.opcode != 0x41 && ins.opcode != 0x42 { return false; }
-        let offset = if ins.opcode == 0x41 { ins.a as u64 } else { ins.u64_val };
-        if offset > 0xffffffff { x64_jmp(a,trap); continue; }
+        if !store_const_expr(a,m,el.offset_expr,plan,failed,null_trap,spectre) { return false; }
+        let table,_ = wdec::mod_table_type(m,el.table_idx);
+        if table.index_type == wtype::IndexType.I32 { x64_mov_rr(a,false,RAX,RAX); }
         store_table_desc(a,el.table_idx,RDX);
         x64_mov_rm(a,false,RCX,RDX,8);
-        x64_mov_ri64(a,RAX,offset+(el.items_len as u64));
+        // Check the start even for an empty segment. Subtract it before
+        // checking the length so a large table64 offset cannot wrap.
         x64_cmp_rr(a,true,RAX,RCX);
         x64_jcc(a,CC_A,trap);
+        x64_sub_rr(a,true,RCX,RAX);
+        x64_cmp_ri(a,true,RCX,el.items_len as i32);
+        x64_jcc(a,CC_B,trap);
         if spectre { store_fence(a); }
         x64_mov_rm(a,true,RDI,RDX,0);
-        x64_mov_ri64(a,RAX,8*offset);
+        x64_shift_imm(a,true,4,RAX,3);
         x64_add_rr(a,true,RDI,RAX);
         for j in el.items_len {
             x64_push(a,RDI);
-            if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
+            if !store_const_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
             x64_pop(a,RDI);
             a.code.append("\x48\xab");
         }

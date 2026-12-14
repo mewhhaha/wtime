@@ -196,6 +196,15 @@ def compare_cli(tmp, rust, runner, conf, *, goose=False):
         compare(trusted, image)
     compile_image(encode(conf, tmp, "(table 1 funcref) (elem (i32.const 2) func)", ""))
     compare(trusted, image, expected=(1, b"", b"wtime-run: failed to instantiate core module: out of bounds table access\n"))
+    # The effective offset is u64::MAX. Adding the size of the segment
+    # must trap, including when a wrapping sum would fit.
+    for kind, prefix in (
+        ("table", "(func $f) (table i64 1 funcref) (elem (i64.sub (i64.const 0) (i64.const 1)) $f)"),
+        ("memory", '(memory i64 1 1) (data (i64.sub (i64.const 0) (i64.const 1)) "Z")'),
+    ):
+        compile_image(encode(conf, tmp, prefix, ""))
+        error = f"wtime-run: failed to instantiate core module: out of bounds {kind} access\n"
+        compare(trusted, image, expected=(1, b"", error.encode()))
     cases = [
         ('(memory (export "memory") 1 4)',
          'i32.const 2 memory.grow i32.const 1 i32.ne if unreachable end '
@@ -526,6 +535,31 @@ def check_generator(tmp, rust, runner, conf):
             "(table 1 funcref) (elem (i32.const 0) $pick)",
             "i32.const 1 i32.const 2 i32.const 3 i32.const 4 i32.const 5 i32.const 6 i32.const 7 i32.const 8 "
             "i32.const 0 call_indirect (type $ty) i32.const 10 i32.ne if unreachable end"),
+        "extended i32 global": (
+            "(global i32 (i32.add (i32.sub (i32.mul (i32.const 20) (i32.const 2)) "
+            "(i32.const 2)) (i32.const 4)))",
+            "global.get 0 i32.const 42 i32.ne if unreachable end"),
+        "extended i64 global": (
+            "(global i64 (i64.const -1)) (global i64 (i64.add (global.get 0) (i64.const 43)))",
+            "global.get 1 i64.const 42 i64.ne if unreachable end"),
+        "extended data offset": (
+            '(memory 1) (data (i32.add (i32.const -1) (i32.const 3)) "Z")',
+            "i32.const 2 i32.load8_u i32.const 90 i32.ne if unreachable end"),
+        "extended memory64 offset": (
+            '(memory i64 1 1) (data (i64.mul (i64.const 2) (i64.const 3)) "Z")',
+            "i64.const 6 i32.load8_u i32.const 90 i32.ne if unreachable end"),
+        "extended element offset": (
+            "(type $ty (func (result i32))) (func $f (type $ty) i32.const 17) "
+            "(table 4 funcref) (elem (i32.sub (i32.const 5) (i32.const 2)) $f)",
+            "i32.const 3 call_indirect (type $ty) i32.const 17 i32.ne if unreachable end"),
+        "extended table64 offset": (
+            "(type $ty (func (result i32))) (func $f (type $ty) i32.const 17) "
+            "(table i64 4 funcref) (elem (i64.add (i64.const 1) (i64.const 2)) $f)",
+            "i64.const 3 call_indirect (type $ty) i32.const 17 i32.ne if unreachable end"),
+        "arithmetic inside a struct initializer": (
+            "(type $t (struct (field i32))) (global (ref $t) "
+            "(struct.new $t (i32.mul (i32.const 6) (i32.const 7))))",
+            "global.get 0 struct.get $t 0 i32.const 42 i32.ne if unreachable end"),
         "overlapping memory": (
             '(memory 1) (data (i32.const 0) "ABCDE")',
             "i32.const 1 i32.const 0 i32.const 4 memory.copy "
@@ -566,7 +600,7 @@ def check_generator(tmp, rust, runner, conf):
 # Smallest successful native budget on Rust 2fe6f48. Test success and
 # exhaustion separately so a guest failing to run cannot look like a win.
 LINKED_FUEL = {
-    "float": 19, "shared": 23, "wide": 22, "vector": 22, "memories": 9, "gc": 27, "gc-call": 19,
+    "arith": 9, "float": 19, "shared": 23, "wide": 22, "vector": 22, "memories": 9, "gc": 27, "gc-call": 19,
     "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9, "gc-vector": 13, "gc-moving": 2426,
 }
 

@@ -4,6 +4,7 @@ import os;
 import dictionary;
 import types.error;
 import runtime.store;
+import decode.module;
 import types.types;
 import runtime.numeric;
 
@@ -59,6 +60,60 @@ fn inline_leaf(eng: const Engine&, mid: i64, f: u32) -> i64 {
     return bi;
 }
 
+// A small, validated i32 initializer can be folded at compilation even
+// when it uses extended-const arithmetic. Never assume an import's value.
+fn literal_i32(eng: const Engine&, expr: wdec::ExprSpan) -> u32, bool {
+    if expr.len < 2 || expr.len > 32 { return 0,false; }
+    var stack: u32[32] = [0;32];
+    var sp: i64 = 0;
+    for ip in expr.start..expr.start+expr.len-1 {
+        let ins = eng.pool.insns[ip];
+        if ins.opcode == 0x41 { stack[sp] = ins.a; sp += 1; }
+        else if ins.opcode >= 0x6a && ins.opcode <= 0x6c && sp >= 2 {
+            sp -= 1;
+            let x = stack[sp-1];
+            let y = stack[sp];
+            stack[sp-1] = if ins.opcode == 0x6a { x+y } else if ins.opcode == 0x6b { x-y } else { x*y };
+        } else { return 0,false; }
+    }
+    return stack[0],sp == 1;
+}
+
+// A literal slot in a private, untouched table can resolve to a direct
+// leaf at compile time. The callee still pays its own entry debit. Do
+// not remove the lookup charge for unresolved, mutable or escaping slots.
+fn static_leaf_slot(eng: const Engine&, mid: i64, ip: i64, slot: u32) -> i64 {
+    let me = eng.modules[mid];
+    let call = eng.pool.insns[ip];
+    let table = call.b;
+    if table < me.imported_tables || me.insns_len+me.exports_len+me.elements_len > 4096 { return -1; }
+    let decl = eng.pool.tables[me.tables_start+(table-me.imported_tables)];
+    if decl.has_init || decl.ty.index_type != wtype::IndexType.I32 || slot >= decl.ty.limits.min { return -1; }
+    let ty = eng.pool.subtypes[me.subtypes_start+call.a];
+    if ty.len1 != 0 || ty.len2 != 1 { return -1; }
+    for i in me.exports_start..me.exports_start+me.exports_len {
+        let ex = eng.pool.exports[i];
+        if ex.kind == wtype::ExternalKind.Table && ex.index == table { return -1; }
+    }
+    for i in me.insns_start..me.insns_start+me.insns_len {
+        let op = eng.pool.insns[i].opcode;
+        if op == 0x26 || (op >= 0xfc0c && op <= 0xfc11) { return -1; }
+    }
+    var target: i64 = -1;
+    for i in me.elements_start..me.elements_start+me.elements_len {
+        let el = eng.pool.elements[i];
+        if el.mode != wdec::SegmentModeKind.Active || el.table_idx != table { continue; }
+        let base, known = literal_i32(eng,el.offset_expr);
+        if !known { return -1; }
+        if slot < base || slot-base >= el.items_len { continue; }
+        let item = eng.pool.elem_exprs[el.items_start+(slot-base)];
+        if item.len != 2 || eng.pool.insns[item.start].opcode != 0xd2 { return -1; }
+        target = eng.pool.insns[item.start].a;
+    }
+    if target < 0 || target < me.imported_funcs || eng.pool.functions[me.functions_start+target-me.imported_funcs] != call.a { return -1; }
+    return inline_leaf(eng,mid,target as u32);
+}
+
 // Limit partial evaluation to small modules. A mutable global is
 // constant only when it is private and no function can write it.
 fn constant_i32(eng: const Engine&, mid: i64, ip: i64) -> u32, bool {
@@ -67,7 +122,8 @@ fn constant_i32(eng: const Engine&, mid: i64, ip: i64) -> u32, bool {
     let me = eng.modules[mid];
     if ins.opcode != 0x23 || ins.a < me.imported_globals || me.insns_len+me.exports_len > 4096 { return 0,false; }
     let init = eng.pool.globals[me.globals_start+(ins.a-me.imported_globals)].init;
-    if init.len != 2 || eng.pool.insns[init.start].opcode != 0x41 { return 0,false; }
+    let v,known = literal_i32(eng,init);
+    if !known { return 0,false; }
     for i in me.exports_start..me.exports_start+me.exports_len {
         let ex = eng.pool.exports[i];
         if ex.kind == wtype::ExternalKind.Global && ex.index == ins.a { return 0,false; }
@@ -75,7 +131,7 @@ fn constant_i32(eng: const Engine&, mid: i64, ip: i64) -> u32, bool {
     for i in me.insns_start..me.insns_start+me.insns_len {
         if eng.pool.insns[i].opcode == 0x24 && eng.pool.insns[i].a == ins.a { return 0,false; }
     }
-    return eng.pool.insns[init.start].a,true;
+    return v,true;
 }
 
 fn false_condition(eng: const Engine&, mid: i64, start: i64, ip: i64) -> bool {
@@ -342,9 +398,69 @@ fn loop_debit_ip(eng: const Engine&, start: i64) -> i64 {
     return branch+1;
 }
 
+// Estimate a pure, single-result i32 expression after folding private
+// globals, immediate operands and boolean identities. Unknown stack
+// effects use the general block estimator instead.
+fn expression_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64, bool {
+    if end-start > 32 { return 0,false; }
+    var values: u32[32] = [0;32];
+    var known: bool[32] = [false;32];
+    var sp: i64 = 0;
+    var units: u64 = 0;
+    var simplified = false;
+    var paid_literal = false;
+    for ip in start..end {
+        let op = eng.pool.insns[ip].opcode;
+        if op == 0x23 || op == 0x41 {
+            let v,k = constant_i32(eng,mid,ip);
+            if !k { units += 1; }
+            if k && op == 0x23 { simplified = true; }
+            values[sp] = v;
+            known[sp] = k;
+            sp += 1;
+        } else if op == 0x11 && sp > 0 && known[sp-1] {
+            let bi = static_leaf_slot(eng,mid,ip,values[sp-1]);
+            if bi < 0 { return 0,false; }
+            let body = eng.pool.bodies[bi];
+            let literal = body.insns_len == 2 && eng.pool.insns[body.insns_start].opcode == 0x41;
+            known[sp-1] = literal;
+            if literal {
+                values[sp-1] = eng.pool.insns[body.insns_start].a;
+                paid_literal = true;
+            }
+            simplified = true;
+        } else if sp >= 2 && ((op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x6c) || op == 0x72) {
+            sp -= 1;
+            let a = values[sp-1];
+            let b = values[sp];
+            if known[sp-1] && known[sp] {
+                if op <= 0x4f { values[sp-1] = compare_i32(op,a,b) as u32; }
+                else if op == 0x6a { values[sp-1] = a+b; }
+                else if op == 0x6b { values[sp-1] = a-b; }
+                else if op == 0x6c { values[sp-1] = a*b; }
+                else { values[sp-1] = a|b; }
+            } else {
+                if op != 0x72 || !((known[sp-1] && a == 0) || (known[sp] && b == 0)) { units += 1; }
+                known[sp-1] = false;
+            }
+        } else { return 0,false; }
+    }
+    if sp != 1 || !simplified { return 0,false; }
+    // The indirect call always enters the definition bridge. A literal
+    // leaf already pays one unit for its result there, even when the
+    // entire caller folds to that single value.
+    if known[0] && !paid_literal { units += 1; }
+    if units == 0 && !paid_literal { units = 1; }
+    return units,true;
+}
+
 fn block_fuel(eng: const Engine&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> u64 {
     var cost: u64 = 0;
     if entry {
+        if arity == 1 {
+            let units,ok = expression_cost(eng,mid,ip,end);
+            if ok { return units; }
+        }
         if arity != 0 || !dead_region(eng,mid,ip,end,true) { cost = block_cost(eng,mid,ip,end); }
         if cost == 0 { cost = 1; }
     } else {

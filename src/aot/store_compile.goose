@@ -45,14 +45,6 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if g.init.len != 2 || (op != 0xfd0c && op != 0x23) { return false; }
             continue;
         }
-        if g.ty.value.kind == wtype::ValKind.Ref || (g.init.len == 2 && m.insns[g.init.start].opcode == 0x23) { continue; }
-        if g.init.len != 2 || (m.insns[g.init.start].opcode < 0x41 || m.insns[g.init.start].opcode > 0x44) { return false; }
-    }
-    for d in m.data {
-        if d.mode == wdec::SegmentModeKind.Passive { continue; }
-        if d.offset_expr.len != 2 { return false; }
-        let op = m.insns[d.offset_expr.start].opcode;
-        if op != 0x41 && op != 0x42 && op != 0x23 { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
@@ -89,8 +81,9 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
             x64_init_vector_global(a,m,i,plan.vectors);
             continue;
         }
-        if g.ty.value.kind == wtype::ValKind.Ref || m.insns[g.init.start].opcode == 0x23 {
-            if !store_ref_expr(a,m,g.init,plan,alloc_fail,null_trap,spectre) { return false; }
+        let op = m.insns[g.init.start].opcode;
+        if g.init.len != 2 || op < 0x41 || op > 0x44 {
+            if !store_const_expr(a,m,g.init,plan,alloc_fail,null_trap,spectre) { return false; }
         } else { x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init)); }
         x64_mov_mr(a,true,R14,((m.imported_globals+i)*8) as i32,RAX);
     }
@@ -103,8 +96,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         let b = wdec::mod_slice(m,d.bytes);
         let n = b.len as u64;
         let ins = m.insns[d.offset_expr.start];
-        if ins.opcode == 0x23 {
-            store_global_get(a,m,ins.a);
+        if d.offset_expr.len != 2 || (ins.opcode != 0x41 && ins.opcode != 0x42) {
+            if !store_const_expr(a,m,d.offset_expr,plan,alloc_fail,null_trap,spectre) { return false; }
             let mt,_ = wdec::mod_memory_type(m,d.mem_idx);
             x64_mov_rr(a,mt.index_type == wtype::IndexType.I64,RDI,RAX);
             x64_mov_ri64(a,RAX,n);
