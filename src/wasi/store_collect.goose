@@ -23,6 +23,7 @@ struct RootRange {
     at: i64,
     count: i64,
     table: bool,
+    dropped: i64,
 }
 
 struct TraceImage {
@@ -87,16 +88,20 @@ fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::Sto
     for g,i in m.globals {
         if g.ty.value.kind == wtype::ValKind.Ref {
             let off = meta.global_offsets[m.imported_globals+i] as i64;
-            if off != 0xffffffff { t.roots.push(RootRange { begin+CTX+off,1,false }); }
+            if off != 0xffffffff { t.roots.push(RootRange { begin+CTX+off,1,false,-1 }); }
         }
     }
     var at = begin+tables+8*(m.imported_tables+m.tables.len);
     for cap in meta.table_caps {
-        t.roots.push(RootRange { at+24,cap as i64,true });
+        t.roots.push(RootRange { at+24,cap as i64,true,-1 });
         at += 24+8*(cap as i64);
     }
-    // Passive managed segments contain only reference words and padding.
-    if meta.elem_bytes > 0 { t.roots.push(RootRange { begin+elements,(meta.elem_bytes/8) as i64,false }); }
+    // elem.drop makes a segment inaccessible without clearing its words.
+    // The drop byte belongs to the defining instance's context.
+    for r in meta.passive {
+        let flag = if meta.dropped < 0 { -1 } else { begin+CTX+meta.dropped+(r.segment as i64) };
+        t.roots.push(RootRange { begin+elements+(r.start as i64),r.count as i64,false,flag });
+    }
 }
 
 fn trace_index(data: const u8[:], at: i64, n: i64, stride: i64, key: u32) -> i64 {
@@ -478,6 +483,7 @@ fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&,
         }
     }
     for r in t.roots {
+        if r.dropped >= 0 && frames[r.dropped] != 0 { continue; }
         let n = if r.table { binary::u32le(frames,r.at-16) as i64 } else { r.count };
         if n > r.count || !binary::range_ok(frames,r.at,8*n) { return false; }
         for i in n {

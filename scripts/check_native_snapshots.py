@@ -108,12 +108,13 @@ def c_snapshots(libraries, image, case, decoy=None):
             assert raw[25:33] == bytes(8)
             return raw[:17] + raw[25:-32]
 
-        def call(lib, store, instance, name, want=None, arg=None):
+        def call(lib, store, instance, name, want=None, arg=None, results=None):
             value, out = Val(0, arg or 0), Val()
             status = lib.wtime_instance_call(store, instance, name, c.byref(value), int(arg is not None),
-                                             c.byref(out), int(want is not None))
+                                             c.byref(out), int(want is not None) if results is None else results)
             if isinstance(want, str):
-                assert message(lib, status) == want
+                problem = message(lib, status)
+                assert problem == want, (name, problem, want)
                 return
             assert not status, message(lib, status)
             if want is not None:
@@ -125,6 +126,38 @@ def c_snapshots(libraries, image, case, decoy=None):
             assert snap, message(lib, err)
             cleanup.callback(lib.wtime_snapshot_delete, snap)
             return message(lib, lib.wtime_store_restore_snapshot(store, snap))
+
+        if case == "segment":
+            local = []
+            for lib, store, _ in clients:
+                snap = lib.wtime_store_capture_snapshot(store, c.byref(err))
+                assert snap, message(lib, err)
+                cleanup.callback(lib.wtime_snapshot_delete, snap)
+                local.append(snap)
+            active = [capture(*client[:2]) for client in clients]
+            dropped = []
+            for client, wire, direct in zip(clients, reversed(active), local):
+                lib, store, _ = client
+                call(*client, b"reset")
+                call(*client, b"add", 7, 2)
+                reason = restore(client, wire)
+                assert reason == "StoreSnapshot cannot verify serialized passive GC element types", reason
+                call(*client, b"add", 11, 4)
+                dropped.append(capture(lib, store))
+                status = lib.wtime_store_restore_snapshot(store, direct)
+                assert not status, message(lib, status)
+                call(*client, b"reset")
+                call(*client, b"add", 6, 1)
+            for client, wire in zip(clients, reversed(dropped)):
+                problem = restore(client, wire)
+                assert problem is None, problem
+                call(*client, b"add", 12, 1)
+                call(*client, b"reset", "out of bounds table access", results=0)
+                assert struct.unpack_from("<I", wire, 25)[0] == 24
+                call(*client, b"clear")
+                assert struct.unpack_from("<I", capture(*client[:2]), 25)[0] == 0
+            print("Both hosts restored live passive segments locally and exchanged dropped segments")
+            return
 
         if case in ("mixed", "private"):
             empty = [capture(*client[:2]) for client in clients]

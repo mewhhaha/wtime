@@ -15,6 +15,12 @@ struct TrampSig {
     results: wtype::Span = wtype::Span {},
 }
 
+struct PassiveRange {
+    segment: u32,
+    start: u32,
+    count: u32,
+}
+
 root struct StoreMeta {
     ctx_bytes: u64 = 0,
     gc: bool = false,
@@ -22,6 +28,8 @@ root struct StoreMeta {
     threads: bool = false,
     continuations: bool = false,
     elem_bytes: u64 = 0,
+    passive: PassiveRange[>..] = [],
+    dropped: i64 = -1,
     table_caps: u32[>..] = [],
     canon_count: u32 = 0,
     canon: u32[>..] = [],
@@ -300,9 +308,22 @@ fn meta_exports(d: MetaReader&, m: wdec::Module&, meta: StoreMeta&) -> bool {
             m.exports.push(wdec::ExportRec { name,kinds[k],idx });
         }
     }
-    let passive = meta_count(d,12);
-    d.r.pos += passive*12;
-    if meta_byte(d) != 0 { let _ = meta_u32(d); }
+    var end: u64 = 0;
+    for i in meta_count(d,12) {
+        let segment = meta_u32(d);
+        let start = meta_u32(d);
+        let count = meta_u32(d);
+        if (start&7) != 0 || start < end { return false; }
+        end = (start as u64)+8*(count as u64);
+        if end > meta.elem_bytes { return false; }
+        meta.passive.push(PassiveRange { segment,start,count });
+    }
+    if meta_byte(d) != 0 {
+        meta.dropped = meta_u32(d) as i64;
+        for r in meta.passive {
+            if meta.dropped < 256 || ((meta.dropped as u64)+(r.segment as u64)) >= meta.ctx_bytes { return false; }
+        }
+    }
     for side in 2 {
         for i in meta_count(d,8) {
             let params = meta_span(d,false);

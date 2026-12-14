@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=80, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 32 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=81, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 33 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -273,6 +273,13 @@ def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
     fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested", "tables")}
     fixtures["host-start"] = ROOT / "tests/fixtures/c-api/continuation-callback.wat"
+    # Run the existing component's heap provider directly and preserve the
+    # passive segment across capture before and after the exported reset.
+    provider = (ROOT / "tests/fixtures/precompiled/gc.wat").read_text()
+    heap = provider.split("(core module $heap", 1)[1].split("(core instance $lib", 1)[0]
+    fixtures["segment"] = tmp / "segment.wat"
+    fixtures["segment"].write_text("(module" + heap.rstrip()[:-1] + """
+      (func (export "clear") (table.set $items (i32.const 0) (ref.null any))))""")
     fixtures["mixed"] = ROOT / "tests/fixtures/c-api/snapshot-memories.wat"
     fixtures["private"] = tmp / "private.wat"
     fixtures["private"].write_text(fixtures["mixed"].read_text().replace("1 4 shared", "1 4"))
@@ -561,7 +568,7 @@ if __name__ == "__main__":
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
             for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph",
-                         "closure", "portable", "host-start", "mixed", "private"):
+                         "closure", "portable", "host-start", "mixed", "private", "segment"):
                 c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case, tmp / "decoy.wasm")
             if not other:
                 for key in ("callee", "caller"):

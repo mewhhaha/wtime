@@ -171,7 +171,7 @@ fn stage_heap(h: HeapImage&, fs: wwasi::FiberStore&, m: const wdec::Module&,
     let base = load(frame+8)-(wwasi::GC_HEAP_BYTES as u64);
     if capture {
         var mirror: u8[>..] = [];
-        mirror.resize(bounds.elements,0);
+        mirror.resize(bounds.elements+(meta.elem_bytes as i64),0);
         copy_in(frame,mirror);
         var e = wwasi::Evacuation {};
         e.base = base;
