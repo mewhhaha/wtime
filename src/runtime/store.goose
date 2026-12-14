@@ -19,34 +19,52 @@ fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:
     eng.pool.bytes[base + sp.start..base + sp.end]
 }
 
-fn build_body_control_map(eng: Engine&, ins_start: i64, ins_len: i64) {
-    var open_ip: i64[>..<] = [];
+// The pool and per-body metadata use the same indices in both compile paths.
+fn register_body(eng: Engine&, body: wdec::FunctionBodyRec) {
     var has_loop_or_call = false;
-    // Push synthetic root function block at ins_start - 1
-    open_ip.push(-1);
-    for off in 0..ins_len {
-        let ip = ins_start + off;
+    for ip in body.insns_start..body.insns_start+body.insns_len {
         let op = eng.pool.insns[ip].opcode;
-        if op == 0x03 || op == 0x10 { has_loop_or_call = true; }
+        if op == 0x03 || op == 0x10 { has_loop_or_call = true; break; }
+    }
+    eng.fast_fns.push(FastFunction { has_loop_or_call: has_loop_or_call, .. });
+}
+
+fn frame_body(eng: const Engine&, s: const Store&, frame: CallFrame) -> i64 {
+    return eng.modules[frame.mod_id].bodies_start + s.funcs[frame.func_addr].local_idx;
+}
+
+// Only the first structured control lookup pays for this body's map. Keep
+// arena offsets so compiling more modules cannot invalidate a saved label.
+fn ensure_controls(eng: Engine&, bi: i64) {
+    if eng.fast_fns[bi].control_start >= 0 { return; }
+    let body = eng.pool.bodies[bi];
+    let base = eng.controls.len;
+    eng.controls.resize(base+body.insns_len,ControlEntry {});
+    var open: i64[>..<] = [];
+    for off in 0..body.insns_len {
+        let op = eng.pool.insns[body.insns_start+off].opcode;
         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
-            open_ip.push(ip);
+            open.push(off);
         } else if op == 0x05 {
-            let top = open_ip[open_ip.len - 1];
-            if top >= 0 {
-                eng.ctrl_else[top] = ip;
-            }
-        } else if op == 0x0B {
-            let top = open_ip.pop();
-            if top >= 0 {
-                eng.ctrl_end[top] = ip;
-                if eng.ctrl_else[top] >= 0 {
-                    eng.ctrl_end[eng.ctrl_else[top]] = ip;
-                }
-            }
+            eng.controls[base+open[open.len-1]].other = off as u32;
+        } else if op == 0x0B && open.len > 0 {
+            let top = base+open.pop();
+            eng.controls[top].end = off as u32;
         }
     }
-    // Both compilation paths visit bodies in pool order, independent of exports.
-    eng.fast_fns.push(FastFunction { has_loop_or_call: has_loop_or_call, .. });
+    eng.fast_fns[bi].control_start = base;
+}
+
+fn control_end(eng: const Engine&, bi: i64, ip: i64) -> i64 {
+    let first = eng.pool.bodies[bi].insns_start;
+    let off = eng.controls[eng.fast_fns[bi].control_start+(ip-first)].end;
+    return first+off;
+}
+
+fn control_else(eng: const Engine&, bi: i64, ip: i64) -> i64 {
+    let first = eng.pool.bodies[bi].insns_start;
+    let off = eng.controls[eng.fast_fns[bi].control_start+(ip-first)].other;
+    return if off == 0xffffffff { -1 } else { first+off };
 }
 
 fn module_entry(m: const wdec::Module&) -> ModuleEntry {
@@ -86,15 +104,12 @@ fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, 
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
     if !wtype::err_is_ok(ed) { return -1, ed; }
     let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
-        else { wval::validate_decoded_input(eng.pool, eng.config.features, eng.config.limits) };
+        else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
     if !wtype::err_is_ok(ev) { return -1, ev; }
     let ec = intern_module_types(eng, eng.pool);
     if !wtype::err_is_ok(ec) { return -1, ec; }
-    eng.ctrl_else.resize(eng.pool.insns.len, -1);
-    eng.ctrl_end.resize(eng.pool.insns.len, -1);
     for bi in eng.pool.bodies.len {
-        let body = eng.pool.bodies[bi];
-        build_body_control_map(eng, body.insns_start, body.insns_len);
+        register_body(eng,eng.pool.bodies[bi]);
     }
     eng.modules.push(module_entry(eng.pool));
     return 0, wtype::err_ok();
@@ -119,7 +134,7 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     var m = wdec::Module {};
     let e_dec = wdec::decode_module(raw, eng.config.features, eng.config.limits, m);
     if !wtype::err_is_ok(e_dec) { return -1, e_dec; }
-    let e_val = wval::validate_decoded_input(m, eng.config.features, eng.config.limits);
+    let e_val = wval::validate_for_runtime(m, eng.config.features, eng.config.limits);
     if !wtype::err_is_ok(e_val) { return -1, e_val; }
 
     let ec = intern_module_types(eng, m);
@@ -210,8 +225,6 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         else if r.imm_kind == wdec::IMM_TRY_TABLE { r.pool_start += cat_base; }
         else if r.imm_kind == wdec::IMM_RESUME { r.pool_start += res_base; }
         eng.pool.insns.push(r);
-        eng.ctrl_else.push(-1);
-        eng.ctrl_end.push(-1);
     }
     for u in m.u32_pool { eng.pool.u32_pool.push(u); }
     for c in m.catches { eng.pool.catches.push(c); }
@@ -219,8 +232,7 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     for lt in m.local_types { eng.pool.local_types.push(lt); }
 
     for bi in bo_base..eng.pool.bodies.len {
-        let body = eng.pool.bodies[bi];
-        build_body_control_map(eng, body.insns_start, body.insns_len);
+        register_body(eng,eng.pool.bodies[bi]);
     }
 
     var entry = module_entry(m);

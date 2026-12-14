@@ -733,7 +733,7 @@ fn shared_payload() {
     let b,eb = wrt::module_lowered_control_bytes(eng,copy);
     expect(ea);
     expect(eb);
-    require(a == b && a > 0 && pool.bodies.len == 1000 && eng.modules.len == 2,"shared payload");
+    require(a == 0 && b == 0 && pool.bodies.len == 1000 && eng.modules.len == 2,"shared payload");
     let inst,ei = wrt::instantiate_module(eng,s,copy);
     expect(ei);
     let last,el = wrt::store_instance_function(s,inst,999);

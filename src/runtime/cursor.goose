@@ -148,7 +148,7 @@ fn observe_state(eng: const Engine&, s: Store&, state: const MaterializedState&,
             let ins = eng.pool.insns[l.open_ip];
             let params,results = block_param_result_counts(eng,f.mod_id,ins);
             s.snapshot_labels.push(DiagnosticLabel {
-                start: l.open_ip+1-f.entry_ip,end: eng.ctrl_end[l.open_ip]-f.entry_ip,
+                start: l.open_ip+1-f.entry_ip,end: control_end(eng,frame_body(eng,s,f),l.open_ip)-f.entry_ip,
                 height: l.stack_height-start_stack,params: params,results: results,
                 is_loop: l.opcode == 0x03,catches: if l.opcode == 0x1f { wdec::pool_len(ins) } else { 0 },
             });

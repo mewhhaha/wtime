@@ -204,7 +204,7 @@ Run `python3 -B scripts/check_runtime_limits.py /path/to/rust-checkout`. The [ad
 
 Use `engine_compile_module` to obtain a `ModuleHandle`. Copies refer to the same validated definitions and control destinations. Keep the Engine and its backing pool alive while using them. A module at slot zero in one Engine previously resolved to the unrelated module at slot zero in another. Instantiation now reports a Link error and host function, tag and GC layout creation report a Host error. Each worker has its own module pool identity even when it shares memory. Numeric module indices used inside script and component plans remain local to the Engine.
 
-Import [`runtime.inspect`](../src/runtime/inspect.goose) to inspect a compiled module. `module_exports` and `module_function_imports` visit declarations in source order without running start. The latter visits ordinary and exact function imports, passing the module name, field name, type index, parameters and results. Names and signatures are borrowed during each visit. `module_branch_hints` replaces the contents of a caller-owned `wdec::BranchHints`. Pooled modules with branch hint metadata retain their source offsets for inspection. `module_source_bytes` reports the binary length and `module_lowered_control_bytes` reports the size of the two Goose control maps.
+Import [`runtime.inspect`](../src/runtime/inspect.goose) to inspect a compiled module. `module_exports` and `module_function_imports` visit declarations in source order without running start. The latter visits ordinary and exact function imports, passing the module name, field name, type index, parameters and results. Names and signatures are borrowed during each visit. `module_branch_hints` replaces the contents of a caller-owned `wdec::BranchHints`. Pooled modules with branch hint metadata retain their source offsets for inspection. `module_source_bytes` reports the binary length. [Control map and validation storage](#control-map-and-validation-storage) describes the two retention queries.
 
 For linked code, `store_instance_function` looks up a function by index, including private functions. `store_instance_exports` visits named handles. `store_external_type` fills a caller-owned `ExternalType` with the selected descriptor, including the live minimum for memories and tables. Read only the fields for its current kind. Use `params` and `results` for functions and tags.
 
@@ -299,17 +299,26 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |
 | wtime-validate | 99 | 93 tests contribute calls to replay, including projection and function bounds checks. Two subtype tests and the deferred call test run separately. Three compile-fail checks cover the scoped validation API. The Linux x64 CLI uses [native validation workers](#parallel-validation-on-linux-x64). Persistent immutable certificates and parallel validation on other hosts remain open. |
 
+#### Control map and validation storage
+
+`module_lowered_control_bytes` counts eight bytes per instruction in bodies whose control destinations have been requested. Each entry holds two body-relative 32-bit offsets. Constant expressions, straight-line functions and bodies skipped by execution cost no map storage. The first lookup scans the body once. A start function can trigger it during instantiation. The register interpreter defers the lookup until execution reaches the first structured instruction, even when it has already compiled both arms of a conditional.
+
+`module_function_plan_bytes` counts the two 64-bit bounds retained on each defined function during validation. These are peak operand stack height and maximum nesting. The comparison covers Rust's default configuration. Optional executor plans and the register interpreter's private code cache are outside this comparison.
+
+Run `python3 -B scripts/check_control_maps.py /path/to/rust` after building the Rust debug conformance runner. This runs the original T044 test and compares 19 modules with fuel, then 18 without fuel. The infinite loop runs only with fuel. The original 21 comparisons all differed with eager maps. For example, the 36-byte T044 module used to report 64 bytes immediately. Both runtimes now report zero on compilation, 32 after the loop and the same 32 through a copy after a second invocation. Two additional skipped-call cases exposed premature map allocation in register lowering. All 37 comparisons now match, including the source length and retained validation bounds in bytes.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 135 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 136 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
 | [Core calls and ownership](#owning-invocation-results) | 14 |
 | [Typed functions](#typed-core-functions) | 7 |
 | [Core API](../scripts/check_core_api.py) | 2 |
+| [Control map and validation storage](#control-map-and-validation-storage) | 1 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -320,7 +329,7 @@ The following comparisons select 135 distinct library tests alongside Goose chec
 | [Failed instantiation](#failed-instantiation) | 10 |
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 
-The remaining 95 names include 89 in `execution` and six elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 94 names include 89 in `execution`, three counter tests and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

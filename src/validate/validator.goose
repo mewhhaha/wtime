@@ -2373,6 +2373,20 @@ fn validate_module_sections(
     return wtype::err_ok();
 }
 
+fn retain_bounds(m: wdec::Module&, bounds: const FunctionBounds[:]) {
+    for b,i in bounds {
+        m.bodies[i].stack_peak = b.stack_peak;
+        m.bodies[i].maximum_nesting = b.maximum_nesting;
+    }
+}
+
+fn validate_for_runtime(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+    var st = ValState { collect_bounds: true, .. };
+    let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE,true);
+    if wtype::err_is_ok(err) { retain_bounds(m,st.bounds); }
+    return err;
+}
+
 // drop and untyped select have no immediate carrying the operand's
 // width. Preserve that information for the native stack emitter.
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
@@ -2407,10 +2421,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
         m.root_maps.append(st.root_maps);
         m.root_words.append(st.root_words);
         for ip in st.vector_ops { m.insns[ip].aux = 1; }
-        for b,i in st.bounds {
-            m.bodies[i].stack_peak = b.stack_peak as u32;
-            m.bodies[i].maximum_nesting = b.maximum_nesting as u32;
-        }
+        retain_bounds(m,st.bounds);
     }
     return err;
 }

@@ -132,7 +132,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         }
         let base = loc[total_locs];
         if base > 32760 || body.maximum_nesting > (32768-base)/8 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 local limit"); }
-        let frame_bytes: u32 = (base+body.maximum_nesting*8+15)&~15;
+        let frame_bytes: u32 = (base+(body.maximum_nesting as u32)*8+15)&~15;
 
         a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
         let first = a.words.len*4;

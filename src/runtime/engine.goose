@@ -80,6 +80,13 @@ struct ModuleHandle {
     index: i64 = -1,
 }
 
+// Body-relative PCs. Wasm body lengths are bounded by their u32 byte size,
+// which also includes at least one byte for the locals vector.
+struct ControlEntry {
+    end: u32 = 0xffffffff,
+    other: u32 = 0xffffffff,
+}
+
 root struct Engine {
     // Workers can import memory under a shared engine ID, but each has
     // its own module pool. Keep its original identity for module handles.
@@ -88,8 +95,7 @@ root struct Engine {
     modules: ModuleEntry[>..] = [],
     pool: wdec::Module&,
     hint_offsets: u32[>..] = [],
-    ctrl_else: i64[>..] = [],
-    ctrl_end: i64[>..] = [],
+    controls: ControlEntry[>..] = [],
 
     // canonical_ids parallels pool.subtypes. The registry only retains
     // one key and one range of identities per distinct recursion group.
@@ -111,6 +117,7 @@ root struct Engine {
 }
 
 struct FastFunction {
+    control_start: i64 = -1,
     entry: i64 = -1, // -1 uncompiled, -2 ineligible
     nregs: i64 = 0,
     nparams: i64 = 0,

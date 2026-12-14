@@ -130,6 +130,21 @@ fn module_lowered_control_bytes(eng: const Engine&, m: ModuleHandle) -> i64,wtyp
     if !module_handle_valid(eng,m) {
         return 0,wtype::err_new(wtype::ErrorKind.Host,"module belongs to another engine");
     }
-    // ctrl_else and ctrl_end each store one i64 destination per instruction.
-    return eng.modules[m.index].insns_len * 16,wtype::err_ok();
+    let me = eng.modules[m.index];
+    var bytes: i64 = 0;
+    for bi in me.bodies_start..me.bodies_start+me.bodies_len {
+        if eng.fast_fns[bi].control_start >= 0 {
+            bytes += eng.pool.bodies[bi].insns_len * 8;
+        }
+    }
+    return bytes,wtype::err_ok();
+}
+
+fn module_function_plan_bytes(eng: const Engine&, m: ModuleHandle) -> i64,wtype::Error {
+    if !module_handle_valid(eng,m) {
+        return 0,wtype::err_new(wtype::ErrorKind.Host,"module belongs to another engine");
+    }
+    // The default runtime retains stack_peak and maximum_nesting (two i64s)
+    // on every validated body. Optional Rust executor plans are separate.
+    return eng.modules[m.index].bodies_len * 16,wtype::err_ok();
 }

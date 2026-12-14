@@ -159,7 +159,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     return true;
 }
 
-fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
+fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
               order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
@@ -192,13 +192,14 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
             let start = b.insns_start;
             let limit = start+b.insns_len-1;
             let arity = m.subtypes[m.functions[i]].len2;
-            costs[start] = wrt::block_fuel(eng,0,start,limit,true,arity);
+            costs[start] = wrt::block_fuel(eng,0,i,start,limit,true,arity);
             for j in start..limit {
                 if m.insns[j].opcode == 0x11 && a.fixed_calls.len != 0 {
                     a.fixed_calls[j] = wrt::fixed_call_target(eng,0,j);
                 }
                 if m.insns[j].opcode == 3 {
-                    costs[wrt::loop_debit_ip(eng,j+1)] = wrt::block_fuel(eng,0,j+1,limit,false,arity);
+                    wrt::ensure_controls(eng,i);
+                    costs[wrt::loop_debit_ip(eng,i,j+1)] = wrt::block_fuel(eng,0,i,j+1,limit,false,arity);
                 }
             }
         }
@@ -442,7 +443,7 @@ fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StorePro
 
 // Source commands validate a fresh module once. The Store compiler needs
 // the module's own type directory before any host signatures are interned.
-fn compile_validated_store(session: StoreSession&, eng: const wrt::Engine&, raw: const u8[:], profile: StoreProfile,
+fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> CompileOutcome {
     // ABI 5 has no exactness bit on function imports. Never weaken the

@@ -75,6 +75,7 @@ let FOP_SELECT: u8 = 56;         // a=dst, b=v1, c=cond, aux=v2_reg
 let FOP_CONV: u8 = 57;           // a=dst, b=src, aux=subkind
 let FOP_BIT_I32: u8 = 58;        // a=dst, b=lhs, c=rhs, aux: 0=clz, 1=ctz, 2=popcnt, 3=rotl, 4=rotr
 let FOP_BIT_I64: u8 = 59;        // a=dst, b=lhs, c=rhs, aux: 0=clz, 1=ctz, 2=popcnt, 3=rotl, 4=rotr
+let FOP_CONTROL: u8 = 60;       // aux=body index at its first structured control
 let FOP_ADD_I32_STORE_MEM0: u8 = 61; // a=addr, b=rhs, c=lhs (stores lhs+rhs to mem0[addr] when off=0)
 let FOP_LOAD_I32_ADD_MEM0: u8 = 62;  // a=acc_dst, b=addr, c=acc_src (acc_dst = acc_src + mem0[addr] when off=0)
 fn fpack(op: u8, a: i64, b: i64, c: i64, aux: i64) -> u64 {
@@ -307,6 +308,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
     var exits: i64[>..] = [];
     var ip = ins_start;
     var ok_all = true;
+    var needs_control = !region && eng.fast_fns[g_bi].control_start < 0;
 
     let labels_per_frame = control_label_limit(eng.config.limits) / eng.config.limits.max_call_depth;
     while ip < ins_end {
@@ -327,6 +329,12 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             ip += 1;
         } else if op == 0x02 || op == 0x03 || op == 0x04 {
             // block / loop / if
+            // Lowering visits both arms and their callees. Publish the map
+            // only when execution actually reaches this body's first label.
+            if needs_control {
+                eng.fast_code.push(fpack(FOP_CONTROL,0,0,0,g_bi));
+                needs_control = false;
+            }
             if ins.imm_kind == wdec::IMM_BLOCK_TYPE { ok_all = false; break; }
             let bt = ins.u64_val as! i64;
             var arity: i64 = 0;
@@ -368,18 +376,9 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 let rv = vstack.pop();
                 fast_emit_store_to(eng, blk.res_reg, rv);
             }
-            // Check if this if/else sits right at function return: emit RET1 directly
-            if cur_b == 1 && eng.ctrl_end[ip] + 1 == ins_end - 1 && eng.pool.insns[ins_end - 1].opcode == 0x0B && blk.arity == nresults {
-                if blk.arity == 1 {
-                    eng.fast_code.push(fpack(FOP_RET1, blk.res_reg, 0, 0, 0));
-                } else {
-                    eng.fast_code.push(fpack(FOP_RET0, 0, 0, 0, 0));
-                }
-            } else {
-                if patches.len <= cur_b { patches.resize(cur_b + 1, -1); }
-                patches[cur_b] = eng.fast_code.len;
-                eng.fast_code.push(fpack(FOP_BR, 0, 0, 0, 0));
-            }
+            if patches.len <= cur_b { patches.resize(cur_b + 1, -1); }
+            patches[cur_b] = eng.fast_code.len;
+            eng.fast_code.push(fpack(FOP_BR, 0, 0, 0, 0));
             if blk.else_fixup >= 0 {
                 fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
                 blocks[cur_b].else_fixup = -1;
@@ -413,7 +412,15 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
             }
             if blocks.len < patches.len && patches[blocks.len] >= 0 {
-                fpatch_aux(eng.fast_code, patches[blocks.len], eng.fast_code.len);
+                // Only the matching end tells us if the then arm can
+                // return directly, without consulting an unexecuted map.
+                let at = patches[blocks.len];
+                if blocks.len == 1 && ip+2 == ins_end && blk.arity == nresults {
+                    eng.fast_code[at] = if blk.arity == 1 { fpack(FOP_RET1,blk.res_reg,0,0,0) }
+                        else { fpack(FOP_RET0,0,0,0,0) };
+                } else {
+                    fpatch_aux(eng.fast_code,at,eng.fast_code.len);
+                }
                 patches[blocks.len] = -1;
             }
             vstack.resize(blk.stack_base, VSlot {});
@@ -1016,12 +1023,12 @@ fn fast_try_invoke<H>(
 // A function that crosses the host boundary cannot run as a whole in the
 // register interpreter. Lower a closed, call-free loop between host calls.
 // Its enclosing void block acts as the synthetic function's return label.
-fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i64 {
+fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i64) -> i64 {
     let outer = eng.pool.insns[start];
     let header = eng.pool.insns[start+1];
     if outer.imm_kind == wdec::IMM_BLOCK_TYPE || header.imm_kind == wdec::IMM_BLOCK_TYPE
         || outer.u64_val as! i64 != -64 || header.u64_val as! i64 != -64
-        || eng.ctrl_end[start+1] != end-1 { return -1; }
+        || control_end(eng,bi,start+1) != end-1 { return -1; }
     // Only the last instruction may unconditionally branch. That keeps
     // the stack concrete at every instruction and rules out outside exits.
     var back = false;
@@ -1051,8 +1058,7 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, start: i64, end: i64) -> i6
     return entry;
 }
 
-fn fast_try_loop<H>(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bool, wtype::Error {
-    let end = eng.ctrl_end[start];
+fn fast_try_loop<H>(eng: Engine&, s: Store&, frame: CallFrame, bi: i64, start: i64, end: i64) -> bool, wtype::Error {
     // fast_compile_loop only accepts one block around one loop.
     if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || eng.config.limits.max_call_depth <= 0 ||
         frame.locals_count > 256 || end-start > 256 || remaining_labels(s) < 2
@@ -1077,7 +1083,7 @@ fn fast_try_loop<H>(eng: Engine&, s: Store&, frame: CallFrame, start: i64) -> bo
     var entry: i64 = -1;
     if cached { entry = cached; }
     else {
-        entry = fast_compile_loop(eng,frame,start,end);
+        entry = fast_compile_loop(eng,frame,bi,start,end);
         let _ = eng.fast_loops.insert(start as u64,entry);
     }
     if entry < 0 { return false,wtype::err_ok(); }
@@ -1512,6 +1518,11 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 else if aux == 3 { r = rotl64(x, y); }
                 else { r = rotr64(x, y); }
                 s.fast_regs[fp + a] = r;
+            },
+            60 => {
+                ensure_controls(eng,aux);
+                // Metadata maintenance consumes no guest quantum.
+                remaining += 1;
             },
             _ => {
                 return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"));

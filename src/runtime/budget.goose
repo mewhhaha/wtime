@@ -390,7 +390,7 @@ fn deferred_constructor(eng: const Engine&, ip: i64, end: i64) -> bool {
 // loop entry. Estimate its size from decoded instructions, excluding
 // register aliases, folded immediates and branch terminators. This is
 // independent of the interpreter's per-instruction ResourceLimits.fuel.
-recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64 {
+recursive fn block_cost(eng: Engine&, mid: i64, body_id: i64, start: i64, end: i64) -> u64 {
     var cost: u64 = 0;
     var last_expr: i64 = -1;
     var known_global: i64 = -1;
@@ -458,8 +458,11 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
         } else if op == 0x21 || op == 0x22 {
             if eng.pool.insns[ip].a == receiver { receiver = -1; }
             last_expr = -1;
-        } else if op == 0x03 && straight_line(eng,ip+1,eng.ctrl_end[ip]) {
-            linear_end = eng.ctrl_end[ip];
+        } else if op == 0x03 {
+            ensure_controls(eng,body_id);
+            let stop = control_end(eng,body_id,ip);
+            if !straight_line(eng,ip+1,stop) { break; }
+            linear_end = stop;
         } else if ip == linear_end {
             linear_end = -1;
         } else if op == 0x10 || op == 0x12 {
@@ -486,7 +489,7 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
                     if ok { cost = cost-(n as u64)+units; folded = true; }
                 }
                 if !folded {
-                    cost += block_cost(eng,mid,b.insns_start,b.insns_start+b.insns_len-1);
+                    cost += block_cost(eng,mid,bi,b.insns_start,b.insns_start+b.insns_len-1);
                 }
             }
             if op == 0x12 { break; }
@@ -519,8 +522,8 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
 // A rotated while loop enters its metered block only after the exit
 // guard succeeds. Restrict this adjustment to a pure integer test and
 // one unconditional back edge, with no branches around the debit.
-fn loop_debit_ip(eng: const Engine&, start: i64) -> i64 {
-    let stop = eng.ctrl_end[start-1];
+fn loop_debit_ip(eng: const Engine&, bi: i64, start: i64) -> i64 {
+    let stop = control_end(eng,bi,start-1);
     if stop < start+4 || eng.pool.insns[start].opcode != 0x20 { return start; }
     let back = eng.pool.insns[stop-1];
     if back.opcode != 0x0c || back.a != 0 { return start; }
@@ -586,19 +589,19 @@ fn expression_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64, b
     return units,true;
 }
 
-fn block_fuel(eng: const Engine&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> u64 {
+fn block_fuel(eng: Engine&, mid: i64, bi: i64, ip: i64, end: i64, entry: bool, arity: i64) -> u64 {
     var cost: u64 = 0;
     if entry {
         if arity == 1 {
             let units,ok = expression_cost(eng,mid,ip,end);
             if ok { return units; }
         }
-        if arity != 0 || !dead_region(eng,mid,ip,end,true) { cost = block_cost(eng,mid,ip,end); }
+        if arity != 0 || !dead_region(eng,mid,ip,end,true) { cost = block_cost(eng,mid,bi,ip,end); }
         if cost == 0 { cost = 1; }
     } else {
-        let stop = eng.ctrl_end[ip-1];
+        let stop = control_end(eng,bi,ip-1);
         if !straight_line(eng,ip,stop) && !dead_region(eng,mid,ip,stop,false) {
-            cost = block_cost(eng,mid,loop_debit_ip(eng,ip),stop);
+            cost = block_cost(eng,mid,bi,loop_debit_ip(eng,bi,ip),stop);
             if cost == 0 { cost = 1; }
         }
     }
@@ -609,9 +612,10 @@ fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: boo
     if !s.budget.has_fuel { return charge(s,0); }
     let cached = eng.block_costs.get(ip as u64);
     if cached { return charge(s,cached); }
-    let cost = block_fuel(eng,mid,ip,end,entry,arity);
+    let bi = frame_body(eng,s,s.frames[s.frames.len-1]);
+    let cost = block_fuel(eng,mid,bi,ip,end,entry,arity);
     if !entry && cost != 0 {
-        let at = loop_debit_ip(eng,ip);
+        let at = loop_debit_ip(eng,bi,ip);
         if at != ip {
             let _ = eng.block_costs.insert(at as u64,cost);
             let _ = eng.block_costs.insert(ip as u64,0);
