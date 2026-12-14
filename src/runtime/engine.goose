@@ -109,6 +109,44 @@ struct FastFunction {
     has_loop_or_call: bool = false,
 }
 
+// Match the feature set of the default Rust library. The adaptive paths
+// inside Decoded are implementation details, not separately selected modes.
+enum ExecutionPolicy {
+    Decoded,
+    Reference,
+    Compact,
+    Register,
+    Experimental,
+    Native,
+    Portable,
+}
+
+fn execution_policy(eng: const Engine&) -> ExecutionPolicy {
+    let _ = eng;
+    return ExecutionPolicy.Decoded;
+}
+
+fn policy_name(policy: ExecutionPolicy) -> const u8[:] {
+    match policy {
+        Decoded => "Decoded",
+        Reference => "Reference",
+        Compact => "Compact",
+        Register => "Register",
+        Experimental => "Experimental",
+        Native => "Native",
+        Portable => "Portable",
+    }
+}
+
+fn engine_init_with_policy(eng: Engine&, cfg: wtype::Config, policy: ExecutionPolicy) -> wtype::Error {
+    if policy != ExecutionPolicy.Decoded && policy != ExecutionPolicy.Portable {
+        var msg: u8[>..] = "unavailable execution policy: ";
+        msg.append(policy_name(policy));
+        return wtype::err_new(wtype::ErrorKind.DisabledFeature,msg);
+    }
+    return engine_init(eng,cfg);
+}
+
 fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
     let ef = wtype::features_validate(cfg.features);
     if !wtype::err_is_ok(ef) { return ef; }

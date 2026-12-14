@@ -808,6 +808,10 @@ fn invoke_func_with_outcome<H>(
     func_addr: u32,
     args: const wtype::Value[:],
 ) -> RunOutcome {
+    return with_invocation_fuel(s) { invoke_inner(eng,s,func_addr,args,H) };
+}
+
+fn with_invocation_fuel<Run>(s: Store&) -> RunOutcome {
     // Each embedding invocation gets a fresh allowance. A reentrant
     // callback must leave the caller's remaining fuel untouched. Parked
     // workers resume directly in run_active_frames with their saved fuel.
@@ -816,12 +820,39 @@ fn invoke_func_with_outcome<H>(
     let remaining = s.fuel_remaining;
     s.fuel_active = s.limits.has_fuel;
     s.fuel_remaining = s.limits.fuel;
-    let out = invoke_inner(eng, s, func_addr, args) { k, id => H(k, id) };
+    let out = Run();
     if nested {
         s.fuel_active = active;
         s.fuel_remaining = remaining;
     }
     return out;
+}
+
+fn invocation_check(eng: const Engine&, s: Store&, func_addr: u32) -> RunOutcome {
+    s.trap_funcs.clear();
+    if s.cancelled {
+        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
+    }
+    if s.engine_id != eng.engine_id || func_addr >= s.funcs.len {
+        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid function handle"), .. };
+    }
+    return RunOutcome {};
+}
+
+// Both normal invocation and typed direct host calls enter here with
+// arguments on the operand stack and a fresh invocation fuel allowance.
+fn invoke_host_body<H>(eng: const Engine&, s: Store&, fi0: FuncInst, start_stack: i64) -> RunOutcome {
+    let out = call_host(eng, s, fi0, start_stack, true) { k, id => H(k, id) };
+    if out.kind != OutcomeKind.Returned {
+        s.stack.resize(start_stack, wtype::Value {});
+        if out.kind == OutcomeKind.Exception { return publish_exception(s, out.exception.idx); }
+        return out;
+    }
+    let rstart = s.last_results.len;
+    let rlen = s.stack.len - start_stack;
+    for i in 0..rlen { publish_value(s, s.stack[start_stack + i]); s.last_results.push(s.stack[start_stack + i]); }
+    s.stack.resize(start_stack, wtype::Value {});
+    return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
 }
 
 fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
@@ -830,13 +861,8 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
     let start_locals = s.locals.len;
     let start_labels = s.labels.len;
 
-    s.trap_funcs.clear();
-    if s.cancelled {
-        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
-    }
-    if s.engine_id != eng.engine_id || func_addr >= s.funcs.len {
-        return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid function handle"), .. };
-    }
+    let status = invocation_check(eng,s,func_addr);
+    if status.kind == OutcomeKind.Error { return status; }
     let fi0 = s.funcs[func_addr];
     if !fi0.is_host {
         let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
@@ -855,19 +881,7 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
     }
     for a in args { s.stack.push(a); }
 
-    if fi0.is_host {
-        let out = call_host(eng, s, fi0, start_stack, true) { k, id => H(k, id) };
-        if out.kind != OutcomeKind.Returned {
-            s.stack.resize(start_stack, wtype::Value {});
-            if out.kind == OutcomeKind.Exception { return publish_exception(s, out.exception.idx); }
-            return out;
-        }
-        let rstart = s.last_results.len;
-        let rlen = s.stack.len - start_stack;
-        for i in 0..rlen { publish_value(s, s.stack[start_stack + i]); s.last_results.push(s.stack[start_stack + i]); }
-        s.stack.resize(start_stack, wtype::Value {});
-        return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
-    }
+    if fi0.is_host { return invoke_host_body(eng,s,fi0,start_stack,H); }
 
     let epush = push_guest_frame(eng, s, func_addr, start_stack);
     if !wtype::err_is_ok(epush) {

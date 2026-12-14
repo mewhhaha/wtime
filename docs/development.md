@@ -145,6 +145,28 @@ python3 -B tools/checks/differential.py --target build/wtime-probe --output buil
 
 The [profile harness](../src/test_profiles.goose) ports the 28 cases in Rust’s `feature_profiles.rs`. It checks individual proposal switches, dependencies, syntax-only uses, callback results under five feature configurations and typed indirect calls. CI runs these tests, both response digests and the 100 expected execution vectors without requiring a Rust toolchain.
 
+### Typed core functions
+
+Import `runtime.typed` to check a core function's parameter and result types at lookup. For example, an export that adds two signed integers can be called as follows.
+
+```goose
+type Inputs = wrt::Pair<i32,i32>;
+
+fn add(eng: wrt::Engine&, s: wrt::Store&, inst: i64) -> i32,wtype::Error {
+    let f,e = wrt::exported_typed_func<Inputs,i32>(eng,s,inst,"add");
+    if !wtype::err_is_ok(e) { return 0,e; }
+    return wrt::call_typed(eng,s,f,Inputs {20,22});
+}
+```
+
+Use `typed_func<P,R>` for an existing Store handle. The [adapter](../src/runtime/typed.goose) checks the Store identity and function generation on each call. `Unit` represents an empty list. Nest `Pair` to combine up to eight values in left-to-right order. Scalars include signed and unsigned 32- and 64-bit integers, both float widths and `V128` with low and high halves. Floating-point conversions preserve signed zero and NaN bits. Traps and resource errors propagate. Use the raw invocation API when you need the payload of an uncaught exception or a suspended continuation.
+
+`register_typed_host_func` checks the engine and name before allocating a function. Call `call_typed_host` to invoke a host directly. For guest imports use `call_typed_with_host` and dispatch the supplied kind and ID to `reply_typed` or `reply_stateful`. The [examples in the test harness](../src/test_typed.goose) include start functions, reentry and reading caller memory. A `TypedStore` borrows both the Store and the application's state. Call `attach_typed` before registering with its session, then `detach_typed` to invalidate the binding. The application keeps both variables. Goose supplies callback code at invocation time. It does not retain a Rust closure in the Store. Different guest callback dispatchers can produce separate interpreter specializations in the Wasm binary.
+
+`engine_init_with_policy` accepts the public policies from a default Rust build. Both `Portable` and `Decoded` resolve to `Decoded`. Other requests fail with `DisabledFeature` before allocating the engine ID. The register executor test's stateful addition runs under the Goose default policy. It verifies the result and host call count. Rust's optional execution policies and its compile-time `Send + Sync` guarantee remain separate gaps.
+
+Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust unit tests per configuration (default and all features, five in common), three external consumer tests and six default configuration tests from p016 and p036. The script compares the [eleven Wasm inputs](../tests/fixtures/typed) byte for byte with their Rust sources. `python3 -B scripts/test.py` runs the Goose tests against those files and the existing unhandled suspension fixture. They check the 20,002-instruction fuel boundary and local index 70,000.
+
 ### Rust test inventory
 
 On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in the reference checkout ran 698 passing tests and ignored two. Both ignored decoder tests passed separately with the ledger environment from `tools/checks/opcode_coverage.py` and `WTIME_DECODE_CORPUS` pointing to the eight generated modules. The table counts Rust tests, including documentation tests. A pass in the reference checkout establishes the behavior to reproduce in Goose.
@@ -154,7 +176,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
 | wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Optional instrumentation, additional text diagnostics and native thread parity remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
-| wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
+| wtime-runtime | 499 | All 28 feature profile cases pass. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |
 | wtime-validate | 99 | 93 tests contribute calls to replay, including projection and function bounds checks. Two subtype tests and the deferred call test run separately. Three compile-fail checks cover the scoped validation API. The Linux x64 CLI uses [native validation workers](#parallel-validation-on-linux-x64). Persistent immutable certificates and parallel validation on other hosts remain open. |
 

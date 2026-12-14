@@ -7,6 +7,7 @@ __pycache__/
 !tests/fixtures/feature_profiles/*.wasm
 !tests/fixtures/continuations/*.wasm
 !tests/fixtures/rollback/*.wasm
+!tests/fixtures/typed/*.wasm
 !tests/fixtures/wasi/*.wasm
 !tests/fixtures/precompiled/*.wasm
 !tests/fixtures/component/*.wasm

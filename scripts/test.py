@@ -1289,6 +1289,9 @@ def main() -> int:
         hosts = build_test(tmp, "hosts", goosew, bootstrap)
         run([str(hosts), "--allow-files", "/", "--"])
         print("  [PASS] typed host callbacks, vector recovery, scoped roots, packed arrays over 2 GiB, weak maps, minor GC, exact imports, tags and nulls")
+        typed = build_test(tmp, "typed", goosew, bootstrap)
+        run([str(typed), "--allow-files", "/", "--", str(ROOT / "tests/fixtures")])
+        print("  [PASS] typed functions, multi-value returns, caller memory, state, reentry and failure recovery")
         # Replace the empty env.collect from the WAST driver with a real host
         # callback. The descriptor must remain live in the captured segment.
         fixture = (ROOT / "tests/fixtures/interactions/captured-descriptor.wast").read_text()
