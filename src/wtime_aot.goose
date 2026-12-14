@@ -169,9 +169,9 @@ fn main() {
         if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // Native x64 now owns a moving heap for GC instructions.
+        // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
         let revision = if backend == "x64" { "/20/" }
-            else if backend == "aarch64" { "/20/" } else if backend=="c" { "/7/" } else { "/8/" };
+            else if backend == "aarch64" { "/21/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");

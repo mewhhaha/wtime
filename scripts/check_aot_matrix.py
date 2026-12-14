@@ -116,10 +116,74 @@ def gc_pressure(case, driver, runner, work):
     return check_driver(runner, driver, work / "guest.so", script, lines)
 
 
+def arm_compare(args, trace, work, driver):
+    """Compare native ARM64 results, keeping rejected modules out of the call count."""
+    flags = ["--backend", "aarch64", "--cdylib"]
+    if args.flag:
+        flags.append("--" + args.flag)
+    runner = [args.qemu] if args.qemu else []
+    admitted = calls = rejected = skipped_calls = 0
+    differences = []
+    failures = []
+    for case in sorted(trace.glob("[0-9]*")):
+        name = (case / "name").read_text()
+        script = (case / "input").read_bytes()
+        count = script.count(b"call ")
+        native = []
+        for producer in (args.arm_oracle, args.aot):
+            image = work / "guest.so"
+            image.unlink(missing_ok=True)
+            result = subprocess.run([producer, case / "guest.wasm", *flags, "-o", image],
+                                    capture_output=True, timeout=60)
+            if result.returncode:
+                if result.returncode != 4 or b"only supported for StoreCdylib target" not in result.stderr:
+                    raise SystemExit(f"{name} unexpected rejection by {producer}: {result.stderr!r}")
+                native.append(("rejected", result.stdout, result.stderr))
+                continue
+            result = subprocess.run([*runner, driver, image], input=script, capture_output=True,
+                                    check=True, timeout=30)
+            output = result.stdout.splitlines()
+            if (not output or output[0] != b"NEW_OK"
+                    or len(output) != len((case / "expected").read_bytes().splitlines()) + 1
+                    or sum(line.startswith(b"CALL ") for line in output) != count):
+                raise SystemExit(f"{name} incomplete ARM64 driver output from {producer}")
+            native.append(("executed", result.stdout, result.stderr))
+        if native[0] != native[1]:
+            rust, goose = native[0][1], native[1][1]
+            pos = next((i for i, (x, y) in enumerate(zip(rust, goose)) if x != y), min(len(rust), len(goose)))
+            for label, (status, out, err) in zip(("Rust", "Goose"), native, strict=True):
+                print(f"{name} {label} {status} stdout at byte {pos}={out[pos:pos+100]!r} stderr={err[:200]!r}")
+            failures.append(name)
+            continue
+        if native[0][0] == "rejected":
+            rejected += 1
+            skipped_calls += count
+        else:
+            admitted += 1
+            calls += count
+            expected = (case / "expected").read_text().splitlines()
+            actual = native[0][1].decode().splitlines()[1:]
+            for want, got in zip(expected, actual, strict=True):
+                if not matches(want.split(), got.split()):
+                    differences.append(name)
+                    break
+    if failures:
+        raise SystemExit(f"ARM64 mismatches {failures}. Matched {admitted} sequences "
+                         f"({calls} calls) and {rejected} admission errors.")
+    if (admitted, rejected, calls, skipped_calls) != (52, 10, 1100, 408):
+        raise SystemExit(f"unexpected ARM64 coverage: {admitted=} {rejected=} {calls=} {skipped_calls=}")
+    print(f"ARM64 matched Rust on {admitted} sequences ({calls} calls) and "
+          f"{rejected} admission errors ({skipped_calls} calls not run)")
+    print(f"Both ARM64 producers differed from the x64 interpreter on {sorted(differences)}")
+    return 0
+
+
 def compare(args, trace, work):
     driver = work / "driver"
     subprocess.run([*shlex.split(args.cc), "-O1", "-o", driver, trace / "driver.c", "-ldl", "-lm"],
                    check=True, timeout=60)
+    if args.arm_oracle:
+        return arm_compare(args, trace, work, driver)
     tests, failures = Counter(), Counter()
     passed = failed = calls = matched = 0
     flags = ["--backend", args.backend]
@@ -179,6 +243,8 @@ def main():
     parser.add_argument("--flag", choices=("opt-size", "baseline", "guard-pages", "spectre-mitigations"))
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--qemu")
+    parser.add_argument("--arm-oracle", type=Path,
+                        help="compare the full ARM64 matrix directly with this Rust wtime-aot")
     parser.add_argument("--filter")
     parser.add_argument("--verbose", action="store_true")
     sources = parser.add_mutually_exclusive_group(required=True)
@@ -186,6 +252,8 @@ def main():
     sources.add_argument("--reference", type=Path, help="Rust v0.15.0 source checkout on Linux x64")
     parser.add_argument("--save", type=Path, help="new directory for reusable reference traces")
     args = parser.parse_args()
+    if args.arm_oracle and (args.filter or args.backend != "aarch64"):
+        parser.error("--arm-oracle requires the full aarch64 comparison")
     if args.save and not args.reference:
         parser.error("--save requires --reference")
     with tempfile.TemporaryDirectory() as tmp:

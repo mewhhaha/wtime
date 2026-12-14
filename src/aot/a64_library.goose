@@ -105,7 +105,7 @@ fn a64_global_api(a: A64Asm&, m: const wdec::Module&, active: bool, set: bool) {
     for ex in m.exports {
         if ex.kind != wtype::ExternalKind.Global { continue; }
         let ty = m.globals[ex.index].ty;
-        if set && !ty.mutable { continue; }
+        if (set && !ty.mutable) || ty.value.kind == wtype::ValKind.V128 { continue; }
         let miss = a64_new_label(a);
         a64_match_name(a,wdec::mod_slice(m,ex.name),miss);
         let k = ty.value.kind;

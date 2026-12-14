@@ -610,7 +610,20 @@ The [native x64 collector](../src/aot/native_gc.goose) uses two demand-paged spa
 
 The CLI replay uses the production heap defaults. In a separate local build, setting `NATIVE_HEAP_INIT` to 4096 passed the matrix and standalone guest. Also setting `NATIVE_HEAP_MAX` to 8192 produced the expected trap 12 for `stress_growth(500)` between two successful `stress_ring(20)` calls. Initializers and modules that exceed the validator's stack map budget use checked allocation up to the hard limit without collection. The native exception arena retains all payloads for the life of the instance.
 
-For an exploratory ARM64 comparison, reuse the traces with `--backend aarch64` and an ARM64 C compiler and runner as described below. Under QEMU, Goose passed 35/62 sequences. Rust ARM64 passed 50/62 against the same x64 interpreter traces. Rust ARM64 rejects ten GC or threading modules for the library target and differs on two SIMD memory ranges. This cross-check does not replace the target’s own native tests.
+#### ARM64 AOT differential matrix
+
+The ARM64 CI job reuses the captured modules, inputs and C driver. It compares all driver output and compiler rejections directly with Rust ARM64. On x64, add `--qemu qemu-aarch64 --cc 'zig cc -target aarch64-linux-gnu'` and set `QEMU_LD_PREFIX` to an ARM64 sysroot.
+
+```sh
+python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --backend aarch64 \
+  --arm-oracle "$RUST_AOT" --aot build/wtime-aot
+```
+
+Under QEMU, both producers ran 52 sequences (1,100 calls). Both rejected nine GC modules and one threading module for the library target (408 calls unexecuted). The rejection messages and all executed results matched with defaults, `--flag opt-size` and `--flag spectre-mitigations`. Rust accepts `--baseline` only on x64.
+
+With `--flag guard-pages`, 51 sequences (1,097 calls) and ten admission errors matched. In `vector_stack`, both returned trap 2 for a 16-byte store starting at 65,521 in a 65,536-byte memory. Rust ARM64 under QEMU changed part of the final 16 bytes. Goose checks the whole range first and preserved those bytes, matching the interpreter. The comparison reports this difference and exits unsuccessfully.
+
+Omitting `--arm-oracle` compares directly with the x64 interpreter traces. Goose improved from 35/62 to 50/62 after adding scalar operations, conversions and [AdvSIMD instructions](../src/aot/a64_simd.goose). Both ARM64 producers differ from the x64 interpreter on the same ten admission errors and two SIMD memory checks. The latter differ in NaN sign or payload in `hill1_simd_236` and `stage7_relaxed_simd_all20`. Both ARM64 producers returned identical bytes in those two sequences.
 
 ### Native tables, memory and exceptions
 
@@ -620,7 +633,7 @@ Run the [native comparison](../scripts/check_native_tables.py) against the origi
 python3 -B scripts/check_native_tables.py "$RUST" --backend x64 --oracle "$RUST_AOT"
 ```
 
-The script compiles five unmodified builders from the Rust AOT crate’s `src/x64/tests_oracle/fixtures.rs`. The [C caller](../tests/fixtures/aot/tables.c) repeats each sequence on two fresh instances. It compares returned bits, trap codes, primary memory length and the original memory ranges after calls, including traps. Before this change only wide arithmetic ran on Goose x64, and none of these modules compiled on Goose ARM64.
+The script compiles five unmodified builders from the Rust AOT crate’s `src/x64/tests_oracle/fixtures.rs`. The [C caller](../tests/fixtures/aot/tables.c) repeats each sequence on two fresh instances. It compares returned bits, trap codes, primary memory length and the original memory ranges after calls, including traps. The [standalone guest](../tests/fixtures/aot/tables.wat) also checks vector global initialization, lane replacement and preservation of an adjacent scalar global. Before this change only wide arithmetic ran on Goose x64, and none of these modules compiled on Goose ARM64.
 
 | Original fixture | Calls per instance | Coverage |
 | --- | ---: | --- |

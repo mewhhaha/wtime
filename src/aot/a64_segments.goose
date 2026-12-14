@@ -5,13 +5,14 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.native_exceptions;
 import aot.table_refs;
 
 // Per-instance drop flags follow the global slots. Active and declarative
 // segments are always empty after initialization.
 fn a64_segment(a: A64Asm&, m: const wdec::Module&, index: u32, elem: bool, drop: bool) {
     let pos = if elem { index as u64 } else { (m.elements.len as u64)+(index as u64) };
-    a64_mov_imm64(a,0,32768+pos);
+    a64_mov_imm64(a,0,native_drop_offset(m)+pos);
     if drop {
         a64_mov_imm64(a,1,1);
         a64_emit(a,0x38206AA1); // strb w1,[x21,x0]

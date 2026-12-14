@@ -155,7 +155,7 @@ jobs:
           export PATH="$RUNNER_TEMP/wabt-1.0.42/bin:$PATH"
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
-          python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle
+          python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --save build/aot-traces
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \
@@ -195,6 +195,13 @@ jobs:
           python3 -B scripts/check_native_exceptions.py --rust-store .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aot-traces
+          path: build/aot-traces/
+          if-no-files-found: error
+          retention-days: 1
+
   arm64-artifacts:
     name: ARM64 compiler and Library Protocol
     needs: goose-build-and-test
@@ -211,6 +218,10 @@ jobs:
         with:
           name: arm64-compiler
           path: build
+      - uses: actions/download-artifact@v4
+        with:
+          name: aot-traces
+          path: build/aot-traces
 
       - name: Run the ARM64 compiler and reproduce its native code
         run: |
@@ -227,6 +238,8 @@ jobs:
           sudo apt-get install -y wabt
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
+          python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --backend aarch64 \
+            --arm-oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend aarch64 \
             --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend aarch64 \

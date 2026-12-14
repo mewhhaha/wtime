@@ -3,11 +3,18 @@
   (memory 1 2)
   (memory $wide i64 1 2)
   (table 1 4 funcref)
+  (global $vector (mut v128) (v128.const i64x2 11 22))
+  (global $neighbor i64 (i64.const 42))
   (data (memory $wide) (i64.const 34) "A")
   (data $d "B")
   (elem $e func $a)
   (func $a (type $answer) i32.const 5)
   (func (export "_start") (result i32)
+    global.get $vector i64x2.extract_lane 1 i64.const 22 i64.ne if unreachable end
+    global.get $vector i64.const 77 i64x2.replace_lane 1 global.set $vector
+    global.get $vector i64x2.extract_lane 0 i64.const 11 i64.ne if unreachable end
+    global.get $vector i64x2.extract_lane 1 i64.const 77 i64.ne if unreachable end
+    global.get $neighbor i64.const 42 i64.ne if unreachable end
     i64.const 1 memory.grow $wide i64.const 1 i64.ne if unreachable end
     i64.const 65536 i32.const 0 i32.const 1 memory.init $wide $d
     data.drop $d

@@ -426,8 +426,33 @@ fn a64_constant(m: const wdec::Module&, span: wdec::ExprSpan) -> u64, bool {
     return 0,false;
 }
 
+// The two banks share the same index and use X21 and X2 as their bases.
+fn a64_high_bank(a: A64Asm&, m: const wdec::Module&) {
+    a64_mov_imm64(a,2,8*(m.globals.len as u64));
+    a64_add_rr(a,true,2,21,2);
+}
+
 fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool, roles: const u8[:] = []) -> bool {
     for g,i in m.globals {
+        let ins = m.insns[g.init.start];
+        if g.init.len == 2 && ins.opcode == 0x23 {
+            a64_ldr64_uoff(a,0,21,ins.a*8);
+            a64_str64_uoff(a,0,21,(i as u32)*8);
+            if g.ty.value.kind == wtype::ValKind.V128 {
+                a64_high_bank(a,m);
+                a64_ldr64_uoff(a,0,2,ins.a*8);
+                a64_str64_uoff(a,0,2,(i as u32)*8);
+            }
+            continue;
+        }
+        if g.init.len == 2 && ins.opcode == 0xfd0c {
+            a64_mov_imm64(a,0,ins.u64_val);
+            a64_str64_uoff(a,0,21,(i as u32)*8);
+            a64_high_bank(a,m);
+            a64_mov_imm64(a,0,ins.u64_val2);
+            a64_str64_uoff(a,0,2,(i as u32)*8);
+            continue;
+        }
         let v,ok = a64_constant(m,g.init);
         if !ok { return false; }
         a64_mov_imm64(a,0,v);

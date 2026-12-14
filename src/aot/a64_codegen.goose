@@ -11,6 +11,8 @@ import validate.validator;
 import aot.a64_process;
 import aot.number_imports;
 import aot.a64_numbers;
+import aot.a64_float;
+import aot.a64_simd;
 import aot.elf;
 import aot.guest_dwarf;
 import aot.a64_asm;
@@ -380,11 +382,21 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     if op == 0x21 { a64_add_imm(a,true,22,22,if pair { 16 } else { 8 }); }
                 }
             } else if op == 0x23 {
+                if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 {
+                    a64_high_bank(a,m);
+                    a64_ldr64_uoff(a,0,2,ins.a*8);
+                    a64_push_x22(a,0);
+                }
                 a64_ldr64_uoff(a,0,21,ins.a*8);
                 a64_push_x22(a,0);
             } else if op == 0x24 {
                 a64_pop_x22(a,0);
                 a64_str64_uoff(a,0,21,ins.a*8);
+                if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 {
+                    a64_high_bank(a,m);
+                    a64_pop_x22(a,0);
+                    a64_str64_uoff(a,0,2,ins.a*8);
+                }
             } else if op == 0x25 || op == 0x26 {
                 a64_table_access(a,m,ins.a,op == 0x26,a.traps[3]);
                 if op == 0x25 { a64_push_x22(a,0); }
@@ -457,35 +469,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_push_x22(a,0);
                 a64_mov_imm64(a,0,ins.u64_val);
                 a64_push_x22(a,0);
-            } else if op == 0xFD11 {
-                a64_pop_x22(a,0);
-                a64_emit(a,0x4E040C00); // dup v0.4s,w0
-                a64_sub_imm(a,true,22,22,16);
-                a64_emit(a,0x3D8002C0); // str q0,[x22]
-            } else if op == 0xFDAE {
-                a64_emit(a,0x3CC106C0); // ldr q0,[x22],#16
-                a64_emit(a,0x3DC002C1); // ldr q1,[x22]
-                a64_emit(a,0x4EA18400); // add v0.4s,v0.4s,v1.4s
-                a64_emit(a,0x3D8002C0);
-            } else if op == 0xFD15 || op == 0xFD16 || op == 0xFD18 || op == 0xFD19 {
-                let code: u32 = if op == 0xFD15 || op == 0xFD18 { 0x39C002C0 } else { 0x394002C0 };
-                a64_emit(a,code | (ins.a<<10) | (if op >= 0xFD18 { 0x40000000 } else { 0 }));
-                a64_add_imm(a,true,22,22,8);
-                a64_str64_uoff(a,0,22,0);
-            } else if op == 0xFD1B {
-                a64_emit(a,0xB94002C0 | (ins.a<<10)); // ldr w0,[x22,#4*lane]
-                a64_add_imm(a,true,22,22,8);
-                a64_str64_uoff(a,0,22,0);
-            } else if op == 0xFD12 {
-                a64_ldr64_uoff(a,0,22,0);
-                a64_push_x22(a,0);
-            } else if op == 0xFD1D {
-                a64_ldr64_uoff(a,0,22,ins.a*8);
-                a64_add_imm(a,true,22,22,8);
-                a64_str64_uoff(a,0,22,0);
-            } else if op == 0xFD1E {
-                a64_pop_x22(a,0);
-                a64_str64_uoff(a,0,22,ins.a*8);
+            } else if (op >= 0xfd0d && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) {
+                if !a64_vector(a,ins) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 vector operation"); }
             } else if (op >= 0xB2 && op <= 0xB5) || (op >= 0xB7 && op <= 0xBA) {
                 // SCVTF / UCVTF from W0 or X0 to S0 or D0.
                 let double = op >= 0xB7;
@@ -496,27 +481,17 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_emit(a,0x1E220000|width|precision|(((form as u32)&1)<<16));
                 a64_emit(a,if double { 0x9E660000 } else { 0x1E260000 });
                 a64_push_x22(a,0);
-            } else if op == 0x9A {
+            } else if op == 0xb6 || op == 0xbb {
                 a64_pop_x22(a,0);
-                a64_emit(a,0x9E670000);
-                a64_emit(a,0x1E614000); // fneg
-                a64_emit(a,0x9E660000);
+                a64_float_convert(a,op == 0xb6);
                 a64_push_x22(a,0);
-            } else if (op >= 0x61 && op <= 0x66) || (op >= 0xA0 && op <= 0xA3) {
-                a64_pop_x22(a,1);
-                a64_pop_x22(a,0);
-                a64_emit(a,0x9E670000); // fmov d0,x0
-                a64_emit(a,0x9E670021); // fmov d1,x1
-                if op <= 0x66 {
-                    let conditions: u32[6] = [0,1,4,12,9,10];
-                    a64_emit(a,0x1E612000); // fcmp
-                    a64_cset(a,0,conditions[op-0x61]);
-                } else {
-                    let codes: u32[4] = [0x1E612800,0x1E613800,0x1E610800,0x1E611800];
-                    a64_emit(a,codes[op-0xA0]);
-                    a64_emit(a,0x9E660000);
-                }
-                a64_push_x22(a,0);
+            } else if (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) {
+                a64_float(a,op);
+            } else if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) ||
+                (op >= 0xfc00 && op <= 0xfc07) {
+                a64_truncate(a,op);
+            } else if op == 0x69 || op == 0x7b || (op >= 0xc0 && op <= 0xc4) {
+                a64_integer_unary(a,op);
             } else if op == 0xA7 || op == 0xAC || op == 0xAD {
                 a64_pop_x22(a,0);
                 if op == 0xAC { a64_emit(a,0x93407C00); }
@@ -644,6 +619,44 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
     return a64_definitions(a,lib,labels,ignored,false,private_pgo);
 }
 
+// Library and program targets have no ARM64 Store services for these
+// proposals. Match the reference admission check even on unused types.
+fn a64_gc_heap(h: wtype::HeapType) -> bool {
+    let k = h.kind;
+    return k == wtype::HeapKind.Any || k == wtype::HeapKind.Eq || k == wtype::HeapKind.I31 ||
+        k == wtype::HeapKind.Struct || k == wtype::HeapKind.Array || k == wtype::HeapKind.None ||
+        k == wtype::HeapKind.NoFunc || k == wtype::HeapKind.NoExtern || k == wtype::HeapKind.NoExn;
+}
+
+fn a64_needs_gc(m: const wdec::Module&) -> bool {
+    for group in m.type_groups { if group.explicit { return true; } }
+    for ty in m.subtypes {
+        if ty.has_super || !ty.final_ || ty.comp_kind == wtype::CompositeKind.Struct ||
+            ty.comp_kind == wtype::CompositeKind.Array { return true; }
+    }
+    for v in m.val_types {
+        if v.kind == wtype::ValKind.Ref && a64_gc_heap(v.ref_type.heap) { return true; }
+    }
+    for v in m.local_types {
+        if v.kind == wtype::ValKind.Ref && a64_gc_heap(v.ref_type.heap) { return true; }
+    }
+    for g in m.globals {
+        if g.ty.value.kind == wtype::ValKind.Ref && a64_gc_heap(g.ty.value.ref_type.heap) { return true; }
+    }
+    for table in m.tables { if a64_gc_heap(table.ty.element.heap) { return true; } }
+    for el in m.elements { if a64_gc_heap(el.ref_type.heap) { return true; } }
+    for ins in m.insns {
+        if (ins.opcode>>8) == 0xfb || (ins.opcode == 0xd0 && a64_gc_heap(wdec::heap_immediate(ins))) { return true; }
+    }
+    return false;
+}
+
+fn a64_needs_threads(m: const wdec::Module&) -> bool {
+    for mt in m.memories { if mt.shared { return true; } }
+    for ins in m.insns { if (ins.opcode>>8) == 0xfe { return true; } }
+    return false;
+}
+
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false) -> wtype::Error {
     var a = A64Asm {};
     if !cdylib { a.extra_base = 8192; }
@@ -696,6 +709,13 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     if cdylib {
         let views = library_views(m,roles);
         if !wtype::err_is_ok(views) { return views; }
+    }
+    // Validate host view declarations before checking target features.
+    if a64_needs_gc(m) {
+        return wtype::err_new(wtype::ErrorKind.Link,"aarch64: Wasm GC is only supported for StoreCdylib target");
+    }
+    if a64_needs_threads(m) {
+        return wtype::err_new(wtype::ErrorKind.Link,"aarch64: Wasm Threads / shared memory is only supported for StoreCdylib target");
     }
     let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
     var lib = wdec::Module {};

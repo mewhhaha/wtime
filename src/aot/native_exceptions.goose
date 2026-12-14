@@ -26,8 +26,15 @@ fn native_exn_words(m: const wdec::Module&, index: u32, words: i32[>..]&) -> i32
 
 // The ARM operand stack ends at the first global. Drop flags follow
 // globals, then the aligned exception arena (only for tagged modules).
+// The second bank holds the upper halves of vectors at matching
+// indices. Both banks fit the unsigned scaled load/store displacement.
+fn native_drop_offset(m: const wdec::Module&) -> u64 {
+    let end = (m.globals.len as u64)*16;
+    return if end > 32768 { end } else { 32768 };
+}
+
 fn native_globals_bytes(m: const wdec::Module&) -> u64 {
-    return (32768+(m.data.len as u64)+(m.elements.len as u64)+15)&0xfffffffffffffff0;
+    return (native_drop_offset(m)+(m.data.len as u64)+(m.elements.len as u64)+15)&0xfffffffffffffff0;
 }
 
 fn native_state_bytes(m: const wdec::Module&) -> u64 {
