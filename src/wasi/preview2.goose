@@ -2,6 +2,7 @@ namespace wwasi;
 
 import std;
 import wasi.pool;
+import wasi.h2_transport;
 import os;
 import dictionary;
 import wasi.clock;
@@ -303,6 +304,10 @@ fn uses_bridge(id: u32) -> bool {
 
 fn take_bridge(ctx: Preview2&) -> bool {
     if ctx.pool.limit == 0 || ctx.bridge_owned { return true; }
+    if ctx.bridge_channel >= 0 {
+        ctx.bridge_owned = request_http_bridge(ctx);
+        return ctx.bridge_owned;
+    }
     if take_slots(ctx.pool,SlotRequest { memories: 1,.. }) != 0 { return false; }
     ctx.held.memories += 1;
     ctx.bridge_owned = true;

@@ -155,10 +155,7 @@ fn component_command(eng: u64, handle: u64, cfg: u64, out: u64, preview: i64) ->
     let status, linked, result = wwasi::run_component_command(runtime,s,bundle,ctx,limits,true,false,preview);
     wwasi::close_files(ctx);
     if result.kind != wcomp::ComponentErrorKind.None {
-        // The C interface exposes the error's Display text. The CLI
-        // prints the native backtrace separately.
-        let trace = find(result.message,"\nwasm backtrace:\n");
-        let text = result.message[..if trace < 0 { result.message.len } else { trace }];
+        let text = wcomp::component_display_text(result.message);
         if result.kind == wcomp::ComponentErrorKind.Runtime { return error(text); }
         return error(str(wcomp::component_error_name(result.kind),": ",text));
     }

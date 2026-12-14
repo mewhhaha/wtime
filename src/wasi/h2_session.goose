@@ -10,6 +10,7 @@ import http2.headers;
 import wasi.context;
 import wasi.http_fields;
 import wasi.native;
+import wasi.pool;
 import wasi.filesystem;
 import wasi.socket_io;
 import wasi.http_workers;
@@ -22,6 +23,7 @@ struct H2Stream {
     deadline: i64 = 0,
     pid: i64 = 0,
     dispatched: bool = false,
+    bridge: bool = false,
     channel: i64 = -1,
     pull: bool = false,
     input_done: bool = false,
@@ -93,7 +95,7 @@ fn h2_close(c: H2Session&, s: H2Stream&) {
     if s.pid > 0 {
         close_file(s.channel);
         let _ = native_cancel_worker(s.pid);
-        release_http_slot(c.worker);
+        release_http_slot(c.worker,s.bridge);
         s.pid = 0;
         s.channel = -1;
     }
@@ -212,6 +214,7 @@ fn h2_handler_event(c: H2Session&, s: H2Stream&, packet: u8[:]) -> bool {
         h2_close(c,s);
         return true;
     }
+    if n == 1 && packet[0] == BRIDGE_REQUEST { return grant_bridge(c.worker,s.channel,s.bridge); }
     if packet[0] == H2_PULL {
         s.pull = true;
         return h2_pull(c,s);
@@ -377,7 +380,7 @@ fn h2_data(c: H2Session&, f: wh2::Frame, raw: const u8[:]) -> i64 {
         if s.pid > 0 {
             close_file(s.channel);
             let _ = native_cancel_worker(s.pid);
-            release_http_slot(c.worker);
+            release_http_slot(c.worker,s.bridge);
             s.pid = 0;
             s.channel = -1;
         }
@@ -484,14 +487,14 @@ fn h2_parse(c: H2Session&, input: u8[>..]&) -> i64 {
 // frames or read other streams' packets.
 fn h2_spawn<Handle>(c: H2Session&, s: H2Stream&) {
     var failure: u8[>..] = [];
-    if !acquire_http_slot(c.worker,c.options.pooling_max_instances,failure) {
+    if !acquire_http_slot(c.worker,failure) {
         h2_reject(c,s,500,failure);
         return;
     }
     var channel: u8[4] = [0;4];
     let child = native_request_worker(0,channel);
     if child < 0 {
-        release_http_slot(c.worker);
+        release_http_slot(c.worker,s.bridge);
         h2_reject(c,s,503,"Service Unavailable");
         return;
     }
@@ -504,7 +507,7 @@ fn h2_spawn<Handle>(c: H2Session&, s: H2Stream&) {
     }
     close_file(c.fd);
     close_file(c.worker.channel);
-    close_file(c.worker.pool_fd);
+    close_slot_pool(c.worker.shared_pool);
     for other in c.streams { if other.channel >= 0 { close_file(other.channel); } }
     var req = s.request;
     req.exchange.streaming = !s.input_done || req.body.len != 0 || req.trailers.len != 0;

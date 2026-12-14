@@ -109,6 +109,7 @@ struct HttpAccess {
 
 struct HttpPeer {
     h2: bool = false,
+    bridge: bool = false,
     preface: i64 = 0,
     drain_sent: bool = false,
     access: HttpAccess = HttpAccess {},
@@ -166,7 +167,7 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
     if peer.worker > 0 {
         close_file(peer.channel);
         let _ = native_cancel_worker(peer.worker);
-        if !peer.h2 { release_http_slot(w); }
+        if !peer.h2 { release_http_slot(w,peer.bridge); }
         if peer.access.started != 0 {
             peer.access.status = 499;
             peer.access.sent = 0;
@@ -239,7 +240,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
             code = if ctx.transport.read_error == 17 { 413 } else { 400 };
         } else if err.kind != wcomp::ComponentErrorKind.None {
             code = 500;
-            format(failure,"component error: ",err.message);
+            format(failure,"component error: ",wcomp::component_display_text(err.message));
         } else if response.status < 200 {
             code = 500;
             format(failure,"invalid informational/final HTTP response status: ",response.status);
@@ -324,7 +325,8 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     }
     close_file(listener);
     if w.channel >= 0 { close_file(w.channel); }
-    close_file(w.pool_fd);
+    close_slot_pool(w.shared_pool);
+    template.context.bridge_channel = fd as i64;
     if options.shutdown_fd >= 0 { close_file(options.shutdown_fd); }
     for other in peers {
         if other.fd != peer.fd { close_file(other.fd); }
@@ -362,9 +364,11 @@ fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerCo
     var empty: u8[0] = [];
     let n = native_recv(peer.channel,packet,empty);
     if n == -4 || n == -11 { return true; }
+    if n == 1 && packet[0] == BRIDGE_REQUEST { return grant_bridge(w,peer.channel,peer.bridge); }
     close_file(peer.channel);
     let rc = native_request_worker(peer.worker,empty);
-    release_http_slot(w);
+    release_http_slot(w,peer.bridge);
+    peer.bridge = false;
     peer.worker = 0;
     peer.channel = -1;
     if rc != 0 || n < 3 { return false; }
@@ -418,6 +422,7 @@ fn http_h2_dispatch<Make>(arena: Preview2&, req: HttpMessage, fd: i64, deadline:
     config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig) {
     var peer = HttpPeer { h2: true, fd: fd, request: req, deadline: deadline, .. };
     template.context.interrupt_fd = fd;
+    template.context.bridge_channel = fd;
     var ctx = Preview2 {};
     var vars = wrt::Store {};
     let err = make_http_context(ctx,vars,config,env,Make);
@@ -460,7 +465,7 @@ fn http_start_h2<Make>(peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
         http_h2_dispatch(target,req,stream_fd,deadline,template,store,plan,config,env,options,Make);
     };
     close_file(worker.channel);
-    close_file(worker.pool_fd);
+    close_slot_pool(worker.shared_pool);
     close_file(peer.fd);
     exit(0);
     return false;
@@ -578,7 +583,7 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
             if err.kind != wcomp::ComponentErrorKind.None {
                 status = 500;
                 format(cause,"component error: ",wcomp::component_error_name(err.kind),": ",err.message);
-            } else if !acquire_http_slot(w,options.pooling_max_instances,cause) {
+            } else if !acquire_http_slot(w,cause) {
                 status = 500;
             } else if !http_start_handler(arena,peer,peers,listener,template,store,plan,ctx,vars,options,w) {
                 release_http_slot(w);
@@ -713,17 +718,13 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     var worker = HttpWorker { collect: observe || options.access_log, .. };
     var store = wrt::Store {};
     if options.pooling_max_instances > 0 {
-        if options.shared_pool.limit > 0 {
-            worker.shared_pool = options.shared_pool;
-            worker.demand = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
-        } else {
-            // A standalone listener has one fixed component footprint.
-            var demand = if plan.core_instances > 0 { plan.core_instances } else { 1 };
-            if plan.memories > demand { demand = plan.memories; worker.pool_kind = 1; }
-            if plan.tables > demand { demand = plan.tables; worker.pool_kind = 2; }
-            worker.pool_fd = native_pool(-1,(options.pooling_max_instances as i64)/demand);
-            if worker.pool_fd < 0 { return 1; }
+        worker.shared_pool = options.shared_pool;
+        if worker.shared_pool.limit == 0 {
+            worker.shared_pool = open_slot_pool(options.pooling_max_instances as i64);
+            if worker.shared_pool.limit == 0 { return 1; }
         }
+        worker.demand = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
+        ctx.pool.limit = worker.shared_pool.limit;
         // Keep a pristine backing allocation in the listener. Fork gives
         // each slot private copy-on-write pages, including after a trap.
         store.fast_mem0.resize(65536,0);
@@ -735,7 +736,7 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     }
     var template = HttpTemplate { engine: eng, context: ctx };
     let status = start_http_listeners(listener,template,store,plan,config,env,options,worker,Make,H);
-    close_file(worker.pool_fd);
+    if options.shared_pool.limit == 0 { close_slot_pool(worker.shared_pool); }
     return status;
 }
 

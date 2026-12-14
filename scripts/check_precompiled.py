@@ -411,6 +411,58 @@ def check_pool_resources(tmp, rust, runner):
     print("60 HTTP memory and table pool comparisons passed across raw, Spectre, cache and both bundle producers")
 
 
+def check_http_bridge(tmp, rust, runner):
+    """The slow path needs a scratch memory for the clock and poll imports."""
+    import socket
+    from check_h2c import PREFACE, frame, post, read_frame
+    from check_http import GUESTS, framing_request, server_process, shutdown_log
+
+    raw = (GUESTS / "http-drain.wasm").read_bytes()
+    core = b"\0asm\1\0\0\0\5\5\2\0\1\0\1"
+    guest = tmp / "timer.wasm"
+    guest.write_bytes(raw + bytes([1, len(core)]) + core + b"\2\4\1\0\2\0")
+    image = tmp / "timer.cwasm"
+
+    def request_h2(addr, path):
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            conn.sendall(PREFACE + frame(4) + post(1, path, end=True))
+            data = bytearray()
+            while True:
+                kind, flags, sid, body = read_frame(stream)
+                if kind == 4 and not flags:
+                    conn.sendall(frame(4, 1))
+                if sid == 1 and kind == 0:
+                    data.extend(body)
+                if sid == 1 and flags & 1:
+                    return bytes(data)
+
+    def serve(tool, source, limit, path):
+        flags = ["--pooling-max-instances", str(limit), "--workers", "2", "--access-log"]
+        if source == image:
+            flags.append("--allow-precompiled")
+        replies = []
+        for h2 in (False, True):
+            with server_process(tool, source, flags=flags, http2=h2) as (addr, proc):
+                response = request_h2(addr, path) if h2 else framing_request(addr, path)
+                proc.terminate()
+                log, = shutdown_log(proc)
+                status = b"500" if limit == 3 and path == b"/slow" else b"200"
+                assert b" status=" + status + b" " in log, log
+                replies.append(response)
+        assert replies[0].endswith(b"\r\n\r\n" + replies[1]), replies
+        return replies
+
+    for source in (guest, image):
+        if source == image:
+            subprocess.run([rust, "compile", guest, "-o", image], check=True, timeout=30)
+        for limit in (3, 4):
+            for path in (b"/slow", b"/fast"):
+                expected = serve(rust, source, limit, path)
+                actual = serve(runner, source, limit, path)
+                assert actual == expected, (source, limit, path, actual, expected)
+    print("16 HTTP/1.1 and HTTP/2 timer and memory limit comparisons passed with raw and native components")
+
+
 def check_epoch(tmp, rust, runner, conf):
     from check_run_limits import encode, execute
 
@@ -831,6 +883,7 @@ if __name__ == "__main__":
             compare_command_bundles(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_pool_resources(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
+            check_http_bridge(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             for name in LINKED_FUEL:

@@ -63,6 +63,23 @@ fn h2_publish(tx: HttpTransport&, status: u64, headers: const u8[:], body: const
     return true;
 }
 
+// HTTP/1 uses its completion channel. HTTP/2 shares the stream channel
+// with upload pulls. At most one upload packet can precede the reply.
+fn request_http_bridge(ctx: Preview2&) -> bool {
+    let fd = ctx.bridge_channel;
+    if !send_packet(fd,[BRIDGE_REQUEST]) { return false; }
+    let tx = &ctx.transport;
+    var packet: u8[>..] = [];
+    packet.resize(if tx.pull_pending { 65537 } else { 2 },0);
+    loop {
+        let n = read_packet(fd,packet);
+        if n == 2 && packet[0] == BRIDGE_REQUEST { return packet[1] == 1; }
+        if n <= 0 || !tx.pull_pending || tx.queued_upload.len > 0 { return false; }
+        if packet[0] != H2_BODY && packet[0] != H2_FINISH { return false; }
+        http_put(ctx,tx.queued_upload,packet[..n]);
+    }
+}
+
 fn h2_read_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
     let tx = &ctx.transport;
     var packet: u8[>..] = [];
@@ -76,19 +93,28 @@ fn h2_read_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
             if !send_packet(tx.fd,[H2_PULL]) { break; }
             tx.pull_pending = true;
         }
-        let left = io_deadline(ctx,tx.read_deadline)-clock_ns();
-        if left <= 0 { tx.read_error = 9; break; }
-        let ready = wait_socket(tx.fd,1,if !blocking { 0 } else if left > 1000000000 { 1000 } else { (left+999999)/1000000 });
-        if ready == -4 { continue; }
-        if ready < 0 { break; }
-        if ready == 0 {
-            if !blocking { return false; }
-            continue;
+        var n: i64 = 0;
+        if tx.queued_upload.len != 0 {
+            packet.clear();
+            packet.append(http_bytes(ctx,tx.queued_upload));
+            n = packet.len;
+            free_http_block(ctx,tx.queued_upload);
+            tx.queued_upload = HttpBuf {};
+        } else {
+            let left = io_deadline(ctx,tx.read_deadline)-clock_ns();
+            if left <= 0 { tx.read_error = 9; break; }
+            let ready = wait_socket(tx.fd,1,if !blocking { 0 } else if left > 1000000000 { 1000 } else { (left+999999)/1000000 });
+            if ready == -4 { continue; }
+            if ready < 0 { break; }
+            if ready == 0 {
+                if !blocking { return false; }
+                continue;
+            }
+            if packet.len < 65537 { packet.resize(65537,0); }
+            n = read_packet(tx.fd,packet);
+            if n < 1 { break; }
         }
-        if packet.len == 0 { packet.resize(65537,0); }
-        let n = read_packet(tx.fd,packet);
         tx.pull_pending = false;
-        if n < 1 { break; }
         if packet[0] == H2_FINISH {
             http_put(ctx,m.trailers,packet[1..n]);
             tx.reading = false;

@@ -20,6 +20,13 @@ fn component_error(kind: ComponentErrorKind, msg: const u8[:]) -> ComponentError
     return e;
 }
 
+// The CLI can include a guest backtrace. HTTP responses and the C API
+// expose only the component error's display text.
+fn component_display_text(message: const u8[:]) -> const u8[:] {
+    let trace = find(message,"\nwasm backtrace:\n");
+    return message[..if trace < 0 { message.len } else { trace }];
+}
+
 fn runtime_error(err: wtype::Error) -> ComponentError {
     if wtype::err_is_ok(err) { return ComponentError {}; }
     var e = component_error(ComponentErrorKind.Runtime, err.msg);

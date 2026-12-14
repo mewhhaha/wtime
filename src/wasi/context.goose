@@ -242,6 +242,7 @@ struct HttpMessage {
 struct HttpTransport {
     h2: bool = false,
     pull_pending: bool = false,
+    queued_upload: HttpBuf = HttpBuf {},
     wire_in: i64 = 0,
     wire_out: i64 = 0,
     status: u64 = 0,
@@ -287,6 +288,7 @@ root struct Preview2 {
     pool: SlotPool = SlotPool {},
     held: SlotRequest = SlotRequest {},
     bridge_owned: bool = false,
+    bridge_channel: i64 = -1,
     stdout_mode: u64 = 2,
     stderr_mode: u64 = 2,
     stdout: u8[>..] = [],

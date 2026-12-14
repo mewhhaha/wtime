@@ -78,8 +78,6 @@ fn http_access_log(a: HttpRequestMetrics) {
 struct HttpWorker {
     id: i64 = 0,
     channel: i64 = -1,
-    pool_fd: i64 = -1,
-    pool_kind: i64 = 0,
     shared_pool: SlotPool = SlotPool {},
     demand: SlotRequest = SlotRequest {},
     collect: bool = false,
@@ -101,25 +99,30 @@ let CAP: u8 = 4;
 let DRAIN: u8 = 5;
 let METRICS: u8 = 6;
 
-fn release_http_slot(w: HttpWorker&) {
-    if !return_slots(w.shared_pool,w.demand) { w.failed = true; }
-    if w.pool_fd >= 0 && native_pool(w.pool_fd,1) != 0 { w.failed = true; }
+// A handler may first use the Preview 1 scratch memory well after
+// admission. The parent owns the reservation so cancellation releases it
+// even if the child dies between receiving the grant and sending a result.
+let BRIDGE_REQUEST: u8 = 7;
+
+fn grant_bridge(w: HttpWorker&, channel: i64, held: bool&) -> bool {
+    if held || w.shared_pool.limit == 0 { return false; }
+    let rc = take_slots(w.shared_pool,SlotRequest { memories: 1,.. });
+    if rc < 0 { w.failed = true; return false; }
+    held = rc == 0;
+    return send_packet(channel,[BRIDGE_REQUEST,if held { 1 } else { 0 }]);
 }
 
-fn acquire_http_slot(w: HttpWorker&, limit: u32, cause: u8[>..]&) -> bool {
-    if w.shared_pool.limit > 0 {
-        let rc = take_slots(w.shared_pool,w.demand);
-        if rc == 0 { return true; }
-        if rc < 0 { w.failed = true; return false; }
-        format(cause,"component error: maximum concurrent ",slot_name(rc)," limit of ",w.shared_pool.limit," reached");
-        return false;
-    }
-    if w.pool_fd < 0 { return true; }
-    let rc = native_pool(w.pool_fd,0);
+fn release_http_slot(w: HttpWorker&, bridge: bool = false) {
+    var held = w.demand;
+    if bridge { held.memories += 1; }
+    if !return_slots(w.shared_pool,held) { w.failed = true; }
+}
+
+fn acquire_http_slot(w: HttpWorker&, cause: u8[>..]&) -> bool {
+    let rc = take_slots(w.shared_pool,w.demand);
     if rc == 0 { return true; }
-    if rc != -11 { w.failed = true; return false; }
-    let resource = if w.pool_kind == 1 { "memories" } else if w.pool_kind == 2 { "tables" } else { "core instances" };
-    format(cause,"component error: maximum concurrent ",resource," limit of ",limit," reached");
+    if rc < 0 { w.failed = true; return false; }
+    format(cause,"component error: maximum concurrent ",slot_name(rc)," limit of ",w.shared_pool.limit," reached");
     return false;
 }
 

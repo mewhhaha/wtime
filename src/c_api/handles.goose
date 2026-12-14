@@ -1,7 +1,6 @@
 namespace wcapi;
 
 import std;
-import wasi.native;
 import wasi.pool;
 import c_api.native;
 import c_api.errors;
@@ -101,10 +100,6 @@ fn engine_pool(eng: u64) -> wwasi::SlotPool {
     return pool;
 }
 
-fn close_pool(eng: u64, count: i64) {
-    for i in count { let _ = wwasi::native_ctl(load(eng+POOL_FDS+(i as u64)*8) as i64,0,0); }
-}
-
 fn reserve_slots(pool: wwasi::SlotPool, needs: wwasi::SlotRequest) -> u64 {
     let rc = wwasi::take_slots(pool,needs);
     if rc < 0 { return error("failed to reserve pooling resources"); }
@@ -137,16 +132,13 @@ export fn wtime_engine_new(c: u64, err: u64) -> u64 {
         save(eng+CONT_STACK,if size < 2097152 { size } else { 2097152 });
     }
     if load(eng+POOL) != 0 {
-        for i in 4 {
-            let fd = wwasi::native_pool(-1,load(eng+POOL_LIMIT) as i64);
-            if fd < 0 {
-                close_pool(eng,i);
-                release(load(eng+CACHE));
-                release(eng);
-                return fail(err,"failed to create Engine pool");
-            }
-            save(eng+POOL_FDS+(i as u64)*8,fd as u64);
+        let pool = wwasi::open_slot_pool(load(eng+POOL_LIMIT) as i64);
+        if pool.limit == 0 {
+            release(load(eng+CACHE));
+            release(eng);
+            return fail(err,"failed to create Engine pool");
         }
+        for fd,i in pool.fds { save(eng+POOL_FDS+(i as u64)*8,fd as u64); }
     }
     save(eng+REFS,1);
     return eng;
@@ -167,7 +159,7 @@ export fn wtime_engine_delete(eng: u64) {
     if eng == 0 { return; }
     let n = load(eng+REFS)-1;
     if n == 0 {
-        if load(eng+POOL) != 0 { close_pool(eng,4); }
+        if load(eng+POOL) != 0 { wwasi::close_slot_pool(engine_pool(eng)); }
         var node = load(eng+WARM_MEMORY);
         while node != 0 {
             let next = load(node);
