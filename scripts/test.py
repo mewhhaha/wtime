@@ -1113,6 +1113,14 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
              str(fixture / f"{name}.c"), str(c_api_so), "-o", str(client)])
         # The core guest loops until the other thread advances the Engine epoch.
         subprocess.run([client, module], check=True, timeout=30)
+    for name in ("pool", "start-trap"):
+        run([conf, "encode", str(fixture / f"{name}.wat"), "-o", str(tmp / f"{name}.wasm")])
+    run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Iinclude",
+         str(fixture / "pool.c"), str(c_api_so), "-o", str(tmp / "pool")])
+    inputs = ROOT / "tests/fixtures/precompiled"
+    subprocess.run([tmp / "pool", tmp / "pool.wasm", tmp / "start-trap.wasm",
+                    inputs / "p1.wasm", inputs / "p2.wasm"], check=True, timeout=30)
+    print("  [PASS] C pool limits, initialization failures, clean memory reuse and WASI admission")
     check_http_library(tmp / "c-http", c_api_so)
     clib = ctypes.CDLL(str(c_api_so))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32

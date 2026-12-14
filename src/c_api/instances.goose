@@ -23,9 +23,59 @@ let FRAME: u64 = 24;
 let CANON_COUNT: u64 = 32;
 let BINDINGS: u64 = 40;
 let SLOT_SIZE: u64 = 48;
-let RESERVATION: u64 = 4328521728;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
+
+// Only the serialized C entrypoints update these counters. Acquiring
+// the Store slot is lazy, and survives a subsequent failed link.
+fn acquire_instance(s: u64) -> u64 {
+    let eng = load(s+STORE_ENGINE);
+    if load(eng+POOL) == 0 { return 0; }
+    let limit = load(eng+POOL_LIMIT);
+    if load(s+HAS_POOL_SLOT) == 0 {
+        let n = load(eng+ACTIVE_STORES);
+        if n >= limit { return error(str("maximum concurrent stores limit of ",limit," reached")); }
+        save(eng+ACTIVE_STORES,n+1);
+        save(s+HAS_POOL_SLOT,1);
+    }
+    let n = load(eng+ACTIVE_INSTANCES);
+    if n >= limit { return error(str("maximum concurrent core instances limit of ",limit," reached")); }
+    save(eng+ACTIVE_INSTANCES,n+1);
+    return 0;
+}
+
+fn release_instance(eng: u64) {
+    if load(eng+POOL) != 0 { save(eng+ACTIVE_INSTANCES,load(eng+ACTIVE_INSTANCES)-1); }
+}
+
+fn acquire_memory(eng: u64) -> i64 {
+    let node = load(eng+WARM_MEMORY);
+    if node == 0 { return reserve(0,RESERVATION,0,0x22,-1,0); }
+    let base = load(node+8);
+    save(eng+WARM_MEMORY,load(node));
+    save(eng+WARM_COUNT,load(eng+WARM_COUNT)-1);
+    release(node);
+    return base as i64;
+}
+
+// Return only anonymous linear memory to the Engine. Preserve at most
+// four resident 64 KiB pages after zeroing them. Discard all other pages
+// and revoke access before a new instance sets its own minimum size.
+fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
+    let count = load(eng+WARM_COUNT);
+    if count >= 100 || count >= load(eng+POOL_LIMIT) { return false; }
+    let keep: u64 = if size < 262144 { size } else { 262144 };
+    let zero: u8[4096] = [0;4096];
+    for i in keep/4096 { copy_out(base+4096*i,zero); }
+    if advise(base+keep,RESERVATION-keep,4) != 0 || protect(base,RESERVATION,0) != 0 { return false; }
+    let node = alloc(16);
+    if node == 0 { return false; }
+    save(node,load(eng+WARM_MEMORY));
+    save(node+8,base);
+    save(eng+WARM_MEMORY,node);
+    save(eng+WARM_COUNT,count+1);
+    return true;
+}
 
 fn drop_slot(slot: u64) {
     let mem = load(slot+MEMORY);
@@ -38,13 +88,20 @@ fn drop_slot(slot: u64) {
 
 export fn wtime_store_delete(s: u64) {
     if s == 0 { return; }
+    let eng = load(s+STORE_ENGINE);
     var slot = load(s+INSTANCES);
     while slot != 0 {
         let prev = load(slot+PRIOR);
+        let mem = load(slot+MEMORY);
+        if mem != 0 && load(eng+POOL) != 0 && recycle_memory(eng,mem,load(load(slot+FRAME)+MEM_BYTES)) {
+            save(slot+MEMORY,0);
+        }
+        release_instance(eng);
         drop_slot(slot);
         slot = prev;
     }
-    wtime_engine_delete(load(s+STORE_ENGINE));
+    if load(s+HAS_POOL_SLOT) != 0 { save(eng+ACTIVE_STORES,load(eng+ACTIVE_STORES)-1); }
+    wtime_engine_delete(eng);
     release(s);
 }
 
@@ -118,7 +175,7 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     return 0;
 }
 
-fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64) -> u64 {
+fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -147,7 +204,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64) -> u64 {
         if mt.shared || mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[0] {
             return error("unsupported native memory layout");
         }
-        memory = reserve(0,RESERVATION,0,0x22,-1,0);
+        memory = acquire_memory(load(s+STORE_ENGINE));
         if memory <= 0 { return error("failed to reserve linear memory"); }
         save(slot+MEMORY,memory as u64);
         let size = pages<<16;
@@ -165,6 +222,11 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64) -> u64 {
     copy_out(frame,layout[..bounds.floor]);
     let eng = load(s+STORE_ENGINE);
     save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
+    // The guest can publish effects in its start function. A trap from
+    // this point retains the slot, its bindings and its allocation.
+    save(slot+PRIOR,load(s+INSTANCES));
+    save(s+INSTANCES,slot);
+    published = true;
     return invoke(s,slot,code.init,0,0,0,!m.has_start);
 }
 
@@ -185,23 +247,28 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64) -> u64 {
     if linker != 0 && load(linker+LINK_ENGINE) != load(s+STORE_ENGINE) {
         return fail(err,"linker and store belong to different engines");
     }
+    let admission = acquire_instance(s);
+    if admission != 0 { return propagate(err,admission); }
     let slot = alloc(SLOT_SIZE);
     let handle = alloc(16);
     if slot == 0 || handle == 0 {
+        release_instance(load(s+STORE_ENGINE));
         release(slot);
         release(handle);
         return fail(err,"failed to allocate instance");
     }
     retain_module(mod);
     save(slot+MODULE,mod);
-    let e = initialize_slot(s,mod,slot,linker);
+    var published = false;
+    let e = initialize_slot(s,mod,slot,linker,published);
     if e != 0 {
-        drop_slot(slot);
+        if !published {
+            release_instance(load(s+STORE_ENGINE));
+            drop_slot(slot);
+        }
         release(handle);
         return propagate(err,e);
     }
-    save(slot+PRIOR,load(s+INSTANCES));
-    save(s+INSTANCES,slot);
     save(handle,s);
     save(handle+8,slot);
     return handle;

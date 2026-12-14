@@ -32,6 +32,14 @@ fn command_budget(eng: u64, cfg: u64, limits: wrt::ExecutionLimits&) -> u64 {
     let expired = arm_epoch(eng,store);
     wtime_store_delete(store);
     if expired { return error("execution interrupted"); }
+    // Commands use a temporary Store and cannot reenter the C linker.
+    // The library serializes these calls, so outstanding reservations
+    // remain stable throughout the command.
+    if load(eng+POOL) != 0 {
+        let n = load(eng+POOL_LIMIT);
+        if load(eng+ACTIVE_STORES) >= n { return error(str("maximum concurrent stores limit of ",n," reached")); }
+        if load(eng+ACTIVE_INSTANCES) >= n { return error(str("maximum concurrent core instances limit of ",n," reached")); }
+    }
     return 0;
 }
 

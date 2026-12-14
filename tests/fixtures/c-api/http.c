@@ -55,11 +55,12 @@ static void request(uint16_t port, const char *path, const char *status, const c
     assert(!strncmp(buf, status, strlen(status)) && strstr(buf, body));
 }
 
-enum test_case { MULTI_WORKER, INVALID_FUEL, INVALID_EPOCH, INTERRUPT };
+enum test_case { MULTI_WORKER, INVALID_FUEL, INVALID_EPOCH, INTERRUPT, SMALL_POOL };
 
 static void serve(const char *path, enum test_case mode) {
     wtime_error_t *err = NULL;
     wtime_config_t *cfg = wtime_config_new();
+    if (mode == SMALL_POOL) wtime_config_pooling(cfg, true, 1);
     if (mode == INTERRUPT) wtime_config_epoch_interruption(cfg, true);
     wtime_engine_t *eng = wtime_engine_new(cfg, &err);
     check(err);
@@ -96,6 +97,8 @@ static void serve(const char *path, enum test_case mode) {
         request(port, "/hello", "HTTP/1.1 200", "hello-p3");
         request(port, "/hello", "HTTP/1.1 200", "hello-p3");
     }
+    if (mode == SMALL_POOL)
+        request(port, "/hello", "HTTP/1.1 500", "component error: maximum concurrent core instances limit of 1 reached");
     if (mode == INTERRUPT) {
         request(port, "/hang", "HTTP/1.1 500", "execution interrupted");
         request(port, "/fast", "HTTP/1.1 200", "fast-ok");
@@ -139,6 +142,7 @@ int main(int argc, char **argv) {
     assert(signal(SIGCHLD, child_exit) != SIG_ERR);
     assert(argc == 3);
     serve(argv[1], MULTI_WORKER);
+    serve(argv[1], SMALL_POOL);
     serve(argv[1], INVALID_FUEL);
     serve(argv[1], INVALID_EPOCH);
     serve(argv[2], INTERRUPT);

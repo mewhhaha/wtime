@@ -25,7 +25,8 @@ let BALANCE: u64 = 8;
 let DEADLINE: u64 = 16;
 let HAS_DEADLINE: u64 = 24;
 let INSTANCES: u64 = 32;
-let STORE_SIZE: u64 = 40;
+let HAS_POOL_SLOT: u64 = 40;
+let STORE_SIZE: u64 = 48;
 
 fn defaults(cfg: u64) {
     save(cfg+COMPILER,1);
@@ -71,7 +72,7 @@ export fn wtime_config_pooling(c: u64, enable: u32, count: u32) {
     if c == 0 { return; }
     save(c+POOL,enable & 1);
     if (enable & 1) != 0 {
-        save(c+POOL_LIMIT,count);
+        save(c+POOL_LIMIT,if count == 0 { 1000 } else { count as u64 });
         save(c+ASYNC_STACK,2*1024*1024);
     }
 }
@@ -132,6 +133,13 @@ export fn wtime_engine_delete(eng: u64) {
     if eng == 0 { return; }
     let n = load(eng+REFS)-1;
     if n == 0 {
+        var node = load(eng+WARM_MEMORY);
+        while node != 0 {
+            let next = load(node);
+            let _ = unmap(load(node+8),RESERVATION);
+            release(node);
+            node = next;
+        }
         release(load(eng+CACHE));
         release(eng);
     } else { save(eng+REFS,n); }

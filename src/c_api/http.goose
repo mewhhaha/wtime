@@ -107,7 +107,8 @@ let THREAD_CTX: u64 = 72;
 let EPOCH_FLAG: u64 = 80;
 let HTTP_INTERRUPT: u64 = 88;
 let METERED: u64 = 96;
-let SERVER_SIZE: u64 = 104;
+let HTTP_POOL_SIZE: u64 = 104;
+let SERVER_SIZE: u64 = 112;
 let STACK_SIZE: u64 = 16777216;
 
 fn free_server(s: u64) {
@@ -145,6 +146,7 @@ export fn wt_c_listener(s: u64) -> i32 {
         trusted_bundle: true, enable_http2: load(cfg+HTTP_H2) != 0, workers: load(cfg+HTTP_WORKERS),
         shutdown_fd: load(s+STOP_FD) as i64, shutdown_timeout_ns: timeout_ns(load(cfg+HTTP_DRAIN)),..
     };
+    options.pooling_max_instances = load(s+HTTP_POOL_SIZE) as u32;
     options.limits.has_fuel = load(s+METERED) != 0;
     options.limits.fuel = load(cfg+HTTP_FUEL);
     if load(cfg+HTTP_TIMEOUT) > 0 { options.limits.timeout_ns = timeout_ns(load(cfg+HTTP_TIMEOUT)); }
@@ -226,6 +228,7 @@ fn prepare_server(s: u64, eng: u64, comp: u64, cfg: u64) -> u64 {
     save(s+BUNDLE_SIZE,n);
     save(s+EPOCH_FLAG,load(eng+EPOCH));
     save(s+METERED,load(eng+FUEL));
+    if load(eng+POOL) != 0 { save(s+HTTP_POOL_SIZE,load(eng+POOL_LIMIT)); }
     return 0;
 }
 
