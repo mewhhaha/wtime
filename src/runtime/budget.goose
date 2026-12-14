@@ -179,6 +179,35 @@ fn field_receiver(eng: const Engine&, start: i64, ip: i64) -> i64 {
     return -1;
 }
 
+// A fresh struct that escapes only on the continuing side of a guard
+// is allocated there by the native optimizer. Its field inputs are still
+// charged in the original block. Only follow a single local in a bounded
+// straight-line region, and require the other path to leave the function.
+fn deferred_constructor(eng: const Engine&, ip: i64, end: i64) -> bool {
+    if end-ip < 7 || eng.pool.insns[ip+1].opcode != 0x21 { return false; }
+    let local = eng.pool.insns[ip+1].a;
+    var at = ip+2;
+    var guarded = false;
+    while at+1 < end && at-ip <= 64 {
+        let ins = eng.pool.insns[at];
+        let op = ins.opcode;
+        if op == 0x04 && !guarded && at+2 < end {
+            let exit_op = eng.pool.insns[at+1].opcode;
+            if (exit_op != 0 && exit_op != 0x0f) || eng.pool.insns[at+2].opcode != 0x0b { return false; }
+            guarded = true;
+            at += 3;
+            continue;
+        }
+        if op >= 0x20 && op <= 0x22 && ins.a == local {
+            let consumer = eng.pool.insns[at+1].opcode;
+            return guarded && op == 0x20 && (consumer == 0x10 || consumer == 0x24);
+        }
+        if op != 1 && op != 0x10 && (op < 0x1a || op == 0x1f || op > 0xd4) { return false; }
+        at += 1;
+    }
+    return false;
+}
+
 // Native wtime charges the first lowered basic block at function and
 // loop entry. Estimate its size from decoded instructions, excluding
 // register aliases, folded immediates and branch terminators. This is
@@ -219,6 +248,8 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
         } else if op == 0xd4 && ip > start && eng.pool.insns[ip-1].opcode == 0x23 &&
             eng.pool.insns[ip-1].a == nonnull_global {
             // A just-constructed reference cannot fail ref.as_non_null.
+        } else if (op == 0xfb00 || op == 0xfb01) && deferred_constructor(eng,ip,end) {
+            // The constructor itself moved out of this metered block.
         } else if op == 0xfb05 {
             receiver = field_receiver(eng,start,ip);
             field_write = ip;

@@ -10,7 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 GLOBAL = "(global (mut i32) (i32.const 0))"
 # Minimum successful --fuel from Rust 2fe6f48. Verify both sides of each
 # boundary again with --oracle, including initialization and the first call.
+GC_GLOBALS = ('(type $node (struct (field i32))) (global $flag (export "flag") (mut i32) (i32.const 0)) '
+              '(global $keep (mut (ref null $node)) (ref.null $node))')
+GC_LOCAL = '(local $p (ref null $node)) (local.set $p (struct.new $node (i32.const 42))) '
 CASES = {
+    "deferred": (3, GC_GLOBALS, GC_LOCAL + '(if (global.get $flag) (then unreachable)) (global.set $keep (local.get $p))'),
+    "both-paths": (4, GC_GLOBALS, GC_LOCAL + '(if (global.get $flag) (then (global.set $keep (local.get $p)))) '
+                   '(global.set $keep (local.get $p))'),
     "empty": (2, "", ""),
     "const": (2, "", "i32.const 2 drop i32.const 3 drop"),
     "nop": (2, "", "nop nop nop"),
