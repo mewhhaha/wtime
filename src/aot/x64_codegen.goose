@@ -337,7 +337,12 @@ fn x64_compile_func(
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
             if skip_until > ip { continue; }
         }
-        let ins = m.insns[ip];
+        var ins = m.insns[ip];
+        let fixed = fuel_trap >= 0 && ins.opcode == 0x11 && ip < a.fixed_calls.len && a.fixed_calls[ip] >= 0;
+        if fixed {
+            ins.opcode = 0x10;
+            ins.a = a.fixed_calls[ip] as u32;
+        }
         let op = ins.opcode;
         var call_padding: i32 = 0;
         var replaced: u32 = 0;
@@ -532,6 +537,7 @@ fn x64_compile_func(
             x64_push(a,R11);
             x64_jmp(a,func_lbls[ins.a]);
         } else if op == 0x10 || op == 0x12 {
+            if fixed { x64_pop(a,RAX); }
             if a.tail_args > 0 {
                 let target,_ = wdec::mod_func_type_idx(m,ins.a);
                 let ty = m.subtypes[target];
@@ -1151,7 +1157,7 @@ fn x64_compile_func(
             let layout = m.root_maps[a.next_map];
             // The indirect selector or array length was consumed before
             // the call. Segment constructors still have their source offset.
-            let popped: u32 = if op == 0x11 || (op >= 0x13 && op <= 0x15) ||
+            let popped: u32 = if fixed || op == 0x11 || (op >= 0x13 && op <= 0x15) ||
                 (op >= 0xfb06 && op <= 0xfb0a && op != 0xfb08) { 1 } else { 0 };
             if layout.words >= popped {
                 let base = (frame_bytes as u32)+(control_bytes as u32)+8*(layout.words-popped)+(call_padding as u32);

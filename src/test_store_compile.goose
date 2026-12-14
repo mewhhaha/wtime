@@ -16,8 +16,9 @@ fn main() {
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(2); }
-    if (argv.len == 4 || argv.len == 5) && argv[3] == "--debug-info" {
-        profile.debug_info = true;
+    if (argv.len == 4 || argv.len == 5) && (argv[3] == "--debug-info" || argv[3] == "--fuel") {
+        profile.debug_info = argv[3] == "--debug-info";
+        profile.fuel = argv[3] == "--fuel";
         var image: u8[>..] = [];
         if argv.len == 5 {
             var session = waot::StoreSession {};

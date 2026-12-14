@@ -72,6 +72,7 @@ root struct X64Asm {
     next_map: i64 = 0,
     safepoints: u8[>..] = [],
     roots: u32[>..] = [],
+    fixed_calls: i64[>..] = [],
     leaves: X64Leaf[>..] = [],
     leaf_code: u8[>..] = [],
     leaf_fixups: X64Fixup[>..] = [],

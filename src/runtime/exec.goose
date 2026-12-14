@@ -1158,11 +1158,16 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         return RunOutcome { kind: OutcomeKind.Paused, .. };
                     }
                 }
-                // A direct straight-line leaf is accounted for in the
-                // caller's block. Dynamic targets always pay entry fuel.
-                if s.budget.has_fuel && (op == 0x10 || op == 0x12) && !cfi.is_host &&
-                    wtype::err_is_ok(step_err) && inline_leaf(eng,mod_id,ins.a) >= 0 {
-                    s.frames[s.frames.len-1].entry_ip = -1;
+                // Preserve table lookup and signature checks. Suppress the
+                // entry debit only for the exact local function we charged.
+                if s.budget.has_fuel && !cfi.is_host && wtype::err_is_ok(step_err) {
+                    var paid = false;
+                    if op == 0x10 || op == 0x12 { paid = debit_in_caller(eng,mod_id,ins.a); }
+                    if op == 0x11 && cfi.inst_id == inst_id {
+                        let target = fixed_call_target(eng,mod_id,ip);
+                        paid = target == cfi.local_idx+eng.modules[mod_id].imported_funcs;
+                    }
+                    if paid { s.frames[s.frames.len-1].entry_ip = -1; }
                 }
             }
         } else if op == 0x1A {

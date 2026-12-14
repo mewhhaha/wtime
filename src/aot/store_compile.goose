@@ -186,12 +186,16 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     var costs: u64[>..] = [];
     if fuel {
         costs.resize(m.insns.len,0);
+        if m.insns.len <= 4096 { a.fixed_calls.resize(m.insns.len,-1); }
         for b,i in m.bodies {
             let start = b.insns_start;
             let limit = start+b.insns_len-1;
             let arity = m.subtypes[m.functions[i]].len2;
             costs[start] = wrt::block_fuel(eng,0,start,limit,true,arity);
             for j in start..limit {
+                if m.insns[j].opcode == 0x11 && a.fixed_calls.len != 0 {
+                    a.fixed_calls[j] = wrt::fixed_call_target(eng,0,j);
+                }
                 if m.insns[j].opcode == 3 {
                     costs[wrt::loop_debit_ip(eng,j+1)] = wrt::block_fuel(eng,0,j+1,limit,false,arity);
                 }
@@ -268,8 +272,8 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
         x64_bind(a,lbl);
         defs[i] = lbl;
         let idx = m.imported_funcs+(i as u32);
-        if fuel && wrt::inline_leaf(eng,0,idx) >= 0 {
-            // Direct leaf calls were already charged in the caller's block.
+        if fuel && wrt::debit_in_caller(eng,0,idx) {
+            // Direct calls to this body were already charged in the caller's block.
             // Exported calls enter via the definition and pay here instead.
             let start = m.bodies[i].insns_start;
             let go = x64_new_label(a);

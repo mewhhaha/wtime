@@ -80,8 +80,7 @@ fn literal_i32(eng: const Engine&, expr: wdec::ExprSpan) -> u32, bool {
 }
 
 // A literal slot in a private, untouched table can resolve to a direct
-// leaf at compile time. The callee still pays its own entry debit. Do
-// not remove the lookup charge for unresolved, mutable or escaping slots.
+// leaf at compile time. Reject unresolved, mutable or escaping slots.
 fn static_leaf_slot(eng: const Engine&, mid: i64, ip: i64, slot: u32) -> i64 {
     let me = eng.modules[mid];
     let call = eng.pool.insns[ip];
@@ -132,6 +131,129 @@ fn constant_i32(eng: const Engine&, mid: i64, ip: i64) -> u32, bool {
         if eng.pool.insns[i].opcode == 0x24 && eng.pool.insns[i].a == ins.a { return 0,false; }
     }
     return v,true;
+}
+
+// Separate the instructions required even for a discarded result from
+// those needed only to produce it. A compare can become the terminator
+// when its consumer is a branch.
+struct CallValue {
+    valid: bool = false,
+    effects: u64 = 0,
+    value: u64 = 0,
+    compare: bool = false,
+    literal: bool = false,
+    bits: u32 = 0,
+}
+
+fn nullary_i32(eng: const Engine&, mid: i64, type_id: u32) -> bool {
+    let ty = eng.pool.subtypes[eng.modules[mid].subtypes_start+type_id];
+    return ty.len1 == 0 && ty.len2 == 1 && eng.pool.val_types[ty.start2].kind == wtype::ValKind.I32;
+}
+
+fn leaf_value(eng: const Engine&, mid: i64, bi: i64) -> CallValue {
+    let me = eng.modules[mid];
+    if bi < 0 || !nullary_i32(eng,mid,eng.pool.functions[me.functions_start+bi-me.bodies_start]) {
+        return CallValue {};
+    }
+    let b = eng.pool.bodies[bi];
+    let ip = b.insns_start;
+    let first = eng.pool.insns[ip];
+    if b.insns_len == 2 && (first.opcode == 0x41 || first.opcode == 0x23) {
+        let v,known = constant_i32(eng,mid,ip);
+        return CallValue { valid: true,value: 1,literal: known,bits: v,.. };
+    }
+    if b.insns_len == 3 && first.opcode == 0x41 {
+        let load = eng.pool.insns[ip+1];
+        let op = load.opcode;
+        if (op == 0x28 || (op >= 0x2c && op <= 0x2f)) && load.b >= me.imported_memories {
+            let mem = eng.pool.memories[me.memories_start+(load.b-me.imported_memories)];
+            let width: u64 = if op == 0x28 { 4 } else if op <= 0x2d { 1 } else { 2 };
+            let size = mem.limits.min << mem.page_size_log2;
+            if !mem.shared && mem.index_type == wtype::IndexType.I32 && load.u64_val <= size &&
+                (first.a as u64)+width <= size-load.u64_val {
+                return CallValue { valid: true,value: 2,.. };
+            }
+        }
+    }
+    return CallValue {};
+}
+
+// Only an immediate selector and a proven local leaf can bypass the
+// definition's fuel debit. This proof is shared by the interpreter,
+// native code generator and caller's cost calculation.
+fn fixed_call_target(eng: const Engine&, mid: i64, ip: i64) -> i64 {
+    if ip <= eng.modules[mid].insns_start || eng.pool.insns[ip-1].opcode != 0x41 { return -1; }
+    let bi = static_leaf_slot(eng,mid,ip,eng.pool.insns[ip-1].a);
+    if bi < 0 || !leaf_value(eng,mid,bi).valid { return -1; }
+    let me = eng.modules[mid];
+    return bi-me.bodies_start+me.imported_funcs;
+}
+
+fn indirect_value(eng: const Engine&, mid: i64, ip: i64) -> CallValue {
+    if !nullary_i32(eng,mid,eng.pool.insns[ip].a) { return CallValue {}; }
+    let f = fixed_call_target(eng,mid,ip);
+    if f >= 0 { return leaf_value(eng,mid,inline_leaf(eng,mid,f as u32)); }
+    // Retain the selector and dynamic call even when the value is dead.
+    // The target enters through its definition and pays separately.
+    return CallValue { valid: true,effects: 2,.. };
+}
+
+fn compare_value(v: CallValue, op: u16, rhs: u32) -> CallValue {
+    var result = v;
+    if v.literal { result.bits = compare_i32(op,v.bits,rhs) as u32; }
+    else { result.value += 1; result.compare = true; }
+    return result;
+}
+
+// Inspect at most one wrapper. Direct callees inside it must be leaves,
+// so a recursive path always crosses a metered entry or a dynamic call.
+fn direct_value(eng: const Engine&, mid: i64, f: u32) -> CallValue {
+    let me = eng.modules[mid];
+    if f < me.imported_funcs || !nullary_i32(eng,mid,eng.pool.functions[me.functions_start+(f-me.imported_funcs)]) {
+        return CallValue {};
+    }
+    let bi = me.bodies_start+(f-me.imported_funcs);
+    let b = eng.pool.bodies[bi];
+    if b.insns_len < 2 || b.insns_len > 5 { return CallValue {}; }
+    var ip = b.insns_start;
+    let first = eng.pool.insns[ip];
+    var v = CallValue {};
+    if first.opcode == 0x10 {
+        v = leaf_value(eng,mid,inline_leaf(eng,mid,first.a));
+        ip += 1;
+    } else if first.opcode == 0x41 && eng.pool.insns[ip+1].opcode == 0x11 {
+        v = indirect_value(eng,mid,ip+1);
+        ip += 2;
+    } else { return leaf_value(eng,mid,bi); }
+    let end = b.insns_start+b.insns_len-1;
+    if !v.valid || ip == end { return v; }
+    if ip+2 != end || eng.pool.insns[ip].opcode != 0x41 { return CallValue {}; }
+    let op = eng.pool.insns[ip+1].opcode;
+    if op < 0x46 || op > 0x4f { return CallValue {}; }
+    return compare_value(v,op,eng.pool.insns[ip].a);
+}
+
+fn debit_in_caller(eng: const Engine&, mid: i64, f: u32) -> bool {
+    return inline_leaf(eng,mid,f) >= 0 || direct_value(eng,mid,f).valid;
+}
+
+fn consumed_value(eng: const Engine&, v: CallValue, next: i64, end: i64) -> u64,i64 {
+    var at = next;
+    var x = v;
+    if at+2 <= end && eng.pool.insns[at].opcode == 0x41 {
+        let op = eng.pool.insns[at+1].opcode;
+        if op >= 0x46 && op <= 0x4f {
+            x = compare_value(x,op,eng.pool.insns[at].a);
+            at += 2;
+        }
+    }
+    let use_op = eng.pool.insns[at].opcode;
+    if use_op == 0x1a { return x.effects,at; }
+    if use_op == 0x04 || use_op == 0x0d {
+        if x.literal { return x.effects,at; }
+        if x.compare { return x.effects+x.value-1,at; }
+    }
+    return x.effects+x.value,at;
 }
 
 fn false_condition(eng: const Engine&, mid: i64, start: i64, ip: i64) -> bool {
@@ -285,6 +407,23 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
             nonnull_global = -1;
             field_write = -1;
         }
+        var value = CallValue {};
+        var after = ip+1;
+        if op == 0x10 || op == 0x12 { value = direct_value(eng,mid,eng.pool.insns[ip].a); }
+        else if op == 0x41 && next == 0x11 {
+            value = indirect_value(eng,mid,ip+1);
+            after += 1;
+        }
+        if value.valid {
+            if op == 0x12 { cost += value.effects+value.value; break; }
+            let units,resume = consumed_value(eng,value,after,end);
+            cost += units;
+            ip = resume;
+            known_global = -1;
+            nonnull_global = -1;
+            field_write = -1;
+            continue;
+        }
         if op == 0x01 || op == 0x02 || op == 0x20 || op == 0x1a {
             // nop, block, local.get and drop emit no instruction.
         } else if op == 0x24 {
@@ -408,7 +547,6 @@ fn expression_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64, b
     var sp: i64 = 0;
     var units: u64 = 0;
     var simplified = false;
-    var paid_literal = false;
     for ip in start..end {
         let op = eng.pool.insns[ip].opcode;
         if op == 0x23 || op == 0x41 {
@@ -419,15 +557,12 @@ fn expression_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64, b
             known[sp] = k;
             sp += 1;
         } else if op == 0x11 && sp > 0 && known[sp-1] {
-            let bi = static_leaf_slot(eng,mid,ip,values[sp-1]);
-            if bi < 0 { return 0,false; }
-            let body = eng.pool.bodies[bi];
-            let literal = body.insns_len == 2 && eng.pool.insns[body.insns_start].opcode == 0x41;
-            known[sp-1] = literal;
-            if literal {
-                values[sp-1] = eng.pool.insns[body.insns_start].a;
-                paid_literal = true;
-            }
+            let f = fixed_call_target(eng,mid,ip);
+            if f < 0 { return 0,false; }
+            let v = leaf_value(eng,mid,inline_leaf(eng,mid,f as u32));
+            known[sp-1] = v.literal;
+            if v.literal { values[sp-1] = v.bits; }
+            else { units += v.value; }
             simplified = true;
         } else if sp >= 2 && ((op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x6c) || op == 0x72) {
             sp -= 1;
@@ -446,11 +581,8 @@ fn expression_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64, b
         } else { return 0,false; }
     }
     if sp != 1 || !simplified { return 0,false; }
-    // The indirect call always enters the definition bridge. A literal
-    // leaf already pays one unit for its result there, even when the
-    // entire caller folds to that single value.
-    if known[0] && !paid_literal { units += 1; }
-    if units == 0 && !paid_literal { units = 1; }
+    if known[0] { units += 1; }
+    if units == 0 { units = 1; }
     return units,true;
 }
 

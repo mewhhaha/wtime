@@ -73,7 +73,14 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     wrt::sha256(wdec::mod_slice(m,b.body_span),key);
     // Fuel debits can include an inlined callee's cost.
     if costs.len != 0 {
-        for cost in costs[b.insns_start..b.insns_start+b.insns_len] { binary::write_u64le(key,cost); }
+        for ip in b.insns_start..b.insns_start+b.insns_len {
+            binary::write_u64le(key,costs[ip]);
+            if m.insns[ip].opcode == 0x11 {
+                // A changed segment or target can invalidate a resolved
+                // call even when the caller's own source and cost match.
+                binary::write_i64le(key,if ip < a.fixed_calls.len { a.fixed_calls[ip] } else { -1 });
+            }
+        }
     }
     let at = s.next.len;
     wrt::sha256(key,s.next);
