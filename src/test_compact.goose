@@ -10,7 +10,14 @@ import runtime.compact;
 import runtime.compact_map;
 import runtime.compact_control;
 import runtime.compact_calls;
+import runtime.compact_memory;
 import runtime.compact_prefix;
+import runtime.compact_groups;
+import runtime.compact_steps;
+import runtime.compact_module;
+import runtime.effects;
+import runtime.perf;
+import runtime.invoke;
 import runtime.exec;
 
 fn expect(e: wtype::Error) {
@@ -368,6 +375,360 @@ fn prefixes(eng: const wrt::Engine&, m: wrt::ModuleHandle, path: const u8[:]) {
     }
 }
 
+fn check_leaves(eng: wrt::Engine&, m: wrt::ModuleHandle, path: const u8[:]) {
+    let n = eng.modules[m.index].bodies_len;
+    let charge = wrt::compact_leaf_charge(n);
+    var leaves = wrt::CompactLeaves {};
+    var line: u8[>..] = [];
+    format(line,"leaf ",charge);
+    if wrt::prepare_compact_leaves(eng,m,leaves) {
+        assert(wrt::verify_compact_leaves(eng,m,leaves));
+        format(line," ",leaves.bytes," 56 24");
+        for entry in leaves.entries {
+            if entry.body >= 0 {
+                format(line," ",entry.body,".",entry.multiplier as! i32,".",entry.addend as! i32);
+            }
+        }
+    } else {
+        assert(leaves.engine == 0 && leaves.entries.len == 0 && leaves.bytes == 0);
+    }
+    print(line);
+    if !ends_with(path,"/p050/stack_calls.wasm") { return; }
+    let large: i64 = 0x7fffffffffffffff;
+    for damage in 7 {
+        assert(wrt::prepare_compact_leaves(eng,m,leaves));
+        assert(wrt::verify_compact_leaves(eng,m,leaves));
+        if damage == 0 { leaves.engine += 1; }
+        if damage == 1 { leaves.source.index += 1; }
+        if damage == 2 { leaves.entries[0] = wrt::CompactLeaf {}; }
+        if damage == 3 { leaves.entries[0].multiplier += 1; }
+        if damage == 4 { leaves.entries[0].body = large; }
+        if damage == 5 { leaves.bytes += 1; }
+        if damage == 6 { leaves.entries.clear(); }
+        assert(!wrt::verify_compact_leaves(eng,m,leaves));
+    }
+    assert(!wrt::prepare_compact_leaves(eng,m,leaves,0,wrt::COMPACT_BYTES));
+    assert(!wrt::prepare_compact_leaves(eng,m,leaves,wrt::COMPACT_WORK,1));
+    assert(wrt::prepare_compact_leaves(eng,m,leaves));
+    assert(!wrt::verify_compact_leaves(eng,m,leaves,wrt::COMPACT_WORK,leaves.bytes));
+    assert(wrt::recognize_compact_leaf(eng,m,0).body == 0);
+    for body in 1..6 { assert(wrt::recognize_compact_leaf(eng,m,body).body < 0); }
+
+    // P050: all six leaf boundaries restore the logical activation on cancel and fuel exhaustion
+    for mode in 2 {
+        let fuel_stop = mode == 1;
+        for pc in 6 {
+            var s = wrt::Store {};
+            wrt::store_init(s,eng);
+            wrt::reset_performance_counters(s);
+            let inst,ei = wrt::instantiate_module(eng,s,m);
+            expect(ei);
+            let target,ft = wrt::store_export_func(s,inst,"step");
+            let caller,fc = wrt::store_export_func(s,inst,"run");
+            expect(ft);
+            expect(fc);
+            s.stack.push(wtype::val_i32(5));
+            expect(wrt::push_guest_frame(eng,s,caller.addr,0));
+            s.frames[0].ip = s.frames[0].entry_ip+3;
+            s.stack.push(wtype::val_i32(91));
+            s.stack.push(wtype::val_i32(5));
+            s.fuel_active = true;
+            s.fuel_remaining = 6;
+            let ok,err = wrt::try_compact_leaf(eng,s,leaves,inst,target) { cur =>
+                if cur == pc {
+                    if fuel_stop { s.fuel_remaining = 0; }
+                    else { wrt::store_cancel(s); }
+                }
+            };
+            assert(!ok && err.kind == wtype::ErrorKind.ResourceLimit);
+            assert(err.msg == (if fuel_stop { "fuel exhausted" } else { "execution cancelled" }));
+            assert(s.frames.len == 2);
+            assert(s.frames[0].ip-s.frames[0].entry_ip == 3);
+            let frame = s.frames[1];
+            assert(s.funcs[frame.func_addr].local_idx == 0);
+            assert(frame.ip-frame.entry_ip == pc && frame.stack_base == 1);
+            assert(frame.locals_count == 1 && s.locals[frame.locals_base] == wtype::val_i32(5));
+            assert(s.labels.len == frame.labels_base+1 && s.labels[frame.labels_base].opcode == 0x00);
+            let expected_fuel: u64 = if fuel_stop { 0 } else { (6-pc) as u64 };
+            assert(s.fuel_remaining == expected_fuel);
+            if pc == 0 { assert(s.stack.len == 1 && s.stack[0] == wtype::val_i32(91)); }
+            else if pc == 1 { assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(5)); }
+            else if pc == 2 { assert(s.stack.len == 3 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(5) && s.stack[2] == wtype::val_i32(3)); }
+            else if pc == 3 { assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(15)); }
+            else if pc == 4 { assert(s.stack.len == 3 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(15) && s.stack[2] == wtype::val_i32(1)); }
+            else { assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(16)); }
+            assert(wrt::performance_counters(s).compact_steps == pc as u64);
+        }
+    }
+    // Success and short-fuel decline checks on the same leaf
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    wrt::reset_performance_counters(s);
+    let inst,ei = wrt::instantiate_module(eng,s,m);
+    expect(ei);
+    let target,ft = wrt::store_export_func(s,inst,"step");
+    let caller,fc = wrt::store_export_func(s,inst,"run");
+    expect(ft);
+    expect(fc);
+    s.stack.push(wtype::val_i32(5));
+    expect(wrt::push_guest_frame(eng,s,caller.addr,0));
+    s.stack.push(wtype::val_i32(91));
+    s.stack.push(wtype::val_i32(5));
+    s.fuel_active = true;
+    s.fuel_remaining = 5;
+    let short_ok,short_err = wrt::try_compact_leaf(eng,s,leaves,inst,target) { cur => let _ = cur; };
+    assert(!short_ok && wtype::err_is_ok(short_err) && s.frames.len == 1 && s.stack.len == 2 && s.fuel_remaining == 5);
+    s.fuel_remaining = 6;
+    let run_ok,run_err = wrt::try_compact_leaf(eng,s,leaves,inst,target) { cur => let _ = cur; };
+    assert(run_ok && wtype::err_is_ok(run_err) && s.frames.len == 1 && s.fuel_remaining == 0);
+    assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(16));
+    assert(wrt::performance_counters(s).compact_steps == 6);
+}
+
+fn check_fusions(eng: wrt::Engine&, m: wrt::ModuleHandle, path: const u8[:]) {
+    let count = eng.modules[m.index].bodies_len;
+    var c = wrt::CompactFunction {};
+    var map = wrt::CompactMap {};
+    var f = wrt::CompactFusions {};
+    for body in count {
+        var line: u8[>..] = [];
+        format(line,"fusion ",body);
+        var st = wrt::prepare_compact(eng,m,body,c);
+        if st == wrt::CompactStatus.Ready {
+            st = wrt::prepare_compact_map(eng,m,c,map);
+        }
+        if st == wrt::CompactStatus.Ready {
+            st = wrt::prepare_compact_fusions(eng,m,c,map,f);
+        }
+        if st != wrt::CompactStatus.Ready {
+            assert(f.patterns.len == 0 && f.starts.len == 0 && f.bytes == 0 && f.work == 0);
+            format(line,if st == wrt::CompactStatus.Budget { " Budget" } else { " Unsupported" });
+        } else if f.patterns.len > 0 {
+            assert(wrt::verify_compact_fusions(eng,m,c,map,f));
+            format(line," ",f.work," ",f.bytes," 64 24");
+            for p in f.patterns {
+                if p.length == 3 {
+                    format(line," ",p.first,".",p.input,".",p.rhs);
+                } else {
+                    format(line," ",p.first,".",p.input,".",p.rhs as! i32,".",p.output);
+                }
+            }
+        }
+        print(line);
+    }
+    if !ends_with(path,"/p047/p047_const_local_set.wasm") { return; }
+    assert(wrt::prepare_compact(eng,m,0,c) == wrt::CompactStatus.Ready);
+    assert(wrt::prepare_compact_map(eng,m,c,map) == wrt::CompactStatus.Ready);
+    for damage in 7 {
+        assert(wrt::prepare_compact_fusions(eng,m,c,map,f) == wrt::CompactStatus.Ready && f.patterns.len == 1);
+        assert(wrt::verify_compact_fusions(eng,m,c,map,f));
+        if damage == 0 { f.starts[0] = 0; }
+        if damage == 1 { f.starts[1] = 1; }
+        if damage == 2 { f.starts[0] = 65535; }
+        if damage == 3 { f.patterns[0] = wrt::CompactPattern {0,4,0,7,1}; }
+        if damage == 4 { f.work += 1; }
+        if damage == 5 { f.bytes += 1; }
+        if damage == 6 { f.patterns.clear(); }
+        assert(!wrt::verify_compact_fusions(eng,m,c,map,f));
+    }
+    assert(wrt::prepare_compact_fusions(eng,m,c,map,f,0,wrt::COMPACT_BYTES) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_fusions(eng,m,c,map,f,wrt::COMPACT_WORK,1) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_fusions(eng,m,c,map,f) == wrt::CompactStatus.Ready && f.patterns.len == 1);
+    assert(!wrt::verify_compact_fusions(eng,m,c,map,f,wrt::COMPACT_WORK,f.bytes));
+    let one_i32: wtype::ValType[1] = [wtype::vt_i32()];
+    var entries: bool[>..] = [];
+    entries.resize(c.ops.len+1,false);
+    assert(wrt::recognize_fusion(c.ops,0,one_i32,one_i32,entries).length == 4);
+    for pc in 1..4 {
+        entries[pc] = true;
+        assert(wrt::recognize_fusion(c.ops,0,one_i32,one_i32,entries).length == 0);
+        entries[pc] = false;
+    }
+
+    // P047: internal cancellation at stages 1..4 materializes completed pure prefix
+    let pattern = wrt::CompactPattern {0,4,0,0x7fffffff,1};
+    for stage in 1..4 {
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        wrt::reset_performance_counters(s);
+        let inst,ei = wrt::instantiate_module(eng,s,m);
+        expect(ei);
+        let f_handle,found = wrt::store_export_func(s,inst,"run");
+        expect(found);
+        s.stack.push(wtype::val_i32(0x7fffffff));
+        expect(wrt::push_guest_frame(eng,s,f_handle.addr,0));
+        s.frames[0].ip = s.frames[0].entry_ip+1;
+        s.stack.push(wtype::val_i32(91));
+        s.fuel_active = true;
+        s.fuel_remaining = 10;
+        let err = wrt::execute_compact_fusion(s,pattern) { cur =>
+            if cur == stage { wrt::store_cancel(s); }
+        };
+        assert(err.kind == wtype::ErrorKind.ResourceLimit && err.msg == "execution cancelled");
+        assert(s.frames[0].ip-s.frames[0].entry_ip == stage);
+        assert(s.fuel_remaining == (11-stage) as u64);
+        assert(s.locals[s.frames[0].locals_base+1] == wtype::val_i32(0));
+        if stage == 1 { assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(0x7fffffff)); }
+        else if stage == 2 { assert(s.stack.len == 3 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(0x7fffffff) && s.stack[2] == wtype::val_i32(0x7fffffff)); }
+        else { assert(s.stack.len == 2 && s.stack[0] == wtype::val_i32(91) && s.stack[1] == wtype::val_i32(-2)); }
+    }
+    // Success and short-fuel decline checks on the same fusion
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst,ei = wrt::instantiate_module(eng,s,m);
+    expect(ei);
+    let f_handle,found = wrt::store_export_func(s,inst,"run");
+    expect(found);
+    s.stack.push(wtype::val_i32(0x7fffffff));
+    expect(wrt::push_guest_frame(eng,s,f_handle.addr,0));
+    s.frames[0].ip = s.frames[0].entry_ip+1;
+    s.stack.push(wtype::val_i32(91));
+    s.fuel_active = true;
+    s.fuel_remaining = 2;
+    expect(wrt::execute_compact_fusion(s,pattern) { cur => let _ = cur; });
+    assert(s.frames[0].ip-s.frames[0].entry_ip == 1 && s.stack.len == 2 && s.stack[1] == wtype::val_i32(0x7fffffff));
+    let _ = s.stack.pop();
+    s.fuel_remaining = 10;
+    expect(wrt::execute_compact_fusion(s,pattern) { cur => let _ = cur; });
+    assert(s.frames[0].ip-s.frames[0].entry_ip == 4 && s.fuel_remaining == 7);
+    assert(s.stack.len == 1 && s.stack[0] == wtype::val_i32(91));
+    assert(s.locals[s.frames[0].locals_base+1] == wtype::val_i32(-2));
+}
+
+fn check_module(eng: wrt::Engine&, m: wrt::ModuleHandle, path: const u8[:], input: const u8[:]) {
+    var pm = wrt::PreparedCompactModule {};
+    var calls = wrt::CompactCallTypes {};
+    var memories = wrt::CompactMemoryTypes {};
+    let has_calls = wrt::prepare_compact_call_types(eng,m,calls);
+    let has_mems = wrt::prepare_compact_memory_types(eng,m,memories);
+    var line: u8[>..] = [];
+    line.append("module");
+    if wrt::prepare_compact_module(eng,m,pm) {
+        assert(has_calls && has_mems && wrt::verify_compact_module(eng,m,calls,memories,pm));
+        var accepted: i64 = 0;
+        for s in pm.slots { if s.kind != wrt::PREPARED_NONE { accepted += 1; } }
+        format(line," ",accepted," ",pm.declined," ",pm.attempted_work," ",pm.retained_bytes," ",if pm.has_inline { 1 } else { 0 });
+        for s in pm.slots {
+            if s.kind == wrt::PREPARED_NONE { line.append(" -"); }
+            else if s.kind == wrt::PREPARED_WHOLE {
+                format(line," W.",if s.has_calls { 1 } else { 0 },".",if s.has_memory { 1 } else { 0 },".",if s.has_fusions { 1 } else { 0 });
+            } else {
+                format(line," P.",s.prefix_bytes,".",if s.has_calls { 1 } else { 0 });
+            }
+        }
+    } else {
+        assert(pm.slots.len == 0 && pm.retained_bytes == 0 && pm.attempted_work == 0 && !pm.has_inline);
+    }
+    print(line);
+
+    let large: i64 = 0x7fffffffffffffff;
+    if ends_with(path,"/p043/scalar-widths.wasm") {
+        // P045: 18 whole-module certificate corruption cases
+        for damage in 18 {
+            assert(wrt::prepare_compact_module(eng,m,pm));
+            assert(wrt::verify_compact_module(eng,m,calls,memories,pm));
+            let s0 = pm.slots[0];
+            assert(s0.kind == wrt::PREPARED_WHOLE);
+            if damage == 0 { pm.ops[s0.ops_start].form = 0xffff; }
+            else if damage == 1 {
+                var idx = s0.ops_start;
+                while pm.ops[idx].form != wrt::COMPACT_SIDE { idx += 1; }
+                pm.ops[idx].aux = 0xffffffff;
+            }
+            else if damage == 2 { pm.origins[s0.ops_start].checkpoint = false; }
+            else if damage == 3 { pm.origins[s0.ops_start].fuel = 0; }
+            else if damage == 4 { pm.slots[0].source.index += 1; }
+            else if damage == 5 { pm.s2c[s0.s2c_start] = 1; }
+            else if damage == 6 { pm.slots[0].blk_len = 0; }
+            else if damage == 7 { pm.slots[0].acc_len = 0; }
+            else if damage == 8 { pm.slots[0].has_calls = !pm.slots[0].has_calls; }
+            else if damage == 9 { pm.retained_bytes = large; }
+            else if damage == 10 { pm.attempted_work += 1; }
+            else if damage == 11 { pm.declined += 1; }
+            else if damage == 12 { let _ = pm.slots.pop(); }
+            else if damage == 13 {
+                let tmp = pm.slots[0];
+                pm.slots[0] = pm.slots[1];
+                pm.slots[1] = tmp;
+            }
+            else if damage == 14 { pm.mtargets[s0.mtgt_start] = large; }
+            else if damage == 15 { pm.succs[s0.succ_start].first = large; }
+            else if damage == 16 { pm.slots[0].c2s_len = 0; }
+            else if damage == 17 { pm.origins[s0.ops_start].effect = wrt::source_effect(0xe6); }
+            assert(!wrt::verify_compact_module(eng,m,calls,memories,pm));
+        }
+    } else if ends_with(path,"/p115/handoff.wasm") {
+        // P045: 6 prefix corruption cases + foreign module check + overflow charge
+        for damage in 6 {
+            assert(wrt::prepare_compact_module(eng,m,pm));
+            var pi: i64 = -1;
+            for slot,j in pm.slots {
+                if slot.kind == wrt::PREPARED_PREFIX { pi = j; break; }
+            }
+            assert(pi >= 0);
+            if damage == 0 { pm.slots[pi].prefix_boundary.pc -= 1; }
+            else if damage == 1 { pm.slots[pi].prefix_boundary.checkpoint = false; }
+            else if damage == 2 { pm.ops[pm.slots[pi].ops_start].form = 0xffff; }
+            else if damage == 3 { pm.slots[pi].prefix_bytes = large; }
+            else if damage == 4 { pm.slots[pi].has_calls = !pm.slots[pi].has_calls; }
+            else if damage == 5 { pm.slots[pi].body = large; }
+            assert(!wrt::verify_compact_module(eng,m,calls,memories,pm));
+        }
+        assert(wrt::prepare_compact_module(eng,m,pm));
+        var opool = wdec::Module {};
+        var oeng = wrt::Engine {pool:opool,..};
+        expect(wrt::engine_init(oeng,eng.config));
+        let om,oe = wrt::engine_compile_module(oeng,input);
+        expect(oe);
+        assert(wrt::prepare_function_plans(oeng,om));
+        var ocalls = wrt::CompactCallTypes {};
+        var omems = wrt::CompactMemoryTypes {};
+        assert(wrt::prepare_compact_call_types(oeng,om,ocalls));
+        assert(wrt::prepare_compact_memory_types(oeng,om,omems));
+        assert(!wrt::verify_compact_module(oeng,om,ocalls,omems,pm));
+        assert(wrt::compact_preparation_charge(eng,m,eng.modules[m.index].bodies_start,large,wrt::COMPACT_WORK) < 0);
+    } else if ends_with(path,"/integration_numeric_control.wasm") {
+        // P045: all four lowering and verifier faults discard partial publication and fall back cleanly
+        let faults: u8[4] = [wrt::COMPACT_FAULT_LOWER_ALLOC,wrt::COMPACT_FAULT_LOWER_WORK,
+                             wrt::COMPACT_FAULT_VERIFY_ALLOC,wrt::COMPACT_FAULT_VERIFY_WORK];
+        for fault in faults {
+            assert(!wrt::prepare_compact_module(eng,m,pm,fault));
+            assert(pm.slots.len == 0 && pm.retained_bytes == 0 && pm.attempted_work == 0 && !pm.has_inline);
+            var s = wrt::Store {};
+            wrt::store_init(s,eng);
+            wrt::reset_performance_counters(s);
+            let inst,ei = wrt::instantiate_module(eng,s,m);
+            expect(ei);
+            let f,ef = wrt::store_export_func(s,inst,"run");
+            expect(ef);
+            let arg: wtype::Value[1] = [wtype::val_i32(32)];
+            let out = wrt::invoke_func(eng,s,f.addr,arg);
+            expect(out.err);
+            assert(out.kind == wrt::OutcomeKind.Returned && out.results_len == 1);
+            assert(s.last_results[out.results_start] == wtype::val_i32(64));
+            assert(wrt::performance_counters(s).compact_steps == 0);
+        }
+    } else if ends_with(path,"/integration_ref_entry_control.wasm") {
+        assert(!wrt::prepare_compact_module(eng,m,pm));
+        assert(pm.slots.len == 0 && pm.retained_bytes == 0);
+    } else if ends_with(path,"/integration_gc_prefix.wasm") {
+        // Feature-disabled MVP engine rejects GC fixture and invalid binary
+        var mpool = wdec::Module {};
+        var meng = wrt::Engine {pool:mpool,..};
+        var mcfg = wtype::config_default();
+        mcfg.features = wtype::features_mvp();
+        expect(wrt::engine_init(meng,mcfg));
+        let _,egc = wrt::engine_compile_module(meng,input);
+        assert(!wtype::err_is_ok(egc));
+        let bad: u8[11] = [0,0x61,0x73,0x6d,1,0,0,0,0x0a,1,0xff];
+        let _,ebad = wrt::engine_compile_module(meng,bad);
+        assert(!wtype::err_is_ok(ebad));
+    } else if ends_with(path,"/compact/long_metadata.wasm") {
+        assert(!wrt::prepare_compact_module(eng,m,pm));
+        assert(pm.slots.len == 0 && pm.retained_bytes == 0);
+    }
+}
+
 fn main() {
     wide();
     var pool = wdec::Module {};
@@ -387,6 +748,9 @@ fn main() {
         rejected(c);
         assert(wrt::prepare_function_plans(eng,m));
         assert(wrt::prepare_compact(eng,m,large,c) == wrt::CompactStatus.Plan);
+        check_module(eng,m,argv[i],input);
+        check_leaves(eng,m,argv[i]);
+        check_fusions(eng,m,argv[i]);
         prefixes(eng,m,argv[i]);
         let count = eng.modules[m.index].bodies_len;
         for body in count {

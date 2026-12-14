@@ -379,11 +379,23 @@ The [prefix planner](../src/runtime/compact_prefix.goose) records the longest su
 
 Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The P114 observer compares every record and exit against Rust across the [compact storage corpus](#compact-instruction-storage). Of 633 bodies, 566 admitted prefixes with 1,575 operations. Of those prefixes, 69 contained calls. Both implementations declined 65 at entry and two on budget. In the GC prefix fixture the first 67 instructions are eligible and instruction 67 is the original struct allocation. The [Goose harness](../src/test_compact.goose) checks 14 mutations of the records, ownership, charges and exit there. Prefix admission alone does not establish that the module as a whole fits the work and storage budgets.
 
+#### Compact fusions and inline leaves
+
+The [fusion and leaf planners](../src/runtime/compact_groups.goose) identify pure 3-op (`local.get; local.get; i32.add`) and 4-op (`local.get; i32.const; i32.add; local.set`) integer groups with no interior control entry, plus 6-instruction unary `i32` affine leaf functions (`x * mul + add`). Their [step helpers](../src/runtime/compact_steps.goose) charge logical stack height, fuel and cancellation at every source boundary and materialize either the completed pure prefix or a restored guest activation frame above untouched caller operands on interruption.
+
+Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The P047 and P050 observers run all four Rust library tests alongside [the Goose harness](../src/test_compact.goose). Across all 166 modules and 633 bodies, Rust and Goose matched 40 fusion groups in 33 bodies (48 unsupported, three over budget) and two inline leaves in two leaf tables. The Goose checks also verify corruption rejection, interior branch exclusion, internal cancellation at every fusion stage and logical frame restoration across all six leaf boundaries on cancellation and fuel exhaustion.
+
+#### Compact whole-module certificates
+
+The [whole-module certificate planner](../src/runtime/compact_module.goose) prepares call directories, memory directories, optional inline leaves and every eligible whole numeric function or straight-line prefix under the shared module work and byte budgets, then verifies the assembled module before publication. Fault injection covers lowering and verifier allocation/work failures, discarding partial publication cleanly so execution falls back to decoded dispatch.
+
+Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The P045 observer runs all three Rust library tests and compares whole-module preparation across all 166 modules. Rust and Goose matched 149 prepared modules (463 whole bodies, 141 prefix bodies and 17 declined slots) and declined the same 17 modules, matching exact attempted work, retained bytes and slot flags on every module. The [Goose harness](../src/test_compact.goose) also replays all 18 whole-module corruption cases, six prefix corruption cases, foreign-module rejection, charge overflow, all four lowering/verifier fault modes, all-decline rollback and MVP feature rejection.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 187 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 194 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -399,6 +411,8 @@ The following comparisons select 187 distinct library tests alongside Goose chec
 | [Compact call bindings](#compact-call-bindings) | 6 |
 | [Compact scalar memory access](#compact-scalar-memory-access) | 3 |
 | [Compact instruction prefixes](#compact-instruction-prefixes) | 3 |
+| [Compact fusions and inline leaves](#compact-fusions-and-inline-leaves) | 4 |
+| [Compact whole-module certificates](#compact-whole-module-certificates) | 3 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -411,7 +425,7 @@ The following comparisons select 187 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 43 names include 42 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 36 names include 35 in `execution::register` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

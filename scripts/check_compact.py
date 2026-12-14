@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay P036, P037, P040 and P114 and compare compact storage, budgets and source maps."""
+"""Replay P036, P037, P040, P045, P047, P050 and P114 and compare compact storage, budgets, source maps, fusions, leaves and whole-module certificates."""
 import argparse
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ from test import build_test
 
 
 # Append one observer to the private Rust test module in a temporary
-# workspace. The twenty-two original tests run unmodified alongside it.
+# workspace. The twenty-nine original tests run unmodified alongside it.
 CAPTURE = r"""
 #[test]
 fn p036_capture() {
@@ -30,6 +30,9 @@ fn p036_capture() {
         std::mem::size_of::<ValType>()).unwrap();
     for path in std::fs::read_to_string(base.join("paths")).unwrap().lines() {
         let (_,module) = p036_module(&std::fs::read(path).unwrap());
+        lower_scalar::capture(&mut output,&module);
+        inline::capture(&mut output,&module);
+        fuse::capture(&mut output,&module);
         prefix::capture(&mut output,&module);
         for body in 0..module.data.inner.decoded().code.len() {
             match CompactFunction::from_module(&module,body,usize::MAX,usize::MAX) {
@@ -115,6 +118,82 @@ pub(super) fn capture(out: &mut impl std::io::Write, m: &Module) {
 """
 
 
+FUSE_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, m:&Module) {
+    for body in 0..m.data.inner.decoded().code.len() {
+        write!(out,"fusion {body}").unwrap();
+        let data=CompactFunction::from_module(m,body,MAX_WORK,MAX_BYTES).and_then(|c| {
+            let map=SourceMap::bounded(&c,m,MAX_WORK,MAX_BYTES)?;
+            let found=Fusions::prepare(&c,m,&map,MAX_WORK,MAX_BYTES)?;
+            if let Some(ref f)=found {assert!(f.verify(&c,m,&map,MAX_WORK,MAX_BYTES));}
+            Ok(found)
+        });
+        match data {
+            Err(e)=>write!(out," {e:?}").unwrap(),
+            Ok(None)=>(),
+            Ok(Some(f))=>{
+                write!(out," {} {} {} {}",f.work,f.bytes,std::mem::size_of::<Fusions>(),std::mem::size_of::<Pattern>()).unwrap();
+                for pattern in f.patterns {
+                    match pattern {
+                        Pattern::AddLocals{first,left,right}=>write!(out," {first}.{left}.{right}").unwrap(),
+                        Pattern::AddConstantSet{first,input,constant,output}=>write!(out," {first}.{input}.{constant}.{output}").unwrap(),
+                    }
+                }
+            }
+        }
+        writeln!(out).unwrap();
+    }
+}
+"""
+
+
+LEAF_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, m:&Module) {
+    write!(out,"leaf {}",Leaves::charge(m).unwrap()).unwrap();
+    if let Some(table)=Leaves::prepare(m,MAX_WORK,MAX_BYTES) {
+        assert!(table.verify(m,MAX_WORK,MAX_BYTES));
+        write!(out," {} {} {}",table.bytes,std::mem::size_of::<Leaves>(),std::mem::size_of::<Option<Leaf>>()).unwrap();
+        for leaf in table.entries.iter().flatten() {
+            write!(out," {}.{}.{}",leaf.body,leaf.multiplier,leaf.addend).unwrap();
+        }
+    }
+    writeln!(out).unwrap();
+}
+"""
+
+
+MODULE_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, m: &Module) {
+    write!(out, "module").unwrap();
+    if let Some(p) = PreparedModule::prepare(m) {
+        let calls = super::super::calls::CallTypes::prepare(m, MAX_WORK, MAX_BYTES).unwrap();
+        let memories = super::memory::MemoryTypes::prepare(m, MAX_WORK, MAX_BYTES).unwrap();
+        assert!(p.verify(m, &calls, &memories));
+        assert_eq!(std::mem::size_of::<PreparedModule>(), 104);
+        assert_eq!(std::mem::size_of::<Option<PreparedFunction>>(), 112);
+        let accepted = p.functions.iter().filter(|f| f.is_some()).count();
+        write!(out, " {} {} {} {} {}", accepted, p.declined, p.attempted_work, p.retained_bytes,
+               p.inline.is_some() as u8).unwrap();
+        for f in &p.functions {
+            match f {
+                None => write!(out, " -").unwrap(),
+                Some(PreparedFunction::Whole(w)) => write!(
+                    out, " W.{}.{}.{}", w.has_calls as u8, w.memory.is_some() as u8, w.fusions.is_some() as u8
+                ).unwrap(),
+                Some(PreparedFunction::Prefix(pr)) => write!(
+                    out, " P.{}.{}", pr.bytes, pr.has_calls as u8
+                ).unwrap(),
+            }
+        }
+    }
+    writeln!(out).unwrap();
+}
+"""
+
+
 def tiny_modules(source):
     # Reuse the P037 no-else tail call and both typed reference branches.
     # Return bytes so both runtimes admit them through normal validation.
@@ -145,6 +224,12 @@ def collect(root, tmp):
         f.write(CONTROL_OBSERVER)
     with (crate / "src/execution/compact/prefix.rs").open("a") as f:
         f.write(PREFIX_OBSERVER)
+    with (crate / "src/execution/compact/fuse.rs").open("a") as f:
+        f.write(FUSE_OBSERVER)
+    with (crate / "src/execution/compact/inline.rs").open("a") as f:
+        f.write(LEAF_OBSERVER)
+    with (crate / "src/execution/compact/lower_scalar.rs").open("a") as f:
+        f.write(MODULE_OBSERVER)
     fixtures = root / "crates/wtime-runtime/tests/fixtures"
     paths = sorted((fixtures / "performance").rglob("*.wasm"))
     paths.append(fixtures / "feature_profiles/reference_types.wasm")
@@ -156,9 +241,12 @@ def collect(root, tmp):
                                      "--", "execution::compact::ir::tests::p036_",
                                      "execution::compact::ir::source_map::tests::p037_",
                                      "execution::compact::ir::lower_control::p040_private",
-                                     "execution::compact::ir::prefix::tests::p114_"],
+                                     "execution::compact::ir::lower_scalar::tests::p045_",
+                                     "execution::compact::ir::prefix::tests::p114_",
+                                     "execution::compact::ir::fuse::tests::p047_",
+                                     "execution::compact::ir::inline::tests::p050_"],
                                     text=True, cwd=crate, env=env)
-    if "23 passed; 0 failed; 0 ignored;" not in tests:
+    if "30 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError(tests)
     return paths
 
@@ -180,6 +268,27 @@ def main():
         fixtures = root / "crates/wtime-runtime/tests/fixtures"
         goose = subprocess.check_output([exe, "--allow-files", fixtures, "--allow-files", tmp, "--", *paths],
                                         text=True, timeout=60).splitlines()
+        mods_r = [line for line in rust if line.startswith("module")]
+        mods_g = [line for line in goose if line.startswith("module")]
+        if len(mods_r) != 166 or mods_r != mods_g:
+            for i, (r, g) in enumerate(zip(mods_r, mods_g)):
+                if r != g:
+                    raise AssertionError(f"module {i} ({paths[i].name}) differs, Rust {r[:220]} and Goose {g[:220]}")
+            raise AssertionError(f"expected 166 module rows, got {len(mods_r)} and {len(mods_g)}")
+        leaves_r = [line for line in rust if line.startswith("leaf ")]
+        leaves_g = [line for line in goose if line.startswith("leaf ")]
+        if len(leaves_r) != 166 or leaves_r != leaves_g:
+            for i, (r, g) in enumerate(zip(leaves_r, leaves_g)):
+                if r != g:
+                    raise AssertionError(f"leaf {i} differs, Rust {r[:180]} and Goose {g[:180]}")
+            raise AssertionError(f"expected 166 leaf rows, got {len(leaves_r)} and {len(leaves_g)}")
+        fusions_r = [line for line in rust if line.startswith("fusion ")]
+        fusions_g = [line for line in goose if line.startswith("fusion ")]
+        if len(fusions_r) != 633 or fusions_r != fusions_g:
+            for i, (r, g) in enumerate(zip(fusions_r, fusions_g)):
+                if r != g:
+                    raise AssertionError(f"fusion {i} differs, Rust {r[:180]} and Goose {g[:180]}")
+            raise AssertionError(f"expected 633 fusion rows, got {len(fusions_r)} and {len(fusions_g)}")
         prefixes = [line for line in rust if line.startswith("prefix ")]
         observed = [line for line in goose if line.startswith("prefix ")]
         if len(prefixes) != 633 or prefixes != observed:
@@ -187,8 +296,8 @@ def main():
                 if r != g:
                     raise AssertionError(f"prefix {i} differs, Rust {r[:180]} and Goose {g[:180]}")
             raise AssertionError(f"expected 633 prefixes, got {len(prefixes)} and {len(observed)}")
-        rust = [line for line in rust if not line.startswith("prefix ")]
-        goose = [line for line in goose if not line.startswith("prefix ")]
+        rust = [line for line in rust if not line.startswith(("module", "prefix ", "fusion ", "leaf "))]
+        goose = [line for line in goose if not line.startswith(("module", "prefix ", "fusion ", "leaf "))]
         if len(rust) != 633 or len(goose) != len(rust) or len(paths) != 166:
             raise AssertionError(f"expected 166 modules and 633 bodies, got {len(paths)}, {len(rust)}, {len(goose)}")
         ops = sides = declines = maps = verified = edges = unsupported = 0
@@ -217,7 +326,7 @@ def main():
                 maps += 1
                 verified += int(rest[2])
                 edges += sum(targets.count(".") for targets in rest[3:])
-        print(f"22 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
+        print(f"29 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
               f"{sides} side operands and {declines} budget declines")
         print(f"{maps} maps matched with {edges} edges, {verified} within verification budget, "
               f"{unsupported} unsupported")
@@ -231,6 +340,23 @@ def main():
             raise AssertionError("unexpected prefix coverage")
         print(f"{len(accepted)} prefixes matched with {count} operations, {calls} containing calls, "
               f"{rejected} unsupported and {capped} over budget")
+        leaf_tables = [l.split() for l in leaves_r if len(l.split()) > 2]
+        leaf_entries = sum(len(l) - 5 for l in leaf_tables)
+        fuse_groups = [f.split() for f in fusions_r if len(f.split()) > 3]
+        fuse_patterns = sum(len(f) - 6 for f in fuse_groups)
+        fuse_unsup = sum(f.endswith(" Unsupported") for f in fusions_r)
+        fuse_budget = sum(f.endswith(" Budget") for f in fusions_r)
+        if (len(leaf_tables), leaf_entries, len(fuse_groups), fuse_patterns, fuse_unsup, fuse_budget) != (2, 2, 33, 40, 48, 3):
+            raise AssertionError("unexpected fusion/leaf coverage")
+        print(f"{len(fuse_groups)} bodies matched {fuse_patterns} fusion groups ({fuse_unsup} unsupported, {fuse_budget} over budget); "
+              f"{len(leaf_tables)} leaf tables matched {leaf_entries} inline leaves")
+        mod_ok = [m.split() for m in mods_r if len(m.split()) > 1]
+        mod_whole = sum(tok.startswith("W.") for m in mod_ok for tok in m[6:])
+        mod_pref = sum(tok.startswith("P.") for m in mod_ok for tok in m[6:])
+        mod_decl = sum(tok == "-" for m in mod_ok for tok in m[6:])
+        if (len(mod_ok), mod_whole, mod_pref, mod_decl) != (149, 463, 141, 17):
+            raise AssertionError("unexpected prepared module coverage")
+        print(f"{len(mod_ok)}/{len(mods_r)} prepared modules matched ({mod_whole} whole, {mod_pref} prefix, {mod_decl} declined slots)")
 
 
 if __name__ == "__main__":
