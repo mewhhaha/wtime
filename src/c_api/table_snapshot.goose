@@ -10,6 +10,7 @@ import wasi.store_machine;
 import aot.store_metadata;
 import aot.store_layout;
 import c_api.native;
+import c_api.function_snapshot;
 import c_api.cont_snapshot;
 import c_api.heap_snapshot;
 
@@ -60,7 +61,10 @@ fn index_tables(data: const u8[:], at: i64, entries: TableWire[>..]&) -> i64, co
         let funcs = binary::u32le(data,pos+13);
         pos += 17;
         let targets = pos;
-        pos += 13*(funcs as i64);
+        for j in funcs {
+            pos = function_end(data,pos+4);
+            if pos < 0 { return at,CONT_EOF; }
+        }
         if !binary::range_ok(data,pos,4) { return at,CONT_EOF; }
         let conts = binary::u32le(data,pos);
         if funcs != 0 && conts != 0 { return at,CONT_LAYOUT; }
@@ -69,15 +73,17 @@ fn index_tables(data: const u8[:], at: i64, entries: TableWire[>..]&) -> i64, co
         if !binary::range_ok(data,pos,12*(conts as i64)) { return at,CONT_EOF; }
         pos += 12*(conts as i64);
         let start = if funcs != 0 { targets } else { handles };
-        let stride: i64 = if funcs != 0 { 13 } else { 12 };
+        var p = start;
         var prev: i64 = -1;
         for j in funcs+conts {
-            let p = start+stride*j;
             let idx = binary::u32le(data,p);
             if idx >= length || idx <= prev { return at,TABLE_OFFSET; }
             if funcs != 0 {
-                if data[p+4] != 0 { return at,CONT_UNSUPPORTED; }
-            } else if binary::u64le(data,p+4) == 0 { return at,TABLE_OFFSET; }
+                p = function_end(data,p+4);
+            } else {
+                if binary::u64le(data,p+4) == 0 { return at,TABLE_OFFSET; }
+                p += 12;
+            }
             prev = idx as i64;
         }
         entries.push(TableWire { length,start,funcs+conts,funcs != 0,false });
@@ -132,7 +138,7 @@ fn capture_tables(m: const wdec::Module&, meta: const waot::StoreMeta&, ctx: u64
             if functions {
                 let idx = target_index(ctx,meta.func_types.len,value);
                 if idx < 0 { return CONT_UNSUPPORTED; }
-                write_target(out,owner,idx as u32);
+                encode_function(out,owner,m.imported_funcs as u32,idx as u32);
             } else {
                 roots.push(value);
                 binary::write_u64le(out,value);
@@ -193,11 +199,10 @@ fn prepare_tables(fs: const wwasi::FiberStore&, m: const wdec::Module&, meta: co
         for j in t.count {
             staged.offsets.push(binary::u32le(data,pos));
             if functions {
-                let idx = binary::u32le(data,pos+9);
-                if binary::u32le(data,pos+5) != owner || idx >= meta.func_types.len ||
-                    !wval::heap_matches(m,wtype::heap_exact(meta.func_types[idx]),ty.heap) { return CONT_MISMATCH; }
-                staged.values.push(load(load(ctx+160)+8*(idx as u64)));
-                pos += 13;
+                let record = resolve_function(m,meta,ctx,owner,data,pos+4,ty);
+                if record == 0 { return CONT_MISMATCH; }
+                staged.values.push(record);
+                pos = function_end(data,pos+4);
             } else {
                 let key = binary::u64le(data,pos+4);
                 let msg = check_cont_word(m,fs,ty,key);

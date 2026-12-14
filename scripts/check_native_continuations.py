@@ -1,7 +1,6 @@
 """Run locked stack-switching scripts through both compilers on both x64 Stores."""
 import argparse
 from collections import Counter
-from contextlib import ExitStack
 import ctypes as c
 from hashlib import sha256
 import json
@@ -13,7 +12,8 @@ import tempfile
 
 from test import build_linux_test
 from check_native_descriptors import encode_script
-from check_native_scalars import KINDS, ROOT, Bytes, Val, bindings, build_store_client, message, serialize
+from check_native_snapshots import c_snapshots, store_fixtures
+from check_native_scalars import KINDS, ROOT, Val, bindings, build_store_client, message, serialize
 
 
 def encode(cache, tmp, conf):
@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=75, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 27 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=78, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 30 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -272,6 +272,7 @@ def c_calls(library, cases):
 def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
     fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested", "tables")}
+    fixtures["host-start"] = ROOT / "tests/fixtures/c-api/continuation-callback.wat"
     fixtures["graph"] = ROOT / "tests/fixtures/c-api/snapshot-graph.wat"
     fixtures["functions"] = ROOT / "tests/fixtures/c-api/core.wat"
     for keys, name in (
@@ -303,6 +304,7 @@ def callback_fixtures(root, tmp, conf):
                   (func $setup (param $ext externref)""")
             fixtures[key] = tmp / f"{key}.wat"
             fixtures[key].write_text(wat)
+    store_fixtures(root, tmp, conf, fixtures)
     binaries = {}
     for key, source in fixtures.items():
         binaries[key] = tmp / f"{key}.wasm"
@@ -426,206 +428,6 @@ def stack_lifetime(client, fixtures, cases):
           ["ok i32:500500", "stacks 0", "warm 1"] * 2)
     print(f"{client}: idle collection preserved global, table, struct, bound and nested continuation roots")
     print(f"{client}: two 1,000-yield calls left one scrubbed 64 KiB stack and no active stacks")
-
-
-def c_snapshots(libraries, image, case):
-    """Exchange original bytes across independent Engines and verify one-shot handles."""
-    counter = case == "restore"
-    with ExitStack() as cleanup:
-        clients = []
-        for path in libraries:
-            lib = bindings(path)
-            ptr = c.c_void_p
-            for name, result, *args in (
-                ("store_capture_snapshot", ptr, ptr, c.POINTER(ptr)),
-                ("snapshot_to_bytes", ptr, ptr, c.POINTER(Bytes)),
-                ("snapshot_from_bytes", ptr, c.c_char_p, c.c_size_t, c.POINTER(ptr)),
-                ("snapshot_delete", None, ptr),
-                ("store_restore_snapshot", ptr, ptr, ptr),
-            ):
-                fn = getattr(lib, "wtime_" + name)
-                fn.argtypes, fn.restype = args, result
-            err = ptr()
-            engine = lib.wtime_engine_new(None, c.byref(err))
-            assert engine, message(lib, err)
-            cleanup.callback(lib.wtime_engine_delete, engine)
-            mod = lib.wtime_module_deserialize(engine, image, len(image), c.byref(err))
-            assert mod, message(lib, err)
-            cleanup.callback(lib.wtime_module_delete, mod)
-            store = lib.wtime_store_new(engine, c.byref(err))
-            assert store, message(lib, err)
-            cleanup.callback(lib.wtime_store_delete, store)
-            instance = lib.wtime_instance_new(store, mod, c.byref(err))
-            assert instance, message(lib, err)
-            cleanup.callback(lib.wtime_instance_delete, instance)
-            clients.append((lib, store, instance))
-
-        def capture(lib, store):
-            snap = lib.wtime_store_capture_snapshot(store, c.byref(err))
-            assert snap, message(lib, err)
-            cleanup.callback(lib.wtime_snapshot_delete, snap)
-            data = Bytes()
-            status = lib.wtime_snapshot_to_bytes(snap, c.byref(data))
-            assert not status, message(lib, status)
-            raw = c.string_at(data.data, data.len)
-            lib.wtime_bytes_delete(c.byref(data))
-            assert sha256(raw[:-32]).digest() == raw[-32:]
-            if case == "pool":
-                assert len(raw) == 4065
-            return raw
-
-        def content(raw):
-            # Empty heap. The producer's old-space base can vary between collections.
-            assert raw[25:33] == bytes(8)
-            return raw[:17] + raw[25:-32]
-
-        def call(lib, store, instance, name, want=None, arg=None):
-            value, out = Val(0, arg or 0), Val()
-            status = lib.wtime_instance_call(store, instance, name, c.byref(value), int(arg is not None),
-                                             c.byref(out), int(want is not None))
-            if isinstance(want, str):
-                assert message(lib, status) == want
-                return
-            assert not status, message(lib, status)
-            if want is not None:
-                assert (out.kind, out.bits) == (0, want), (name, out.bits, want)
-
-        def restore(client, raw):
-            lib, store, _ = client
-            snap = lib.wtime_snapshot_from_bytes(raw, len(raw), c.byref(err))
-            assert snap, message(lib, err)
-            cleanup.callback(lib.wtime_snapshot_delete, snap)
-            return message(lib, lib.wtime_store_restore_snapshot(store, snap))
-
-        if case == "graph":
-            empty = [capture(*client[:2]) for client in clients]
-            for client in clients:
-                call(*client, b"build", arg=30)
-            wires = [capture(*client[:2]) for client in clients]
-            for client, before, wire in zip(clients, reversed(empty), reversed(wires)):
-                size = struct.unpack_from("<I", wire, 25)[0]
-                assert size == 2104, size
-                call(*client, b"build", arg=100)
-                # Recompute the digest so both readers check the card index.
-                payload = bytearray(wire[:-32])
-                payload[33 + size] ^= 8
-                reason = restore(client, bytes(payload) + sha256(payload).digest())
-                assert "card index" in reason, reason
-                call(*client, b"bump", 108, 1)
-                problem = restore(client, wire)
-                assert problem is None, problem
-                call(*client, b"bump", 42, 5)
-                assert restore(client, before) is None
-                assert content(capture(*client[:2])) == content(before)
-                assert restore(client, wire) is None
-                call(*client, b"bump", 38, 1)
-            print("Both hosts restored a cyclic graph with 520 aliases and rejected a mismatched card index")
-            return
-
-        if case == "managed":
-            for client in clients:
-                call(*client, b"setup")
-            wires = [capture(*client[:2]) for client in clients]
-            for client, wire in zip(clients, reversed(wires)):
-                assert struct.unpack_from("<I", wire, 25)[0] == 112
-                call(*client, b"bump_box", 101, 100)
-                problem = restore(client, wire)
-                assert problem is None, problem
-                call(*client, b"bump_box", 2, 1)
-                # Allocate more than the Goose native heap before resuming.
-                call(*client, b"churn", arg=600000)
-                call(*client, b"run_all", 1598, 10)
-                call(*client, b"resume_consumed", "continuation already consumed")
-                problem = restore(client, wire)
-                assert problem is None, problem
-                call(*client, b"bump_box", 3, 2)
-                call(*client, b"run_all", 1638, 20)
-            print("Both hosts restored bound heap objects, nested handles and four independent roots")
-            return
-
-        if case == "functions":
-            initial = [capture(*client[:2]) for client in clients]
-            for client in clients:
-                call(*client, b"extend", 1)
-                call(*client, b"indirect", 42)
-            grown = [capture(*client[:2]) for client in clients]
-            assert content(initial[0]) == content(initial[1])
-            assert content(grown[0]) == content(grown[1])
-            for client, before, after in zip(clients, reversed(initial), reversed(grown)):
-                assert restore(client, before) is None
-                assert content(capture(*client[:2])) == content(before)
-                assert restore(client, after) is None
-                call(*client, b"indirect", 42)
-            print("Both hosts exchanged a grown function table and restored its original length")
-            return
-
-        if case in ("bound", "nested", "tables"):
-            for client in clients:
-                call(*client, b"bind", arg=10)
-            bound = [capture(lib, store) for lib, store, _ in clients]
-            assert content(bound[0]) == content(bound[1]), case
-            consumed = []
-            for client, wire in zip(clients, reversed(bound)):
-                call(*client, b"bind", arg=99)
-                assert restore(client, wire) is None
-                assert restore(client, wire) is None
-                call(*client, b"finish", 42, 9)
-                consumed.append(capture(*client[:2]))
-            assert content(consumed[0]) == content(consumed[1]), case
-            for client, before, after in zip(clients, reversed(bound), reversed(consumed)):
-                assert restore(client, before) is None
-                assert restore(client, after) is None
-                call(*client, b"finish", "continuation already consumed", 9)
-                assert restore(client, before) is None
-                call(*client, b"finish", 43, 10)
-            print(f"{case}: both hosts restored bound and consumed handles, including repeated restore")
-            return
-
-        if case == "typed":
-            for client in clients:
-                call(*client, b"init")
-            wires = [capture(lib, store) for lib, store, _ in clients]
-            assert content(wires[0]) == content(wires[1])
-            for client, peer in zip(clients, reversed(wires)):
-                assert restore(client, peer) is None
-                # Replay the two type and generation checks from stack_switching.rs.
-                pos = peer.index(struct.pack("<Q", (1 << 32) | 1))
-                for key, reason in (((1 << 32) | 2, "mismatch"), ((2 << 32) | 1, "outside arena")):
-                    payload = bytearray(peer[:-32])
-                    struct.pack_into("<Q", payload, pos, key)
-                    assert reason in restore(client, bytes(payload) + sha256(payload).digest())
-                    assert content(capture(*client[:2])) == content(peer)
-            print("Both hosts rejected mismatched and future-generation handles before mutation")
-            return
-
-        # The C ABI exposes scalar globals but cannot publish the Rust
-        # test's separate Rooted<EqRef>. Check the counter before and after.
-        if counter:
-            for client in clients:
-                call(*client, b"set_counter", arg=999)
-        wires = [capture(lib, store) for lib, store, _ in clients]
-        assert content(wires[0]) == content(wires[1])
-        for client, peer in zip(clients, reversed(wires)):
-            lib, store, instance = client
-            if counter:
-                call(*client, b"set_counter", arg=10)
-            snap = lib.wtime_snapshot_from_bytes(peer, len(peer), c.byref(err))
-            assert snap, message(lib, err)
-            cleanup.callback(lib.wtime_snapshot_delete, snap)
-            call(*client, b"park_cont" if counter else b"park_two_fibers", 1)
-            suffix = " StoreSnapshot while live suspended stack-switching continuation fibers exist"
-            assert not lib.wtime_store_capture_snapshot(store, c.byref(err))
-            assert message(lib, err) == "cannot capture" + suffix
-            assert message(lib, lib.wtime_store_restore_snapshot(store, snap)) == "cannot restore" + suffix
-            if counter:
-                call(*client, b"get_counter", 10)
-            call(*client, b"resume_cont" if counter else b"finish_parked", 42)
-            status = lib.wtime_store_restore_snapshot(store, snap)
-            assert not status, message(lib, status)
-            if counter:
-                call(*client, b"get_counter", 999)
-            assert content(capture(lib, store)) == content(peer)
-        print("Both C hosts rejected live suspended snapshots and restored each other's idle snapshots")
 
 
 def c_pool(library, image):
@@ -755,8 +557,9 @@ if __name__ == "__main__":
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
-            for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph"):
-                c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case)
+            for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph",
+                         "closure", "portable", "host-start"):
+                c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case, tmp / "decoy.wasm")
             if not other:
                 for key in ("callee", "caller"):
                     image = fixtures[key].with_suffix(".cwasm")

@@ -11,6 +11,7 @@ import aot.store_layout;
 import c_api.native;
 import c_api.fibers;
 import c_api.heap_snapshot;
+import c_api.function_snapshot;
 
 // WTSN0001 V3 stores arena slots and their LIFO free list. The wire
 // contains function targets, never StoreFuncRef addresses. Keep offsets
@@ -41,12 +42,13 @@ fn index_continuations(data: const u8[:], at: i64, slots: ContSlot[>..]&, free: 
         if slot.generation == 0 || tag > 1 { return CONT_LAYOUT; }
         pos += 9;
         if tag != 0 {
-            if !binary::range_ok(data,pos,21) { return CONT_EOF; }
+            if !binary::range_ok(data,pos,4) { return CONT_EOF; }
             if binary::u32le(data,pos) != slot.cid { return CONT_LAYOUT; }
-            if data[pos+4] != 0 { return CONT_UNSUPPORTED; } // host function
-            slot.start = pos;
-            let words = binary::u32le(data,pos+17) as i64;
-            pos += 21;
+            slot.start = pos+4;
+            pos = function_end(data,slot.start);
+            if pos < 0 || !binary::range_ok(data,pos,8) { return CONT_EOF; }
+            let words = binary::u32le(data,pos+4) as i64;
+            pos += 8;
             slot.bound = wtype::Span { pos,pos+8*words };
             pos = slot.bound.end;
             if !binary::range_ok(data,pos,8) { return CONT_EOF; }
@@ -63,16 +65,17 @@ fn index_continuations(data: const u8[:], at: i64, slots: ContSlot[>..]&, free: 
             }
             let patches = binary::u32le(data,pos) as i64;
             pos += 4;
-            slot.patches = wtype::Span { pos,pos+13*patches };
-            if !binary::range_ok(data,pos,13*patches) { return CONT_EOF; }
+            slot.patches.start = pos;
             var prev: i64 = -1;
             for j in patches {
+                if !binary::range_ok(data,pos,4) { return CONT_EOF; }
                 let idx = binary::u32le(data,pos) as i64;
                 if idx <= prev || idx >= words { return "StoreSnapshot invalid relocation or page offset"; }
-                if data[pos+4] != 0 { return CONT_UNSUPPORTED; }
                 prev = idx;
-                pos += 13;
+                pos = function_end(data,pos+4);
+                if pos < 0 { return CONT_EOF; }
             }
+            slot.patches.end = pos;
         }
         slots.push(slot);
     }
@@ -94,22 +97,6 @@ fn index_continuations(data: const u8[:], at: i64, slots: ContSlot[>..]&, free: 
     return "";
 }
 
-fn target_index(ctx: u64, n: i64, record: u64) -> i64 {
-    if n == 0 { return -1; }
-    let records = load(ctx+160);
-    let first = load(records);
-    if record < first || (record-first)%24 != 0 { return -1; }
-    let i = (record-first)/24;
-    if i >= (n as u64) || load(records+8*i) != record { return -1; }
-    return i as i64;
-}
-
-fn write_target(out: u8[>..]&, owner: u32, idx: u32) {
-    out.push(0);
-    binary::write_u32le(out,owner);
-    binary::write_u32le(out,idx);
-}
-
 fn mark_bound(fs: const wwasi::FiberStore&, key: u64, seen: bool[:], work: i64[>..]&) -> bool {
     let i = (key&0xffffffff) as i64 - 1;
     let gen = key>>32;
@@ -128,7 +115,8 @@ fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
     }
     var present = roots.len != 0;
     for g,i in m.globals {
-        if g.ty.value.kind != wtype::ValKind.Ref || managed_type(m,g.ty.value.ref_type) { continue; }
+        if g.ty.value.kind != wtype::ValKind.Ref || managed_type(m,g.ty.value.ref_type) ||
+            waot::store_function_ref(m,g.ty.value.ref_type.heap) { continue; }
         let off = meta.global_offsets[i] as u64;
         if off == 0xffffffff { continue; }
         if off < 256 || off+8 > meta.ctx_bytes { return CONT_UNSUPPORTED; }
@@ -177,7 +165,7 @@ fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
         out.push(1);
         binary::write_u32le(out,cid);
         let def = target_index(ctx,meta.func_types.len,h.func);
-        write_target(out,owner,def as u32);
+        encode_function(out,owner,m.imported_funcs as u32,def as u32);
         binary::write_u32le(out,fs.types[h.sig].results as u32);
         binary::write_u32le(out,((h.bound.end-h.bound.start)/8) as u32);
         let start = out.len;
@@ -185,6 +173,7 @@ fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
         let gc = out.len;
         binary::write_u32le(out,0);
         var funcs: u8[>..] = [];
+        var num_funcs: u32 = 0;
         let ty = m.subtypes[meta.func_types[def]];
         var at = h.bound.start;
         for j in ty.start1..ty.start1+ty.len1 {
@@ -197,7 +186,8 @@ fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
                     if target < 0 { return CONT_UNSUPPORTED; }
                     wwasi::put64(out,start+at-h.bound.start,0);
                     binary::write_u32le(funcs,((at-h.bound.start)/8) as u32);
-                    write_target(funcs,owner,target as u32);
+                    encode_function(funcs,owner,m.imported_funcs as u32,target as u32);
+                    num_funcs += 1;
                 }
             } else if v.kind == wtype::ValKind.Ref && managed_type(m,v.ref_type) {
                 let word = binary::u64le(fs.bound,at);
@@ -211,7 +201,7 @@ fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
             at += if v.kind == wtype::ValKind.V128 { 16 } else { 8 };
         }
         wwasi::put32(out,gc,((out.len-gc-4)/4) as u32);
-        binary::write_u32le(out,(funcs.len/13) as u32);
+        binary::write_u32le(out,num_funcs);
         out.append(funcs);
     }
     let at = out.len;
@@ -242,17 +232,15 @@ fn check_cont_word(m: const wdec::Module&, fs: const wwasi::FiberStore&, expecte
 
 fn restore_start(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&,
     ctx: u64, owner: u32, data: const u8[:], heap: const HeapImage&, slot: ContSlot, index: i64) -> const u8[:] {
-    let pos = slot.start;
-    if binary::u32le(data,pos+5) != owner { return CONT_UNSUPPORTED; }
-    let def = binary::u32le(data,pos+9);
-    if def >= meta.func_types.len { return CONT_LAYOUT; }
-    let records = load(ctx+160);
+    let entry = resolve_function(m,meta,ctx,owner,data,slot.start,wtype::ref_funcref());
+    let def = target_index(ctx,meta.func_types.len,entry);
+    if def < 0 { return CONT_LAYOUT; }
     let orig = m.subtypes[meta.func_types[def]];
     let sig = fs.handles[index].residual;
     if sig < 0 { return "StoreSnapshot continuation canonical type remap failed"; }
     let rest = m.subtypes[m.subtypes[fs.types[sig].index].cont_func];
     if rest.len1 > orig.len1 || rest.len2 != orig.len2 ||
-        binary::u32le(data,pos+13) != wwasi::fiber_words(m,orig.start2,orig.len2) {
+        binary::u32le(data,slot.bound.start-8) != wwasi::fiber_words(m,orig.start2,orig.len2) {
         return "StoreSnapshot continuation signature mismatch against target function";
     }
     let n = orig.len1-rest.len1;
@@ -287,12 +275,10 @@ fn restore_start(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const wao
         if v.kind == wtype::ValKind.Ref {
             let word = binary::u64le(fs.bound,at);
             if patch < slot.patches.end && binary::u32le(data,patch) == (at-start)/8 {
-                let func = binary::u32le(data,patch+9);
-                if binary::u32le(data,patch+5) != owner || func >= meta.func_types.len ||
-                    !waot::store_function_ref(m,v.ref_type.heap) || word != 0 ||
-                    !wval::heap_matches(m,wtype::heap_exact(meta.func_types[func]),v.ref_type.heap) { return CONT_MISMATCH; }
-                wwasi::put64(fs.bound,at,load(records+8*(func as u64)));
-                patch += 13;
+                let record = resolve_function(m,meta,ctx,owner,data,patch+4,v.ref_type);
+                if record == 0 || word != 0 { return CONT_MISMATCH; }
+                wwasi::put64(fs.bound,at,record);
+                patch = function_end(data,patch+4);
             } else if gc < slot.managed.end && binary::u32le(data,gc) == (at-start)/8 {
                 let ptr = heap_word(heap,m,v.ref_type,word);
                 if ptr == 0 { return CONT_MISMATCH; }
@@ -307,7 +293,7 @@ fn restore_start(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const wao
     }
     if gc != slot.managed.end || patch != slot.patches.end { return "StoreSnapshot continuation bound relocation does not name a reference slot"; }
     fs.handles[index].sig = full;
-    fs.handles[index].func = load(records+8*(def as u64));
+    fs.handles[index].func = entry;
     fs.handles[index].bound = wtype::Span { start,at };
     return "";
 }
@@ -340,7 +326,8 @@ fn restore_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
 fn check_reference_globals(fs: const wwasi::FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&,
     incoming: const u8[:]) -> const u8[:] {
     for g,i in m.globals {
-        if g.ty.value.kind != wtype::ValKind.Ref || managed_type(m,g.ty.value.ref_type) { continue; }
+        if g.ty.value.kind != wtype::ValKind.Ref || managed_type(m,g.ty.value.ref_type) ||
+            waot::store_function_ref(m,g.ty.value.ref_type.heap) { continue; }
         let off = meta.global_offsets[i] as i64;
         if off == 0xffffffff { continue; }
         if !binary::range_ok(incoming,off-256,8) { return CONT_LAYOUT; }

@@ -12,6 +12,7 @@ import aot.store_metadata;
 import aot.store_layout;
 import aot.store_elf;
 import c_api.native;
+import c_api.function_snapshot;
 
 // V3 stores full roots relative to a source address, and compressed
 // fields relative to a cage with 64 bytes reserved before the first
@@ -31,6 +32,7 @@ root struct HeapImage {
     // Module type index + 1 at each aligned object start. A zero
     // entry marks an interior address and cannot be a reference.
     objects: u32[>..] = [],
+    functions: FunctionSlot[>..] = [],
     handles: u64[>..] = [],
     expected: wtype::RefType[>..] = [],
 }
@@ -137,6 +139,8 @@ fn walk_heap(h: HeapImage&, trace: wwasi::NativeTrace&, m: const wdec::Module&,
             let expected = storage.val_type.ref_type;
             if width == 4 {
                 if !relocate_field(h,m,off,expected,capture) { return BAD_REFERENCE; }
+            } else if waot::store_function_ref(m,expected.heap) {
+                h.functions.push(FunctionSlot { off as u32,expected });
             } else {
                 let key = binary::u64le(h.live,off);
                 if key == 0 && expected.nullable { continue; }
