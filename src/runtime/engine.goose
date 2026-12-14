@@ -25,7 +25,37 @@ struct CanonicalGroup {
 
 // ---- Multi-module validated pool (flat arenas) ----
 
+// Optional hints borrow signatures, locals and handlers from the same
+// module. Arena offsets stay valid when another module is compiled.
+struct LabelPlan {
+    source_pc: i64,
+    params: i64,
+    results: i64,
+    handlers_start: i64,
+    handlers_len: i64,
+}
+
+struct FunctionPlan {
+    body: i64,
+    type_index: i64,
+    local_count: i64,
+    stack_peak: i64,
+    maximum_nesting: i64,
+    locals_start: i64,
+    labels_start: i64,
+    labels_len: i64,
+}
+
+struct FunctionPlans {
+    functions_start: i64,
+    functions_len: i64,
+    labels_start: i64,
+    retained_bytes: i64,
+    work: i64,
+}
+
 struct ModuleEntry {
+    plan_index: i64 = -1,
     hint_offsets_start: i64 = -1,
     bytes_start: i64 = 0,
     bytes_len: i64 = 0,
@@ -96,6 +126,9 @@ root struct Engine {
     pool: wdec::Module&,
     hint_offsets: u32[>..] = [],
     controls: ControlEntry[>..] = [],
+    plans: FunctionPlans[>..] = [],
+    function_plans: FunctionPlan[>..] = [],
+    label_plans: LabelPlan[>..] = [],
 
     // canonical_ids parallels pool.subtypes. The registry only retains
     // one key and one range of identities per distinct recursion group.

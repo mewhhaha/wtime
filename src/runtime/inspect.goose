@@ -144,7 +144,9 @@ fn module_function_plan_bytes(eng: const Engine&, m: ModuleHandle) -> i64,wtype:
     if !module_handle_valid(eng,m) {
         return 0,wtype::err_new(wtype::ErrorKind.Host,"module belongs to another engine");
     }
-    // The default runtime retains stack_peak and maximum_nesting (two i64s)
-    // on every validated body. Optional Rust executor plans are separate.
-    return eng.modules[m.index].bodies_len * 16,wtype::err_ok();
+    // The validated stack and nesting bounds remain even if preparation
+    // of optional label and layout information was declined.
+    let me = eng.modules[m.index];
+    let extra = if me.plan_index < 0 { 0 } else { eng.plans[me.plan_index].retained_bytes };
+    return me.bodies_len * 16 + extra,wtype::err_ok();
 }

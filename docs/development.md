@@ -301,9 +301,9 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Control map and validation storage
 
-`module_lowered_control_bytes` counts eight bytes per instruction in bodies whose control destinations have been requested. Each entry holds two body-relative 32-bit offsets. Constant expressions, straight-line functions and bodies skipped by execution cost no map storage. The first lookup scans the body once. A start function can trigger it during instantiation. The register interpreter defers the lookup until execution reaches the first structured instruction, even when it has already compiled both arms of a conditional.
+`module_lowered_control_bytes` counts eight bytes per instruction in bodies whose control destinations have been requested. Each entry holds two body-relative 32-bit offsets. During normal execution, constant expressions, straight-line functions and skipped bodies cost no map storage. Explicit instruction inspection can also request a map. The first lookup scans the body once. A start function can trigger it during instantiation. The register interpreter defers the lookup until execution reaches the first structured instruction, even when it has already compiled both arms of a conditional.
 
-`module_function_plan_bytes` counts the two 64-bit bounds retained on each defined function during validation. These are peak operand stack height and maximum nesting. The comparison covers Rust's default configuration. Optional executor plans and the register interpreter's private code cache are outside this comparison.
+`module_function_plan_bytes` counts the two 64-bit bounds retained on each defined function during validation. These are peak operand stack height and maximum nesting. The T044 comparison covers Rust's default configuration. [Optional function plans](#optional-function-plans-and-instruction-effects) add a separate charge. The register interpreter's private code cache is outside this query.
 
 Run `python3 -B scripts/check_control_maps.py /path/to/rust` after building the Rust debug conformance runner. This runs the original T044 test and compares 19 modules with fuel, then 18 without fuel. The infinite loop runs only with fuel. The original 21 comparisons all differed with eager maps. For example, the 36-byte T044 module used to report 64 bytes immediately. Both runtimes now report zero on compilation, 32 after the loop and the same 32 through a copy after a second invocation. Two additional skipped-call cases exposed premature map allocation in register lowering. All 37 comparisons now match, including the source length and retained validation bounds in bytes.
 
@@ -317,11 +317,21 @@ Run `python3 -B scripts/check_counters.py /path/to/rust` after building the Rust
 
 The core, continuation and memory comparisons add assertions from p022 through p027 for dispatch, typed select fuel boundaries, catch metadata, host reads, SIMD loads and bulk copies. The register and compact diagnostics, coverage of every host and GC path, and the cost of collecting diagnostics remain open.
 
+#### Optional function plans and instruction effects
+
+Import [`runtime.plan`](../src/runtime/plan.goose) to request per-function hints with `prepare_function_plans`. The default engine retains only validation bounds until an explicit request. Preparation checks the whole module against the work and byte budgets first. The defaults are 100,000 work units and 1 MiB. A declined request leaves existing plans and the decoded module usable. Successful requests share the plan across module copies. `function_layout` visits the admitted parameter, local and result types by reference. `control_destination` looks up a planned label on demand. `handler_range` gives a start and count in the Engine's catch or continuation handler pool.
+
+[`runtime.effects`](../src/runtime/effects.goose) classifies instructions and verifies source PCs, opcodes, effects, control destinations, fuel, cancellation and materialization requirements. Unknown keys require a conservative barrier. A function-wide stack peak cannot certify a transient stack bound at an individual instruction, so the verifier rejects such claims. These APIs inspect metadata and do not select an execution policy.
+
+Run `python3 -B scripts/check_plans.py /path/to/rust` after building the Rust debug conformance runner. The [adapter](../scripts/check_plans.py) runs the ten P019 and P021 library tests and extracts the Rust classifier for a comparison of all 65,536 keys. The [Goose checks](../src/test_plans.goose) include nine invalid metadata changes, 70,001 locals, borrowed nominal types, nested multivalue results and successful invocation after a rejected request. The nested multivalue case used 39 work units and retained 280 bytes including validation bounds.
+
+Default and optional plan charges matched Rust on all 160 runtime fixtures and four generated modules. The generated inputs straddle the work limit with 33,332 and 33,333 no-ops, and the byte limit with 16,383 and 16,384 empty functions. Rust's Compact policy provides the optional charge. The comparison covers metadata independently of the Compact executor. Charges use the 64-bit reference layout and exclude unused capacity in shared Goose arenas.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 139 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 149 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -330,6 +340,7 @@ The following comparisons select 139 distinct library tests alongside Goose chec
 | [Core API](../scripts/check_core_api.py) | 2 |
 | [Control map and validation storage](#control-map-and-validation-storage) | 1 |
 | [Decoded Store diagnostics](#decoded-store-diagnostics) | 3 |
+| [Optional function plans and instruction effects](#optional-function-plans-and-instruction-effects) | 10 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -340,7 +351,7 @@ The following comparisons select 139 distinct library tests alongside Goose chec
 | [Failed instantiation](#failed-instantiation) | 10 |
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 
-The remaining 91 names include 89 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 81 names include 79 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
