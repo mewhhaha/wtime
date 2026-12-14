@@ -180,6 +180,23 @@ def bundle_build_id() -> bytes:
     return h.digest()
 
 
+def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, counters: bool) -> None:
+    # Isolate build options so independent runners can share a checkout.
+    with tempfile.TemporaryDirectory(prefix="wtime-conformance-") as tmp:
+        stage = Path(tmp)
+        for directory in (ROOT / "src").iterdir():
+            if directory.is_dir():
+                (stage / directory.name).symlink_to(directory, target_is_directory=True)
+        entry = stage / Path(src).name
+        shutil.copyfile(ROOT / src, entry)
+        (stage / "conformance_options.goose").write_text(
+            "namespace wconf;\n"
+            f"let COLLECT_OPCODES = {str(coverage).lower()};\n"
+            f"let COLLECT_COUNTS = {str(counters).lower()};\n"
+        )
+        run([goosew, str(entry), *flags])
+
+
 def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False) -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
@@ -331,6 +348,10 @@ def main() -> int:
     parser.add_argument(
         "--clean", action="store_true", help="Remove output directory before building"
     )
+    parser.add_argument("--opcode-coverage", action="store_true",
+                        help="Include executed opcode keys in wtime-conformance reports")
+    parser.add_argument("--performance-counters", action="store_true",
+                        help="Include execution and preparation counts in wtime-conformance reports")
     args = parser.parse_args()
 
     out_dir = ROOT / args.out_dir
@@ -353,11 +374,17 @@ def main() -> int:
         if not selected:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
+    def build_entry(src: str, flags: list[str]) -> None:
+        if src == "src/wtime_conformance.goose" and (args.opcode_coverage or args.performance_counters):
+            build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters)
+        else:
+            build_goose(goosew, src, flags)
+
     t_all = time.monotonic()
     # Normal Wasm compilation already type-checks its input.
     if args.check_only:
         for _, src in selected:
-            build_goose(goosew, src, ["--check"])
+            build_entry(src, ["--check"])
         if linux_x64 and any(name == "wtime-c-api" for name, _ in selected):
             build_linux_host(goosew, ["--check"], "c_api_linux.goose")
             build_goose(goosew, "src/c_api_link.goose", ["--check"])
@@ -382,8 +409,8 @@ def main() -> int:
         # to exceed the previous x64 compiler's 1M aggregate signature
         # limit. The Linux host linked below keeps the requested level.
         bootstrap_opt = "-O1" if name == "wtime-run" and args.backend == "x64" and args.opt == "-O2" else args.opt
-        build_goose(
-            goosew, src,
+        build_entry(
+            src,
             [
                 "--target",
                 "wasm-direct",

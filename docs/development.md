@@ -87,7 +87,34 @@ Mismatch diagnostics distinguish the raw bytes of an actual vector from its expe
 
 Twelve CLI cases cover missing inputs, directories, invalid UTF-8 and report creation. The bootstrap exposes boolean file operations. Other failures, including permissions and device errors, can still give different diagnostics.
 
-The default Rust release accepts decoded and portable modes. Its optional compact, reference and register policies are unavailable. Goose uses metered source execution for both accepted modes. Instrumented builds remain a separate check.
+The default Rust release accepts decoded and portable modes. Its optional compact, reference and register policies are unavailable. Goose uses metered source execution for both accepted modes. The optional build flags below enable instrumentation.
+
+### Instrumented conformance reports
+
+Use matching compile-time options in the two checkouts. Build the instrumented runner in its own directory to keep the default runner available. These options leave the default execution policies unchanged.
+
+```sh
+cargo build --manifest-path "$RUST/Cargo.toml" --locked --release -p wtime-conformance \
+  --features opcode-coverage,performance-counters
+python3 -B scripts/build.py --target wtime-conformance --out-dir build/instrumented \
+  --opcode-coverage --performance-counters
+python3 -B scripts/check_reports.py --locked --rust-source "$RUST" \
+  --target build/instrumented/wtime-conformance --oracle "$RUST/target/release/wtime-conformance"
+python3 -B scripts/check_counters.py "$RUST"
+```
+
+With both options enabled, the default Decoded policy produced the same sorted opcode keys, execution counts and preparation summaries as Rust `2fe6f48`. With each option enabled separately, the comparison covered the individual scripts and interactions. The Store comparison also matched all 162 P006 result and counter snapshots.
+
+| Locked suite | Distinct opcodes | Dispatched source instructions | Adapter compilations |
+| --- | ---: | ---: | ---: |
+| MVP | 173 | 8,986,735 | 782 |
+| Core 3 | 495 | 113,356,687 | 2,312 |
+| Phase 3 | 579 | 113,429,133 | 2,528 |
+| Interactions | 35 | 90 | 8 |
+
+`clear_opcode_coverage(store)` starts or clears collection in one Store. `opcode_coverage(store, out)` replaces the output with sorted keys. Resetting the performance counters leaves coverage intact. Disabling them also disables and clears coverage. The runner merges per-file bitmaps, including initializers and cooperative workers, after successful parsing. Constant expressions contribute to coverage without adding interpreter dispatches. Successful adapter compilations count even when instantiation fails. Validation assertions and unlinkability checks compile outside the adapter.
+
+The runtime collects keys per Store. Rust uses a process-wide bitmap. Independent Goose Stores need explicit merging. These builds do not enable the optional Compact and Register policies. Their preparation and execution reports require separate verification.
 
 ### WAT annotations and diagnostics
 
@@ -321,7 +348,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
-| wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Optional instrumentation, additional text diagnostics and native thread parity remain open. |
+| wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Default-policy instrumentation matches on the [locked suites](#instrumented-conformance-reports). Optional execution policies, additional text diagnostics and native worker threads remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
 | wtime-runtime | 499 | All 28 feature profile cases and [240 deterministic executions](#deterministic-execution-comparison) pass. See [runtime limits and exception types](#runtime-limits-and-exception-types) for proposal and cross-tier coverage. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |

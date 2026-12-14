@@ -5,6 +5,7 @@ import os;
 import json;
 import decode.reader;
 import types.features;
+import runtime.store;
 import conformance.compatibility;
 import conformance.wast;
 import conformance.workers;
@@ -47,6 +48,7 @@ fn suite_config(profile: const u8[:]) -> wtype::Config {
 }
 
 root struct SuiteReport {
+    events: ScriptEvents = ScriptEvents {},
     counts: WastResult = WastResult {},
     hashes: u8[>..] = [],
     errors: u8[>..] = [],
@@ -100,7 +102,12 @@ fn run_file(r: SuiteReport&, cfg: wtype::Config, path: const u8[:], expected: co
     }
     var messages: u8[>..] = [];
     var ends: i64[>..] = [];
-    let result = run_wast_script_logged(src, config, legacy, messages, r.notes, ends);
+    let result = run_wast_script_logged(src, config, legacy, messages, r.notes, ends,
+        WORKER_WATCHDOG_MS, false, null, r.events);
+    if r.events.overflow {
+        selection_error(r, "instrumentation counter overflow");
+        r.events.overflow = false;
+    }
     r.counts.selected += result.selected;
     r.counts.failed += result.failed;
     r.counts.unsupported += result.unsupported;
@@ -200,7 +207,36 @@ fn append_identity(out: u8[>..]&, exe: const u8[:]) {
     format(out, "\"engine_revision\":\"uncommitted\",\"implementation_sources\":{},\"binary_sha256\":\"", digest, "\"");
 }
 
-fn suite_cli(argv: u8[:][>..]&) {
+fn append_opcodes(out: u8[>..]&, events: const ScriptEvents&) {
+    if !events.coverage { out.append("null"); return; }
+    out.push('[');
+    var keys: u16[>..] = [];
+    wrt::opcode_keys(events.opcodes, keys);
+    for i in keys.len {
+        if i > 0 { out.push(','); }
+        format(out, keys[i]);
+    }
+    out.push(']');
+}
+
+fn append_counters(out: u8[>..]&, events: const ScriptEvents&) {
+    out.append(",\"execution_counts\":");
+    if !events.counters || !events.observed {
+        out.append("null,\"preparation_summary\":null");
+        return;
+    }
+    // Neither default policy publishes a Compact artifact. All dispatches
+    // use source instructions when event collection is enabled.
+    format(out, "{\"total_dispatched_source_events\":", events.dispatches,
+        ",\"optimized_compact_source_events\":0,\"decoded_fallback_source_events\":", events.dispatches,
+        "},\"preparation_summary\":{\"compile_count\":", events.compiled,
+        ",\"published_artifacts\":0,\"accepted\":0,\"declined\":0,\"attempted_work_known_sum\":0",
+        ",\"unpublished_artifacts\":", events.compiled, ",\"attempted_work_unknown_artifacts\":", events.compiled,
+        ",\"artifact_retained_budget_bytes\":0,\"artifact_retained_budget_bytes_basis\":",
+        "\"conservative capacity plus headers, not allocator physical bytes\",\"peak_artifact_retained_budget_bytes\":0}");
+}
+
+fn suite_cli(argv: u8[:][>..]&, coverage: bool = false, counters: bool = false) {
     var mode_idx: i64 = -1;
     var profile: i64 = -1;
     var suite: i64 = -1;
@@ -241,6 +277,8 @@ fn suite_cli(argv: u8[:][>..]&) {
     if mode == "compact" { report_fatal("DisabledFeature: unavailable execution policy: Compact"); }
     if mode == "register" { report_fatal("DisabledFeature: unavailable execution policy: Register"); }
     var r = SuiteReport {};
+    r.events.coverage = coverage;
+    r.events.counters = counters;
     run_suite(r, cfg, argv[suite], prefix);
     let c = r.counts;
     var replay: u8[>..] = [];
@@ -249,7 +287,7 @@ fn suite_cli(argv: u8[:][>..]&) {
     for j in 1..argv.len { replay.push(' '); shell_arg(replay, argv[j]); }
     var out: u8[>..] = [];
     format(out, "{\"profile\":\"", argv[profile], "\",\"execution_mode\":\"", mode, "\"",
-        ",\"register_entry_threshold\":null,\"register_strategy\":\"disabled\",\"instrumented\":false,\"suite\":");
+        ",\"register_entry_threshold\":null,\"register_strategy\":\"disabled\",\"instrumented\":", if coverage || counters { "true" } else { "false" }, ",\"suite\":");
     json::format_string(out, argv[suite]);
     out.append(",\"source_hash\":");
     json::format_string(out, r.hashes);
@@ -258,11 +296,15 @@ fn suite_cli(argv: u8[:][>..]&) {
     format(out, ",\"text_tool\":\"wtime Goose\",\"text_tool_errors\":", c.text_errors,
         ",\"resource_limits\":{\"fuel_per_invoke\":", cfg.limits.fuel, ",\"max_call_depth\":", cfg.limits.max_call_depth,
         ",\"max_memory_pages\":", cfg.limits.max_memory_pages, ",\"max_memory_bytes\":", cfg.limits.max_memory_bytes,
-        ",\"worker_watchdog_ms\":", WORKER_WATCHDOG_MS, "},\"executed_opcodes\":null,\"compatibility\":[", r.notes,
+        ",\"worker_watchdog_ms\":", WORKER_WATCHDOG_MS, "},\"executed_opcodes\":");
+    append_opcodes(out, r.events);
+    format(out, ",\"compatibility\":[", r.notes,
         "],\"compatibility_assertions\":", c.compatibility, ",\"selected\":", c.selected, ",\"executed\":", c.selected,
         ",\"failed\":", c.failed, ",\"skipped\":0,\"unsupported\":", c.unsupported, ",\"replay\":");
     json::format_string(out, replay);
-    format(out, ",\"errors\":[", r.errors, "],\"execution_counts\":null,\"preparation_summary\":null,\"worker_stores_observed\":", c.workers, "}\n");
+    format(out, ",\"errors\":[", r.errors, "]");
+    append_counters(out, r.events);
+    format(out, ",\"worker_stores_observed\":", c.workers, "}\n");
     let path = argv[dest];
     var parent_end: i64 = 0;
     for j in 1..path.len { if path[j] == '/' { parent_end = j; } }

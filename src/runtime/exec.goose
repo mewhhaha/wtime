@@ -185,6 +185,7 @@ fn eval_const_expr(
     for ip in expr.start..expr.start + expr.len {
         let ins = eng.pool.insns[ip];
         let op = ins.opcode;
+        record_opcode(s, op);
         if op == 0x0B { break; }
         else if op == 0x41 { estack.push(wtype::val_u32(ins.a)); }
         else if op == 0x42 { estack.push(wtype::val_u64(ins.u64_val)); }
@@ -1357,7 +1358,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         let op = ins.opcode;
         s.frames[fi_idx].ip = ip + 1;
         let counters = s.perf;
-        if counters { record_dispatch(counters,ins); }
+        if counters {
+            record_dispatch(counters, ins);
+            record_opcode(s, op);
+        }
 
         var step_err = wtype::err_ok();
 

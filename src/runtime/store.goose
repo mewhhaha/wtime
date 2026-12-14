@@ -714,6 +714,7 @@ root struct Store {
     // update the event sink without acquiring write access to guest state.
     counter_storage: CounterSnapshot[>..] = [],
     perf: CounterSnapshot&? = null,
+    opcode_words: u64[>..] = [],
     store_id: u64 = 0,
     features: wtype::FeatureSet = wtype::FeatureSet {},
     engine_id: u64 = 0,
@@ -912,6 +913,36 @@ fn reset_performance_counters(s: Store&) {
 
 fn disable_performance_counters(s: Store&) {
     s.perf .= null;
+    s.opcode_words.clear();
+}
+
+// Coverage observes dispatched instructions in this Store, including traps
+// and worker invocations. Keep it separate from resets of the event totals.
+fn clear_opcode_coverage(s: Store&) {
+    if s.perf == null { reset_performance_counters(s); }
+    s.opcode_words.clear();
+    s.opcode_words.resize(1024, 0);
+}
+
+fn record_opcode(s: Store&, op: u16) {
+    if s.opcode_words.len > 0 {
+        s.opcode_words[op >> 6] |= (1 as u64) << ((op & 63) as u32);
+    }
+}
+
+fn opcode_coverage(s: const Store&, out: u16[>..]&) {
+    opcode_keys(s.opcode_words, out);
+}
+
+fn opcode_keys(words: const u64[:], out: u16[>..]&) {
+    out.clear();
+    for i in words.len {
+        let bits = words[i];
+        if bits == 0 { continue; }
+        for j in 64 {
+            if (bits & ((1 as u64) << (j as u32))) != 0 { out.push((i*64+j) as u16); }
+        }
+    }
 }
 
 fn store_init(s: Store&, eng: const Engine&) {

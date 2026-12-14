@@ -43,7 +43,7 @@ fn group(fuel: u64) {
         expect(ei);
         let f,found = wrt::store_instance_export(s,i,"run");
         assert(found);
-        wrt::reset_performance_counters(s);
+        wrt::clear_opcode_coverage(s);
         for a in 2 {
             let r = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(a as i32)]);
             var line: u8[>..] = [];
@@ -59,11 +59,23 @@ fn group(fuel: u64) {
             print(line);
         }
         let saved = wrt::performance_counters(s);
+        var keys: u16[>..] = [];
+        wrt::opcode_coverage(s, keys);
+        assert(keys.len > 0);
+        let distinct = keys.len;
+        for j in 1..distinct { assert(keys[j - 1] < keys[j]); }
         wrt::reset_performance_counters(s);
+        wrt::opcode_coverage(s, keys);
+        assert(keys.len == distinct);
+        wrt::clear_opcode_coverage(s);
+        wrt::opcode_coverage(s, keys);
+        assert(keys.len == 0);
         assert(wrt::performance_counters(s) == wrt::CounterSnapshot {});
         assert(saved.source_dispatches > 0);
         wrt::disable_performance_counters(s);
         let _ = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(0)]);
+        wrt::opcode_coverage(s, keys);
+        assert(keys.len == 0);
         assert(wrt::performance_counters(s) == wrt::CounterSnapshot {});
     }
 }

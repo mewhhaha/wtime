@@ -96,11 +96,14 @@ def main():
 
         for command in ([], ["encode"], ["run"], ["run", "--profile"], ["run", "--mode", "other"],
                         ["run", "--profile", "mvp"], ["run", "--filter", "bad", "--mode", "decoded"],
-                        ["run", "--register-entry-threshold", "0"],
-                        ["run", "--register-entry-threshold", "18446744073709551616"],
                         ["run", "--register-entry-threshold", "1"],
                         ["run", "--register-entry-threshold", "1", "--register-entry-threshold", "2"]):
             check(command, 1)
+        for value in ("", "0", "-1", "+3", "3.0", "1_0", "0x3", " 3", "03",
+                      "18446744073709551615", "18446744073709551616"):
+            check(["run", "--register-entry-threshold", value], 1)
+        for mode in ("decoded", "portable", "compact", "reference"):
+            check(["run", "--mode", mode, "--register-entry-threshold", "3"], 1)
 
         def suite(name, profile="stable-core"):
             return ["run", "--profile", profile, "--suite", str(name), "--report", str(report)]
@@ -113,7 +116,12 @@ def main():
         check(suite("interactions", "all-phase3-core") + ["--filter", "no-such-prefix"], 1, 0, 1)
         empty = Path(tmp) / "module.wast"
         empty.write_text("(module)")
-        check(suite(empty), 1, 0)
+        original = check(suite(empty), 1, 0)["source_hash"]
+        assert original.endswith(f";{empty}:{sha256(empty.read_bytes()).hexdigest()}")
+        assert check(suite(empty), 1, 0)["source_hash"] == original
+        empty.write_text("(module (func))")
+        modified = check(suite(empty), 1, 0)["source_hash"]
+        assert modified != original and modified.endswith(f";{empty}:{sha256(empty.read_bytes()).hexdigest()}")
         bad = Path(tmp) / "errors.wast"
         bad.write_text("""(module (func (export "x") (result i32) i32.const 3))
 (assert_return (invoke "x") (i32.const 7))

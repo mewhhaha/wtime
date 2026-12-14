@@ -95,6 +95,33 @@ fn spectest_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32, prints: Spect
     return wtype::err_ok();
 }
 
+struct ScriptEvents {
+    coverage: bool = false,
+    counters: bool = false,
+    observed: bool = false,
+    overflow: bool = false,
+    dispatches: u64 = 0,
+    compiled: u64 = 0,
+    opcodes: u64[1024] = [0;1024],
+}
+
+fn merge_events(events: ScriptEvents&, s: const wrt::Store&, compiled: u64) {
+    events.observed = true;
+    if events.coverage {
+        for i in s.opcode_words.len { events.opcodes[i] |= s.opcode_words[i]; }
+    }
+    if events.counters {
+        let count = wrt::performance_counters(s).source_dispatches;
+        let limit: u64 = 0xffffffffffffffff;
+        if count > limit - events.dispatches || compiled > limit - events.compiled {
+            events.overflow = true;
+            return;
+        }
+        events.dispatches += count;
+        events.compiled += compiled;
+    }
+}
+
 struct WastResult {
     selected: i64 = 0,
     workers: i64 = 0,
@@ -399,7 +426,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
 
 fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&,
                           notes: u8[>..]&, ends: i64[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS,
-                          positional: bool = false, prints: SpectestPrints&? = null) -> WastResult {
+                          positional: bool = false, prints: SpectestPrints&? = null,
+                          events: ScriptEvents&? = null) -> WastResult {
     var res = WastResult {};
     var source = WatSource { bytes: src, .. };
     let initial_notes = notes.len;
@@ -434,7 +462,17 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
         return res;
     }
     wrap_inline_module(doc);
-    if doc.roots.len == 0 { return res; }
+    if events {
+        if events.coverage { wrt::clear_opcode_coverage(s); }
+        else if events.counters { wrt::reset_performance_counters(s); }
+    }
+    // Count successful adapter compilations even if instantiation fails.
+    // Validation-only assertions and assert_unlinkable bypass the adapter.
+    var compiled_modules: u64 = 0;
+    if doc.roots.len == 0 {
+        if events { merge_events(events, s, 0); }
+        return res;
+    }
     for i in 1..doc.roots.len { doc.nodes[doc.roots[i - 1]].next_sibling = doc.roots[i]; }
     var sc = Script { watchdog_ms: watchdog_ms, .. };
     sc.workers.push(Worker { next: doc.roots[0], .. });
@@ -460,6 +498,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
         }
         let mid, ec = wrt::engine_compile_module(eng, bytes);
         if !wtype::err_is_ok(ec) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ec, .. }; }
+        compiled_modules += 1;
         let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid, prints) };
         if !wtype::err_is_ok(ei) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ei, .. }; }
         sc.workers[s.scope].last_inst = iid;
@@ -623,6 +662,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                     res.failed += 1;
                     continue;
                 }
+                compiled_modules += 1;
                 mid = compiled.index;
                 if definition {
                     sc.workers[scope].last_definition = mid;
@@ -844,5 +884,8 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
             return syntax_at(offset, "unexpected token, expected one of: `module`, `component`, `assert_malformed`, `assert_malformed_custom`, `assert_invalid`, `assert_invalid_custom`, `register`, `invoke`, `assert_trap`, `assert_return`, `assert_exhaustion`, `assert_unlinkable`, `assert_exception`, `assert_suspension`, `thread`, `wait`");
         }
     }
+    // Commit once per parsed file. Late syntax errors return before this
+    // point, so they cannot publish events from earlier directives.
+    if events { merge_events(events, s, compiled_modules); }
     return res;
 }

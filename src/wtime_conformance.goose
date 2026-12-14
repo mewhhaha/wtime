@@ -5,6 +5,7 @@ import conformance.sexpr;
 import conformance.wat;
 import conformance.wast;
 import conformance.report;
+import conformance_options;
 
 fn main() {
     let argv = args();
@@ -37,7 +38,10 @@ fn main() {
         // Preserve the positional script convenience form used by scripts/conformance.py.
         let profiled = argv.len > 3 && argv[2] == "--profile";
         let first: i64 = if profiled { 4 } else { 2 };
-        if argv.len <= first || starts_with(argv[first], "--") { wconf::suite_cli(argv); return; }
+        if argv.len <= first || starts_with(argv[first], "--") {
+            wconf::suite_cli(argv, wconf::COLLECT_OPCODES, wconf::COLLECT_COUNTS);
+            return;
+        }
         let cfg = if profiled { wconf::suite_config(argv[3]) } else { wtype::config_all_phase3() };
         var compatibility: i64 = 0;
         var total_passed: i64 = 0;
