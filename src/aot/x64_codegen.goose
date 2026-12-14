@@ -405,7 +405,7 @@ fn x64_compile_func(
             }
             var targets: i64[>..] = [];
             if op >= 0xe3 && op <= 0xe5 {
-                for h in m.resume_handlers[ins.pool_start..ins.pool_start+ins.pool_len] {
+                for h in m.resume_handlers[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
                     if h.is_switch { targets.push(-1); continue; }
                     let target = blocks[blocks.len-1-(h.label as i64)];
                     targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
@@ -419,11 +419,11 @@ fn x64_compile_func(
             let el = x64_new_label(a);
             let outer = handler;
             store_save_height(a,save_slot,params);
-            if ins.pool_len > 0 {
+            if wdec::pool_len(ins) > 0 {
                 x64_jmp(a,sl);
                 handler = x64_new_label(a);
                 x64_bind(a,handler);
-                for i in ins.pool_start..ins.pool_start+ins.pool_len {
+                for i in ins.pool_start..ins.pool_start+wdec::pool_len(ins) {
                     let c = m.catches[i];
                     let target = blocks[blocks.len-1-(c.label as i64)];
                     store_catch(a,m,c,save_slot,if target.is_loop { target.start_lbl } else { target.end_lbl },spectre);
@@ -483,7 +483,7 @@ fn x64_compile_func(
             } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
         } else if op == 0x0E {
             x64_pop(a, RAX);
-            for k in 0..ins.pool_len {
+            for k in 0..wdec::pool_len(ins) {
                 let lbl_d = m.u32_pool[ins.pool_start + k];
                 let target = blocks[blocks.len - 1 - (lbl_d as i64)];
                 x64_cmp_ri(a, false, RAX, k as! i32);

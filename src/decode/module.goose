@@ -38,8 +38,17 @@ struct Instruction {
     u64_val: u64 = 0,
     u64_val2: u64 = 0,
     pool_start: i64 = 0,
-    pool_len: i64 = 0,
 }
+
+// Branch tables, typed selects, catches and resume handlers never use
+// a second SIMD word or a cast target. Store the length there and keep
+// the full-width pool offset for relocation when linking modules.
+fn set_pool(ins: Instruction&, start: i64, len: i64) {
+    ins.pool_start = start;
+    ins.u64_val2 = len as u64;
+}
+
+fn pool_len(ins: const Instruction&) -> i64 { ins.u64_val2 as i64 }
 
 fn set_heap(ins: Instruction&, h: wtype::HeapType) {
     ins.heap_kind = h.kind;

@@ -394,8 +394,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         let def, ed = r_u32(r);
         if !wtype::err_is_ok(ed) { return ins, ed; }
         ins.imm_kind = IMM_BR_TABLE;
-        ins.pool_start = start;
-        ins.pool_len = n;
+        set_pool(ins,start,n);
         ins.b = def;
         return ins, wtype::err_ok();
     }
@@ -411,8 +410,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             if retain { m.val_types.push(vt); }
         }
         ins.imm_kind = IMM_TYPES;
-        ins.pool_start = start;
-        ins.pool_len = n;
+        set_pool(ins,start,n);
         return ins, wtype::err_ok();
     }
     // try_table
@@ -452,8 +450,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             if retain { m.catches.push(c); }
         }
         ins.imm_kind = IMM_TRY_TABLE;
-        ins.pool_start = start;
-        ins.pool_len = n;
+        set_pool(ins,start,n);
         return ins, wtype::err_ok();
     }
     // resume / resume_throw / resume_throw_ref (0xe3..0xe5)
@@ -490,8 +487,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         ins.a = ty;
         ins.aux = has_tag;
         ins.b = tag_idx;
-        ins.pool_start = start;
-        ins.pool_len = n;
+        set_pool(ins,start,n);
         return ins, wtype::err_ok();
     }
     // 0xfc miscellaneous / bulk / saturating / wide arithmetic

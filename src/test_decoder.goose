@@ -94,7 +94,7 @@ fn immediates() {
     expression(m, offset, true, true);
     let resume: u8[7] = [0xe3, 0, 1, 0, 2, 3, 0x0b];
     let ins = expression(m, resume, true, true);
-    require(ins.imm_kind == wdec::IMM_RESUME && ins.a == 0 && ins.aux == 0 && ins.pool_len == 1, "t142 resume");
+    require(ins.imm_kind == wdec::IMM_RESUME && ins.a == 0 && ins.aux == 0 && wdec::pool_len(ins) == 1, "t142 resume");
     let h = m.resume_handlers[ins.pool_start];
     require(h.tag == 2 && !h.is_switch && h.label == 3, "t142 resume handler");
     let cast: u8[7] = [0xfb, 24, 3, 0, 0x70, 0x6f, 0x0b];

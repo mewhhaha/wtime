@@ -43,7 +43,7 @@ fn pure_inline_body(m: const wdec::Module&, bi: i64, fuel: bool) -> bool {
         let op = ins.opcode;
         if op == 0x03 && fuel { return false; } // no unmetered back edges
         if op >= 2 && op <= 5 || op == 0x0d { blocks += 1; }
-        if op == 0x0e && ins.pool_len > 256 { return false; }
+        if op == 0x0e && wdec::pool_len(ins) > 256 { return false; }
         if op != 0x0b && op != 1 && op != 0x20 { ops += 1; }
         if blocks > 16 || ops > 48 || ip-b.insns_start > 256 { return false; }
         if op <= 5 || (op >= 0x0b && op <= 0x0f) || (op >= 0x1a && op <= 0x1c) ||
