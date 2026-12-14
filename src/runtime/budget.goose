@@ -233,6 +233,27 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
     return cost;
 }
 
+// A rotated while loop enters its metered block only after the exit
+// guard succeeds. Restrict this adjustment to a pure integer test and
+// one unconditional back edge, with no branches around the debit.
+fn loop_debit_ip(eng: const Engine&, start: i64) -> i64 {
+    let stop = eng.ctrl_end[start-1];
+    if stop < start+4 || eng.pool.insns[start].opcode != 0x20 { return start; }
+    let back = eng.pool.insns[stop-1];
+    if back.opcode != 0x0c || back.a != 0 { return start; }
+    var branch = start+1;
+    let op = eng.pool.insns[branch].opcode;
+    if op == 0x45 || op == 0x50 { branch += 1; }
+    else if op == 0x20 || op == 0x41 || op == 0x42 {
+        let cmp = eng.pool.insns[branch+1].opcode;
+        if !((cmp >= 0x46 && cmp <= 0x4f) || (cmp >= 0x51 && cmp <= 0x5a)) { return start; }
+        branch += 2;
+    }
+    let test_br = eng.pool.insns[branch];
+    if test_br.opcode != 0x0d || test_br.a == 0 || !straight_line(eng,branch+1,stop-1) { return start; }
+    return branch+1;
+}
+
 fn block_fuel(eng: const Engine&, mid: i64, ip: i64, end: i64, entry: bool, arity: i64) -> u64 {
     var cost: u64 = 0;
     if entry {
@@ -241,7 +262,7 @@ fn block_fuel(eng: const Engine&, mid: i64, ip: i64, end: i64, entry: bool, arit
     } else {
         let stop = eng.ctrl_end[ip-1];
         if !straight_line(eng,ip,stop) && !dead_region(eng,mid,ip,stop,false) {
-            cost = block_cost(eng,mid,ip,stop);
+            cost = block_cost(eng,mid,loop_debit_ip(eng,ip),stop);
             if cost == 0 { cost = 1; }
         }
     }
@@ -253,6 +274,14 @@ fn charge_block(eng: Engine&, s: Store&, mid: i64, ip: i64, end: i64, entry: boo
     let cached = eng.block_costs.get(ip as u64);
     if cached { return charge(s,cached); }
     let cost = block_fuel(eng,mid,ip,end,entry,arity);
+    if !entry && cost != 0 {
+        let at = loop_debit_ip(eng,ip);
+        if at != ip {
+            let _ = eng.block_costs.insert(at as u64,cost);
+            let _ = eng.block_costs.insert(ip as u64,0);
+            return charge(s,0);
+        }
+    }
     let _ = eng.block_costs.insert(ip as u64,cost);
     return charge(s,cost);
 }

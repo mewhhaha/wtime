@@ -47,7 +47,67 @@ def check(tmp, executable, label, library, api, used):
     return passed and api <= names
 
 
-def compare(tmp, checkout, candidate):
+def compare_core(tmp, source, libraries):
+    # Reuse the original fixture builder, all assertions from sections
+    # 0, 1 and 1c, and the same public header. Add file exchange points
+    # and compare the precise balance in addition to the original check.
+    src = source.read_text()
+    fixture = tmp / "fixture.rs"
+    fixture.write_text(
+        'const CORE_WASM_HEADER: &[u8] = b"\\0asm\\x01\\0\\0\\0";\n'
+        + src[src.index("fn push_u32"):src.index("/// Core Wasm module importing")]
+        + 'fn main() { std::fs::write("math.wasm", build_core_math_wasm()).unwrap(); }\n'
+    )
+    subprocess.run(["rustc", "--edition", "2024", fixture], cwd=tmp, check=True)
+    subprocess.run([tmp / "fixture"], cwd=tmp, check=True)
+    client = src.split('const C_SMOKE_PROGRAM: &str = r#"', 1)[1].split('"#;', 1)[0]
+    client = (client[:client.index("    /* 1b.")] +
+              client[client.index("    /* 1c."):client.index("    /* 2.")] +
+              "    return 0;\n}\n")
+    print("Selected C99 sections 0, 1 and 1c. Filtered snapshots and sections 2 onward.")
+    load = "wtime_module_new(engine, core_bytes, core_len, &err)"
+    emit = "assert(err == NULL && mod_cwasm.data != NULL && mod_cwasm.len > 0);"
+    balance = "assert(err == NULL && fuel_after < fuel_before);"
+    for marker in (load, emit, balance):
+        if client.count(marker) != 1:
+            raise RuntimeError(f"Unexpected C99 test format at {marker}")
+    client = client.replace(load, 'strstr(core_path, ".cwasm") ? '
+                            'wtime_module_deserialize(engine, core_bytes, core_len, &err) : ' + load)
+    client = client.replace(emit, emit + """
+    FILE *file = fopen(argv[2], "wb");
+    assert(file && fwrite(mod_cwasm.data, 1, mod_cwasm.len, file) == mod_cwasm.len);
+    assert(!fclose(file));
+""")
+    client = client.replace(balance, balance + '\n    printf("fuel=%llu\\n", (unsigned long long)fuel_after);')
+    client = client.replace("wtime_error_delete(err);",
+                            'puts(wtime_error_message(err)); wtime_error_delete(err);')
+    (tmp / "core.c").write_text(client)
+
+    def exercise(label, path, output):
+        # Only pass native images just produced in this temporary directory.
+        result = subprocess.run([tmp / label, path, output, "-", "-", "-", "-"], cwd=tmp,
+                                check=True, text=True, capture_output=True, timeout=30)
+        return result.stdout, result.stderr
+
+    reference = None
+    for label, library in libraries.items():
+        subprocess.run(["cc", "-std=c99", "-Iinclude", "core.c", library, "-lm", "-o", label],
+                       cwd=tmp, check=True)
+        result = exercise(label, "math.wasm", label + ".cwasm")
+        print(f"{label} raw module passed, {result[0].splitlines()[0]}")
+        if reference is None:
+            reference = result
+        elif reference != result:
+            raise RuntimeError(f"{label} raw module differs from Rust: {result} vs {reference}")
+    for producer in libraries:
+        for reader in libraries:
+            result = exercise(reader, producer + ".cwasm", "roundtrip.cwasm")
+            if result != reference:
+                raise RuntimeError(f"{producer} to {reader} differs from Rust: {result} vs {reference}")
+            print(f"{producer} to {reader} core module passed, {result[0].splitlines()[0]}")
+
+
+def compare(tmp, checkout, candidate, core):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
     source = host / "tests/c_smoke.rs"
@@ -56,6 +116,10 @@ def compare(tmp, checkout, candidate):
     api, used = inventory(header, source)
     (tmp / "include").symlink_to(header.parent)
     libs = dependencies(host)
+    rust = libs["wtime_c_api"].with_name(LIBRARY).resolve(strict=True)
+    if core:
+        compare_core(tmp, source, {"Rust": rust, "Goose": candidate})
+        return
     executable = tmp / "c_smoke"
     command = ["rustc", "--edition", "2024", "--test", source, "-o", executable,
                "-L", f"dependency={libs['wtime_component_host'].parent}"]
@@ -66,8 +130,7 @@ def compare(tmp, checkout, candidate):
     # The other test in c_smoke.rs calls the Rust rlib directly, so it
     # cannot test a substitute shared object.
     print("Selected C99 client only. Filtered the Rust-only HTTP test.")
-    rust = libs["wtime_c_api"].with_name(LIBRARY)
-    if not check(tmp, executable, "Rust", rust.resolve(strict=True), api, used):
+    if not check(tmp, executable, "Rust", rust, api, used):
         raise RuntimeError("Rust C99 reference failed")
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
@@ -77,6 +140,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_checkout", type=Path)
     parser.add_argument("--library", type=Path, default=ROOT / "build" / LIBRARY)
+    parser.add_argument("--core", action="store_true", help="Run the core module exchange subset only")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True))
+        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core)

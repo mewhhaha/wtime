@@ -90,7 +90,7 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
 }
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&) -> bool {
+    s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0) -> bool {
     if meta.ctx_bytes < 240 || meta.ctx_bytes > 67108864 || meta.canon_count > m.subtypes.len {
         error.append("invalid native Store context size");
         return false;
@@ -102,12 +102,18 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     let hosts = bounds.hosts;
     let tail = bounds.tail;
     let floor = bounds.floor;
-    if f.len < bounds.size { error.append("native Store frame too large"); return false; }
-    let addr = native_store_frame(f);
+    // External callers own a full native frame and copy just this
+    // initialized prefix. The private guest stack occupies the rest.
+    if f.len < floor || (external_frame == 0 && f.len < bounds.size) {
+        error.append("native Store frame too large");
+        return false;
+    }
+    let size = if external_frame != 0 { bounds.size } else { f.len };
+    let addr = if external_frame != 0 { external_frame } else { native_store_frame(f) };
     if addr <= 0 { error.append("native Store frame unavailable"); return false; }
     let base = addr as u64;
     let ctx = base+(CTX as u64);
-    put64(f,288,(base+(f.len as u64))&0xfffffffffffffff0);
+    put64(f,288,(base+(size as u64))&0xfffffffffffffff0);
     put64(f,304,ctx);
     put64(f,CTX,memory as u64);
     put64(f,CTX+24,base+(MEM_DESC as u64));
@@ -230,6 +236,7 @@ fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memory
 }
 
 fn native_trap(status: i64) -> const u8[:] {
+    if status == 0x7fff0002 { return "execution interrupted"; }
     if status == 0x7fff0004 { return "out of fuel"; }
     if status == 1 { return "unreachable"; }
     if status == 2 { return "out of bounds memory access"; }

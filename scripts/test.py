@@ -702,6 +702,22 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     r_hello = run([str(wasi_elf)], expect=0)
     assert r_hello.stdout == "hello from goose wtime-aot!\n", repr(r_hello.stdout)
 
+    # Only the temporary C API linker resolves its native operations.
+    # User modules receive the ordinary unknown-import stub.
+    private = tmp / "private"
+    private_wat = tmp / "private.wat"
+    private_wasm = tmp / "private.wasm"
+    private_so = tmp / "private.so"
+    private_wat.write_text("""(module
+      (import "env" "wt_c_alloc" (func $alloc (param i64) (result i64)))
+      (func (export "_start") (result i32)
+        (i64.ne (call $alloc (i64.const 64)) (i64.const 0))))""")
+    run([conf, "encode", str(private_wat), "-o", str(private_wasm)])
+    run([aot, str(private_wasm), "--backend", "x64", "-o", str(private)])
+    run([str(private)])
+    run([aot, str(private_wasm), "--backend", "x64", "--cdylib", "-o", str(private_so)])
+    assert ctypes.CDLL(str(private_so))._start() == 0
+
     # A vector crosses a Wasm call, local slots and a three-slot return.
     # Trap exit must flush timing data even when guest clocks are denied.
     standalone_wat = tmp / "standalone.wat"
@@ -1033,6 +1049,7 @@ def test_wtime_goose(build_dir: Path, tmp: Path, goosew: str) -> None:
 
 
 def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> None:
+    conf = str(build_dir / "wtime-conformance")
     bindgen = str(build_dir / "wtime-bindgen")
     wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
     g_out = tmp / "calc_bindings.goose"
@@ -1046,6 +1063,19 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     c_api_so = build_dir / "libwtime_c_api.so"
     assert c_api_so.is_file()
     assert (ROOT / "include/wtime.h").is_file()
+    fixture = ROOT / "tests/fixtures/c-api"
+    client = tmp / "lifecycle"
+    run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Iinclude", str(fixture / "lifecycle.c"),
+         str(c_api_so), "-o", str(client)])
+    actual = run([str(client)])
+    assert actual.stdout == (fixture / "lifecycle.txt").read_text() and not actual.stderr, actual
+    module = tmp / "core.wasm"
+    run([conf, "encode", str(fixture / "core.wat"), "-o", str(module)])
+    core = tmp / "core"
+    run(["cc", "-std=c99", "-pthread", "-Wall", "-Wextra", "-Werror", "-Iinclude",
+         str(fixture / "core.c"), str(c_api_so), "-o", str(core)])
+    # The guest loops until the other thread advances the Engine epoch.
+    subprocess.run([core, module], check=True, timeout=30)
     clib = ctypes.CDLL(str(c_api_so))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32
     clib.wtime_abi_version.restype = ctypes.c_int32
@@ -1054,8 +1084,8 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     # Exercise the scalar embedding interface beyond the version symbols.
     add = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
     clib.wtime_module_compile.restype = ctypes.c_int64
-    clib.wtime_instance_new.argtypes = [ctypes.c_int64]
-    clib.wtime_instance_new.restype = ctypes.c_int64
+    clib.wtime_scalar_instance_new.argtypes = [ctypes.c_int64]
+    clib.wtime_scalar_instance_new.restype = ctypes.c_int64
     clib.wtime_call_i32_2.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
     clib.wtime_buf_len.restype = ctypes.c_int64
     clib.wtime_buf_clear()
@@ -1065,7 +1095,7 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     assert clib.wtime_module_validate() == 0
     module = clib.wtime_module_compile()
     assert module >= 0
-    instance = clib.wtime_instance_new(module)
+    instance = clib.wtime_scalar_instance_new(module)
     assert instance >= 0
     clib.wtime_name_clear()
     for b in b"add":

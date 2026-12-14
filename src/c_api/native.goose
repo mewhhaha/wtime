@@ -1,0 +1,21 @@
+namespace wcapi;
+
+// These operations are resolved only by the private Linux embedding linker.
+// Callers must uphold the pointer and lifetime requirements in wtime.h.
+extern fn alloc(size: u64) -> u64 = "wt_c_alloc";
+extern fn release(ptr: u64) = "wt_c_free";
+extern fn load(ptr: u64) -> u64 = "wt_c_load";
+extern fn save(ptr: u64, value: u64) = "wt_c_save";
+extern fn save32(ptr: u64, value: u32) = "wt_c_save32";
+extern fn strlen(ptr: u64) -> u64 = "wt_c_strlen";
+extern fn copy_in(ptr: u64, data: u8[:]) = "wt_c_in";
+extern fn copy_out(ptr: u64, data: const u8[:]) = "wt_c_out";
+extern fn address(data: const u8[:]) -> u64 = "wt_c_address";
+extern fn gate(eng: u64) = "wt_c_gate";
+extern fn reserve(addr: u64, size: u64, prot: u64, flags: u64, fd: i64, pos: u64) -> i64 = "wt_c_map";
+extern fn protect(addr: u64, size: u64, mode: u64) -> i64 = "wt_c_protect";
+extern fn unmap(addr: u64, size: u64) -> i64 = "wt_c_unmap";
+extern fn describe(entry: u64, desc: u64) = "wt_c_describe";
+extern fn enter(frame: u64, resume: u64) -> i64 = "wt_c_enter";
+extern fn cpu() -> i64 = "wt_c_cpu";
+extern fn native_copy(dst: u64, src: u64, size: u64) = "wt_c_copy";

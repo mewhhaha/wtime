@@ -23,10 +23,10 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ty.len1 > 64 || ty.len2 > 1 { return false; }
     }
     for t in m.val_types {
-        if t.kind != wtype::ValKind.I32 && t.kind != wtype::ValKind.I64 { return false; }
+        if store_scalar(t.kind) == 255 { return false; }
     }
     for t in m.local_types {
-        if t.kind != wtype::ValKind.I32 && t.kind != wtype::ValKind.I64 { return false; }
+        if store_scalar(t.kind) == 255 { return false; }
     }
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.index_type == wtype::IndexType.I64 { return false; }
@@ -35,7 +35,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
     }
     for g in m.globals {
-        if g.init.len != 2 || (m.insns[g.init.start].opcode != 0x41 && m.insns[g.init.start].opcode != 0x42) { return false; }
+        if g.init.len != 2 || (m.insns[g.init.start].opcode < 0x41 || m.insns[g.init.start].opcode > 0x44) { return false; }
     }
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active || d.offset_expr.len != 2 { return false; }
@@ -46,11 +46,13 @@ fn store_supported(m: const wdec::Module&) -> bool {
         let op = ins.opcode;
         if op >= 2 && op <= 4 {
             let bt = ins.u64_val as! i64;
-            if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && bt != -1 && bt != -2) { return false; }
+            if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && (bt < -4 || bt > -1)) { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x10) && op != 0x12 && (op < 0x1a || op > 0x1c) &&
-            (op < 0x20 || op > 0x24) && (op < 0x28 || op > 0x42) &&
-            (op < 0x45 || op > 0x5a) && (op < 0x67 || op > 0x8a) &&
-            op != 0xa7 && op != 0xac && op != 0xad && (op < 0xc0 || op > 0xc4) && op != 0xfc0b { return false; }
+            (op < 0x20 || op > 0x24) && (op < 0x28 || op > 0x5a) && (op < 0x67 || op > 0x8c) &&
+            (op < 0x91 || op > 0x95) && (op < 0x98 || op > 0x9a) && (op < 0x9f || op > 0xa3) &&
+            op != 0xa6 && op != 0xa7 && op != 0xac && op != 0xad &&
+            (op < 0xb2 || op > 0xb4) && (op < 0xb6 || op > 0xb9) &&
+            (op < 0xbb || op > 0xc4) && op != 0xfc0b { return false; }
     }
     return true;
 }
@@ -122,7 +124,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
             costs[start] = wrt::block_fuel(eng,0,start,limit,true,arity);
             for j in start..limit {
                 if m.insns[j].opcode == 3 {
-                    costs[j+1] = wrt::block_fuel(eng,0,j+1,limit,false,arity);
+                    costs[wrt::loop_debit_ip(eng,j+1)] = wrt::block_fuel(eng,0,j+1,limit,false,arity);
                 }
             }
         }
@@ -163,7 +165,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     var dispatch: i64[>..] = [];
     var pgo = Pgo {};
     for i in m.functions.len {
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {
@@ -212,7 +214,7 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
     let _, err = wrt::engine_compile_single(eng,raw);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
-    if profile.epoch || profile.isa != 0 || !store_emit(eng,profile,elf) {
+    if profile.isa != 0 || !store_emit(eng,profile,elf) {
         error.append("unsupported x64 Store module");
         return false;
     }

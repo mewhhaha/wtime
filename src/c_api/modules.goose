@@ -1,0 +1,232 @@
+namespace wcapi;
+
+import std;
+import binary;
+import types.types;
+import decode.module;
+import runtime.digest;
+import aot.serialized;
+import aot.store_compile;
+import aot.store_elf;
+import aot.store_metadata;
+import aot.store_encode;
+import c_api.native;
+import c_api.errors;
+import c_api.handles;
+
+// A module retains the original serialized image for load-only engines.
+// Its code mapping is separate and never writable during execution.
+let MOD_ENGINE: u64 = 0;
+let MOD_REFS: u64 = 8;
+let IMAGE: u64 = 16;
+let IMAGE_SIZE: u64 = 24;
+let RAW_START: u64 = 32;
+let RAW_SIZE: u64 = 40;
+let CODE: u64 = 48;
+let EXPORTS: u64 = 56;
+let DESCRIPTOR: u64 = 64;
+let MOD_SIZE: u64 = 160;
+
+fn profile(eng: u64) -> waot::StoreProfile {
+    waot::StoreProfile { fuel: load(eng+FUEL) != 0, epoch: load(eng+EPOCH) != 0, .. }
+}
+
+fn read_slice(ptr: u64, n: u64, name: const u8[:], out: u8[>..]&) -> u64 {
+    if n > 0x7fffffffffffffff {
+        return error(str("length ",n," passed for '",name,"' exceeds maximum supported count (9223372036854775807)"));
+    }
+    if n == 0 { return 0; }
+    if ptr == 0 { return error(str("null buffer passed for '",name,"' with len=",n)); }
+    if n > 268435456 { return error("input exceeds embedding buffer limit"); }
+    out.resize(n as i64,0);
+    copy_in(ptr,out);
+    return 0;
+}
+
+fn retain_module(mod: u64) {
+    save(mod+MOD_REFS,load(mod+MOD_REFS)+1);
+}
+
+export fn wtime_module_delete(mod: u64) {
+    if mod == 0 { return; }
+    let count = load(mod+MOD_REFS)-1;
+    if count > 0 { save(mod+MOD_REFS,count); return; }
+    let code = load(mod+CODE);
+    if code != 0 { let _ = unmap(code,load(mod+RAW_SIZE)); }
+    release(load(mod+IMAGE));
+    release(load(mod+EXPORTS));
+    wtime_engine_delete(load(mod+MOD_ENGINE));
+    release(mod);
+}
+
+// Store the name, machine signature and entry addresses together. This
+// directory stays valid when the caller drops the module before a Store.
+fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
+    code: const waot::StoreCode&, out: u8[>..]&) -> bool {
+    for ex,i in m.exports {
+        if ex.kind != wtype::ExternalKind.Func && ex.kind != wtype::ExternalKind.Memory { continue; }
+        let name = wdec::mod_slice(m,ex.name);
+        let func = ex.kind == wtype::ExternalKind.Func;
+        var count: i64 = 0;
+        var results: i64 = 0;
+        var stub: u64 = 0;
+        var body: u64 = 0;
+        var ty = wtype::SubTypeRec {};
+        if func {
+            if ex.index < m.imported_funcs { return false; }
+            ty = m.subtypes[meta.func_types[ex.index]];
+            count = ty.len1;
+            results = ty.len2;
+            let slot = meta.export_slots[i];
+            let sig = meta.export_sigs[slot];
+            if sig.params.end-sig.params.start != count || sig.results.end-sig.results.start != results { return false; }
+            for j in count {
+                let v = waot::store_scalar(m.val_types[ty.start1+j].kind);
+                if v == 255 || v != m.bytes[sig.params.start+j] { return false; }
+            }
+            for j in results {
+                let v = waot::store_scalar(m.val_types[ty.start2+j].kind);
+                if v == 255 || v != m.bytes[sig.results.start+j] { return false; }
+            }
+            stub = code.exports[slot];
+            body = code.defs[ex.index-m.imported_funcs];
+        }
+        let size = (48+name.len+count+results+7)& -8;
+        let next = out.len+size;
+        binary::write_u64le(out,size as u64);
+        binary::write_u64le(out,name.len as u64);
+        binary::write_u64le(out,stub);
+        binary::write_u64le(out,body);
+        binary::write_u64le(out,count as u64);
+        binary::write_u64le(out,results as u64);
+        out.append(name);
+        for j in count { out.push(waot::store_scalar(m.val_types[ty.start1+j].kind)); }
+        for j in results { out.push(waot::store_scalar(m.val_types[ty.start2+j].kind)); }
+        out.resize(next,0);
+    }
+    binary::write_u64le(out,0);
+    return true;
+}
+
+fn lookup_export(mod: u64, name: const u8[:], func: bool) -> u64 {
+    var at = load(mod+EXPORTS);
+    var buf: u8[>..] = [];
+    while load(at) != 0 {
+        if (load(at+16) != 0) == func && load(at+8) == (name.len as u64) {
+            buf.resize(name.len,0);
+            copy_in(at+48,buf);
+            if buf == name { return at; }
+        }
+        at += load(at);
+    }
+    return 0;
+}
+
+fn descriptor(mod: u64, raw: const u8[:], m: wdec::Module&, meta: waot::StoreMeta&, code: waot::StoreCode&) -> bool {
+    var layout = waot::StoreElf {};
+    if !waot::store_elf(raw,layout) { return false; }
+    var desc: u8[96] = [0;96];
+    copy_in(mod+DESCRIPTOR,desc);
+    return waot::store_descriptor(raw,layout,load(mod+CODE),desc,m,meta,code);
+}
+
+fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8[:] {
+    let raw = data[image.start..image.start+image.length];
+    var elf = waot::StoreElf {};
+    if !waot::store_elf(raw,elf) { return "invalid native Store ELF"; }
+    let base = reserve(0,raw.len as u64,3,0x22,-1,0);
+    if base <= 0 { return "failed to map native Store ELF"; }
+    let addr = base as u64;
+    save(mod+CODE,addr);
+    save(mod+RAW_START,image.start as u64);
+    save(mod+RAW_SIZE,image.length as u64);
+    copy_out(addr,raw);
+    if protect(addr,raw.len as u64,1) != 0 || protect(addr+(elf.rx as u64),(elf.end-elf.rx) as u64,5) != 0 {
+        return "failed to protect native Store ELF";
+    }
+    describe(addr+(elf.entry as u64),mod+DESCRIPTOR);
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    if !descriptor(mod,raw,m,meta,code) { return "invalid native Store descriptor"; }
+    var directory: u8[>..] = [];
+    if !export_directory(m,meta,code,directory) { return "unsupported Store export signature"; }
+    let buf = alloc(directory.len as u64);
+    if buf == 0 { return "failed to allocate export directory"; }
+    save(mod+EXPORTS,buf);
+    copy_out(buf,directory);
+    let bytes = alloc(data.len as u64);
+    if bytes == 0 { return "failed to allocate serialized module"; }
+    save(mod+IMAGE,bytes);
+    save(mod+IMAGE_SIZE,data.len as u64);
+    copy_out(bytes,data);
+    return "";
+}
+
+fn module_from_image(eng: u64, data: const u8[:], err: u64) -> u64 {
+    var version: u8[>..] = [];
+    waot::store_version(profile(eng),version);
+    var image = waot::ModuleImage {};
+    let reason = waot::module_envelope(data,version,image);
+    if reason.len > 0 { return fail(err,reason); }
+    if (image.isa & (cpu() as u32)) != image.isa { return fail(err,"unsupported host CPU features"); }
+    let mod = alloc(MOD_SIZE);
+    if mod == 0 { return fail(err,"failed to allocate module"); }
+    retain_engine(eng);
+    save(mod+MOD_ENGINE,eng);
+    save(mod+MOD_REFS,1);
+    let problem = map_module(mod,data,image);
+    if problem.len > 0 { wtime_module_delete(mod); return fail(err,problem); }
+    return mod;
+}
+
+fn propagate(out: u64, err: u64) -> u64 {
+    if out == 0 { wtime_error_delete(err); }
+    else { save(out,err); }
+    return 0;
+}
+
+export fn wtime_module_new(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
+    if err != 0 { save(err,0); }
+    if eng == 0 { return fail(err,"null wtime_engine_t handle"); }
+    var raw: u8[>..] = [];
+    let e = read_slice(ptr,n,"wasm_bytes",raw);
+    if e != 0 { return propagate(err,e); }
+    if n == 0 { return fail(err,"empty WebAssembly module buffer"); }
+    if load(eng+COMPILER) == 0 { return fail(err,"cannot compile Wasm module: compiler is disabled on this Engine"); }
+    var elf: u8[>..] = [];
+    var msg: u8[>..] = [];
+    let cfg = profile(eng);
+    if !waot::store_compile(raw,cfg,elf,msg) { return fail(err,msg); }
+    var version: u8[>..] = [];
+    var digest: u8[>..] = [];
+    var artifact: u8[>..] = [];
+    waot::store_version(cfg,version);
+    wrt::sha256(raw,digest);
+    if !waot::write_module_image(artifact,elf,version,digest,0) { return fail(err,"failed to serialize native Store module"); }
+    return module_from_image(eng,artifact,err);
+}
+
+export fn wtime_module_serialize(mod: u64, out: u64) -> u64 {
+    if out != 0 { save(out,0); save(out+8,0); }
+    if mod == 0 { return error("null wtime_module_t handle"); }
+    if out == 0 { return error("null bytes_out pointer"); }
+    let n = load(mod+IMAGE_SIZE);
+    let dest = alloc(n);
+    if dest == 0 { return error("failed to allocate serialized module"); }
+    native_copy(dest,load(mod+IMAGE),n);
+    save(out,dest);
+    save(out+8,n);
+    return 0;
+}
+
+// As specified in wtime.h, deserialization accepts trusted native code.
+export fn wtime_module_deserialize(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
+    if err != 0 { save(err,0); }
+    if eng == 0 { return fail(err,"null wtime_engine_t handle"); }
+    var data: u8[>..] = [];
+    let e = read_slice(ptr,n,"cwasm_bytes",data);
+    if e != 0 { return propagate(err,e); }
+    if n == 0 { return fail(err,"empty precompiled module buffer"); }
+    return module_from_image(eng,data,err);
+}

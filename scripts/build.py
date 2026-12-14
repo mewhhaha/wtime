@@ -147,7 +147,7 @@ def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, 
 
 
 def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False) -> None:
-    if src != "src/wtime_aot.goose":
+    if src not in ("src/wtime_aot.goose", "src/c_api_link.goose"):
         run([goosew, src, *flags])
         return
     # Stage the entrypoint next to its embedded support module. Keep generated
@@ -159,7 +159,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
-        for library in ("numbers", "process"):
+        for library in (("numbers",) if src == "src/c_api_link.goose" else ("numbers", "process")):
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
             if runner and library == "process":
@@ -205,6 +205,23 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
                               "x64", elf_path, "--guard-pages")
 
 
+def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path) -> None:
+    # Keep both the native-pointer imports and the tool that links them
+    # private. The shipped wtime-aot has no resolver for these imports.
+    flags = ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", "262144",
+             "--cache-dir", str(cache_dir), opt, "-o"]
+    with tempfile.TemporaryDirectory(prefix="wtime-embedding-") as tmp:
+        stage = Path(tmp)
+        library = stage / "library.wasm"
+        linker = stage / "linker"
+        build_linux_host(goosew, [*flags, str(library)], "c_api_linux.goose")
+        build_goose(goosew, "src/c_api_link.goose", [*flags, str(stage / "linker.wasm")])
+        run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
+        linker.chmod(0o700)
+        run([str(linker), "--allow-files", "/", "--", str(library), str(dest)])
+        dest.chmod(0o644)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goosew", help="Path to goosew compiler binary")
@@ -244,7 +261,8 @@ def main() -> int:
 
     goosew = find_goosew(args.goosew)
     native_hosts = {"wtime-wasi", "wtime-run"}
-    if args.backend != "x64" or sys.platform != "linux" or platform.machine() != "x86_64":
+    linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
+    if not linux_x64:
         native_hosts.clear()
     if args.target:
         native_hosts.intersection_update(args.target)
@@ -262,6 +280,9 @@ def main() -> int:
     if args.check_only:
         for _, src in selected:
             build_goose(goosew, src, ["--check"])
+        if linux_x64 and any(name == "wtime-c-api" for name, _ in selected):
+            build_linux_host(goosew, ["--check"], "c_api_linux.goose")
+            build_goose(goosew, "src/c_api_link.goose", ["--check"])
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
@@ -324,7 +345,11 @@ def main() -> int:
     goose_aot_launcher = out_dir / "wtime-aot"
     capi_wasm = out_dir / "wtime-c-api.wasm"
     needs_library = not args.target or bool({"wtime-aot", "wtime-c-api"}.intersection(args.target))
-    if needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
+    if linux_x64 and any(name == "wtime-c-api" for name, _ in selected):
+        so_path = out_dir / "libwtime_c_api.so"
+        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path)
+        print(f"built {display_path(so_path)} via Goose embedding linker ({so_path.stat().st_size // 1024} KiB)")
+    elif not linux_x64 and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []
         run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend,

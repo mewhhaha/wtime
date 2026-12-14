@@ -288,6 +288,7 @@ fn x64_compile_func(
     fuel_trap: i64 = -1,
     costs: const u64[:] = [],
     spectre: bool = false,
+    interrupt_exit: i64 = -1,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -321,6 +322,7 @@ fn x64_compile_func(
     // A Store may re-enter through an import. Bound the locals, saved
     // control heights and operand stack before entering this frame.
     if store {
+        store_poll_interrupt(a,interrupt_exit);
         let needed = (frame_bytes as i64)+16*body.insns_len+4096;
         x64_mov_rr(a,true,RAX,RSP);
         x64_sub_ri(a,true,RAX,needed as i32);
@@ -388,7 +390,10 @@ fn x64_compile_func(
             let el = x64_new_label(a);
             if store { x64_mov_mr(a,true,RBP,save_slot,RSP); }
             x64_bind(a, sl);
-            if store && op == 0x03 { x64_mov_rm(a,true,RSP,RBP,save_slot); }
+            if store && op == 0x03 {
+                x64_mov_rm(a,true,RSP,RBP,save_slot);
+                store_poll_interrupt(a,interrupt_exit);
+            }
             blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03, position: ip - body.insns_start });
         } else if op == 0x04 {
             let el = x64_new_label(a);
@@ -1086,6 +1091,15 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
 }
 
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","") { asm, module, imp, trap => -1 as i64 }
+}
+
+// The build-only embedding linker supplies its own import resolver.
+// Public wtime-aot never links native C pointer operations.
+fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
+    support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&,
+    direct_name: const u8[:], direct_code: const u8[:]) -> wtype::Error {
+    let embedding = direct_code.len > 0;
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -1134,7 +1148,10 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     var imp_f_idx: i64 = 0;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            let stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
+            var stub_lbl = Bind(a,m,imp,trap_lbl);
+            if stub_lbl < 0 {
+                stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
+            }
             x64_bind(a, func_lbls[imp_f_idx]);
             x64_jmp(a, stub_lbl);
             imp_f_idx += 1;
@@ -1162,7 +1179,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
         let init_lbl = x64_new_label(a);
         let init_ready_lbl = x64_new_label(a);
         x64_bind(a, init_lbl);
-        x64_lea_rip(a, R15, 3, 0); // persistent 16 KiB RW state
+        if !embedding { x64_lea_rip(a, R15, 3, 0); } // persistent 16 KiB RW state
         x64_mov_rr(a, true, R14, R15);
         x64_add_ri(a, true, R14, 128); // globals base
         x64_mov_rm(a, true, RAX, R15, 48); // initialized flag
@@ -1228,6 +1245,13 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
 
+        if embedding {
+            // This entrypoint must remain callable while guest code is
+            // running. It operates independently of Goose linear memory.
+            syms.push(ElfSym { 0,direct_name.len,a.code.len as u64,direct_code.len as u64 });
+            sym_names.append(direct_name);
+            a.code.append(direct_code);
+        }
         let abi_off = a.code.len as u64;
         x64_mov_ri32(a, RAX, 8);
         x64_ret(a);
@@ -1242,6 +1266,21 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
                 let ft = m.subtypes[tidx];
                 // Save callee-saved regs R12..R15
                 x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+                if embedding {
+                    x64_lea_rip(a,R15,3,0);
+                    // The shared Goose allocator and lazy initialization
+                    // must not be used by simultaneous C callers.
+                    let retry = x64_new_label(a);
+                    let acquired = x64_new_label(a);
+                    x64_bind(a,retry);
+                    x64_mov_ri32(a,RAX,1);
+                    a.code.append([0x41,0x87,0x47,0x70]); // xchg eax,[r15+112]
+                    x64_test_rr(a,false,RAX,RAX);
+                    x64_jcc(a,CC_E,acquired);
+                    a.code.append([0xf3,0x90]); // pause
+                    x64_jmp(a,retry);
+                    x64_bind(a,acquired);
+                }
                 x64_call(a, init_lbl);
                 // Stack arguments start above the four saved registers
                 // and the caller's return address. Keep that base stable
@@ -1261,6 +1300,10 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
                 x64_mov_mr(a, true, R15, 40, R13);
                 if ft.len2 >= 1 { x64_pop(a, RAX); }
                 else { x64_xor_rr(a, false, RAX, RAX); }
+                if embedding {
+                    x64_xor_rr(a,false,R11,R11);
+                    x64_mov_mr(a,false,R15,112,R11);
+                }
                 x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
                 x64_ret(a);
                 let nm = wdec::mod_slice(m, ex.name);

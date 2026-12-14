@@ -202,3 +202,13 @@ fn store_debit(a: X64Asm&, cost: u64, trap: i64) {
 fn store_fence(a: X64Asm&) {
     a.code.append("\x0f\xae\xe8"); // lfence
 }
+
+// The host installs a pointer to a 32-bit trap word for every Store.
+// Generated modules may move between engines with different epoch settings.
+fn store_poll_interrupt(a: X64Asm&, done: i64) {
+    if done < 0 { return; }
+    x64_mov_rm(a,true,R11,R15,216);
+    x64_mov_rm(a,false,R11,R11,0);
+    x64_test_rr(a,false,R11,R11);
+    x64_jcc(a,CC_NE,done);
+}

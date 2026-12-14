@@ -1,0 +1,10 @@
+(module
+  (memory (export "memory") 1 2)
+  (func (export "add") (param i32 i32) (result i32)
+    (i32.add (local.get 0) (local.get 1)))
+  (func (export "mix") (param i32 i64 f32 f64) (result f64)
+    (f64.add (f64.add (f64.convert_i32_s (local.get 0))
+                      (f64.convert_i64_s (local.get 1)))
+             (f64.add (f64.promote_f32 (local.get 2)) (local.get 3))))
+  (func (export "grow") (result i32) (memory.grow (i32.const 1)))
+  (func (export "spin") (loop $loop (br $loop))))

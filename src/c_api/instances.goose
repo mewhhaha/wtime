@@ -1,0 +1,303 @@
+namespace wcapi;
+
+import std;
+import types.types;
+import decode.module;
+import runtime.store;
+import aot.store_metadata;
+import aot.store_elf;
+import wasi.store_machine;
+import c_api.native;
+import c_api.errors;
+import c_api.handles;
+import c_api.layout;
+import c_api.modules;
+
+// The C handle is a pair (owning Store, instance slot). A slot is kept
+// until Store deletion even if the C wrapper is released earlier.
+let PRIOR: u64 = 0;
+let MODULE: u64 = 8;
+let MEMORY: u64 = 16;
+let FRAME: u64 = 24;
+let SLOT_SIZE: u64 = 32;
+let RESERVATION: u64 = 4328521728;
+let MEM_BYTES: u64 = 360;
+let MEM_MAX: u64 = 368;
+
+fn drop_slot(slot: u64) {
+    let mem = load(slot+MEMORY);
+    if mem != 0 { let _ = unmap(mem,RESERVATION); }
+    release(load(slot+FRAME));
+    wtime_module_delete(load(slot+MODULE));
+    release(slot);
+}
+
+export fn wtime_store_delete(s: u64) {
+    if s == 0 { return; }
+    var slot = load(s+INSTANCES);
+    while slot != 0 {
+        let prev = load(slot+PRIOR);
+        drop_slot(slot);
+        slot = prev;
+    }
+    wtime_engine_delete(load(s+STORE_ENGINE));
+    release(s);
+}
+
+export fn wtime_instance_delete(instance: u64) {
+    release(instance);
+}
+
+// The library runs one native call at a time. Ticks are independent
+// and take only the per-engine gate, including while a guest loops.
+fn arm_epoch(eng: u64, s: u64) -> bool {
+    gate(eng);
+    let active = load(s+HAS_DEADLINE);
+    let target = load(s+DEADLINE);
+    let expired = active != 0 && load(eng+TICKS) >= target;
+    save(eng+TARGET,target);
+    save(eng+ARMED,active);
+    save(eng+INTERRUPT,if expired { 0x7fff0002 } else { 0 });
+    save(eng+EPOCH_GATE,0);
+    return expired;
+}
+
+fn grow(frame: u64, mem: u64) -> u64 {
+    let delta = load(frame+272);
+    let pages = load(frame+MEM_BYTES)>>16;
+    let max = load(frame+MEM_MAX);
+    let no: u64 = 0xffffffffffffffff;
+    if mem == 0 || load(frame+264) != frame+(wwasi::MEM_DESC as u64) || pages > max ||
+        pages > 65536 || delta > 65536-pages || delta > max-pages { return no; }
+    let size = (pages+delta)<<16;
+    if delta > 0 && protect(mem,size,3) != 0 { return no; }
+    save(frame+MEM_BYTES,size);
+    return pages;
+}
+
+fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, debit: bool) -> u64 {
+    let eng = load(s+STORE_ENGINE);
+    let f = load(slot+FRAME);
+    save(f+296,entry);
+    save(f+312,func);
+    save(f+320,args);
+    save(f+328,results);
+    let fuel = load(eng+FUEL) != 0;
+    var excess: u64 = 0;
+    if fuel {
+        var balance = load(s+BALANCE);
+        if balance == 0 { return error("out of fuel"); }
+        if debit { balance -= 1; }
+        if balance > 0x7fffffffffffffff {
+            excess = balance-0x7fffffffffffffff;
+            balance -= excess;
+        }
+        save(f+232,balance);
+    }
+    if arm_epoch(eng,s) { return error("execution interrupted"); }
+    var status = enter(f,0);
+    while status == -2 {
+        save(f+336,grow(f,load(slot+MEMORY)));
+        status = enter(f,1);
+    }
+    if fuel {
+        let left = load(f+232);
+        save(s+BALANCE,if status == 0x7fff0004 || left > 0x7fffffffffffffff { 0 } else { excess+left });
+    }
+    if status != 0 { return error(wwasi::native_trap(status)); }
+    return 0;
+}
+
+fn initialize_slot(s: u64, mod: u64, slot: u64) -> u64 {
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    var raw: u8[>..] = [];
+    raw.resize(load(mod+RAW_SIZE) as i64,0);
+    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
+    if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
+    if m.imports.len > 0 { return error("missing module imports"); }
+    if m.tables.len != 0 || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
+        meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 {
+        return error("unsupported native Store features");
+    }
+    var state = wrt::Store {};
+    var memory: i64 = 0;
+    if m.memories.len > 0 {
+        let mt = m.memories[0];
+        let pages = mt.limits.min;
+        if mt.shared || mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[0] {
+            return error("unsupported native memory layout");
+        }
+        memory = reserve(0,RESERVATION,0,0x22,-1,0);
+        if memory <= 0 { return error("failed to reserve linear memory"); }
+        save(slot+MEMORY,memory as u64);
+        let size = pages<<16;
+        if size > 0 && protect(memory as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
+        state.mems.push(wrt::MemInst { ty: mt,cur_pages: pages,byte_len: size,.. });
+    }
+    let bounds = wwasi::native_bounds(m,meta);
+    let frame = alloc(bounds.size as u64);
+    if frame == 0 { return error("failed to allocate native Store frame"); }
+    save(slot+FRAME,frame);
+    var layout: u8[>..] = [];
+    layout.resize(bounds.floor,0);
+    var msg: u8[>..] = [];
+    if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64) { return error(msg); }
+    copy_out(frame,layout[..bounds.floor]);
+    let eng = load(s+STORE_ENGINE);
+    save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
+    return invoke(s,slot,code.init,0,0,0,!m.has_start);
+}
+
+export fn wtime_instance_new(s: u64, mod: u64, err: u64) -> u64 {
+    if err != 0 { save(err,0); }
+    if s == 0 { return fail(err,"null wtime_store_t handle"); }
+    if mod == 0 { return fail(err,"null wtime_module_t handle"); }
+    if load(s+STORE_ENGINE) != load(mod+MOD_ENGINE) { return fail(err,"module and store belong to different engines"); }
+    let slot = alloc(SLOT_SIZE);
+    let handle = alloc(16);
+    if slot == 0 || handle == 0 {
+        release(slot);
+        release(handle);
+        return fail(err,"failed to allocate instance");
+    }
+    retain_module(mod);
+    save(slot+MODULE,mod);
+    let e = initialize_slot(s,mod,slot);
+    if e != 0 {
+        drop_slot(slot);
+        release(handle);
+        return propagate(err,e);
+    }
+    save(slot+PRIOR,load(s+INSTANCES));
+    save(s+INSTANCES,slot);
+    save(handle,s);
+    save(handle+8,slot);
+    return handle;
+}
+
+fn check_instance(s: u64, instance: u64) -> u64 {
+    if s == 0 { return error("null wtime_store_t handle"); }
+    if instance == 0 { return error("null wtime_instance_t handle"); }
+    if load(instance) != s { return error("instance belongs to a different store"); }
+    return 0;
+}
+
+fn transfer(s: u64, instance: u64, ptr: u64, offset: u64, buf: u64, n: u64, write: bool) -> u64 {
+    let invalid = check_instance(s,instance);
+    if invalid != 0 { return invalid; }
+    if n > 0x7fffffffffffffff {
+        let field = if write { "in_buf" } else { "out_buf" };
+        return error(str("length ",n," passed for '",field,"' exceeds maximum supported count (9223372036854775807)"));
+    }
+    if n != 0 && buf == 0 {
+        if write { return error(str("null buffer passed for 'in_buf' with len=",n)); }
+        return error(str("null out_buf pointer passed with len=",n));
+    }
+    var name: u8[>..] = [];
+    if ptr == 0 { name.append("memory"); }
+    else {
+        let e = read_string(ptr,"memory_name",name);
+        if e != 0 { return e; }
+    }
+    let slot = load(instance+8);
+    if lookup_export(load(slot+MODULE),name,false) == 0 { return error(str("exported memory '",name,"' not found")); }
+    if write && n == 0 { return 0; }
+    let size = load(load(slot+FRAME)+MEM_BYTES);
+    if offset > size || n > size-offset { return error("out of bounds memory access"); }
+    if n == 0 { return 0; }
+    let p = load(slot+MEMORY)+offset;
+    if write { native_copy(p,buf,n); }
+    else { native_copy(buf,p,n); }
+    return 0;
+}
+
+export fn wtime_instance_memory_read(s: u64, instance: u64, ptr: u64, offset: u64, buf: u64, n: u64) -> u64 {
+    return transfer(s,instance,ptr,offset,buf,n,false);
+}
+
+export fn wtime_instance_memory_write(s: u64, instance: u64, ptr: u64, offset: u64, buf: u64, n: u64) -> u64 {
+    return transfer(s,instance,ptr,offset,buf,n,true);
+}
+
+export fn wtime_instance_call_i32_i32_to_i32(s: u64, instance: u64, ptr: u64,
+    a: u32, b: u32, out: u64) -> u64 {
+    let invalid = check_instance(s,instance);
+    if invalid != 0 { return invalid; }
+    if out == 0 { return error("null result_out pointer"); }
+    var name: u8[>..] = [];
+    let e = read_string(ptr,"export_name",name);
+    if e != 0 { return e; }
+    let slot = load(instance+8);
+    let ex = lookup_export(load(slot+MODULE),name,true);
+    if ex == 0 { return error(str("failed to find function export \x60",name,"\x60")); }
+    if load(ex+32) != 2 || load(ex+40) != 1 { return error("typed function arity mismatch"); }
+    var sig: u8[3] = [0;3];
+    copy_in(ex+48+(name.len as u64),sig);
+    if sig[0] != 0 || sig[1] != 0 || sig[2] != 0 { return error("typed function value type mismatch"); }
+    var words: u8[24] = [0;24];
+    wwasi::put64(words,0,a);
+    wwasi::put64(words,8,b);
+    let base = address(words);
+    let trap = invoke(s,slot,load(ex+16),load(ex+24),base,base+16,false);
+    if trap == 0 { save32(out,load(base+16) as! u32); }
+    return trap;
+}
+
+fn check_val_len(n: u64, name: const u8[:]) -> u64 {
+    if n > 0x7fffffffffffffff/16 {
+        return error(str("length ",n," passed for '",name,"' exceeds maximum supported count (576460752303423487)"));
+    }
+    // Check both the public value array and the reference host's
+    // expanded 32-byte value representation before inspecting pointers.
+    if n > 0x7fffffffffffffff/32 {
+        return error(str("length ",n," passed for '",name,"' exceeds maximum supported count (288230376151711743)"));
+    }
+    return 0;
+}
+
+export fn wtime_instance_call(s: u64, instance: u64, ptr: u64, params: u64, np: u64, results: u64, nr: u64) -> u64 {
+    let invalid = check_instance(s,instance);
+    if invalid != 0 { return invalid; }
+    let ep = check_val_len(np,"params");
+    if ep != 0 { return ep; }
+    let er = check_val_len(nr,"results");
+    if er != 0 { return er; }
+    if np != 0 && params == 0 { return error(str("null params pointer passed with num_params=",np)); }
+    if nr != 0 && results == 0 { return error(str("null results pointer passed with num_results=",nr)); }
+    var name: u8[>..] = [];
+    let e = read_string(ptr,"export_name",name);
+    if e != 0 { return e; }
+    let slot = load(instance+8);
+    let ex = lookup_export(load(slot+MODULE),name,true);
+    if ex == 0 { return error(str("export function '",name,"' not found")); }
+    if np != load(ex+32) {
+        return error(str("export function '",name,"' expects ",load(ex+32)," parameter(s), got ",np));
+    }
+    if nr != load(ex+40) {
+        return error(str("export function '",name,"' returns ",load(ex+40)," result(s), got ",nr));
+    }
+    var sig: u8[>..] = [];
+    sig.resize((np+nr) as i64,0);
+    copy_in(ex+48+(name.len as u64),sig);
+    var words: u8[>..] = [];
+    words.resize(8*(sig.len+1),0);
+    for i in (np as i64) {
+        let p = params+16*(i as u64);
+        let tag = load(p)&255;
+        if tag > 3 { return error(str("unsupported wtime_val_t kind ",tag)); }
+        if tag != sig[i] { return error("host value does not match the Wasm type"); }
+        let bits = load(p+8);
+        wwasi::put64(words,8*i,if tag == 0 || tag == 2 { bits&0xffffffff } else { bits });
+    }
+    let base = address(words);
+    let trap = invoke(s,slot,load(ex+16),load(ex+24),base,base+8*np,false);
+    if trap != 0 { return trap; }
+    for i in (nr as i64) {
+        let dest = results+16*(i as u64);
+        save(dest,sig[(np as i64)+i]);
+        save(dest+8,load(base+8*(np+(i as u64))));
+    }
+    return 0;
+}

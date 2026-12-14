@@ -950,6 +950,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let entry = ip == s.frames[fi_idx].entry_ip;
             if entry || (ip > 0 && eng.pool.insns[ip-1].opcode == 0x03) {
                 step_err = charge_block(eng,s,mod_id,ip,s.frames[fi_idx].end_ip,entry,s.frames[fi_idx].arity);
+            } else if s.budget.has_fuel && ip > 0 && eng.pool.insns[ip-1].opcode == 0x0d {
+                // A rotated loop pays on fallthrough past its exit guard.
+                let cost = eng.block_costs.get(ip as u64);
+                if cost { step_err = charge(s,cost); }
             } else if s.epoch_deadline >= 0 && (ip & 255) == 0 { step_err = charge(s,0); }
         }
         if s.budget_active && !wtype::err_is_ok(step_err) {

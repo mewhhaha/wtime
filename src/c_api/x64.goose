@@ -1,0 +1,132 @@
+namespace waot;
+
+import std;
+import decode.module;
+import aot.x64_asm;
+import aot.x64_host;
+import aot.x64_process;
+import aot.x64_store_host;
+import c_api.layout;
+
+// Acquire the short-lived engine gate independently of the library
+// call lock. A tick from a second thread can interrupt an active call.
+fn epoch_gate(a: X64Asm&) {
+    let retry = x64_new_label(a);
+    x64_bind(a,retry);
+    x64_mov_ri32(a,RAX,1);
+    a.code.push(0x87); // xchg eax,[rdi+gate]
+    x64_modrm_disp(a,RAX,RDI,wcapi::EPOCH_GATE as i32);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_NE,retry);
+}
+
+fn epoch_entry(a: X64Asm&) {
+    let done = x64_new_label(a);
+    let unlock = x64_new_label(a);
+    x64_test_rr(a,true,RDI,RDI);
+    x64_jcc(a,CC_E,done);
+    epoch_gate(a);
+    x64_mov_rm(a,true,RAX,RDI,wcapi::TICKS as i32);
+    x64_add_ri(a,true,RAX,1);
+    x64_mov_mr(a,true,RDI,wcapi::TICKS as i32,RAX);
+    x64_mov_rm(a,true,RCX,RDI,wcapi::ARMED as i32);
+    x64_test_rr(a,true,RCX,RCX);
+    x64_jcc(a,CC_E,unlock);
+    x64_mov_rm(a,true,RCX,RDI,wcapi::TARGET as i32);
+    x64_cmp_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_B,unlock);
+    x64_mov_ri32(a,RAX,0x7fff0002);
+    x64_mov_mr(a,false,RDI,wcapi::INTERRUPT as i32,RAX);
+    x64_bind(a,unlock);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_mov_mr(a,false,RDI,wcapi::EPOCH_GATE as i32,RAX);
+    x64_bind(a,done);
+    x64_ret(a);
+    x64_patch_fixups_pic(a,0,0,0);
+}
+
+
+// Imports for the private C API linker. Native memory belongs to the
+// embedder or an owned allocation. Slices always refer to Goose memory.
+fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i64) -> i64 {
+    let name = wdec::mod_slice(m,imp.name_span);
+    if wdec::mod_slice(m,imp.module_span) != "env" || !starts_with(name,"wt_c_") { return -1; }
+    let lbl = x64_new_label(a);
+    x64_bind(a,lbl);
+    let st = m.subtypes[imp.type_idx];
+    if name == "wt_c_map" { process_syscall(a,9,6,0); return lbl; }
+    if name == "wt_c_protect" { process_syscall(a,10,3,0); return lbl; }
+    if name == "wt_c_unmap" { process_syscall(a,11,2,0); return lbl; }
+    if name == "wt_c_describe" { store_describe(a); return lbl; }
+    if name == "wt_c_enter" { store_enter(a); return lbl; }
+    if name == "wt_c_cpu" { store_cpu(a); return lbl; }
+    if name == "wt_c_copy" { process_primitive(a,"store_copy",-1,true,fault); return lbl; }
+    if name == "wt_c_gate" {
+        x64_mov_rm(a,true,RDI,RSP,8);
+        epoch_gate(a);
+    } else if name == "wt_c_alloc" {
+        // mmap a zeroed allocation, retaining its size before the
+        // aligned payload so delete never depends on a caller's length.
+        let fail = x64_new_label(a);
+        let done = x64_new_label(a);
+        x64_mov_rm(a,true,RSI,RSP,8);
+        x64_add_ri(a,true,RSI,16);
+        x64_jcc(a,CC_B,fail);
+        x64_mov_ri32(a,RAX,9);
+        x64_xor_rr(a,false,RDI,RDI);
+        x64_mov_ri32(a,RDX,3);
+        x64_mov_ri32(a,R10,0x22);
+        x64_mov_ri64(a,R8,0xffffffffffffffff);
+        x64_xor_rr(a,false,R9,R9);
+        x64_syscall(a);
+        x64_cmp_ri(a,true,RAX,-4095);
+        x64_jcc(a,CC_AE,fail);
+        x64_mov_mr(a,true,RAX,0,RSI);
+        x64_add_ri(a,true,RAX,16);
+        x64_jmp(a,done);
+        x64_bind(a,fail);
+        x64_xor_rr(a,false,RAX,RAX);
+        x64_bind(a,done);
+    } else if name == "wt_c_free" {
+        let done = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,RSP,8);
+        x64_test_rr(a,true,RDI,RDI);
+        x64_jcc(a,CC_E,done);
+        x64_sub_ri(a,true,RDI,16);
+        x64_mov_rm(a,true,RSI,RDI,0);
+        x64_mov_ri32(a,RAX,11);
+        x64_syscall(a);
+        x64_bind(a,done);
+    } else if name == "wt_c_load" {
+        x64_mov_rm(a,true,RDI,RSP,8);
+        x64_mov_rm(a,true,RAX,RDI,0);
+    } else if name == "wt_c_save" || name == "wt_c_save32" {
+        x64_mov_rm(a,true,RDI,RSP,16);
+        x64_mov_rm(a,true,RAX,RSP,8);
+        x64_mov_mr(a,name == "wt_c_save",RDI,0,RAX);
+    } else if name == "wt_c_strlen" {
+        x64_mov_rm(a,true,RDI,RSP,8);
+        x64_mov_ri64(a,RCX,0xffffffffffffffff);
+        x64_xor_rr(a,false,RAX,RAX);
+        a.code.append([0xf2,0xae]); // repne scasb
+        x64_sub_rr(a,true,RAX,RCX);
+        x64_sub_ri(a,true,RAX,2);
+    } else if name == "wt_c_in" || name == "wt_c_out" || name == "wt_c_address" {
+        let ptr = if name == "wt_c_in" { RDI } else { RSI };
+        x64_mov_rm(a,true,ptr,RSP,16);
+        x64_mov_rm(a,true,RCX,RSP,8);
+        host_range(a,ptr,RCX,fault);
+        x64_add_rr(a,true,ptr,R12);
+        if name == "wt_c_address" {
+            x64_mov_rr(a,true,RAX,ptr);
+        } else {
+            x64_mov_rm(a,true,if ptr == RDI { RSI } else { RDI },RSP,24);
+            a.code.append([0xf3,0xa4]); // rep movsb
+        }
+    } else {
+        print("unrecognized private C import: ",name);
+        exit(1);
+    }
+    host_return(a,st.len1 as i32,st.len2 == 1);
+    return lbl;
+}
