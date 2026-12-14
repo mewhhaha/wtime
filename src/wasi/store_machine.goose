@@ -47,22 +47,31 @@ fn store_hex(out: u8[>..]&, value: u64) {
     wtype::append_hex_padded(out,value,width);
 }
 
-fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span, floats: bool = false) -> bool {
+fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span) -> bool {
     if n != sig.end-sig.start { return false; }
     for i in n {
         let kind = m.val_types[at+i].kind;
         let code = m.bytes[sig.start+i];
         if kind == wtype::ValKind.I32 && code == 0 { continue; }
         if kind == wtype::ValKind.I64 && code == 1 { continue; }
-        if floats && kind == wtype::ValKind.F32 && code == 2 { continue; }
-        if floats && kind == wtype::ValKind.F64 && code == 3 { continue; }
+        if kind == wtype::ValKind.F32 && code == 2 { continue; }
+        if kind == wtype::ValKind.F64 && code == 3 { continue; }
         return false;
     }
     return true;
 }
 
+// Trampolines pass raw scalar bits. Keep the Wasm kind when returning
+// to the canonical ABI or calling another native core instance.
+fn native_value(kind: wtype::ValKind, bits: u64) -> wtype::Value {
+    if kind == wtype::ValKind.I32 { return wtype::val_u32(bits as! u32); }
+    if kind == wtype::ValKind.F32 { return wtype::val_f32_bits(bits as! u32); }
+    if kind == wtype::ValKind.F64 { return wtype::val_f64_bits(bits); }
+    return wtype::val_u64(bits);
+}
+
 fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wtype::SubTypeRec,
-    s: const wrt::Store&, host: wrt::FuncInst, floats: bool) -> i64 {
+    s: const wrt::Store&, host: wrt::FuncInst) -> i64 {
     if !host.is_host || (host.host_kind != wrt::HOST_WASI && host.host_kind != wrt::HOST_COMPONENT &&
         host.host_kind != wrt::HOST_NATIVE) ||
         ty.len1 != host.host_params_len || ty.len2 != host.host_results_len { return -1; }
@@ -73,7 +82,7 @@ fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wt
         if m.val_types[ty.start2+i].kind != s.host_val_types[host.host_results_start+i].kind { return -1; }
     }
     for sig, i in meta.host_sigs {
-        if native_params(m,ty.start1,ty.len1,sig.params,floats) && native_params(m,ty.start2,ty.len2,sig.results,floats) { return i; }
+        if native_params(m,ty.start1,ty.len1,sig.params) && native_params(m,ty.start2,ty.len2,sig.results) { return i; }
     }
     return -1;
 }
@@ -144,7 +153,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
         if s.mems[0].ty.index_type == wtype::IndexType.I64 { put64(f,MEM_DESC+24,2); }
         put64(f,384,base+(MEM_DESC as u64));
     }
-    // Reference values do not cross this integer-only boundary.
+    // Reference values do not cross this scalar boundary.
     for i in meta.canon_count { put32(f,canon+4*i,i as u32); }
     var imports: i64[>..] = [];
     for imp, i in m.imports { if imp.kind == wdec::ImportKindTag.Func { imports.push(i); } }
@@ -166,7 +175,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
                 format(error,"unknown import \x60",group,"::",name,"\x60");
                 return false;
             }
-            let slot = native_host_slot(m,meta,m.subtypes[ty],s,s.funcs[ext.addr],external_frame != 0);
+            let slot = native_host_slot(m,meta,m.subtypes[ty],s,s.funcs[ext.addr]);
             if slot < 0 {
                 format(error,"incompatible function import #",i," (\x60",group,"::",name,"\x60)");
                 return false;
@@ -200,9 +209,7 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let top = s.stack.len;
     for i in func.host_params_len {
         let bits = binary::u64le(f,args+8*i);
-        if s.host_val_types[func.host_params_start+i].kind == wtype::ValKind.I32 {
-            s.stack.push(wtype::val_u32(bits as! u32));
-        } else { s.stack.push(wtype::val_u64(bits)); }
+        s.stack.push(native_value(s.host_val_types[func.host_params_start+i].kind,bits));
     }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(f,232); }
     let err = H(func.host_kind,func.host_id);

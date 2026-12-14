@@ -163,8 +163,9 @@ fn main() {
         let _ = make_dir(cache_dir);
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // Earlier shared objects were loadable but lacked linker section tables.
-        let revision = if cdylib && (backend == "x64" || backend == "aarch64") { "/7/" } else { "/6/" };
+        // Revision 8 fixes x64 floating point and overlapping memory.copy.
+        let revision = if backend == "x64" { "/8/" }
+            else if cdylib && backend == "aarch64" { "/7/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");

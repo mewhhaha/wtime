@@ -365,6 +365,16 @@ def check_generator(tmp, rust, runner, conf):
             "(func $pick (param i32) (result i64) local.get 0 if (result i64) i64.const -1 else i64.const 2 end)",
             "i32.const 0 call $pick i64.const 2 i64.ne if unreachable end"),
         "negative division": ("", "i32.const -27 i32.const 4 i32.div_s i32.const -6 i32.ne if unreachable end"),
+        "signed zero and ties": (
+            "", "f32.const -0.5 f32.nearest i32.reinterpret_f32 i32.const 0x80000000 i32.ne if unreachable end "
+            "f64.const -1.5 f64.nearest f64.const -2 f64.ne if unreachable end"),
+        "unsigned conversions": (
+            "", "i64.const -1 f64.convert_i64_u i64.trunc_sat_f64_u i64.const -1 i64.ne if unreachable end "
+            "f64.const 0x1.0000000000001p63 i64.trunc_f64_u i64.const 0x8000000000000800 i64.ne if unreachable end"),
+        "overlapping memory": (
+            '(memory 1) (data (i32.const 0) "ABCDE")',
+            "i32.const 1 i32.const 0 i32.const 4 memory.copy "
+            "i32.const 1 i32.load i32.const 0x44434241 i32.ne if unreachable end"),
         "data initialization": ('(memory 1) (data (i32.const 23) "ABC")',
                                 "i32.const 24 i32.load8_u i32.const 66 i32.ne if unreachable end"),
     }
@@ -389,6 +399,23 @@ def check_generator(tmp, rust, runner, conf):
         assert result.returncode == 1 and not result.stdout and result.stderr, result
         assert image.read_bytes() == before
     print("Both invalid input and recompilation of native code preserved the destination")
+
+
+def check_float_component(tmp, rust, runner):
+    """The command passes f32 and f64 through a second core instance."""
+    from check_run_limits import execute
+
+    source = INPUTS / "float.wasm"
+    image = tmp / "float.cwasm"
+    for compiler in (rust, runner):
+        raw = execute(compiler, source)
+        assert raw == (0, b"", b""), (compiler, raw)
+        image.unlink(missing_ok=True)
+        subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)
+        for host in ((rust, runner) if compiler == rust else (runner,)):
+            actual = execute(host, image, "--allow-precompiled")
+            assert actual == raw, (compiler, host, actual)
+    print("Preview 2 float imports and exports passed raw and with both native producers")
 
 
 def check_consumer(tmp, rust, runner, consumer):
@@ -428,6 +455,7 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
+            check_float_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
             from check_run_original import original_tests

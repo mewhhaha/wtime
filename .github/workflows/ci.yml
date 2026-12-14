@@ -123,3 +123,14 @@ jobs:
           done
           python3 -B scripts/check_corpus_counts.py
           python3 -B scripts/check_reports.py --locked
+
+      - name: Compare the C API and native scalar instructions with Rust v0.15.0
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wabt
+          python3 -B scripts/check_c_api.py .cache/rust-oracle
+          python3 -B scripts/check_c_api.py .cache/rust-oracle --core
+          python3 -B scripts/check_native_scalars.py --exchange --library build/libwtime_c_api.so \
+            --library .cache/rust-oracle/tools/wtime-c-api/target/debug/libwtime_c_api.so

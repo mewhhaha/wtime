@@ -702,6 +702,19 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     r_hello = run([str(wasi_elf)], expect=0)
     assert r_hello.stdout == "hello from goose wtime-aot!\n", repr(r_hello.stdout)
 
+    # Verify a standalone cached executable, including both conversion
+    # trap kinds. The copy must preserve the overlapping source bytes.
+    from check_run_limits import encode
+    for value, reason in (("nan", "invalid conversion to integer"), ("inf", "integer overflow")):
+        scalar = encode(conf, tmp, '(memory 1) (data (i32.const 0) "ABCDE")',
+                        "i32.const 1 i32.const 0 i32.const 4 memory.copy "
+                        "i32.const 1 i32.load i32.const 0x44434241 i32.ne if unreachable end "
+                        "f32.const -0.5 f32.nearest i32.reinterpret_f32 i32.const 0x80000000 i32.ne if unreachable end "
+                        f"f64.const {value} i64.trunc_f64_u drop")
+        path = run([aot, "build", str(scalar), "--cache", str(tmp / "scalar-cache")]).stdout.strip()
+        result = run([path], expect=1)
+        assert result.stderr == f"Trap: {reason}\n", result
+
     # Only the temporary C API linker resolves its native operations.
     # User modules receive the ordinary unknown-import stub.
     private = tmp / "private"

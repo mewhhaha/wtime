@@ -253,9 +253,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     }
     for i in func.host_results_len {
         let bits = binary::u64le(finished,offset+512+8*i);
-        if s.host_val_types[func.host_results_start+i].kind == wtype::ValKind.I32 {
-            s.stack.push(wtype::val_u32(bits as! u32));
-        } else { s.stack.push(wtype::val_u64(bits)); }
+        s.stack.push(wwasi::native_value(s.host_val_types[func.host_results_start+i].kind,bits));
     }
     return wtype::err_ok();
 }

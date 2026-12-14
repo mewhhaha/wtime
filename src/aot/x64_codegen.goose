@@ -16,6 +16,7 @@ import aot.x64_host;
 import aot.store_calls;
 import aot.x64_loops;
 import aot.x64_scalar;
+import aot.x64_float;
 import aot.x64_tables;
 import aot.pgo;
 import aot.x64_pgo;
@@ -273,6 +274,7 @@ struct X64Traps {
     table_bounds: i64,
     bad_call: i64,
     unreachable: i64,
+    invalid_conversion: i64,
 }
 
 fn x64_compile_func(
@@ -786,6 +788,10 @@ fn x64_compile_func(
             else if op == 0x99 { x64_mov_ri64(a, RCX, 0x7FFFFFFFFFFFFFFF); x64_and_rr(a, true, RAX, RCX); }
             else { x64_mov_ri64(a, RCX, 0x8000000000000000); x64_xor_rr(a, true, RAX, RCX); }
             x64_push(a, RAX);
+        } else if (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E) {
+            x64_pop(a,RAX);
+            x64_fp_round(a,op >= 0x9B,if op >= 0x9B { op-0x9B } else { op-0x8D });
+            x64_push(a,RAX);
         } else if op == 0x91 || op == 0x9F {
             // f32/f64 sqrt
             x64_pop(a, RAX);
@@ -798,7 +804,9 @@ fn x64_compile_func(
             let k = if is64 { op - 0xA0 } else { op - 0x92 };
             x64_pop(a, RCX);
             x64_pop(a, RAX);
-            if k == 6 {
+            if k == 4 || k == 5 {
+                x64_fp_minmax(a,is64,k == 4);
+            } else if k == 6 {
                 // copysign
                 if is64 {
                     x64_mov_ri64(a, RDX, 0x7FFFFFFFFFFFFFFF); x64_and_rr(a, true, RAX, RDX);
@@ -817,21 +825,22 @@ fn x64_compile_func(
                 if k == 1 { sse_op = 0x5C; }
                 else if k == 2 { sse_op = 0x59; }
                 else if k == 3 { sse_op = 0x5E; }
-                else if k == 4 { sse_op = 0x5D; }
-                else if k == 5 { sse_op = 0x5F; }
                 x64_sse_op(a, pfx, sse_op, 0, 1);
                 x64_movq_gpr_xmm(a, RAX, 0);
             }
             x64_push(a, RAX);
+        } else if (op >= 0xA8 && op <= 0xAB) || (op >= 0xAE && op <= 0xB1) ||
+            (op >= 0xFC00 && op <= 0xFC07) {
+            let kind = if op >= 0xFC00 { op-0xFC00 } else if op >= 0xAE { op-0xAA } else { op-0xA8 };
+            x64_pop(a,RAX);
+            x64_fp_to_int(a,kind,op >= 0xFC00,traps.overflow,traps.invalid_conversion);
+            x64_push(a,RAX);
         } else if op >= 0xA7 && op <= 0xC4 {
             x64_pop(a, RAX);
             if op == 0xA7 || op == 0xAD { x64_mov_rr(a, false, RAX, RAX); }
             else if op == 0xAC { x64_movsx_r32(a, RAX, RAX); }
-            else if op == 0xA8 || op == 0xAA || op == 0xAE || op == 0xB0 {
-                let is_f64 = op == 0xAA || op == 0xB0;
-                let w64 = op == 0xAE || op == 0xB0;
-                x64_movq_xmm_gpr(a, 0, RAX);
-                x64_cvttfp2si(a, w64, is_f64, RAX, 0);
+            else if op == 0xB5 || op == 0xBA {
+                x64_u64_to_fp(a,op == 0xBA);
             } else if op == 0xB2 || op == 0xB4 || op == 0xB7 || op == 0xB9 {
                 let is_f64 = op == 0xB7 || op == 0xB9;
                 let w64 = op == 0xB4 || op == 0xB9;
@@ -887,18 +896,27 @@ fn x64_compile_func(
                 if !mem0_is64 { x64_mov_rr(a, false, RCX, RCX); x64_mov_rr(a, false, RSI, RSI); x64_mov_rr(a, false, RDI, RDI); }
                 x64_mov_rr(a, true, R8, RSI); x64_add_rr(a, true, R8, RCX); x64_jcc(a, CC_B, trap_lbl); x64_cmp_rr(a, true, R8, R13); x64_jcc(a, CC_A, trap_lbl);
                 x64_mov_rr(a, true, R8, RDI); x64_add_rr(a, true, R8, RCX); x64_jcc(a, CC_B, trap_lbl); x64_cmp_rr(a, true, R8, R13); x64_jcc(a, CC_A, trap_lbl);
-                let l_lp = x64_new_label(a);
-                let l_dn = x64_new_label(a);
-                x64_bind(a, l_lp);
-                x64_test_rr(a, true, RCX, RCX);
-                x64_jcc(a, CC_E, l_dn);
-                x64_load_idx8_zx(a, RAX, R12, RSI);
-                x64_store_idx8(a, R12, RDI, RAX);
-                x64_add_ri(a, true, RSI, 1);
-                x64_add_ri(a, true, RDI, 1);
-                x64_sub_ri(a, true, RCX, 1);
-                x64_jmp(a, l_lp);
-                x64_bind(a, l_dn);
+                // Both ranges must be valid before writing. Copy backwards
+                // only when the destination begins inside the source.
+                let forward = x64_new_label(a);
+                let done = x64_new_label(a);
+                if spectre { store_fence(a); }
+                x64_add_rr(a,true,RSI,R12);
+                x64_add_rr(a,true,RDI,R12);
+                x64_mov_rr(a,true,RAX,RDI);
+                x64_sub_rr(a,true,RAX,RSI);
+                x64_jcc(a,CC_BE,forward);
+                x64_cmp_rr(a,true,RAX,RCX);
+                x64_jcc(a,CC_AE,forward);
+                x64_add_rr(a,true,RSI,RCX);
+                x64_add_rr(a,true,RDI,RCX);
+                x64_sub_ri(a,true,RSI,1);
+                x64_sub_ri(a,true,RDI,1);
+                a.code.append("\xfd\xf3\xa4\xfc"); // std; rep movsb; cld
+                x64_jmp(a,done);
+                x64_bind(a,forward);
+                a.code.append("\xf3\xa4");
+                x64_bind(a,done);
             }
         }
     }
@@ -1119,6 +1137,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         table_bounds: x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n"),
         bad_call: x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n"),
         unreachable: x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n"),
+        invalid_conversion: x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n"),
     };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
