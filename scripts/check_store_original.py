@@ -397,8 +397,8 @@ RUNTIME_CASES = (
 RUNTIME_HOST_PORTS = (
     "mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss",
 )
+RUNTIME_SNAPSHOT = "direct_to_old_los_bypasses_nursery_and_roundtrips_snapshot"
 RUNTIME_HOST_ONLY = (
-    "direct_to_old_los_bypasses_nursery_and_roundtrips_snapshot",
     "mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto",
 )
 
@@ -494,7 +494,7 @@ def runtime_profiles(source):
     return source[:start] + body + source[end:]
 
 
-def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
+def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, snapshot=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
                             check=True, stdout=subprocess.PIPE)
@@ -513,7 +513,7 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
     if suite == "store_suite":
         assert tests == {*STORE_CASES, *HOST_PORTS, SCRIPTW}, tests
     elif suite == "wave2_runtime":
-        assert tests == {*RUNTIME_CASES, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY}, tests
+        assert tests == {*RUNTIME_CASES, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY}, tests
     elif suite in PLACEMENT_CASES:
         assert tests == {PLACEMENT_CASES[suite]}, tests
     if suite == "gc_array_bulk":
@@ -582,6 +582,14 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
         bridge += FEATURE_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_features.rs.in").read_text()
     if suite == "wave2_runtime":
         source = runtime_profiles(source)
+        # Keep the original one-root assertions and exchange a second
+        # snapshot that also retains the array of references.
+        start = source.index(f"fn {RUNTIME_SNAPSHOT}()")
+        end = source.index("\n}", start)
+        marker = "    let snap = StoreSnapshot::from_bytes(&snap_bytes)"
+        pos = source.index(marker, start, end)
+        adapter = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/host_snapshot.rs.in"
+        source = source[:pos] + adapter.read_text() + source[pos:]
         bridge = FEATURE_ADAPTER + LAYOUT_ADAPTER + RUNTIME_ADAPTER
         bridge += (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_debug.rs.in").read_text()
     if suite in ("join_allocation", "short_trap_guards"):
@@ -604,6 +612,8 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
     subprocess.run(cmd, check=True, cwd=host)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
     env = dict(os.environ, TMPDIR=str(tmp), IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
+    if snapshot:
+        env["GOOSE_HOST_SNAPSHOT"] = str(snapshot)
     if embedding:
         env["GOOSE_EMBED"] = str(embedding)
         env["GOOSE_BUILD_ID"] = hashlib.sha256(embedding.read_bytes()).hexdigest()
@@ -612,10 +622,10 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         selection = cases
         if suite == "wave2_runtime":
             if label == "Rust":
-                selection = (*cases, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY)
+                selection = (*cases, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY)
             else:
                 print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
-                selection = (*cases, "dwarf_readelf_and_incremental")
+                selection = (*cases, RUNTIME_SNAPSHOT, "dwarf_readelf_and_incremental")
         run_selection(exe, host, env, selection)
     if extra:
         if scriptw_dir:
@@ -682,6 +692,8 @@ if __name__ == "__main__":
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
         for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching", *PLACEMENT_CASES):
             compare(host, runner, Path(work).resolve(), suite, (), embedding=compiler)
-        compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES, embedding=compiler)
+        snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)
+        compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES,
+                embedding=compiler, snapshot=snapshot)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)
