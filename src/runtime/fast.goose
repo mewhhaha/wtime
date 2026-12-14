@@ -1105,6 +1105,10 @@ fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, entry_ip: i
     loop {
         let out,handled = fast_slice(eng,s,inst_id,g_bi,cursor,mem0_bytes,mem0_is64);
         if out.kind != OutcomeKind.Paused { return out,handled; }
+        if store_is_cancelled(s) {
+            return RunOutcome {kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"), ..},true;
+        }
+        if s.quantum == 0 { continue; }
         let signal = H(HOST_INTERRUPT,0 as u32);
         if signal.kind != OutcomeKind.Returned { return signal,true; }
     }
@@ -1117,7 +1121,8 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
     var fp = cursor.fp;
     var csp = cursor.csp;
     var ret_val: u64 = 0;
-    var remaining = if s.poll_interrupt && s.quantum > 0 { s.quantum } else { -1 };
+    let quantum = execution_quantum(s);
+    var remaining = if quantum > 0 { quantum } else { -1 };
 
     while true {
         if remaining == 0 {

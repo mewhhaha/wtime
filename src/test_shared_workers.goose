@@ -50,6 +50,7 @@ const GROW: i64 = 8;
 const PROBE: i64 = 9;
 const FOREIGN: i64 = 10;
 const DIRECT: i64 = 11;
+const LOOP: i64 = 12;
 
 fn link(eng: wrt::Engine&, s: wrt::Store&, h: wrt::HostHandle) -> i64 {
     let m = load(eng);
@@ -98,6 +99,49 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
     let h,e = wrt::import_worker_memory(s,0);
     require(e);
     let base = s.mems[h.addr].view_base;
+    if job == LOOP {
+        // Original T045 unconditional branch and a conditional branch
+        // that is eligible for the register interpreter.
+        var bytes: u8[>..] = [];
+        bytes.append([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,5,1,1,'f',0,0,10]);
+        if lane == 0 { bytes.append([9,1,7,0,3,64,12,0,11,11]); }
+        else { bytes.append([11,1,9,0,3,64,65,1,13,0,11,11]); }
+        let m,ec = wrt::engine_compile_module(eng,bytes);
+        require(ec);
+        let i,ei = wrt::instantiate_module(eng,s,m);
+        require(ei);
+        let f,found = wrt::store_instance_export(s,i,"f");
+        check(found,"loop export");
+        let empty: wtype::Value[0] = [];
+        // Signal the parent from inside the loop, then return to the
+        // default worker policy without any further host interrupts.
+        s.quantum = 64;
+        s.poll_interrupt = true;
+        let out = wrt::invoke_func_with_host(eng,s,f.addr,empty) { kind,id =>
+            let _ = id;
+            check(kind == wrt::HOST_INTERRUPT && s.poll_interrupt,"worker poll");
+            check((eng.fast_code.len > 0) == (lane == 1),"worker execution path");
+            s.quantum = 0;
+            s.poll_interrupt = false;
+            barrier(base,2);
+            wtype::err_ok()
+        };
+        check(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "execution cancelled","cancel loop");
+        check(s.frames.len == 0 && s.labels.len == 0 && s.stack.len == 0 && s.locals.len == 0
+            && s.active_roots.len == 0 && s.active_root_groups == 0,"cancelled stacks");
+        let types: wtype::ValType[0] = [];
+        let host,eh = wrt::store_create_host_func(eng,s,0,0,types,types);
+        require(eh);
+        let blocked = wrt::invoke_func(eng,s,host,empty);
+        check(blocked.err.kind == wtype::ErrorKind.ResourceLimit,"cancellation persists");
+        wrt::store_reset_cancellation(s);
+        let after = wrt::invoke_func_with_host(eng,s,host,empty) { k,id =>
+            let _ = k; let _ = id;
+            wtype::err_ok()
+        };
+        check(after.kind == wrt::OutcomeKind.Returned && after.results_len == 0,"host call after reset");
+        return 0;
+    }
     if job == DIRECT {
         // Each native worker has a separate Engine. Only the rendezvous
         // page is shared. The p064 guest defines its own private memory.
@@ -171,7 +215,7 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
         let f,found = wrt::store_instance_export(s,inst,"wait");
         check(found,"wait");
         let out = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(0),wtype::val_i64(-1)]);
-        check(out.err.kind == wtype::ErrorKind.ResourceLimit,"cancel infinite wait");
+        check(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "execution cancelled during atomic wait","cancel infinite wait");
         return 0;
     }
     if job == RACE { barrier(base,2); }
@@ -216,6 +260,14 @@ fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     check(wrt::join_memory_worker(v,foreign) == 0 && wrt::mem_read_u8(s,a.owner.addr,7) == 42,"shared import");
     check(wrt::join_memory_worker(v,foreign) == -1 && !wrt::cancel_memory_worker(v,foreign),"expired worker");
     write(base,0);
+    for mode in 2 {
+        write(base,0,128);
+        let worker = spawn(s,v,LOOP,mode,a);
+        barrier(base,2);
+        check(wrt::cancel_memory_worker(v,worker) && wrt::join_memory_worker(v,worker) == 0,"cancelled loop");
+    }
+    write(base,0,128);
+    print("t045 cancellation, frame cleanup and Store reuse");
     let first = spawn(s,v,DIRECT,21,a);
     let second = spawn(s,v,DIRECT,37,a);
     check(wrt::join_memory_worker(v,first) == 0 && wrt::join_memory_worker(v,second) == 0,"concurrent stores");

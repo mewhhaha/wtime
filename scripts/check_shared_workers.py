@@ -21,11 +21,12 @@ def main():
     root = args.reference.resolve()
     result = subprocess.run(
         ["cargo", "test", "--locked", "-p", "wtime-runtime", "--all-features", "--lib", "--",
-         "shared_memory::tests::", "shared_store_tests::t134", "aggregate_budget_tests::t037"],
+         "shared_memory::tests::", "shared_store_tests::t134", "aggregate_budget_tests::t037",
+         "cancellation_tests::t045_"],
         cwd=root, stdout=subprocess.PIPE, text=True, check=True,
     )
     print(result.stdout, end="")
-    if "11 passed; 0 failed; 0 ignored;" not in result.stdout:
+    if "12 passed; 0 failed; 0 ignored;" not in result.stdout:
         raise AssertionError("unexpected number of Rust shared-memory tests")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)

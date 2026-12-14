@@ -591,6 +591,10 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
         if n == 0 { return 1; }
         if n <= 4 { return buffer_get(control+8+8*n); }
         if n == 5 { buffer_set(control+8,arg); return 1; }
+        // The parent sets the same cancellation flag during execution
+        // and atomic waits. Only the worker resets its own flag.
+        if n == 6 { return buffer_get(control+80); }
+        if n == 7 { buffer_set(control+80,0); return 1; }
         return -22;
     }
     if op == 0 {

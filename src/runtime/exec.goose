@@ -965,7 +965,7 @@ fn with_invocation_fuel<Run>(s: Store&) -> RunOutcome {
 
 fn invocation_check(eng: const Engine&, s: Store&, func_addr: u32) -> RunOutcome {
     s.trap_funcs.clear();
-    if s.cancelled {
+    if store_is_cancelled(s) {
         return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "execution cancelled"), .. };
     }
     if s.engine_id != eng.engine_id || func_addr >= s.funcs.len {
@@ -1042,22 +1042,27 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
     var event = RunOutcome {};
     var caps = CaptureCaps {};
     if s.frames.len > start_frames { caps = s.frames[start_frames].paused_caps; }
-    var remaining = s.quantum;
+    var quantum = execution_quantum(s);
+    var remaining = quantum;
     while s.frames.len > start_frames {
         if s.stack.len-start_stack > caps.operands { caps.operands = retained_capacity(caps.operands,s.stack.len-start_stack); }
         if s.frames.len-start_frames > caps.frames { caps.frames = retained_capacity(caps.frames,s.frames.len-start_frames); }
-        if s.quantum > 0 {
+        if quantum > 0 {
             if remaining == 0 {
-                if !s.poll_interrupt { return pause_invocation(s,start_frames,caps); }
-                let signal = H(HOST_INTERRUPT, 0 as u32);
-                if signal.kind != OutcomeKind.Returned {
-                    s.frames.resize(start_frames, CallFrame {});
-                    s.locals.resize(start_locals, wtype::Value {});
-                    s.labels.resize(start_labels, LabelFrame {});
-                    s.stack.resize(start_stack, wtype::Value {});
-                    return signal;
+                if store_is_cancelled(s) { s.cancelled = true; }
+                else if s.quantum > 0 {
+                    if !s.poll_interrupt { return pause_invocation(s,start_frames,caps); }
+                    let signal = H(HOST_INTERRUPT, 0 as u32);
+                    if signal.kind != OutcomeKind.Returned {
+                        s.frames.resize(start_frames, CallFrame {});
+                        s.locals.resize(start_locals, wtype::Value {});
+                        s.labels.resize(start_labels, LabelFrame {});
+                        s.stack.resize(start_stack, wtype::Value {});
+                        return signal;
+                    }
+                    quantum = execution_quantum(s);
                 }
-                remaining = s.quantum;
+                remaining = quantum;
             }
             remaining -= 1;
         }
@@ -2385,7 +2390,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                             }
                         }
                         let rc = view_wait(s.mems[mem_addr].view_base,ea,width,value,limit);
-                        if rc == -125 || (rc == 2 && interrupt) {
+                        if rc == -125 {
+                            step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled during atomic wait");
+                        } else if rc == 2 && interrupt {
                             step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted");
                         } else if rc < 0 {
                             step_err = wtype::err_new(wtype::ErrorKind.Host,"atomic wait failed");

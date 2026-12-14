@@ -143,6 +143,17 @@ fn exercise_resources(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentI
     check(inst.transfers.len == 0 && s.stack.len == 0 && s.frames.len == 0, "resource call scopes released");
 }
 
+// Keep one specialization of the component interpreter for this host.
+// Repeating the callback at each call site exhausts the bootstrap
+// compiler's stack as the interpreter grows.
+fn call_with_host(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, calls: i64&,
+    iface: const u8[:], name: const u8[:], args: const wcomp::ComponentVal[:],
+    result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    return wcomp::call_interface(eng,s,inst,iface,name,args,result) { event, params, out =>
+        host(calls,event.id,params,out)
+    };
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -238,12 +249,12 @@ fn main() {
     var result = wcomp::ComponentVal {};
     if test == "spin" {
         let n = wcomp::ComponentVal { ty: wcomp::U32, bits: 100000, .. };
-        let e = wcomp::call_interface(eng,s,inst,"","spin",[n],result) { event, params, out => host(calls,event.id,params,out) };
+        let e = call_with_host(eng,s,inst,calls,"","spin",[n],result);
         check(e.kind == wcomp::ComponentErrorKind.Runtime && e.message == "out of fuel", "component fuel trap");
         check(s.frames.len == 0 && s.stack.len == 0 && inst.call_depth == 0 && s.budget.fuel == 0, "fuel unwind");
         wrt::set_execution_limits(s,wrt::ExecutionLimits { has_fuel: true, fuel: 50, .. });
         let small = wcomp::ComponentVal { ty: wcomp::U32, bits: 10, .. };
-        let ok = wcomp::call_interface(eng,s,inst,"","spin",[small],result) { event, params, out => host(calls,event.id,params,out) };
+        let ok = call_with_host(eng,s,inst,calls,"","spin",[small],result);
         success(ok);
         check(result.ty == wcomp::U32 && result.bits == 0, "replenished component fuel");
         return;
@@ -265,7 +276,7 @@ fn main() {
         let _, err = wcomp::get_func(inst, name, "demo:calc/out@0.3.0");
         check(err.kind == wcomp::ComponentErrorKind.Link, "incompatible exported interface");
     }
-    let e = wcomp::call_interface(eng, s, inst, iface, name, argv, result) { event, params, out => host(calls, event.id, params, out) };
+    let e = call_with_host(eng,s,inst,calls,iface,name,argv,result);
     success(e);
     check(result.ty == wcomp::U32 && result.bits == (if test == "diamond" { 53 } else { 42 }), "result");
     check(calls == (if test == "semver" || test == "kind" || test == "diamond" { 1 } else { 0 }), "host call count");

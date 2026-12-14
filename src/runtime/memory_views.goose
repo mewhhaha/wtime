@@ -351,6 +351,7 @@ fn init_memory_worker(eng: Engine&, s: Store&, cfg: wtype::Config) -> wtype::Err
     if !wtype::err_is_ok(e) { return e; }
     eng.engine_id = view_io(17,base,0,0) as! u64;
     store_init(s,eng);
+    s.memory_worker = true;
     return wtype::err_ok();
 }
 

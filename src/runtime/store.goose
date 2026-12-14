@@ -803,6 +803,7 @@ root struct Store {
     fast_ret_dst: i64[>..] = [],
 
     cancelled: bool = false,
+    memory_worker: bool = false,
     // Optional one-shot cancellation at a committed bulk operation boundary.
     bulk_cancel_after: u64 = 0,
 
@@ -1264,7 +1265,7 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
     var scratch: u8[>..] = [];
     var done: u64 = 0;
     while done < n {
-        if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
+        if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
         let count = min(n - done,BULK_CHUNK);
         let start = if dst > src { n - done - count } else { done };
         if shared {
@@ -1295,7 +1296,7 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
     }
     var done: u64 = 0;
     while done < n {
-        if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
+        if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
         let end = done + min(n - done,BULK_CHUNK);
         while done < end {
             mem_write_u8(s,dest,dst + done,byte);
@@ -1643,7 +1644,20 @@ fn remaining_labels(s: const Store&) -> i64 {
 }
 
 fn store_cancel(s: Store&) { s.cancelled = true; }
-fn store_reset_cancellation(s: Store&) { s.cancelled = false; }
+fn store_is_cancelled(s: const Store&) -> bool {
+    return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1);
+}
+fn store_reset_cancellation(s: Store&) {
+    if s.memory_worker { let _ = view_io(13,0,7,0); }
+    s.cancelled = false;
+}
+
+// Reuse the interpreter slice boundary to poll native workers without
+// exposing scheduler events to the guest or requiring a host callback.
+fn execution_quantum(s: const Store&) -> i64 {
+    if s.quantum > 0 { return s.quantum; }
+    return if s.memory_worker { 1024 } else { 0 };
+}
 
 fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {
     eng.pool.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
