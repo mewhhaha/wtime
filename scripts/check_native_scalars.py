@@ -14,7 +14,7 @@ SUITES = (
     "f32", "f64", "f32_cmp", "f64_cmp", "f32_bitwise", "f64_bitwise",
     "float_misc", "float_exprs", "float_literals", "float_memory", "conversions",
     "i32", "i64", "bulk-memory/memory_copy", "bulk-memory/memory_fill",
-    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect",
+    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
 )
 KINDS = ("i32", "i64", "f32", "f64")
 
@@ -91,7 +91,10 @@ def invoke(lib, store, instance, cmd):
     results = (Val * len(expected))()
     err = lib.wtime_instance_call(store, instance, action["field"].encode(), args, len(args), results, len(results))
     text = message(lib, err)
-    if trap:
+    if cmd["type"] == "assert_c_error":
+        if text != cmd["text"]:
+            return f'expected {cmd["text"]!r}, got {text!r}'
+    elif trap:
         # Store ABI 5 uses the same indirect-call trap for a null
         # table entry and for a signature mismatch.
         wanted = {
@@ -143,6 +146,68 @@ def register_constants(lib, engine, store, inst):
         raise
 
 
+def growth_commands(commands):
+    # The C linker cannot import a table and wtime_val_t has no reference
+    # kind. Keep the original argument list and omit dependent actions.
+    name = None
+    blocked = False
+    for cmd in commands:
+        op = cmd["type"]
+        if op == "register":
+            continue
+        if op in ("assert_invalid", "assert_malformed"):
+            yield cmd
+            continue
+        if op == "module":
+            name = cmd.get("name")
+            blocked = name in ("$Tgit1", "$Tgit2")
+            if blocked:
+                yield dict(cmd, type="compile_only")
+        if blocked:
+            continue
+        if "action" in cmd:
+            action = cmd["action"]
+            if any(arg["type"] not in KINDS for arg in action["args"]):
+                # The initial out-of-bounds set leaves the table unchanged.
+                # After the first successful mutation we cannot reproduce
+                # later observations without the missing reference.
+                blocked = op != "assert_trap"
+                continue
+            if op != "assert_trap" and any(v["type"] not in KINDS for v in cmd["expected"]):
+                continue
+            if name:
+                assert action["module"] == name == "$Tgt"
+                del action["module"]
+        yield cmd
+
+
+def reference_cases(tmp):
+    # The reference types share an i64 calling convention. Verify that
+    # indirect calls still check the actual Wasm type, even after exchange.
+    wasm = tmp / "references.wasm"
+    subprocess.run(["wat2wasm", ROOT / "tests/fixtures/c-api/references.wat", "-o", wasm], check=True)
+    cases = [{"type": "module", "filename": wasm.name, "line": 1}]
+
+    def case(name, kind, value, result, want=None, error=None):
+        op = "assert_return" if not error else "assert_c_error"
+        cases.append({"type": op, "line": len(cases), "text": error,
+                      "action": {"type": "invoke", "field": name, "args": [{"type": kind, "value": value}]},
+                      "expected": [{"type": result, "value": want}]})
+
+    for index, (name, kind, want) in enumerate((("f", "i32", 0), ("x", "i32", 1), ("n", "i64", 2**64-1))):
+        for arg in range(4):
+            error = "out of bounds table access" if arg == 3 else "indirect call type mismatch"
+            case(name, "i32", arg, kind, want, None if arg == index else error)
+    for name in ("id-func", "id-extern"):
+        case(name, "i64", 0, "i64", error="host value does not match the Wasm type")
+    case("get", "i32", 0, "funcref", error="unsupported non-scalar WebAssembly return value in C API")
+    case("get", "i32", 3, "funcref", error="out of bounds table access")
+    case("id-num", "i64", 2**63, "i64", 2**63)
+    fixture = wasm.with_suffix(".json")
+    fixture.write_text(json.dumps({"commands": cases}))
+    return fixture
+
+
 def replay(lib, engine, file, images, *, load):
     mod = store = inst = linker = None
     err = c.c_void_p()
@@ -150,7 +215,10 @@ def replay(lib, engine, file, images, *, load):
     failures = Counter()
     first = None
     try:
-        for cmd in json.loads(file.read_text())["commands"]:
+        commands = json.loads(file.read_text())["commands"]
+        if file.stem == "table_grow":
+            commands = growth_commands(commands)
+        for cmd in commands:
             op = cmd["type"]
             if op in ("assert_invalid", "assert_malformed"):
                 if load:
@@ -170,7 +238,7 @@ def replay(lib, engine, file, images, *, load):
                 else:
                     counts["rejected"] += 1
                 continue
-            if op == "module":
+            if op in ("module", "compile_only"):
                 lib.wtime_instance_delete(inst)
                 lib.wtime_store_delete(store)
                 lib.wtime_module_delete(mod)
@@ -185,6 +253,11 @@ def replay(lib, engine, file, images, *, load):
                     mod = lib.wtime_module_new(engine, raw, len(raw), c.byref(err))
                     if mod and images is not None:
                         images[path] = serialize(lib, mod)
+                if op == "compile_only":
+                    if not mod:
+                        raise RuntimeError((cmd, message(lib, err)))
+                    counts["compile_only"] += 1
+                    continue
                 if mod:
                     store = lib.wtime_store_new(engine, c.byref(err))
                     if store and linker:
@@ -200,7 +273,7 @@ def replay(lib, engine, file, images, *, load):
                 if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init"):
                     raise ValueError(cmd)
                 linker = register_constants(lib, engine, store, inst)
-            elif op in ("action", "assert_return", "assert_trap", "assert_exhaustion"):
+            elif op in ("action", "assert_return", "assert_trap", "assert_exhaustion", "assert_c_error"):
                 counts["actions"] += 1
                 if not inst:
                     counts["blocked"] += 1
@@ -225,7 +298,7 @@ def replay(lib, engine, file, images, *, load):
     return counts
 
 
-def check(path, cases, images, *, load=False):
+def check(path, cases, fixture, images, *, load=False):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
@@ -235,6 +308,7 @@ def check(path, cases, images, *, load=False):
     try:
         for file in cases:
             counts.update(replay(lib, engine, file, images, load=load))
+        extra = replay(lib, engine, fixture, images, load=load)
     finally:
         lib.wtime_engine_delete(engine)
     print(f'{counts["passed"]}/{counts["actions"]} actions in {counts["modules"]} modules, '
@@ -243,11 +317,12 @@ def check(path, cases, images, *, load=False):
         print(f'{counts["rejected"]}/{counts["invalid"]} invalid binaries rejected, '
               f'{counts["excluded"]} text-only cases excluded')
     # A missing input or a change to the encoder must not reduce coverage.
-    if (counts["actions"], counts["modules"]) != (20258, 256):
+    if (counts["actions"], counts["modules"], counts["compile_only"]) != (20276, 262, 2):
         raise SystemExit("unexpected native test count")
-    if not load and (counts["invalid"], counts["excluded"]) != (398, 97):
+    if not load and (counts["invalid"], counts["excluded"]) != (405, 97):
         raise SystemExit("unexpected validation case count")
-    return not counts["failures"] and counts["passed"] == counts["actions"]
+    return (not counts["failures"] and counts["passed"] == counts["actions"]
+            and not extra["failures"] and extra["passed"] == extra["actions"] == 17)
 
 
 TABLE_SUITES = ("call_indirect", "table_grow", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init")
@@ -284,9 +359,56 @@ def audit_tables(path, cases, gc_module):
     return total == compiled == 105
 
 
+def build_store_client(root, tmp):
+    from check_run_original import dependencies
+
+    checkout = root.resolve() / "tools/wtime-c-api"
+    host = dependencies(checkout)["wtime_aot_host"]
+    deps = host.parent
+    exe = tmp / "table_growth"
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "table_growth", "-L", f"dependency={deps}",
+                    "--extern", f"wtime_aot_host={host}", ROOT / "tests/fixtures/c-api/table_growth.rs.in",
+                    "-o", exe], cwd=checkout, check=True)
+    return exe
+
+
+def check_growth(exe, file, images):
+    # The input comes from the same hash-locked script as the C comparison.
+    # Run the entire sequence, including both registrations and every trap.
+    def value(v):
+        return f'{v["type"]}:{v["value"]}'
+
+    lines = []
+    for cmd in json.loads(file.read_text())["commands"]:
+        op = cmd["type"]
+        if op == "module":
+            current = cmd.get("name")
+            path = file.parent / cmd["filename"]
+            image = path.with_suffix(".cwasm")
+            image.write_bytes(images[path])
+            lines.append(f"module {image.name}")
+        elif op == "register":
+            assert cmd["name"] == current
+            lines.append(f'register {cmd["as"]}')
+        elif op in ("assert_trap", "assert_return"):
+            action = cmd["action"]
+            assert action["type"] == "invoke" and action.get("module") == current
+            assert len(cmd["expected"]) <= 1
+            if op == "assert_trap":
+                expected = cmd["text"].replace(" ", "_")
+            else:
+                expected = value(cmd["expected"][0]) if cmd["expected"] else "void"
+            lines.append(" ".join(["invoke", action["field"], expected, str(len(cmd["expected"])),
+                                   *map(value, action["args"])]))
+        elif op != "assert_invalid":
+            raise ValueError(cmd)
+    subprocess.run([exe], cwd=file.parent, input="\n".join(lines), text=True, timeout=30, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, action="append", required=True)
+    parser.add_argument("--rust-store", type=Path, help="run all table_grow actions with the Rust checkout's Store")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit-tables", action="store_true", help="check valid table module creation only")
@@ -294,6 +416,8 @@ def main():
                         help="encode the GC table module for --audit-tables")
     mode.add_argument("--exchange", action="store_true", help="also load every producer's images on every host")
     args = parser.parse_args()
+    if args.rust_store and not args.exchange:
+        parser.error("--rust-store requires --exchange")
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     hashes = {f["path"]: f["sha256"] for f in lock["files"]}
     with tempfile.TemporaryDirectory() as tmp:
@@ -321,6 +445,11 @@ def main():
             out = Path(tmp) / (source.stem + ".json")
             subprocess.run(["wast2json", source, "-o", out], check=True)
             cases.append(out)
+        if args.rust_store:
+            client = build_store_client(args.rust_store, Path(tmp))
+        if not args.audit_tables:
+            fixture = reference_cases(Path(tmp))
+            print("table_grow: C replay excludes 23/41 actions for reference values, dependent state or table imports")
         failed = False
         for path in args.library:
             print(f"Compiling with {path}")
@@ -329,15 +458,17 @@ def main():
                     failed = True
                 continue
             images = {} if args.exchange else None
-            if not check(path, cases, images):
+            if not check(path, cases, fixture, images):
                 failed = True
                 if args.exchange:
                     print("Skipping image exchange for this failed producer")
                 continue
+            if args.rust_store:
+                check_growth(client, Path(tmp) / "table_grow.json", images)
             if args.exchange:
                 for host in args.library:
                     print(f"Loading {path} images with {host}")
-                    if not check(host, cases, images, load=True):
+                    if not check(host, cases, fixture, images, load=True):
                         failed = True
         return int(failed)
 

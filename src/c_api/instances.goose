@@ -393,7 +393,9 @@ export fn wtime_instance_call(s: u64, instance: u64, ptr: u64, params: u64, np: 
     if trap != 0 { return trap; }
     for i in (nr as i64) {
         let dest = results+16*(i as u64);
-        save(dest,sig[(np as i64)+i]);
+        let kind = sig[(np as i64)+i];
+        if kind > 3 { return error("unsupported non-scalar WebAssembly return value in C API"); }
+        save(dest,kind);
         save(dest+8,load(base+8*(np+(i as u64))));
     }
     return 0;

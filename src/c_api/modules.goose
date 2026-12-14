@@ -60,7 +60,7 @@ export fn wtime_module_delete(mod: u64) {
     release(mod);
 }
 
-// Store the name, machine signature and entry addresses together. This
+// Store the name, Wasm signature and entry addresses together. This
 // directory stays valid when the caller drops the module before a Store.
 fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
     code: const waot::StoreCode&, out: u8[>..]&) -> bool {
@@ -82,12 +82,12 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
             let sig = meta.export_sigs[slot];
             if sig.params.end-sig.params.start != count || sig.results.end-sig.results.start != results { return false; }
             for j in count {
-                let v = waot::store_scalar(m.val_types[ty.start1+j].kind);
-                if v == 255 || v != m.bytes[sig.params.start+j] { return false; }
+                let v = waot::store_value_type(m.val_types[ty.start1+j]);
+                if v == 255 || waot::store_machine_type(v) != m.bytes[sig.params.start+j] { return false; }
             }
             for j in results {
-                let v = waot::store_scalar(m.val_types[ty.start2+j].kind);
-                if v == 255 || v != m.bytes[sig.results.start+j] { return false; }
+                let v = waot::store_value_type(m.val_types[ty.start2+j]);
+                if v == 255 || waot::store_machine_type(v) != m.bytes[sig.results.start+j] { return false; }
             }
             stub = code.exports[slot];
             body = code.defs[ex.index-m.imported_funcs];
@@ -101,8 +101,8 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
         binary::write_u64le(out,count as u64);
         binary::write_u64le(out,results as u64);
         out.append(name);
-        for j in count { out.push(waot::store_scalar(m.val_types[ty.start1+j].kind)); }
-        for j in results { out.push(waot::store_scalar(m.val_types[ty.start2+j].kind)); }
+        for j in count { out.push(waot::store_value_type(m.val_types[ty.start1+j])); }
+        for j in results { out.push(waot::store_value_type(m.val_types[ty.start2+j])); }
         out.resize(next,0);
     }
     binary::write_u64le(out,0);

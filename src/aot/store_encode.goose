@@ -14,6 +14,8 @@ root struct StorePlan {
     func_types: u32[>..] = [],
     signatures: u32[>..] = [],
     slots: u32[>..] = [],
+    canon_count: u32 = 0,
+    trampolines: u32[>..] = [],
 }
 
 fn store_scalar(kind: wtype::ValKind) -> u8 {
@@ -24,8 +26,23 @@ fn store_scalar(kind: wtype::ValKind) -> u8 {
     return 255;
 }
 
+// Keep reference types distinct from their raw machine representation.
+// Only untyped function and external references have a table layout here.
+fn store_value_type(t: wtype::ValType) -> u8 {
+    if t.kind == wtype::ValKind.Ref &&
+        (t.ref_type.heap.kind == wtype::HeapKind.Func || t.ref_type.heap.kind == wtype::HeapKind.Extern) { return 5; }
+    return store_scalar(t.kind);
+}
+
+fn store_machine_type(code: u8) -> u8 {
+    if code == 5 { return 1; }
+    return code;
+}
+
 fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: u8[>..]&) -> bool {
     var spans: wtype::Span[>..] = [];
+    var machine: u8[>..] = [];
+    var layouts: wtype::Span[>..] = [];
     binary::write_u32le(types,m.type_groups.len as u32);
     for group in m.type_groups {
         if group.len != 1 { return false; }
@@ -36,31 +53,49 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
             ty.has_super || !ty.final_ { return false; }
         types.append("\x01\x00\x00"); // final, no supertype, function
         let start = types.len;
+        let offset = machine.len;
         for side in 2 {
             let at = if side == 0 { ty.start1 } else { ty.start2 };
             let n = if side == 0 { ty.len1 } else { ty.len2 };
             binary::write_u32le(types,n as u32);
+            binary::write_u32le(machine,n as u32);
             for j in n {
-                let t = store_scalar(m.val_types[at+j].kind);
+                let v = m.val_types[at+j];
+                let t = store_value_type(v);
                 if t == 255 { return false; }
                 types.push(t);
+                if t == 5 {
+                    types.push(if v.ref_type.nullable { 1 } else { 0 });
+                    types.push(if v.ref_type.heap.kind == wtype::HeapKind.Func { 0 } else { 1 });
+                }
+                machine.push(store_machine_type(t));
             }
         }
         spans.push(wtype::Span { start,types.len });
+        layouts.push(wtype::Span { offset,machine.len });
     }
-    // With only plain scalar function types, canonical type and machine
-    // signature equality coincide. Assign IDs in first appearance order.
+    // A funcref, an externref and an i64 can share a trampoline, but
+    // substituting one for another must still trap at call_indirect.
     var ids = dictionary<u8[:],u32> {};
+    var stubs = dictionary<u8[:],u32> {};
     for span, i in spans {
         let key = types[span.start..span.end];
         let slot = ids.get(key);
         if slot { plan.slots.push(slot); }
         else {
+            let _ = ids.insert(key,plan.canon_count);
+            plan.slots.push(plan.canon_count);
+            plan.canon_count += 1;
+        }
+        let layout = machine[layouts[i].start..layouts[i].end];
+        let stub = stubs.get(layout);
+        if stub { plan.trampolines.push(stub); }
+        else {
             let next = plan.signatures.len as u32;
-            let _ = ids.insert(key,next);
-            plan.slots.push(next);
+            let _ = stubs.insert(layout,next);
+            plan.trampolines.push(next);
             plan.signatures.push(i as u32);
-            sigs.append(key);
+            sigs.append(layout);
         }
     }
     return true;
@@ -116,7 +151,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     binary::write_u64le(out,0); // element buffer
     binary::write_u32le(out,m.imported_funcs);
     binary::write_u32le(out,m.functions.len as u32);
-    binary::write_u32le(out,plan.signatures.len as u32);
+    binary::write_u32le(out,plan.canon_count);
     out.push(if m.has_start { 1 } else { 0 });
     if m.has_start { binary::write_u32le(out,m.start_func); }
     out.append(types);
@@ -210,7 +245,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             store_name(out,wdec::mod_slice(m,ex.name));
             binary::write_u32le(out,ex.index);
             if k == wtype::ExternalKind.Func {
-                binary::write_u32le(out,plan.slots[plan.func_types[ex.index]]);
+                binary::write_u32le(out,plan.trampolines[plan.func_types[ex.index]]);
             } else if k == wtype::ExternalKind.Global {
                 let ty = m.globals[ex.index].ty;
                 out.push(store_scalar(ty.value.kind));

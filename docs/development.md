@@ -179,13 +179,17 @@ The standalone compiler and the Store share the [x64 emitter](../src/aot/x64_cod
 After fetching the locked Core suite, install WABT for `wast2json` and run the [native scalar comparison](../scripts/check_native_scalars.py). Only pass libraries you built and trust. Use one `--library` argument per implementation.
 
 ```sh
-python3 -B scripts/check_native_scalars.py --exchange --library build/libwtime_c_api.so \
+python3 -B scripts/check_native_scalars.py --exchange --rust-store "$RUST" --library build/libwtime_c_api.so \
   --library "$RUST/tools/wtime-c-api/target/debug/libwtime_c_api.so"
 ```
 
-The comparison verifies the source hashes for 19 scripts, encodes the modules once, then executes them through the C ABI. It checks result kinds, exact bits, allowed NaN classes, trap text and subsequent memory and table contents. The initial Goose build executed 2,294 of the original 17,731 actions and blocked 15,437 at compile time. Both libraries now pass 20,258 actions in 256 modules and reject 398 invalid binaries. With `--exchange`, the test serializes each compiled module in memory and loads it through each library. All four producer and consumer combinations pass the same actions. The invalid binary checks compare rejection only. Diagnostics can differ. The C module loader has no text input, so 97 malformed text cases remain in the regular conformance suite.
+The comparison verifies the source hashes for 20 scripts, encodes the modules once, then executes them through the C ABI. It checks result kinds, exact bits, allowed NaN classes, trap text and subsequent memory and table contents. The initial Goose build executed 2,294 of the original 17,731 actions and blocked 15,437 at compile time. Both libraries now pass 20,276 actions in 262 modules and reject 405 invalid binaries. With `--exchange`, the test serializes each compiled module in memory and loads it through each library. All four producer and consumer combinations pass the same actions. The invalid binary checks compare rejection only. Diagnostics can differ. The C module loader has no text input, so 97 malformed text cases remain in the regular conformance suite.
 
 The table cases add 36 size actions, 1,675 copy actions, 682 initialization actions and 134 indirect calls, including two stack exhaustion checks. Both bulk scripts register five constant functions. The C linker accepts host callbacks, so the harness reads each original export once and binds its value through a callback. For a null table entry both native libraries report `indirect call type mismatch` where the spec expects `uninitialized element`. For an out-of-range indirect call they report `out of bounds table access` for `undefined element`. WABT cannot encode the final array identity case in `table_init.wast`. The execution comparison reports this omitted module and action. The locked interpreter suite runs the complete file.
+
+The C comparison replays 18 of 41 actions in `table_grow.wast` and loads the two modules that import tables without instantiating them. The 23 omitted actions need reference values, state created by those values or table imports. Neither C linker exposes these operations. The [reference fixture](../tests/fixtures/c-api/references.wat) adds 17 separate checks for indirect calls, host type errors and trap priority. Function references, external references and i64 share one machine representation and keep distinct Wasm type identities.
+
+Use `--rust-store "$RUST"` after building the original Rust C API in debug mode. This compiles a [test client](../tests/fixtures/c-api/table_growth.rs.in) against that build’s unmodified Store library. It runs **41/41** growth actions with all eight modules from each compiler, including two table registrations and external reference payload checks. These results measure the generated modules on the Rust host. They overlap the 18 C actions. Omit the option for a C-only comparison.
 
 To audit **module creation** for five locked table scripts, including that final GC module, use the following command. The audit checks the original file hashes and uses `wtime-conformance encode` for the array case. It returns a nonzero status if either library rejects a valid module.
 
@@ -199,7 +203,7 @@ python3 -B scripts/check_native_scalars.py --audit-tables --library build/libwti
 | `table_size` | 1/1 | 1/1 | |
 | `bulk-memory/table_copy` | 52/52 | 52/52 | |
 | `bulk-memory/table_init` | 41/41 | 40/41 | GC array identity |
-| `table_grow` | 8/8 | 6/8 | Reference-valued function signatures |
+| `table_grow` | 8/8 | 8/8 | |
 | `call_indirect` | 3/3 | 3/3 | |
 
 The [Store call adapters](../src/aot/store_calls.goose) support up to 64 scalar parameters and 64 scalar results. Store ABI 5 has six integer argument registers, seven integer result registers and eight XMM registers per direction. Overflow values share one buffer per direction in declaration order. The Goose component fingerprint changed to v5-2 with the new register layout. Recompile older Goose bundles from source.

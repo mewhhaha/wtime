@@ -24,10 +24,10 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ty.len1 > 64 || ty.len2 > 64 { return false; }
     }
     for t in m.val_types {
-        if store_scalar(t.kind) == 255 { return false; }
+        if store_value_type(t) == 255 { return false; }
     }
     for t in m.local_types {
-        if store_scalar(t.kind) == 255 { return false; }
+        if store_value_type(t) == 255 { return false; }
     }
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.index_type == wtype::IndexType.I64 { return false; }

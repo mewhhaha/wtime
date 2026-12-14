@@ -1,0 +1,81 @@
+// Test-only client of the original Rust Store. The public C API has
+// neither external reference values nor an imported table definition.
+use std::collections::HashMap;
+use std::io::{self, BufRead};
+use wtime_aot_host::{Engine, ExternRef, Instance, Linker, Module, Store, Val};
+
+fn main() {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    let mut instance: Option<Instance> = None;
+    let mut refs = HashMap::new();
+    let mut count = 0;
+    for line in io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut words = line.split_whitespace();
+        match words.next().unwrap() {
+            "module" => {
+                let bytes = std::fs::read(words.next().unwrap()).unwrap();
+                // Only fresh outputs from the two local compilers are passed here.
+                let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
+                instance = Some(linker.instantiate(&mut store, &module).unwrap());
+            }
+            "register" => {
+                linker
+                    .instance(&mut store, words.next().unwrap(), instance.unwrap())
+                    .unwrap();
+            }
+            "invoke" => {
+                let func = instance
+                    .unwrap()
+                    .get_func(&mut store, words.next().unwrap())
+                    .unwrap();
+                let expected = words.next().unwrap();
+                let arity = words.next().unwrap().parse::<usize>().unwrap();
+                let mut args = Vec::new();
+                for arg in words {
+                    let (kind, value) = arg.split_once(':').unwrap();
+                    args.push(match (kind, value) {
+                        ("i32", n) => Val::I32(n.parse::<u32>().unwrap() as i32),
+                        ("externref", "null") => Val::ExternRef(None),
+                        ("externref", n) => {
+                            let id = n.parse::<u32>().unwrap();
+                            let root = refs
+                                .entry(id)
+                                .or_insert_with(|| ExternRef::new(&mut store, id).unwrap());
+                            Val::ExternRef(Some(root.clone()))
+                        }
+                        _ => panic!("{line}"),
+                    });
+                }
+                let mut out = vec![Val::I32(0); arity];
+                let result = func.call(&mut store, &args, &mut out);
+                let actual = match result {
+                    Err(e) => e.to_string().replace(' ', "_"),
+                    Ok(()) => match out.as_slice() {
+                        [] => "void".to_string(),
+                        [Val::I32(n)] => format!("i32:{}", *n as u32),
+                        [Val::FuncRef(None)] => "funcref:null".to_string(),
+                        [Val::ExternRef(None)] => "externref:null".to_string(),
+                        [Val::ExternRef(Some(r))] => {
+                            let data = r
+                                .data(&store)
+                                .unwrap()
+                                .unwrap()
+                                .downcast_ref::<u32>()
+                                .unwrap();
+                            format!("externref:{data}")
+                        }
+                        _ => panic!("unexpected return value for {line}"),
+                    },
+                };
+                assert_eq!(actual, expected, "{line}");
+                count += 1;
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    assert_eq!(count, 41);
+    println!("Rust Store passed {count}/41 table_grow actions with all eight modules");
+}

@@ -30,7 +30,7 @@ fn store_layout(m: const wdec::Module&, ty: wtype::SubTypeRec, results: bool, sl
         let kind = m.val_types[start+i].kind;
         var slot = StoreSlot {
             fp: kind == wtype::ValKind.F32 || kind == wtype::ValKind.F64,
-            wide: kind == wtype::ValKind.F64 || kind == wtype::ValKind.I64, ..
+            wide: kind == wtype::ValKind.F64 || kind == wtype::ValKind.I64 || kind == wtype::ValKind.Ref, ..
         };
         if slot.fp && fp < 8 {
             slot.reg = fp;
