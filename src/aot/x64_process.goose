@@ -197,6 +197,22 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a); }
     else if name == "store_get_desc" { store_describe(a); }
+    else if name == "store_read_pkru" {
+        x64_xor_rr(a,false,RCX,RCX);
+        a.code.append([0x0f,0x01,0xee]); // rdpkru
+        host_return(a,0,true);
+    }
+    else if name == "store_write_pkru" {
+        x64_mov_rm(a,false,RAX,RSP,8);
+        x64_xor_rr(a,false,RCX,RCX);
+        x64_xor_rr(a,false,RDX,RDX);
+        a.code.append([0x0f,0x01,0xef,0x0f,0xae,0xe8]); // wrpkru, lfence
+        host_return(a,1,false);
+    }
+    else if name == "store_pkey_protect" { process_syscall(a,329,4,0); }
+    else if name == "store_pkey_alloc" { process_syscall(a,330,2,0); }
+    else if name == "store_pkey_free" { process_syscall(a,331,1,0); }
+    else if name == "store_pku" { store_pku(a); }
     else if name == "store_remap" { process_syscall(a,25,5,0); }
     else if name == "store_exchange_byte" {
         x64_mov_rm(a,true,RDI,RSP,16);

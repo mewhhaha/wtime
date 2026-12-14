@@ -26,6 +26,7 @@ struct ViewMapping {
 }
 
 root struct MemoryViews {
+    private_key: i64 = 0,
     owner: u64 = 0,
     running: bool = false,
     regions: Reservation[>..] = [],
@@ -63,7 +64,7 @@ fn create_view_memory(s: Store&, views: MemoryViews&, ty: wtype::MemoryType) -> 
         || (ty.limits.has_max && ty.limits.max > 65536) {
         return HostHandle {},wtype::err_new(wtype::ErrorKind.Host,"expected local memory32 with 64 KiB pages");
     }
-    let base = view_io(0,0,(ty.limits.min as i64)*65536,0);
+    let base = view_io(0,0,(ty.limits.min as i64)*65536,if ty.shared { 0 } else { views.private_key });
     if base <= 0 { return HostHandle {},wtype::err_new(wtype::ErrorKind.Host,"Linux view reservation unavailable"); }
     let h,e = store_create_memory(s,ty);
     if !wtype::err_is_ok(e) { let _ = view_io(8,base,0,0); return h,e; }
@@ -181,6 +182,7 @@ fn close_memory_views(views: MemoryViews&) -> wtype::Error {
         if view_io(8,r.base,0,0) != 0 { return wtype::err_new(wtype::ErrorKind.Host,"memory view release failed"); }
         let _ = views.regions.pop();
     }
+    views.private_key = 0;
     views.owner = 0;
     return wtype::err_ok();
 }

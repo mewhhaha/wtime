@@ -1434,6 +1434,8 @@ def main() -> int:
             refused = run([str(public), "--"], expect=1)
             assert "memory views: reserve" in refused.stdout
             print("  [PASS] Linux shared and private memory aliases, growth, restoration and linkage")
+            keys = build_linux_test(tmp, "protection_keys", goosew, bootstrap, memory_views=True)
+            print("  [MPK]", run([str(keys), "--allow-files", "/proc", "--"]).stdout.strip())
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview3_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)

@@ -576,6 +576,12 @@ export fn wt_cache_entry(dir: i64, ptr: i64, len: i64, src: i64, size: i64) -> i
 // Only the trusted embedding linker can resolve these operations. The
 // preceding page belongs to the reservation and holds its growth epoch.
 extern fn alloc_shared_buffer(size: i64) -> i64;
+extern fn store_read_pkru() -> i64;
+extern fn store_write_pkru(mask: i64);
+extern fn store_pku() -> i64;
+extern fn store_pkey_protect(base: i64, size: i64, mode: i64, key: i64) -> i64;
+extern fn store_pkey_alloc(flags: i64, access: i64) -> i64;
+extern fn store_pkey_free(key: i64) -> i64;
 extern fn store_remap(src: i64, old: i64, len: i64, flags: i64, dst: i64) -> i64;
 extern fn store_exchange_byte(addr: i64, value: i64) -> i64;
 
@@ -584,6 +590,16 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     if n < 0 || n > 4294967296 { return -22; }
     if op == 15 { return view_tid(); }
     if op == 18 { return sys_getpid(); }
+    if op == 19 {
+        if store_pku() != 1 { return -38; }
+        return store_pkey_alloc(0,0);
+    }
+    if op == 21 && store_pku() == 1 { return store_read_pkru(); }
+    if op == 22 && (n&3) == 0 && n <= 0xffffffff && store_pku() == 1 {
+        store_write_pkru(n);
+        return 0;
+    }
+    if op == 20 && n >= 1 && n <= 15 { return store_pkey_free(n); }
     if op == 12 { view_fence(); return 0; }
     if op == 13 {
         let control = view_control();
@@ -607,12 +623,24 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
             let _ = free_buffer(start,reserve);
             return -12;
         }
+        // The metadata page remains on the host key. Keep the key
+        // after the shared descriptor so memory.grow tags new pages.
+        if arg < 0 || arg > 15 || (arg != 0 && committed != 0 &&
+            store_pkey_protect(start+4096,committed,3,arg) != 0) {
+            let _ = free_buffer(start,reserve);
+            return -12;
+        }
+        buffer_set(start+64,arg);
         buffer_set(start+8,n);
         return start+4096;
     }
     if base <= 4096 { return -22; }
     if op == 1 {
-        if n > 0 && store_protect(base,n,3) != 0 { return -12; }
+        let key = buffer_get(base-4032);
+        if n > 0 {
+            let rc = if key == 0 { store_protect(base,n,3) } else { store_pkey_protect(base,n,3,key) };
+            if rc != 0 { return -12; }
+        }
         buffer_set(base-4096,buffer_get(base-4096)+1);
         buffer_set(base-4088,n);
         return 0;

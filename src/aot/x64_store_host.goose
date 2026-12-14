@@ -6,6 +6,31 @@ import aot.x64_store_wait;
 
 // Native Store ABI 5 bridge. These primitives are linked only into the
 // private process support module of the Linux runner.
+// Leaf 7 ECX bits 3 and 4 report hardware and OS protection-key support.
+// Keep the result separate from the serialized compiler feature mask.
+fn store_pku(a: X64Asm&) {
+    x64_push(a,RBX);
+    x64_xor_rr(a,false,RAX,RAX);
+    a.code.append([0x0f,0xa2]); // cpuid
+    x64_cmp_ri(a,false,RAX,7);
+    let absent = x64_new_label(a);
+    x64_jcc(a,CC_B,absent);
+    x64_mov_ri32(a,RAX,7);
+    x64_xor_rr(a,false,RCX,RCX);
+    a.code.append([0x0f,0xa2]);
+    x64_mov_ri32(a,RAX,24);
+    x64_and_rr(a,false,RAX,RCX);
+    x64_cmp_ri(a,false,RAX,24);
+    x64_jcc(a,CC_NE,absent);
+    x64_mov_ri32(a,RAX,1);
+    x64_pop(a,RBX);
+    host_return(a,0,true);
+    x64_bind(a,absent);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_pop(a,RBX);
+    host_return(a,0,true);
+}
+
 fn store_cpu(a: X64Asm&) {
     x64_push(a,RBX);
     x64_xor_rr(a,false,R8,R8);

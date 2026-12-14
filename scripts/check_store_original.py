@@ -393,14 +393,12 @@ RUNTIME_CASES = (
 )
 
 # These exercise the Rust allocator and host configuration without a
-# compiler entry point. Keep them in the reference run and show the gap.
+# compiler entry point. Run the independent ports as well as the reference.
 RUNTIME_HOST_PORTS = (
     "mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss",
 )
 RUNTIME_SNAPSHOT = "direct_to_old_los_bypasses_nursery_and_roundtrips_snapshot"
-RUNTIME_HOST_ONLY = (
-    "mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto",
-)
+RUNTIME_MPK = "mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto"
 
 PLACEMENT_CASES = {
     "startup_layout": "split_br_table_preserves_return_pcs_and_store_metadata",
@@ -513,7 +511,7 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, s
     if suite == "store_suite":
         assert tests == {*STORE_CASES, *HOST_PORTS, SCRIPTW}, tests
     elif suite == "wave2_runtime":
-        assert tests == {*RUNTIME_CASES, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY}, tests
+        assert tests == {*RUNTIME_CASES, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, RUNTIME_MPK}, tests
     elif suite in PLACEMENT_CASES:
         assert tests == {PLACEMENT_CASES[suite]}, tests
     if suite == "gc_array_bulk":
@@ -582,6 +580,15 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, s
         bridge += FEATURE_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_features.rs.in").read_text()
     if suite == "wave2_runtime":
         source = runtime_profiles(source)
+        # Compare kernel support even on CI machines where the original
+        # test can return early. Keep the hardware skip visible in the log.
+        start = source.index(f"fn {RUNTIME_MPK}()")
+        pos = source.index("    if !wtime_aot_host::mpk::is_supported()", start, source.index("\n}", start))
+        source = source[:pos] + r"""
+    let status = if wtime_aot_host::mpk::is_supported() { "active" } else { "unsupported" };
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    std::fs::write(dir.join("mpk-support"), status).unwrap();
+""" + source[pos:]
         # Keep the original one-root assertions and exchange a second
         # snapshot that also retains the array of references.
         start = source.index(f"fn {RUNTIME_SNAPSHOT}()")
@@ -622,10 +629,9 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         selection = cases
         if suite == "wave2_runtime":
             if label == "Rust":
-                selection = (*cases, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY)
+                selection = (*cases, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, RUNTIME_MPK)
             else:
-                print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
-                selection = (*cases, RUNTIME_SNAPSHOT, "dwarf_readelf_and_incremental")
+                selection = (*cases, RUNTIME_MPK, RUNTIME_SNAPSHOT, "dwarf_readelf_and_incremental")
         run_selection(exe, host, env, selection)
     if extra:
         if scriptw_dir:
@@ -642,6 +648,25 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
         run_selection(binary, host, env, ("nested_roots", "incremental_roots", "integer_leaves",
                       "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"))
+
+
+def compare_protection_keys(host, tmp, goosew, bootstrap):
+    support = (tmp / "mpk-support").read_text()
+    assert support in ("active", "unsupported")
+    if support == "unsupported":
+        print("MPK hardware checks skipped by Rust, testing fallback only", flush=True)
+    names = {
+        "mpk::tests::hardware_pkru_guard_enforces_per_key_bits_and_restores_on_escape_and_drop",
+        "mpk::tests::mpk_pool_enforces_strict_exclusive_leases_and_fails_closed_when_required",
+    }
+    result = subprocess.run(["cargo", "test", "--locked", "--lib", "mpk::tests::"], cwd=host,
+                            check=True, stdout=subprocess.PIPE, text=True, timeout=120)
+    print(result.stdout, flush=True)
+    assert set(re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)) == names
+    binary = build_linux_test(tmp, "protection_keys", goosew, bootstrap, memory_views=True)
+    subprocess.run([binary, "--allow-files", "/proc", "--", support], check=True, timeout=30)
+    portable = build_test(tmp, "protection_keys", goosew, bootstrap)
+    subprocess.run([portable, "--", "unsupported"], check=True, timeout=30)
 
 
 def compare_outline_assembler(host, tmp, goosew, bootstrap):
@@ -695,5 +720,6 @@ if __name__ == "__main__":
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES,
                 embedding=compiler, snapshot=snapshot)
+        compare_protection_keys(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)
