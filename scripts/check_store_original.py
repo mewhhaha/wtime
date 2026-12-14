@@ -1,4 +1,4 @@
-"""Run selected original Store integration tests with each compiler on the Rust Store."""
+"""Compare native producers on the Rust Store and run standalone host API ports."""
 import argparse
 import hashlib
 import json
@@ -144,6 +144,14 @@ SPILL = "integer_spill_operands_match_wrapping_reference"
 OUTLINE = "outlined_fixed_allocations_keep_roots_and_unwind_on_oom"
 SCRIPTW = "real_scriptw_r_and_p_load_into_shared_engine"
 INCREMENTAL = "store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged"
+# These cases construct no Wasm module. Replacing the producer would
+# exercise only the Rust implementation. Run the separate Goose ports.
+HOST_PORTS = (
+    "wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap",
+    "nested_root_scopes_keep_outer_roots_and_reject_cross_engine_layouts",
+    "packed_i16_array_borrow_preserves_units_and_checks_store_and_storage",
+    "packed_i8_array_has_zeroed_padding_after_collection",
+)
 STORE_CASES = (
     SPILL,
     INCREMENTAL,
@@ -375,6 +383,19 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
                        cwd=host, env=env, check=True, timeout=30)
 
 
+def compare_host_ports(host, tmp, goosew, bootstrap):
+    print("Checking original Rust host API cases and the Goose Store ports", flush=True)
+    result = subprocess.run(["cargo", "test", "--locked", "--test", "store_suite",
+                             "--", "--exact", *HOST_PORTS], cwd=host, stdout=subprocess.PIPE,
+                            check=True, text=True, timeout=120)
+    print(result.stdout, flush=True)
+    for name in HOST_PORTS:
+        assert f"test {name} ... ok" in result.stdout, name
+    binary = build_test(tmp, "hosts", goosew, bootstrap)
+    subprocess.run([binary, "--"], check=True, timeout=30)
+    print(f"Passed {len(HOST_PORTS)} Goose host API ports", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_store", type=Path)
@@ -386,6 +407,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         host = args.rust_store.resolve() / "tools/wtime-aot/host"
         runner = args.runner.resolve(strict=True)
+        compare_host_ports(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "stack_switching", (), embedding=compiler)

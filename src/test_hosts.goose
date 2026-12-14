@@ -8,6 +8,8 @@ import decode.module;
 import runtime.store;
 import runtime.exec;
 import runtime.host;
+import runtime.host_gc;
+import runtime.gc;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print("host functions: ", label); exit(1); }
@@ -299,7 +301,129 @@ fn interrupted_recursion() {
     }
 }
 
+// Rust Store suite, wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap.
+fn vector_callback(s: wrt::Store&) -> wtype::Error {
+    let base = s.stack.len-9;
+    if s.stack[base] == wtype::val_v128(0,0) {
+        return wtype::err_new(wtype::ErrorKind.Host,"test host trap");
+    }
+    for i in 5 { s.stack[base+i] = s.stack[base+i+4]; }
+    s.stack.resize(base+5,wtype::Value {});
+    return wtype::err_ok();
+}
+
+fn wide_callback() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let params: wtype::ValType[9] = [wtype::vt_v128();9];
+    let f,e = wrt::store_create_host_func(eng,s,0,0,params,params[..5]);
+    check(wtype::err_is_ok(e),"wide signature");
+    var args: wtype::Value[9] = [wtype::val_v128(0,0);9];
+    for i in 9 { args[i] = wtype::val_v128(i as u64,((i+1) as u64)<<8); }
+    for i in 3 {
+        let bad = wrt::invoke_func_with_host(eng,s,f,[wtype::val_v128(0,0);9]) { k,id =>
+            let _ = k; let _ = id; vector_callback(s)
+        };
+        check(bad.kind == wrt::OutcomeKind.Error && bad.err.msg == "test host trap" && s.stack.len == 0,"vector trap");
+        let ok = wrt::invoke_func_with_host(eng,s,f,args) { k,id =>
+            let _ = k; let _ = id; vector_callback(s)
+        };
+        check(ok.kind == wrt::OutcomeKind.Returned && ok.results_len == 5,"vector result count");
+        for j in 5 { check(s.last_results[ok.results_start+j] == args[j+4],"vector result bits"); }
+    }
+}
+
+fn succeeded(e: wtype::Error) -> bool { return wtype::err_is_ok(e); }
+
+// Port the Rust Store suite's nested roots and packed i8/i16 cases.
+// A validated type section supplies one immutable struct field and
+// two mutable packed arrays. No guest code or instance is needed.
+fn scoped_objects() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,11,3,0x5f,1,0x7f,0,0x5e,0x77,1,0x5e,0x78,1]);
+    let record,e0 = wrt::gc_layout(eng,m,0);
+    let units,e1 = wrt::gc_layout(eng,m,1);
+    let bytes,e2 = wrt::gc_layout(eng,m,2);
+    check(wtype::err_is_ok(e0) && wtype::err_is_ok(e1) && wtype::err_is_ok(e2),"host layouts");
+    var s = wrt::Store {};
+    var other = wrt::Store {};
+    wrt::store_init(s,eng);
+    wrt::store_init(other,eng);
+    var scope = wrt::RootScope {};
+    let shared,es = wrt::scope_object(eng,other,scope,record,[wtype::val_i32(19)]);
+    let value,ev = wrt::host_field(eng,other,shared,0);
+    check(wtype::err_is_ok(es) && wtype::err_is_ok(ev) && value.lo == 19,"layout shared across stores");
+    check(!succeeded(wrt::close_roots(s,scope)) && succeeded(wrt::close_roots(other,scope)),"scope identity");
+    var other_pool = wdec::Module {};
+    var another = wrt::Engine { pool: other_pool, .. };
+    let _ = wrt::engine_init(another,wtype::config_all_phase3());
+    let _ = compile(another,[0,97,115,109,1,0,0,0,1,5,1,0x5f,1,0x7f,0]);
+    var foreign = wrt::Store {};
+    wrt::store_init(foreign,another);
+    let _,ef = wrt::scope_object(another,foreign,scope,record,[wtype::val_i32(19)]);
+    check(ef.kind == wtype::ErrorKind.Host,"layout engine identity");
+
+    let preserved,ep = wrt::scope_object(eng,s,scope,record,[wtype::val_i32(23)]);
+    check(wtype::err_is_ok(ep),"outer scope");
+    check(!succeeded(wrt::host_set_field(eng,s,preserved,0,wtype::val_i32(99))),"immutable field");
+    for pass in 3 {
+        var inner = wrt::RootScope {};
+        let retired,er = wrt::scope_object(eng,s,inner,record,[wtype::val_i32(42)]);
+        check(wtype::err_is_ok(er),"inner root");
+        for j in 160 {
+            let _,e = wrt::scope_object(eng,s,inner,record,[wtype::val_i32(j as i32)]);
+            check(wtype::err_is_ok(e),"inner allocation");
+        }
+        let v,read = wrt::host_field(eng,s,retired,0);
+        check(wtype::err_is_ok(read) && v.lo == 42,"retained inner root");
+        check(succeeded(wrt::close_roots(s,inner)),"release inner scope");
+        let _,expired = wrt::host_field(eng,s,retired,0);
+        check(expired.kind == wtype::ErrorKind.Host,"expired before collection");
+        let stats,ec = wrt::store_collect(s);
+        let outer,eo = wrt::host_field(eng,s,preserved,0);
+        check(wtype::err_is_ok(ec) && stats.reclaimed == 161 && wtype::err_is_ok(eo) && outer.lo == 23,"outer survives collection");
+    }
+    let input: u16[3] = [0,0xde00,0xffff];
+    let array,ea = wrt::scope_i16_array(eng,s,scope,units,input);
+    let empty,ee = wrt::scope_i16_array(eng,s,scope,units,[]);
+    let abc,eb = wrt::scope_i8_array(eng,s,scope,bytes,"abc");
+    check(wtype::err_is_ok(ea) && wtype::err_is_ok(ee) && wtype::err_is_ok(eb),"packed arrays");
+    let matches,em = wrt::with_i16_slice(eng,s,array) { data => data.len == 3 && data[0] == 0 && data[1] == 0xde00 && data[2] == 0xffff };
+    let zero,ez = wrt::with_i16_slice(eng,s,empty) { data => data.len == 0 };
+    check(matches && zero && wtype::err_is_ok(em) && wtype::err_is_ok(ez),"i16 units including surrogate");
+    let _,wrong = wrt::with_i16_slice(eng,s,abc) { data => data.len == 3 };
+    let _,cross = wrt::with_i16_slice(eng,other,array) { data => data.len == 3 };
+    check(wrong.kind == wtype::ErrorKind.Host && cross.kind == wtype::ErrorKind.Host,"packed storage and owner");
+    let _,collected = wrt::store_collect(s);
+    check(wtype::err_is_ok(collected) && succeeded(wrt::host_set_field(eng,s,array,1,wtype::val_i32(255))),"packed set");
+    var copied: u16[3] = [0;3];
+    let copy_error = wrt::copy_to_i16_slice(eng,s,array,copied);
+    check(wtype::err_is_ok(copy_error) && copied[0] == 0 && copied[1] == 255 && copied[2] == 0xffff,"packed copy");
+    check(succeeded(wrt::close_roots(s,scope)),"release array roots");
+    let lengths: i64[5] = [0,1,7,8,9];
+    let fill: u8[16] = [0xa5;16];
+    for n in lengths {
+        let _,eg = wrt::scope_i8_array(eng,s,scope,bytes,[0xff;16]);
+        check(wtype::err_is_ok(eg) && succeeded(wrt::close_roots(s,scope)),"retire dirty bytes");
+        let _,ec = wrt::store_collect(s);
+        let padded,epadded = wrt::scope_i8_array(eng,s,scope,bytes,fill[..n],true);
+        check(wtype::err_is_ok(ec) && wtype::err_is_ok(epadded),"padded allocation");
+        var dst: u8[16] = [0xff;16];
+        let size = (n+7)& -8;
+        check(succeeded(wrt::copy_to_i8_slice(eng,s,padded,dst[..size])),"padded copy");
+        for j in size { check(dst[j] == (if j < n { 0xa5 } else { 0 }),"zero padding"); }
+        check(succeeded(wrt::close_roots(s,scope)),"release padded bytes");
+    }
+}
+
 fn main() {
+    scoped_objects();
+    wide_callback();
     interrupted_recursion();
     exact_imports();
     concrete_references();
