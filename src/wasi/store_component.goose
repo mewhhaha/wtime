@@ -16,7 +16,7 @@ fn load_trusted_component(eng: wrt::Engine&, raw: const u8[:], limits: wrt::Exec
         0x34,0xe5,0xd4,0xa5,0x50,0xd1,0x3c,0x39,0x32,0x7c,0x75,0x8f,0x1e,0x61,0x77,0x18];
     let mask = native_store_cpu();
     if mask < 0 { error.append("native Store requires Linux x64"); return false; }
-    let profile = waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0 || limits.interrupt_word != 0,spectre: spectre,isa: mask as u32 };
+    let profile = waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0 || limits.interrupt_word != 0,spectre: spectre,isa: mask as u32, .. };
     var version: u8[>..] = [];
     var fp: u8[>..] = [];
     waot::store_version(profile,version);

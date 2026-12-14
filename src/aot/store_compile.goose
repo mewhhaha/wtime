@@ -169,6 +169,8 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
+    a.optimize_store = get_opt_level(profile) != OptLevel.None;
+    a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
@@ -236,6 +238,16 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
         }
     }
     let shared = if session.shared_restore { x64_new_label(a) } else { -1 };
+    // Shared-context bridges can return the trap status to a direct
+    // caller. Tail transfers and imported initializers lack a normal
+    // call site, and Wasm exception handlers need the bridge unwind.
+    a.caller_guards = shared >= 0 && !a.exceptions && m.imported_funcs > 0 &&
+        !(m.has_start && m.start_func < m.imported_funcs);
+    if a.caller_guards {
+        for ins in m.insns {
+            if ins.opcode == 0x12 && ins.a < m.imported_funcs { a.caller_guards = false; break; }
+        }
+    }
     if session.enabled { session_begin(session,a,m,dispatch); }
     x64_bind(a,first);
     // Text order may differ from the module's definition order. Calls,
@@ -392,7 +404,10 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
-    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var cfg = wtype::config_all_phase3();
+    cfg.features = store_validation_features(profile);
+    let ready = wrt::engine_init(eng,cfg);
+    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return false; }
     let _, err = wrt::engine_compile_single(eng,raw,true,profile.fuel);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
     // ABI 5 has no exactness bit on function imports. Never weaken the

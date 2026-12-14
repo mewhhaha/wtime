@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import binary;
 import runtime.digest;
+import types.features;
 
 enum PrecompiledKind { None, CoreModule, Component }
 
@@ -29,6 +30,30 @@ fn detect_precompiled_kind(data: const u8[:]) -> PrecompiledKind {
     return PrecompiledKind.None;
 }
 
+// Only expose proposals configurable through the native host. In particular
+// shared memory and thread instructions have distinct configuration bits.
+struct StoreFeatures {
+    gc_support: bool = true,
+    reference_types: bool = true,
+    function_references: bool = true,
+    gc: bool = true,
+    exceptions: bool = true,
+    threads: bool = true,
+    shared_memory: bool = true,
+    multi_memory: bool = true,
+    tail_call: bool = true,
+    branch_hinting: bool = true,
+    simd128: bool = true,
+    relaxed_simd: bool = true,
+    memory64: bool = true,
+    custom_page_sizes: bool = true,
+    custom_descriptors: bool = true,
+    stack_switching: bool = true,
+}
+
+// The two legacy spellings are accepted only as aliases for Speed.
+enum OptLevel { None, Speed, SpeedAndSize, ShortRun, FastCompile }
+
 // The Linux x64 CLI uses the default runtime features and collector. The
 // native Store version is independent of the public cdylib ABI.
 struct StoreProfile {
@@ -36,6 +61,65 @@ struct StoreProfile {
     epoch: bool = false,
     spectre: bool = false,
     isa: u32 = 0,
+    features: StoreFeatures = StoreFeatures {},
+    level: OptLevel = OptLevel.Speed,
+}
+
+fn normalize_level(level: OptLevel) -> OptLevel {
+    if level == OptLevel.ShortRun || level == OptLevel.FastCompile { return OptLevel.Speed; }
+    return level;
+}
+
+fn get_opt_level(profile: StoreProfile) -> OptLevel { return normalize_level(profile.level); }
+
+fn store_level_byte(profile: StoreProfile) -> u8 {
+    let level = get_opt_level(profile);
+    if level == OptLevel.None { return 0; }
+    if level == OptLevel.SpeedAndSize { return 2; }
+    return 1;
+}
+
+fn opt_level(profile: StoreProfile&, level: OptLevel) {
+    profile.level = normalize_level(level);
+}
+
+fn cranelift_opt_level(profile: StoreProfile&, level: OptLevel) { opt_level(profile,level); }
+
+// Normalize dependencies once for both the validator and the loader.
+fn effective_features(requested: StoreFeatures) -> StoreFeatures {
+    var f = requested;
+    f.function_references = f.function_references && f.reference_types;
+    f.gc = f.gc && f.gc_support && f.function_references;
+    f.custom_descriptors = f.custom_descriptors && f.gc;
+    f.stack_switching = f.stack_switching && f.function_references && f.exceptions;
+    f.relaxed_simd = f.relaxed_simd && f.simd128;
+    f.shared_memory = f.shared_memory && f.threads;
+    return f;
+}
+
+fn store_validation_features(profile: StoreProfile) -> wtype::FeatureSet {
+    let f = effective_features(profile.features);
+    wtype::FeatureSet {
+        reference_types: f.reference_types, function_references: f.function_references,
+        gc: f.gc, exception_handling: f.exceptions, threads: f.threads && f.shared_memory,
+        multi_memory: f.multi_memory, tail_call: f.tail_call, branch_hinting: f.branch_hinting,
+        simd128: f.simd128, relaxed_simd: f.relaxed_simd, memory64: f.memory64,
+        custom_page_sizes: f.custom_page_sizes, custom_descriptors: f.custom_descriptors,
+        stack_switching: f.stack_switching, ..
+    }
+}
+
+// The ABI 5 version hashes the first thirteen fields. Bundles also
+// include the memory views bit and the three later proposal flags.
+fn store_feature_flags(bytes: u8[>..]&, f: StoreFeatures, bundle: bool) {
+    bytes.append([f.gc_support as u8,f.reference_types as u8,f.function_references as u8,
+        f.gc as u8,f.exceptions as u8,f.threads as u8,f.shared_memory as u8]);
+    if bundle { bytes.push(0); } // memory views
+    bytes.append([f.multi_memory as u8,f.tail_call as u8,f.branch_hinting as u8,
+        f.simd128 as u8,f.relaxed_simd as u8,f.memory64 as u8]);
+    if bundle {
+        bytes.append([f.custom_page_sizes as u8,f.custom_descriptors as u8,f.stack_switching as u8,0]); // debug info
+    }
 }
 
 // Import and export indices are Wasm function indices, including imports.
@@ -59,9 +143,17 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
     binary::write_u32le(bytes,5);
     binary::write_u64le(bytes,1); // Some(Copying)
     bytes.push(3);
-    for i in 13 { bytes.push(1); } // GC support, then reference types through memory64
+    let f = effective_features(profile.features);
+    let first = bytes.len;
+    store_feature_flags(bytes,f,false);
+    var restricted = !f.custom_page_sizes || !f.custom_descriptors || !f.stack_switching;
+    for bit in bytes[first..] { if bit == 0 { restricted = true; } }
+    if restricted { version_tag(bytes,"validated-feature-policy-v1"); }
     bytes.push(if profile.fuel { 1 } else { 0 });
     if profile.fuel { version_tag(bytes,"store-fuel-v2"); }
+    if !f.custom_page_sizes { version_tag(bytes,"no-custom-page-sizes-v1"); }
+    if !f.custom_descriptors { version_tag(bytes,"no-custom-descriptors-v1"); }
+    if !f.stack_switching { version_tag(bytes,"no-stack-switching-v1"); }
     if profile.spectre { version_tag(bytes,"spectre-mitigations-v1"); }
     if inlines.len != 0 {
         version_tag(bytes,"cross-module-inlines-v1");
@@ -103,8 +195,8 @@ fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&
     binary::write_u64le(b,store_compatibility(profile));
     b.append("x64-isa-v2");
     binary::write_u32le(b,profile.isa);
-    b.append([1,0,0,3,1]); // Speed, backtracking, no inlining, copying collector, GC
-    for i in 17 { b.push(if i == 6 || i == 16 { 0 } else { 1 }); } // no memory views or debug info
+    b.append([store_level_byte(profile),0,0,3]); // level, backtracking, no inlining, copying collector
+    store_feature_flags(b,effective_features(profile.features),true);
     b.push(if profile.spectre { 1 } else { 0 });
     b.push(if profile.fuel { 1 } else { 0 });
     b.push(if profile.epoch { 1 } else { 0 });

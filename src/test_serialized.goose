@@ -13,7 +13,7 @@ fn main() {
     var data: u8[>..] = [];
     if !read_file(argv[1],config) || config.len != 36 || !read_file(argv[3],data) { exit(2); }
     let profile = waot::StoreProfile { fuel: argv[2] == "fuel", epoch: argv[2] == "epoch",
-        spectre: argv[2] == "spectre", isa: binary::u32le(config,32) };
+        spectre: argv[2] == "spectre", isa: binary::u32le(config,32), .. };
     var version: u8[>..] = [];
     waot::store_version(profile,version);
     var out: u8[>..] = [];

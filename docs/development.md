@@ -193,7 +193,7 @@ Both compilers now build all 474 modules plus all eight from the seven relaxed S
 
 ### Native GC stack maps on Linux x64
 
-The [Store comparison](../scripts/check_store_original.py) builds three original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
+The [Store comparison](../scripts/check_store_original.py) builds eight original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
 
 ```sh
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
@@ -204,10 +204,23 @@ CI requires all selected tests to pass with both producers. The original host lo
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
+| `prepared_snapshot.rs` | 1/1 | 1/1 | 0 |
+| `fast_compile.rs` | 9/9 | 9/9 | 0 |
+| `join_allocation.rs` | 1/1 | 1/1 | 0 |
+| `short_trap_guards.rs` | 1/1 | 1/1 | 0 |
+| `wave2_runtime.rs` | 22/22 | 22/22 | 4 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
 | `store_suite.rs` | 39/39 | 39/39 | 13 |
 
-Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
+The [native profile](../src/aot/serialized.goose) accepts `ShortRun` and `FastCompile` as aliases for `Speed` through both configuration setters. The tests compare the resulting images byte for byte with the default. `None` skips the integer leaf and fixed-constructor optimizations. `SpeedAndSize` allows sharing fixed constructors at two eligible sites instead of eight. These settings affect cache reuse. The loader can still use a different optimization setting.
+
+Two [supplemental tests](../tests/fixtures/precompiled/store_features.rs.in) execute code at each optimization level and compare 16 restricted configurations with the original Rust loader. The matching Engine accepts each image, while the default Engine rejects it. For 15 settings both compilers also reject a guest that requires the disabled feature. Branch hints are optional metadata. This comparison checks the profile key for that setting.
+
+The [shared context bridge](../src/aot/store_calls.goose) can return trap status to a direct call site. A short conditional branch can use the preceding long branch to the same trap exit in that function. The original short-guard test checks this machine code, 36 host failures, 36 divide-by-zero traps and a final successful call. The join test collects twice per callback and checks swapped live references after normal and exceptional cross-instance returns.
+
+The runtime cases cover fuel, async calls, moving roots, incremental collection, stack limits, one-byte pages, pooling and the original host’s profiler and conditional memory protection tests. The resident compiler test checks actual Goose reuse counts and compares a fresh image with one built after a function edit. The remaining cases cover debug information and three host-only tests for large objects, old-generation reuse and protection-key exhaustion. Rust supplies the host services for these comparisons. The [prepared restore check](#restoring-a-prepared-native-instance) also runs on the Goose host.
+
+Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses the original `SpeedAndSize` setting for this test.
 
 Two more tests supply profile data and cross-module inline settings. Before the change the Rust Engine configured with the provider rejected the Goose image and the default Engine accepted it. The [embedding compiler](../src/aot/store_compile.goose) now binds each target index, provider function index, module length and SHA-256 digest into the version in configuration order. The original tests now pass, including rejection by an Engine with a different provider.
 

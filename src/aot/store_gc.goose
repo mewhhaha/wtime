@@ -422,7 +422,7 @@ fn store_cold_functions(m: const wdec::Module&, cold: u8[>..]&) {
     }
 }
 
-fn many_fixed_sites(m: const wdec::Module&, bi: i64) -> bool {
+fn many_fixed_sites(m: const wdec::Module&, bi: i64, threshold: i64) -> bool {
     let b = m.bodies[bi];
     var sites: i64 = 0;
     var depth: i64 = 0;
@@ -434,7 +434,7 @@ fn many_fixed_sites(m: const wdec::Module&, bi: i64) -> bool {
         } else if op == 3 { depth = 1; }
         else if op == 0xfb00 || op == 0xfb01 {
             sites += 1;
-            if sites >= 8 { return true; }
+            if sites >= threshold { return true; }
         }
     }
     return false;

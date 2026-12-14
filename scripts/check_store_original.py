@@ -42,7 +42,52 @@ fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<
 }
 """
 
+FEATURE_ADAPTER = r"""
+// Test adapter only. Use the original host to load each configuration.
+fn feature_image(wasm: impl AsRef<[u8]>, disabled: &str) -> Result<Vec<u8>, String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("features.wasm");
+    let dst = dir.join("features.cwasm");
+    std::fs::write(&src, wasm).unwrap();
+    if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+    let result = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
+        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst)
+        .arg("--disable").arg(disabled).output().unwrap();
+    if !result.status.success() {
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!dst.exists() && !result.stderr.is_empty());
+        return Err(String::from_utf8(result.stderr).unwrap());
+    }
+    Ok(std::fs::read(dst).unwrap())
+}
+
+fn checked_image(engine: &Engine, wasm: impl AsRef<[u8]>, disabled: &str) -> Result<Module, String> {
+    let image = feature_image(wasm, disabled)?;
+    unsafe { Module::deserialize(engine, &image) }.map_err(|e| e.to_string())
+}
+"""
+
+LEVEL_ADAPTER = r"""
+fn level_image(wasm: &[u8], setter: usize, level: wtime_aot_host::OptLevel) -> Result<Vec<u8>, String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("level.wasm");
+    let dst = dir.join("level.cwasm");
+    std::fs::write(&src, wasm).unwrap();
+    if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+    let option = ["--opt-level", "--cranelift-opt-level"][setter];
+    let result = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
+        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst)
+        .arg(option).arg(format!("{level:?}")).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    if !matches!(level, wtime_aot_host::OptLevel::None | wtime_aot_host::OptLevel::SpeedAndSize) {
+        assert_eq!(result.stdout, b"Speed\n");
+    }
+    Ok(std::fs::read(dst).unwrap())
+}
+"""
+
 LAYOUT_ADAPTER = r"""
+#[allow(dead_code)]
 fn configured_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline])
     -> Result<Vec<u8>, String> {
     session_bytes(wasm, order, profile, specs, std::path::Path::new(""), StoreContextRestore::Inline, 0)
@@ -57,6 +102,14 @@ fn session_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModul
 fn compile_generation(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline],
                       cache: &std::path::Path, policy: StoreContextRestore, expected: usize,
                       previous: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let (bytes, reused) = compile_with_stats(wasm, order, profile, specs, cache, policy, previous)?;
+    assert_eq!(reused, expected, "reused bodies");
+    Ok(bytes)
+}
+
+fn compile_with_stats(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline],
+                      cache: &std::path::Path, policy: StoreContextRestore,
+                      previous: Option<&[u8]>) -> Result<(Vec<u8>, usize), String> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("ordered.wasm");
     let dst = dir.join("ordered.cwasm");
@@ -90,16 +143,18 @@ fn compile_generation(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[Cross
         assert!(!dst.exists());
         return Err(String::from_utf8(out.stderr).unwrap());
     }
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected.to_string(), "reused bodies");
-    Ok(std::fs::read(dst).unwrap())
+    let reused = String::from_utf8(out.stdout).unwrap().parse::<usize>().unwrap();
+    Ok((std::fs::read(dst).unwrap(), reused))
 }
 
+#[allow(dead_code)]
 fn cached_module(engine: &Engine, wasm: &[u8], cache: &std::path::Path, policy: StoreContextRestore,
                  expected: usize) -> Result<Module, String> {
     let bytes = session_bytes(wasm, &[], &[], &[], cache, policy, expected)?;
     Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
 }
 
+#[allow(dead_code)]
 fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32], policy: StoreContextRestore) -> Result<Module, String> {
     let bytes = session_bytes(wasm, order, &[], &[], std::path::Path::new(""), policy, 0).inspect_err(|msg| {
         assert!(msg.starts_with("layout ordinal ") || msg.starts_with("duplicate layout ordinal "), "{msg}");
@@ -310,6 +365,78 @@ def store_options(source):
     return source
 
 
+RUNTIME_CASES = (
+    "native_backedge_fuel_traps_preserves_remainder_refuels_and_resumes",
+    "profiler_jitdump_emits_valid_hardened_jitd_and_rejects_symlink_and_fifo",
+    "custom_page_sizes_pagesize_1_grow_oob_feature_gate_and_snapshot",
+    "resident_incremental_cache_reuses_unchanged_functions_in_ram",
+    "guest_fiber_async_host_import_yields_and_relocates_gc_roots_across_suspend",
+    "fuel_async_yield_interval_cooperatively_slices_native_wasm_loop_with_gc_roots",
+    "pooling_total_stacks_enforces_capacity_and_reuses_warm_stacks",
+    "fiber_stack_guard_overflow_recovers_as_single_frame_trap_stack_overflow",
+    "typed_func_call_steady_state_fast_path_is_exact_and_fast",
+    "mpk_hardware_isolation_and_auto_fallback",
+    "small_fiber_clamps_stack_floor_for_large_wasm_frames_without_skipping_guard_page",
+    "call_async_is_not_send_and_forbids_suspension_inside_sync_host_callbacks",
+    "host_func_call_async_reentering_wasm_detaches_and_restores_tls_active_frame",
+    "call_async_gc_before_first_poll_relocates_young_reference_arguments",
+    "mpk_preserves_host_pkru_across_async_poll_pending_resume_and_drop",
+    "native_fuel_budget_and_async_yield_slice_are_shared_store_wide_across_instances",
+    "incremental_gc_tri_color_satb_survives_wasm_and_host_mutations_minor_gc_weakmap_and_snapshot",
+    "incremental_gc_auto_triggers_on_minor_gc_and_handles_straddling_large_arrays",
+    "interrupt_arm_and_cancel_during_incremental_gc_preserves_old_to_old_mutation",
+    "incremental_gc_guest_old_deletion_preserves_satb_snapshot_until_next_cycle",
+    "dynamic_func_call_async_supports_many_args_multivalue_gc_and_errors",
+    "incremental_old_gen_sweep_survives_mid_sweep_minor_gc_weakmaps_descriptors_and_drains",
+)
+
+RUNTIME_ADAPTER = r"""
+use wtime_aot_host::{CrossModuleInline, StoreContextRestore};
+
+fn metered(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Module> {
+    compile_profile(engine, wasm, true, false)
+}
+
+fn resident_module(engine: &Engine, wasm: &[u8], prior: Option<&[u8]>) -> Result<(Module, usize), String> {
+    let (image, hits) = compile_with_stats(wasm, &[], &[], &[], std::path::Path::new(""),
+                                           StoreContextRestore::Inline, prior)?;
+    Ok((unsafe { Module::deserialize(engine, &image) }.unwrap(), hits))
+}
+"""
+
+
+def runtime_profiles(source):
+    # The Rust loader expects the same fuel policy as the compiler.
+    for case in RUNTIME_CASES:
+        start = source.index(f"fn {case}()")
+        end = source.index("\n}", start)
+        body = source[start:end]
+        assert "Module::new(" in body
+        if "consume_fuel(true)" in body:
+            source = source[:start] + body.replace("Module::new(", "metered(") + source[end:]
+    disabled = "Module::new(&disabled_engine, &bytes)"
+    assert source.count(disabled) == 1
+    source = source.replace(disabled, 'checked_image(&disabled_engine, &bytes, "custom_page_sizes")')
+    # The original queries reuse on the Rust Engine. Use the actual hit
+    # count returned by the Goose session that produced each image.
+    start = source.index("fn resident_incremental_cache_reuses_unchanged_functions_in_ram()")
+    end = source.index("\n}", start)
+    body = source[start:end]
+    for old, new in (
+        ("let m1 = Module::new(&engine, make_wat(7))",
+         "let before = make_wat(7); let (m1, hits) = resident_module(&engine, &before, None)"),
+        ("let m2 = Module::new(&engine, &wasm_v2)",
+         "let (m2, hits) = resident_module(&engine, &wasm_v2, Some(&before))"),
+        ("let cold_v2 = Module::new(&cold_engine, &wasm_v2)",
+         "let (cold_v2, hits) = resident_module(&cold_engine, &wasm_v2, None)"),
+    ):
+        assert body.count(old) == 1
+        body = body.replace(old, new)
+    body = body.replace("cold_engine.last_incremental_reused_funcs()", "hits")
+    body = body.replace("engine.last_incremental_reused_funcs()", "hits")
+    return source[:start] + body + source[end:]
+
+
 def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
@@ -347,21 +474,54 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
         assert body.count(ordered) == body.count(stock) == 1
         source = (source[:start] + body.replace(ordered, "compile_layout(&engine, &wasm, order, policy)")
                   .replace(stock, "compile_layout(&engine, &wasm, &[], policy)") + source[end:])
-        # Goose has one automatic compilation policy. Supply the original
-        # file bytes directly to both compiler-disabled load paths.
+        # Preserve the explicit SpeedAndSize setting. Both compiler-disabled
+        # load paths should work with a different optimization setting.
         precompile = 'compile_engine.precompile_module(&wasm).expect("precompile")'
         assert source.count(precompile) == 1
-        source = source.replace(precompile, 'compile_bytes(&wasm, false, false)').replace(
+        source = source.replace(precompile, 'level_image(&wasm, 1, wtime_aot_host::OptLevel::SpeedAndSize).unwrap()').replace(
             "let compile_engine = Engine::new(&compile_cfg)", "let _compile_engine = Engine::new(&compile_cfg)")
         for args in ("&engine, &wasm", "engine, &p"):
             ctor = f"Module::new_with_store_context_restore({args}, policy)"
             assert source.count(ctor) == 1
             source = source.replace(ctor, f"compile_layout({args}, &[], policy)")
-    adapted.write_text(source.replace("Module::new(", "compile_image(") + ADAPTER + extra)
+    bridge = LEVEL_ADAPTER if suite in ("store_suite", "fast_compile") else ""
+    if suite == "fast_compile":
+        assert source.count("#[test]") == 9
+        for args, disabled in (("&engine, bad", "none"), ("&engine, &bytes", "none"),
+                               ("&Engine::new(&config).unwrap(), bytes", "memory64")):
+            ctor = f"Module::new({args})"
+            assert source.count(ctor) == 1
+            source = source.replace(ctor, f'checked_image({args}, "{disabled}")')
+        start = source.index("fn speed_with_fuel_memory64_preserves_loop_values_and_traps()")
+        source = source[:start] + source[start:].replace("Module::new(&engine, wasm)",
+                                                        "compile_profile(&engine, wasm, true, false)")
+        # Keep both Rust setters and their getter checks. Pass each
+        # original spelling to the corresponding Goose setter as well.
+        setters = "for set in [Config::opt_level, Config::cranelift_opt_level] {"
+        assert source.count(setters) == 1
+        source = source.replace(setters, "for (i, set) in [Config::opt_level, Config::cranelift_opt_level].into_iter().enumerate() {")
+        source = source.replace("default.precompile_module(&wasm)", 'feature_image(&wasm, "none")')
+        source = source.replace("engine.precompile_module(&wasm)", "level_image(&wasm, i, level)")
+        bridge += FEATURE_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_features.rs.in").read_text()
+    if suite == "wave2_runtime":
+        source = runtime_profiles(source)
+        bridge = FEATURE_ADAPTER + LAYOUT_ADAPTER + RUNTIME_ADAPTER
+    if suite in ("join_allocation", "short_trap_guards"):
+        ctor = "Module::new_with_store_context_restore("
+        assert source.count(ctor) == 1
+        source = source.replace(ctor, "compile_shared(")
+        bridge = LAYOUT_ADAPTER + """
+use wtime_aot_host::CrossModuleInline;
+fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextRestore) -> Result<Module, String> {
+    compile_layout(engine, wasm.as_ref(), &[], policy)
+}
+"""
+    constructors = ADAPTER if "Module::new(" in source or "compile_profile(" in source else ""
+    adapted.write_text(source.replace("Module::new(", "compile_image(") + constructors + extra + bridge)
     binary = tmp / suite
     cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
            f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
-    for name in ("wtime_aot_host", "wat", "wtime_aot", "sha2"):
+    for name in ("wtime_aot_host", "wat", "wtime_aot", "sha2", "libc"):
         cmd += ["--extern", f"{name}={libs[name]}"]
     subprocess.run(cmd, check=True, cwd=host)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
@@ -421,6 +581,8 @@ if __name__ == "__main__":
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
-        compare(host, runner, Path(work).resolve(), "stack_switching", (), embedding=compiler)
+        for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching"):
+            compare(host, runner, Path(work).resolve(), suite, (), embedding=compiler)
+        compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES, embedding=compiler)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)

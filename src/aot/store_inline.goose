@@ -67,7 +67,7 @@ fn prepare_inline(a: X64Asm&, m: const wdec::Module&, spec: CrossModuleInline, p
         format(error,"x64: duplicate cross-module inline for import_idx ",spec.import_idx);
         return false;
     }
-    let features = wtype::features_all_phase3_core();
+    let features = store_validation_features(profile);
     let limits = wtype::limits_default();
     var leaf = wdec::Module {};
     var err = wdec::decode_module(spec.wasm,features,limits,leaf);

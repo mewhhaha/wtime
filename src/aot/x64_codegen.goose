@@ -274,7 +274,7 @@ fn x64_compile_func(
         x64_mov_rm(a,true,RDX,R15,40);
         x64_cmp_rr(a,true,RAX,RDX);
         x64_jcc(a,CC_B,store_stack_trap);
-        if fuel_trap < 0 && !inline_body {
+        if a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
             if store_integer_leaf(a,m,body_idx,incoming) {
                 host_return(a,incoming/8,true);
@@ -322,9 +322,11 @@ fn x64_compile_func(
     });
 
     let cold = store && a.cold.len != 0 && a.cold[body_idx] != 0;
-    let outline = store && a.collect_nested >= 0 && (cold || many_fixed_sites(m,body_idx));
+    let outline = store && a.optimize_store && a.collect_nested >= 0 &&
+        (cold || many_fixed_sites(m,body_idx,if a.compact_store { 2 } else { 8 }));
     var helpers: i64[>..] = [];
     var skip_until: i64 = 0;
+    var last_guard: i64 = -1;
     var fuel_map = wdec::RootMap { -1,0,0,0 };
     for ip in body.insns_start..body.insns_start + body.insns_len {
         if ip < skip_until { continue; }
@@ -539,7 +541,9 @@ fn x64_compile_func(
             }
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
-            store_check_exception(a,handler);
+            if a.caller_guards && ins.a < m.imported_funcs {
+                store_import_guard(a,interrupt_exit,last_guard);
+            } else { store_check_exception(a,handler); }
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
         } else if store && (op == 0x11 || (op >= 0x13 && op <= 0x15)) {
             let tail = op == 0x13 || op == 0x15;

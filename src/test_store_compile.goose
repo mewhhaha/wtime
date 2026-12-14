@@ -12,10 +12,49 @@ import aot.store_incremental;
 fn main() {
     let argv = args();
     if argv.len < 3 || (argv.len > 6 && argv.len != 9 && argv.len != 10) { exit(2); }
-    let profile = waot::StoreProfile {};
+    var profile = waot::StoreProfile {};
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(2); }
+    if argv.len == 5 && (argv[3] == "--opt-level" || argv[3] == "--cranelift-opt-level") {
+        var level = waot::OptLevel.Speed;
+        if argv[4] == "ShortRun" { level = waot::OptLevel.ShortRun; }
+        else if argv[4] == "FastCompile" { level = waot::OptLevel.FastCompile; }
+        else if argv[4] == "None" { level = waot::OptLevel.None; }
+        else if argv[4] == "SpeedAndSize" { level = waot::OptLevel.SpeedAndSize; }
+        else if argv[4] != "Speed" { exit(2); }
+        if argv[3] == "--opt-level" { waot::opt_level(profile,level); }
+        else { waot::cranelift_opt_level(profile,level); }
+        if waot::get_opt_level(profile) == waot::OptLevel.Speed { print("Speed"); }
+        var image: u8[>..] = [];
+        if !waot::store_precompile(raw,profile,image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
+    }
+    if argv.len == 5 && argv[3] == "--disable" {
+        let name = argv[4];
+        if name == "gc_support" { profile.features.gc_support = false; }
+        else if name == "reference_types" { profile.features.reference_types = false; }
+        else if name == "function_references" { profile.features.function_references = false; }
+        else if name == "gc" { profile.features.gc = false; }
+        else if name == "exceptions" { profile.features.exceptions = false; }
+        else if name == "threads" { profile.features.threads = false; }
+        else if name == "shared_memory" { profile.features.shared_memory = false; }
+        else if name == "multi_memory" { profile.features.multi_memory = false; }
+        else if name == "tail_call" { profile.features.tail_call = false; }
+        else if name == "branch_hinting" { profile.features.branch_hinting = false; }
+        else if name == "simd128" { profile.features.simd128 = false; }
+        else if name == "relaxed_simd" { profile.features.relaxed_simd = false; }
+        else if name == "memory64" { profile.features.memory64 = false; }
+        else if name == "custom_page_sizes" { profile.features.custom_page_sizes = false; }
+        else if name == "custom_descriptors" { profile.features.custom_descriptors = false; }
+        else if name == "stack_switching" { profile.features.stack_switching = false; }
+        else if name != "none" { exit(2); }
+        var image: u8[>..] = [];
+        if !waot::store_precompile(raw,profile,image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
+    }
     var order: u32[>..] = [];
     if argv.len >= 4 {
         var data: u8[>..] = [];

@@ -409,6 +409,21 @@ fn store_restore_context(a: X64Asm&, base: u8, off: i32) {
     x64_mov_rm(a,true,R12,R15,144);
 }
 
+// Within one body a nearby long JNE can serve several guards. A taken
+// short JNE leaves ZF clear for the long JNE. Both instructions branch
+// to the same trap exit, and copying the body preserves the rel8 offset.
+fn store_import_guard(a: X64Asm&, exit: i64, last: i64&) {
+    x64_test_rr(a,false,R11,R11);
+    let delta = last-(a.code.len+2);
+    if last >= 0 && delta >= -128 {
+        a.code.push(0x75);
+        a.code.push(delta as! u8);
+    } else {
+        last = a.code.len;
+        x64_jcc(a,CC_NE,exit);
+    }
+}
+
 fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64, shared: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
@@ -477,7 +492,8 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_mov_rm(a,true,R10,RSP,chain);
     x64_mov_mr(a,true,R12,72,R10);
     store_spills(a,R12,ab,rb,chain+32,true);
-    x64_test_rr(a,false,R11,R11);
+    let caller_checks = a.caller_guards && index >= 0;
+    if !caller_checks { x64_test_rr(a,false,R11,R11); }
     if a.exceptions {
         let normal = x64_new_label(a);
         x64_jcc(a,CC_E,normal);
@@ -486,15 +502,18 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
         store_mem_regs(a);
         store_unwind_exception(a);
         x64_bind(a,normal);
-    } else { x64_jcc(a,CC_NE,trap); }
+    } else if !caller_checks { x64_jcc(a,CC_NE,trap); }
     // Results replace the arguments and may overwrite both saved words.
-    x64_mov_rm(a,true,R11,RBP,8);
+    // Preserve R11d until the caller checks it. R13 is reloaded from
+    // the memory descriptor immediately after pushing the return PC.
+    let pc = if caller_checks { R13 } else { R11 };
+    x64_mov_rm(a,true,pc,RBP,8);
     x64_mov_rm(a,true,R12,RBP,0);
     store_unpack(a,rets,RBP,dest,true,RSP,ab);
     x64_mov_rr(a,true,RSP,RBP);
     x64_add_ri(a,true,RSP,dest);
     x64_mov_rr(a,true,RBP,R12);
-    x64_push(a,R11);
+    x64_push(a,pc);
     store_mem_regs(a);
     if a.exceptions { x64_xor_rr(a,false,R11,R11); }
     x64_ret(a);

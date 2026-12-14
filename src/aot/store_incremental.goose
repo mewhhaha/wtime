@@ -39,6 +39,7 @@ fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch:
     // exception and continuation support even with identical declarations.
     binary::write_u32le(s.next,s.external as u32);
     binary::write_i32le(s.next,a.tail_args);
+    s.next.push(a.caller_guards as u8);
     binary::write_i32le(s.next,a.collect as i32);
     binary::write_i32le(s.next,a.cont_op as i32);
     wrt::sha256(a.rodata,s.next);
@@ -165,6 +166,7 @@ fn session_key(raw: const u8[:], build_id: const u8[:], profile: StoreProfile, s
     buf.append("WTIME-GOOSE-INC-V1");
     version_tag(buf,build_id);
     store_version(profile,buf,false,inlines);
+    buf.push(store_level_byte(profile));
     buf.push(if profile.epoch { 1 } else { 0 });
     buf.push(if shared { 1 } else { 0 });
     binary::write_u32le(buf,order.len as u32);
