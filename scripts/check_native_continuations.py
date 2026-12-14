@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=73, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 25 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=75, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 27 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -272,10 +272,12 @@ def c_calls(library, cases):
 def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
     fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested", "tables")}
+    fixtures["graph"] = ROOT / "tests/fixtures/c-api/snapshot-graph.wat"
     fixtures["functions"] = ROOT / "tests/fixtures/c-api/core.wat"
     for keys, name in (
         (("chained",), "cont_bind_chained_with_gc_structs_and_v128"),
         (("callback",), "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw"),
+        (("managed",), "snapshot_preserves_unstarted_continuations_with_bound_refs_and_cross_engine_wire"),
         (("typed",), "snapshot_wire_rejects_forged_future_generation_or_mismatched_contref"),
         (("restore",), "restore_snapshot_rejects_store_with_live_continuations_without_corrupting_state"),
         (("pool",), "pooling_total_stacks_enforced_and_reclaimed_on_abandoned_drop_and_snapshot_guard"),
@@ -285,6 +287,20 @@ def callback_fixtures(root, tmp, conf):
     ):
         test = source.split(f"fn {name}() {{", 1)[1].split("#[test]", 1)[0]
         for key, wat in zip(keys, re.findall(r'r#"(.*?)"#', test, re.S), strict=True):
+            if key == "managed":
+                # C has no host ExternRef codec. Carry the original 50 as an
+                # externalized i31 and consume it inside the guest instead.
+                wat = wat.replace('(import "env" "read_ext" (func $read_ext (param externref) (result i32)))', '')
+                wat = wat.replace('(func (export "setup") (param $ext externref)', """
+                  (func $read_ext (param externref) (result i32)
+                    (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get 0)))))
+                  (func (export "setup")
+                    (call $setup (extern.convert_any (ref.i31 (i32.const 50)))))
+                  (func (export "churn") (param i32)
+                    (loop $again
+                      (drop (struct.new $box (local.get 0)))
+                      (br_if $again (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+                  (func $setup (param $ext externref)""")
             fixtures[key] = tmp / f"{key}.wat"
             fixtures[key].write_text(wat)
     binaries = {}
@@ -480,6 +496,52 @@ def c_snapshots(libraries, image, case):
             assert snap, message(lib, err)
             cleanup.callback(lib.wtime_snapshot_delete, snap)
             return message(lib, lib.wtime_store_restore_snapshot(store, snap))
+
+        if case == "graph":
+            empty = [capture(*client[:2]) for client in clients]
+            for client in clients:
+                call(*client, b"build", arg=30)
+            wires = [capture(*client[:2]) for client in clients]
+            for client, before, wire in zip(clients, reversed(empty), reversed(wires)):
+                size = struct.unpack_from("<I", wire, 25)[0]
+                assert size == 2104, size
+                call(*client, b"build", arg=100)
+                # Recompute the digest so both readers check the card index.
+                payload = bytearray(wire[:-32])
+                payload[33 + size] ^= 8
+                reason = restore(client, bytes(payload) + sha256(payload).digest())
+                assert "card index" in reason, reason
+                call(*client, b"bump", 108, 1)
+                problem = restore(client, wire)
+                assert problem is None, problem
+                call(*client, b"bump", 42, 5)
+                assert restore(client, before) is None
+                assert content(capture(*client[:2])) == content(before)
+                assert restore(client, wire) is None
+                call(*client, b"bump", 38, 1)
+            print("Both hosts restored a cyclic graph with 520 aliases and rejected a mismatched card index")
+            return
+
+        if case == "managed":
+            for client in clients:
+                call(*client, b"setup")
+            wires = [capture(*client[:2]) for client in clients]
+            for client, wire in zip(clients, reversed(wires)):
+                assert struct.unpack_from("<I", wire, 25)[0] == 112
+                call(*client, b"bump_box", 101, 100)
+                problem = restore(client, wire)
+                assert problem is None, problem
+                call(*client, b"bump_box", 2, 1)
+                # Allocate more than the Goose native heap before resuming.
+                call(*client, b"churn", arg=600000)
+                call(*client, b"run_all", 1598, 10)
+                call(*client, b"resume_consumed", "continuation already consumed")
+                problem = restore(client, wire)
+                assert problem is None, problem
+                call(*client, b"bump_box", 3, 2)
+                call(*client, b"run_all", 1638, 20)
+            print("Both hosts restored bound heap objects, nested handles and four independent roots")
+            return
 
         if case == "functions":
             initial = [capture(*client[:2]) for client in clients]
@@ -693,7 +755,7 @@ if __name__ == "__main__":
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
-            for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed"):
+            for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph"):
                 c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case)
             if not other:
                 for key in ("callee", "caller"):

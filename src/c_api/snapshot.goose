@@ -10,6 +10,7 @@ import aot.store_elf;
 import c_api.fibers;
 import c_api.cont_snapshot;
 import c_api.table_snapshot;
+import c_api.heap_snapshot;
 import wasi.store_cont;
 import wasi.store_machine;
 import c_api.errors;
@@ -94,8 +95,6 @@ fn snapshot_resources(slot: u64, restore: bool) -> u64 {
     }
     if load(slot+EXTRA_MEMORIES) != 0 || load(slot+BINDINGS) != 0 || load(frame+464) != 0 ||
         load(frame+(wwasi::CTX as u64)+184) != 0 { return error(UNSUPPORTED); }
-    if image == 0 && load(frame+(wwasi::CTX as u64)+200) == 0 { return if load(frame) != 0 { error(UNSUPPORTED) } else { 0 }; }
-    if load(frame) != 0 && load(frame)+(wwasi::GC_HEAP_BYTES as u64) != load(frame+8) { return error(UNSUPPORTED); }
     return 0;
 }
 
@@ -107,7 +106,13 @@ fn snapshot_module(slot: u64, m: wdec::Module&, meta: waot::StoreMeta&, code: wa
     return descriptor(mod,raw,m,meta,code) && m.imports.len == 0;
 }
 
-fn capture_references(slot: u64, owner: u32, type_base: u32, tables: u8[>..]&, tail: u8[>..]&) -> u64 {
+fn has_references(slot: u64) -> bool {
+    let frame = load(slot+FRAME);
+    return load(slot+FIBERS) != 0 || load(frame) != 0 || load(frame+(wwasi::CTX as u64)+200) != 0;
+}
+
+fn capture_references(slot: u64, owner: u32, type_base: u32, heap: HeapImage&, incoming: u8[:],
+    offsets: u8[>..]&, tables: u8[>..]&, tail: u8[>..]&) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -115,10 +120,20 @@ fn capture_references(slot: u64, owner: u32, type_base: u32, tables: u8[>..]&, t
     let ctx = load(slot+FRAME)+(wwasi::CTX as u64);
     var problem: u64 = 0;
     var roots: u64[>..] = [];
-    let table_error = capture_tables(m,meta,ctx,owner,roots,tables);
-    if table_error.len != 0 { return error(table_error); }
     fn capture(fs: wwasi::FiberStore&) -> i64 {
-        let msg = capture_continuations(fs,m,meta,ctx,owner,type_base,roots,tail);
+        if meta.gc {
+            let frame = load(slot+FRAME);
+            if load(frame)+(wwasi::GC_HEAP_BYTES as u64) != load(frame+8) {
+                let failed = stage_heap(heap,fs,m,meta,code,frame,"",true);
+                if failed.len != 0 { problem = error(failed); return 0; }
+                roots.append(heap.handles);
+            }
+            let failed = relocate_globals(heap,m,meta,incoming,offsets);
+            if failed.len != 0 { problem = error(failed); return 0; }
+        }
+        let table_error = capture_tables(m,meta,ctx,owner,heap,roots,tables);
+        if table_error.len != 0 { problem = error(table_error); return 0; }
+        let msg = capture_continuations(fs,m,meta,ctx,owner,type_base,heap,roots,tail);
         if msg.len != 0 { problem = error(msg); }
         return 0;
     }
@@ -136,9 +151,9 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     binary::write_u32le(out,3);
     binary::write_u32le(out,5);
     out.push(1); // x86_64
-    // Empty GC heap, old cards, GC offsets and function patches.
-    out.resize(out.len+24,0);
-    binary::write_u32le(out,slots.len as u32);
+    var heap = HeapImage {};
+    var instances: u8[>..] = [];
+    binary::write_u32le(instances,slots.len as u32);
     var memories: u32 = 0;
     var next_type: u32 = 0;
     var cont: u8[>..] = [];
@@ -149,31 +164,44 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
         let unsupported = snapshot_resources(slot,false);
         if unsupported != 0 { return propagate(err,unsupported); }
         if load(slot+FIBERS) != 0 { schedulers += 1; }
-        if load(slot+FIBERS) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 {
-            let e = capture_references(slot,i as u32,next_type,tables,cont);
-            if e != 0 { return propagate(err,e); }
-        }
         let mod = load(slot+MODULE);
         let ctx = load(mod+DESCRIPTOR+8);
         let count = load(slot+CANON_COUNT) as u32;
-        if out.len > SNAP_LIMIT || ctx < HEADER || ctx+4*(count as u64)+64 > ((SNAP_LIMIT-out.len) as u64) {
+        if instances.len > SNAP_LIMIT || ctx < HEADER || ctx+4*(count as u64)+64 > ((SNAP_LIMIT-instances.len) as u64) {
             return fail(err,"unsupported snapshot context size");
         }
-        fingerprint(mod,out);
-        binary::write_u32le(out,count);
+        fingerprint(mod,instances);
+        binary::write_u32le(instances,count);
         // Keep modules’ local IDs disjoint. The same range identifies
         // residual signatures in the continuation arena.
         for i in count {
-            binary::write_u32le(out,next_type);
+            binary::write_u32le(instances,next_type);
             next_type += 1;
         }
-        binary::write_u32le(out,ctx as u32);
-        binary::write_u32le(out,(ctx-HEADER) as u32);
-        append_native(out,load(slot+FRAME)+(wwasi::CTX as u64)+HEADER,ctx-HEADER);
-        // No GC globals, function patches or elements.
-        out.resize(out.len+20,0);
+        binary::write_u32le(instances,ctx as u32);
+        binary::write_u32le(instances,(ctx-HEADER) as u32);
+        let start = instances.len;
+        append_native(instances,load(slot+FRAME)+(wwasi::CTX as u64)+HEADER,ctx-HEADER);
+        var offsets: u8[>..] = [];
+        if has_references(slot) {
+            let e = capture_references(slot,i as u32,next_type-count,heap,instances[start..],offsets,tables,cont);
+            if e != 0 { return propagate(err,e); }
+            if heap.live.len != 0 && slots.len != 1 { return fail(err,UNSUPPORTED); }
+        }
+        binary::write_u32le(instances,(offsets.len/4) as u32);
+        instances.append(offsets);
+        // No global function patches or passive elements.
+        instances.resize(instances.len+16,0);
         if load(slot+MEMORY) != 0 { memories += 1; }
     }
+    binary::write_u64le(out,if heap.live.len == 0 { 0 } else { WIRE_BASE });
+    binary::write_u32le(out,heap.live.len as u32);
+    out.append(heap.live);
+    binary::write_u32le(out,heap.cards.len as u32);
+    for card in heap.cards { binary::write_u16le(out,card); }
+    // Compressed fields need no wire patches. No heap function pointers.
+    out.resize(out.len+8,0);
+    out.append(instances);
     binary::write_u32le(out,memories);
     var page: u8[4096] = [0;4096];
     for slot in slots {
@@ -241,6 +269,7 @@ export fn wtime_snapshot_to_bytes(handle: u64, out: u64) -> u64 {
 }
 
 root struct SnapshotIndex {
+    heap_len: i64 = 0,
     instances: i64[>..] = [],
     memories: i64[>..] = [],
     tables: TableWire[>..] = [],
@@ -263,9 +292,19 @@ fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
     if data[16] != 1 { return error(str("StoreSnapshot target architecture mismatch: got ",data[16] as u32,", expected 1")); }
     if end < 45 { return error(EOF_TEXT); }
     if (data[17]&7) != 0 { return error(INVALID_LAYOUT); }
-    if !all_zero(data[25..41]) { return error(UNSUPPORTED); }
-    let count = binary::u32le(data,41);
-    var at: i64 = 45;
+    let base = binary::u64le(data,17);
+    let len = binary::u32le(data,25) as i64;
+    if len > wwasi::GC_HEAP_BYTES { return error(UNSUPPORTED); }
+    if (len&7) != 0 || (len != 0 && base == 0) || base > 0xffffffffffffffff-(len as u64) { return error(INVALID_LAYOUT); }
+    index.heap_len = len;
+    if end < 45+len { return error(EOF_TEXT); }
+    var at = 33+len+2*(binary::u32le(data,29+len) as i64);
+    if end-at < 12 { return error(EOF_TEXT); }
+    if len == 0 && at != 33 { return error(BAD_CARDS); }
+    if !all_zero(data[at..at+8]) { return error(UNSUPPORTED); }
+    let count = binary::u32le(data,at+8);
+    if len != 0 && count != 1 { return error(UNSUPPORTED); }
+    at += 12;
     let excess = "StoreSnapshot count exceeds remaining payload";
     if (count as i64)*32 > end-at { return error(excess); }
     for i in count {
@@ -278,8 +317,10 @@ fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
         if ctx != size+(HEADER as i64) { return error(INVALID_LAYOUT); }
         at += 8+size;
         if end-at < 20 { return error(EOF_TEXT); }
-        if !all_zero(data[at..at+20]) { return error(UNSUPPORTED); }
-        at += 20;
+        at += 4+4*(binary::u32le(data,at) as i64);
+        if end-at < 16 { return error(EOF_TEXT); }
+        if !all_zero(data[at..at+16]) { return error(UNSUPPORTED); }
+        at += 16;
     }
     if end-at < 4 { return error(EOF_TEXT); }
     let memories = binary::u32le(data,at);
@@ -328,7 +369,7 @@ export fn wtime_snapshot_from_bytes(ptr: u64, n: u64, err: u64) -> u64 {
 // Resolve every function against the destination instance. Only publish
 // the private scheduler image once all modules and memories are checked.
 fn prepare_references(slot: u64, owner: u32, data: const u8[:], index: const SnapshotIndex&,
-    incoming: const u8[:], tables: TableRestore&, bytes: u8[>..]&) -> u64 {
+    heap: HeapImage&, incoming: u8[:], global_pos: i64, tables: TableRestore&, bytes: u8[>..]&) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -337,14 +378,35 @@ fn prepare_references(slot: u64, owner: u32, data: const u8[:], index: const Sna
     var problem: u64 = 0;
     fn prepare(fs: wwasi::FiberStore&) -> i64 {
         if !wwasi::fiber_link(fs,m,meta,code,ctx) { return 1; }
+        if index.heap_len != 0 {
+            if !meta.gc { return 1; }
+            let types = index.instances[owner]+36;
+            let failed = stage_heap(heap,fs,m,meta,code,load(slot+FRAME),data[types..types+4*(meta.canon_count as i64)],false);
+            if failed.len != 0 { problem = error(failed); return 0; }
+            let cards = 29+index.heap_len;
+            if binary::u32le(data,cards) != heap.cards.len { problem = error(BAD_CARDS); return 0; }
+            for card,i in heap.cards {
+                if binary::u16le(data,cards+4+2*i) != card { problem = error(BAD_CARDS); return 0; }
+            }
+        }
+        var offsets: u8[>..] = [];
+        let relocated = relocate_globals(heap,m,meta,incoming,offsets);
+        if relocated.len != 0 { problem = error(relocated); return 0; }
+        if binary::u32le(data,global_pos) != offsets.len/4 || data[global_pos+4..global_pos+4+offsets.len] != offsets {
+            problem = error(INVALID_LAYOUT); return 0;
+        }
         if load(slot+FIBERS) != 0 {
-            let msg = restore_continuations(fs,m,meta,ctx,owner,data,index.instances[owner]+36,index.continuations,index.free);
+            let msg = restore_continuations(fs,m,meta,ctx,owner,data,index.instances[owner]+36,heap,index.continuations,index.free);
             if msg.len != 0 { problem = error(msg); return 0; }
             fiber_bytes(fs,bytes);
         }
+        for key,i in heap.handles {
+            let failed = check_cont_word(m,fs,heap.expected[i],key);
+            if failed.len != 0 { problem = error(failed); return 0; }
+        }
         let invalid = check_reference_globals(fs,m,meta,incoming);
         if invalid.len != 0 { problem = error(invalid); return 0; }
-        let msg = prepare_tables(fs,m,meta,ctx,owner,data,index.tables,tables);
+        let msg = prepare_tables(fs,m,meta,ctx,owner,data,heap,index.tables,tables);
         if msg.len != 0 { problem = error(msg); }
         return 0;
     }
@@ -366,6 +428,9 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     if slots.len != index.instances.len {
         return error(str("StoreSnapshot instance count mismatch: expected ",index.instances.len,", got ",slots.len));
     }
+    var heap = HeapImage {};
+    heap.src = binary::u64le(data,17);
+    heap.live.append(data[29..29+index.heap_len]);
     var tables = TableRestore {};
     var scheduler: u64 = 0;
     var staged: u8[>..] = [];
@@ -382,12 +447,12 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
         let unsupported = snapshot_resources(slot,true);
         if unsupported != 0 { return unsupported; }
         let image = load(slot+FIBERS);
-        if image != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 {
-            let n = binary::u32le(data,tail+4) as i64;
+        let n = binary::u32le(data,tail+4) as i64;
+        if has_references(slot) || index.heap_len != 0 || binary::u32le(data,tail+8+n) != 0 {
             let replace = image != 0 && (index.continuations.len != 0 || load(image+FIBER_STATE) != 0);
             if replace && scheduler != 0 { return error(UNSUPPORTED); }
             var bytes: u8[>..] = [];
-            let failure = prepare_references(slot,i as u32,data,index,data[tail+8..tail+8+n],tables,bytes);
+            let failure = prepare_references(slot,i as u32,data,index,heap,data[tail+8..tail+8+n],tail+8+n,tables,bytes);
             if failure != 0 { return failure; }
             if replace { scheduler = slot+FIBERS; staged.append(bytes); }
         }
@@ -425,6 +490,12 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     }
     publish_tables(tables);
     for slot,i in slots {
+        let frame = load(slot+FRAME);
+        if load(frame) != 0 {
+            let base = load(frame+8)-(wwasi::GC_HEAP_BYTES as u64);
+            if heap.live.len != 0 { copy_out(base,heap.live); }
+            save(frame,base+(heap.live.len as u64));
+        }
         let start = index.instances[i];
         let tail = start+44+4*(load(slot+CANON_COUNT) as i64);
         let n = binary::u32le(data,tail-4) as i64;
