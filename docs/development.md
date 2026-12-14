@@ -391,11 +391,17 @@ The [whole-module certificate planner](../src/runtime/compact_module.goose) prep
 
 Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The P045 observer runs all three Rust library tests and compares whole-module preparation across all 166 modules. Rust and Goose matched 149 prepared modules (463 whole bodies, 141 prefix bodies and 17 declined slots) and declined the same 17 modules, matching exact attempted work, retained bytes and slot flags on every module. The [Goose harness](../src/test_compact.goose) also replays all 18 whole-module corruption cases, six prefix corruption cases, foreign-module rejection, charge overflow, all four lowering/verifier fault modes, all-decline rollback and MVP feature rejection.
 
+#### Register tier IR, lowering, move schedules, execution and cache
+
+The register tier modules implement bounded admission and IR verification ([`register_ir.goose`](../src/runtime/register_ir.goose)), simultaneous edge-move scheduling with single-scratch cycle breaking ([`register_control.goose`](../src/runtime/register_control.goose)), typed stack-to-slot whole-function and exit-prefix lowering ([`register_lower.goose`](../src/runtime/register_lower.goose)), exact integer/float/memory32 step execution and P144 capacity tracking ([`register_exec.goose`](../src/runtime/register_exec.goose)), and bounded FIFO entry caching with cooldowns, negative caching, pinned lifetime accounting, abort settlement, poison fail-closed guards and saturating lifecycle snapshots ([`register_cache.goose`](../src/runtime/register_cache.goose)). Default dispatch is unchanged.
+
+Run `python3 -B scripts/check_register.py /path/to/rust-checkout`. The [adapter](../scripts/check_register.py) runs all 35 Rust `execution::register` library tests (`P057`, `P058`, `P060`–`P065`, `P130`–`P134`, `P138`, `P144`) alongside [the Goose register harness](../src/test_register.goose). Across all 161 corpus modules (627 bodies), Rust and Goose matched byte-for-byte on 161/161 prepared modules (472 prepared bodies and 155 declined bodies) with identical instruction counts, slots, program work/bytes, lowered work/bytes and edge counts. All 4,096 generated P130 move graphs matched identically (`18,858` steps, `2,401` scratch cycles, `2,039,355` work and `851,872` retained bytes), and the 66-body FIFO cache eviction benchmark matched exact byte and work ledgers (`2,808` overhead, `1,054` pinned bytes, `80,596` attempted work, `93,271` retained work and `83,314` final bytes). The Goose harness also checks every dynamic source-prefix snapshot against `wrt::execution_snapshot` for P058 and P131, corruption/budget transactionality, pinned step execution across eviction, continuation capture/resume without cache re-entry, and P144 scope nesting and working-byte isolation.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 194 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 229 distinct library tests alongside Goose checks (100% of behavioral runtime unit tests). The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -413,6 +419,7 @@ The following comparisons select 194 distinct library tests alongside Goose chec
 | [Compact instruction prefixes](#compact-instruction-prefixes) | 3 |
 | [Compact fusions and inline leaves](#compact-fusions-and-inline-leaves) | 4 |
 | [Compact whole-module certificates](#compact-whole-module-certificates) | 3 |
+| [Register tier IR, lowering, move schedules, execution and cache](#register-tier-ir-lowering-move-schedules-execution-and-cache) | 35 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -425,7 +432,7 @@ The following comparisons select 194 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 36 names include 35 in `execution::register` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The single remaining name is `performance_module_ownership::default_feature_store_is_send_and_sync`, a Rust compile-time marker-trait check (`Send + Sync`) with no Goose type-system equivalent (Goose workers isolate per-thread Stores while sharing immutable compiled module pools).
 
 #### Runtime integration targets
 
