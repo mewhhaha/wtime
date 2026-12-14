@@ -17,6 +17,7 @@ fn main() {
         "array_new_elem" | "struct" => 19,
         "ref_eq" => 82,
         "extern" => 17,
+        "type-subtyping" => 29,
         "ref_test" => 69,
         "ref_cast" => 43,
         "br_on_cast" | "br_on_cast_fail" => 28,
@@ -34,7 +35,7 @@ fn main() {
         let line = line.unwrap();
         let mut words = line.split_whitespace();
         match words.next().unwrap() {
-            "module" => {
+            op @ ("module" | "assert_unlinkable") => {
                 if suite == "memory_init64" {
                     let limits = StoreLimitsBuilder::new().memory_size(1usize << 32).build();
                     store = Store::new(&engine, limits);
@@ -43,7 +44,16 @@ fn main() {
                 let bytes = std::fs::read(words.next().unwrap()).unwrap();
                 // Only fresh outputs from the two local compilers are passed here.
                 let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
-                instance = Some(linker.instantiate(&mut store, &module).unwrap());
+                let result = linker.instantiate(&mut store, &module);
+                if op == "assert_unlinkable" {
+                    let err = result
+                        .err()
+                        .expect("expected incompatible import")
+                        .to_string();
+                    assert!(err.contains("incompatible"), "{err}");
+                } else {
+                    instance = Some(result.unwrap());
+                }
             }
             "register" => {
                 linker
@@ -88,10 +98,11 @@ fn main() {
                     Err(e) => e.to_string().replace(' ', "_"),
                     Ok(()) => match out.as_slice() {
                         [] => "void".to_string(),
-                        [Val::I32(n)] => format!("i32:{}", *n as u32),
-                        [Val::I32(a), Val::I32(b)] => {
-                            format!("i32:{},i32:{}", *a as u32, *b as u32)
-                        }
+                        vals if vals.iter().all(|v| matches!(v, Val::I32(_))) => vals
+                            .iter()
+                            .map(|v| format!("i32:{}", v.unwrap_i32() as u32))
+                            .collect::<Vec<_>>()
+                            .join(","),
                         [Val::I64(n)] => format!("i64:{}", *n as u64),
                         [Val::F32(n)] => format!("f32:{n}"),
                         [Val::AnyRef(None)] => "anyref:null".to_string(),

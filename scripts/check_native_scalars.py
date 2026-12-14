@@ -410,12 +410,12 @@ def check_store(exe, file, images):
     lines = []
     for cmd in json.loads(file.read_text())["commands"]:
         op = cmd["type"]
-        if op == "module":
+        if op in ("module", "assert_unlinkable"):
             current = cmd.get("name")
             path = file.parent / cmd["filename"]
             image = path.with_suffix(".cwasm")
             image.write_bytes(images[path])
-            lines.append(f"module {image.name}")
+            lines.append(f"{op} {image.name}")
         elif op == "register":
             assert cmd["name"] == current
             lines.append(f'register {cmd["as"]}')

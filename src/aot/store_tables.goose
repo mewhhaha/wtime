@@ -113,14 +113,12 @@ fn store_table_access(a: X64Asm&, m: const wdec::Module&, idx: u32, write: bool,
     else { x64_load_idx64(a,RAX,RDX,RAX); }
 }
 
-fn store_check_ref(a: X64Asm&, slot: u32, trap: i64, spectre: bool) {
+fn store_check_ref(a: X64Asm&, m: const wdec::Module&, idx: u32, slot: u32, trap: i64, spectre: bool) {
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,trap);
-    x64_mov_rm(a,true,RDX,R15,152);
-    x64_mov_rm(a,false,RDX,RDX,(4*slot) as i32);
-    x64_mov_rm(a,false,RCX,RAX,16);
-    x64_cmp_rr(a,false,RCX,RDX);
-    x64_jcc(a,CC_NE,trap);
+    if spectre { store_fence(a); }
+    x64_mov_rm(a,false,RDX,RAX,16);
+    store_match_type(a,m,wtype::HeapType { wtype::HeapKind.Defined,idx },slot,trap,spectre);
     if spectre { store_fence(a); }
 }
 

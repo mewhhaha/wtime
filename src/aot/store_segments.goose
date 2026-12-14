@@ -115,7 +115,7 @@ fn store_elements(a: X64Asm&, offset: i64, compress: bool) {
 fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     offsets: const i64[:], slot: u32, count: u32, failed: i64, null_trap: i64, bounds: i64, spectre: bool) {
     let storage = m.fields[m.subtypes[ins.a].start1].storage;
-    let width = gc_width(storage);
+    let width = gc_width(m,storage);
     let data = ins.opcode == 0xfb09 || ins.opcode == 0xfb12;
     let init = ins.opcode == 0xfb12 || ins.opcode == 0xfb13;
     let seg = if data { (m.elements.len as u32)+ins.b } else { ins.b };
@@ -137,7 +137,7 @@ fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     }
     if data {
         store_data_bytes(a,offsets[seg],width);
-    } else { store_elements(a,offsets[seg],gc_compressed(storage)); }
+    } else { store_elements(a,offsets[seg],gc_compressed(m,storage)); }
 }
 
 fn store_data_bytes(a: X64Asm&, offset: i64, width: u8) {

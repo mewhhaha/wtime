@@ -74,3 +74,12 @@ export fn call_ref(s: u64, instance: u64, field: u64, kind: u64, a: u64, b: u64,
 }
 
 fn main() {}
+
+// The C linker only exposes scalar callbacks. Exercise the Goose
+// instance-to-instance import path without adding a public C symbol.
+export fn link_instance(s: u64, mod: u64, err: u64, instance: u64, group: u64) -> u64 {
+    var name: u8[>..] = [];
+    let invalid = wcapi::read_string(group,"group",name);
+    if invalid != 0 { return wcapi::propagate(err,invalid); }
+    return wcapi::instantiate(s,mod,err,0,instance,name);
+}

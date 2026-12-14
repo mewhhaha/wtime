@@ -34,7 +34,6 @@ fn store_write_value(m: const wdec::Module&, out: u8[>..]&, v: wtype::ValType, p
         out.push(tag);
         if tag == 14 {
             let idx = v.ref_type.heap.idx;
-            if !store_object_type(m.subtypes[idx].comp_kind) { return false; }
             binary::write_u32le(out,idx);
         }
     }
@@ -52,7 +51,7 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
         for j in group.len {
             let ty = m.subtypes[group.start+j];
             if ty.has_descriptor || ty.has_describes { return false; }
-            if !store_object_type(ty.comp_kind) && (ty.has_super || !ty.final_) { return false; }
+            if ty.has_super || !ty.final_ { plan.gc = true; }
             types.push(if ty.final_ { 1 } else { 0 });
             types.push(if ty.has_super { 1 } else { 0 });
             if ty.has_super { binary::write_u32le(types,ty.supertype); }
@@ -73,7 +72,7 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
                         if !store_write_value(m,types,field.storage.val_type,plan) { return false; }
                     }
                     types.push(if field.mutable { 1 } else { 0 });
-                    let width = gc_width(field.storage) as u32;
+                    let width = gc_width(m,field.storage) as u32;
                     let mask = width-1;
                     pos = (pos+mask)&(0xffffffff-mask);
                     plan.fields[at] = pos;
@@ -143,9 +142,10 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
 fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
     if !ty.element.nullable || ty.limits.min > 1048576 { return false; }
     let tag = store_heap_tag(ty.element.heap.kind);
-    if tag == 255 || tag == 14 { return false; }
-    out.push(1);
+    if tag == 255 { return false; }
+    out.push(if ty.element.nullable { 1 } else { 0 });
     out.push(tag);
+    if tag == 14 { binary::write_u32le(out,ty.element.heap.idx); }
     binary::write_u64le(out,ty.limits.min);
     out.push(if ty.limits.has_max { 1 } else { 0 });
     if ty.limits.has_max { binary::write_u64le(out,ty.limits.max); }
@@ -188,7 +188,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     }
     // Imported calls could trigger collection while guest references
     // are live on our stack. They need precise stack maps first.
-    if plan.gc && m.imports.len > 0 { return false; }
+    if plan.gc && m.imports.len > 0 && !store_declarations_only(m) { return false; }
     plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+(m.data.len as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
@@ -253,7 +253,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if !store_write_value(m,out,g.ty.value,plan) { return false; }
         out.push(if g.ty.mutable { 1 } else { 0 });
         binary::write_u32le(out,256+8*(i as u32));
-        let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_heap(g.ty.value.ref_type.heap.kind);
+        let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap);
         out.push(if traced { 1 } else { 0 });
     }
     binary::write_u32le(out,m.memories.len as u32);
@@ -272,7 +272,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,t.limits.min as u32);
         binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
         out.push(if t.index_type == wtype::IndexType.I64 { 1 } else { 0 });
-        if store_function_heap(t.element.heap.kind) { out.append("\x01\x00"); }
+        if store_function_ref(m,t.element.heap) { out.append("\x01\x00"); }
         else if t.element.heap.kind == wtype::HeapKind.Extern || t.element.heap.kind == wtype::HeapKind.NoExtern { out.append("\x00\x01"); }
         else { out.append("\x00\x02"); } // traced references
         if !store_table_type(out,t) { return false; }

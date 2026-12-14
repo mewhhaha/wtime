@@ -1,6 +1,7 @@
 namespace waot;
 
 import types.types;
+import decode.module;
 
 fn store_scalar(kind: wtype::ValKind) -> u8 {
     if kind == wtype::ValKind.I32 { return 0; }
@@ -30,6 +31,13 @@ fn store_function_heap(k: wtype::HeapKind) -> bool {
     return k == wtype::HeapKind.Func || k == wtype::HeapKind.NoFunc;
 }
 
+fn store_function_ref(m: const wdec::Module&, h: wtype::HeapType) -> bool {
+    if h.kind == wtype::HeapKind.Defined {
+        return h.idx < m.subtypes.len && m.subtypes[h.idx].comp_kind == wtype::CompositeKind.Func;
+    }
+    return store_function_heap(h.kind);
+}
+
 fn store_value_type(t: wtype::ValType) -> u8 {
     if t.kind == wtype::ValKind.Ref && store_heap_tag(t.ref_type.heap.kind) != 255 { return 5; }
     return store_scalar(t.kind);
@@ -46,17 +54,17 @@ fn store_machine_type(code: u8) -> u8 {
 
 // Store ABI 5 packs managed and external references into four bytes
 // inside heap objects. Function references remain full machine words.
-fn gc_width(s: wtype::StorageType) -> u8 {
+fn gc_width(m: const wdec::Module&, s: wtype::StorageType) -> u8 {
     if s.kind == wtype::StorageKind.I8 { return 1; }
     if s.kind == wtype::StorageKind.I16 { return 2; }
     let v = s.val_type;
     if v.kind == wtype::ValKind.I64 || v.kind == wtype::ValKind.F64 ||
-        (v.kind == wtype::ValKind.Ref && store_function_heap(v.ref_type.heap.kind)) { return 8; }
+        (v.kind == wtype::ValKind.Ref && store_function_ref(m,v.ref_type.heap)) { return 8; }
     return 4;
 }
 
-fn gc_compressed(s: wtype::StorageType) -> bool {
-    return s.kind == wtype::StorageKind.Val && s.val_type.kind == wtype::ValKind.Ref && gc_width(s) == 4;
+fn gc_compressed(m: const wdec::Module&, s: wtype::StorageType) -> bool {
+    return s.kind == wtype::StorageKind.Val && s.val_type.kind == wtype::ValKind.Ref && gc_width(m,s) == 4;
 }
 
 // Store ABI 5 has ten inline ancestors, including the type itself.
@@ -74,4 +82,12 @@ fn store_type_depth(types: const wtype::SubTypeRec[:], index: i64) -> i64 {
         depth += 1;
     }
     return depth;
+}
+
+// A module containing only function imports can check recursive type
+// identities without calling across heaps or publishing references.
+fn store_declarations_only(m: const wdec::Module&) -> bool {
+    return m.imported_funcs == m.imports.len && m.functions.len == 0 &&
+        m.exports.len == 0 && !m.has_start && m.globals.len == 0 && m.tables.len == 0 &&
+        m.tags.len == 0 && m.memories.len == 0 && m.elements.len == 0 && m.data.len == 0;
 }

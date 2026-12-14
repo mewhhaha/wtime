@@ -369,6 +369,16 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "typed function references in managed fields": (
+            "(type $parent (sub (func (result i32)))) (type $child (sub $parent (func (result i32)))) "
+            "(type $holder (struct (field i8) (field (ref $parent)) (field i32))) "
+            "(type $list (array (ref $parent))) (func $f (type $child) i32.const 77) "
+            "(elem declare func $f) (table 1 (ref null $parent))",
+            "(local $v (ref null $holder)) i32.const 5 ref.func $f i32.const 13 struct.new $holder local.set $v "
+            "local.get $v struct.get $holder 2 i32.const 13 i32.ne if unreachable end "
+            "i32.const 0 local.get $v struct.get $holder 1 i32.const 3 array.new $list "
+            "i32.const 1 array.get $list table.set 0 "
+            "i32.const 0 call_indirect (type $parent) i32.const 77 i32.ne if unreachable end"),
         "deep subtype display and external identity": (
             "(type $s0 (sub (struct))) "
             + " ".join(f"(type $s{i} (sub $s{i-1} (struct)))" for i in range(1, 13))

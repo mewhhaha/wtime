@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
+import check_native_subtypes as subtypes
 from build import build_c_library
 from check_native_arrays import encode
 from check_native_scalars import ROOT, bindings, build_store_client, check_store, invoke, message, replay, serialize
@@ -22,7 +23,7 @@ def compile_images(path, cases):
     try:
         for case in cases:
             for cmd in json.loads(case.read_text())["commands"]:
-                if cmd["type"] != "module":
+                if cmd["type"] not in ("module", "assert_unlinkable"):
                     continue
                 wasm = case.parent / cmd["filename"]
                 data = wasm.read_bytes()
@@ -34,7 +35,7 @@ def compile_images(path, cases):
                 lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    print(f"{path}: {len(images)}/42 compiled")
+    print(f"{path}: {len(images)} compiled")
     return images
 
 
@@ -103,6 +104,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         cases = encode(args.cache, tmp, args.conformance, native_refs=True)
+        types = subtypes.encode(args.cache, tmp, args.conformance)
         client = build_store_client(args.rust_store, tmp)
         library = tmp / "goose-store.so"
         (tmp / "cache").mkdir()
@@ -116,6 +118,12 @@ def main():
             for case in cases:
                 check_store(client, case, images)
             passed &= goose_store(library, cases, images)
+            images = compile_images(path, [types])
+            if len(images) != 54:
+                passed = False
+                continue
+            check_store(client, types, images)
+            subtypes.goose_store(library, types, images)
     return int(not passed)
 
 

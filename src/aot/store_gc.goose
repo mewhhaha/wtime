@@ -74,8 +74,8 @@ fn gc_reserve(a: X64Asm&, slot: u32, count: u32, failed: i64, spectre: bool) {
 }
 
 // RDI points to a payload and RCX is the byte offset into it.
-fn gc_read(a: X64Asm&, storage: wtype::StorageType, signed: bool) {
-    let width = gc_width(storage);
+fn gc_read(m: const wdec::Module&, a: X64Asm&, storage: wtype::StorageType, signed: bool) {
+    let width = gc_width(m,storage);
     if width == 1 {
         if signed { x64_load_idx8_sx(a,false,RAX,RDI,RCX); }
         else { x64_load_idx8_zx(a,RAX,RDI,RCX); }
@@ -84,7 +84,7 @@ fn gc_read(a: X64Asm&, storage: wtype::StorageType, signed: bool) {
         else { x64_load_idx16_zx(a,RAX,RDI,RCX); }
     } else if width == 4 {
         x64_load_idx32(a,RAX,RDI,RCX);
-        if gc_compressed(storage) { gc_expand(a,storage.val_type.ref_type.heap.kind == wtype::HeapKind.Extern); }
+        if gc_compressed(m,storage) { gc_expand(a,storage.val_type.ref_type.heap.kind == wtype::HeapKind.Extern); }
     } else { x64_load_idx64(a,RAX,RDI,RCX); }
     x64_push(a,RAX);
 }
@@ -97,7 +97,7 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     var bytes: u32 = 8;
     if ty.len1 > 0 {
         let last = ty.start1+ty.len1-1;
-        bytes = (offsets[last]+gc_width(m.fields[last].storage)+7)&0xfffffff8;
+        bytes = (offsets[last]+gc_width(m,m.fields[last].storage)+7)&0xfffffff8;
     }
     x64_mov_ri32(a,RCX,bytes);
     gc_reserve(a,slot,count,failed,spectre);
@@ -114,9 +114,9 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
             let at = ty.start1+ty.len1-1-j;
             let storage = m.fields[at].storage;
             x64_pop(a,RAX);
-            if gc_compressed(storage) { gc_compress(a,RAX); }
+            if gc_compressed(m,storage) { gc_compress(a,RAX); }
             x64_mov_ri32(a,RCX,offsets[at]);
-            gc_write(a,gc_width(storage));
+            gc_write(a,gc_width(m,storage));
         }
     }
     x64_mov_rr(a,true,RAX,RDX);
@@ -134,9 +134,9 @@ fn store_struct_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     if spectre { store_fence(a); }
     x64_mov_ri32(a,RCX,offsets[at]);
     if write {
-        if gc_compressed(storage) { gc_compress(a,RAX); }
-        gc_write(a,gc_width(storage));
-    } else { gc_read(a,storage,ins.opcode == 0xfb03); }
+        if gc_compressed(m,storage) { gc_compress(a,RAX); }
+        gc_write(a,gc_width(m,storage));
+    } else { gc_read(m,a,storage,ins.opcode == 0xfb03); }
 }
 
 // Both conversions preserve null and heap object identity. Internal

@@ -2,6 +2,11 @@ namespace wcapi;
 
 import std;
 import types.types;
+import types.features;
+import types.error;
+import runtime.engine;
+import runtime.canonical;
+import aot.store_layout;
 import decode.module;
 import runtime.store;
 import aot.store_metadata;
@@ -175,7 +180,51 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     return 0;
 }
 
-fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&) -> u64 {
+// Both instances belong to one Store, which owns the function records
+// until teardown. Resolve against the provider's actual exported types,
+// never the local type numbers or erased machine signatures.
+fn link_declarations(m: const wdec::Module&, provider: u64, group: const u8[:], refs: u64[>..]&) -> u64 {
+    if !waot::store_declarations_only(m) { return error("unsupported direct Store links"); }
+    let slot = load(provider+8);
+    let mod = load(slot+MODULE);
+    var source = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    var raw: u8[>..] = [];
+    raw.resize(load(mod+RAW_SIZE) as i64,0);
+    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
+    if !descriptor(mod,raw,source,meta,code) { return error("invalid native Store provider"); }
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let init = wrt::engine_init(eng,wtype::config_all_phase3());
+    if !wtype::err_is_ok(init) { return error("invalid native Store config"); }
+    let from = wrt::intern_module_types(eng,source);
+    if !wtype::err_is_ok(from) { return error("invalid native Store provider types"); }
+    let to = wrt::intern_module_types(eng,m);
+    if !wtype::err_is_ok(to) { return error("invalid native Store types"); }
+    let table = load(load(slot+FRAME)+(wwasi::CTX as u64)+160);
+    for imp in m.imports {
+        if wdec::mod_slice(m,imp.module_span) != group { return error("unknown import group"); }
+        let name = wdec::mod_slice(m,imp.name_span);
+        var found = false;
+        for ex in source.exports {
+            if wdec::mod_slice(source,ex.name) != name { continue; }
+            if ex.kind != wtype::ExternalKind.Func { return error("incompatible import type"); }
+            let actual = wrt::CanonicalTypeId { eng.engine_id,eng.canonical_ids[meta.func_types[ex.index]] };
+            let wanted = wrt::CanonicalTypeId { eng.engine_id,eng.canonical_ids[source.subtypes.len+imp.type_idx] };
+            let ok,err = wrt::canonical_subtype(eng,actual,wanted,false,waot::MAX_SUBTYPE_DEPTH);
+            if !wtype::err_is_ok(err) || !ok { return error("incompatible import type"); }
+            refs.push(load(table+8*(ex.index as u64)));
+            found = true;
+            break;
+        }
+        if !found { return error("unknown function import"); }
+    }
+    return 0;
+}
+
+fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
+    provider: u64, group: const u8[:]) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -183,14 +232,18 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&) -
     raw.resize(load(mod+RAW_SIZE) as i64,0);
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
-    if m.imports.len > 0 && linker == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
-    if m.imported_funcs != m.imports.len || !wwasi::native_tables_supported(m,meta) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
+    if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
+    if m.imported_funcs != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
         meta.exceptions || meta.threads || meta.continuations {
         return error("unsupported native Store features");
     }
     save(slot+CANON_COUNT,meta.canon_count);
     var state = wrt::Store {};
-    if m.imports.len > 0 {
+    var refs: u64[>..] = [];
+    if provider != 0 {
+        let invalid = link_declarations(m,provider,group,refs);
+        if invalid != 0 { return invalid; }
+    } else if m.imports.len > 0 {
         let bindings = alloc(8+8*(m.imports.len as u64));
         if bindings == 0 { return error("failed to allocate callback table"); }
         save(slot+BINDINGS,bindings);
@@ -218,7 +271,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&) -
     var layout: u8[>..] = [];
     layout.resize(bounds.floor,0);
     var msg: u8[>..] = [];
-    if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64) { return error(msg); }
+    if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs) { return error(msg); }
     copy_out(frame,layout[..bounds.floor]);
     let eng = load(s+STORE_ENGINE);
     save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
@@ -239,13 +292,16 @@ export fn wtime_linker_instantiate(linker: u64, s: u64, mod: u64, err: u64) -> u
     return instantiate(s,mod,err,linker);
 }
 
-fn instantiate(s: u64, mod: u64, err: u64, linker: u64) -> u64 {
+fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group: const u8[:] = "") -> u64 {
     if err != 0 { save(err,0); }
     if s == 0 { return fail(err,"null wtime_store_t handle"); }
     if mod == 0 { return fail(err,"null wtime_module_t handle"); }
     if load(s+STORE_ENGINE) != load(mod+MOD_ENGINE) { return fail(err,"module and store belong to different engines"); }
     if linker != 0 && load(linker+LINK_ENGINE) != load(s+STORE_ENGINE) {
         return fail(err,"linker and store belong to different engines");
+    }
+    if provider != 0 && (linker != 0 || load(provider) != s) {
+        return fail(err,"invalid native Store provider");
     }
     let admission = acquire_instance(s);
     if admission != 0 { return propagate(err,admission); }
@@ -260,7 +316,7 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64) -> u64 {
     retain_module(mod);
     save(slot+MODULE,mod);
     var published = false;
-    let e = initialize_slot(s,mod,slot,linker,published);
+    let e = initialize_slot(s,mod,slot,linker,published,provider,group);
     if e != 0 {
         if !published {
             release_instance(load(s+STORE_ENGINE));

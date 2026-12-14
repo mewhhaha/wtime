@@ -102,12 +102,12 @@ struct FrameBounds {
 
 // Keep each descriptor and its reserved slots at a stable address for
 // the lifetime of the Store, including when another module imports it.
-fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&) -> bool {
+fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false) -> bool {
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
     if meta.gc {
         // Only isolated struct and array heaps have a native allocation layout so far.
-        if m.imports.len > 0 { return false; }
+        if m.imports.len > 0 && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.has_descriptor || ty.has_describes { return false; }
@@ -218,7 +218,12 @@ fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: 
 }
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0) -> bool {
+    s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
+    linked: const u64[:] = []) -> bool {
+    if linked.len > 0 && (linked.len != m.imported_funcs || !waot::store_declarations_only(m)) {
+        error.append("unsupported direct Store links");
+        return false;
+    }
     if meta.ctx_bytes < 240 || meta.ctx_bytes > 67108864 || meta.canon_count > m.subtypes.len {
         error.append("invalid native Store context size");
         return false;
@@ -287,6 +292,8 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
             put64(f,at,code.defs[i-m.imported_funcs]);
             put64(f,at+8,ctx);
             put32(f,at+20,0xffffffff);
+        } else if linked.len > 0 {
+            put64(f,refs+8*i,linked[i]);
         } else {
             let imp = m.imports[imports[i]];
             let group = wdec::mod_slice(m,imp.module_span);

@@ -34,7 +34,7 @@ fn array_fill(a: X64Asm&, width: u8) {
 fn store_array_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     slot: u32, count: u32, failed: i64, spectre: bool) {
     let storage = m.fields[m.subtypes[ins.a].start1].storage;
-    let width = gc_width(storage);
+    let width = gc_width(m,storage);
     if ins.opcode == 0xfb08 { x64_mov_ri32(a,RSI,ins.b); }
     else {
         x64_pop(a,RSI);
@@ -48,7 +48,7 @@ fn store_array_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
             x64_mov_ri64(a,RCX,(ins.b as u64)*(width as u64));
             x64_bind(a,loop_lbl);
             x64_pop(a,RAX);
-            if gc_compressed(storage) { gc_compress(a,RAX); }
+            if gc_compressed(m,storage) { gc_compress(a,RAX); }
             x64_sub_ri(a,true,RCX,width as i32);
             gc_write(a,width);
             x64_jcc(a,CC_NE,loop_lbl);
@@ -56,7 +56,7 @@ fn store_array_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     } else {
         if ins.opcode == 0xfb06 {
             x64_pop(a,RAX);
-            if gc_compressed(storage) { gc_compress(a,RAX); }
+            if gc_compressed(m,storage) { gc_compress(a,RAX); }
         } else { x64_xor_rr(a,false,RAX,RAX); }
         x64_mov_rr(a,true,RCX,RSI);
         array_fill(a,width);
@@ -76,7 +76,7 @@ fn store_array_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction
     x64_mov_rm(a,false,RDX,RDI,4);
     if op == 0xfb0f { x64_push(a,RDX); return; }
     let storage = m.fields[m.subtypes[ins.a].start1].storage;
-    let width = gc_width(storage);
+    let width = gc_width(m,storage);
     x64_mov_rr(a,false,RCX,RCX);
     x64_cmp_rr(a,false,RCX,RDX);
     x64_jcc(a,CC_AE,bounds);
@@ -85,11 +85,11 @@ fn store_array_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction
     x64_mov_ri32(a,R10,width);
     x64_imul_rr(a,true,RCX,R10);
     if op == 0xfb0e {
-        if gc_compressed(storage) { gc_compress(a,RAX); }
+        if gc_compressed(m,storage) { gc_compress(a,RAX); }
         gc_write(a,width);
         return;
     }
-    gc_read(a,storage,op == 0xfb0c);
+    gc_read(m,a,storage,op == 0xfb0c);
 }
 
 // Consume a reference and index. Check the full range in element units
@@ -115,7 +115,7 @@ fn array_range(a: X64Asm&, dst: u8, width: u8, null_trap: i64, bounds: i64, spec
 fn store_array_bulk(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     null_trap: i64, bounds: i64, spectre: bool) {
     let storage = m.fields[m.subtypes[ins.a].start1].storage;
-    let width = gc_width(storage);
+    let width = gc_width(m,storage);
     let fill = ins.opcode == 0xfb10;
     x64_pop(a,RCX);
     x64_mov_rr(a,false,RCX,RCX);
@@ -130,7 +130,7 @@ fn store_array_bulk(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     array_range(a,RDI,width,null_trap,bounds,spectre);
     if spectre { store_fence(a); }
     if fill {
-        if gc_compressed(storage) { gc_compress(a,RAX); }
+        if gc_compressed(m,storage) { gc_compress(a,RAX); }
         array_fill(a,width);
     } else {
         x64_mov_ri32(a,R10,width);

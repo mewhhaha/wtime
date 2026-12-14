@@ -515,7 +515,7 @@ fn x64_compile_func(
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
         } else if store && op == 0x11 {
             store_table_access(a,m,ins.b,false,traps.table_bounds,spectre);
-            store_check_ref(a,store_slots[ins.a],traps.bad_call,spectre);
+            store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
             if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
             x64_call(a,dispatch[ins.a]);
