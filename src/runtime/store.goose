@@ -297,6 +297,15 @@ struct InstantiationCheckpoint {
     end_tags: i64 = 0,
 }
 
+// Keep only the indices needed for lazy name resolution. The callback
+// that receives a nested error may outlive the faulting instance.
+struct TrapFrame {
+    mod_id: i64 = 0,
+    inst_id: i64 = 0,
+    local_idx: i64 = 0,
+    token: u64 = 0,
+}
+
 struct FuncInst {
     generation: u64 = 1,
     is_host: bool = false,
@@ -715,7 +724,8 @@ root struct Store {
     locals: wtype::Value[>..<] = [],
     frames: CallFrame[>..<] = [],
     labels: LabelFrame[>..<] = [],
-    trap_funcs: FuncInst[>..] = [],
+    trap_funcs: TrapFrame[>..] = [],
+    callback_traps: TrapFrame[>..] = [],
     last_results: wtype::Value[>..] = [],
 
     // Fast register-bytecode execution stacks
@@ -780,6 +790,10 @@ root struct Store {
     goose_mem_idx: u32 = 0,
     goose_has_mem: bool = false,
     goose_inst_id: i64 = 0,
+}
+
+fn record_trap_frame(s: Store&, fi: FuncInst) {
+    s.trap_funcs.push(TrapFrame {mod_id: fi.mod_id,inst_id: fi.inst_id,local_idx: fi.local_idx,..});
 }
 
 fn store_init(s: Store&, eng: const Engine&) {

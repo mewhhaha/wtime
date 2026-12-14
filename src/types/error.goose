@@ -56,6 +56,8 @@ struct Error {
     context: ErrorContext = ErrorContext.None,
     context_index: u32 = 0,
     frames: const BacktraceFrame[:] = EMPTY_TRACE,
+    // Identifies guest frames while this error is inside a host callback.
+    trace_token: u64 = 0,
 }
 
 fn err_ok() -> Error {

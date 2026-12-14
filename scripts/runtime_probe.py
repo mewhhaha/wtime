@@ -4,9 +4,10 @@ from pathlib import Path
 import subprocess
 
 
-def compile_probe(root: Path, tmp: Path, text: str, *, tests=False) -> Path:
+def compile_probe(root: Path, tmp: Path, text: str, *, tests=False, all_features=True) -> Path:
+    features = ["--all-features"] if all_features else []
     out = subprocess.check_output(
-        ["cargo", "build", "--locked", "--all-features", "--lib", "--message-format=json"],
+        ["cargo", "build", "--locked", *features, "--lib", "--message-format=json"],
         cwd=root, text=True)
     artifacts = (json.loads(line) for line in out.splitlines())
     lib = next(Path(name) for a in artifacts if a["reason"] == "compiler-artifact"

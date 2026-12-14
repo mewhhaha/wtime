@@ -739,6 +739,33 @@ fn forward_suspension(eng: const Engine&, s: Store&, fi: FuncInst, out: RunOutco
     return out;
 }
 
+// A host can handle a guest trap, invoke more guests and then forward
+// the earlier error. Preserve each inner trace until its callback returns.
+var next_trace_token: u64 = 1;
+
+fn save_callback_trace(s: Store&, err: wtype::Error&) {
+    err.trace_token = next_trace_token;
+    next_trace_token += 1;
+    for frame in s.trap_funcs {
+        var saved = frame;
+        saved.token = err.trace_token;
+        s.callback_traps.push(saved);
+    }
+}
+
+fn finish_callback_trace(s: Store&, base: i64, out: const RunOutcome&) {
+    if s.trap_funcs.len == 0 && s.callback_traps.len == base { return; }
+    s.trap_funcs.clear();
+    if out.kind == OutcomeKind.Error && out.err.kind == wtype::ErrorKind.Trap && out.err.trace_token != 0 {
+        for j in base..s.callback_traps.len {
+            if s.callback_traps[j].token == out.err.trace_token {
+                s.trap_funcs.push(s.callback_traps[j]);
+            }
+        }
+    }
+    s.callback_traps.resize(base,TrapFrame {});
+}
+
 fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_suspend: bool) -> RunOutcome {
     let inputs = check_host_values(eng, s, fi.mod_id, base, fi.host_params_start, fi.host_params_len);
     if !wtype::err_is_ok(inputs) { return stack_result(inputs); }
@@ -747,7 +774,9 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
         if s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
     }
     s.active_root_groups += 1;
+    let trace_base = s.callback_traps.len;
     let out = H(fi.host_kind, fi.host_id);
+    finish_callback_trace(s,trace_base,out);
     s.active_root_groups -= 1;
     s.active_roots.resize(saved, wtype::Value {});
     if out.kind == OutcomeKind.Returned && out.results_start == -1 {
@@ -867,7 +896,10 @@ fn with_invocation_fuel<Run>(s: Store&) -> RunOutcome {
     let remaining = s.fuel_remaining;
     s.fuel_active = s.limits.has_fuel;
     s.fuel_remaining = s.limits.fuel;
-    let out = Run();
+    var out = Run();
+    if s.active_root_groups != 0 && out.err.kind == wtype::ErrorKind.Trap && s.trap_funcs.len > 0 {
+        save_callback_trace(s,out.err);
+    }
     if nested {
         s.fuel_active = active;
         s.fuel_remaining = remaining;
@@ -2534,7 +2566,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 var depth = s.frames.len;
                 while depth > start_frames {
                     depth -= 1;
-                    s.trap_funcs.push(s.funcs[s.frames[depth].func_addr]);
+                    record_trap_frame(s,s.funcs[s.frames[depth].func_addr]);
                 }
             }
             s.frames.resize(start_frames, CallFrame {});

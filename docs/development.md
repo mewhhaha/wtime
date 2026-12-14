@@ -238,6 +238,14 @@ The older `invoke_handle` returns indices into the Store's result array. These s
 
 `scripts/check_calls.py` also runs 14 default Rust library tests from t007, t040, t109 and t113. The [calls](../src/test_calls.goose), [hosts](../src/test_hosts.goose) and [GC](../src/test_gc.goose) checks exercise Store identity, reentrant collection, null reference families and result publication. Rust-specific token cloning and destructor behavior still need separate accounting.
 
+### Trap backtraces
+
+On a trap, `invoke_into` and `invoke_into_with_host` return an error whose `frames` borrow the caller's `OwnedOutcome`. The outcome stores the frames and a copy of their names. You can format the error after other calls or module loads. Finish using that error before reusing its outcome. An error needs no `release_outcome`.
+
+The lower-level `invoke_handle` leaves the guest stack on the Store for lazy inspection. Call `wrt::capture_backtrace` before the next invocation. That list borrows names from the Engine. For nested calls, the Store retains the frame indices for each trapped invocation until the callback exits. Returning the original error forwards its frames. Handling the error or creating a fresh trap discards the inner frames. Prefer the owning API when saving a diagnostic across callbacks.
+
+Run `python3 -B scripts/check_backtraces.py /path/to/rust-checkout`. The [adapter](../scripts/check_backtraces.py) runs three original Rust library tests and compares ten complete diagnostics with the [Goose harness](../src/test_backtraces.goose). They include debug names, export fallback, malformed names, unnamed frames, tail calls, fuel exhaustion and traps crossing instances. Three added callback cases originally kept a handled trap, selected a later trap or attached guest frames to a replacement host error. An owned error also lost all four frames when inspected after a second trap. The comparison now includes 64 further module loads before reading that error and checks forwarding an owned trap without duplicating frames.
+
 ### Typed core functions
 
 Import `runtime.typed` to check a core function's parameter and result types at lookup. For example, an export that adds two signed integers can be called as follows.
@@ -313,7 +321,7 @@ The last 14 Rust controls cover optional execution policies. Goose exercises the
 
 #### Runtime implementation notes
 
-Goose errors carry an optional module entity context and can borrow a list of structured frames. After a trap, call `wrt::capture_backtrace` before the next invocation and attach the caller-owned list with `wtype::err_with_backtrace`. Frame names borrow the module bytes. Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
+Goose errors carry an optional module entity context and can borrow [structured frames](#trap-backtraces). Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
 
 Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. `src/test_canonical.goose` covers the registry cases from Rust, including cross-engine identity, descriptor links, exact matches, hash collisions and the work and byte boundaries. The byte thresholds have been checked on x64 only.
 

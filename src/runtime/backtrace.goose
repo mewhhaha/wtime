@@ -53,6 +53,11 @@ fn resolve_names(eng: const Engine&, mod_id: i64, names: wtype::Span[>..]&) -> w
 // the frame list, so another invocation cannot overwrite a captured trace.
 fn capture_backtrace(eng: const Engine&, s: const Store&, frames: wtype::BacktraceFrame[>..]&) {
     frames.clear();
+    if eng.engine_id != s.engine_id { return; }
+    append_backtrace(eng,s,frames);
+}
+
+fn append_backtrace(eng: const Engine&, s: const Store&, frames: wtype::BacktraceFrame[>..]&) {
     var prev: i64 = -1;
     var module_name = wtype::Span {};
     var names: wtype::Span[>..] = [];
@@ -76,7 +81,7 @@ fn capture_backtrace(eng: const Engine&, s: const Store&, frames: wtype::Backtra
 }
 
 fn format_backtrace(eng: const Engine&, s: const Store&, out: u8[>..]&) {
-    if s.trap_funcs.len == 0 { return; }
+    if s.trap_funcs.len == 0 || eng.engine_id != s.engine_id { return; }
     var frames: wtype::BacktraceFrame[>..] = [];
     capture_backtrace(eng, s, frames);
     out.append("\nwasm backtrace:");
