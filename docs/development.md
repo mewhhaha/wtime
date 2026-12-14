@@ -199,6 +199,22 @@ Four more tests from Rust's `performance/p020.rs` check observable instruction b
 
 The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. The default Rust configuration omits the optional dispatch counter assertion.
 
+### Core linking and call frames
+
+Import [`runtime.linker`](../src/runtime/linker.goose) to keep import definitions separate from a Store's script bindings. Initialize a `wrt::Linker {}` with `linker_init(links,eng)`. Register a `FuncHandle` or `HostHandle` with `linker_define(links,group,name,item)`. The linker owns its names. Repeating a definition returns a Link error and preserves the original item. Importing `runtime.typed` adds a `register_typed_host_func<P,R>(links,eng,store,group,name)` overload. It rejects a duplicate before allocating the host function.
+
+Use `linker_instantiate(links,eng,store,module)` or `linker_instantiate_with_host` with a start callback. Both return an `InstanceHandle` and an error. Reuse the linker across instantiations. Checked lookup rejects a foreign item only when a module imports it. Script and component bindings still use `store_define_link`, a Store-local operation that accepts raw addresses and replaces earlier definitions.
+
+The instance handle works with `store_export_func`, `store_export_handle`, `store_instance_function`, `store_instance_exports` and `exported_typed_func`. Instances and all five external kinds carry a slot generation. After a failed start, private slots can be reused without making a retained handle point at the replacement. The [rollback check](../src/test_calls.goose) retains the instance and its five exports during start, forces failure, then successfully instantiates the same module. All six old handles are rejected, and the original imported host function remains usable.
+
+Run `python3 -B scripts/check_calls.py /path/to/rust-checkout` to run the 30 original all-feature tests from p029 through p034 and the [Goose checks](../src/test_calls.goose) against the same fixtures. A separate [probe](../scripts/check_calls.py) links the default Rust library to check linker errors, independent definitions and Store ownership. Before the fix a foreign function at slot zero resolved to an unrelated local function at that slot.
+
+- p029, p030 and p032 check direct and indirect calls, mismatched signatures, exact float and vector bits, cleared locals and tail calls at depth two. A reentrant callback grows the host function array by 1,024 entries while keeping one object live.
+- p031 checks recovery in one Store after a depth failure, an unreachable instruction and a host error. An exception result remains readable after collection. A suspended continuation survives an unrelated call and resumes exactly once.
+- p033 and p034 check table changes, nominal casts, typed function references and packed array and struct fields with 16, 256 and 1,024 types. Collection checks include two fields referring to the same leaf, a prior canonical type history and a zero-byte GC limit.
+
+Goose checks the public outcomes on its default engine. Rust's optional reference policy repeats some of the cases. Private frame reuse, allocation counters and dispatch choices remain separate implementation checks.
+
 ### Typed core functions
 
 Import `runtime.typed` to check a core function's parameter and result types at lookup. For example, an export that adds two signed integers can be called as follows.
@@ -236,7 +252,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions), twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding) and twenty-four [integer and memory cases](#scalar-simd-and-bulk-memory).
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions), twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding) twenty-four [integer and memory cases](#scalar-simd-and-bulk-memory) and thirty [call and GC cases](#core-linking-and-call-frames).
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |

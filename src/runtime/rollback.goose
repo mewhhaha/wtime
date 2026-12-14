@@ -90,9 +90,12 @@ fn rollback_instance(s: Store&, cp: InstantiationCheckpoint) {
         }
         sweep_exceptions(s, keep);
     }
+    if s.funcs.len > cp.funcs || s.mems.len > cp.mems || s.tables.len > cp.tables
+        || s.globals.len > cp.globals || s.tags.len > cp.tags || s.instances.len > cp.instances {
+        s.slot_generation += 1;
+    }
     retire_memories(s, cp);
     retire_tables(s, cp);
-    if s.funcs.len > cp.funcs { s.function_generation += 1; }
     s.funcs.resize(cp.funcs, FuncInst {});
     s.globals.resize(cp.globals, GlobalInst {});
     s.tags.resize(cp.tags, TagInst {});

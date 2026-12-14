@@ -377,6 +377,7 @@ fn import_mapping(s: Store&, base: i64) -> HostHandle,wtype::Error {
         if existing.view_base == base {
             var alias = existing;
             alias.ty = ty;
+            alias.generation = s.slot_generation;
             let index = s.mems.len as u32;
             s.mems.push(alias);
             return handle(s,wtype::ExternalKind.Memory,index),wtype::err_ok();

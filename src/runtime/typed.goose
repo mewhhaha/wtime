@@ -8,6 +8,7 @@ import runtime.engine;
 import runtime.store;
 import runtime.exec;
 import runtime.invoke;
+import runtime.linker;
 
 // A scalar occupies a single slot. Nested pairs flatten left to right,
 // independent of grouping. Unit represents a zero-argument/result list.
@@ -287,4 +288,21 @@ fn call_typed_host<P,R,H>(eng: const Engine&, s: Store&, host: TypedHost<P,R>, p
         invoke_host_body(eng,s,fi,base) { k,id => stack_result(reply_typed(s,host,k,id,H)) }
     };
     return typed_return<R>(s,out);
+}
+
+fn exported_typed_func<P,R>(eng: const Engine&, s: const Store&, inst: InstanceHandle, name: const u8[:]) -> TypedFunc<P,R>,wtype::Error {
+    if !instance_valid(s,inst) { return TypedFunc<P,R> {},wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle"); }
+    return exported_typed_func<P,R>(eng,s,inst.index,name);
+}
+
+fn register_typed_host_func<P,R>(l: Linker&, eng: Engine&, s: Store&, module_name: const u8[:], name: const u8[:],
+    session: u64 = 0) -> TypedHost<P,R>,wtype::Error {
+    if l.pool == 0 || l.pool != eng.module_pool_id || eng.engine_id != s.engine_id {
+        return TypedHost<P,R> {},wtype::err_new(wtype::ErrorKind.Link,"engine mismatch");
+    }
+    let _,duplicate = linker_lookup(l,module_name,name);
+    if duplicate { return TypedHost<P,R> {},wtype::err_new(wtype::ErrorKind.Link,"duplicate definition"); }
+    let host,e = wrap_host_func<P,R>(eng,s,session);
+    if !wtype::err_is_ok(e) { return host,e; }
+    return host,linker_define(l,module_name,name,host.fn_handle.func);
 }

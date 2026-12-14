@@ -12,6 +12,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.links;
 import runtime.cursor;
 import runtime.view_io;
 import runtime.packed;
@@ -2586,6 +2587,12 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, m: ModuleHandle, com
 }
 
 fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64, component: bool = false) -> i64, wtype::Error {
+    // Scripts and components use the Store's scoped, rebindable namespace.
+    var scoped = Linker {};
+    return instantiate_resolved(eng,s,mod_id,scoped,component,H);
+}
+
+fn instantiate_resolved<H>(eng: Engine&, s: Store&, mod_id: i64, links: const Linker&, component: bool) -> i64,wtype::Error {
     if s.engine_id != eng.engine_id || mod_id < 0 || mod_id >= eng.modules.len {
         return -1, wtype::err_new(wtype::ErrorKind.Link, "engine mismatch");
     }
@@ -2597,12 +2604,12 @@ fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64, compone
     let limit = reserve_objects(s, 1 + me.functions_len + me.memories_len + me.tables_len + me.globals_len + me.tags_len);
     if !wtype::err_is_ok(limit) { return -1, limit; }
     var cp = checkpoint(s);
-    let inst, err = instantiate_inner(eng, s, mod_id, cp, component) { k, id => H(k, id) };
+    let inst, err = instantiate_inner(eng, s, mod_id, cp, links, component) { k, id => H(k, id) };
     if !wtype::err_is_ok(err) { rollback_instance(s, cp); }
     return inst, err;
 }
 
-fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCheckpoint&, component: bool) -> i64, wtype::Error {
+fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCheckpoint&, links: const Linker&, component: bool) -> i64, wtype::Error {
     let me = eng.modules[mod_id];
     let inst_id = s.instances.len;
 
@@ -2617,15 +2624,23 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
         let imp = eng.pool.imports[i];
         let mname = eng_mod_slice(eng, mod_id, imp.module_span);
         let iname = eng_mod_slice(eng, mod_id, imp.name_span);
-        let ext, ok = store_lookup_link(s, mname, iname);
+        let ext,ok = resolve_import(s,links,mname,iname);
         if !ok {
             var msg: u8[>..] = [];
             format(msg, "missing import ", mname, ".", iname);
             return -1, wtype::err_new(wtype::ErrorKind.Link, msg);
         }
+        let expected = match imp.kind {
+            Func, ExactFunc => wtype::ExternalKind.Func,
+            Table => wtype::ExternalKind.Table,
+            Memory => wtype::ExternalKind.Memory,
+            Global => wtype::ExternalKind.Global,
+            Tag => wtype::ExternalKind.Tag,
+        };
+        if ext.kind != expected { return -1,wtype::err_new(wtype::ErrorKind.Link,"import kind mismatch"); }
+        if !external_valid(s,ext) { return -1,wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle"); }
         match imp.kind {
             Func, ExactFunc => {
-                if ext.kind != wtype::ExternalKind.Func { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let exact = imp.kind == wdec::ImportKindTag.ExactFunc;
                 if !func_inst_matches(eng, s.funcs[ext.addr], mod_id, imp.type_idx, exact) {
                     return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component);
@@ -2633,7 +2648,6 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
                 f_addrs.push(ext.addr);
             },
             Table => {
-                if ext.kind != wtype::ExternalKind.Table { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.tables[ext.addr];
                 if actual.ty.index_type != imp.table_type.index_type
                     || !linked_ref_matches(eng, actual.mod_id, actual.ty.element, mod_id, imp.table_type.element)
@@ -2647,7 +2661,6 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
                 t_addrs.push(ext.addr);
             },
             Memory => {
-                if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.mems[ext.addr];
                 if actual.ty.index_type != imp.mem_type.index_type { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
                 if (mem_byte_length(s,ext.addr) >> actual.ty.page_size_log2) < imp.mem_type.limits.min { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
@@ -2659,7 +2672,6 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
                 m_addrs.push(ext.addr);
             },
             Global => {
-                if ext.kind != wtype::ExternalKind.Global { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.globals[ext.addr];
                 if actual.ty.mutable != imp.global_type.mutable || actual.ty.value.kind != imp.global_type.value.kind {
                     return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component);
@@ -2675,7 +2687,6 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
                 g_addrs.push(ext.addr);
             },
             Tag => {
-                if ext.kind != wtype::ExternalKind.Tag { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let tag = s.tags[ext.addr];
                 if !tag_matches(eng, s, tag, mod_id, imp.tag_type.function) {
                     return -1, wtype::err_new(wtype::ErrorKind.Link, "tag signature mismatch");
@@ -2690,7 +2701,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
         let tidx = eng.pool.functions[me.functions_start + i];
         let faddr = s.funcs.len as u32;
         s.funcs.push(FuncInst {
-            generation: s.function_generation,
+            generation: s.slot_generation,
             is_host: false,
             mod_id: mod_id,
             inst_id: inst_id,
@@ -2711,7 +2722,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
     // 4. Allocate tags
     for i in me.tags_start..me.tags_start + me.tags_len {
         let taddr = s.tags.len as u32;
-        s.tags.push(TagInst { mod_id: mod_id, type_idx: eng.pool.tags[i].function, .. });
+        s.tags.push(TagInst { generation: s.slot_generation, mod_id: mod_id, type_idx: eng.pool.tags[i].function, .. });
         tg_addrs.push(taddr);
     }
 
@@ -2727,6 +2738,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
     for _ in 0..me.globals_len { s.inst_u32s.push(0); }
 
     s.instances.push(InstanceRec {
+        generation: s.slot_generation,
         mod_id: mod_id,
         funcs_start: fs_start,
         funcs_len: f_addrs.len,
@@ -2745,7 +2757,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
         let v, ev = eval_const_expr(eng, s, mod_id, inst_id, gd.init);
         if !wtype::err_is_ok(ev) { return -1, ev; }
         let gaddr = s.globals.len as u32;
-        s.globals.push(GlobalInst { mod_id: mod_id, ty: gd.ty, val: v });
+        s.globals.push(GlobalInst { generation: s.slot_generation, mod_id: mod_id, ty: gd.ty, val: v });
         s.inst_u32s[gs_start + g_addrs.len + i] = gaddr;
     }
 

@@ -76,7 +76,7 @@ fn copy_signature(out: ExternalType&, values: const wtype::ValType[:], st: wtype
 }
 
 fn store_external_type(eng: const Engine&, s: const Store&, h: HostHandle, out: ExternalType&) -> wtype::Error {
-    if eng.engine_id != s.engine_id || h.store != s.store_id {
+    if eng.engine_id != s.engine_id || !external_valid(s,h) {
         return wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
     }
     out.params.clear();

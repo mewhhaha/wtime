@@ -314,6 +314,7 @@ struct FuncInst {
 }
 
 struct MemInst {
+    generation: u64 = 1,
     concurrent: bool = false,
     view_base: i64 = 0,
     ty: wtype::MemoryType = wtype::MemoryType {},
@@ -323,6 +324,7 @@ struct MemInst {
 }
 
 struct TableInst {
+    generation: u64 = 1,
     mod_id: i64 = -1,
     ty: wtype::TableType = wtype::TableType {},
     cur_len: u64 = 0,
@@ -331,12 +333,14 @@ struct TableInst {
 }
 
 struct GlobalInst {
+    generation: u64 = 1,
     mod_id: i64 = -1,
     ty: wtype::GlobalType = wtype::GlobalType {},
     val: wtype::Value = wtype::Value {},
 }
 
 struct TagInst {
+    generation: u64 = 1,
     mod_id: i64 = -1,
     type_idx: u32 = 0,
     host_signature: wtype::SubTypeRec = wtype::SubTypeRec {},
@@ -362,6 +366,7 @@ struct InstExport {
 }
 
 struct InstanceRec {
+    generation: u64 = 1,
     mod_id: i64 = 0,
     funcs_start: i64 = 0,
     funcs_len: i64 = 0,
@@ -542,14 +547,30 @@ struct HostHandle {
     store: u64 = 0,
     kind: wtype::ExternalKind = wtype::ExternalKind.Func,
     addr: u32 = 0,
+    generation: u64 = 0,
+}
+
+fn external_generation(s: const Store&, kind: wtype::ExternalKind, addr: u32) -> u64 {
+    match kind {
+        Func => { if addr < s.funcs.len { return s.funcs[addr].generation; } },
+        Memory => { if addr < s.mems.len { return s.mems[addr].generation; } },
+        Table => { if addr < s.tables.len { return s.tables[addr].generation; } },
+        Global => { if addr < s.globals.len { return s.globals[addr].generation; } },
+        Tag => { if addr < s.tags.len { return s.tags[addr].generation; } },
+    }
+    return 0;
 }
 
 fn handle(s: const Store&, kind: wtype::ExternalKind, addr: u32) -> HostHandle {
-    HostHandle { store: s.store_id, kind: kind, addr: addr }
+    HostHandle { s.store_id,kind,addr,external_generation(s,kind,addr) }
+}
+
+fn external_valid(s: const Store&, h: HostHandle) -> bool {
+    h.store == s.store_id && h.generation != 0 && h.generation == external_generation(s,h.kind,h.addr)
 }
 
 fn handle_valid(s: const Store&, h: HostHandle, kind: wtype::ExternalKind, len: i64) -> bool {
-    h.store == s.store_id && h.kind == kind && h.addr < len
+    h.kind == kind && h.addr < len && external_valid(s,h)
 }
 
 enum OutcomeKind {
@@ -588,7 +609,8 @@ root struct Store {
     engine_id: u64 = 0,
     limits: wtype::ResourceLimits = wtype::ResourceLimits {},
 
-    function_generation: u64 = 1,
+    // Advance on rollback. Surviving slots retain their own generation.
+    slot_generation: u64 = 1,
     funcs: FuncInst[>..] = [],
     host_val_types: wtype::ValType[>..] = [],
     mems: MemInst[>..] = [],
@@ -1208,7 +1230,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }
-    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len, is_flat0: flat0, .. });
+    s.mems.push(MemInst { generation: s.slot_generation, ty: mt, cur_pages: mt.limits.min, byte_len: byte_len, is_flat0: flat0, .. });
     s.total_mem_bytes += byte_len;
     return addr, wtype::err_ok();
 }
@@ -1269,7 +1291,7 @@ fn table_alloc(s: Store&, tt: wtype::TableType, init_val: wtype::RefVal) -> u32,
         s.table_slots.push(init_val);
     }
     let addr = s.tables.len as u32;
-    s.tables.push(TableInst { mod_id: -1, ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
+    s.tables.push(TableInst { generation: s.slot_generation, mod_id: -1, ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
     s.total_table_elems += tt.limits.min;
     return addr, wtype::err_ok();
 }
@@ -1378,7 +1400,7 @@ fn reserve_objects(s: const Store&, count: i64) -> wtype::Error {
 fn append_host_func(s: Store&, fi: FuncInst, params: const wtype::ValType[:], results: const wtype::ValType[:]) -> u32 {
     var host = fi;
     host.is_host = true;
-    host.generation = s.function_generation;
+    host.generation = s.slot_generation;
     host.host_params_start = s.host_val_types.len;
     host.host_params_len = params.len;
     s.host_val_types.append(params);

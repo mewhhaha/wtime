@@ -99,7 +99,7 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
     let base = s.mems[h.addr].view_base;
     if job == FOREIGN {
         check(wrt::view_io(18,0,0,0) == lane && wrt::view_io(15,0,0,0) != lane,"native thread in same process");
-        let owner = wrt::HostHandle { wrt::view_io(17,base,1,0) as! u64,wtype::ExternalKind.Memory,wrt::view_io(17,base,4,0) as u32 };
+        let owner = wrt::HostHandle { wrt::view_io(17,base,1,0) as! u64,wtype::ExternalKind.Memory,wrt::view_io(17,base,4,0) as u32,1 };
         require(wrt::store_write_memory(s,h,7,[42]));
         var buf: u8[>..] = [];
         let err = wrt::store_read_memory(s,owner,0,1,buf);

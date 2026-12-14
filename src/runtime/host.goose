@@ -103,7 +103,7 @@ fn store_create_global(eng: const Engine&, s: Store&, ty: wtype::GlobalType, v: 
     if !wtype::err_is_ok(budget) { return HostHandle {}, budget; }
     if !value_matches(eng, s, -1, v, ty.value) { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "global type mismatch"); }
     let addr = s.globals.len as u32;
-    s.globals.push(GlobalInst { mod_id: -1, ty: ty, val: v });
+    s.globals.push(GlobalInst { generation: s.slot_generation, mod_id: -1, ty: ty, val: v });
     return handle(s, wtype::ExternalKind.Global, addr), wtype::err_ok();
 }
 
@@ -143,7 +143,7 @@ fn store_create_tag(s: Store&, params: const wtype::ValType[:], results: const w
     s.host_val_types.append(results);
     let st = wtype::SubTypeRec { start1: base, len1: params.len, start2: base + params.len, len2: results.len, .. };
     let addr = s.tags.len as u32;
-    s.tags.push(TagInst { host_signature: st, .. });
+    s.tags.push(TagInst { generation: s.slot_generation, host_signature: st, .. });
     return handle(s, wtype::ExternalKind.Tag, addr), wtype::err_ok();
 }
 
@@ -172,7 +172,7 @@ fn store_create_module_tag(eng: const Engine&, s: Store&, mod_id: i64, type_idx:
     let budget = reserve_objects(s, 1);
     if !wtype::err_is_ok(budget) { return HostHandle {}, budget; }
     let addr = s.tags.len as u32;
-    s.tags.push(TagInst { mod_id: mod_id, type_idx: type_idx, .. });
+    s.tags.push(TagInst { generation: s.slot_generation, mod_id: mod_id, type_idx: type_idx, .. });
     return handle(s, wtype::ExternalKind.Tag, addr), wtype::err_ok();
 }
 
