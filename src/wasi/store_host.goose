@@ -67,7 +67,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     error.append("failed to instantiate core module: ");
     if m.imported_funcs != m.imports.len || m.tables.len != 0 || m.tags.len != 0 || m.memories.len > 1 ||
         meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 ||
-        meta.memory_max.len > 1 || limits.timeout_ns >= 0 {
+        meta.memory_max.len > 1 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
         return 1;
     }
@@ -125,7 +125,7 @@ fn run_trusted_core(path: const u8[:], data: const u8[:], files: Preview1Files&,
     var code = waot::StoreCode {};
     var status: i32 = 1;
     if waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
-        status = native_instance(m,meta,code,files,s,limits,error);
+        status = native_instance(m,meta,code,files,s,limits,error,limits.interrupt_word);
     } else { error.append("invalid native Store descriptor"); }
     let _ = native_store_release(base,raw.len);
     return status;

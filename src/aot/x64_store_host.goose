@@ -147,7 +147,7 @@ fn store_describe(a: X64Asm&) {
     host_return(a,2,false);
 }
 
-// Called only inside a single-use native HTTP request process. A
+// Called only inside a single-use command or HTTP request process. A
 // watcher shares its interrupt word and sleeps until the request
 // deadline or the listener half-closes the control socket. exit_group
 // reclaims both the watcher and its mapping when the request finishes.

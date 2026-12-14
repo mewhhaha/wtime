@@ -21,7 +21,7 @@ fn load_trusted_component(eng: wrt::Engine&, raw: const u8[:], limits: wrt::Exec
     var fp: u8[>..] = [];
     waot::store_version(profile,version);
     waot::store_fingerprint(profile,identity,fp);
-    if (limits.timeout_ns < 0 || limits.interrupt_word != 0) && raw.len >= 52 && raw[20..52] != fp {
+    if raw.len >= 52 && raw[20..52] != fp {
         fp.clear();
         waot::goose_fingerprint(waot::StoreProfile { fuel: profile.fuel,epoch: profile.epoch,spectre: profile.spectre, .. },fp);
     }

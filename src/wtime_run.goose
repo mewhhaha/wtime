@@ -14,6 +14,7 @@ import runtime.exec;
 import wasi.preview1;
 import wasi.threads;
 import wasi.store_host;
+import wasi.store_machine;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;
@@ -314,6 +315,14 @@ fn run_command(argv: u8[:][:]) {
     var arg = path+1;
     if arg < argv.len && argv[arg] == "--" { arg += 1; }
     for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
+    if trusted && kind != waot::PrecompiledKind.None && options.limits.timeout_ns >= 0 {
+        let word = wwasi::watch_native_store(-1,options.limits.timeout_ns);
+        if word <= 0 {
+            write_stderr("wtime-run: cannot start native Store deadline watcher\n");
+            exit(1);
+        }
+        options.limits.interrupt_word = word as u64;
+    }
     let bundle = trusted && kind == waot::PrecompiledKind.Component;
     if bundle || wcomp::is_component_binary(raw) {
         let code, linked, err = wwasi::run_component_command(eng,store,raw,ctx,options.limits,bundle,spectre);
@@ -479,7 +488,7 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--plug [IMPORT=]PATH] [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--plug [IMPORT=]PATH] [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compose [--plug [IMPORT=]PATH] SOCKET.wasm -o OUTPUT.wasm\n       wtime-run compile [--plug [IMPORT=]PATH] [--fuel] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--plug [IMPORT=]PATH] [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--plug [IMPORT=]PATH] [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compose [--plug [IMPORT=]PATH] SOCKET.wasm -o OUTPUT.wasm\n       wtime-run compile [--plug [IMPORT=]PATH] [--fuel] [--epoch|--epoch-ms [N]] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
 
 fn compile_command(argv: u8[:][:]) {
@@ -502,6 +511,17 @@ fn compile_command(argv: u8[:][:]) {
             exit(1);
         }
         if !compose && arg == "--spectre" { profile.spectre = true; }
+        else if !compose && (arg == "--epoch" || epoch_option(arg)) {
+            profile.epoch = true;
+            if arg == "--epoch-ms" && i+1 < argv.len {
+                let _, numeric = parse_uint(argv[i+1]);
+                if numeric { i += 1; }
+            } else if starts_with(arg,"--epoch-ms=") {
+                let _, valid = parse_uint(arg[11..]);
+                if arg.len == 11 { msg.append("empty value for --epoch-ms"); break; }
+                if !valid { format(msg,"invalid integer \x60",arg[11..],"\x60 for --epoch-ms"); break; }
+            }
+        }
         else if !compose && arg == "--fuel" { profile.fuel = true; }
         else if !compose && starts_with(arg,"--fuel=") {
             let _, valid = parse_uint(arg[7..]);

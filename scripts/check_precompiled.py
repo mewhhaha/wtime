@@ -264,6 +264,41 @@ def compare_components(tmp, rust, runner):
     print("Native Preview 3 serving matched for HTTP/1.1, pooled multiplexed HTTP/2, trailers, access logs and shutdown")
 
 
+def check_epoch(tmp, rust, runner, conf):
+    from check_run_limits import encode, execute
+
+    image = tmp / "epoch.cwasm"
+    trusted = "--allow-precompiled"
+    count = 0
+    for compiler in (rust, runner):
+        for flags in (["--epoch"], ["--epoch-ms"], ["--epoch-ms", "5"], ["--epoch-ms=10"]):
+            image.unlink(missing_ok=True)
+            subprocess.run([compiler, "compile", *flags, INPUTS / "p2.wasm", "-o", image],
+                           check=True, timeout=30)
+            result = execute(runner, image, trusted, "--epoch-ms=2000")
+            assert result == (0, b"hello-cwasm-p2\n", b""), (compiler, flags, result)
+            wrong = execute(runner, image, trusted)
+            assert wrong[:2] == (1, b"") and b"fingerprint mismatch" in wrong[2], wrong
+            count += 1
+
+        # Both consumers can load the same native core images. Compare
+        # complete failures including the trap location as well as success.
+        for source in (INPUTS / "p1.wasm", encode(conf, tmp, "", "loop br 0 end")):
+            image.unlink(missing_ok=True)
+            subprocess.run([compiler, "compile", "--epoch", source, "-o", image],
+                           check=True, timeout=30)
+            command = (image, trusted, "--epoch-ms", "400")
+            expected = execute(rust, *command)
+            if source.name == "p1.wasm":
+                assert expected == (7, b"hello-cwasm-p1\n", b""), expected
+            else:
+                assert expected[:2] == (1, b"") and b"execution interrupted" in expected[2], expected
+            actual = execute(runner, *command)
+            assert actual == expected, (compiler, source, expected, actual)
+            count += 1
+    print(f"{count} epoch profiles and core executions passed with both compilers")
+
+
 def check_generator(tmp, rust, runner, conf):
     """Compile the same Wasm with both CLIs and run each artifact on both hosts."""
     from check_run_limits import encode, execute
@@ -342,6 +377,7 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
+            check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)

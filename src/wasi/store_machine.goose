@@ -11,6 +11,16 @@ import aot.store_metadata;
 import aot.store_elf;
 import wasi.native;
 
+// A command and an HTTP handler each run in a single-use process.
+// Its deadline watcher shares one native interrupt word across all
+// Store frames. A negative descriptor selects timer-only operation.
+fn watch_native_store(fd: i64, timeout: i64) -> i64 {
+    var watch: u8[>..] = [];
+    binary::write_i64le(watch,fd);
+    binary::write_i64le(watch,timeout);
+    return native_request_worker(-1,watch);
+}
+
 // The frame is allocated once, before any address is published. The
 // runner's memory64 mapping never moves. No Store callbacks can resize it.
 // 0..248 StoreState, 248..344 stack switch, 352..384 StoreMemDesc,

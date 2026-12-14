@@ -16,6 +16,7 @@ import component.error;
 import component.instance;
 import component.native;
 import wasi.store_component;
+import wasi.store_machine;
 import component.sections;
 import component.binary;
 import component.semver;
@@ -77,11 +78,7 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&,
         store.poll_interrupt = true;
     }
     if plan.native_images.len != 0 && (limits.timeout_ns >= 0 || ctx.interrupt_fd >= 0) {
-        // The private worker API takes a pair of signed 64-bit values.
-        var watch: u8[>..] = [];
-        binary::write_i64le(watch,ctx.interrupt_fd);
-        binary::write_i64le(watch,limits.timeout_ns);
-        let word = native_request_worker(-1,watch);
+        let word = watch_native_store(ctx.interrupt_fd,limits.timeout_ns);
         if word <= 0 { return wcomp::canon_error("cannot start request deadline watcher"); }
         store.budget.interrupt_word = word as u64;
     }
