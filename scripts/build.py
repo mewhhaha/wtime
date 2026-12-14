@@ -104,8 +104,9 @@ def write_launcher(launcher: Path, elf_name: str) -> None:
     if elf_name == "wtime-aot.elf":
         shutil.copyfile(ROOT / "scripts/wtime-aot.sh", launcher)
     else:
+        signals = "trap '' PIPE\n" if elf_name.startswith("wtime-cli.") else ""
         launcher.write_text(
-            "#!/bin/sh\n"
+            f"#!/bin/sh\n{signals}"
             'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
             f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
             encoding="utf-8",
@@ -334,7 +335,7 @@ def main() -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
-    native_hosts = {"wtime-wasi", "wtime-run"}
+    native_hosts = {"wtime-cli", "wtime-wasi", "wtime-run"}
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64:
         native_hosts.clear()
@@ -343,7 +344,7 @@ def main() -> int:
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
-        if native_hosts:
+        if native_hosts - {"wtime-cli"}:
             wanted.add("wtime-aot")
         selected = [t for t in TARGETS if t[0] in wanted]
         if not selected:

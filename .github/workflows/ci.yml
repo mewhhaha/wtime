@@ -76,6 +76,13 @@ jobs:
           path: .cache/rust-oracle
           persist-credentials: false
 
+      - name: Compare the core CLI and Linux I/O against Rust v0.15.0
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          cargo build --locked --manifest-path .cache/rust-oracle/Cargo.toml -p wtime-cli -p wtime-conformance
+          python3 -B scripts/check_cli.py .cache/rust-oracle/target/debug
+
       - name: Compare direct guest imports and CLI behavior against Rust v0.15.0
         run: |
           reference=.cache/rust-oracle/tools/wtime-goose

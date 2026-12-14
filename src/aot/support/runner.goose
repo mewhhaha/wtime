@@ -1,5 +1,5 @@
 
-// Private addition to process.goose for linking trusted WASI runners only.
+// Private addition to process.goose for linking trusted Linux hosts only.
 extern fn sys_pread(fd: i64, data: u8[:], offset: i64) -> i64;
 extern fn sys_pwrite(fd: i64, data: const u8[:], offset: i64) -> i64;
 extern fn sys_dup(fd: i64) -> i64;
@@ -620,4 +620,51 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     }
     if op == 8 { return free_buffer(base-4096,reserve); }
     return -22;
+}
+
+// The CLI launcher grants the full filesystem. Preserve the kernel's
+// path and errno semantics in that case, including /dev/stdin, symlinks
+// and parent components. A narrower grant still uses the shared resolver.
+fn cli_open(ptr: i64, len: i64) -> i64 {
+    let root = grant_fd(0);
+    if root < 0 { return -13; }
+    var path: u8[4096] = [0; 4096];
+    if descriptor_path(root,path) != 1 || path[0] != '/' {
+        return open_path(ptr,len,false,0x80000,0);
+    }
+    if len < 0 || len >= path.len { return -36; }
+    guest_copy(ptr,path[..len]);
+    for i in len { if path[i] == 0 { return -22; } }
+    path[len] = 0;
+    var how: i64[3] = [0x80000,0,0];
+    return sys_openat2(-100,path,how,24);
+}
+
+// The CLI reads one module, including from pipes and files with unknown
+// length. Check regular files before allocation and cap reads on the same
+// descriptor even if the file grows between fstat and read.
+export fn wt_cli_input(ptr: i64, len: i64, limit: i64, control: i64) -> i64 {
+    let fd = cli_open(ptr,len);
+    if fd < 0 { return fd; }
+    var stat: i64[18] = [0; 18];
+    if sys_fstat(fd,stat) == 0 && (stat[3]&0xf000) == 0x8000 && stat[6] > limit {
+        let _ = sys_close(fd);
+        return -27; // EFBIG
+    }
+    var data: u8[16384] = [0; 16384];
+    var total: i64 = 0;
+    while total <= limit {
+        let left = limit-total+1;
+        let n = sys_read(fd,data[..if left < data.len { left } else { data.len }]);
+        if n == -4 { continue; }
+        if n <= 0 {
+            let _ = sys_close(fd);
+            return if n < 0 { n } else { total };
+        }
+        total += n;
+        if total > limit { break; }
+        guest_append(control,data[..n]);
+    }
+    let _ = sys_close(fd);
+    return -27;
 }

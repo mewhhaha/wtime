@@ -118,7 +118,7 @@ def main():
             ]:
                 commands = [[args.rust_release / "wtime-cli", *params]]
                 for build in builds:
-                    commands.append([build / "wtime-cli.elf", "--allow-files", "/", "--", *params])
+                    commands.append([build / "wtime-cli", *params])
                 compare(name, commands, args.runs)
         if args.only != "cli":
             loop = encode(tmp, "native_loop", EXIT + '(func (export "_start")' + LOOP.format(50000000)

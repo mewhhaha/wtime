@@ -21,7 +21,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_cache_dir" || name == "wt_cache_entry" ||
-        name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
+        name == "wt_cli_input" || name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
         name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
         name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||

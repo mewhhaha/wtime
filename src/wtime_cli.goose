@@ -1,5 +1,6 @@
 import std;
 import os;
+import wasi.cli_io;
 import conformance.literals;
 import types.error;
 import types.features;
@@ -23,6 +24,35 @@ fn fail_cli(code: i32, msg: const u8[:]) {
     format(out, "wtime-cli: ", msg, "\n");
     write_stderr(out);
     exit(code);
+}
+
+fn cli_os_error(msg: u8[>..]&, rc: i64) {
+    if rc == -1 { msg.append("Operation not permitted"); }
+    else if rc == -2 { msg.append("No such file or directory"); }
+    else if rc == -5 { msg.append("Input/output error"); }
+    else if rc == -9 { msg.append("Bad file descriptor"); }
+    else if rc == -12 { msg.append("Cannot allocate memory"); }
+    else if rc == -13 { msg.append("Permission denied"); }
+    else if rc == -20 { msg.append("Not a directory"); }
+    else if rc == -21 { msg.append("Is a directory"); }
+    else if rc == -22 { msg.append("Invalid argument"); }
+    else if rc == -24 { msg.append("Too many open files"); }
+    else if rc == -28 { msg.append("No space left on device"); }
+    else if rc == -36 { msg.append("File name too long"); }
+    else if rc == -40 { msg.append("Too many levels of symbolic links"); }
+    else { msg.append("I/O error"); }
+    format(msg," (os error ",-rc,")");
+}
+
+fn cli_output(data: const u8[:]) {
+    let rc = wwasi::cli_write(data);
+    if rc == -32 { exit(0); }
+    if rc < 0 {
+        var msg: u8[>..] = [];
+        format(msg,"failed to write stdout: ");
+        cli_os_error(msg,rc);
+        fail_cli(1,msg);
+    }
 }
 
 fn fail_wtime(e: wtype::Error) {
@@ -89,7 +119,7 @@ fn print_result(out: u8[>..]&, s: const wrt::Store&, v: wtype::Value, debug: boo
 fn main() {
     let argv = args();
     if argv.len <= 1 {
-        write_stdout(HELP_TEXT);
+        cli_output(HELP_TEXT);
         exit(0);
     }
 
@@ -108,13 +138,13 @@ fn main() {
             continue;
         }
         if !after_sep && (a == "-h" || a == "--help") {
-            write_stdout(HELP_TEXT);
+            cli_output(HELP_TEXT);
             exit(0);
         }
         if !after_sep && (a == "-V" || a == "--version") {
             var vout: u8[>..] = [];
             format(vout, "wtime-cli ", WTIME_VERSION, "\n");
-            write_stdout(vout);
+            cli_output(vout);
             exit(0);
         }
         if !after_sep && pos_indices.len == 0 && a.len > 0 && a[0] == '-' {
@@ -197,14 +227,14 @@ fn main() {
     }
 
     var raw: u8[>..] = [];
-    if !read_file(path, raw) {
+    let read = wwasi::cli_input(path,cfg.limits.max_module_bytes,raw);
+    if read < 0 && read != -27 {
         var msg: u8[>..] = [];
-        if is_dir(path) { format(msg, path, ": Is a directory (os error 21)"); }
-        else if !file_exists(path) { format(msg, path, ": No such file or directory (os error 2)"); }
-        else { format(msg, path, ": failed to read file"); }
+        format(msg,path,": ");
+        cli_os_error(msg,read);
         fail_cli(1, msg);
     }
-    if raw.len > cfg.limits.max_module_bytes {
+    if read == -27 || raw.len > cfg.limits.max_module_bytes {
         var msg: u8[>..] = [];
         format(msg, "ResourceLimit: module exceeds max_module_bytes (", cfg.limits.max_module_bytes, ")");
         fail_cli(5, msg);
@@ -230,7 +260,7 @@ fn main() {
         if !wtype::err_is_ok(ec) { fail_wtime(ec); }
 
         if cmd == "check" {
-            write_stdout("valid\n");
+            cli_output("valid\n");
             exit(0);
         }
         if cmd == "hints" {
@@ -241,7 +271,7 @@ fn main() {
                 let lk: const u8[:] = if h.likely { "Likely" } else { "Unlikely" };
                 format(out, "function=", h.function, " offset=", h.instruction_offset, " ", lk, "\n");
             }
-            write_stdout(out);
+            cli_output(out);
             for di in bh.diag_starts.len {
                 var derr: u8[>..] = [];
                 format(derr, "ignored optional metadata: ", bh.diag_bytes[bh.diag_starts[di]..bh.diag_ends[di]], "\n");
@@ -285,7 +315,7 @@ fn main() {
             let ex = m.exports[idx_e];
             format(out, raw[ex.name.start..ex.name.end], "\t", wtype::external_kind_name(ex.kind), "(", ex.index, ")\n");
         }
-        write_stdout(out);
+        cli_output(out);
         exit(0);
     }
 
@@ -320,7 +350,7 @@ fn main() {
                 print_result(out, store, store.last_results[i], false);
                 out.push('\n');
             }
-            write_stdout(out);
+            cli_output(out);
             exit(0);
         },
         Exception => {

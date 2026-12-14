@@ -90,7 +90,9 @@ python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
 
-The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 209 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility. The standalone bootstrap lacks the ranged file read import. Goose currently enforces the module byte limit after reading the file, so the oversized input check only establishes the visible diagnostic and exit code.
+The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 209 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility.
+
+On Linux x64, the public `wtime-cli` launcher uses `wtime-cli.host.elf` and ignores SIGPIPE so a closed output pipe can be handled as successful termination. The private Linux reader checks regular file size before allocating module storage. It reads at most the selected byte limit plus one from the same descriptor, including for streams and growing files. The [CLI comparison](../scripts/check_cli.py) adds 18 Linux checks for input path errors, sparse files, standard input, closed pipes and a full output device. The direct `wtime-cli.elf` bootstrap uses whole-file reads and checks the limit after reading. The previous compiler lacks a ranged file read import.
 
 The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the nine generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
 
@@ -129,7 +131,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
-| wtime-cli | 6 | CLI comparison and smoke fixtures cover common cases. Broken pipes and bounded reads need further checks. |
+| wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
 | wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |

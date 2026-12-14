@@ -1,8 +1,11 @@
 """Compare CLI status and both output streams with the Rust v0.15.0 binaries."""
 import argparse
+import os
 from pathlib import Path
+import platform
 import random
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +130,45 @@ def cases(oracle, tmp):
             yield ["run", samples, f"f{width}_{i}"]
 
 
+def check_io(oracle, build, tmp):
+    """Compare OS-level failures with identical file and pipe descriptors."""
+    module = tmp / "io.wasm"
+    module.write_bytes(b"\0asm\1\0\0\0")
+    loop = tmp / "loop"
+    loop.symlink_to(loop)
+    sparse = tmp / "sparse.wasm"
+    with sparse.open("wb") as stream:
+        stream.truncate(1 << 30)
+    worker = ["--profile", "untrusted-worker", "check"]
+    count = 0
+
+    def compare(args, status, *, data=None, output=subprocess.PIPE):
+        nonlocal count
+        results = [subprocess.run([root / "wtime-cli", *args], input=data, stdout=output,
+                                  stderr=subprocess.PIPE, timeout=30) for root in (oracle, build)]
+        rust, goose = [(r.returncode, r.stdout, r.stderr) for r in results]
+        if rust[0] != status or rust != goose:
+            raise AssertionError(f"{args} expected status {status}, Rust {rust}, Goose {goose}")
+        count += 1
+
+    compare(["check", tmp], 1)
+    compare(["check", module / "child"], 1)
+    compare(["check", loop], 1)
+    compare(["check", tmp / ".." / tmp.name / module.name], 0)
+    compare(["check", sparse], 5)
+    compare([*worker, sparse], 5)
+    compare(["check", "/dev/stdin"], 0, data=module.read_bytes())
+    compare([*worker, "/dev/stdin"], 5, data=bytes((16 << 20) + 1))
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    with os.fdopen(write_fd, "wb") as broken, open("/dev/full", "wb") as full:
+        for args in (["--help"], ["--version"], ["check", module],
+                     ["exports", tmp / "values.wasm"], ["run", tmp / "values.wasm", "i32", "1"]):
+            compare(args, 0, output=broken)
+            compare(args, 1, output=full)
+    print(f"Matched {count} Linux file, bounded input and stdout checks")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oracle", type=Path, help="directory with Rust wtime-cli and wtime-conformance")
@@ -147,6 +189,10 @@ def main():
                         print(str(getattr(result, key))[:500])
                     failed += 1
                     break
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            check_io(opts.oracle, opts.build, Path(directory))
+        else:
+            print("Skipped 18 I/O comparisons requiring the Linux x64 CLI host")
     print(f"Matched {count - failed}/{count} CLI cases")
     return int(failed != 0)
 
