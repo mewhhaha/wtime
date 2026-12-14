@@ -177,12 +177,28 @@ fn scope_i8_fill(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLay
         return RootToken {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"byte array limit");
     }
     let size = (n+15)& -8;
-    let nursery = s.host_nursery_limit == 0 || size <= s.host_nursery_limit;
+    // A large array goes directly to old space even when it would fit
+    // in the nursery. Zero keeps explicit-only collection.
+    let nursery = s.host_nursery_limit == 0 || (size < 32768 && size <= s.host_nursery_limit);
     if nursery && s.host_nursery_limit > 0 && size > s.host_nursery_limit-s.host_nursery_used {
         let _,collected = store_collect_minor(s);
         if !wtype::err_is_ok(collected) { return RootToken {},collected; }
     }
-    if s.host_nursery_limit > 0 && s.gc_bytes > s.limits.max_gc_bytes-GC_HEADER-n {
+    let count = byte_page_count(n);
+    // Keep ordinary old-space slots reusable regardless of their fill
+    // byte. Larger zero arrays retain the sparse representation.
+    let materialize = fill != 0 || (!nursery && n <= s.host_nursery_limit);
+    // Reuse dead pages before expanding a full old arena. Retain the
+    // initial allocation budget while the arena is still small.
+    var pressure = false;
+    if materialize && !nursery && s.byte_data.len != 0 && s.byte_free.len < count {
+        // Grow the collection threshold geometrically when the live
+        // working set grows. Only materialize pages on demand.
+        var budget = s.host_nursery_limit;
+        while budget < s.byte_data.len { budget *= 2; }
+        pressure = (count-s.byte_free.len)*BYTE_PAGE > budget-s.byte_data.len;
+    }
+    if pressure || (s.host_nursery_limit > 0 && s.gc_bytes > s.limits.max_gc_bytes-GC_HEADER-n) {
         let _,collected = store_collect(s);
         if !wtype::err_is_ok(collected) { return RootToken {},collected; }
     }
@@ -198,12 +214,11 @@ fn scope_i8_fill(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLay
     s.gc_objs[r.idx].fields_len = n;
     s.gc_bytes += n;
     if nursery && s.host_nursery_limit > 0 { s.host_nursery_used += size; }
-    let count = byte_page_count(n);
     s.byte_pages.resize(at+count,-1);
-    if fill != 0 {
+    if materialize {
         for j in count {
             let base = byte_page(s,at+j);
-            for k in BYTE_PAGE { s.byte_data[base+k] = fill; }
+            if fill != 0 { for k in BYTE_PAGE { s.byte_data[base+k] = fill; } }
         }
     }
     let token,e = gc_root(s,r);

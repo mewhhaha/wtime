@@ -572,6 +572,7 @@ fn memory_limits(path: const u8[:]) {
 }
 
 fn main() {
+    old_packed_pages();
     if args().len > 1 { memory_boundaries(); retired_slots(); memory_limits(args()[1]); }
     memory32_limit();
     weak_references();
@@ -919,27 +920,29 @@ fn packed_storage() {
     check(s.gc_bytes == 0 && s.byte_data.len == 0,"reclaim oversized payload");
     s.limits.max_gc_bytes = 16*1024*1024;
     check(succeeded(wrt::set_host_nursery(s,128*1024)),"bounded nursery");
-    let initial = s.gc_minor_count;
+    // Rust checks the total collection count. Large objects in this
+    // workload now exercise the old-generation collector specifically.
+    let initial = s.gc_major_count;
     for pass in 200 { let _ = alloc(32*1024,7); close(); }
-    check(s.gc_minor_count-initial >= 10 && s.byte_data.len <= 256*1024,"bounded short lived arrays");
+    check(s.gc_major_count-initial >= 10 && s.byte_data.len <= 256*1024,"bounded short lived arrays");
     let burst = alloc(4*1024*1024,9);
     check(get(burst,4*1024*1024-1) == 9,"burst");
     close();
     check_gc(s);
     check_gc(s);
-    let after = s.gc_minor_count;
+    let after = s.gc_major_count;
     for pass in 40 { let _ = alloc(32*1024,1); close(); }
-    check(s.gc_minor_count > after && s.byte_data.len <= 256*1024,"shrink after burst");
+    check(s.gc_major_count > after && s.byte_data.len <= 256*1024,"shrink after burst");
 
     check_gc(s);
     check(succeeded(wrt::set_host_nursery(s,1024*1024)),"warm nursery");
-    let warm = s.gc_minor_count;
+    let warm = s.gc_major_count;
     for pass in 40 {
         let dirty = alloc(256*1024,0x5a);
         check(get(dirty,123456) == 0x5a,"dirty pages");
         close();
     }
-    check(s.gc_minor_count-warm >= 3,"warm collections");
+    check(s.gc_major_count-warm >= 3,"warm collections");
     let lengths: i64[2] = [1500000,3000000];
     for length in lengths {
         let zero = alloc(length,0);
@@ -968,4 +971,55 @@ fn packed_storage() {
     let obj,eo = wrt::rooted_object(eng,s,kept);
     check(succeeded(eo) && obj.fields_len == 8192 && get(kept,0) == 0x55 && get(kept,8191) == 0x55,"survivor after reclaim");
     check(succeeded(wrt::release_root(s,kept)),"release survivor");
+}
+
+// wave2_runtime.rs: mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss
+fn old_packed_pages() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let cap: i64 = 1024*1024;
+    var cfg = wtype::config_all_phase3();
+    cfg.limits.max_gc_bytes = cap;
+    let _ = wrt::engine_init(eng,cfg);
+    let module = compile(eng,[0,97,115,109,1,0,0,0,1,4,1,94,120,1]);
+    let layout,el = wrt::gc_layout(eng,module,0);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    check(succeeded(el) && succeeded(wrt::set_host_nursery(s,128*1024)),"old page heap");
+    fn keep(n: i64, v: u8) -> wrt::RootToken {
+        var scope = wrt::RootScope {};
+        let temp,et = wrt::scope_i8_fill(eng,s,scope,layout,n,v);
+        let token,ek = wrt::clone_root(s,temp);
+        check(succeeded(et) && succeeded(ek) && succeeded(wrt::close_roots(s,scope)),"retain old array");
+        let o,eo = wrt::rooted_object(eng,s,token);
+        check(succeeded(eo) && (o.byte_handle&wrt::BYTE_YOUNG) == 0,"direct to old space");
+        return token;
+    }
+    fn verify(token: wrt::RootToken, n: i64, fill: i64) {
+        let v,ev = wrt::host_field(eng,s,token,0);
+        let w,ew = wrt::host_field(eng,s,token,n-1);
+        check(succeeded(ev) && succeeded(ew) && v.lo == (fill as u64) && w.lo == (fill as u64),"old array contents");
+    }
+    var high_water: i64 = 0;
+    var slots: wrt::RootToken[>..] = [];
+    slots.resize(8,wrt::RootToken {});
+    var sentinel = wrt::RootToken {};
+    for wave in 32 {
+        for i in 8 {
+            if (i&1) == (wave&1) && wave >= 2 { check(succeeded(wrt::release_root(s,slots[i])),"release half wave"); }
+        }
+        if wave == 2 {
+            high_water = s.byte_data.len;
+            check_gc(s);
+            check(s.byte_free.len*wrt::BYTE_PAGE >= 256*1024,"old interior holes");
+        }
+        for i in 8 {
+            if (i&1) == (wave&1) { slots[i] = keep(64*1024,((wave*7+i)&127) as u8); }
+        }
+        if wave == 0 { sentinel = keep(40*1024,126); }
+        if wave == 2 { check(s.byte_data.len == high_water,"reuse all interior pages before growth"); }
+        check(s.byte_data.len <= cap+64*1024,"old committed page bound");
+    }
+    verify(sentinel,40*1024,126);
+    for token,i in slots { verify(token,64*1024,((30+(i&1))*7+i)&127); }
 }

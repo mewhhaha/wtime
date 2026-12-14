@@ -394,9 +394,11 @@ RUNTIME_CASES = (
 
 # These exercise the Rust allocator and host configuration without a
 # compiler entry point. Keep them in the reference run and show the gap.
+RUNTIME_HOST_PORTS = (
+    "mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss",
+)
 RUNTIME_HOST_ONLY = (
     "direct_to_old_los_bypasses_nursery_and_roundtrips_snapshot",
-    "mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss",
     "mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto",
 )
 
@@ -511,7 +513,7 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
     if suite == "store_suite":
         assert tests == {*STORE_CASES, *HOST_PORTS, SCRIPTW}, tests
     elif suite == "wave2_runtime":
-        assert tests == {*RUNTIME_CASES, *RUNTIME_HOST_ONLY}, tests
+        assert tests == {*RUNTIME_CASES, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY}, tests
     elif suite in PLACEMENT_CASES:
         assert tests == {PLACEMENT_CASES[suite]}, tests
     if suite == "gc_array_bulk":
@@ -610,7 +612,7 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         selection = cases
         if suite == "wave2_runtime":
             if label == "Rust":
-                selection = (*cases, *RUNTIME_HOST_ONLY)
+                selection = (*cases, *RUNTIME_HOST_PORTS, *RUNTIME_HOST_ONLY)
             else:
                 print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
                 selection = (*cases, "dwarf_readelf_and_incremental")
@@ -659,7 +661,7 @@ def compare_host_ports(host, tmp, goosew, bootstrap):
     subprocess.run([binary, "--"], check=True, timeout=30)
     views = build_linux_test(tmp, "memory_views", goosew, bootstrap, memory_views=True)
     subprocess.run([views, "--"], check=True, timeout=30)
-    print(f"Passed {len(HOST_PORTS)} Goose host API ports", flush=True)
+    print(f"Passed {len(HOST_PORTS)} Store and {len(RUNTIME_HOST_PORTS)} wave2 runtime host API ports", flush=True)
 
 
 if __name__ == "__main__":
