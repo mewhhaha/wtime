@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -18,12 +19,41 @@ SUITES = [
 ]
 
 
+def original_scripts(root):
+    """Extract the WAST inputs embedded in the v0.15.0 script tests."""
+    src = (root / "tools/wtime-conformance/src/script.rs").read_text()
+    wide = re.search(r'const WIDE: &str = r#"(.*?)"#;', src)[1]
+    cases = []
+    for name, body in re.findall(r'\n    fn (t\d+_\w+)\(\) \{(.*?)\n    \}', src, re.S):
+        if name == "t135_case_02":
+            # Requires the 10 ms library watchdog exercised by test_workers.
+            continue
+        if name == "t013_case_01":
+            profile = "stable-core"
+        elif name.startswith(("t012_", "t034_")) or name in ("t013_case_02", "t013_case_03"):
+            profile = "mvp"
+        else:
+            profile = "all-phase3-core"
+        for raw, quoted in re.findall(r'r#"(.*?)"#|("(?:[^"\\]|\\.)*")', body, re.S):
+            script = raw or json.loads(quoted)
+            if script.startswith(("(", "{WIDE}")):
+                cases.append((name, profile, script.replace("{WIDE}", wide)))
+        if name == "t013_thread_shared_memory":
+            script = (root / "tests/fixtures/conformance/thread.wast").read_text()
+            cases.append((name, profile, script))
+    assert len(cases) == 25 and len({name for name, _, _ in cases}) == 19
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=ROOT / "build/wtime-conformance")
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--locked", action="store_true", help="Also run all named suites from .cache")
+    parser.add_argument("--rust-source", type=Path, help="Compare WAST inputs from the Rust checkout")
     args = parser.parse_args()
+    if args.rust_source and not args.oracle:
+        parser.error("--rust-source requires --oracle")
     elf = args.target.with_suffix(".elf")
     binary_hash = sha256(elf.read_bytes()).hexdigest()
 
@@ -128,6 +158,16 @@ def main():
                 path.write_text(script)
                 check(suite(path))
             print(len(scripts), "individual WAST reports matched the oracle")
+        if args.rust_source:
+            originals = original_scripts(args.rust_source)
+            for i, (name, profile, source) in enumerate(originals):
+                # The CLI identifies legacy syntax by an mvp path component.
+                parent = root / "mvp" if name == "t012_legacy_nan" else root
+                parent.mkdir(exist_ok=True)
+                path = parent / f"{name}-{i}.wast"
+                path.write_text(source)
+                check(suite(path, profile))
+            print(len(originals), "inputs from 19 Rust script tests matched the oracle")
         for name, profile, count in SUITES if args.locked else SUITES[:1]:
             result = check(suite(name, profile), 0, count)
             assert not result["errors"] and not result["text_tool_errors"]

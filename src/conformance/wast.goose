@@ -75,10 +75,23 @@ fn register_spectest(eng: wrt::Engine&, s: wrt::Store&, memory64: bool) -> wtype
     return wtype::err_ok();
 }
 
-fn spectest_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Error {
+// A caller may retain the main adapter's spectest.print* calls. CLI runs
+// leave the sink unset. Worker adapters have their own host registrations.
+root struct SpectestPrints {
+    values: wtype::Value[>..] = [],
+    ends: i64[>..] = [],
+}
+
+fn spectest_dispatch(s: wrt::Store&, host_kind: u32, host_id: u32, prints: SpectestPrints&? = null) -> wtype::Error {
     let _ = host_kind;
-    if host_id == 1 || host_id == 2 || host_id == 3 || host_id == 4 { let _ = s.stack.pop(); }
-    else if host_id == 5 || host_id == 6 { let _ = s.stack.pop(); let _ = s.stack.pop(); }
+    let arity = if host_id == 0 { 0 } else if host_id <= 4 { 1 } else { 2 };
+    if prints {
+        if s.scope == 0 {
+            for i in arity { prints.values.push(s.stack[s.stack.len - arity + i]); }
+            prints.ends.push(prints.values.len);
+        }
+    }
+    for i in arity { let _ = s.stack.pop(); }
     return wtype::err_ok();
 }
 
@@ -227,11 +240,12 @@ fn run_wast_invoke(
     s: wrt::Store&,
     inv_node: i64,
     sc: Script&,
+    prints: SpectestPrints&? = null,
 ) -> wrt::RunOutcome {
     if sc.workers[s.scope].stack.frame_count > 0 {
         restore_worker(sc, s);
         s.quantum = 2048;
-        let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => wrt::stack_result(spectest_dispatch(s, hk, hid)) };
+        let result = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { hk, hid => wrt::stack_result(spectest_dispatch(s, hk, hid, prints)) };
         s.quantum = 0;
         return result;
     }
@@ -278,7 +292,7 @@ fn run_wast_invoke(
             else { "export is not function" }), .. };
     }
     if sc.workers.len > 1 { s.quantum = 2048; }
-    let result = wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid) };
+    let result = wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid, prints) };
     s.quantum = 0;
     return result;
 }
@@ -289,9 +303,86 @@ fn describe_result(out: u8[>..]&, v: wtype::Value) {
         I64 => { format(out, "I64(", wtype::val_as_i64(v), ")"); },
         F32 => { format(out, "F32(", v.lo, ")"); },
         F64 => { format(out, "F64(", v.lo, ")"); },
-        V128 => { format(out, "V128(", v.lo, ", ", v.hi, ")"); },
+        V128 => {
+            out.append("V128(V128([");
+            for i in 16 {
+                if i > 0 { out.append(", "); }
+                let bits = if i < 8 { v.lo } else { v.hi };
+                format(out, (bits >> ((i % 8 * 8) as u32)) & 255);
+            }
+            out.append("]))");
+        },
         Ref => { format(out, v.ref_val.kind); },
     }
+}
+
+// Expected values preserve their pattern and lane type. Actual values
+// are the Store's raw bit patterns, including the bytes of a v128.
+fn describe_float(out: u8[>..]&, token: const u8[:], narrow: bool) -> bool {
+    if token == "nan:canonical" { out.append("CanonicalNan"); return true; }
+    if token == "nan:arithmetic" { out.append("ArithmeticNan"); return true; }
+    if narrow {
+        let bits, ok = parse_wat_f32_bits(token);
+        if !ok { return false; }
+        format(out, "Value(F32 { bits: ", bits, " })");
+    } else {
+        let bits, ok = parse_wat_f64_bits(token);
+        if !ok { return false; }
+        format(out, "Value(F64 { bits: ", bits, " })");
+    }
+    return true;
+}
+
+recursive fn describe_pattern(out: u8[>..]&, doc: const SExprDoc&, node: i64) -> bool {
+    let head = doc.nodes[node].first_child;
+    if head < 0 { return false; }
+    let op = snode_text(doc, head);
+    var arg = doc.nodes[head].next_sibling;
+    if op == "either" {
+        out.append("Either([");
+        while arg >= 0 {
+            if !describe_pattern(out, doc, arg) { return false; }
+            arg = doc.nodes[arg].next_sibling;
+            if arg >= 0 { out.append(", "); }
+        }
+        out.append("])");
+        return true;
+    }
+    if arg < 0 { return false; }
+    let token = snode_text(doc, arg);
+    if op == "f32.const" || op == "f64.const" {
+        let narrow = op == "f32.const";
+        out.append(if narrow { "F32(" } else { "F64(" });
+        if !describe_float(out, token, narrow) { return false; }
+        out.push(')');
+        return true;
+    }
+    if op == "v128.const" {
+        let _, next, valid = vector_literal(doc, arg, true);
+        if !valid || next >= 0 { return false; }
+        let width = if token == "i8x16" { 8 } else if token == "i16x8" { 16 }
+            else if token == "f32x4" || token == "i32x4" { 32 } else { 64 };
+        format(out, "V128(", if token[0] == 'f' { "F" } else { "I" }, token[1..], "([");
+        arg = doc.nodes[arg].next_sibling;
+        while arg >= 0 {
+            let lane = snode_text(doc, arg);
+            if token[0] == 'f' {
+                if !describe_float(out, lane, width == 32) { return false; }
+            } else {
+                let value, ok = parse_wat_int(lane, width);
+                if !ok { return false; }
+                let shift = (64 - width) as u32;
+                format(out, ((value as! u64 << shift) as! i64) >> shift);
+            }
+            arg = doc.nodes[arg].next_sibling;
+            if arg >= 0 { out.append(", "); }
+        }
+        out.append("]))");
+        return true;
+    }
+    let want, ok = parse_wast_const(doc, node);
+    if ok { describe_result(out, want); }
+    return ok;
 }
 
 fn compatibility_note(res: WastResult&, notes: u8[>..]&, hash: const u8[:], offset: i64, reason: const u8[:]) {
@@ -300,14 +391,15 @@ fn compatibility_note(res: WastResult&, notes: u8[>..]&, hash: const u8[:], offs
     json::format_string(notes, str("source ", hash, " byte ", offset, ": ", reason));
 }
 
-fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&, notes: u8[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS) -> WastResult {
+fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&, notes: u8[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS,
+                   prints: SpectestPrints&? = null) -> WastResult {
     var ends: i64[>..] = [];
-    return run_wast_script_logged(src, cfg, legacy, report, notes, ends, watchdog_ms, true);
+    return run_wast_script_logged(src, cfg, legacy, report, notes, ends, watchdog_ms, true, prints);
 }
 
 fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&,
                           notes: u8[>..]&, ends: i64[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS,
-                          positional: bool = false) -> WastResult {
+                          positional: bool = false, prints: SpectestPrints&? = null) -> WastResult {
     var res = WastResult {};
     var source = WatSource { bytes: src, .. };
     let initial_notes = notes.len;
@@ -358,7 +450,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
     var action_error: u8[>..] = [];
     fn execute(act: i64) -> wrt::RunOutcome {
         if !snode_head_atom(doc, act, "module") && !snode_head_atom(doc, act, "component") {
-            return run_wast_invoke(doc, eng, s, act, sc);
+            return run_wast_invoke(doc, eng, s, act, sc, prints);
         }
         var bytes: u8[>..] = [];
         let encoded, reason = encode_wat_module_node(doc, act, bytes, source);
@@ -368,7 +460,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
         }
         let mid, ec = wrt::engine_compile_module(eng, bytes);
         if !wtype::err_is_ok(ec) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ec, .. }; }
-        let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
+        let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid, prints) };
         if !wtype::err_is_ok(ei) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ei, .. }; }
         sc.workers[s.scope].last_inst = iid;
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, .. };
@@ -479,7 +571,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
             res.unsupported += 1;
         } else if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {
             let act = snode_child(doc, root, 1);
-            let out = run_wast_invoke(doc, eng, s, act, sc);
+            let out = run_wast_invoke(doc, eng, s, act, sc, prints);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             let expected: u32 = if expectation == Expectation.TableWrite { 0 } else { 97 };
             if out.kind == wrt::OutcomeKind.Returned && out.results_len == 1
@@ -541,7 +633,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                     continue;
                 }
             }
-            let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
+            let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid, prints) };
             if !wtype::err_is_ok(ei) {
                 format(report, "byte ", offset, ": ");
                 describe_error(ei);
@@ -566,7 +658,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "invoke") {
-            let out = run_wast_invoke(doc, eng, s, root, sc);
+            let out = run_wast_invoke(doc, eng, s, root, sc, prints);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind == wrt::OutcomeKind.Returned { res.passed += 1; }
             else {
@@ -615,12 +707,12 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 } else {
                     report.append("result mismatch");
                     if exp_n >= 0 && ri < out.results_len {
-                        let want, ok = parse_wast_const(doc, exp_n);
-                        if ok {
+                        var pattern: u8[>..] = [];
+                        if describe_pattern(pattern, doc, exp_n) {
                             report.append(": ");
                             describe_result(report, s.last_results[out.results_start + ri]);
                             report.append(" versus ");
-                            describe_result(report, want);
+                            report.append(pattern);
                         }
                     }
                 }
@@ -714,7 +806,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 res.failed += 1;
                 continue;
             }
-            let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
+            let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid, prints) };
             let msg = snode_text(doc, doc.nodes[mod_n].next_sibling);
             var unlinkable = ei.kind == wtype::ErrorKind.Link;
             if legacy && (msg == "data segment does not fit" || msg == "elements segment does not fit") {
@@ -731,7 +823,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
             }
         } else if exceptional {
             let act = action;
-            let out = run_wast_invoke(doc, eng, s, act, sc);
+            let out = run_wast_invoke(doc, eng, s, act, sc, prints);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             let kind = if snode_head_atom(doc, root, "assert_exception") { wrt::OutcomeKind.Exception } else { wrt::OutcomeKind.Suspended };
             if out.kind == kind { res.passed += 1; }
@@ -748,7 +840,7 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
             format(report, "FAIL line ", doc.nodes[root].line, ": unsupported script directive\n");
             res.unsupported += 1;
         } else {
-            if root == doc.roots[0] { return syntax_at(offset, "expected valid module field"); }
+            if root == doc.roots[0] && !starts_with(directive, "assert_") { return syntax_at(offset, "expected valid module field"); }
             return syntax_at(offset, "unexpected token, expected one of: `module`, `component`, `assert_malformed`, `assert_malformed_custom`, `assert_invalid`, `assert_invalid_custom`, `register`, `invoke`, `assert_trap`, `assert_return`, `assert_exhaustion`, `assert_unlinkable`, `assert_exception`, `assert_suspension`, `thread`, `wait`");
         }
     }

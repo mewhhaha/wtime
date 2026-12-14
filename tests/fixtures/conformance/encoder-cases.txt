@@ -154,3 +154,7 @@
 (component)
 (component binary "\00asm\0d\00\01\00")
 (@unknown "name")
+(module (type (shared (struct))))
+(module (type (shared (array i32))))
+(module (type (shared (func))))
+(module (type (shared (struct (field i64)))))

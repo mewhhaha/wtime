@@ -584,6 +584,10 @@ fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
                 composite = doc.nodes[composite].next_sibling;
             }
         }
+        if composite >= 0 && snode_head_atom(doc, composite, "shared") {
+            if doc.nodes[composite].next_sibling >= 0 { return false; }
+            composite = snode_child(doc, composite, 1);
+        }
         if composite >= 0 && snode_head_atom(doc, composite, "describes") { composite = doc.nodes[composite].next_sibling; }
         if composite >= 0 && snode_head_atom(doc, composite, "descriptor") { composite = doc.nodes[composite].next_sibling; }
         if composite < 0 || doc.nodes[composite].next_sibling >= 0
@@ -648,6 +652,13 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
         }
         write_uleb32(out, supers.len as u32);
         for idx in supers { write_uleb32(out, idx); }
+        if ty < 0 { return false; }
+    }
+    // Preserve the shared composite prefix. Core feature admission belongs
+    // to the binary decoder, including when a script expects rejection.
+    if snode_head_atom(doc, ty, "shared") {
+        out.push(0x65);
+        ty = snode_child(doc, ty, 1);
         if ty < 0 { return false; }
     }
     while snode_head_atom(doc, ty, "describes") || snode_head_atom(doc, ty, "descriptor") {
