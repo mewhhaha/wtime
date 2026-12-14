@@ -1,0 +1,186 @@
+namespace waot;
+
+import std;
+import binary;
+import types.error;
+import types.features;
+import decode.reader;
+import decode.module;
+import aot.serialized;
+import runtime.digest;
+import aot.x64_asm;
+
+// One snapshot per module interface and compiler configuration. Entries
+// follow emission order. Only the body is reusable: regenerate entry
+// bridges, dispatch stubs, metadata and the final link on every build.
+root struct StoreSession {
+    shared_restore: bool = false,
+    enabled: bool = false,
+    reused: i64 = 0,
+    previous: u8[>..] = [],
+    next: u8[>..] = [],
+    cursor: i64 = 0,
+    external: i64 = 0,
+}
+
+fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&) {
+    // A hit bypasses lazy dispatch allocation. Give each type a stable
+    // external label and emit only stubs referenced by the current module.
+    let first = a.labels.len;
+    dispatch.resize(m.subtypes.len,-1);
+    a.labels.resize(first+m.subtypes.len,-1);
+    for ins in m.insns {
+        if ins.opcode == 0x11 || (ins.opcode >= 0x13 && ins.opcode <= 0x15) {
+            dispatch[ins.a] = first+ins.a;
+        }
+    }
+    s.external = a.labels.len;
+    // Edits can affect the module-wide tail argument area, collector,
+    // exception and continuation support even with identical declarations.
+    binary::write_u32le(s.next,s.external as u32);
+    binary::write_i32le(s.next,a.tail_args);
+    binary::write_i32le(s.next,a.collect as i32);
+    binary::write_i32le(s.next,a.cont_op as i32);
+    wrt::sha256(a.rodata,s.next);
+    let end = s.previous.len-32;
+    if end >= s.next.len && s.previous[..s.next.len] == s.next {
+        var sum: u8[>..] = [];
+        wrt::sha256(s.previous[..end],sum);
+        if s.previous[end..] == sum {
+            s.cursor = s.next.len;
+            return;
+        }
+    }
+    s.cursor = s.previous.len;
+}
+
+struct BodyStart {
+    code: i64,
+    fixes: i64,
+    maps: i64,
+    roots: i64,
+}
+
+// Each record includes a body key, four counts, text, external fixups,
+// return-PC maps and root displacements. Validate before mutating a.
+fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
+                 label: i64, costs: const u64[:]) -> bool {
+    let b = m.bodies[i];
+    var key: u8[>..] = [];
+    binary::write_u32le(key,i as u32);
+    wrt::sha256(wdec::mod_slice(m,b.body_span),key);
+    // Fuel debits can include an inlined callee's cost.
+    if costs.len != 0 {
+        for cost in costs[b.insns_start..b.insns_start+b.insns_len] { binary::write_u64le(key,cost); }
+    }
+    let at = s.next.len;
+    wrt::sha256(key,s.next);
+    let p = s.cursor;
+    let data = s.previous[..];
+    s.cursor = data.len;
+    if data.len-p < 48+32 { return false; }
+    let n = binary::u32le(data,p+32) as i64;
+    let nf = binary::u32le(data,p+36) as i64;
+    let nm = binary::u32le(data,p+40) as i64;
+    let nr = binary::u32le(data,p+44) as i64;
+    let fixes = p+48+n;
+    let maps = fixes+12*nf;
+    let roots = maps+16*nm;
+    let end = roots+4*nr;
+    if end > data.len-32 { return false; }
+    s.cursor = end;
+    if n == 0 || data[p..p+32] != s.next[at..] { return false; }
+    for j in nf {
+        let q = fixes+12*j;
+        let target = binary::u32le(data,q+4) as i64;
+        let kind = binary::u32le(data,q+8);
+        if (binary::u32le(data,q) as i64)+4 > n ||
+            !((kind == 0 && target < s.external) || (kind == 2 && target <= a.rodata.len)) { return false; }
+    }
+    for j in nm {
+        let q = maps+16*j;
+        if binary::u32le(data,q) > n || (binary::u32le(data,q+8) as i64)+binary::u32le(data,q+12) > nr { return false; }
+    }
+    let base = a.code.len;
+    x64_bind(a,label);
+    a.code.append(data[p+48..fixes]);
+    for j in nf {
+        let q = fixes+12*j;
+        a.fixups.push(X64Fixup { base+binary::u32le(data,q),binary::u32le(data,q+4) as i64,binary::u32le(data,q+8) as u8 });
+    }
+    for j in nm {
+        let q = maps+16*j;
+        binary::write_u32le(a.safepoints,(base as u32)+binary::u32le(data,q));
+        binary::write_u32le(a.safepoints,binary::u32le(data,q+4));
+        binary::write_u32le(a.safepoints,(a.roots.len as u32)+binary::u32le(data,q+8));
+        binary::write_u32le(a.safepoints,binary::u32le(data,q+12));
+    }
+    for j in nr { a.roots.push(binary::u32le(data,roots+4*j)); }
+    s.next.append(data[p+32..end]);
+    s.reused += 1;
+    return true;
+}
+
+fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
+    var count: u32 = 0;
+    for fx in a.fixups[b.fixes..] {
+        if fx.kind != 0 || fx.label < s.external { count += 1; }
+    }
+    binary::write_u32le(s.next,(a.code.len-b.code) as u32);
+    binary::write_u32le(s.next,count);
+    binary::write_u32le(s.next,((a.safepoints.len-b.maps)/16) as u32);
+    binary::write_u32le(s.next,(a.roots.len-b.roots) as u32);
+    let start = s.next.len;
+    s.next.append(a.code[b.code..]);
+    for fx in a.fixups[b.fixes..] {
+        let pos = fx.pos-b.code;
+        if fx.kind == 0 && fx.label >= s.external {
+            // Local displacements survive relocation of the entire body.
+            let delta = (a.labels[fx.label]-fx.pos-4) as! u32;
+            for k in 4 { s.next[start+pos+k] = (delta>>(8*k)) as! u8; }
+        } else {
+            binary::write_u32le(s.next,pos as u32);
+            binary::write_u32le(s.next,fx.label as u32);
+            binary::write_u32le(s.next,fx.kind as u32);
+        }
+    }
+    for j in (a.safepoints.len-b.maps)/16 {
+        let q = b.maps+16*j;
+        binary::write_u32le(s.next,binary::u32le(a.safepoints,q)-(b.code as u32));
+        binary::write_u32le(s.next,binary::u32le(a.safepoints,q+4));
+        binary::write_u32le(s.next,binary::u32le(a.safepoints,q+8)-(b.roots as u32));
+        binary::write_u32le(s.next,binary::u32le(a.safepoints,q+12));
+    }
+    for root in a.roots[b.roots..] { binary::write_u32le(s.next,root); }
+}
+
+// Fingerprint all input sections except code. The function section still
+// binds each body to its signature. An edit that changes the length of the
+// code section or its size prefix must leave the other bodies reusable.
+fn session_key(raw: const u8[:], build_id: const u8[:], profile: StoreProfile, shared: bool,
+               order: const u32[:], inlines: const CrossModuleInline[:], pgo: const u8[:],
+               key: u8[>..]&) -> bool {
+    if raw.len < 8 || build_id.len == 0 { return false; }
+    var buf: u8[>..] = [];
+    buf.append("WTIME-GOOSE-INC-V1");
+    version_tag(buf,build_id);
+    store_version(profile,buf,false,inlines);
+    buf.push(if profile.epoch { 1 } else { 0 });
+    buf.push(if shared { 1 } else { 0 });
+    binary::write_u32le(buf,order.len as u32);
+    for id in order { binary::write_u32le(buf,id); }
+    wrt::sha256(pgo,buf);
+    buf.append(raw[..8]);
+    var r = wdec::reader_new(raw,wtype::features_all_phase3_core());
+    r.pos = 8;
+    while r.pos < raw.len {
+        let start = r.pos;
+        let id,_ = wdec::r_byte(r);
+        let size,err = wdec::r_u32(r);
+        if !wtype::err_is_ok(err) || size > raw.len-r.pos { return false; }
+        r.pos += size;
+        if id != 10 { buf.append(raw[start..r.pos]); }
+    }
+    wrt::sha256(buf,key);
+    return true;
+}

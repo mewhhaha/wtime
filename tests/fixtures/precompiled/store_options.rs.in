@@ -89,3 +89,47 @@ fn profile_order() {
     assert!(PgoProfile::parse(&duplicate).is_err());
     assert!(configured_bytes(&source, &[], &duplicate, &[]).unwrap_err().contains("profile"));
 }
+
+#[test]
+fn incremental_roots() {
+    // Change the size of one function and its map count. Later bodies must
+    // relocate calls, return PCs and root ranges even in a custom text order.
+    let path = std::env::temp_dir().join(format!("incremental-roots-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let text = std::fs::read_to_string(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
+    let before = parse_wat(&text);
+    let after = parse_wat(&text.replace("(loop $again", "(drop (struct.new $item (local.get $n))) (loop $again"));
+    let order = [3, 0, 4, 2, 1];
+    let compile = |wasm: &[u8], hits| {
+        session_bytes(wasm, &order, &[], &[], &path, StoreContextRestore::Shared, hits).unwrap()
+    };
+    let cold = session_bytes(&after, &order, &[], &[], std::path::Path::new(""),
+                             StoreContextRestore::Shared, 0).unwrap();
+    let resident = compile_generation(&after, &order, &[], &[], std::path::Path::new(""),
+                                      StoreContextRestore::Shared, 4, Some(&before)).unwrap();
+    assert_eq!(resident, cold);
+    let original = compile(&before, 0);
+    let rebuilt = compile(&after, 4);
+    assert_eq!(rebuilt, cold);
+    assert_eq!(compile(&after, 5), cold);
+    let file = std::fs::read_dir(path.join("x64-inc")).unwrap().next().unwrap().unwrap().path();
+    let mut broken = std::fs::read(&file).unwrap();
+    broken[100] ^= 1;
+    std::fs::write(&file, broken).unwrap();
+    assert_eq!(compile(&after, 0), cold);
+    assert_eq!(compile(&after, 5), cold);
+    std::fs::remove_dir_all(&path).unwrap();
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying).wasm_gc(true).gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let first = unsafe { Module::deserialize(&engine, &original) }.unwrap();
+    let module = unsafe { Module::deserialize(&engine, &rebuilt) }.unwrap();
+    assert!(first.functions().nth(4).unwrap().offset < module.functions().nth(4).unwrap().offset);
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+    let before = store.gc_count();
+    assert_eq!(run.call(&mut store, 20000).unwrap(), 40044);
+    assert!(store.gc_count() > before);
+}

@@ -360,7 +360,13 @@ fn store_host_tramp(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     store_restore(a);
 }
 
-fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
+fn store_restore_context(a: X64Asm&, base: u8, off: i32) {
+    x64_mov_rm(a,true,R14,base,off);
+    x64_mov_rm(a,true,R15,base,off+8);
+    x64_mov_rm(a,true,R12,R15,144);
+}
+
+fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64, shared: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
     let ab = store_layout(m,ty,false,args);
@@ -403,9 +409,11 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_mov_rm(a,true,R13,RAX,8);
     x64_mov_rm(a,true,RAX,R10,0);
     a.code.append("\xff\xd0");
-    x64_mov_rm(a,true,R14,RSP,frame);
-    x64_mov_rm(a,true,R15,RSP,frame+8);
-    x64_mov_rm(a,true,R12,R15,144);
+    if shared >= 0 {
+        x64_mov_rr(a,true,R10,RSP);
+        x64_add_ri(a,true,R10,frame);
+        x64_call(a,shared);
+    } else { store_restore_context(a,RSP,frame); }
     x64_mov_rm(a,true,R10,RSP,chain);
     x64_mov_mr(a,true,R12,72,R10);
     store_spills(a,R12,ab,rb,chain+32,true);

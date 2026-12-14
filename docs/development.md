@@ -203,9 +203,9 @@ By default the comparison exits unsuccessfully with the two failures below. CI p
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
-| `store_suite.rs` | 38/38 | 36/38 | 14 |
+| `store_suite.rs` | 39/39 | 37/39 | 13 |
 
-Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. Goose uses one context restoration policy in both iterations. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
+Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
 
 Two more tests supply profile data and cross-module inline settings. Before the change the Rust Engine configured with the provider rejected the Goose image and the default Engine accepted it. The [embedding compiler](../src/aot/store_compile.goose) now binds each target index, provider function index, module length and SHA-256 digest into the version in configuration order. The original tests now pass, including rejection by an Engine with a different provider.
 
@@ -213,7 +213,11 @@ The [extra checks](../tests/fixtures/precompiled/store_options.rs.in) deliberate
 
 WTPGO1 and WTPGO2 function counts guide Store text placement unless the caller specifies an order. Tests compare both placements with explicitly ordered images and reject mismatched module hashes and duplicate WTPGO2 edges. The Store compiler does not yet specialize indirect sites or reorder basic blocks from profile counters.
 
-Of the 14 remaining tests, 12 exercise host APIs without compiling a module. One requires incremental compilation. The last requires external Scriptw files. Add `--scriptw-dir DIR` to the comparison to run it separately with both compilers. It loads the runtime and program into one Rust Engine and checks the exports without instantiating or executing the guests. Both producers passed with these inputs. CI reports a skip when no directory is supplied.
+The [Linux x64 embedding API](../src/aot/store_session.goose) accepts a private trusted directory and a compiler build identity for incremental compilation. Use a digest of the embedding binary for the identity. Treat the directory contents as executable code. The checksum detects accidental damage. This cache is separate from the CLI’s whole-image cache. For in-memory use, keep one `StoreSession` per module and call `store_precompile_resident`. Each session retains the last successful generation.
+
+The [function cache](../src/aot/store_incremental.goose) reuses native bodies and relocates external references, return addresses and root ranges. The compiler still validates the entire input and regenerates bridges, metadata and the linked image. Changes to declarations, custom sections, layout, profiles or context restoration select a different snapshot. The original incremental test reused three of four functions after an edit and all four on a repeat build. Both policies produced byte-identical cold and incremental output. A [supplemental test](../tests/fixtures/precompiled/store_options.rs.in) edits one function in a reordered five-function module, verifies that the export moved and checks the result after moving collection. Disk and resident caches both reused four functions. A damaged disk entry triggered a clean rebuild.
+
+Of the 13 remaining tests, 12 exercise host APIs without compiling a module. The last requires external Scriptw files. Add `--scriptw-dir DIR` to the comparison to run it separately with both compilers. It loads the runtime and program into one Rust Engine and checks the exports without instantiating or executing the guests. Both producers passed with these inputs. CI reports a skip when no directory is supplied.
 
 | Input | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -226,11 +230,11 @@ Both array tests originally failed to compile for Goose. They check every elemen
 
 The [validator](../src/validate/validator.goose) records traced reference slots before calls and allocations. The [emitter](../src/aot/store_object.goose) publishes compact V3 stack maps in the Store descriptor. A moving collector can update live locals and suspended operands, including across a change in tail-call argument width. The [nested test](../tests/fixtures/c-api/gc-roots.wat) forces collection with 20,000 allocations in a 64 KiB initial heap. Both compilers return 40,044. The original large-frame test checks 2,300 roots through minor and major collections. The [write barrier](../src/aot/store_gc.goose) marks the card containing an old object’s header on reference writes, including bulk writes. Before this change the generational and snapshot tests read 8,186 and 10,921 where they expected 333 and 9,001. Both now pass.
 
-The original register relocation test now passes, including nested calls, a callback that re-enters Wasm and a catch after moving collection. Another test checks exceptions thrown by the host and guest, including an uncaught payload containing a live struct. This test uses Rust’s specialized constructor with two context restoration policies. The comparison uses the one Goose policy in both iterations and retains all original assertions.
+The original register relocation test now passes, including nested calls, a callback that re-enters Wasm and a catch after moving collection. Another test checks exceptions thrown by the host and guest, including an uncaught payload containing a live struct.
 
 Reversing all five definitions in the nested test initially failed because compilation still consumed root maps in source order. The emitter now looks up each reordered function’s first map by instruction index. The test passes in both orders.
 
-Two cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
+Two cases fail code layout assertions. The integer spill test produces 4,337 and 4,975 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
 
@@ -314,7 +318,7 @@ The [native replay](../scripts/check_native_memory.py) runs the three hash-locke
 
 The [Store call adapter](../src/aot/store_calls.goose) transfers the original return address and result buffer to the next target. Overflow arguments travel through the active Store’s tail argument buffer. A suspended operand-stack caller still needs an adapter to receive the results. The [linked fixture](../tests/fixtures/c-api/tail-links.wast) uses a typed tail call during initialization, then switches to a module with nine arguments for a 100,000-iteration loop. It also checks a non-null exported function reference. Both checks passed on all four combinations. The Goose host can recover a Store handle for an exported native function but still rejects unexported non-null references.
 
-Two original Store tests now pass. One alternates between typed references and a table with nine arguments. The second runs a cross-instance loop for 100,000 and 100,001 calls and reads the suspended caller’s memory and global after each return. The original uses a Rust-only constructor for the caller. The comparison also replays the assertions with a Goose caller and each compiler’s callee.
+Two original Store tests now pass. One alternates between typed references and a table with nine arguments. The second runs a cross-instance loop for 100,000 and 100,001 calls and reads the suspended caller’s memory and global after each return. The comparison also replays the assertions with a Goose caller and each compiler’s callee.
 
 ### Native multi-memory on Linux x64
 

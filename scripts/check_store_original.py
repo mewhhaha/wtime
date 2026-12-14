@@ -1,5 +1,6 @@
 """Run selected original Store integration tests with each compiler on the Rust Store."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,18 @@ fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<
 LAYOUT_ADAPTER = r"""
 fn configured_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline])
     -> Result<Vec<u8>, String> {
+    session_bytes(wasm, order, profile, specs, std::path::Path::new(""), StoreContextRestore::Inline, 0)
+}
+
+fn session_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline],
+                 cache: &std::path::Path, policy: StoreContextRestore, expected: usize)
+    -> Result<Vec<u8>, String> {
+    compile_generation(wasm, order, profile, specs, cache, policy, expected, None)
+}
+
+fn compile_generation(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline],
+                      cache: &std::path::Path, policy: StoreContextRestore, expected: usize,
+                      previous: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("ordered.wasm");
     let dst = dir.join("ordered.cwasm");
@@ -62,19 +75,33 @@ fn configured_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossMo
     }
     std::fs::write(&inlines, blob).unwrap();
     if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
-    let out = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
-        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(layout)
-        .arg(pgo).arg(inlines).output().unwrap();
+    let mut cmd = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap());
+    cmd.arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(layout)
+        .arg(pgo).arg(inlines).arg(cache).arg(std::env::var_os("GOOSE_BUILD_ID").unwrap())
+        .arg(if matches!(policy, StoreContextRestore::Shared) { "shared" } else { "inline" });
+    if let Some(prior) = previous {
+        let path = dir.join("previous.wasm");
+        std::fs::write(&path, prior).unwrap();
+        cmd.arg(path);
+    }
+    let out = cmd.output().unwrap();
     if !out.status.success() {
         assert_eq!(out.status.code(), Some(1));
         assert!(!dst.exists());
         return Err(String::from_utf8(out.stderr).unwrap());
     }
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected.to_string(), "reused bodies");
     Ok(std::fs::read(dst).unwrap())
 }
 
-fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32]) -> Result<Module, String> {
-    let bytes = configured_bytes(wasm, order, &[], &[]).inspect_err(|msg| {
+fn cached_module(engine: &Engine, wasm: &[u8], cache: &std::path::Path, policy: StoreContextRestore,
+                 expected: usize) -> Result<Module, String> {
+    let bytes = session_bytes(wasm, &[], &[], &[], cache, policy, expected)?;
+    Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
+}
+
+fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32], policy: StoreContextRestore) -> Result<Module, String> {
+    let bytes = session_bytes(wasm, order, &[], &[], std::path::Path::new(""), policy, 0).inspect_err(|msg| {
         assert!(msg.starts_with("layout ordinal ") || msg.starts_with("duplicate layout ordinal "), "{msg}");
     })?;
     Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
@@ -90,7 +117,7 @@ fn nested_roots() {
     let engine = Engine::new(&cfg).unwrap();
     let wasm = wat::parse_file(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
     for module in [Module::new(&engine, &wasm).unwrap(), compile_image(&engine, &wasm).unwrap(),
-                   compile_layout(&engine, &wasm, &[4, 3, 2, 1, 0]).unwrap()] {
+                   compile_layout(&engine, &wasm, &[4, 3, 2, 1, 0], StoreContextRestore::Inline).unwrap()] {
         let mut store = Store::new(&engine, ());
         let inst = Instance::new(&mut store, &module, &[]).unwrap();
         let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
@@ -111,7 +138,9 @@ LAYOUT_GAPS = {
     SPILL: "assertion failed: text.len() + 32 < wave1_bytes",
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
+INCREMENTAL = "store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged"
 STORE_CASES = (
+    INCREMENTAL,
     "config_pgo_profile_and_cross_module_inlines_native",
     "serialized_module_compatibility_tracks_cross_module_inlines",
     "precompile_layout_preserves_function_identity_and_calls",
@@ -249,6 +278,37 @@ def stack_profiles(source):
     return source
 
 
+def incremental_options(source):
+    # The Rust Engine keeps its directory private. Forward the same paths
+    # to the embedding and assert actual hits in addition to the upstream
+    # checks for byte identity, file creation and execution.
+    start = source.index(f"fn {INCREMENTAL}()")
+    end = source.index("\n}", start)
+    body = source[start:end]
+    inline = "StoreContextRestore::Inline"
+    for old, new in (
+        ("Module::new(&cold_engine, &wasm_v2)",
+         f'cached_module(&cold_engine, &wasm_v2, &dir.join("cold"), {inline}, 0)'),
+        ("Module::new(&inc_engine, &wasm_v1)", f"cached_module(&inc_engine, &wasm_v1, &dir, {inline}, 0)"),
+        ("Module::new(&inc_engine, &wasm_v2)", f"cached_module(&inc_engine, &wasm_v2, &dir, {inline}, 3)"),
+        ("let shared = |engine|", "let shared = |engine, path: &std::path::Path, hits|"),
+        ("Module::new_with_store_context_restore(engine, &wasm_v2, StoreContextRestore::Shared)",
+         "cached_module(engine, &wasm_v2, path, StoreContextRestore::Shared, hits)"),
+        ("shared(&cold_engine)", 'shared(&cold_engine, &dir.join("cold"), 0)'),
+        ("for _ in 0..2", "for pass in 0..2"),
+        ("shared(&inc_engine)", "shared(&inc_engine, &dir, pass * 4)"),
+        ("shared(&uncached)", 'shared(&uncached, std::path::Path::new(""), 0)'),
+        ("""Module::new_with_store_context_restore(
+            &inc_engine,
+            &wasm_v2,
+            StoreContextRestore::Inline,
+        )""", f"cached_module(&inc_engine, &wasm_v2, &dir, {inline}, 4)"),
+    ):
+        assert body.count(old) == 1, old
+        body = body.replace(old, new)
+    return source[:start] + body + source[end:]
+
+
 def store_options(source):
     # Capture the actual settings before Rust takes ownership. Preserve the
     # original engines and their compatibility and execution assertions.
@@ -302,15 +362,15 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
             extra += scriptw_pair(source)
         extra += LAYOUT_ADAPTER
         extra += (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_options.rs.in").read_text()
-        source = store_options(source)
+        source = incremental_options(store_options(source))
         start = source.index("fn precompile_layout_preserves_function_identity_and_calls()")
         end = source.index("\n}", start)
         ordered = "Module::new_with_store_context_restore_and_layout(&engine, &wasm, policy, order)"
         stock = "Module::new_with_store_context_restore(&engine, &wasm, policy)"
         body = source[start:end]
         assert body.count(ordered) == body.count(stock) == 1
-        source = (source[:start] + body.replace(ordered, "compile_layout(&engine, &wasm, order)")
-                  .replace(stock, "compile_image(&engine, &wasm)").replace("|policy,", "|_policy,") + source[end:])
+        source = (source[:start] + body.replace(ordered, "compile_layout(&engine, &wasm, order, policy)")
+                  .replace(stock, "compile_layout(&engine, &wasm, &[], policy)") + source[end:])
         # Goose has one automatic compilation policy. Supply the original
         # file bytes directly to both compiler-disabled load paths.
         precompile = 'compile_engine.precompile_module(&wasm).expect("precompile")'
@@ -318,15 +378,10 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         source = source.replace(precompile, 'compile_bytes(&wasm, false, false)').replace(
             "let compile_engine = Engine::new(&compile_cfg)", "let _compile_engine = Engine::new(&compile_cfg)")
         source += spill_values(source) + outline_values(source)
-        # This test uses a specialized Rust constructor in both iterations.
-        # Goose has a single context restore policy. Preserve the assertions
-        # and build the actual exception module with Goose in each iteration.
-        start = source.index("fn check_cross_module_exceptions(")
-        end = source.index("\n}", start)
-        ctor = "Module::new_with_store_context_restore(&engine, &wasm, policy)"
-        assert source[start:end].count(ctor) == 1
-        source = (source[:start] + source[start:end].replace(ctor, "compile_image(&engine, &wasm)")
-                  .replace("policy: StoreContextRestore", "_policy: StoreContextRestore") + source[end:])
+        for args in ("&engine, &wasm", "engine, &p"):
+            ctor = f"Module::new_with_store_context_restore({args}, policy)"
+            assert source.count(ctor) == 1
+            source = source.replace(ctor, f"compile_layout({args}, &[], policy)")
     adapted.write_text(source.replace("Module::new(", "compile_image(") + ADAPTER + extra)
     binary = tmp / suite
     cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
@@ -335,9 +390,10 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         cmd += ["--extern", f"{name}={libs[name]}"]
     subprocess.run(cmd, check=True, cwd=host)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
-    env = dict(os.environ, IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
+    env = dict(os.environ, TMPDIR=str(tmp), IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
     if embedding:
         env["GOOSE_EMBED"] = str(embedding)
+        env["GOOSE_BUILD_ID"] = hashlib.sha256(embedding.read_bytes()).hexdigest()
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
         selected = cases if exe == original else [
@@ -358,7 +414,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         else:
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
-        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots",
+        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots", "incremental_roots",
                         "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"],
                        cwd=host, env=env, check=True, timeout=30)
         # All module compilations use the same private input and output paths.

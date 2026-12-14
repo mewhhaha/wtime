@@ -6,6 +6,7 @@ import types.features;
 import types.types;
 import aot.store_layout;
 import aot.store_inline;
+import aot.store_incremental;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -148,7 +149,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     return true;
 }
 
-fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
+fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
               order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
@@ -217,6 +218,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
             break;
         }
     }
+    let shared = if session.shared_restore { x64_new_label(a) } else { -1 };
+    if session.enabled { session_begin(session,a,m,dispatch); }
     x64_bind(a,first);
     // Text order may differ from the module's definition order. Calls,
     // exports and the ABI descriptor always use the original indices.
@@ -224,7 +227,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     for pos in m.functions.len {
         let i = if order.len == 0 { pos } else { order[pos] as i64 };
         let id = m.functions[i];
-        if order.len != 0 && plan.mapped {
+        if (session.enabled || order.len != 0) && plan.mapped {
             // The validator indexes roots by instruction, independently of
             // generated code order. Seek to this body's first safepoint.
             var lo: i64 = 0;
@@ -259,17 +262,25 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         store_definition(a,m,m.subtypes[id],labels[idx],done);
+        if session.enabled && session_reuse(session,a,m,i,labels[idx],costs) { continue; }
+        let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
         let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
         if !wtype::err_is_ok(err) { return false; }
+        if session.enabled { session_save(session,a,base); }
     }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
-        store_import(a,m,m.subtypes[plan.func_types[i]],i,done);
+        store_import(a,m,m.subtypes[plan.func_types[i]],i,done,shared);
     }
     for lbl,i in dispatch {
         if lbl < 0 { continue; }
         x64_bind(a,lbl);
-        store_import(a,m,m.subtypes[i],-1,done);
+        store_import(a,m,m.subtypes[i],-1,done,shared);
+    }
+    if shared >= 0 {
+        x64_bind(a,shared);
+        store_restore_context(a,R10,0);
+        x64_ret(a);
     }
     let faults: i64[10] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack,alloc_fail,traps.unaligned];
     let codes: u32[10] = [1,2,3,4,5,6,7,8,12,13];
@@ -341,6 +352,13 @@ fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {
 fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&,
                  component: bool = false, defined_order: const u32[:] = [],
                  inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "") -> bool {
+    var session = StoreSession {};
+    return store_compile_session(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data);
+}
+
+fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                          elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
@@ -385,7 +403,7 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
         }
         for i in n { if seen[i] == 0 { order.push(i as u32); } }
     }
-    if profile.isa != 0 || !store_emit(eng,profile,elf,component,order,inlines,error) {
+    if profile.isa != 0 || !store_emit(session,eng,profile,elf,component,order,inlines,error) {
         if error.len == 0 { error.append("unsupported x64 Store module"); }
         return false;
     }
@@ -397,11 +415,48 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
 fn store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
                      omit_version: bool = false, defined_order: const u32[:] = [],
                      inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "") -> bool {
+    var session = StoreSession {};
+    return store_precompile_session(session,raw,profile,out,error,omit_version,defined_order,inlines,pgo_data);
+}
+
+fn store_precompile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                             out: u8[>..]&, error: u8[>..]&, omit_version: bool, defined_order: const u32[:],
+                             inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
     var elf: u8[>..] = [];
-    if !store_compile(raw,profile,elf,error,false,defined_order,inlines,pgo_data) { return false; }
+    if !store_compile_session(session,raw,profile,elf,error,false,defined_order,inlines,pgo_data) { return false; }
     var version: u8[>..] = [];
     store_version(profile,version,omit_version,inlines);
     var hash: u8[>..] = [];
     wrt::sha256(raw,hash);
     return write_module_image(out,elf,version,hash,profile.isa);
+}
+
+fn store_precompile_snapshot(s: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                              out: u8[>..]&, error: u8[>..]&, order: const u32[:],
+                              inlines: const CrossModuleInline[:], pgo: const u8[:]) -> bool {
+    if !store_precompile_session(s,raw,profile,out,error,false,order,inlines,pgo) { return false; }
+    if s.enabled {
+        var sum: u8[>..] = [];
+        wrt::sha256(s.next,sum);
+        s.next.append(sum);
+    }
+    return true;
+}
+
+// Keep one generation in memory per embedding-owned session. An invalid
+// edit leaves the previous successful snapshot available for the next call.
+fn store_precompile_resident(s: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                              out: u8[>..]&, error: u8[>..]&, shared: bool = false,
+                              order: const u32[:] = [], inlines: const CrossModuleInline[:] = [],
+                              pgo: const u8[:] = "") -> bool {
+    s.next.clear();
+    s.reused = 0;
+    s.shared_restore = shared;
+    s.enabled = session_key(raw,"resident",profile,shared,order,inlines,pgo,s.next);
+    if !store_precompile_snapshot(s,raw,profile,out,error,order,inlines,pgo) { return false; }
+    if s.enabled {
+        s.previous.clear();
+        s.previous.append(s.next);
+    }
+    return true;
 }
