@@ -28,6 +28,71 @@ fn store_atomic_event(a: X64Asm&, sub: u16) {
     x64_push(a,RAX);
 }
 
+// Standalone programs and Library Protocol guests share Linux private
+// futex queues. RSI is the checked address, RCX the expected value or
+// wake count, and R8 the signed timeout in nanoseconds.
+fn x64_atomic_event(a: X64Asm&, sub: u16) {
+    let done = x64_new_label(a);
+    x64_mov_rr(a,true,RDI,RSI);
+    if sub == 0 {
+        let wake = x64_new_label(a);
+        x64_mov_rr(a,false,RDX,RCX);
+        x64_cmp_ri(a,false,RDX,0x7fffffff);
+        x64_jcc(a,CC_BE,wake);
+        x64_mov_ri32(a,RDX,0x7fffffff);
+        x64_bind(a,wake);
+        x64_mov_ri32(a,RSI,129); // FUTEX_WAKE_PRIVATE
+        x64_mov_ri32(a,RAX,202);
+        x64_syscall(a);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_GE,done);
+        x64_xor_rr(a,false,RAX,RAX);
+    } else {
+        let retry = x64_new_label(a);
+        let mismatch = x64_new_label(a);
+        let timed = x64_new_label(a);
+        let wide = sub == 2;
+        x64_mov_rr(a,wide,R9,RCX);
+        x64_mov_ri32(a,RSI,128); // FUTEX_WAIT_PRIVATE
+        x64_sub_ri(a,true,RSP,16);
+        x64_xor_rr(a,false,R10,R10); // Null timespec for an infinite wait.
+        x64_test_rr(a,true,R8,R8);
+        x64_jcc(a,CC_L,retry);
+        x64_mov_rr(a,true,RAX,R8);
+        x64_xor_rr(a,false,RDX,RDX);
+        x64_mov_ri32(a,R10,1000000000);
+        x64_div(a,true,R10);
+        x64_mov_mr(a,true,RSP,0,RAX);
+        x64_mov_mr(a,true,RSP,8,RDX);
+        x64_mov_rr(a,true,R10,RSP);
+        x64_bind(a,retry);
+        // Linux compares the low word. Check all 64 bits before
+        // sleeping and again after each signal interruption.
+        x64_mov_rm(a,wide,RAX,RDI,0);
+        x64_cmp_rr(a,wide,RAX,R9);
+        x64_jcc(a,CC_NE,mismatch);
+        x64_test_rr(a,true,R8,R8);
+        x64_jcc(a,CC_E,timed);
+        x64_mov_rr(a,false,RDX,R9);
+        x64_mov_ri32(a,RAX,202);
+        x64_syscall(a);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_E,done);
+        x64_cmp_ri(a,true,RAX,-4); // EINTR
+        x64_jcc(a,CC_E,retry);
+        x64_cmp_ri(a,true,RAX,-110); // ETIMEDOUT
+        x64_jcc(a,CC_E,timed);
+        x64_bind(a,mismatch);
+        x64_mov_ri32(a,RAX,1);
+        x64_jmp(a,done);
+        x64_bind(a,timed);
+        x64_mov_ri32(a,RAX,2);
+    }
+    x64_bind(a,done);
+    if sub != 0 { x64_add_ri(a,true,RSP,16); }
+    x64_push(a,RAX);
+}
+
 // Aligned x64 loads are atomic. Stores use xchg, which has an implicit
 // lock with a memory operand. A locked cmpxchg publishes each successful
 // update and supplies the next observed value if we have to retry.
@@ -81,7 +146,7 @@ fn store_atomic_update(a: X64Asm&, kind: u16, width: u8) {
 }
 
 fn store_atomic(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
-    wide: bool, bounds: i64, unaligned: i64, unreachable_trap: i64, spectre: bool) {
+    wide: bool, bounds: i64, unaligned: i64, unreachable_trap: i64, spectre: bool, store: bool) {
     let sub = ins.opcode-0xfe00;
     if sub == 3 { a.code.append("\x0f\xae\xf0"); return; } // mfence
     let mt,_ = wdec::mod_memory_type(m,ins.b);
@@ -108,7 +173,8 @@ fn store_atomic(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     x64_mov_rr(a,true,RSI,R12);
     x64_add_rr(a,true,RSI,RAX);
     if sub >= 16 { store_atomic_update(a,kind,width); }
-    else if mt.shared { store_atomic_event(a,sub); }
+    else if mt.shared && store { store_atomic_event(a,sub); }
+    else if mt.shared { x64_atomic_event(a,sub); }
     else {
         x64_xor_rr(a,false,RAX,RAX);
         x64_push(a,RAX); // notify on a private memory

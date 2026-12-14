@@ -502,8 +502,8 @@ fn x64_compile_func(
         }
         if op == 0x00 {
             x64_jmp(a, traps.unreachable);
-        } else if store && op >= 0xfe00 && op <= 0xfe4e {
-            store_atomic(a,m,ins,memory64,traps.bounds,traps.unaligned,traps.unreachable,spectre);
+        } else if op >= 0xfe00 && op <= 0xfe4e {
+            store_atomic(a,m,ins,memory64,traps.bounds,traps.unaligned,traps.unreachable,spectre,store);
         } else if op >= 0xfa00 && op <= 0xfa13 {
             vec_relaxed(a,ins);
         } else if op >= 0xfd00 && op <= 0xfdff {
@@ -1701,7 +1701,8 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n") },
         unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n") },
         invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n") },
-        unaligned: -1,
+        // The original executable reports protocol message 13 here.
+        unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n") },
     };
     let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);

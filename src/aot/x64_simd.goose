@@ -562,11 +562,9 @@ fn vec_relaxed(a: X64Asm&, ins: wdec::Instruction) {
         x64_vec_stack(a,true,0,0);
     } else if sub <= 12 { let _ = vec_integer(a,82); }
     else if sub <= 16 {
-        x64_vec_stack(a,false,0,16);
-        x64_vec_stack(a,false,1,0);
-        x64_sse_op(a,if sub >= 15 { 0x66 } else { 0 },if (sub&1) != 0 { 0x5d } else { 0x5f },0,1);
-        x64_add_ri(a,true,RSP,16);
-        x64_vec_stack(a,true,0,0);
+        // Match the reference engine's deterministic NaN and signed zero policy.
+        let ops: u16[4] = [232,233,244,245];
+        let _ = vec_float(a,ops[sub-13]);
     } else if sub == 17 { let _ = vec_integer(a,130); }
     else {
         let add = sub == 19;

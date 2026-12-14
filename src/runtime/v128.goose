@@ -341,40 +341,18 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
 fn eval_simd_binary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64, u64 {
     var rlo: u64 = 0;
     var rhi: u64 = 0;
-    let sub = op & 0xFF;
-
-    // Relaxed SIMD binary (0xFA..)
-    if op >= 0xFA00 && op <= 0xFAFF {
+    var sub = op & 0xFF;
+    if op >= 0xfa0d && op <= 0xfa10 {
+        // Use the ordinary min/max paths for canonical NaNs and signed zero.
+        let ops: u16[4] = [232,233,244,245];
+        sub = ops[sub-13];
+    } else if op >= 0xFA00 && op <= 0xFAFF {
         if sub == 0 {
             // i8x16.relaxed_swizzle
             for i in 16 {
                 let idx = v128_get_u8(b_lo, b_hi, i);
                 let val: u8 = if idx < 16 { v128_get_u8(a_lo, a_hi, idx) } else { 0 };
                 v128_set_u8(rlo, rhi, i, val);
-            }
-            return rlo, rhi;
-        }
-        if sub == 13 || sub == 14 {
-            // f32x4.relaxed_min / relaxed_max
-            for i in 4 {
-                let ab = v128_get_u32(a_lo, a_hi, i);
-                let bb = v128_get_u32(b_lo, b_hi, i);
-                let fa = binary::f32_of_bits(ab);
-                let fb = binary::f32_of_bits(bb);
-                let res = if sub == 13 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
-                v128_set_u32(rlo, rhi, i, res);
-            }
-            return rlo, rhi;
-        }
-        if sub == 15 || sub == 16 {
-            // f64x2.relaxed_min / relaxed_max
-            for i in 2 {
-                let ab = v128_get_u64(a_lo, a_hi, i);
-                let bb = v128_get_u64(b_lo, b_hi, i);
-                let fa = binary::f64_of_bits(ab);
-                let fb = binary::f64_of_bits(bb);
-                let res = if sub == 15 { if fa < fb { ab } else { bb } } else { if fa > fb { ab } else { bb } };
-                v128_set_u64(rlo, rhi, i, res);
             }
             return rlo, rhi;
         }

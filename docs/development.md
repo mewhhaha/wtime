@@ -586,6 +586,27 @@ The [Store call adapters](../src/aot/store_calls.goose) support up to 64 scalar 
 
 The [precompiled comparison](../scripts/check_precompiled.py) checks [floats](../tests/fixtures/precompiled/float.wat), [shared tables](../tests/fixtures/precompiled/shared.wat) and [18 mixed parameters and results](../tests/fixtures/precompiled/wide.wat). The component fixtures use the Rust wat crate’s parse_file output. The comparison runs each component with both compilers, then combines one fresh module from each compiler in a test bundle on the Goose host. Swapping the producers checks both call directions. A separate generated core program uses 20 arguments and results, including a zero-argument call that grows the operand stack. The [C callback](../tests/fixtures/c-api/callback.c) checks 18 values through an indirect call to the host.
 
+### Native AOT differential matrix
+
+The [replay script](../scripts/check_aot_matrix.py) uses a temporary copy of Rust v0.15.0. A [test hook](../tests/fixtures/aot/capture.rs.in) records the inputs and expected interpreter results before the Rust test runs its own native compiler configurations. The original C driver and Rust comparisons stay in place. Capture requires Linux x64, Cargo, a C compiler and a fresh output directory. The default comparison returns an error on any discrepancy.
+
+```sh
+python3 -B scripts/check_aot_matrix.py --reference "$RUST" --save build/aot-traces --aot "$RUST_AOT"
+python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --aot build/wtime-aot
+```
+
+All 54 original Rust tests in `x64::tests_oracle` passed. **52** use the shared comparison helper. They generated **62 sequences and 1,508 calls**. The other two test command-line integer parsing and Store allocation size. Separate Rust assertions on generated code, heap size overrides, incremental state and ISA-specific options are outside this replay. The driver checks result bits, arithmetic NaN rules, callback order and arguments, traps with untouched output buffers, exported globals and memory ranges. Each sequence runs on a new library instance. The call total below counts only complete passing sequences.
+
+| Linux x64 producer | Sequences | Calls | Groups with all captured sequences passing |
+| --- | ---: | ---: | ---: |
+| Rust v0.15.0 | 62/62 | 1,508 | 52/52 |
+| Goose `1592fd5` | 53/62 | 1,390 | 43/52 |
+| Goose with native atomics and relaxed SIMD min/max | 55/62 | 1,405 | 45/52 |
+
+The same seven x64 discrepancies occurred by default and with each of `--flag baseline`, `--flag opt-size`, `--flag guard-pages` and `--flag spectre-mitigations`. Two GC modules fail at passive element initialization. Five compile but return incorrect values on descriptor, allocation or field operations. The native Library Protocol emitter lacks the managed Store’s GC implementation. CI uses `--check-progress` to print the failures and require exactly the documented set while the default command requires full agreement.
+
+For an exploratory ARM64 comparison, reuse the traces with `--backend aarch64` and an ARM64 C compiler and runner as described below. Under QEMU, Goose passed 35/62 sequences. Rust ARM64 passed 50/62 against the same x64 interpreter traces. Rust ARM64 rejects ten GC or threading modules for the library target and differs on two SIMD memory ranges. This cross-check does not replace the target’s own native tests.
+
 ### Native tables, memory and exceptions
 
 Run the [native comparison](../scripts/check_native_tables.py) against the original v0.15.0 source and its debug AOT compiler. Set the backend to `aarch64` on ARM64. For cross testing on x64, add `--qemu qemu-aarch64 --cc 'zig cc -target aarch64-linux-gnu'` and set `QEMU_LD_PREFIX` to an ARM64 sysroot.
