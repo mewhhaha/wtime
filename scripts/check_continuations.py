@@ -95,6 +95,38 @@ fn main() {
         }
         if !inject { assert_eq!(args,[Value::I32(-11)]); }
     }
+    // Keep the module context alive through the instance, then collect
+    // before resume and again after consuming the continuation.
+    let engine = Engine::new(Config { features: FeatureSet::all_phase3_core(), ..Config::default() }).unwrap();
+    let dir = std::path::PathBuf::from(std::env::args_os().nth(2).unwrap());
+    for name in ["branch/captured_try_table_one", "branch/captured_try_table_four",
+                 "branch/try_table_depth_1", "branch/try_table_depth_4", "branch/try_table_depth_5",
+                 "bench_wasm/integration/cross_module_consumer"] {
+        let mut s = Store::new(&engine);
+        let mut linker = Linker::new(&engine);
+        let cross_module = name.ends_with("consumer");
+        if cross_module {
+            let bytes = std::fs::read(dir.join("bench_wasm/integration/cross_module_provider.wasm")).unwrap();
+            let provider = linker.instantiate(&mut s,&engine.compile(&bytes).unwrap()).unwrap();
+            linker.define("provider","yield",provider.export(&s,"yield").unwrap()).unwrap();
+        }
+        let bytes = std::fs::read(dir.join(format!("{name}.wasm"))).unwrap();
+        let i = linker.instantiate(&mut s,&engine.compile(&bytes).unwrap()).unwrap();
+        let RunOutcome::Suspended { continuation,.. } = cross::call(&mut s,i,"run",&[]).unwrap() else { panic!() };
+        let root = s.root(continuation).unwrap();
+        let v = Value::Ref(RefValue::Gc(root.reference()));
+        s.release_published(&[v]);
+        s.collect().unwrap();
+        let charge = s.continuation_bytes();
+        let answer = if cross_module { 77 } else { 29 };
+        assert_eq!(cross::call(&mut s,i,"resume",&[v]).unwrap(), RunOutcome::Returned(vec![Value::I32(answer)]));
+        s.collect().unwrap();
+        println!("{charge} {}",s.continuation_bytes());
+        assert_eq!(cross::call(&mut s,i,"resume",&[v]).unwrap_err().kind, ErrorKind::Trap);
+        drop(root);
+        s.collect().unwrap();
+        assert_eq!((s.continuation_bytes(),s.gc_payload_bytes()),(0,0));
+    }
 }
 """
 
@@ -121,8 +153,8 @@ def measure(root, tmp):
     binary = tmp / "measure"
     subprocess.run(["rustc", "--edition=2024", "-o", binary, source, "-L", f"dependency={lib.parent}/deps",
                     "--extern", f"wtime_runtime={lib}"], cwd=root, check=True)
-    numbers = subprocess.check_output([binary, tmp / "boundary.wasm"], text=True, timeout=30).split()
-    if len(numbers) != 15 or not all(0 < int(n) < 1 << 32 for n in numbers):
+    numbers = subprocess.check_output([binary, tmp / "boundary.wasm", root / "tests/fixtures/performance"], text=True, timeout=30).split()
+    if len(numbers) != 27 or not all(0 < int(n) < 1 << 32 for n in numbers):
         raise AssertionError(f"unexpected continuation charges: {numbers}")
     print("Rust continuation charges", *numbers, flush=True)
     return numbers
@@ -137,9 +169,9 @@ def main():
     args = parser.parse_args()
     root = args.reference.resolve() / "crates/wtime-runtime"
     rust = subprocess.run(["cargo", "test", "--locked", "--all-features", "--test", "performance",
-                           "--", "p116::", "p117::", "p118::", "p119::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
+                           "--", "p024::", "p116::", "p117::", "p118::", "p119::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
     print(rust.stdout, end="")
-    if "12 passed; 0 failed; 0 ignored;" not in rust.stdout:
+    if "20 passed; 0 failed; 0 ignored;" not in rust.stdout:
         raise AssertionError("unexpected number of continuation tests")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)

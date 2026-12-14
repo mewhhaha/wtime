@@ -20,7 +20,7 @@ fn require(err: wtype::Error) {
     if !wtype::err_is_ok(err) { print("interaction error: ",err.kind," ",err.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&, file: const u8[:]) -> i64 {
+fn load(eng: wrt::Engine&, file: const u8[:]) -> wrt::ModuleHandle {
     let argv = args();
     var path: u8[>..] = [];
     format(path,argv[1],"/",file,".wasm");
@@ -31,7 +31,7 @@ fn load(eng: wrt::Engine&, file: const u8[:]) -> i64 {
     return id;
 }
 
-fn instantiate(eng: wrt::Engine&, s: wrt::Store&, id: i64) -> i64 {
+fn instantiate(eng: wrt::Engine&, s: wrt::Store&, id: wrt::ModuleHandle) -> i64 {
     let inst,e = wrt::instantiate_module(eng,s,id);
     require(e);
     return inst;

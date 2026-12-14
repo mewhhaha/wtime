@@ -24,7 +24,7 @@ fn read(name: const u8[:], out: u8[>..]&) {
     assert(read_file(path,out));
 }
 
-fn compile(eng: wrt::Engine&, name: const u8[:]) -> i64 {
+fn compile(eng: wrt::Engine&, name: const u8[:]) -> wrt::ModuleHandle {
     var bytes: u8[>..] = [];
     read(name,bytes);
     let m,e = wrt::engine_compile_module(eng,bytes);
@@ -32,7 +32,7 @@ fn compile(eng: wrt::Engine&, name: const u8[:]) -> i64 {
     return m;
 }
 
-fn instance(eng: wrt::Engine&, s: wrt::Store&, m: i64) -> i64 {
+fn instance(eng: wrt::Engine&, s: wrt::Store&, m: wrt::ModuleHandle) -> i64 {
     let inst,e = wrt::instantiate_module(eng,s,m);
     expect(e);
     return inst;
@@ -80,7 +80,7 @@ fn proposal(test: const u8[:], j: i64) {
     expect(wrt::engine_init(eng,cfg));
     var s = wrt::Store {};
     wrt::store_init(s,eng);
-    var m: i64 = 0;
+    var m = wrt::ModuleHandle {};
     if test == "worker" {
         var shared: u8[>..] = [];
         read("fixtures/feature_profiles/threads.wasm",shared);

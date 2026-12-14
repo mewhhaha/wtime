@@ -1258,7 +1258,8 @@ fn bh_add_diag(out: BranchHints&, msg: const u8[:]) {
     out.diag_ends.push(out.diag_bytes.len);
 }
 
-fn parse_branch_hint_section(m: const Module&, payload: const u8[:], out: BranchHints&) -> wtype::Error {
+fn parse_branch_hint_section(m: const Module&, bodies: const FunctionBodyRec[:], imported: u32,
+    offsets: const u32[:], first_insn: i64, payload: const u8[:], out: BranchHints&) -> wtype::Error {
     var r = reader_new(payload, wtype::features_all_phase3_core());
     let fn_cnt, e0 = r_count(r);
     if !wtype::err_is_ok(e0) { return e0; }
@@ -1273,14 +1274,14 @@ fn parse_branch_hint_section(m: const Module&, payload: const u8[:], out: Branch
         }
         has_last_fn = true;
         last_fn = fidx;
-        if fidx < m.imported_funcs {
+        if fidx < imported {
             return wtype::err_new(wtype::ErrorKind.Decode, "hint targets imported function");
         }
-        let local: i64 = fidx - m.imported_funcs;
-        if local >= m.bodies.len {
+        let local: i64 = fidx - imported;
+        if local >= bodies.len {
             return wtype::err_new(wtype::ErrorKind.Decode, "hint function out of bounds");
         }
-        let body = m.bodies[local];
+        let body = bodies[local];
         let h_cnt, eh = r_count(r);
         if !wtype::err_is_ok(eh) { return eh; }
         var has_last_off = false;
@@ -1306,7 +1307,7 @@ fn parse_branch_hint_section(m: const Module&, payload: const u8[:], out: Branch
             let abs_off = body.body_span.start + off;
             var matched = false;
             for i in body.insns_start..body.insns_start + body.insns_len {
-                let ioff: i64 = m.insn_offsets[i];
+                let ioff: i64 = offsets[i - first_insn];
                 let op = m.insns[i].opcode;
                 if ioff == abs_off && (op == 0x04 || op == 0x0D) {
                     matched = true;
@@ -1333,9 +1334,22 @@ fn parse_branch_hint_section(m: const Module&, payload: const u8[:], out: Branch
 }
 
 fn inspect_branch_hints(m: const Module&, out: BranchHints&) {
+    inspect_branch_hints_in(m,m.bytes,m.customs,m.bodies,m.imported_funcs,m.insn_offsets,0,out);
+}
+
+// In the engine pool instruction indices are relocated, while byte spans
+// and function indices are still relative to the original module.
+fn inspect_branch_hints_in(m: const Module&, raw: const u8[:], sections: const CustomSectionRec[:],
+    bodies: const FunctionBodyRec[:], imported: u32, offsets: const u32[:], first_insn: i64, out: BranchHints&) {
+    out.hints.clear();
+    out.ignored_sections = 0;
+    out.diag_bytes.clear();
+    out.diag_starts.clear();
+    out.diag_ends.clear();
     var matching: i64[>..] = [];
-    for i in m.customs.len {
-        let nm = mod_slice(m, m.customs[i].name);
+    for i in sections.len {
+        let name = sections[i].name;
+        let nm = raw[name.start..name.end];
         if nm == "metadata.code.branch_hint" {
             matching.push(i);
         }
@@ -1346,12 +1360,12 @@ fn inspect_branch_hints(m: const Module&, out: BranchHints&) {
         return;
     }
     for idx in matching {
-        let sec = m.customs[idx];
-        if m.bodies.len > 0 && sec.data.start > m.bodies[0].body_span.start {
+        let sec = sections[idx];
+        if bodies.len > 0 && sec.data.start > bodies[0].body_span.start {
             out.ignored_sections += 1;
             bh_add_diag(out, "Decode: branch hint section must precede code");
         } else {
-            let e = parse_branch_hint_section(m, mod_slice(m, sec.data), out);
+            let e = parse_branch_hint_section(m,bodies,imported,offsets,first_insn,raw[sec.data.start..sec.data.end],out);
             if !wtype::err_is_ok(e) {
                 out.ignored_sections += 1;
                 var msg: u8[>..] = [];

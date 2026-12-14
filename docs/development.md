@@ -179,15 +179,25 @@ Run `python3 -B scripts/check_runtime_limits.py /path/to/rust-checkout`. The [ad
 
 ### Store ownership and core exceptions
 
+Use `engine_compile_module` to obtain a `ModuleHandle`. Copies refer to the same validated definitions and control destinations. Keep the Engine and its backing pool alive while using them. A module at slot zero in one Engine previously resolved to the unrelated module at slot zero in another. Instantiation now reports a Link error and host function, tag and GC layout creation report a Host error. Each worker has its own module pool identity even when it shares memory. Numeric module indices used inside script and component plans remain local to the Engine.
+
+Import [`runtime.inspect`](../src/runtime/inspect.goose) to inspect a compiled module. `module_exports` and `module_function_imports` visit declarations in source order without running start. The latter visits ordinary and exact function imports, passing the module name, field name, type index, parameters and results. Names and signatures are borrowed during each visit. `module_branch_hints` replaces the contents of a caller-owned `wdec::BranchHints`. Pooled modules with branch hint metadata retain their source offsets for inspection. `module_source_bytes` reports the binary length and `module_lowered_control_bytes` reports the size of the two Goose control maps.
+
+For linked code, `store_instance_function` looks up a function by index, including private functions. `store_instance_exports` visits named handles. `store_external_type` fills a caller-owned `ExternalType` with the selected descriptor, including the live minimum for memories and tables. Read only the fields for its current kind. Use `params` and `results` for functions and tags.
+
 Import `runtime.invoke` to call core functions from an embedder. Use `store_export_func` to get a `FuncHandle`, then pass it to `invoke_handle` or `invoke_handle_with_outcome`. The latter accepts the same callback dispatcher as `invoke_func_with_outcome`. Both check the Store identity, slot and generation before dispatch. Use `store_export_handle` for other exports such as memories and tags.
 
 The [core API harness](../src/test_core_api.goose) creates two Stores that both export `add` at slot zero. Reusing the bare address in the other Store returned 3 for inputs 1 and 2. Passing the first Store's handle to the second now returns a Host error. A second check retains an export from a failing start callback. A new function at the same slot gets a different generation, so only its new handle succeeds. Instance indices and the bare addresses used by `store_instance_export` and `invoke_func` are still local to one Store. Keep the original Store with those indices.
 
 Run `python3 -B scripts/check_core_api.py /path/to/rust-checkout` for the ten core, five exception and one caught-reference tests in a default Rust build. The [adapter](../scripts/check_core_api.py) runs each Rust test target and passes the same fixture directory to Goose. Coverage includes unaligned accesses, growth before atomic access, every fuel budget from 0 to 24 for the fused instruction pairs, exception identity and payloads, and a guest catching a host exception. The caught reference survives collection before any other runtime operation, returns 91 on read and is reclaimed after explicit release. The adapter also runs the caught-reference test with all Rust features to exercise both the decoded and reference executors against the same ownership assertions.
 
+The adapter runs two library and three integration tests from p017. Goose checks a copied 1,000-function module, a retained host type after the handle leaves scope, execution in multiple Stores, foreign module rejection and suspension. The Engine retains pooled definitions for its lifetime. Rust can reclaim an individual module after its last owner drops. The Rust reference counts and final deallocation are outside this comparison.
+
+The eight p022 tests run with all Rust features. Goose checks the shared behaviors on its default engine, including a 64 KiB memory image, collection during host reentry, table mutation, stale or foreign references, and recovery after heap and continuation budget failures. The [continuation adapter](#continuation-budgets-and-unwinding) checks the imported suspension tag across two modules.
+
 Four more tests from Rust's `performance/p020.rs` check observable instruction boundaries. The [Goose harness](../src/test_core_api.goose) checks the first four bytes of memory for every fuel budget from zero through seven. The store takes effect at three units and the function returns at six. A separate callback cancels execution before the next write. With the operand stack limited to two, the caller retains a value while the callee pushes two more. Fuel exhaustion wins at four units and the operand stack limit wins at five. The last case compares 1,024 ordinary and tail calls at a call depth limit of 16.
 
-The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. Goose keeps definitions in the Engine and has no separate Rust Module handle to drop. The default Rust configuration omits the optional dispatch counter assertion.
+The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. The default Rust configuration omits the optional dispatch counter assertion.
 
 ### Typed core functions
 
@@ -226,7 +236,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), nine [p020 and p023 cases](#store-ownership-and-core-exceptions) and twelve [p116 through p119 cases](#continuation-budgets-and-unwinding).
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions) and twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding).
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |
@@ -1439,16 +1449,23 @@ The harness exercises repeated capture, rooting, cancellation, reset and collect
 
 Call `wrt::continuation_bytes(store)` for the retained byte charge across live handles. A successful bind transfers the suspended body to the new handle. The old handle still owns its signature until collection. A failed bind preserves the ready handle. Resume checks the frame limit before taking the body. After that transfer, failure to restore local slots or labels consumes the handle. Throwing into a fresh continuation before its first instruction leaves the bound argument capacity charged until collection.
 
-Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after building the tools. For a separate build directory, add `--runner /path/to/wtime-conformance`. The [adapter](../scripts/check_continuations.py) runs 12 Rust tests from p116 through p119 with all features. It measures 15 retained byte counts separately with the default Rust library. The [Goose harness](../src/test_continuation_api.goose) compares those counts and the observable runtime outcomes. These include collection during reentry, 31 fuel budgets with full 64 KiB memory comparisons, cancellation, stale and foreign references, failure recovery, exception identity and single-use resumption.
+Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after building the tools. For a separate build directory, add `--runner /path/to/wtime-conformance`. The [adapter](../scripts/check_continuations.py) runs 20 Rust tests from p024 and p116 through p119 with all features. It measures 27 retained byte counts separately with the default Rust library. The [Goose harness](../src/test_continuation_api.goose) compares those counts and the observable runtime outcomes. These include collection during reentry, 31 fuel budgets with full 64 KiB memory comparisons, cancellation, stale and foreign references, failure recovery, exception identity and single-use resumption.
 
 | Operation on Linux x64 | Default Rust and Goose byte charge |
 | --- | ---: |
+| p022 capture across two modules | 436 |
+| p024 capture with one or four catch clauses | 820 |
+| p024 capture with one nested handler | 820 |
+| p024 capture with four or five nested handlers | 1,076 |
+| p022 and p024 after resume and collection with the consumed handle rooted | 280 |
 | p118 capture | 564 |
 | Bind one object, keeping both handles | 936 |
 | Collect the old handle | 656 |
 | Resume the bound handle | 244 |
 | p119 nested capture | 1,264 |
 | Throw into the suspended frames and catch | 280 |
+
+The p024 fixtures also check overlapping branch results, loop parameters, branch table targets and catch order. In each of the six new capture cases a second resume traps. After releasing the root and collecting, both the continuation charge and the live GC payload fall to zero.
 
 The original pooled estimate charged 288 bytes for the p118 capture and admitted a bind under a 564-byte limit. Goose now tracks signature, argument buffer and segment charges separately from the shared storage pools. The policy follows the default 64-bit Rust layout, including 144-byte frames. The all-feature Rust build has 184-byte frames. Cross-build byte counts, arbitrary allocation histories and the Rust compact executor's dispatch counters remain outside this comparison.
 

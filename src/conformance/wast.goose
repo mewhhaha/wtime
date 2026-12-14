@@ -435,7 +435,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                     res.failed += 1;
                     continue;
                 }
-                mid = compiled;
+                mid = compiled.index;
                 if definition {
                     sc.workers[scope].last_definition = mid;
                     if mname_node >= 0 {

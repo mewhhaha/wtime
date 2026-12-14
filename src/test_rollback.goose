@@ -15,13 +15,13 @@ fn require(ok: bool, label: const u8[:]) {
     if !ok { print("rollback: ", label); exit(1); }
 }
 
-fn compile(eng: wrt::Engine&, bytes: const u8[:]) -> i64 {
+fn compile(eng: wrt::Engine&, bytes: const u8[:]) -> wrt::ModuleHandle {
     let m, e = wrt::engine_compile_module(eng, bytes);
     if !wtype::err_is_ok(e) { print("compile ", e.msg); exit(1); }
     return m;
 }
 
-fn trap(eng: wrt::Engine&, s: wrt::Store&, m: i64) {
+fn trap(eng: wrt::Engine&, s: wrt::Store&, m: wrt::ModuleHandle) {
     let _, e = wrt::instantiate_module(eng, s, m);
     require(e.kind == wtype::ErrorKind.Trap, "expected trap");
 }
@@ -91,7 +91,7 @@ fn imported_table(eng: wrt::Engine&) {
 
 // The provider/start pairs are the original binary inputs constructed by
 // the failed_start_escaping_* tests in Rust v0.15.0's runtime lib.rs.
-fn fixture(eng: wrt::Engine&, name: const u8[:], part: const u8[:]) -> i64 {
+fn fixture(eng: wrt::Engine&, name: const u8[:], part: const u8[:]) -> wrt::ModuleHandle {
     var path: u8[>..] = [];
     format(path, "tests/fixtures/rollback/", name, "-", part, ".wasm");
     var bytes: u8[>..] = [];

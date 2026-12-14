@@ -26,6 +26,7 @@ struct CanonicalGroup {
 // ---- Multi-module validated pool (flat arenas) ----
 
 struct ModuleEntry {
+    hint_offsets_start: i64 = -1,
     bytes_start: i64 = 0,
     bytes_len: i64 = 0,
     subtypes_start: i64 = 0,
@@ -73,10 +74,20 @@ struct ModuleEntry {
     imported_tags: u32 = 0,
 }
 
+// Copies share the immutable definitions in the originating Engine.
+struct ModuleHandle {
+    pool: u64 = 0,
+    index: i64 = -1,
+}
+
 root struct Engine {
+    // Workers can import memory under a shared engine ID, but each has
+    // its own module pool. Keep its original identity for module handles.
+    module_pool_id: u64 = 0,
     config: wtype::Config = wtype::Config {},
     modules: ModuleEntry[>..] = [],
     pool: wdec::Module&,
+    hint_offsets: u32[>..] = [],
     ctrl_else: i64[>..] = [],
     ctrl_end: i64[>..] = [],
 
@@ -152,6 +163,7 @@ fn engine_init(eng: Engine&, cfg: wtype::Config) -> wtype::Error {
     if !wtype::err_is_ok(ef) { return ef; }
     if eng.engine_id == 0 {
         eng.engine_id = next_runtime_id;
+        eng.module_pool_id = next_runtime_id;
         next_runtime_id += 1;
     }
     eng.config = cfg;

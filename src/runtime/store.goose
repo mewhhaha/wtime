@@ -100,7 +100,22 @@ fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, 
     return 0, wtype::err_ok();
 }
 
-fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
+fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> ModuleHandle, wtype::Error {
+    if eng.module_pool_id == 0 {
+        return ModuleHandle {}, wtype::err_new(wtype::ErrorKind.Host,"uninitialized engine");
+    }
+    let index,err = engine_compile_index(eng,raw);
+    if !wtype::err_is_ok(err) { return ModuleHandle {},err; }
+    return ModuleHandle { eng.module_pool_id,index },err;
+}
+
+fn module_handle_valid(eng: const Engine&, m: ModuleHandle) -> bool {
+    m.pool != 0 && m.pool == eng.module_pool_id && m.index >= 0 && m.index < eng.modules.len
+}
+
+// Only engine-local structures such as component plans and script bindings
+// store bare indices. Embedders use engine_compile_module.
+fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     var m = wdec::Module {};
     let e_dec = wdec::decode_module(raw, eng.config.features, eng.config.limits, m);
     if !wtype::err_is_ok(e_dec) { return -1, e_dec; }
@@ -230,6 +245,14 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     entry.catches_start = cat_base;
     entry.resume_start = res_base;
     entry.locals_start = loc_base;
+    // Keep source offsets for lazy inspection only where they are needed.
+    for section in m.customs {
+        if wdec::mod_slice(m,section.name) == "metadata.code.branch_hint" {
+            entry.hint_offsets_start = eng.hint_offsets.len;
+            eng.hint_offsets.append(m.insn_offsets);
+            break;
+        }
+    }
     eng.modules.push(entry);
     return mod_id, wtype::err_ok();
 }
@@ -1313,6 +1336,14 @@ fn store_create_host_func(eng: Engine&, s: Store&, kind: u32, id: u32,
     if !wtype::err_is_ok(err) { return 0, err; }
     let fi = FuncInst { mod_id: -1, inst_id: -1, host_canonical: index, host_kind: kind, host_id: id, .. };
     return append_host_func(s, fi, params, results), wtype::err_ok();
+}
+
+fn store_create_module_host_func(eng: const Engine&, s: Store&, m: ModuleHandle, type_idx: u32,
+        kind: u32, id: u32) -> u32, wtype::Error {
+    if !module_handle_valid(eng,m) {
+        return 0,wtype::err_new(wtype::ErrorKind.Host,"module belongs to another engine");
+    }
+    return store_create_module_host_func(eng,s,m.index,type_idx,kind,id);
 }
 
 fn store_create_module_host_func(eng: const Engine&, s: Store&, mod_id: i64, type_idx: u32, kind: u32, id: u32) -> u32, wtype::Error {

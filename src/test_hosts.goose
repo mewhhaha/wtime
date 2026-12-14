@@ -17,13 +17,13 @@ fn check(ok: bool, label: const u8[:]) {
     if !ok { print("host functions: ", label); exit(1); }
 }
 
-fn compile(eng: wrt::Engine&, bytes: const u8[:]) -> i64 {
+fn compile(eng: wrt::Engine&, bytes: const u8[:]) -> wrt::ModuleHandle {
     let m, e = wrt::engine_compile_module(eng, bytes);
     if !wtype::err_is_ok(e) { print("compile: ", e.kind, " ", e.msg); exit(1); }
     return m;
 }
 
-fn instantiate(eng: wrt::Engine&, s: wrt::Store&, m: i64) -> i64 {
+fn instantiate(eng: wrt::Engine&, s: wrt::Store&, m: wrt::ModuleHandle) -> i64 {
     let i, e = wrt::instantiate_module(eng, s, m);
     if !wtype::err_is_ok(e) { print("instantiate: ", e.kind, " ", e.msg); exit(1); }
     return i;
@@ -96,7 +96,7 @@ fn concrete_references() {
     let f, ok = wrt::store_create_typed_host_func(eng, s, inst, 1, 1, 2);
     check(wtype::err_is_ok(ok), "typed host");
     let fields: wtype::Value[>..] = [];
-    let obj, eo = wrt::gc_alloc_struct(eng, s, m, 0, fields, false, wtype::RefVal {});
+    let obj, eo = wrt::gc_alloc_struct(eng, s, m.index, 0, fields, false, wtype::RefVal {});
     check(wtype::err_is_ok(eo), "allocate struct");
     var args: wtype::Value[1] = [wtype::val_ref(obj)];
     let ret = wrt::invoke_func_with_host(eng, s, f, args) { k, id => consume(s, k, id) };
@@ -292,7 +292,7 @@ fn interrupted_recursion() {
             polls += 1;
             if pass == 1 && polls == 4 { wtype::err_new(wtype::ErrorKind.Host,"stop") } else { wtype::err_ok() }
         };
-        check(eng.fast_fns[eng.modules[mid].bodies_start].entry >= 0,"register execution");
+        check(eng.fast_fns[eng.modules[mid.index].bodies_start].entry >= 0,"register execution");
         check(s.frames.len == 0 && s.stack.len == 0 && s.locals.len == 0,"interrupted stacks");
         if pass == 1 {
             check(polls == 4 && out.kind == wrt::OutcomeKind.Error && out.err.msg == "stop","interrupt");

@@ -1,4 +1,4 @@
-// Host-visible outcomes from Rust performance/p116.rs through p119.rs.
+// Host-visible outcomes from Rust performance tests p022, p024 and p116 through p119.
 import std;
 import os;
 import types.error;
@@ -304,7 +304,7 @@ fn fresh(inject: bool) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
     var bytes: u8[>..] = [];
-    assert(read_file(args()[17],bytes));
+    assert(read_file(args()[args().len-1],bytes));
     let m,ec = wrt::engine_compile_module(eng,bytes);
     expect(ec);
     let inst,ei = wrt::instantiate_module(eng,s,m);
@@ -448,7 +448,88 @@ fn exceptions(name: const u8[:], fuel: i64, threshold: i64, expected: i32) {
     }
 }
 
+fn pair(s: const wrt::Store&, out: wrt::RunOutcome, first: i32, second: i64) {
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Returned && out.results_len == 2);
+    assert(s.last_results[out.results_start] == wtype::val_i32(first));
+    assert(s.last_results[out.results_start+1] == wtype::val_i64(second));
+}
+
+fn branch_values() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(-1)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let overlap = load(eng,s,"branch/overlap_multivalue");
+    let both = call(eng,s,overlap,"pair",EMPTY);
+    pair(s,both,7,9);
+    let zero = call(eng,s,overlap,"zero",EMPTY);
+    assert(value(s,zero) == wtype::val_i32(11));
+    let loops = load(eng,s,"branch/loop_params_br_table");
+    let path = tag(s,loops,"path");
+    let nested = load(eng,s,"branch/nested_catch_order");
+    for j in 2 {
+        let n: i32 = if j == 0 { 0 } else { 17 };
+        let args = call(eng,s,loops,"loop_params",[wtype::val_i32(n)]);
+        pair(s,args,0,n);
+        let table = call(eng,s,loops,"table",[wtype::val_i32(if j == 0 { 0 } else { 2 })]);
+        pair(s,table,7,70);
+        let flag,e = wrt::store_get_global(s,path);
+        expect(e);
+        assert(flag == wtype::val_i32(if j == 0 { 1 } else { 0 }));
+        let caught = call(eng,s,nested,"run",[wtype::val_i32(j as i32)]);
+        assert(value(s,caught) == wtype::val_i32(if j == 0 { 1105 } else { 1117 }));
+    }
+    let plain = load(eng,s,"branch/try_table_normal");
+    let sum = call(eng,s,plain,"run",[wtype::val_i32(32)]);
+    assert(value(s,sum) == wtype::val_i32(496));
+}
+
+// p024 catch lists stay in the module, so only the number of live labels
+// affects the charge. p022 also resolves the yield tag across two modules.
+fn captured_handlers(name: const u8[:], sample: i64, external: bool = false) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(-1)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    if external {
+        let provider = load(eng,s,"bench_wasm/integration/cross_module_provider");
+        let h = tag(s,provider,"yield");
+        wrt::store_define_link(s,"provider","yield",wrt::ExternVal {kind: h.kind,addr: h.addr});
+    }
+    let inst = load(eng,s,name);
+    let suspended = call(eng,s,inst,"run",EMPTY);
+    expect(suspended.err);
+    assert(suspended.kind == wrt::OutcomeKind.Suspended);
+    if external { assert(suspended.results_len == 0); }
+    else {
+        assert(suspended.results_len == 1);
+        assert(s.last_results[suspended.results_start] == wtype::val_i32(7));
+    }
+    let v = wtype::val_ref(suspended.continuation);
+    var root = keep(s,v);
+    collect(s,1);
+    check_bytes(s,charge(sample));
+    let resumed = call(eng,s,inst,"resume",[v]);
+    assert(value(s,resumed) == wtype::val_i32(if external { 77 } else { 29 }));
+    collect(s,1);
+    check_bytes(s,charge(sample+1));
+    let stale = call(eng,s,inst,"resume",[v]);
+    assert(stale.err.kind == wtype::ErrorKind.Trap);
+    cleanup(s,root);
+}
+
 fn main() {
+    branch_values();
+    captured_handlers("branch/captured_try_table_one",15);
+    captured_handlers("branch/captured_try_table_four",17);
+    captured_handlers("branch/try_table_depth_1",19);
+    captured_handlers("branch/try_table_depth_4",21);
+    captured_handlers("branch/try_table_depth_5",23);
+    captured_handlers("bench_wasm/integration/cross_module_consumer",25,true);
+    print("p022 and p024 cross-module capture, branch values and catch order passed");
     active_local("plain",-1);
     active_local("nested",-1);
     active_local("cancel",-1);

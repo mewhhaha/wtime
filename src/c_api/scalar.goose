@@ -65,7 +65,7 @@ export fn wtime_module_validate() -> i32 {
 
 export fn wtime_module_compile() -> i64 {
     if !g_initialized { let _ = wtime_engine_init_default(); }
-    let mid, e = wrt::engine_compile_module(g_engine, g_wasm_buf);
+    let mid, e = wrt::engine_compile_index(g_engine, g_wasm_buf);
     if !wtype::err_is_ok(e) { return -1; }
     return mid;
 }

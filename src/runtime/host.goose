@@ -147,6 +147,13 @@ fn store_create_tag(s: Store&, params: const wtype::ValType[:], results: const w
     return handle(s, wtype::ExternalKind.Tag, addr), wtype::err_ok();
 }
 
+fn store_create_module_tag(eng: const Engine&, s: Store&, m: ModuleHandle, type_idx: u32) -> HostHandle, wtype::Error {
+    if !module_handle_valid(eng,m) {
+        return HostHandle {},wtype::err_new(wtype::ErrorKind.Host,"tag module engine mismatch");
+    }
+    return store_create_module_tag(eng,s,m.index,type_idx);
+}
+
 fn store_create_module_tag(eng: const Engine&, s: Store&, mod_id: i64, type_idx: u32) -> HostHandle, wtype::Error {
     if s.engine_id != eng.engine_id { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "tag module engine mismatch"); }
     if !s.features.exception_handling && !s.features.stack_switching {

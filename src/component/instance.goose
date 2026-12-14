@@ -241,7 +241,7 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, inst: ComponentInstance&, v: Co
         let sec = c.sections[i];
         if sec.id == 1 && modules.len > 0 { push_index(v, CORE_MODULE, modules[i]); }
         else if sec.id == 1 {
-            let module_id, e = wrt::engine_compile_module(eng, c.bytes[sec.span.start..sec.span.end]);
+            let module_id, e = wrt::engine_compile_index(eng, c.bytes[sec.span.start..sec.span.end]);
             if !wtype::err_is_ok(e) { return runtime_error(e); }
             push_index(v, CORE_MODULE, module_id);
         } else if sec.id == 4 { push_index(v, 4, i); }
@@ -370,7 +370,7 @@ fn compile_decoded_modules(eng: wrt::Engine&, pre: ComponentPre&) -> ComponentEr
     for i in c.sections.len {
         let sec = c.sections[i];
         if sec.id != 1 { continue; }
-        let id, e = wrt::engine_compile_module(eng, c.bytes[sec.span.start..sec.span.end]);
+        let id, e = wrt::engine_compile_index(eng, c.bytes[sec.span.start..sec.span.end]);
         if !wtype::err_is_ok(e) { return runtime_error(e); }
         pre.modules[i] = id;
     }

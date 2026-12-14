@@ -2604,6 +2604,11 @@ fn import_mismatch(kind: wdec::ImportKindTag, group: const u8[:], name: const u8
     return wtype::err_new(wtype::ErrorKind.Link,msg);
 }
 
+fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, m: ModuleHandle, component: bool = false) -> i64, wtype::Error {
+    if !module_handle_valid(eng,m) { return -1,wtype::err_new(wtype::ErrorKind.Link,"engine mismatch"); }
+    return instantiate_module_with_host(eng,s,m.index,component,H);
+}
+
 fn instantiate_module_with_host<H>(eng: Engine&, s: Store&, mod_id: i64, component: bool = false) -> i64, wtype::Error {
     if s.engine_id != eng.engine_id || mod_id < 0 || mod_id >= eng.modules.len {
         return -1, wtype::err_new(wtype::ErrorKind.Link, "engine mismatch");
@@ -2905,6 +2910,11 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
     }
 
     return inst_id, wtype::err_ok();
+}
+
+fn instantiate_module(eng: Engine&, s: Store&, m: ModuleHandle) -> i64, wtype::Error {
+    if !module_handle_valid(eng,m) { return -1,wtype::err_new(wtype::ErrorKind.Link,"engine mismatch"); }
+    return instantiate_module(eng,s,m.index);
 }
 
 fn instantiate_module(eng: Engine&, s: Store&, mod_id: i64) -> i64, wtype::Error {

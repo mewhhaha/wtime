@@ -17,7 +17,7 @@ fn compile(eng: wrt::Engine&, section: const u8[:], rejection: const u8[:] = "")
     var bytes: u8[>..] = [0,97,115,109,1,0,0,0,1];
     bytes.push(section.len as u8);
     bytes.append(section);
-    let mid, err = wrt::engine_compile_module(eng, bytes);
+    let mid, err = wrt::engine_compile_index(eng, bytes);
     if rejection.len == 0 {
         if !wtype::err_is_ok(err) { print("unexpected error ", err.kind, " ", err.msg); exit(1); }
     } else if err.kind != wtype::ErrorKind.ResourceLimit || err.msg != rejection || mid != -1 {

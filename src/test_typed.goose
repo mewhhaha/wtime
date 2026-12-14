@@ -21,7 +21,7 @@ fn expect(e: wtype::Error) {
     if !wtype::err_is_ok(e) { print("typed: ",e.kind," ",e.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&, label: const u8[:], directory: const u8[:] = "typed") -> i64 {
+fn load(eng: wrt::Engine&, label: const u8[:], directory: const u8[:] = "typed") -> wrt::ModuleHandle {
     let argv = args();
     var path: u8[>..] = [];
     format(path,argv[1],"/",directory,"/",label,".wasm");

@@ -20,7 +20,7 @@ fn require(err: wtype::Error) {
     if !wtype::err_is_ok(err) { print("shared memory: ",err.kind," ",err.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&) -> i64 {
+fn load(eng: wrt::Engine&) -> wrt::ModuleHandle {
     let argv = args();
     var bytes: u8[>..] = [];
     check(read_file(argv[1],bytes),"read module");

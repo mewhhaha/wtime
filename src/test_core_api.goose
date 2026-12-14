@@ -10,6 +10,8 @@ import decode.module;
 import runtime.store;
 import runtime.exec;
 import runtime.invoke;
+import runtime.inspect;
+import runtime.host_gc;
 import runtime.host;
 import runtime.gc;
 
@@ -139,7 +141,12 @@ fn grow_atomic() {
         let out = wrt::invoke_handle(eng,s,func(s,inst,name),[i(n)]);
         return result(s,out);
     }
+    var ty = wrt::ExternalType {};
+    expect(wrt::store_external_type(eng,s,mem,ty));
+    require(ty.memory.limits.min == 4 && ty.memory.page_size_log2 == 0,"byte page memory");
     require(run("grow",1) == i(4),"grow by one byte");
+    expect(wrt::store_external_type(eng,s,mem,ty));
+    require(ty.memory.limits.min == 5,"live memory size");
     require(run("load",0) == i(0x04030201) && run("aload",0) == i(0x04030201),"atomic conversion");
     var buf: u8[>..] = [];
     expect(wrt::store_read_memory(s,mem,0,5,buf));
@@ -299,10 +306,7 @@ fn accounting(test: const u8[:], fuel: u64) {
             } else { require(result(s,out) == i(7),"successor"); }
             if fuel >= 3 { expected = 7; }
         }
-        let mem = item(s,inst,"memory");
-        var buf: u8[>..] = [];
-        expect(wrt::store_read_memory(s,mem,0,4,buf));
-        require(bytes_equal(buf,[expected,0,0,0]),"completed store");
+        verify_image(s,inst,expected,0);
     } else if test == "stack" {
         let inst = load(eng,s,"performance/accounting/transient_stack");
         let out = wrt::invoke_handle(eng,s,func(s,inst,"run"),EMPTY);
@@ -333,7 +337,7 @@ fn instruction_boundaries() {
 
 fn borrowed_inputs() {
     // The Rust test drops its Module handle here. Goose instances refer to
-    // immutable definitions in the live Engine, without a separate handle.
+    // immutable definitions in the live Engine after load returns.
     for budget in 7 {
         var pool = wdec::Module {};
         var eng = wrt::Engine {pool: pool,..};
@@ -378,7 +382,195 @@ fn borrowed_inputs() {
     print("p023 branch table, typed select, exceptions, suspension and fuel");
 }
 
+// p017 deliberately gives both engines a module at index zero. Checking
+// the Store against its own Engine alone cannot distinguish the modules.
+fn module_ownership() {
+    var p = wdec::Module {};
+    var q = wdec::Module {};
+    var first = wrt::Engine {pool: p,..};
+    var second = wrt::Engine {pool: q,..};
+    expect(wrt::engine_init(first,wtype::config_default()));
+    expect(wrt::engine_init(second,wtype::config_default()));
+    fn compile(eng: wrt::Engine&) -> wrt::ModuleHandle {
+        let m,e = wrt::engine_compile_module(eng,[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,
+            7,7,1,3,'r','u','n',0,0,10,9,1,7,0,32,0,65,1,106,11]);
+        expect(e);
+        return m;
+    }
+    let copy = compile(first);
+    let sibling = compile(second);
+    require(copy.index == sibling.index,"same module slot");
+    var s = wrt::Store {};
+    wrt::store_init(s,second);
+    let _,link = wrt::instantiate_module(second,s,copy);
+    require(link.kind == wtype::ErrorKind.Link && link.msg == "engine mismatch","foreign module");
+    let _,start = wrt::instantiate_module_with_host(second,s,copy) { k,id =>
+        let _ = k;
+        let _ = id;
+        wtype::err_ok()
+    };
+    require(start.kind == wtype::ErrorKind.Link,"foreign module with host");
+    let _,host = wrt::store_create_module_host_func(second,s,copy,0,1,1);
+    require(host.kind == wtype::ErrorKind.Host && host.msg == "module belongs to another engine","foreign signature");
+    let _,layout = wrt::gc_layout(second,copy,0);
+    require(layout.kind == wtype::ErrorKind.Host && layout.msg == "module belongs to another engine","foreign layout");
+    let _,tag = wrt::store_create_module_tag(second,s,copy,0);
+    require(tag.kind == wtype::ErrorKind.Host && s.tags.len == 0,"foreign tag");
+    require(s.instances.len == 0 && s.funcs.len == 0,"foreign module untouched");
+    let _,own = wrt::instantiate_module(second,s,sibling);
+    expect(own);
+    for j in 2 {
+        var local = wrt::Store {};
+        wrt::store_init(local,first);
+        let inst,e = wrt::instantiate_module(first,local,copy);
+        expect(e);
+        let out = wrt::invoke_handle(first,local,func(local,inst,"run"),[i(41)]);
+        require(result(local,out) == i(42),"module copy");
+    }
+    print("p017 shared module ownership and foreign engine rejection");
+}
+
+fn verify_image(s: const wrt::Store&, inst: i64, first: u8, second: u8) {
+    var image: u8[>..] = [];
+    expect(wrt::store_read_memory(s,item(s,inst,"memory"),0,65536,image));
+    assert(image.len == 65536);
+    for b,j in image {
+        if j == 0 { assert(b == first); }
+        else if j == 4 { assert(b == second); }
+        else { assert(b == 0); }
+    }
+}
+
+fn expect_live(s: wrt::Store&, count: i64) {
+    let stats,e = wrt::store_collect(s);
+    expect(e);
+    require(stats.live == count,"heap reachability");
+}
+
+// p022 keeps the guest's sole live object in a local while the host
+// collects on either side of a nested invocation.
+fn integrated_host(no_heap: bool) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = wtype::config_all_phase3();
+    if no_heap { cfg.limits.max_gc_bytes = 0; }
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    if !no_heap {
+        let ex = load(eng,s,"exceptions/cross_call");
+        let caught = wrt::invoke_handle(eng,s,func(s,ex,"f"),EMPTY);
+        require(result(s,caught) == i(42),"exception across call");
+    }
+    fn setup(store: wrt::Store&) -> i64 {
+        let none: wtype::ValType[0] = [];
+        expect(wrt::store_add_host_func(eng,store,"host","collect",1,1,none,none));
+        return load(eng,store,"performance/bench_wasm/integration/host_reentry");
+    }
+    let inst = setup(s);
+    let phase = item(s,inst,"phase");
+    let nested = func(s,inst,"nested");
+    var calls: i64 = 0;
+    let out = wrt::invoke_handle_with_outcome(eng,s,func(s,inst,"run"),EMPTY) { k,id =>
+        assert(k == 1 && id == 1);
+        calls += 1;
+        expect_live(s,1);
+        let n = wrt::invoke_handle(eng,s,nested,EMPTY);
+        require(result(s,n) == i(19),"nested result");
+        expect_live(s,1);
+        wrt::stack_result(wtype::err_ok())
+    };
+    if no_heap {
+        require(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "guest heap byte budget exceeded",out.err.msg);
+        require(calls == 0 && s.gc_bytes == 0,"no host effects before allocation");
+        let initial,e = wrt::store_get_global(s,phase);
+        expect(e);
+        require(initial == i(0),"initial phase");
+        verify_image(s,inst,0,0);
+        expect_live(s,0);
+        let n = wrt::invoke_handle(eng,s,nested,EMPTY);
+        require(result(s,n) == i(19),"post-limit recovery");
+    } else {
+        require(result(s,out) == i(77) && calls == 1,"outer root");
+        verify_image(s,inst,11,19);
+        expect_live(s,0);
+        let made = wrt::invoke_handle(eng,s,func(s,inst,"make"),EMPTY);
+        let obj = result(s,made);
+        let get = func(s,inst,"get");
+        let read = wrt::invoke_handle(eng,s,get,[obj]);
+        require(result(s,read) == i(77),"live object");
+        var other = wrt::Store {};
+        wrt::store_init(other,eng);
+        let j = setup(other);
+        let foreign = wrt::invoke_handle(eng,other,func(other,j,"get"),[obj]);
+        require(foreign.err.kind == wtype::ErrorKind.Host,"foreign object");
+        wrt::release_published(s,[obj]);
+        expect_live(s,0);
+        require(wrt::invoke_handle(eng,s,get,[obj]).err.kind == wtype::ErrorKind.Host,"stale object");
+    }
+    let final,e = wrt::store_get_global(s,phase);
+    expect(e);
+    require(final == i(2),"nested phase");
+}
+
+fn table_targets() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,wtype::config_all_phase3()));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let file = "performance/bench_wasm/integration/table_targets";
+    let inst = load(eng,s,file);
+    let table = item(s,inst,"table");
+    let run = func(s,inst,"run");
+    for j in 3 {
+        let target = func(s,inst,if j == 1 { "b" } else { "a" });
+        let value = wtype::val_ref(wrt::store_func_ref(s,target.addr));
+        expect(wrt::store_write_table(eng,s,table,0,value));
+        let out = wrt::invoke_handle(eng,s,run,EMPTY);
+        require(result(s,out) == i(if j == 1 { 29 } else { 17 }),"indirect target");
+        let actual,e = wrt::store_read_table(s,table,0);
+        expect(e);
+        let next,en = wrt::store_read_table(s,table,1);
+        expect(en);
+        require(actual == value && next.ref_val.kind == wtype::RefKind.Null,"table contents");
+    }
+    var other = wrt::Store {};
+    wrt::store_init(other,eng);
+    let other_inst = load(eng,other,file);
+    let b = func(other,other_inst,"b");
+    let ref = wtype::val_ref(wrt::store_func_ref(other,b.addr));
+    require(wrt::store_write_table(eng,s,table,0,ref).kind == wtype::ErrorKind.Host,"foreign table entry");
+    require(wrt::invoke_handle(eng,s,b,EMPTY).err.kind == wtype::ErrorKind.Host,"foreign target");
+    let out = wrt::invoke_handle(eng,s,run,EMPTY);
+    require(result(s,out) == i(17),"old target intact");
+}
+
+fn suspension_limit() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = wtype::config_all_phase3();
+    cfg.limits.max_continuation_bytes = 0;
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"suspension",2);
+    let out = wrt::invoke_handle(eng,s,func(s,inst,"run"),EMPTY);
+    require(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "continuation byte budget",out.err.msg);
+    require(wrt::continuation_bytes(s) == 0,"failed capture");
+    expect_live(s,0);
+    require(s.gc_bytes == 0,"failed capture retained heap");
+}
+
 fn main() {
+    module_ownership();
+    inspect_modules();
+    shared_payload();
+    integrated_host(false);
+    integrated_host(true);
+    table_targets();
+    suspension_limit();
+    print("p022 reentry, heap and continuation limits, table and GC references");
     borrowed_inputs();
     instruction_boundaries();
     core();
@@ -393,4 +585,169 @@ fn main() {
     print("exceptions t122 through t126");
     caught_reference();
     failed_start();
+}
+
+fn inspect_modules() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,wtype::config_all_phase3()));
+    fn compile(raw: const u8[:]) -> wrt::ModuleHandle {
+        let m,e = wrt::engine_compile_module(eng,raw);
+        expect(e);
+        return m;
+    }
+    // A prior body shifts all of the pooled instruction indices.
+    let plain = compile([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,4,1,2,0,11]);
+    let declarations = compile([0,97,115,109,1,0,0,0,1,9,2,96,0,0,96,1,127,1,126,
+        2,20,3,1,'h',1,'x',0,1,1,'h',1,'m',2,0,0,1,'j',1,'y',32,0,
+        7,9,2,1,'z',0,1,1,'a',2,0]);
+    var hint: u8[>..] = [0,32,25];
+    hint.append("metadata.code.branch_hint");
+    hint.append([1,1,1,3,1,1]);
+    let prefix: u8[>..] = [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,7,1,1,'h',1,'f',0,0,3,2,1,0];
+    let code: u8[>..] = [10,14,1,12,0,65,1,4,127,65,7,5,65,9,11,11];
+    var raw: u8[>..] = [];
+    raw.append(prefix);
+    raw.append(hint);
+    raw.append(code);
+    let valid = compile(raw);
+    raw.append(hint);
+    let duplicate = compile(raw);
+    raw.clear();
+    raw.append(prefix);
+    raw.append(code);
+    raw.append(hint);
+    let late = compile(raw);
+    var out = wdec::BranchHints {};
+    expect(wrt::module_branch_hints(eng,duplicate,out));
+    require(out.ignored_sections == 2 && out.diag_bytes == "duplicate branch hint sections ignored","duplicate");
+    expect(wrt::module_branch_hints(eng,valid,out));
+    require(out.hints.len == 1 && out.ignored_sections == 0 && out.diag_bytes.len == 0,"valid hint");
+    let h = out.hints[0];
+    require(h.likely && h.function == 1 && h.instruction_offset == 3
+        && h.absolute_offset == prefix.len + hint.len + 7,"hint target");
+    expect(wrt::module_branch_hints(eng,late,out));
+    require(out.hints.len == 0 && out.ignored_sections == 1 && out.diag_starts.len == 1,"late");
+    expect(wrt::module_branch_hints(eng,plain,out));
+    require(out.hints.len == 0 && out.ignored_sections == 0 && out.diag_starts.len == 0,"no hints");
+
+    var names: u8[>..] = [];
+    let ex = wrt::module_exports(eng,declarations) { name,kind,idx =>
+        names.append(name);
+        if name == "z" { require(kind == wtype::ExternalKind.Func && idx == 1,"function index"); }
+        else { require(kind == wtype::ExternalKind.Memory && idx == 0,"memory index"); }
+    };
+    expect(ex);
+    require(names == "za","exports in source order");
+    names.clear();
+    let imports = wrt::module_function_imports(eng,declarations) { ns,name,idx,params,results =>
+        names.append(ns);
+        names.append(name);
+        if idx == 1 {
+            require(params.len == 1 && params[0] == wtype::vt_i32()
+                && results.len == 1 && results[0] == wtype::vt_i64(),"function import");
+        } else {
+            require(idx == 0 && params.len == 0 && results.len == 0,"exact function import");
+        }
+    };
+    expect(imports);
+    require(names == "hxjy","function imports in source order");
+
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let locals = compile([0,97,115,109,1,0,0,0,1,5,1,96,1,126,0,3,2,1,0,4,5,1,112,1,1,4,
+        13,3,1,0,0,6,6,1,127,1,65,0,11,7,17,4,1,'t',1,0,1,'g',3,0,1,'e',4,0,1,'f',0,0,10,4,1,2,0,11]);
+    let inst,e = wrt::instantiate_module(eng,s,locals);
+    expect(e);
+    let f,ef = wrt::store_instance_function(s,inst,0);
+    expect(ef);
+    require(f == func(s,inst,"f"),"instance function");
+    let _,bad = wrt::store_instance_function(s,inst,1);
+    require(bad.kind == wtype::ErrorKind.Host && bad.msg == "function index out of bounds","function index");
+    var count: i64 = 0;
+    let ee = wrt::store_instance_exports(s,inst) { name,v =>
+        require(v == item(s,inst,name),"export identity");
+        count += 1;
+    };
+    expect(ee);
+    require(count == 4,"instance export count");
+    var ty = wrt::ExternalType {};
+    expect(wrt::store_external_type(eng,s,item(s,inst,"e"),ty));
+    require(ty.kind == wtype::ExternalKind.Tag && ty.params.len == 1 && ty.params[0] == wtype::vt_i64(),"tag type");
+    expect(wrt::store_external_type(eng,s,item(s,inst,"f"),ty));
+    require(ty.kind == wtype::ExternalKind.Func && ty.params.len == 1 && ty.params[0] == wtype::vt_i64(),"func type");
+    expect(wrt::store_external_type(eng,s,item(s,inst,"g"),ty));
+    require(ty.global_type.mutable && ty.global_type.value == wtype::vt_i32(),"global type");
+    let t = item(s,inst,"t");
+    expect(wrt::store_external_type(eng,s,t,ty));
+    require(ty.table.limits.min == 1,"table start");
+    let _,ok = wrt::table_grow(s,t.addr,2,wtype::ref_null(ty.table.element.heap));
+    require(ok,"table growth");
+    expect(wrt::store_external_type(eng,s,t,ty));
+    require(ty.table.limits.min == 3 && ty.table.limits.max == 4,"live table");
+    var other = wrt::Store {};
+    wrt::store_init(other,eng);
+    require(wrt::store_external_type(eng,other,t,ty).kind == wtype::ErrorKind.Host,"foreign external");
+    let host,eh = wrt::store_create_tag(s,[wtype::vt_i64()],[wtype::vt_i32()]);
+    expect(eh);
+    expect(wrt::store_external_type(eng,s,host,ty));
+    require(ty.params.len == 1 && ty.params[0] == wtype::vt_i64()
+        && ty.results.len == 1 && ty.results[0] == wtype::vt_i32(),"host tag");
+    print("module declarations, pooled branch hints and live external types");
+}
+
+// p017_large_clone_shares_all_payload_storage and
+// p017_defined_host_type_context_survives_module_drop.
+fn shared_payload() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,wtype::config_default()));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    fn create() -> u32,wtype::Value {
+        let m,e = wrt::engine_compile_module(eng,[0,97,115,109,1,0,0,0,1,8,2,95,0,96,1,99,0,0]);
+        expect(e);
+        let f,ef = wrt::store_create_module_host_func(eng,s,m,1,1,2);
+        expect(ef);
+        let r,er = wrt::gc_alloc_struct(eng,s,m.index,0,EMPTY,false,wtype::RefVal {});
+        expect(er);
+        return f,wtype::val_ref(r);
+    }
+    let f,v = create();
+    // synthetic_large_wasm(1_000), with 16 mul/xor pairs per function.
+    var raw: u8[>..] = [0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,234,7,232,7];
+    raw.resize(raw.len + 1000,0);
+    raw.append([7,7,1,3,'r','u','n',0,0,10,138,149,6,232,7]);
+    for _ in 1000 {
+        raw.append([100,0,32,0]);
+        for _ in 16 { raw.append([32,1,108,32,0,115]); }
+        raw.push(11);
+    }
+    let original,ec = wrt::engine_compile_module(eng,raw);
+    expect(ec);
+    let copy = original;
+    let size,es = wrt::module_source_bytes(eng,copy);
+    expect(es);
+    require(size == raw.len,"shared source");
+    let a,ea = wrt::module_lowered_control_bytes(eng,original);
+    let b,eb = wrt::module_lowered_control_bytes(eng,copy);
+    expect(ea);
+    expect(eb);
+    require(a == b && a > 0 && pool.bodies.len == 1000 && eng.modules.len == 2,"shared payload");
+    let inst,ei = wrt::instantiate_module(eng,s,copy);
+    expect(ei);
+    let last,el = wrt::store_instance_function(s,inst,999);
+    expect(el);
+    let out = wrt::invoke_handle(eng,s,last,[i(42),i(0)]);
+    require(result(s,out) == i(42),"unexported function");
+    var ty = wrt::ExternalType {};
+    expect(wrt::store_external_type(eng,s,wrt::handle(s,wtype::ExternalKind.Func,f),ty));
+    require(ty.params.len == 1 && ty.params[0].ref_type.heap.kind == wtype::HeapKind.Defined,"retained host type");
+    let ret = wrt::invoke_func_with_host(eng,s,f,[v]) { kind,id =>
+        require(kind == 1 && id == 2 && s.stack.pop() == v,"retained host argument");
+        wtype::err_ok()
+    };
+    expect(ret.err);
+    require(ret.kind == wrt::OutcomeKind.Returned && ret.results_len == 0,"retained host result");
+    print("p017 shared 1000-function payload and retained host signature");
 }

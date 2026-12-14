@@ -22,6 +22,13 @@ root struct RootScope {
     tokens: RootToken[>..] = [],
 }
 
+fn gc_layout(eng: const Engine&, m: ModuleHandle, type_idx: u32) -> GcLayout, wtype::Error {
+    if !module_handle_valid(eng,m) {
+        return GcLayout {0,-1,0},wtype::err_new(wtype::ErrorKind.Host,"module belongs to another engine");
+    }
+    return gc_layout(eng,m.index,type_idx);
+}
+
 fn gc_layout(eng: const Engine&, mod_id: i64, type_idx: u32) -> GcLayout, wtype::Error {
     let layout = GcLayout { eng.engine_id,mod_id,type_idx };
     if mod_id < 0 || mod_id >= eng.modules.len || type_idx >= eng.modules[mod_id].subtypes_len {

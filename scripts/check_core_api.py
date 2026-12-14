@@ -19,9 +19,13 @@ def main():
     for name, count, features in (("core", 10, []), ("exceptions", 5, []),
                                   ("exception_root_safety", 1, []),
                                   ("exception_root_safety", 2, ["--all-features"]),
+                                  ("lib", 2, ["p017_"]),
+                                  ("performance", 3, ["p017::"]),
                                   ("performance", 4, ["p020::"]),
+                                  ("performance", 8, ["--all-features", "p022::"]),
                                   ("performance", 5, ["p023::"])):
-        p = subprocess.run(["cargo", "test", "--locked", "--test", name, *features], cwd=root,
+        target = ["--lib"] if name == "lib" else ["--test", name]
+        p = subprocess.run(["cargo", "test", "--locked", *target, *features], cwd=root,
                            stdout=subprocess.PIPE, text=True)
         print(p.stdout, end="", flush=True)
         p.check_returncode()
