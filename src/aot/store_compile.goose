@@ -37,12 +37,6 @@ fn store_supported(m: const wdec::Module&) -> bool {
     for t in m.local_types {
         if store_value_type(t) == 255 { return false; }
     }
-    for imp in m.imports {
-        if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.index_type == wtype::IndexType.I64 { return false; }
-    }
-    for ex in m.exports {
-        if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
-    }
     for g in m.globals {
         if g.ty.value.kind == wtype::ValKind.V128 {
             let op = m.insns[g.init.start].opcode;
@@ -56,7 +50,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if d.mode == wdec::SegmentModeKind.Passive { continue; }
         if d.offset_expr.len != 2 { return false; }
         let op = m.insns[d.offset_expr.start].opcode;
-        if op != 0x41 && op != 0x42 { return false; }
+        if op != 0x41 && op != 0x42 && op != 0x23 { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
@@ -102,17 +96,27 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         if d.mode == wdec::SegmentModeKind.Passive { continue; }
         store_segment_drop(a,m,(m.elements.len+i) as u32);
         if multiple { store_select_memory(a,d.mem_idx); }
-        let pos = eval_simple_const_u64(m,d.offset_expr);
         let b = wdec::mod_slice(m,d.bytes);
         let n = b.len as u64;
-        if pos > 0xffffffffffffffff-n { x64_jmp(a,trap); continue; }
-        x64_mov_ri64(a,RAX,pos+n);
+        let ins = m.insns[d.offset_expr.start];
+        if ins.opcode == 0x23 {
+            store_global_get(a,m,ins.a);
+            let mt,_ = wdec::mod_memory_type(m,d.mem_idx);
+            x64_mov_rr(a,mt.index_type == wtype::IndexType.I64,RDI,RAX);
+            x64_mov_ri64(a,RAX,n);
+            x64_add_rr(a,true,RAX,RDI);
+            x64_jcc(a,CC_B,trap);
+        } else {
+            let pos = eval_simple_const_u64(m,d.offset_expr);
+            if pos > 0xffffffffffffffff-n { x64_jmp(a,trap); continue; }
+            x64_mov_ri64(a,RAX,pos+n);
+            x64_mov_ri64(a,RDI,pos);
+        }
         x64_cmp_rr(a,true,RAX,R13);
         x64_jcc(a,CC_A,trap);
         if n == 0 { continue; }
         if spectre { store_fence(a); }
         let at = x64_add_rodata(a,b);
-        x64_mov_ri64(a,RDI,pos);
         x64_add_rr(a,true,RDI,R12);
         x64_lea_rip(a,RSI,2,at);
         x64_mov_ri64(a,RCX,n);

@@ -93,6 +93,7 @@ struct FrameBounds {
     refs: i64,
     funcs: i64,
     hosts: i64,
+    memories: i64,
     tables: i64,
     elements: i64,
     tail: i64,
@@ -164,13 +165,14 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: b
     let refs = (end+7)& -8;
     let funcs = refs+8*meta.func_types.len;
     let hosts = funcs+24*meta.func_types.len;
-    let tables = hosts+32*m.imports.len;
+    let memories = hosts+32*m.imports.len;
+    let tables = memories+8*meta.memory_max.len+32*m.memories.len;
     var limit = tables+8*(m.imported_tables+m.tables.len)+24*m.tables.len;
     for cap in meta.table_caps { limit += 8*(cap as i64); }
     let elements = (limit+15)& -16;
     let tail = elements+(meta.elem_bytes as i64)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
     let floor = tail+16*spill+65536;
-    return FrameBounds { canon,refs,funcs,hosts,tables,elements,tail,floor,floor+STACK_BYTES+16 };
+    return FrameBounds { canon,refs,funcs,hosts,memories,tables,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
 fn native_gc_space(f: u8[:], address: u64) {
@@ -361,7 +363,98 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     return true;
 }
 
-fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memory: i64, expected_kind: u32) -> bool {
+// One record per definition, in Store address order. Imports and
+// re-exports alias its descriptor in the owning frame. The frames are
+// reserved together and never move while any module can observe them.
+struct NativeMemory {
+    base: i64,
+    descriptor: i64,
+}
+
+fn release_memories(memories: NativeMemory[>..]&) {
+    for mem in memories { let _ = native_store_release(mem.base,4328521728); }
+    memories.clear();
+}
+
+fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
+    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&) -> const u8[:] {
+    let count = meta.memory_max.len;
+    if indices.len != m.imported_memories || count != indices.len+m.memories.len || count > 65 ||
+        memories.len != s.mems.len { return "invalid native memory directory"; }
+    if count == 0 { return ""; }
+    let first = memories.len;
+    let used = s.total_mem_bytes;
+    let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices);
+    if error.len != 0 {
+        // No initializer has run yet. Reclaim every reservation from this
+        // attempt, including the Store slot if the OS reservation failed.
+        for mem in memories[first..] { let _ = native_store_release(mem.base,4328521728); }
+        memories.resize(first,NativeMemory { 0,0 });
+        indices.resize(m.imported_memories,0);
+        s.mems.resize(first,wrt::MemInst {});
+        s.total_mem_bytes = used;
+        if first == 0 { s.fast_mem0.clear(); }
+    }
+    return error;
+}
+
+fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
+    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&) -> const u8[:] {
+    let count = meta.memory_max.len;
+    let base = binary::u64le(f,CTX+144);
+    let at = bounds.memories;
+    put64(f,CTX+168,base+(at as u64));
+    for mt,i in m.memories {
+        let max = meta.memory_max[m.imported_memories+i];
+        if mt.shared || mt.page_size_log2 != 16 || mt.limits.min > (STORE_MIRROR_MAX>>16) || mt.limits.min > max {
+            return "unsupported native memory layout";
+        }
+        let addr,err = wrt::mem_alloc(s,mt);
+        if !wtype::err_is_ok(err) { return "failed to allocate native memory"; }
+        let size = s.mems[addr].byte_len;
+        if addr == 0 {
+            s.mems[0].is_flat0 = true;
+            s.fast_mem0.resize((size>>2) as i64,0);
+        }
+        let memory = native_store_memory(0,size as i64);
+        if memory <= 0 { return "failed to reserve native linear memory"; }
+        let desc = at+8*count+32*i;
+        put64(f,desc,memory as u64);
+        put64(f,desc+8,size);
+        put64(f,desc+16,max);
+        put64(f,desc+24,if mt.index_type == wtype::IndexType.I64 { 2 } else { 0 });
+        memories.push(NativeMemory { memory,begin+desc });
+        indices.push(addr);
+    }
+    for addr,i in indices {
+        let memory = memories[addr];
+        let ptr = base-(begin as u64)+(memory.descriptor as u64);
+        put64(f,at+8*i,ptr);
+        if i == 0 {
+            put64(f,CTX,memory.base as u64);
+            put64(f,CTX+24,ptr);
+        }
+    }
+    return "";
+}
+
+// Mirror at host boundaries, including after a trapping initializer.
+// A write to an imported memory can be observed by a later invocation.
+fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) -> bool {
+    for mem,i in memories {
+        if i == 0 {
+            if native_store_sync(s.fast_mem0,mem.base,write) != 0 { return false; }
+        } else {
+            for j in s.mems[i].cur_pages {
+                let at = wrt::mem_ensure_chunk(s,i as u32,j);
+                if native_store_sync_page(s.mem_chunks[at..at+65536],mem.base+65536*(j as i64),write) != 0 { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32) -> bool {
     let f = frames[begin..end];
     let addr = binary::u64le(f,264);
     if addr >= (s.funcs.len as u64) { return false; }
@@ -374,7 +467,7 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let args = (binary::u64le(f,272)-base) as! i64;
     let results = (binary::u64le(f,280)-base) as! i64;
     if !binary::range_ok(f,args,8*func.host_params_len) || !binary::range_ok(f,results,8*func.host_results_len) { return false; }
-    if memory != 0 && native_store_sync(s.fast_mem0,memory,0) != 0 { return false; }
+    if !sync_memories(s,memories,0) { return false; }
     let top = s.stack.len;
     for i in func.host_params_len {
         let bits = binary::u64le(f,args+8*i);
@@ -384,31 +477,38 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let err = H(func.host_kind,func.host_id);
     let current = frames[begin..end];
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
-    if memory != 0 { put64(current,MEM_DESC+8,s.mems[0].byte_len); }
     if !wtype::err_is_ok(err) || s.stack.len != top+func.host_results_len { return false; }
     for v, i in s.stack[top..] { put64(current,results+8*i,v.lo); }
     s.stack.resize(top,wtype::Value {});
-    return memory == 0 || native_store_sync(s.fast_mem0,memory,1) == 0;
+    return sync_memories(s,memories,1);
 }
 
-fn native_grow(f: u8[:], s: wrt::Store&, memory: i64) -> u64 {
-    let delta = binary::u64le(f,272);
+fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const NativeMemory[:]) -> u64 {
+    let delta = binary::u64le(frames,begin+272);
     let fail: u64 = 0xffffffffffffffff;
-    if memory == 0 || binary::u64le(f,264) != binary::u64le(f,CTX+24) { return fail; }
-    let old = s.mems[0].cur_pages;
-    let max = binary::u64le(f,MEM_DESC+16);
-    let declared = s.mems[0].ty.limits;
-    if old > max || delta > max-old || delta > (STORE_MIRROR_MAX>>16)-old ||
-        (declared.has_max && old+delta > declared.max) { return fail; }
-    let size = (old+delta)<<16;
-    if size > s.limits.max_memory_bytes || size > s.limits.max_store_memory_bytes ||
-        old+delta > s.limits.max_memory_pages || native_store_memory(memory,size as i64) != memory { return fail; }
-    s.fast_mem0.resize((size>>2) as i64,0);
-    s.mems[0].cur_pages = old+delta;
-    s.mems[0].byte_len = size;
-    s.total_mem_bytes = size;
-    put64(f,MEM_DESC+8,size);
-    return old;
+    let base = binary::u64le(frames,begin+CTX+144)-(begin as u64);
+    let target = binary::u64le(frames,begin+264);
+    // A cross-module call can ask the active stack to grow any of
+    // the Store's memories. Always use the defining module's limits.
+    for mem,i in memories {
+        if target != base+(mem.descriptor as u64) { continue; }
+        let old = s.mems[i].cur_pages;
+        let max = binary::u64le(frames,mem.descriptor+16);
+        let declared = s.mems[i].ty.limits;
+        if old > max || delta > max-old || delta > (STORE_MIRROR_MAX>>16)-old ||
+            (declared.has_max && old+delta > declared.max) { return fail; }
+        let size = (old+delta)<<16;
+        let total = s.total_mem_bytes+(delta<<16);
+        if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
+            old+delta > s.limits.max_memory_pages || native_store_memory(mem.base,size as i64) != mem.base { return fail; }
+        if i == 0 { s.fast_mem0.resize((size>>2) as i64,0); }
+        s.mems[i].cur_pages = old+delta;
+        s.mems[i].byte_len = size;
+        s.total_mem_bytes = total;
+        put64(frames,mem.descriptor+8,size);
+        return old;
+    }
+    return fail;
 }
 
 // Read the current ABI 5 GcStackChainNode while the guest is parked.
@@ -426,14 +526,15 @@ fn paused_guest_pc(f: const u8[:]) -> u64 {
     return binary::u64le(f,(slot-base) as i64);
 }
 
-fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memory: i64, entry: u64, func: u64, kind: u32) -> i64 {
+fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32) -> i64 {
+    if !sync_memories(s,memories,1) { return 0x7fff0005; }
     put64(frames[begin..end],296,entry);
     put64(frames[begin..end],312,func);
     put64(frames[begin..end],344,0);
     var result = native_store_enter(frames[begin..end],0);
     while result == -1 || result == -2 {
-        if result == -2 { put64(frames[begin..end],336,native_grow(frames[begin..end],s,memory)); }
-        else if native_callback(frames,begin,end,s,memory,kind,H) { put64(frames[begin..end],336,0); }
+        if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
+        else if native_callback(frames,begin,end,s,memories,kind,H) { put64(frames[begin..end],336,0); }
         else {
             let f = frames[begin..end];
             put64(f,344,paused_guest_pc(f));
@@ -441,10 +542,12 @@ fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memory
         }
         result = native_store_enter(frames[begin..end],1);
     }
+    if !sync_memories(s,memories,0) { return 0x7fff0005; }
     return result;
 }
 
 fn native_trap(status: i64) -> const u8[:] {
+    if status == 0x7fff0005 { return "native memory sync failed"; }
     if status == 0x7fff0002 { return "execution interrupted"; }
     if status == 0x7fff0004 { return "out of fuel"; }
     if status == 1 { return "unreachable"; }

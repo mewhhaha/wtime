@@ -1,4 +1,4 @@
-// Test-only ABI consumer. Input comes from the local SIMD comparison
+// Test-only ABI consumer. Input comes from the local SIMD and memory comparisons
 // driver, which only supplies fresh images from the two compilers.
 use std::io::{self, BufRead};
 use wtime_aot_host::{Engine, Instance, Linker, Module, Store, Val};
@@ -8,14 +8,33 @@ fn main() {
     let mut store = Store::new(&engine, ());
     let mut linker = Linker::new(&engine);
     let mut instance: Option<Instance> = None;
+    let mut instances = Vec::new();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
         let mut words = line.split('\t');
         match words.next().unwrap() {
-            "module" => {
+            op @ ("module" | "instantiate") => {
                 let bytes = std::fs::read(words.next().unwrap()).unwrap();
                 let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
-                instance = Some(linker.instantiate(&mut store, &module).unwrap());
+                let result = linker.instantiate(&mut store, &module);
+                if op == "module" {
+                    instance = Some(result.unwrap());
+                } else {
+                    instance = match result {
+                        Ok(i) => {
+                            println!("ok");
+                            Some(i)
+                        }
+                        Err(e) => {
+                            println!("error {}", e.to_string().lines().next().unwrap());
+                            None
+                        }
+                    };
+                    instances.push(instance);
+                }
+            }
+            "select" => {
+                instance = instances[words.next().unwrap().parse::<usize>().unwrap()];
             }
             "register" => {
                 linker

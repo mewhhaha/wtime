@@ -453,6 +453,11 @@ export fn wt_store_sync(ptr: i64, words: i64, addr: i64, write: i64) -> i64 {
     return 0;
 }
 
+export fn wt_store_sync_page(ptr: i64, bytes: i64, addr: i64, write: i64) -> i64 {
+    if bytes != 65536 { return -22; }
+    return wt_store_sync(ptr,bytes/4,addr,write);
+}
+
 extern fn store_watch(base: i64, control: i64, seconds: i64, nanos: i64) -> i64;
 
 fn watch_request(control: i64, timeout: i64) -> i64 {

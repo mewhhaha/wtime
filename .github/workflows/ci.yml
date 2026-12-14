@@ -146,3 +146,5 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_native_simd.py --rust-store .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/check_native_memory.py --rust-store .cache/rust-oracle \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"

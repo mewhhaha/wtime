@@ -15,11 +15,20 @@ import wasi.preview1_files;
 import wasi.store_machine;
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memory: i64, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     var frame: u8[>..] = [];
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
-    frame.resize(native_bounds(m,meta).size,0);
-    if !native_layout(m,meta,code,s,memory,frame,error) { return 1; }
+    let bounds = native_bounds(m,meta);
+    frame.resize(bounds.size,0);
+    if !native_layout(m,meta,code,s,0,frame,error) { return 1; }
+    var indices: u32[>..] = [];
+    let invalid = map_memories(m,meta,s,frame,0,bounds,memories,indices);
+    if invalid.len != 0 { error.append(invalid); return 1; }
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Memory && wdec::mod_slice(m,ex.name) == "memory" {
+            s.wasi_memory = indices[ex.index];
+        }
+    }
     if interrupt != 0 { put64(frame,CTX+216,interrupt); }
     if limits.has_fuel {
         if limits.fuel == 0 { error.append("out of fuel"); return 1; }
@@ -27,7 +36,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         if !m.has_start { fuel -= 1; }
         put64(frame,232,if fuel > 0x7fffffffffffffff { 0x7fffffffffffffff } else { fuel });
     }
-    let init = native_call(frame,0,frame.len,s,memory,code.init,0,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
+    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
     if init != 0 { error.append(native_trap(init)); return 1; }
     error.clear();
@@ -46,7 +55,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             return 1;
         }
         let func = code.defs[ex.index-m.imported_funcs];
-        let status = native_call(frame,0,frame.len,s,memory,code.exports[slot],func,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
+        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
         if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
         if status == 0 { error.clear(); return 0; }
         error.append(native_trap(status));
@@ -65,32 +74,15 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     error.clear();
     error.append("failed to instantiate core module: ");
-    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || m.tags.len != 0 || m.memories.len > 1 ||
+    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || m.tags.len != 0 ||
         meta.exceptions || meta.threads || meta.continuations ||
-        meta.memory_max.len > 1 || (limits.timeout_ns >= 0 && interrupt == 0) {
+        meta.memory_max.len > 65 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
         return 1;
     }
-    var memory: i64 = 0;
-    if m.memories.len == 1 {
-        let mt = m.memories[0];
-        if mt.shared || mt.page_size_log2 != 16 || mt.limits.min > (STORE_MIRROR_MAX>>16) || mt.limits.min > meta.memory_max[0] {
-            error.append("unsupported native memory layout");
-            return 1;
-        }
-        let addr, err = wrt::mem_alloc(s,mt);
-        if !wtype::err_is_ok(err) || addr != 0 { error.append("failed to allocate memory"); return 1; }
-        let size = s.mems[0].byte_len as i64;
-        s.mems[0].is_flat0 = true;
-        s.fast_mem0.resize(size>>2,0);
-        for ex in m.exports {
-            if ex.kind == wtype::ExternalKind.Memory && wdec::mod_slice(m,ex.name) == "memory" { s.wasi_memory = 0; }
-        }
-        memory = native_store_memory(0,size);
-        if memory <= 0 { error.append("failed to reserve native linear memory"); return 1; }
-    }
-    let status = native_start(m,meta,code,files,s,memory,limits,error,interrupt);
-    if memory != 0 { let _ = native_store_release(memory,4328521728); }
+    var memories: NativeMemory[>..] = [];
+    let status = native_start(m,meta,code,files,s,memories,limits,error,interrupt);
+    release_memories(memories);
     return status;
 }
 

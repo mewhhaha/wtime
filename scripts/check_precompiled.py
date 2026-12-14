@@ -169,6 +169,15 @@ def compare_cli(tmp, rust, runner, conf, *, goose=False):
     compile_image(p1, "--fuel")
     for fuel in (0, 1, 13, 14, 100000):
         compare(trusted, "--fuel", str(fuel), image, expected=hello if fuel >= 14 else None)
+    # WASI must use the exported memory even when it is not index zero.
+    compile_image(encode(conf, tmp,
+                         '(import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32))) '
+                         '(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) '
+                         '(memory 1 1) (memory (export "memory") 1 2)',
+                         'i32.const 1 memory.grow 1 i32.const 1 i32.ne if unreachable end '
+                         'i32.const 65536 i32.const 65540 call $args if unreachable end '
+                         'i32.const 65536 i32.load 1 call $exit'))
+    compare(trusted, image, "--", "first", "second", expected=(3, b"", b""))
     print(f"{comparisons} CLI comparisons for trust, profiles and Preview 1 output, status and diagnostics")
 
     for name, (threshold, prefix, body) in CASES.items():
@@ -533,7 +542,7 @@ def check_generator(tmp, rust, runner, conf):
 # Smallest successful native budget on Rust 2fe6f48. Test success and
 # exhaustion separately so a guest failing to run cannot look like a win.
 LINKED_FUEL = {
-    "float": 19, "shared": 23, "wide": 22, "vector": 22, "gc": 27, "gc-call": 19,
+    "float": 19, "shared": 23, "wide": 22, "vector": 22, "memories": 9, "gc": 27, "gc-call": 19,
     "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9,
 }
 

@@ -90,6 +90,9 @@ int main(int argc, char **argv) {
            "host callback result[0] kind mismatch: expected 3, got 0");
     assert(!wtime_instance_call(s, i, "run", p, 2, &v, 1));
     assert(v.kind == WTIME_F64 && v.of.f64 == -99.5);
+    p[0].of.i64 = 10;
+    assert(!wtime_instance_call(s, i, "forward", p, 2, &v, 1));
+    assert(v.kind == WTIME_F64 && v.of.f64 == 11.5);
     assert(!wtime_instance_call(s, i, "wide", inputs, 18, outputs, 18));
     for (int k = 0; k < 18; k += 2) {
         assert(outputs[k].kind == WTIME_I64 && outputs[k].of.i64 == -inputs[k].of.i64);
@@ -98,7 +101,7 @@ int main(int argc, char **argv) {
     wtime_instance_delete(i);
     assert(!drops);
     wtime_store_delete(s);
-    assert(drops == 1 && calls == 3);
+    assert(drops == 1 && calls == 4);
     wtime_module_delete(m);
     wtime_engine_delete(eng);
     return 0;

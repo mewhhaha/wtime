@@ -83,7 +83,6 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
         var body: u64 = ex.index; // descriptor index for memory exports
         var ty = wtype::SubTypeRec {};
         if func {
-            if ex.index < m.imported_funcs { return false; }
             ty = m.subtypes[meta.func_types[ex.index]];
             count = ty.len1;
             results = ty.len2;
@@ -99,7 +98,10 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
                 if v == 255 || waot::store_machine_type(v) != m.bytes[sig.results.start+j] { return false; }
             }
             stub = code.exports[slot];
-            body = code.defs[ex.index-m.imported_funcs];
+            // A re-export is resolved per instance. The tagged index
+            // selects the linker's binding instead of a local code address.
+            body = if ex.index < m.imported_funcs { 0x8000000000000000|(ex.index as u64) }
+                else { code.defs[ex.index-m.imported_funcs] };
         }
         let size = (48+name.len+count+results+7)& -8;
         let next = out.len+size;

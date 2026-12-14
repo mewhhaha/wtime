@@ -161,13 +161,14 @@ fn resolve_imports(linker: u64, m: const wdec::Module&, state: wrt::Store&, bind
 }
 
 fn call_host(f: u64, bindings: u64) -> u64 {
-    let id = load(f+264);
+    return call_binding(bindings,load(f+264),load(f+272),load(f+280));
+}
+
+fn call_binding(bindings: u64, id: u64, args: u64, out: u64) -> u64 {
     if bindings == 0 || id >= load(bindings) { return error("invalid callback index"); }
     let def = load(bindings+8+8*id);
     let np = load(def+PARAMS);
     let nr = load(def+RESULTS);
-    let args = load(f+272);
-    let out = load(f+280);
     var sig: u8[>..] = [];
     sig.resize((np+nr) as i64,0);
     copy_in(def+SIGNATURE,sig);

@@ -1,7 +1,9 @@
 namespace wcomp;
 
 import std;
+import runtime.store;
 import aot.store_elf;
+import wasi.store_machine;
 import types.types;
 import component.error;
 import component.resource;
@@ -210,7 +212,6 @@ struct NativeFrame {
     floor: i64,
     hosts: i64,
     imports: u32,
-    memory: bool,
 }
 
 struct NativeExport {
@@ -223,7 +224,6 @@ struct NativeExport {
     trampoline: u64,
     record: u64,
     code: u64,
-    memory: i64,
 }
 
 root struct ComponentInstance {
@@ -242,9 +242,8 @@ root struct ComponentInstance {
     native_globals: NativeGlobal[>..] = [],
     native_active: i64 = -1,
     native_cross_calls: bool = false,
-    native_memory: i64 = 0,
+    native_memories: wwasi::NativeMemory[>..] = [],
     native_stride: i64 = 0,
-    native_count: i64 = 0,
     declaring_scope: i64 = 0,
     backpressure: u32 = 0,
     objects: AsyncObject[>..] = [],
@@ -305,6 +304,15 @@ fn save_name(l: ComponentLinker&, text: const u8[:]) -> wtype::Span {
     let start = l.names.len;
     l.names.append(text);
     return wtype::Span { start: start, end: l.names.len };
+}
+
+fn core_external(member: Binding) -> wrt::ExternVal {
+    var val = wrt::ExternVal { addr: member.index as u32, .. };
+    if member.sort == CORE_TABLE { val.kind = wtype::ExternalKind.Table; }
+    if member.sort == CORE_MEMORY { val.kind = wtype::ExternalKind.Memory; }
+    if member.sort == CORE_GLOBAL { val.kind = wtype::ExternalKind.Global; }
+    if member.sort == 0x84 { val.kind = wtype::ExternalKind.Tag; }
+    return val;
 }
 
 fn member_name(l: const ComponentLinker&, id: i64) -> const u8[:] {

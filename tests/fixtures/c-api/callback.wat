@@ -4,6 +4,7 @@
     (param i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32)
     (result i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32 i64 f32)))
   (import "test" "wide" (func $callback (type $wide)))
+  (export "forward" (func $convert))
   (table 1 funcref)
   (elem (i32.const 0) $callback)
   (func (export "wide") (type $wide)

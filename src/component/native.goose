@@ -5,6 +5,7 @@ import binary;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.exec;
 import aot.store_layout;
 import runtime.canonical;
 import validate.subtype;
@@ -39,10 +40,7 @@ fn release_native(inst: ComponentInstance&) {
         let _ = wwasi::native_store_release(inst.native_heap,wwasi::GC_RESERVE);
         inst.native_heap = 0;
     }
-    if inst.native_memory != 0 {
-        let _ = wwasi::native_store_release(inst.native_memory,4328521728);
-        inst.native_memory = 0;
-    }
+    wwasi::release_memories(inst.native_memories);
 }
 
 fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:], images: const waot::ModuleImage[:],
@@ -107,23 +105,6 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     return ComponentError {};
 }
 
-fn native_component_memory(inst: ComponentInstance&, s: wrt::Store&, m: const wdec::Module&) -> ComponentError {
-    if m.memories.len == 0 { return ComponentError {}; }
-    let mt = m.memories[0];
-    if s.mems.len != 0 || mt.shared || mt.page_size_log2 != 16 || mt.limits.min > (wwasi::STORE_MIRROR_MAX>>16) {
-        return link_error("unsupported native memory layout");
-    }
-    let addr, err = wrt::mem_alloc(s,mt);
-    if !wtype::err_is_ok(err) || addr != 0 { return link_error("failed to allocate native memory"); }
-    let size = s.mems[0].byte_len as i64;
-    s.mems[0].is_flat0 = true;
-    s.fast_mem0.resize(size>>2,0);
-    let memory = wwasi::native_store_memory(0,size);
-    if memory <= 0 { return link_error("failed to reserve native linear memory"); }
-    inst.native_memory = memory;
-    return ComponentError {};
-}
-
 // A table type is invariant. Convert concrete element types to the
 // engine registry before checking a provider from another module.
 fn native_table_type(t: wtype::TableType, ids: const u32[:]) -> wtype::TableType {
@@ -185,28 +166,51 @@ fn native_global_matches(eng: const wrt::Engine&, m: const wdec::Module&, ids: c
 // record supplies the defining context, including for a typed ref result.
 // Zero entries still go through the checked scalar host trampoline.
 fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: ComponentInstance&,
-    m: const wdec::Module&, entry: NativeModule, refs: u64[>..]&, tables: u64[>..]&) -> ComponentError {
+    m: const wdec::Module&, entry: NativeModule, refs: u64[>..]&, tables: u64[>..]&, memories: u32[>..]&) -> ComponentError {
     var cells: u64[>..] = [];
     let ids = inst.native_ids[entry.types..entry.types+m.subtypes.len];
-    // Validate in source order so the first rejected import and its
-    // position agree with the host even when kinds are interleaved.
-    for imp,position in m.imports {
+    // Resolve names before checking types, preserving declaration order
+    // for the first failure at either stage.
+    var imports: wrt::ExternVal[>..] = [];
+    for imp in m.imports {
         let group = wdec::mod_slice(m,imp.module_span);
         let name = wdec::mod_slice(m,imp.name_span);
         let ext,ok = wrt::store_lookup_link(s,group,name);
+        if !ok {
+            var msg: u8[>..] = [];
+            format(msg,"unknown import \x60",group,"::",name,"\x60");
+            return link_error(msg);
+        }
+        imports.push(ext);
+    }
+    for imp,position in m.imports {
+        let group = wdec::mod_slice(m,imp.module_span);
+        let name = wdec::mod_slice(m,imp.name_span);
+        let ext = imports[position];
+        let kind = if imp.kind == wdec::ImportKindTag.Func { 0 }
+            else if imp.kind == wdec::ImportKindTag.Table { 1 }
+            else if imp.kind == wdec::ImportKindTag.Memory { 2 } else { 3 };
+        let kinds: wtype::ExternalKind[4] = [wtype::ExternalKind.Func,wtype::ExternalKind.Table,
+            wtype::ExternalKind.Memory,wtype::ExternalKind.Global];
+        if ext.kind != kinds[kind] {
+            var msg: u8[>..] = [];
+            format(msg,"import #",position," has wrong extern kind (expected kind ",kind,")");
+            return link_error(msg);
+        }
         if imp.kind == wdec::ImportKindTag.Memory {
-            if !ok || ext.kind != wtype::ExternalKind.Memory || ext.addr != 0 || inst.native_memory == 0 {
+            if ext.addr >= inst.native_memories.len {
                 return link_error("missing native memory import");
             }
             let mt = imp.mem_type;
-            let stored = s.mems[0];
+            let stored = s.mems[ext.addr];
             if mt.page_size_log2 != 16 || mt.shared || mt.index_type != stored.ty.index_type ||
                 mt.limits.min > stored.cur_pages || (mt.limits.has_max &&
                 (!stored.ty.limits.has_max || stored.ty.limits.max > mt.limits.max)) {
                 return runtime_error(wrt::import_mismatch(imp.kind,group,name,position));
             }
+            memories.push(ext.addr);
         } else if imp.kind == wdec::ImportKindTag.Table {
-            if !ok || ext.kind != wtype::ExternalKind.Table || ext.addr >= inst.native_tables.len {
+            if ext.addr >= inst.native_tables.len {
                 return link_error("missing native table import");
             }
             let table = inst.native_tables[ext.addr];
@@ -229,7 +233,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             tables.push(table.ptr);
             inst.native_cross_calls = true;
         } else if imp.kind == wdec::ImportKindTag.Global {
-            if !ok || ext.kind != wtype::ExternalKind.Global || ext.addr >= inst.native_globals.len {
+            if ext.addr >= inst.native_globals.len {
                 return link_error("missing native global import");
             }
             let source = inst.native_globals[ext.addr];
@@ -238,7 +242,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             }
             cells.push(source.cell);
         } else if imp.kind == wdec::ImportKindTag.Func {
-            if !ok || ext.kind != wtype::ExternalKind.Func || ext.addr >= s.funcs.len ||
+            if ext.addr >= s.funcs.len ||
                 s.funcs[ext.addr].host_kind != wrt::HOST_NATIVE {
                 refs.push(0);
                 continue;
@@ -270,35 +274,8 @@ fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
     return false;
 }
 
-// A start function and an exported call both run on the caller's
-// stack, even when the memory belongs to another core instance.
-fn prepare_native_memory(inst: ComponentInstance&, s: wrt::Store&, index: i64, own: i64) -> i64 {
-    let layout = inst.native_layouts[index];
-    let at = index*inst.native_stride;
-    let f = inst.native_frames[at..at+inst.native_stride];
-    let memory = if inst.native_cross_calls { inst.native_memory } else { own };
-    if memory != 0 {
-        // A module without a memory can still call a function whose
-        // defining module owns one. Keep its growth limit and page flags
-        // in the active frame alongside the current committed byte count.
-        if !layout.memory {
-            for other,i in inst.native_layouts {
-                if !other.memory { continue; }
-                let src = i*inst.native_stride+wwasi::MEM_DESC;
-                for j in 32 { f[wwasi::MEM_DESC+j] = inst.native_frames[src+j]; }
-                break;
-            }
-        }
-        wwasi::put64(f,wwasi::MEM_DESC+8,s.mems[0].byte_len);
-        if wwasi::native_store_sync(s.fast_mem0,memory,1) != 0 {
-            return -1;
-        }
-    }
-    return memory;
-}
-
 fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64, group: i64) -> ComponentError {
-    if id < 0 || id >= inst.native_modules.len || inst.native_count >= inst.native_busy.len {
+    if id < 0 || id >= inst.native_modules.len || inst.native_layouts.len >= inst.native_busy.len {
         return link_error("unknown native module");
     }
     let entry = inst.native_modules[id];
@@ -312,27 +289,31 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     }
     if m.imported_funcs+m.imported_memories+m.imported_tables+m.imported_globals != m.imports.len || m.tags.len != 0 ||
         meta.exceptions || meta.threads || meta.continuations ||
-        meta.memory_max.len > 1 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
+        meta.memory_max.len > 65 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
-    if m.memories.len == 1 && m.memories[0].limits.min > meta.memory_max[0] {
-        return link_error("invalid native memory limits");
-    }
-    let index = inst.native_count;
-    inst.native_count += 1;
+    // A failed link publishes no frame. A trapping initializer keeps
+    // its frame alive because its table entries may already be visible.
+    let index = inst.native_layouts.len;
     let pos = index*inst.native_stride;
     let f = inst.native_frames[pos..pos+inst.native_stride];
     var message: u8[>..] = [];
     var refs: u64[>..] = [];
     var tables: u64[>..] = [];
-    let resolved = native_import_links(eng,s,inst,m,entry,refs,tables);
+    var memories: u32[>..] = [];
+    let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
-    let allocated = native_component_memory(inst,s,m);
-    if allocated.kind != ComponentErrorKind.None { return allocated; }
-    let memory = if meta.memory_max.len > 0 { inst.native_memory } else { 0 };
-    if !wwasi::native_layout(m,meta,code,s,memory,f,message,0,refs,true) { return link_error(message); }
     let bounds = wwasi::native_bounds(m,meta,true);
-    inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs,memory != 0 });
+    let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true);
+    if ready {
+        message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories));
+    }
+    if !ready || message.len != 0 {
+        // The next link can reuse this frame with a different layout.
+        for i in bounds.floor { if i >= f.len { break; } f[i] = 0; }
+        return link_error(message);
+    }
+    inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs });
     for ptr,i in tables { wwasi::put64(f,bounds.tables+8*i,ptr); }
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
@@ -345,13 +326,11 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     }
     // Native init applies data and element segments and runs the core
     // start function once. It may call a previously linked module.
-    let active_memory = prepare_native_memory(inst,s,index,memory);
-    if active_memory < 0 { return link_error("native memory sync failed"); }
     let previous = inst.native_active;
     if inst.native_heap != 0 && inst.native_cursor == 0 { inst.native_cursor = binary::u64le(f,0); }
     activate_native(inst,index);
     inst.native_busy[index] = true;
-    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,active_memory,code.init,0,wrt::HOST_COMPONENT,H);
+    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,H);
     let finished = inst.native_frames[pos..pos+inst.native_stride];
     inst.native_busy[index] = false;
     activate_native(inst,previous);
@@ -360,11 +339,10 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None { return inst.error; }
         return component_error(ComponentErrorKind.Runtime,wwasi::native_trap(result));
     }
-    if active_memory != 0 && wwasi::native_store_sync(s.fast_mem0,active_memory,0) != 0 { return link_error("native memory sync failed"); }
     for ex, i in m.exports {
         let name = wdec::mod_slice(m,ex.name);
         if ex.kind == wtype::ExternalKind.Memory {
-            bind_member(inst.bindings,group,name,CORE_MEMORY,0);
+            bind_member(inst.bindings,group,name,CORE_MEMORY,memories[ex.index]);
         } else if ex.kind == wtype::ExternalKind.Global {
             let ty,ok = wdec::mod_global_type(m,ex.index);
             let off = meta.global_offsets[ex.index] as u64;
@@ -392,7 +370,21 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             let ptr = binary::u64le(finished,bounds.tables+8*ex.index);
             bind_member(inst.bindings,group,name,CORE_TABLE,inst.native_tables.len);
             inst.native_tables.push(NativeTable { ptr,native_table_type(ty,inst.native_ids[entry.types..]) });
-        } else if ex.kind == wtype::ExternalKind.Func && ex.index >= m.imported_funcs {
+        } else if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs {
+            // Alias the provider's handle, preserving its memory, code
+            // and canonical type across a chain of re-exports.
+            var ordinal: u32 = 0;
+            for imp in m.imports {
+                if imp.kind != wdec::ImportKindTag.Func { continue; }
+                if ordinal == ex.index {
+                    let target,ok = wrt::store_lookup_link(s,wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span));
+                    if !ok || target.kind != wtype::ExternalKind.Func { return link_error("unknown import"); }
+                    bind_member(inst.bindings,group,name,CORE_FUNC,target.addr);
+                    break;
+                }
+                ordinal += 1;
+            }
+        } else if ex.kind == wtype::ExternalKind.Func {
             let ty = m.subtypes[meta.func_types[ex.index]];
             let slot = meta.export_slots[i];
             let sig = meta.export_sigs[slot];
@@ -414,7 +406,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             let func = code.defs[ex.index-m.imported_funcs];
             if func < code.first { return link_error("invalid native code range"); }
             let saved = save_name(inst.bindings,name);
-            inst.native_funcs.push(NativeExport { index,id+1,ex.index,func-code.first,saved,handle,trampoline,record,func,memory });
+            inst.native_funcs.push(NativeExport { index,id+1,ex.index,func-code.first,saved,handle,trampoline,record,func });
             bind_member(inst.bindings,group,name,CORE_FUNC,handle);
         } else { return link_error("unsupported native component export"); }
     }
@@ -470,16 +462,11 @@ fn activate_native(inst: ComponentInstance&, index: i64) {
     inst.native_active = index;
     if index < 0 || !inst.native_cross_calls { return; }
     let active = inst.native_layouts[index];
-    let desc = active.base+(wwasi::MEM_DESC as u64);
     for layout,i in inst.native_layouts {
         let at = i*inst.native_stride;
         let f = inst.native_frames[at..at+inst.native_stride];
         wwasi::put64(f,wwasi::CTX+144,active.base);
         wwasi::put64(f,wwasi::CTX+40,active.base+(active.floor as u64));
-        if layout.memory {
-            wwasi::put64(f,wwasi::CTX+24,desc);
-            wwasi::put64(f,384,desc);
-        }
         for j in layout.imports { wwasi::put64(f,layout.hosts+32*j+16,active.base); }
     }
 }
@@ -506,8 +493,6 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         for i in parked.len { parked[i] = f[248+i]; }
     }
     let args = layout.base+(offset as u64);
-    let memory = prepare_native_memory(inst,s,ex.index,ex.memory);
-    if memory < 0 { return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed"); }
     if nested { wwasi::put64(f,288,args); }
     let func = s.funcs[ex.handle];
     let base = s.stack.len-func.host_params_len;
@@ -522,7 +507,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     let previous = inst.native_active;
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,ex.index); }
     inst.native_busy[ex.index] = true;
-    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,memory,ex.trampoline,ex.code,wrt::HOST_COMPONENT,H);
+    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,H);
     let finished = inst.native_frames[at..at+inst.native_stride];
     let pc = binary::u64le(finished,344);
     if nested {
@@ -531,9 +516,6 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     inst.native_busy[ex.index] = nested;
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,previous); }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
-    if memory != 0 && wwasi::native_store_sync(s.fast_mem0,memory,0) != 0 {
-        return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed");
-    }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
     }

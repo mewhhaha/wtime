@@ -160,7 +160,6 @@ fn store_drop_base(m: const wdec::Module&) -> u32 {
 }
 
 fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&, component: bool) -> bool {
-    if !component && m.imported_globals > 0 && !store_global_imports_only(m) { return false; }
     if m.imported_funcs+m.imported_globals+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 65 ||
         m.tags.len > 0 { return false; }
     var types: u8[>..] = [];

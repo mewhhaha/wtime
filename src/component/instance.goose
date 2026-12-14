@@ -128,15 +128,6 @@ fn core_sort(kind: wtype::ExternalKind) -> u8 {
     return CORE_FUNC;
 }
 
-fn core_external(member: Binding) -> wrt::ExternVal {
-    var val = wrt::ExternVal { addr: member.index as u32, .. };
-    if member.sort == CORE_TABLE { val.kind = wtype::ExternalKind.Table; }
-    if member.sort == CORE_MEMORY { val.kind = wtype::ExternalKind.Memory; }
-    if member.sort == CORE_GLOBAL { val.kind = wtype::ExternalKind.Global; }
-    if member.sort == 0x84 { val.kind = wtype::ExternalKind.Tag; }
-    return val;
-}
-
 fn instantiate_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: CompState&, c: const Component&, it: CompItem) -> ComponentError {
     let l = &inst.bindings;
     let previous = s.scope;

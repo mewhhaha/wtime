@@ -180,6 +180,9 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
         save(f+232,balance);
     }
     if arm_epoch(eng,s) { return error("execution interrupted"); }
+    if func >= 0x8000000000000000 {
+        return call_binding(load(slot+BINDINGS),func&0x7fffffffffffffff,args,results);
+    }
     var host_error: u64 = 0;
     var status = enter(f,0);
     while status == -2 || status == -1 {
