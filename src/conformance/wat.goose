@@ -244,7 +244,19 @@ fn custom_anchor(keyword: const u8[:]) -> i64 {
     return 0;
 }
 
-fn read_custom(doc: const SExprDoc&, wb: WatBuilder&, node: i64, src: const u8[:], err: u8[>..]&) -> bool {
+// A syntax error invalidates the whole WAST script. Resolution errors
+// belong to a directive. Keep that distinction without parsing messages.
+struct WatSource {
+    bytes: const u8[:],
+    syntax_error: bool = false,
+}
+
+fn text_error(src: WatSource&, offset: i64, reason: const u8[:], err: u8[>..]&) -> bool {
+    src.syntax_error = true;
+    return text_error(src.bytes, offset, reason, err);
+}
+
+fn read_custom(doc: const SExprDoc&, wb: WatBuilder&, node: i64, src: WatSource&, err: u8[>..]&) -> bool {
     let name = snode_child(doc,node,1);
     if name < 0 || doc.nodes[name].kind != SNodeKind.Str {
         return text_error(src,token_offset(doc,node,name),"expected a string",err);
@@ -730,7 +742,7 @@ fn unknown_name(doc: const SExprDoc&, node: i64, kind: const u8[:], err: u8[>..]
 // All declarations have been indexed before exports and starts are
 // resolved. Numeric references are checked later by binary validation.
 fn external_index(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, kind: const u8[:],
-                  names: const NameEntry[:], src: const u8[:], err: u8[>..]&) -> u32,bool {
+                  names: const NameEntry[:], src: WatSource&, err: u8[>..]&) -> u32, bool {
     let n = snode_child(doc,node,1);
     if n < 0 || doc.nodes[n].kind != SNodeKind.Atom {
         return 0,text_error(src,token_offset(doc,node,n),EXPECT_INDEX,err);
@@ -747,7 +759,7 @@ fn external_index(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, kind: 
     return idx,true;
 }
 
-fn explicit_export(doc: const SExprDoc&, wb: WatBuilder&, node: i64, src: const u8[:], err: u8[>..]&) -> bool {
+fn explicit_export(doc: const SExprDoc&, wb: WatBuilder&, node: i64, src: WatSource&, err: u8[>..]&) -> bool {
     let name = snode_child(doc,node,1);
     if name < 0 || doc.nodes[name].kind != SNodeKind.Str {
         return text_error(src,token_offset(doc,node,name),"expected a string",err);
@@ -1172,7 +1184,7 @@ fn instruction_failure(wb: WatBuilder&, op: i64, arg: i64, list: i64 = -1) -> bo
 }
 
 fn instruction_error(doc: const SExprDoc&, wb: const WatBuilder&, func: i64,
-                     src: const u8[:], err: u8[>..]&) -> bool {
+                     src: WatSource&, err: u8[>..]&) -> bool {
     let head = wb.failed_op;
     if head < 0 { err.append("failed to encode function body"); return false; }
     let op = snode_text(doc,head);
@@ -2029,7 +2041,7 @@ fn write_memory_type(doc: const SExprDoc&, wb: WatBuilder&, first: i64, memory: 
 // Inline imports use the same descriptor encoder as explicit imports.
 // An inline export is recognized only for (export "name"). Otherwise
 // the enclosing field parser diagnoses the unexpected list in its own grammar.
-fn check_inline_exports(doc: const SExprDoc&, field: i64, src: const u8[:], err: u8[>..]&) -> bool {
+fn check_inline_exports(doc: const SExprDoc&, field: i64, src: WatSource&, err: u8[>..]&) -> bool {
     var n = snode_child(doc,field,1);
     if n >= 0 && doc.nodes[n].kind == SNodeKind.Atom && starts_with(snode_text(doc,n),"$") {
         n = doc.nodes[n].next_sibling;
@@ -2070,7 +2082,7 @@ fn inline_import(doc: const SExprDoc&, field: i64) -> i64 {
 
 // A shared descriptor introduces one index per item. Even an empty group
 // contributes its implicit function type to the module's type section.
-fn write_import_descriptor(src: const u8[:], doc: const SExprDoc&, wb: WatBuilder&, dnode: i64, abbrev: i64, count: u32, err: u8[>..]&) -> bool {
+fn write_import_descriptor(src: WatSource&, doc: const SExprDoc&, wb: WatBuilder&, dnode: i64, abbrev: i64, count: u32, err: u8[>..]&) -> bool {
     if snode_head_atom(doc, dnode, "func") {
         var fa = doc.nodes[doc.nodes[dnode].first_child].next_sibling;
         wb_add_decl(doc,wb,wb.func_names,dnode,wb.imported_funcs);
@@ -2175,7 +2187,7 @@ fn write_import_descriptor(src: const u8[:], doc: const SExprDoc&, wb: WatBuilde
     return true;
 }
 
-fn write_compact_imports(src: const u8[:], doc: const SExprDoc&, wb: WatBuilder&, first: i64, err: u8[>..]&) -> bool {
+fn write_compact_imports(src: WatSource&, doc: const SExprDoc&, wb: WatBuilder&, first: i64, err: u8[>..]&) -> bool {
     var shared = first;
     var count: u32 = 0;
     while shared >= 0 && snode_head_atom(doc, shared, "item") {
@@ -2208,8 +2220,9 @@ fn write_compact_imports(src: const u8[:], doc: const SExprDoc&, wb: WatBuilder&
     return true;
 }
 
-fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err: u8[>..]&, src: const u8[:]) -> bool {
-    if !snode_head_atom(doc, mod_node, "module") {
+fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err: u8[>..]&, src: WatSource&) -> bool {
+    let component = snode_head_atom(doc, mod_node, "component");
+    if !component && !snode_head_atom(doc, mod_node, "module") {
         err.append("expected (module ...)");
         return false;
     }
@@ -2228,6 +2241,12 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
             }
             s = doc.nodes[s].next_sibling;
         }
+        return true;
+    }
+    if component {
+        if cur >= 0 { err.append("unsupported: component text fields"); return false; }
+        let header: u8[8] = [0, 97, 115, 109, 13, 0, 1, 0];
+        out.append(header);
         return true;
     }
     // Support `(module quote "...")` (parsed by caller in encode_wat_module_node)
@@ -2843,7 +2862,17 @@ fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..
     return true;
 }
 
+fn encode_wat_module_node_inner(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err: u8[>..]&, src: const u8[:]) -> bool {
+    var source = WatSource { bytes: src, .. };
+    return encode_module_source(doc, mod_node, out, err, source);
+}
+
 fn encode_wat_module_node(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&) -> bool, u8[>..] {
+    var source = WatSource { bytes: "", .. };
+    return encode_wat_module_node(doc, mod_node, out, source);
+}
+
+fn encode_wat_module_node(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, source: WatSource&) -> bool, u8[>..] {
     var err: u8[>..] = [];
     if snode_head_atom(doc, mod_node, "module") {
         var cur = doc.nodes[doc.nodes[mod_node].first_child].next_sibling;
@@ -2857,30 +2886,15 @@ fn encode_wat_module_node(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&) ->
             while s >= 0 {
                 if doc.nodes[s].kind == SNodeKind.Str {
                     qsrc.append(snode_text(doc, s));
-                    qsrc.push('\n');
+                    qsrc.push(' ');
                 }
                 s = doc.nodes[s].next_sibling;
             }
-            var qdoc = SExprDoc {};
-            let pok, perr = sexpr_parse(qsrc, qdoc);
-            if !pok { return false, perr; }
-            if qdoc.roots.len == 1 && snode_head_atom(qdoc, qdoc.roots[0], "module") {
-                let valid = encode_wat_module_node_inner(qdoc, qdoc.roots[0], out, err, qsrc);
-                return valid, err;
-            }
-            // Quoted scripts may contain bare module fields.
-            var wrapped: u8[>..] = [];
-            wrapped.append("(module ");
-            wrapped.append(qsrc);
-            wrapped.append("\n)");
-            var fields = SExprDoc {};
-            let parsed, reason = sexpr_parse(wrapped, fields);
-            if !parsed { return false, reason; }
-            let ok = encode_wat_module_node_inner(fields, fields.roots[0], out, err, wrapped);
-            return ok, err;
+            // The quote is a separate WAT source, with its own positions.
+            return encode_wat_text(qsrc, out);
         }
     }
-    let ok = encode_wat_module_node_inner(doc, mod_node, out, err, "");
+    let ok = encode_module_source(doc, mod_node, out, err, source);
     return ok, err;
 }
 
@@ -2896,11 +2910,14 @@ fn module_field(doc: const SExprDoc&, field: i64) -> bool {
 
 // WAT and WAST also permit a module written as a list of bare fields.
 fn wrap_inline_module(doc: SExprDoc&) {
-    if doc.roots.len == 0 { return; }
+    // Unknown annotations may be the only fields of a valid inline module.
+    // Empty and comment-only inputs still have no module.
+    if doc.roots.len == 0 && !doc.skipped_annotation { return; }
     for field in doc.roots { if !module_field(doc,field) { return; } }
     for i in 1..doc.roots.len { doc.nodes[doc.roots[i - 1]].next_sibling = doc.roots[i]; }
     let head = doc.nodes.len;
-    doc.nodes.push(SNode { text_start: doc.text.len, text_len: 6, next_sibling: doc.roots[0], .. });
+    let first = if doc.roots.len > 0 { doc.roots[0] } else { -1 };
+    doc.nodes.push(SNode { text_start: doc.text.len, text_len: 6, next_sibling: first, .. });
     doc.text.append("module");
     doc.nodes.push(SNode { kind: SNodeKind.List, first_child: head, .. });
     doc.roots.resize(1, 0);
@@ -2922,7 +2939,7 @@ fn encode_wat_text(src: const u8[:], out: u8[>..]&) -> bool, u8[>..] {
         let _ = text_error(src,doc.nodes[doc.roots[1]].source_offset,"extra tokens remaining after parse",reason);
         return false,reason;
     }
-    if !snode_head_atom(doc,root,"module") {
+    if !snode_head_atom(doc, root, "module") && !snode_head_atom(doc, root, "component") {
         if doc.nodes[root].kind != SNodeKind.List {
             let _ = text_error(src,doc.nodes[root].source_offset,"expected `(`",reason);
         } else {

@@ -8,6 +8,7 @@ import types.error;
 import types.features;
 import types.types;
 import runtime.store;
+import runtime.backtrace;
 import runtime.exec;
 import runtime.host;
 import runtime.externals;
@@ -243,7 +244,10 @@ fn run_wast_invoke(
         target_inst = lookup_binding(doc, sc, s.scope, a, false);
         a = doc.nodes[a].next_sibling;
     }
-    if a < 0 || target_inst < 0 {
+    if target_inst < 0 {
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "unknown script module"), .. };
+    }
+    if a < 0 {
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "invalid invoke target"), .. };
     }
     let exp_name = snode_text(doc, a);
@@ -269,7 +273,9 @@ fn run_wast_invoke(
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, results_start: start, results_len: 1, .. };
     }
     if !found || ext.kind != wtype::ExternalKind.Func || !snode_head_atom(doc, inv_node, "invoke") {
-        return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link, "unknown export"), .. };
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Link,
+            if !found { "unknown export" } else if snode_head_atom(doc, inv_node, "get") { "export is not global" }
+            else { "export is not function" }), .. };
     }
     if sc.workers.len > 1 { s.quantum = 2048; }
     let result = wrt::invoke_func_with_host(eng, s, ext.addr, args) { hk, hid => spectest_dispatch(s, hk, hid) };
@@ -295,15 +301,34 @@ fn compatibility_note(res: WastResult&, notes: u8[>..]&, hash: const u8[:], offs
 }
 
 fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&, notes: u8[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS) -> WastResult {
+    var ends: i64[>..] = [];
+    return run_wast_script_logged(src, cfg, legacy, report, notes, ends, watchdog_ms, true);
+}
+
+fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u8[>..]&,
+                          notes: u8[>..]&, ends: i64[>..]&, watchdog_ms: i64 = WORKER_WATCHDOG_MS,
+                          positional: bool = false) -> WastResult {
     var res = WastResult {};
+    var source = WatSource { bytes: src, .. };
+    let initial_notes = notes.len;
+    let initial_report = report.len;
+    fn parse_failure(reason: const u8[:]) -> WastResult {
+        // The reference parses a whole file before evaluating assertions.
+        // Discard any earlier entries for this file on a late syntax error.
+        notes.resize(initial_notes, 0);
+        report.resize(initial_report, 0);
+        ends.clear();
+        format(report, reason, "\n");
+        return WastResult { text_errors: 1, failed: 1, .. };
+    }
+    fn syntax_at(pos: i64, message: const u8[:]) -> WastResult {
+        var reason: u8[>..] = [];
+        let _ = text_error(src, pos, message, reason);
+        return parse_failure(reason);
+    }
     var doc = SExprDoc { legacy_segments: legacy, .. };
     let pok, perr = sexpr_parse(src, doc);
-    if !pok {
-        res.text_errors += 1;
-        format(report, "FAIL parse: ", perr, "\n");
-        res.failed += 1;
-        return res;
-    }
+    if !pok { return parse_failure(perr); }
 
     var module_pool = wdec::Module {};
     var eng = wrt::Engine { pool: module_pool, .. };
@@ -323,9 +348,39 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
     sc.workers.push(Worker { next: doc.roots[0], .. });
     s.waiters.push(wrt::AtomicWaiter {});
 
+    fn describe_error(e: wtype::Error) {
+        wtype::format_error(report, e);
+        if e.kind == wtype::ErrorKind.Trap && e.frames.len == 0 { wrt::format_backtrace(eng, s, report); }
+    }
+
+    // A module is also a valid action in assert_return and assert_trap.
+    // Replace the current instance only after successful instantiation.
+    var action_error: u8[>..] = [];
+    fn execute(act: i64) -> wrt::RunOutcome {
+        if !snode_head_atom(doc, act, "module") && !snode_head_atom(doc, act, "component") {
+            return run_wast_invoke(doc, eng, s, act, sc);
+        }
+        var bytes: u8[>..] = [];
+        let encoded, reason = encode_wat_module_node(doc, act, bytes, source);
+        if !encoded {
+            if source.syntax_error { action_error.append(reason); }
+            return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Decode, reason), .. };
+        }
+        let mid, ec = wrt::engine_compile_module(eng, bytes);
+        if !wtype::err_is_ok(ec) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ec, .. }; }
+        let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
+        if !wtype::err_is_ok(ei) { return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: ei, .. }; }
+        sc.workers[s.scope].last_inst = iid;
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, .. };
+    }
+
     var hash: u8[>..] = [];
     if legacy || cfg.features.stack_switching { script_sha256(src, hash); }
     while true {
+        // Preserve newlines inside source excerpts and Wasm backtraces.
+        if report.len > initial_report && (ends.len == 0 || ends[ends.len - 1] != report.len) {
+            ends.push(report.len);
+        }
         let root = select_worker(sc, s);
         if root == -1 { break; }
         if root == -3 {
@@ -378,13 +433,51 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             continue;
         }
         let head = doc.nodes[root].first_child;
-        let offset = if head < 0 { -1 } else { doc.nodes[head].source_offset };
+        if doc.nodes[root].kind != SNodeKind.List { return syntax_at(doc.nodes[root].source_offset, "expected `(`"); }
+        if head < 0 { return syntax_at(doc.nodes[root].close_offset, "expected valid module field"); }
+        let directive = snode_text(doc, head);
+        let module = directive == "module" || directive == "component";
+        let first_arg = doc.nodes[head].next_sibling;
+        var offset = doc.nodes[head].source_offset;
+        if module && first_arg >= 0 && snode_is_atom(doc, first_arg, "quote") {
+            offset = doc.nodes[first_arg].source_offset;
+        }
+        let exceptional = directive == "assert_exception" || directive == "assert_suspension";
+        let custom = directive == "assert_invalid_custom" || directive == "assert_malformed_custom";
+        let requires_message = directive == "assert_trap" || directive == "assert_exhaustion" ||
+            directive == "assert_invalid" || directive == "assert_malformed" || directive == "assert_unlinkable" ||
+            directive == "assert_suspension" || custom;
+        var action = root;
+        if requires_message || exceptional || directive == "assert_return" {
+            action = first_arg;
+            if action < 0 || doc.nodes[action].kind != SNodeKind.List {
+                return syntax_at(token_offset(doc, root, action), "expected `(`");
+            }
+        }
+        if requires_message || directive == "register" {
+            let msg = if directive == "register" { first_arg } else { doc.nodes[action].next_sibling };
+            if msg < 0 || doc.nodes[msg].kind != SNodeKind.Str {
+                return syntax_at(token_offset(doc, root, msg), "expected a string");
+            }
+        }
+        if action >= 0 && (snode_head_atom(doc, action, "invoke") || snode_head_atom(doc, action, "get")) {
+            var name = snode_child(doc, action, 1);
+            if name >= 0 && doc.nodes[name].kind == SNodeKind.Atom && starts_with(snode_text(doc, name), "$") {
+                name = doc.nodes[name].next_sibling;
+            }
+            if name < 0 || doc.nodes[name].kind != SNodeKind.Str {
+                return syntax_at(token_offset(doc, action, name), "expected a string");
+            }
+        }
         let expectation = current_expectation(hash, offset, legacy, cfg.features.stack_switching);
         // Count each action once, even when interrupted by a worker yield.
-        if sc.workers[scope].stack.frame_count == 0 && !snode_head_atom(doc, root, "module") && !snode_head_atom(doc, root, "register") {
+        if sc.workers[scope].stack.frame_count == 0 && !module && directive != "register" {
             res.selected += 1;
         }
-        if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {
+        if custom || (exceptional && !snode_head_atom(doc, action, "invoke")) {
+            format(report, "byte ", offset, ": unsupported: selected script directive\n");
+            res.unsupported += 1;
+        } else if expectation == Expectation.TableWrite || expectation == Expectation.MemoryWrite {
             let act = snode_child(doc, root, 1);
             let out = run_wast_invoke(doc, eng, s, act, sc);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
@@ -398,7 +491,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 format(report, "FAIL line ", doc.nodes[root].line, ": segment side effect mismatch\n");
                 res.failed += 1;
             }
-        } else if snode_head_atom(doc, root, "module") {
+        } else if module {
             let c1 = snode_child(doc, root, 1);
             let definition = c1 >= 0 && snode_is_atom(doc, c1, "definition");
             let instance = c1 >= 0 && snode_is_atom(doc, c1, "instance");
@@ -407,7 +500,6 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if first >= 0 && doc.nodes[first].kind == SNodeKind.Atom && starts_with(snode_text(doc, first), "$") {
                 mname_node = first;
             }
-            if !definition { sc.workers[scope].last_inst = -1; }
             var mid: i64 = -1;
             if instance {
                 let key = if mname_node >= 0 { doc.nodes[mname_node].next_sibling } else { first };
@@ -417,22 +509,24 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                     mid = lookup_binding(doc, sc, scope, key, true);
                 }
                 if mid < 0 {
-                    format(report, "FAIL line ", doc.nodes[root].line, ": unknown module definition\n");
+                    format(report, "byte ", offset, ": Link: unknown module definition\n");
                     res.failed += 1;
                     continue;
                 }
             } else {
                 var wasm: u8[>..] = [];
-                let eok, eerr = encode_wat_module_node(doc, root, wasm);
+                let eok, eerr = encode_wat_module_node(doc, root, wasm, source);
                 if !eok {
-                    format(report, "FAIL line ", doc.nodes[root].line, ": encode module: ", eerr, "\n");
+                    if source.syntax_error { return parse_failure(eerr); }
+                    format(report, "byte ", offset, ": ", eerr, "\n");
                     res.failed += 1;
                     continue;
                 }
                 let compiled, ec = wrt::engine_compile_module(eng, wasm);
                 if !wtype::err_is_ok(ec) {
-                    format(report, "FAIL line ", doc.nodes[root].line, ": compile module: ");
-                    wtype::format_error(report, ec);
+                    if positional { format(report, "FAIL line ", doc.nodes[root].line, ": compile module: "); }
+                    else { format(report, "byte ", offset, ": "); }
+                    describe_error(ec);
                     report.push('\n');
                     res.failed += 1;
                     continue;
@@ -449,8 +543,8 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             }
             let iid, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
             if !wtype::err_is_ok(ei) {
-                format(report, "FAIL line ", doc.nodes[root].line, ": instantiate module: ");
-                wtype::format_error(report, ei);
+                format(report, "byte ", offset, ": ");
+                describe_error(ei);
                 report.push('\n');
                 res.failed += 1;
                 continue;
@@ -468,7 +562,7 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 wrt::store_register_instance(s, id, snode_text(doc, n1));
                 res.setup += 1;
             } else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": unknown registration target\n");
+                format(report, "byte ", offset, ": Link: unknown script module\n");
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "invoke") {
@@ -476,19 +570,22 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind == wrt::OutcomeKind.Returned { res.passed += 1; }
             else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": invoke failed\n");
+                format(report, "byte ", offset, ": ");
+                describe_error(out.err);
+                report.push('\n');
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_return")
             || (legacy && (snode_head_atom(doc, root, "assert_return_canonical_nan")
                 || snode_head_atom(doc, root, "assert_return_arithmetic_nan"))) {
             let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if act < 0 { res.failed += 1; continue; }
-            let out = run_wast_invoke(doc, eng, s, act, sc);
+            if act < 0 { return syntax_at(doc.nodes[root].close_offset, "expected `(`"); }
+            let out = execute(act);
+            if source.syntax_error { return parse_failure(action_error); }
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind != wrt::OutcomeKind.Returned {
                 format(report, "byte ", offset, ": ");
-                wtype::format_error(report, out.err);
+                describe_error(out.err);
                 report.push('\n');
                 res.failed += 1;
                 continue;
@@ -531,49 +628,30 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_trap") || snode_head_atom(doc, root, "assert_exhaustion") {
-            let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if act < 0 { res.failed += 1; continue; }
-            let msg = doc.nodes[act].next_sibling;
-            if msg < 0 { res.failed += 1; continue; }
-            let expected = snode_text(doc, msg);
-            if snode_head_atom(doc, act, "module") {
-                var wasm: u8[>..] = [];
-                let eok, _ = encode_wat_module_node(doc, act, wasm);
-                var trapped = false;
-                if eok {
-                    let mid, ec = wrt::engine_compile_module(eng, wasm);
-                    if wtype::err_is_ok(ec) {
-                        let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
-                        trapped = trap_matches(ei, expected);
-                    }
-                }
-                if trapped { res.passed += 1; } else {
-                    format(report, "FAIL line ", doc.nodes[root].line, ": expected trap on module\n");
-                    res.failed += 1;
-                }
+            let expected = snode_text(doc, doc.nodes[action].next_sibling);
+            let out = execute(action);
+            if source.syntax_error { return parse_failure(action_error); }
+            if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
+            let exhaustion = directive == "assert_exhaustion";
+            let matches = if exhaustion { out.err.kind == wtype::ErrorKind.ResourceLimit } else { trap_matches(out.err, expected) };
+            if out.kind == wrt::OutcomeKind.Error && matches {
+                res.passed += 1;
             } else {
-                let out = run_wast_invoke(doc, eng, s, act, sc);
-                if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
-                let exhaustion = snode_head_atom(doc, root, "assert_exhaustion");
-                let matches = if exhaustion { out.err.kind == wtype::ErrorKind.ResourceLimit } else { trap_matches(out.err, expected) };
-                if out.kind == wrt::OutcomeKind.Error && matches {
-                    res.passed += 1;
-                } else {
-                    format(report, "byte ", offset, ": expected trap ");
-                    json::format_string(report, expected);
-                    if out.kind == wrt::OutcomeKind.Error {
-                        report.append(", got ");
-                        wtype::format_error(report, out.err);
-                    } else { report.append(", succeeded"); }
-                    report.push('\n');
-                    res.failed += 1;
-                }
+                format(report, "byte ", offset, ": expected ");
+                if exhaustion { report.append("ResourceLimit"); }
+                else { report.append("trap "); json::format_string(report, expected); }
+                if out.kind == wrt::OutcomeKind.Error {
+                    report.append(", got ");
+                    describe_error(out.err);
+                } else { report.append(", succeeded"); }
+                report.push('\n');
+                res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_invalid") || snode_head_atom(doc, root, "assert_malformed") {
-            let mod_n = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if mod_n < 0 { res.failed += 1; continue; }
+            let mod_n = action;
             var wasm: u8[>..] = [];
-            let eok, _ = encode_wat_module_node(doc, mod_n, wasm);
+            let eok, reason = encode_wat_module_node(doc, mod_n, wasm, source);
+            if source.syntax_error { return parse_failure(reason); }
             // Invalid modules must survive encoding and decoding. Otherwise
             // missing text support would look like successful validation tests.
             let malformed = snode_head_atom(doc, root, "assert_malformed");
@@ -603,6 +681,11 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.passed += 1;
             }
             else {
+                if !eok && !malformed {
+                    format(report, "byte ", offset, ": invalid assertion failed text encoding: ", reason, "\n");
+                    res.failed += 1;
+                    continue;
+                }
                 format(report, "byte ", offset, ": expected ", if malformed { "Decode" } else { "Validation" });
                 if !eok { report.append(", text encoding failed"); }
                 else if wtype::err_is_ok(rejected) { report.append(", succeeded"); }
@@ -614,43 +697,59 @@ fn run_wast_script(src: const u8[:], cfg: wtype::Config, legacy: bool, report: u
                 res.failed += 1;
             }
         } else if snode_head_atom(doc, root, "assert_unlinkable") {
-            let mod_n = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if mod_n < 0 { res.failed += 1; continue; }
+            let mod_n = action;
             var wasm: u8[>..] = [];
-            let eok, _ = encode_wat_module_node(doc, mod_n, wasm);
-            var unlinkable = false;
-            if eok {
-                let mid, ec = wrt::engine_compile_module(eng, wasm);
-                if wtype::err_is_ok(ec) {
-                    let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
-                    let msg = doc.nodes[mod_n].next_sibling;
-                    unlinkable = ei.kind == wtype::ErrorKind.Link;
-                    if legacy && msg >= 0 && (snode_text(doc, msg) == "data segment does not fit" || snode_text(doc, msg) == "elements segment does not fit") {
-                        if snode_text(doc, msg) == "data segment does not fit" { unlinkable = trap_matches(ei, "out of bounds memory access"); }
-                        if snode_text(doc, msg) == "elements segment does not fit" { unlinkable = trap_matches(ei, "out of bounds table access"); }
-                        if unlinkable { compatibility_note(res, notes, hash, offset, "historical segment failure Link expectation revised to current trapping instantiation"); }
-                    }
-                }
+            let eok, reason = encode_wat_module_node(doc, mod_n, wasm, source);
+            if source.syntax_error { return parse_failure(reason); }
+            if !eok {
+                format(report, "byte ", offset, ": ", reason, "\n");
+                res.failed += 1;
+                continue;
+            }
+            let mid, ec = wrt::engine_compile_module(eng, wasm);
+            if !wtype::err_is_ok(ec) {
+                format(report, "byte ", offset, ": ");
+                describe_error(ec);
+                report.push('\n');
+                res.failed += 1;
+                continue;
+            }
+            let _, ei = wrt::instantiate_module_with_host(eng, s, mid) { hk, hid => spectest_dispatch(s, hk, hid) };
+            let msg = snode_text(doc, doc.nodes[mod_n].next_sibling);
+            var unlinkable = ei.kind == wtype::ErrorKind.Link;
+            if legacy && (msg == "data segment does not fit" || msg == "elements segment does not fit") {
+                unlinkable = trap_matches(ei, if msg == "data segment does not fit" { "out of bounds memory access" } else { "out of bounds table access" });
+                if unlinkable { compatibility_note(res, notes, hash, offset, "historical segment failure Link expectation revised to current trapping instantiation"); }
             }
             if unlinkable { res.passed += 1; }
             else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": expected unlinkable\n");
+                format(report, "byte ", offset, ": expected Link");
+                if wtype::err_is_ok(ei) { report.append(", succeeded"); }
+                else { report.append(", got "); describe_error(ei); }
+                report.push('\n');
                 res.failed += 1;
             }
-        } else if snode_head_atom(doc, root, "assert_exception") || snode_head_atom(doc, root, "assert_suspension") {
-            let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if act < 0 { res.failed += 1; continue; }
+        } else if exceptional {
+            let act = action;
             let out = run_wast_invoke(doc, eng, s, act, sc);
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             let kind = if snode_head_atom(doc, root, "assert_exception") { wrt::OutcomeKind.Exception } else { wrt::OutcomeKind.Suspended };
             if out.kind == kind { res.passed += 1; }
             else {
-                format(report, "FAIL line ", doc.nodes[root].line, ": expected uncaught exception\n");
+                format(report, "byte ", offset, ": ");
+                if out.kind == wrt::OutcomeKind.Error { describe_error(out.err); }
+                else if kind == wrt::OutcomeKind.Exception { report.append("expected guest exception"); }
+                else { report.append("expected guest suspension"); }
+                report.push('\n');
                 res.failed += 1;
             }
-        } else {
+        } else if positional {
+            // Positional runs inventory unsupported directives alongside failures.
             format(report, "FAIL line ", doc.nodes[root].line, ": unsupported script directive\n");
             res.unsupported += 1;
+        } else {
+            if root == doc.roots[0] { return syntax_at(offset, "expected valid module field"); }
+            return syntax_at(offset, "unexpected token, expected one of: `module`, `component`, `assert_malformed`, `assert_malformed_custom`, `assert_invalid`, `assert_invalid_custom`, `register`, `invoke`, `assert_trap`, `assert_return`, `assert_exhaustion`, `assert_unlinkable`, `assert_exception`, `assert_suspension`, `thread`, `wait`");
         }
     }
     return res;

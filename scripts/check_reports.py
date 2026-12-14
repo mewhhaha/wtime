@@ -36,20 +36,26 @@ def main():
             data = json.loads(report.read_bytes()) if report.exists() else None
             return (result.returncode, result.stdout, result.stderr), data
 
-        def check(command, status, selected=None, failed=0):
+        def check(command, status=None, selected=None, failed=0):
             output, result = run(args.target, command)
-            assert output[0] == status, (command, output)
-            assert (result is None) == (selected is None), (command, output)
+            if status is None:
+                # The oracle supplies the full expected report for each script.
+                assert args.oracle and result is not None, (command, output)
+            else:
+                assert output[0] == status, (command, output)
+                assert (result is None) == (selected is None), (command, output)
             if args.oracle:
                 expected, reference = run(args.oracle, command)
                 assert output == expected, (command, output, expected)
+                assert (reference is None) == (result is None), command
                 if result is not None:
                     assert result.keys() == reference.keys()
                     for key in result.keys() - IDENTITY:
                         assert result[key] == reference[key], (command, key, result[key], reference[key])
             if result is not None:
-                assert result["selected"] == result["executed"] == selected
-                assert result["failed"] == failed and result["skipped"] == result["unsupported"] == 0
+                if status is not None:
+                    assert result["selected"] == result["executed"] == selected
+                    assert result["failed"] == failed and result["skipped"] == result["unsupported"] == 0
                 assert result["binary_sha256"] == binary_hash
                 assert result["text_tool"] == "wtime Goose"
                 assert result["implementation_sources"]
@@ -88,7 +94,40 @@ def main():
 """)
         errors = check(suite(bad), 1, 5, 5)["errors"]
         assert len(errors) == 5 and errors[0].endswith("byte 55: result mismatch: I32(3) versus I32(7)")
+        bad.write_text('(module (func (export "f") unreachable))\n(invoke "f")\n(invoke "f")')
+        traps = check(suite(bad), 1, 2, 2)["errors"]
+        assert len(traps) == 2 and all("\nwasm backtrace:" in error for error in traps)
+        bad.write_text('(invoke "missing")\n(assert_malformed (module (func unknown)) "bad")')
+        parse = check(suite(bad), 1, 0, 1)
+        assert len(parse["errors"]) == 1 and parse["text_tool_errors"] == 1
+        bad.write_text('(assert_malformed (module quote "(func unknown)") "bad")')
+        check(suite(bad), 0, 1)
         print("CLI options, filters, empty selection, failures and report metadata passed")
+        if args.oracle:
+            root = Path(tmp)
+            invalid = root / "invalid.wast"
+            invalid.write_bytes(b"\xff")
+            directory = root / "directory"
+            directory.mkdir()
+            missing = root / "missing"
+            out = root / "out.wasm"
+            for path in (missing, directory, invalid, empty / "child"):
+                check(["encode", str(path), "-o", str(out)], 1)
+                assert not out.exists()
+            for path in (missing / "child", directory, empty / "child"):
+                check(["encode", str(empty), "-o", str(path)], 1)
+            for path in (directory, empty / "child", empty / "subdir" / "child"):
+                check([*suite(empty)[:-1], str(path)], 1)
+            check(suite(invalid), 1)
+            check(suite(missing), 1, 0, 1)
+            print("12 input, output and report path checks matched the oracle")
+            cases = ROOT / "tests/fixtures/conformance/report-cases.txt"
+            scripts = cases.read_text().splitlines()
+            for number, script in enumerate(scripts, 1):
+                path = Path(tmp) / f"case-{number}.wast"
+                path.write_text(script)
+                check(suite(path))
+            print(len(scripts), "individual WAST reports matched the oracle")
         for name, profile, count in SUITES if args.locked else SUITES[:1]:
             result = check(suite(name, profile), 0, count)
             assert not result["errors"] and not result["text_tool_errors"]

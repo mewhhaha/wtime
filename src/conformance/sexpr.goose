@@ -23,6 +23,7 @@ struct SNode {
 
 root struct SExprDoc {
     legacy_segments: bool = false,
+    skipped_annotation: bool = false,
     nodes: SNode[>..] = [],
     text: u8[>..] = [],
     roots: i64[>..] = [],
@@ -130,7 +131,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         // Line comment ;;
         if b == ';' && pos + 1 < src.len && src[pos + 1] == ';' {
             pos += 2;
-            while pos < src.len && src[pos] != '\n' { pos += 1; }
+            while pos < src.len && src[pos] != '\n' && src[pos] != '\r' { pos += 1; }
             continue;
         }
         // Block comment (; ... ;) with nesting
@@ -161,6 +162,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             continue;
         }
         if annotation {
+            doc.skipped_annotation = true;
             annotation_depth = 1;
             pos += 1;
         }

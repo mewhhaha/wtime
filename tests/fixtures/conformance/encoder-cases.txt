@@ -151,3 +151,6 @@
 (module (func (i32.load offset=0 align=3)))
 (module (func (i32.const "0")))
 (module (func (local $a i32)(local.get $b)))
+(component)
+(component binary "\00asm\0d\00\01\00")
+(@unknown "name")

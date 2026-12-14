@@ -3,6 +3,7 @@ namespace wconf;
 import std;
 import os;
 import json;
+import decode.reader;
 import types.features;
 import conformance.compatibility;
 import conformance.wast;
@@ -13,6 +14,23 @@ let RUN_USAGE = "usage: run --mode decoded|portable|reference|compact|register -
 fn report_fatal(msg: const u8[:]) {
     write_stderr(str(msg, "\n"));
     exit(1);
+}
+
+// The bootstrap filesystem calls return a boolean. Diagnose observable path
+// errors after failure and keep a generic fallback for other I/O failures.
+fn file_failure(path: const u8[:], fallback: const u8[:], reading: bool = false) {
+    if is_dir(path) { report_fatal("Is a directory (os error 21)"); }
+    for i in 1..path.len {
+        if path[i] != '/' || path[i-1] == '/' { continue; }
+        if file_exists(path[..i]) && !is_dir(path[..i]) { report_fatal("Not a directory (os error 20)"); }
+        if !is_dir(path[..i]) { report_fatal("No such file or directory (os error 2)"); }
+    }
+    if reading && !file_exists(path) { report_fatal("No such file or directory (os error 2)"); }
+    report_fatal(fallback);
+}
+
+fn require_text(src: const u8[:]) {
+    if !wdec::is_valid_utf8(src) { report_fatal("stream did not contain valid UTF-8"); }
 }
 
 fn suite_config(profile: const u8[:]) -> wtype::Config {
@@ -70,6 +88,7 @@ fn run_file(r: SuiteReport&, cfg: wtype::Config, path: const u8[:], expected: co
         return;
     }
     write_stderr(str("running ", path, "\n"));
+    require_text(src);
     format(r.hashes, ";", path, ":", digest);
     let legacy = starts_with(path, "mvp/") || find(path, "/mvp/") >= 0;
     var config = cfg;
@@ -80,7 +99,8 @@ fn run_file(r: SuiteReport&, cfg: wtype::Config, path: const u8[:], expected: co
         }
     }
     var messages: u8[>..] = [];
-    let result = run_wast_script(src, config, legacy, messages, r.notes);
+    var ends: i64[>..] = [];
+    let result = run_wast_script_logged(src, config, legacy, messages, r.notes, ends);
     r.counts.selected += result.selected;
     r.counts.failed += result.failed;
     r.counts.unsupported += result.unsupported;
@@ -88,11 +108,11 @@ fn run_file(r: SuiteReport&, cfg: wtype::Config, path: const u8[:], expected: co
     r.counts.compatibility += result.compatibility;
     r.counts.workers += result.workers;
     var at: i64 = 0;
-    for i in messages.len {
-        if messages[i] == '\n' {
-            log_error(r, str(path, ": ", messages[at..i]));
-            at = i + 1;
-        }
+    if messages.len > 0 && (ends.len == 0 || ends[ends.len - 1] != messages.len) { ends.push(messages.len); }
+    for end in ends {
+        let last = if messages[end - 1] == '\n' { end - 1 } else { end };
+        log_error(r, str(path, ": ", messages[at..last]));
+        at = end;
     }
 }
 
@@ -244,10 +264,19 @@ fn suite_cli(argv: u8[:][>..]&) {
     json::format_string(out, replay);
     format(out, ",\"errors\":[", r.errors, "],\"execution_counts\":null,\"preparation_summary\":null,\"worker_stores_observed\":", c.workers, "}\n");
     let path = argv[dest];
+    var parent_end: i64 = 0;
+    for j in 1..path.len { if path[j] == '/' { parent_end = j; } }
     for j in 1..path.len {
-        if path[j] == '/' && !is_dir(path[..j]) && !make_dir(path[..j]) { report_fatal("cannot create report directory"); }
+        if path[j] != '/' || is_dir(path[..j]) { continue; }
+        if !make_dir(path[..j]) && !is_dir(path[..j]) {
+            if file_exists(path[..j]) {
+                if j == parent_end { report_fatal("File exists (os error 17)"); }
+                report_fatal("Not a directory (os error 20)");
+            }
+            report_fatal("cannot create report directory");
+        }
     }
-    if !write_file(path, out) { report_fatal("cannot write report"); }
+    if !write_file(path, out) { file_failure(path, "cannot write report"); }
     write_stdout(str("selected=", c.selected, " executed=", c.selected, " failed=", c.failed, " skipped=0 unsupported=", c.unsupported, "\n"));
     if c.selected == 0 || c.failed != 0 || c.unsupported != 0 { report_fatal(str("conformance failed; see ", path)); }
 }

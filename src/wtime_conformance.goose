@@ -17,9 +17,9 @@ fn main() {
         }
         var src: u8[>..] = [];
         if !read_file(argv[2], src) {
-            write_stderr("wtime-conformance: failed to read input WAT\n");
-            exit(1);
+            wconf::file_failure(argv[2], "wtime-conformance: failed to read input WAT", true);
         }
+        wconf::require_text(src);
         var wasm: u8[>..] = [];
         let ok, err = wconf::encode_wat_text(src, wasm);
         if !ok {
@@ -29,8 +29,7 @@ fn main() {
             exit(1);
         }
         if !write_file(argv[4], wasm) {
-            write_stderr("wtime-conformance: failed to write output Wasm\n");
-            exit(1);
+            wconf::file_failure(argv[4], "wtime-conformance: failed to write output Wasm");
         }
         exit(0);
     }
