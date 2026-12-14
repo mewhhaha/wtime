@@ -893,11 +893,23 @@ int main(void) {
     assert hdr_s[:4] == b"\x7fELF" and hdr_s[18] == 183 and hdr_s[16] == 3
 
     # 7. --backend c and --backend rust codegen
-    c_out = tmp / "add_aot.c"
+    fixtures = ROOT / "tests/fixtures/aot"
+    module = tmp / "library.wasm"
+    run([conf, "encode", str(fixtures / "library.wat"), "-o", str(module)])
+    c_out = tmp / "c project"
+    run([aot, str(module), "--backend", "c", "-o", str(c_out)], expect=2)
+    run([aot, str(module), "--backend", "c", "--cdylib", "-o", str(c_out)])
+    generated = tmp / "generated.so"
+    run(["cc", "-std=c99", "-shared", "-fPIC", "-O2", "-ffp-contract=off", "-pthread",
+         *map(str, sorted(c_out.glob("*.c"))), "-lm", "-o", str(generated)])
+    build_c = [aot, "build", str(module), "--backend", "c", "--cdylib", "--cache", str(tmp / "C cache")]
+    cached_c = Path(run(build_c).stdout.strip())
+    assert cached_c == Path(run(build_c).stdout.strip())
+    for library in (generated, cached_c):
+        run(["cc", "-std=c99", str(fixtures / "library.c"), str(library), "-o", str(linked)])
+        run([str(linked)])
     rs_out = tmp / "add_aot.rs"
-    run([aot, str(add_wasm), "--backend", "c", "-o", str(c_out)])
     run([aot, str(add_wasm), "--backend", "rust", "-o", str(rs_out)])
-    assert "wtime_aot_abi_version" in c_out.read_text(encoding="utf-8")
     assert "#![forbid(unsafe_code)]" in rs_out.read_text(encoding="utf-8")
 
     print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")

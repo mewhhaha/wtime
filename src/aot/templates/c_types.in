@@ -1,0 +1,37 @@
+typedef struct {
+    void *user;
+    Callback callback;
+    uintptr_t floor;
+    uint64_t host_fp, max_pages;
+    unsigned depth;
+    Memory mem[NM];
+    V globals[NG+1];
+    size_t sizes[ND+1];
+} Ctx;
+
+typedef struct { Ctx *ctx; uint8_t *base; } Active;
+typedef uint8_t (*Fn)(Ctx *,V *);
+typedef struct { const char *text; size_t len; } Name;
+typedef struct { Name module, field; } Import;
+typedef struct { Name name; Fn run; unsigned narrow, has_result; } Export;
+typedef struct { Name name; unsigned index, kind, writable; } Global;
+typedef struct { Fn run; uint32_t type, width, ref; } Slot;
+typedef struct { const uint8_t *bytes; size_t len; } Segment;
+
+PRIVATE extern const Slot slots[NTABLE+1];
+PRIVATE extern const Segment segments[ND+1];
+PRIVATE uint8_t initialize(Ctx *,V *);
+PRIVATE uint8_t host_call(Ctx *,uint32_t,uint64_t,uint64_t,V *,int,int);
+
+static inline uint64_t grow(Ctx *ctx, uint64_t extra) {
+    uint64_t old = ctx->mem[0].len >> 16;
+    if (extra > ctx->max_pages-old) return UINT64_MAX;
+    ctx->mem[0].len += extra << 16;
+    return old;
+}
+
+static inline int room(Ctx *ctx, size_t needed) {
+    uint8_t here;
+    uintptr_t sp = (uintptr_t)&here;
+    return sp > ctx->floor && sp-ctx->floor > needed + 2048;
+}

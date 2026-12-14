@@ -1,0 +1,68 @@
+#ifndef WTIME_AOT_RT_H
+#define WTIME_AOT_RT_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <math.h>
+
+#define PUBLIC __attribute__((visibility("default")))
+#define PRIVATE __attribute__((visibility("hidden")))
+#define NOINLINE __attribute__((noinline))
+
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "This Wasm target requires little-endian memory"
+#endif
+
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+static inline uint64_t fp_get(void) { return _mm_getcsr(); }
+static inline void fp_set(uint64_t mode) { _mm_setcsr(mode); }
+#define GUEST_MODE 0x1f80u
+#elif defined(__aarch64__)
+static inline uint64_t fp_get(void) {
+    uint64_t mode;
+    __asm__ volatile ("mrs %0, fpcr" : "=r"(mode));
+    return mode;
+}
+static inline void fp_set(uint64_t mode) { __asm__ volatile ("msr fpcr, %0" :: "r"(mode)); }
+#define GUEST_MODE 0u
+#else
+#error "Unsupported floating point environment"
+#endif
+
+#ifdef WT_SPECTRE_MITIGATIONS
+#if defined(__x86_64__)
+#define WT_SPEC_BARRIER() _mm_lfence()
+#elif defined(__aarch64__)
+#define WT_SPEC_BARRIER() __asm__ volatile ("dsb sy; isb" ::: "memory")
+#else
+#error "WT_SPECTRE_MITIGATIONS requires x86-64 or AArch64 hardware speculation barriers"
+#endif
+#else
+#define WT_SPEC_BARRIER() ((void)0)
+#endif
+
+typedef union { uint64_t u; uint64_t words[2]; uint8_t bytes[16]; } V;
+typedef struct { uint8_t *base; size_t len; unsigned bound; } Memory;
+typedef int32_t (*Callback)(void *,void *,uint32_t,uint64_t,uint64_t,uint64_t *);
+
+static inline uint8_t *range(Memory m, uint64_t pos, uint64_t off, uint64_t size) {
+    if (pos > m.len || off > m.len-pos || size > m.len-pos-off) return NULL;
+    WT_SPEC_BARRIER();
+    return m.base + pos + off;
+}
+
+static inline float f32(uint32_t x) { float v; memcpy(&v,&x,4); return v; }
+static inline double f64(uint64_t x) { double v; memcpy(&v,&x,8); return v; }
+// Materialize the result of each distinct Wasm operation even when a
+// client compiles without -ffp-contract=off.
+static inline uint32_t bits32(float v) { volatile float t=v; float r=t; uint32_t x; memcpy(&x,&r,4); return x; }
+static inline uint64_t bits64(double v) { volatile double t=v; double r=t; uint64_t x; memcpy(&x,&r,8); return x; }
+
+#endif

@@ -61,7 +61,7 @@ fn library_role(name: const u8[:]) -> u8 {
     return 0;
 }
 
-fn library_views(m: const wdec::Module&, roles: u8[>..]&) -> wtype::Error {
+fn library_views(m: const wdec::Module&, roles: u8[>..]&, source: bool = false) -> wtype::Error {
     var message: u8[>..] = [];
     roles.resize(m.memories.len,0);
     for ex in m.exports {
@@ -74,7 +74,10 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&) -> wtype::Error {
         let mt = m.memories[ex.index];
         if mt.shared || mt.index_type != wtype::IndexType.I32 || mt.page_size_log2 != 16 ||
             mt.limits.min != 0 || !mt.limits.has_max {
-            format(message,"host memory ",ex.index," requires non-shared memory32, min 0 and an explicit max");
+            format(message,"host memory ",ex.index);
+            if !source { message.append(" requires non-shared memory32, min 0 and an explicit max"); }
+            else if !mt.limits.has_max { message.append(" requires an explicit max"); }
+            else { message.append(" requires non-shared memory32 with 64 KiB pages and min 0"); }
             return wtype::err_new(wtype::ErrorKind.Link,message);
         }
         if roles[ex.index] != 0 && roles[ex.index] != role {
@@ -84,12 +87,12 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&) -> wtype::Error {
         roles[ex.index] = role;
     }
     for i in 1..roles.len {
-        if roles[i] == 0 { return wtype::err_new(wtype::ErrorKind.Link,"extra library memory requires a host view"); }
+        if roles[i] == 0 { return wtype::err_new(wtype::ErrorKind.Link,if source { "more than one memory is not supported" } else { "extra library memory requires a host view" }); }
     }
     if roles.len <= 1 { return wtype::err_ok(); }
     for d in m.data {
         if d.mode == wdec::SegmentModeKind.Active && d.mem_idx != 0 {
-            format(message,"x64: active data segment cannot initialize host memory ",d.mem_idx);
+            format(message,if source { "" } else { "x64: " },"active data segment cannot initialize host memory ",d.mem_idx);
             return wtype::err_new(wtype::ErrorKind.Link,message);
         }
     }
@@ -101,7 +104,7 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&) -> wtype::Error {
         let index = if store || op == 0xfc08 { ins.b } else { ins.a };
         if index == 0 { continue; }
         if roles[index] == VIEW_RO {
-            format(message,"x64: read-only host memory ",index," cannot be mutated");
+            format(message,if source { "" } else { "x64: " },"read-only host memory ",index," cannot be mutated");
             return wtype::err_new(wtype::ErrorKind.Link,message);
         }
         if fixed {

@@ -2,7 +2,8 @@
 
 Extract the original Wasm builders into a standalone test-only Rust program.
 The C drivers run verbatim, including their C and Rust backend comparisons.
-Those two auxiliary libraries are always built by the reference compiler.
+Each x64 producer builds its own C comparison library. Rust comparison
+libraries still come from the reference compiler.
 """
 import argparse
 import os
@@ -81,14 +82,14 @@ def guard_metadata(compiler, wasm, guarded):
 def check(reference, oracle, aot, tmp):
     modules = builders(reference, tmp)
     for case, files in modules.items():
-        extra = []
-        if case in ("abi18", "parity", "stack", "mem64"):
-            extra.append(auxiliary(reference, oracle, tmp, files[0], "c"))
-        if case == "abi18":
-            extra.append(auxiliary(reference, oracle, tmp, files[2], "c"))
-        if case in ("parity", "stack"):
-            extra.append(auxiliary(reference, oracle, tmp, files[0], "rust"))
+        rust = [auxiliary(reference, oracle, tmp, files[0], "rust")] if case in ("parity", "stack") else []
         for compiler in (oracle, aot):
+            extra = []
+            if case in ("abi18", "parity", "stack", "mem64"):
+                extra.append(auxiliary(reference, compiler, tmp, files[0], "c"))
+            if case == "abi18":
+                extra.append(auxiliary(reference, compiler, tmp, files[2], "c"))
+            extra.extend(rust)
             libs = []
             for wasm in files:
                 lib = wasm.with_suffix(".so")
@@ -110,6 +111,8 @@ def check_views(reference, oracle, aot, tmp):
     for index, reason in rejected:
         compare_rejection((oracle, aot), [tmp / f"bad-{index}.wasm", "--backend", "x64",
                           "--cdylib", "-o", tmp / "bad.so"], reason, 4)
+        compare_rejection((oracle, aot), [tmp / f"bad-{index}.wasm", "--backend", "c",
+                          "--cdylib", "-o", tmp / "bad-c"], reason, 1)
     for compiler in (oracle, aot):
         subprocess.run([compiler, tmp / "ok.wasm", "--backend", "x64", "--cdylib",
                         "-o", tmp / "ok.so"], check=True, timeout=60)
@@ -119,10 +122,10 @@ def check_views(reference, oracle, aot, tmp):
     print(f"{len(rejected)} invalid host view modules matched exactly, one accepted by both libraries", flush=True)
     for case in ("ro", "worker", "rw"):
         wasm = tmp / f"{case}.wasm"
-        c_lib = auxiliary(reference, oracle, tmp, wasm, "c")
-        if case == "rw":
-            subprocess.run([tmp / case, c_lib, "c"], check=True, timeout=60)
         for compiler in (oracle, aot):
+            c_lib = auxiliary(reference, compiler, tmp, wasm, "c")
+            if case == "rw":
+                subprocess.run([tmp / case, c_lib, "c"], check=True, timeout=60)
             libs = []
             modes = {"x64": []}
             if case != "worker":
