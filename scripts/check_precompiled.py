@@ -369,6 +369,25 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "deep subtype display and external identity": (
+            "(type $s0 (sub (struct))) "
+            + " ".join(f"(type $s{i} (sub $s{i-1} (struct)))" for i in range(1, 13))
+            + " (func $deep (param anyref) (result i32) local.get 0 ref.test (ref $s10))",
+            "(local $v (ref null $s12)) struct.new_default $s12 local.tee $v "
+            "call $deep i32.eqz if unreachable end "
+            "struct.new_default $s9 call $deep if unreachable end "
+            "local.get $v extern.convert_any any.convert_extern ref.cast (ref $s10) "
+            "local.get $v ref.eq i32.eqz if unreachable end "
+            "i32.const -123 ref.i31 extern.convert_any any.convert_extern ref.cast (ref i31) "
+            "i31.get_s i32.const -123 i32.ne if unreachable end"),
+        "loop parameters and overlapping block results": (
+            "(type $pair (func (param i32 i32) (result i32 i32)))",
+            "(local $n i32) i32.const 5 i32.const 8 i32.const 3 loop (type $pair) "
+            "local.set $n i32.const 2 i32.add local.get $n i32.const 1 i32.sub "
+            "local.tee $n local.get $n br_if 0 end "
+            "drop i32.const 14 i32.ne if unreachable end i32.const 9 i32.const 7 block (type $pair) drop i32.const 17 i32.const 19 br 0 end "
+            "i32.const 19 i32.ne if unreachable end i32.const 17 i32.ne if unreachable end "
+            "i32.const 5 i32.ne if unreachable end"),
         "mixed struct fields and nested references": (
             "(type $item (struct (field i8) (field i64) (field (mut i16)) (field f64))) "
             "(type $pair (struct (field i32) (field (ref $item)) (field arrayref))) "

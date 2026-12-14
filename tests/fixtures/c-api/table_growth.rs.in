@@ -2,11 +2,24 @@
 // external reference values, table imports and a memory reservation cap.
 use std::collections::HashMap;
 use std::io::{self, BufRead};
-use wtime_aot_host::{Engine, ExternRef, Instance, Linker, Module, Store, StoreLimitsBuilder, Val};
+use wtime_aot_host::{
+    AnyRef, Engine, ExternRef, Instance, Linker, Module, Store, StoreLimitsBuilder, Val,
+};
 
 fn main() {
     let suite = std::env::args().nth(1).unwrap();
     let expected_count = match suite.as_str() {
+        "array" => 41,
+        "array_copy" | "array_init_elem" => 30,
+        "array_fill" => 26,
+        "array_init_data" => 42,
+        "array_new_data" => 23,
+        "array_new_elem" | "struct" => 19,
+        "ref_eq" => 82,
+        "extern" => 17,
+        "ref_test" => 69,
+        "ref_cast" => 43,
+        "br_on_cast" | "br_on_cast_fail" => 28,
         "table_grow" => 41,
         "memory_init64" => 154,
         _ => panic!("unexpected script {suite}"),
@@ -50,13 +63,21 @@ fn main() {
                     args.push(match (kind, value) {
                         ("i32", n) => Val::I32(n.parse::<u32>().unwrap() as i32),
                         ("i64", n) => Val::I64(n.parse::<u64>().unwrap() as i64),
+                        ("f32", n) => Val::F32(n.parse().unwrap()),
                         ("externref", "null") => Val::ExternRef(None),
-                        ("externref", n) => {
+                        ("anyref", "null") => Val::AnyRef(None),
+                        ("externref" | "hostref", n) => {
                             let id = n.parse::<u32>().unwrap();
                             let root = refs
                                 .entry(id)
                                 .or_insert_with(|| ExternRef::new(&mut store, id).unwrap());
-                            Val::ExternRef(Some(root.clone()))
+                            if kind == "hostref" {
+                                Val::AnyRef(Some(
+                                    AnyRef::convert_extern(&mut store, root.clone()).unwrap(),
+                                ))
+                            } else {
+                                Val::ExternRef(Some(root.clone()))
+                            }
                         }
                         _ => panic!("{line}"),
                     });
@@ -68,7 +89,36 @@ fn main() {
                     Ok(()) => match out.as_slice() {
                         [] => "void".to_string(),
                         [Val::I32(n)] => format!("i32:{}", *n as u32),
+                        [Val::I32(a), Val::I32(b)] => {
+                            format!("i32:{},i32:{}", *a as u32, *b as u32)
+                        }
                         [Val::I64(n)] => format!("i64:{}", *n as u64),
+                        [Val::F32(n)] => format!("f32:{n}"),
+                        [Val::AnyRef(None)] => "anyref:null".to_string(),
+                        [Val::AnyRef(Some(r))] => {
+                            if expected == "eqref:nonnull" && r.as_eqref(&store).unwrap().is_some()
+                            {
+                                "eqref:nonnull".to_string()
+                            } else if r.as_i31(&store).unwrap().is_some() {
+                                "i31ref:nonnull".to_string()
+                            } else if r.as_struct(&store).unwrap().is_some() {
+                                "structref:nonnull".to_string()
+                            } else if r.as_array(&store).unwrap().is_some() {
+                                "arrayref:nonnull".to_string()
+                            } else {
+                                let ext = ExternRef::convert_any(&mut store, r.clone()).unwrap();
+                                let data = ext
+                                    .data(&store)
+                                    .unwrap()
+                                    .unwrap()
+                                    .downcast_ref::<u32>()
+                                    .unwrap();
+                                format!("hostref:{data}")
+                            }
+                        }
+                        [Val::ExternRef(Some(_))] if expected == "externref:nonnull" => {
+                            "externref:nonnull".to_string()
+                        }
                         [Val::FuncRef(None)] => "funcref:null".to_string(),
                         [Val::ExternRef(None)] => "externref:null".to_string(),
                         [Val::ExternRef(Some(r))] => {

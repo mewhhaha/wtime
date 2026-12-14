@@ -37,6 +37,8 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
             store_struct_new(a,m,ins,plan.fields,plan.slots[ins.a],plan.canon_count,failed,spectre);
         } else if op >= 0xfb06 && op <= 0xfb08 {
             store_array_new(a,m,ins,plan.slots[ins.a],plan.canon_count,failed,spectre);
+        } else if op == 0xfb1a || op == 0xfb1b {
+            store_convert_ref(a,op == 0xfb1a,failed,spectre);
         } else if op == 0xfb1c {
             store_i31(a,op,failed);
             continue;

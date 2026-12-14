@@ -108,13 +108,17 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&)
     if meta.gc {
         // Only isolated struct and array heaps have a native allocation layout so far.
         if m.imports.len > 0 { return false; }
-        for ty in m.subtypes {
+        for ty,i in m.subtypes {
+            if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.has_descriptor || ty.has_describes { return false; }
             if ty.comp_kind != wtype::CompositeKind.Func && !waot::store_object_type(ty.comp_kind) { return false; }
         }
         // The context keeps global reference words live for the entire
         // instance. This heap does not relocate objects.
         for g,i in m.globals {
+            // The Rust compiler uses -1 when it folds a constant
+            // global into the code and omits its context slot.
+            if !g.ty.mutable && meta.global_offsets[i] == 0xffffffff { continue; }
             if (meta.global_offsets[i] as u64)+8 > meta.ctx_bytes { return false; }
         }
     }
@@ -139,8 +143,16 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
         if ty.comp_kind == wtype::CompositeKind.Func && ty.len1 > 6 && ty.len1-6 > spill { spill = ty.len1-6; }
     }
     let canon = (CTX+(meta.ctx_bytes as! i64)+7)& -8;
-    let stride: i64 = if meta.gc { 8 } else { 4 };
-    let refs = (canon+stride*(meta.canon_count as i64)+7)& -8;
+    var end = canon+4*(meta.canon_count as i64);
+    if meta.gc {
+        // Header words followed by the ABI 5 canonical type descriptors.
+        end += 68*(meta.canon_count as i64);
+        for i in m.subtypes.len {
+            let depth = waot::store_type_depth(m.subtypes,i);
+            if depth >= waot::DISPLAY_LEN { end += 4*(depth+1); }
+        }
+    }
+    let refs = (end+7)& -8;
     let funcs = refs+8*meta.func_types.len;
     let hosts = funcs+24*meta.func_types.len;
     let tables = hosts+32*m.imports.len;
@@ -166,17 +178,42 @@ fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: 
     put64(f,0,start);
     put64(f,8,start+(GC_HEAP_BYTES as u64));
     put64(f,16,start&0xfffffffe00000000);
-    put64(f,24,GC_HEAP_BYTES as u64);
+    // any.convert_extern checks this span relative to the compressed
+    // reference base. Allocation is still bounded by the limit at +8.
+    put64(f,24,(start&mask)+(GC_HEAP_BYTES as u64));
     put64(f,48,GC_HEAP_BYTES as u64);
     if meta.elem_bytes > 0 {
         put64(f,CTX+184,elements);
         put64(f,CTX+192,meta.elem_bytes);
     }
     let headers = bounds.canon+4*(meta.canon_count as i64);
+    let descs = headers+4*(meta.canon_count as i64);
+    put64(f,112,base+(descs as u64));
+    var overflow = descs+64*(meta.canon_count as i64);
     for ty,i in m.subtypes {
         let slot = meta.canon[i];
         let kind: u32 = if ty.comp_kind == wtype::CompositeKind.Array { 2 } else { 0 };
         put32(f,headers+4*slot,(slot<<3)|kind);
+
+        // Only the subtype fields are read for a non-moving heap.
+        // Missing entries must never compare equal to canonical type 0.
+        let at = descs+64*slot;
+        let depth = waot::store_type_depth(m.subtypes,i);
+        f[at] = if ty.comp_kind == wtype::CompositeKind.Struct { 1 } else { kind as u8 };
+        f[at+2] = if ty.final_ { 1 } else { 0 };
+        put32(f,at+8,depth as u32);
+        for j in waot::DISPLAY_LEN { put32(f,at+16+4*j,0xffffffff); }
+        var ancestor = i;
+        for j in depth+1 {
+            let d = depth-j;
+            if d < waot::DISPLAY_LEN { put32(f,at+16+4*d,meta.canon[ancestor]); }
+            if depth >= waot::DISPLAY_LEN { put32(f,overflow+4*d,meta.canon[ancestor]); }
+            ancestor = m.subtypes[ancestor].supertype;
+        }
+        if depth >= waot::DISPLAY_LEN {
+            put64(f,at+56,base+(overflow as u64));
+            overflow += 4*(depth+1);
+        }
     }
 }
 

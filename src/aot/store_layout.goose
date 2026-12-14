@@ -21,7 +21,13 @@ fn store_heap_tag(k: wtype::HeapKind) -> u8 {
     if k == wtype::HeapKind.Defined { return 14; }
     if k == wtype::HeapKind.Array { return 7; }
     if k == wtype::HeapKind.None { return 8; }
+    if k == wtype::HeapKind.NoFunc { return 9; }
+    if k == wtype::HeapKind.NoExtern { return 10; }
     return 255;
+}
+
+fn store_function_heap(k: wtype::HeapKind) -> bool {
+    return k == wtype::HeapKind.Func || k == wtype::HeapKind.NoFunc;
 }
 
 fn store_value_type(t: wtype::ValType) -> u8 {
@@ -45,10 +51,27 @@ fn gc_width(s: wtype::StorageType) -> u8 {
     if s.kind == wtype::StorageKind.I16 { return 2; }
     let v = s.val_type;
     if v.kind == wtype::ValKind.I64 || v.kind == wtype::ValKind.F64 ||
-        (v.kind == wtype::ValKind.Ref && v.ref_type.heap.kind == wtype::HeapKind.Func) { return 8; }
+        (v.kind == wtype::ValKind.Ref && store_function_heap(v.ref_type.heap.kind)) { return 8; }
     return 4;
 }
 
 fn gc_compressed(s: wtype::StorageType) -> bool {
     return s.kind == wtype::StorageKind.Val && s.val_type.kind == wtype::ValKind.Ref && gc_width(s) == 4;
+}
+
+// Store ABI 5 has ten inline ancestors, including the type itself.
+// The Rust host and compiler accept at most 1024 supertype edges.
+let DISPLAY_LEN: i64 = 10;
+let MAX_SUBTYPE_DEPTH: i64 = 1024;
+
+fn store_type_depth(types: const wtype::SubTypeRec[:], index: i64) -> i64 {
+    var id = index;
+    var depth: i64 = 0;
+    while types[id].has_super {
+        let parent = types[id].supertype;
+        if parent >= id || depth == MAX_SUBTYPE_DEPTH { return -1; }
+        id = parent;
+        depth += 1;
+    }
+    return depth;
 }

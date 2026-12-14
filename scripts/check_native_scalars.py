@@ -226,7 +226,7 @@ def reference_cases(tmp, conformance):
     return fixture
 
 
-def replay(lib, engine, file, images, *, load, rust_reference=False):
+def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke):
     mod = store = inst = linker = None
     err = c.c_void_p()
     counts = Counter()
@@ -304,7 +304,7 @@ def replay(lib, engine, file, images, *, load, rust_reference=False):
                 if not inst:
                     counts["blocked"] += 1
                     continue
-                issue = invoke(lib, store, inst, cmd)
+                issue = call(lib, store, inst, cmd)
                 if issue:
                     first = first or (cmd["line"], cmd["action"]["field"], issue)
                     failures[issue] += 1
@@ -422,11 +422,10 @@ def check_store(exe, file, images):
         elif op in ("action", "assert_trap", "assert_return"):
             action = cmd["action"]
             assert action["type"] == "invoke" and action.get("module") == current
-            assert len(cmd["expected"]) <= 1
             if op == "assert_trap":
                 expected = cmd["text"].replace(" ", "_")
             else:
-                expected = value(cmd["expected"][0]) if cmd["expected"] else "void"
+                expected = ",".join(map(value, cmd["expected"])) or "void"
             lines.append(" ".join(["invoke", action["field"], expected, str(len(cmd["expected"])),
                                    *map(value, action["args"])]))
         elif op != "assert_invalid":

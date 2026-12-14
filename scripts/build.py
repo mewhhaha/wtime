@@ -204,8 +204,8 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
                 dest.write_text(selected.read_text() + f'\nlet CACHE_BUILD_ID: const u8[:] = "{salt.hexdigest()}";\n')
             else:
                 dest.symlink_to(selected if selected.exists() else source)
-        entry = stage / entrypoint
-        shutil.copyfile(ROOT / "src" / entry.name, entry)
+        entry = stage / Path(entrypoint).name
+        shutil.copyfile(ROOT / "src" / entrypoint, entry)
         run([goosew, str(entry), *flags])
 
 
@@ -228,7 +228,8 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
                               "x64", elf_path, "--guard-pages")
 
 
-def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path) -> None:
+def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path,
+                    *, entrypoint: str = "c_api_linux.goose") -> None:
     # Keep both the native-pointer imports and the tool that links them
     # private. The shipped wtime-aot has no resolver for these imports.
     flags = ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", "262144",
@@ -237,7 +238,7 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         stage = Path(tmp)
         library = stage / "library.wasm"
         linker = stage / "linker"
-        build_linux_host(goosew, [*flags, str(library)], "c_api_linux.goose")
+        build_linux_host(goosew, [*flags, str(library)], entrypoint)
         build_goose(goosew, "src/c_api_link.goose", [*flags, str(stage / "linker.wasm")])
         run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
         linker.chmod(0o700)

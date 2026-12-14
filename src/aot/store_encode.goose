@@ -164,6 +164,9 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
+    for ins in m.insns {
+        if ins.opcode == 0xfb1a { plan.gc = true; }
+    }
     for g in m.globals {
         if g.ty.value.kind == wtype::ValKind.Ref { plan.gc = true; }
     }
@@ -250,7 +253,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if !store_write_value(m,out,g.ty.value,plan) { return false; }
         out.push(if g.ty.mutable { 1 } else { 0 });
         binary::write_u32le(out,256+8*(i as u32));
-        let traced = g.ty.value.kind == wtype::ValKind.Ref && g.ty.value.ref_type.heap.kind != wtype::HeapKind.Func;
+        let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_heap(g.ty.value.ref_type.heap.kind);
         out.push(if traced { 1 } else { 0 });
     }
     binary::write_u32le(out,m.memories.len as u32);
@@ -269,8 +272,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,t.limits.min as u32);
         binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
         out.push(if t.index_type == wtype::IndexType.I64 { 1 } else { 0 });
-        if t.element.heap.kind == wtype::HeapKind.Func { out.append("\x01\x00"); }
-        else if t.element.heap.kind == wtype::HeapKind.Extern { out.append("\x00\x01"); }
+        if store_function_heap(t.element.heap.kind) { out.append("\x01\x00"); }
+        else if t.element.heap.kind == wtype::HeapKind.Extern || t.element.heap.kind == wtype::HeapKind.NoExtern { out.append("\x00\x01"); }
         else { out.append("\x00\x02"); } // traced references
         if !store_table_type(out,t) { return false; }
     }

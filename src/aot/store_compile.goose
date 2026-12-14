@@ -22,7 +22,8 @@ import runtime.budget;
 import runtime.store;
 
 fn store_supported(m: const wdec::Module&) -> bool {
-    for ty in m.subtypes {
+    for ty,i in m.subtypes {
+        if store_type_depth(m.subtypes,i) < 0 { return false; }
         if ty.comp_kind == wtype::CompositeKind.Struct {
             if ty.len1 > 4096 { return false; }
         } else if ty.len1 > 64 || ty.len2 > 64 { return false; }
@@ -53,12 +54,17 @@ fn store_supported(m: const wdec::Module&) -> bool {
         let op = ins.opcode;
         if op >= 2 && op <= 4 {
             let bt = ins.u64_val as! i64;
-            if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && (bt < -4 || bt > -1)) { return false; }
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
+                if store_value_type(wdec::block_ref_type(ins)) == 255 { return false; }
+            } else if ins.imm_kind != wdec::IMM_BLOCK ||
+                (bt != -64 && bt < -4 && (bt < -22 || bt > -13)) { return false; }
+        } else if op >= 0xfb14 && op <= 0xfb19 {
+            let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
+            if store_heap_tag(h.kind) == 255 && h.kind != wtype::HeapKind.ExactDefined { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfc00 || op > 0xfc11) &&
-            (op < 0xd0 || op > 0xd3) && (op < 0xfb00 || op > 0xfb13) &&
-            (op < 0xfb1c || op > 0xfb1e) { return false; }
+            (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) { return false; }
     }
     return true;
 }

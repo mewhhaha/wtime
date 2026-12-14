@@ -281,6 +281,33 @@ struct X64Traps {
     invalid_conversion: i64,
 }
 
+// A label consumes the block parameters. A loop branch supplies new
+// parameters, whereas a branch to the end supplies the block results.
+fn store_save_height(a: X64Asm&, slot: i32, params: i64) {
+    if params == 0 { x64_mov_mr(a,true,RBP,slot,RSP); return; }
+    x64_mov_rr(a,true,RDX,RSP);
+    x64_add_ri(a,true,RDX,(8*params) as i32);
+    x64_mov_mr(a,true,RBP,slot,RDX);
+}
+
+fn store_restore_height(a: X64Asm&, slot: i32, arity: i64) {
+    if arity <= 1 {
+        if arity == 1 { x64_pop(a,RAX); }
+        x64_mov_rm(a,true,RSP,RBP,slot);
+        if arity == 1 { x64_push(a,RAX); }
+        return;
+    }
+    x64_mov_rm(a,true,RDX,RBP,slot);
+    x64_sub_ri(a,true,RDX,(8*arity) as i32);
+    // The destination may be higher and overlap the original values.
+    for i in arity {
+        let off = (8*(arity-i-1)) as i32;
+        x64_mov_rm(a,true,RAX,RSP,off);
+        x64_mov_mr(a,true,RDX,off,RAX);
+    }
+    x64_mov_rr(a,true,RSP,RDX);
+}
+
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -387,7 +414,17 @@ fn x64_compile_func(
 
         if fuel_trap >= 0 { store_debit(a,costs[ip],fuel_trap); }
         let save_slot = -frame_bytes - (blocks.len * 8) as i32;
-        let arity: i64 = if store && (ins.u64_val as! i64) != -64 { 1 } else { 0 };
+        var arity: i64 = 0;
+        var params: i64 = 0;
+        if store && op >= 2 && op <= 4 {
+            let bt = ins.u64_val as! i64;
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || bt < 0 {
+                if bt != -64 { arity = 1; }
+            } else {
+                params = m.subtypes[bt].len1;
+                arity = m.subtypes[bt].len2;
+            }
+        }
         if op == 0x00 {
             x64_jmp(a, traps.unreachable);
         } else if op >= 0xfd00 && op <= 0xfdff {
@@ -399,10 +436,10 @@ fn x64_compile_func(
         } else if op == 0x02 || op == 0x03 {
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
-            if store { x64_mov_mr(a,true,RBP,save_slot,RSP); }
+            if store { store_save_height(a,save_slot,params); }
             x64_bind(a, sl);
             if store && op == 0x03 {
-                x64_mov_rm(a,true,RSP,RBP,save_slot);
+                store_restore_height(a,save_slot,params);
                 store_poll_interrupt(a,interrupt_exit);
             }
             blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03, position: ip - body.insns_start });
@@ -410,7 +447,7 @@ fn x64_compile_func(
             let el = x64_new_label(a);
             let els = x64_new_label(a);
             x64_pop(a, RAX);
-            if store { x64_mov_mr(a,true,RBP,save_slot,RSP); }
+            if store { store_save_height(a,save_slot,params); }
             x64_test_rr(a, false, RAX, RAX);
             x64_jcc(a, CC_E, els);
             blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: arity, is_loop: false });
@@ -426,13 +463,7 @@ fn x64_compile_func(
             }
             if blocks.len > 0 {
                 x64_bind(a, blk.end_lbl);
-                if store {
-                    // A branch discards intermediate operands while
-                    // retaining the label's result, if present.
-                    if blk.arity == 1 { x64_pop(a,RAX); }
-                    x64_mov_rm(a,true,RSP,RBP,save_slot+8);
-                    if blk.arity == 1 { x64_push(a,RAX); }
-                }
+                if store { store_restore_height(a,save_slot+8,blk.arity); }
             }
         } else if op == 0x0C {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
@@ -554,8 +585,45 @@ fn x64_compile_func(
             store_array_bulk(a,m,ins,traps.bad_call,traps.bounds,spectre);
         } else if store && (op == 0xfb09 || op == 0xfb0a || op == 0xfb12 || op == 0xfb13) {
             store_array_segment(a,m,ins,segments,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,traps.bounds,spectre);
+        } else if store && (op == 0xfb14 || op == 0xfb15) {
+            let hit = x64_new_label(a);
+            let miss = x64_new_label(a);
+            let done = x64_new_label(a);
+            store_ref_check(a,m,store_slots,wdec::heap_immediate(ins),op == 0xfb15,hit,miss,spectre);
+            x64_bind(a,hit);
+            x64_mov_ri32(a,RAX,1);
+            x64_jmp(a,done);
+            x64_bind(a,miss);
+            x64_xor_rr(a,false,RAX,RAX);
+            x64_bind(a,done);
+            x64_mov_mr(a,true,RSP,0,RAX);
+        } else if store && (op == 0xfb16 || op == 0xfb17) {
+            let hit = x64_new_label(a);
+            store_ref_check(a,m,store_slots,wdec::heap_immediate(ins),op == 0xfb17,hit,traps.bad_call,spectre);
+            x64_bind(a,hit);
+        } else if store && (op == 0xfb18 || op == 0xfb19) {
+            let target = blocks[blocks.len-1-(ins.a as i64)];
+            let taken = if target.is_loop { target.start_lbl } else { target.end_lbl };
+            let next = x64_new_label(a);
+            store_ref_check(a,m,store_slots,wdec::cast_target(ins),(ins.aux&2) != 0,
+                if op == 0xfb18 { taken } else { next },if op == 0xfb18 { next } else { taken },spectre);
+            x64_bind(a,next);
+        } else if store && (op == 0xfb1a || op == 0xfb1b) {
+            store_convert_ref(a,op == 0xfb1a,alloc_fail,spectre);
+            x64_push(a,RAX);
         } else if store && op >= 0xfb1c && op <= 0xfb1e {
             store_i31(a,op,traps.bad_call);
+        } else if store && op == 0xd4 {
+            x64_mov_rm(a,true,RAX,RSP,0);
+            x64_test_rr(a,true,RAX,RAX);
+            x64_jcc(a,CC_E,traps.bad_call);
+        } else if store && (op == 0xd5 || op == 0xd6) {
+            let target = blocks[blocks.len-1-(ins.a as i64)];
+            let taken = if target.is_loop { target.start_lbl } else { target.end_lbl };
+            if op == 0xd5 { x64_pop(a,RAX); } else { x64_mov_rm(a,true,RAX,RSP,0); }
+            x64_test_rr(a,true,RAX,RAX);
+            x64_jcc(a,if op == 0xd5 { CC_E } else { CC_NE },taken);
+            if op == 0xd5 { x64_push(a,RAX); } else { x64_add_ri(a,true,RSP,8); }
         } else if store && op == 0xd3 {
             x64_pop(a,RCX);
             x64_pop(a,RAX);

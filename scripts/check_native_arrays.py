@@ -24,7 +24,15 @@ def values(text):
     while text:
         m = re.match(" " + CONST, text)
         if not m:
-            raise ValueError(text)
+            ref = re.match(r" \(ref\.(null|host|extern|array|struct|i31|eq)(?: (any|extern|\d+))?\)", text)
+            if not ref:
+                raise ValueError(text)
+            kind, value = ref.groups()
+            if kind == "null":
+                kind, value = value, "null"
+            result.append({"type": kind + "ref", "value": value or "nonnull"})
+            text = text[ref.end():]
+            continue
         kind, token = m.groups()
         n = int(token, 0)
         bits = n & 0xffffffff if kind == "i32" else int.from_bytes(struct.pack("<f", n), "little")
@@ -33,13 +41,14 @@ def values(text):
     return result
 
 
-def action(line, number, module):
+def action(line, number, module, native_refs):
     if line.startswith("(invoke "):
-        # The equality script initializes its table before the assertions.
-        if line != '(invoke "init")':
+        m = re.fullmatch(r'\(invoke "(init|test-sub|test-canon)"( \(ref.extern 0\))?\)', line)
+        if not m:
             raise ValueError(line)
         return {"type": "action", "line": number, "expected": [],
-                "action": {"type": "invoke", "field": "init", "args": []}}
+                "action": {"type": "invoke", "field": m[1],
+                           "args": [{"type": "externref", "value": "0"}] if m[2] else []}}
     op, field, args, expected = ACTION.fullmatch(line).groups()
     cmd = {"type": op, "line": number, "action": {"type": "invoke", "field": field, "args": values(args)}}
     if op == "assert_trap":
@@ -51,12 +60,15 @@ def action(line, number, module):
         # Rust ABI 5 reports bounds failures in array operations, including
         # element segment reads, as trap 2. Compare the C-visible text.
         cmd["text"] = {
+            "uninitialized element": "indirect call type mismatch",
+            "null reference": "indirect call type mismatch",
+            "cast failure": "indirect call type mismatch",
             "null structure reference": "indirect call type mismatch",
             "null array reference": "indirect call type mismatch",
             "out of bounds array access": "out of bounds memory access",
             "out of bounds table access": "out of bounds memory access",
         }.get(reason, reason)
-    elif expected in (" (ref.array)", " (ref.eq)", " (ref.struct)"):
+    elif not native_refs and expected in (" (ref.array)", " (ref.eq)", " (ref.struct)"):
         # The C ABI cannot expose a managed reference. This checks only
         # the boundary error. The interpreter checks the returned value.
         cmd.update(type="assert_c_error", expected=[{}],
@@ -66,12 +78,15 @@ def action(line, number, module):
     return cmd
 
 
-def encode(cache, tmp, conf):
+def encode(cache, tmp, conf, *, native_refs=False):
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     cases = []
     counts = Counter()
+    scripts = r"array\w*|struct|ref_eq"
+    if native_refs:
+        scripts += r"|ref_test|ref_cast|br_on_cast|br_on_cast_fail|extern"
     for entry in lock["files"]:
-        if not re.fullmatch(r"spec/test/core/gc/(?:array\w*|struct|ref_eq)\.wast", entry["path"]):
+        if not re.fullmatch(rf"spec/test/core/gc/(?:{scripts})\.wast", entry["path"]):
             continue
         path = cache / entry["path"]
         raw = path.read_bytes()
@@ -96,12 +111,18 @@ def encode(cache, tmp, conf):
                 subprocess.run([conf, "encode", wat, "-o", wasm], check=True)
                 cmd = {"type": "module", "filename": wasm.name, "line": line}
             else:
-                cmd = action(part, line, module)
+                cmd = action(part, line, module, native_refs)
             counts[cmd["type"]] += 1
             commands.append(cmd)
         file = tmp / path.with_suffix(".json").name
         file.write_text(json.dumps({"commands": commands}))
         cases.append(file)
+    if native_refs:
+        expected = dict(module=42, action=12, assert_return=371, assert_trap=114, invalid=40, malformed=1)
+        if len(cases) != 14 or counts != expected:
+            raise ValueError(counts)
+        print("497 invocations in 42 modules. 40 invalid and 1 malformed WAT cases checked by the interpreter.")
+        return cases
     expected = dict(module=31, action=1, assert_return=205, assert_c_error=21, assert_trap=85,
                     invalid=28, malformed=1)
     if len(cases) != 9 or counts != expected:
