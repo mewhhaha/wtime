@@ -95,7 +95,16 @@ fn drop_slot(slot: u64) {
     let mem = load(slot+MEMORY);
     if mem != 0 { let _ = unmap(mem,RESERVATION); }
     drop_bindings(load(slot+BINDINGS));
-    release(load(slot+FRAME));
+    let frame = load(slot+FRAME);
+    if frame != 0 {
+        var head = load(frame+464);
+        while head != 0 {
+            let next = load(head);
+            let _ = unmap(head,65536);
+            head = next;
+        }
+        release(frame);
+    }
     wtime_module_delete(load(slot+MODULE));
     release(slot);
 }
@@ -301,8 +310,8 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
-    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
-        meta.exceptions || meta.continuations {
+    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
+        meta.continuations {
         return error("unsupported native Store features");
     }
     save(slot+CANON_COUNT,meta.canon_count);

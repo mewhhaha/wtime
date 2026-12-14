@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.store_calls;
+import aot.store_exceptions;
 import aot.store_atomic;
 import aot.store_layout;
 import aot.store_tables;
@@ -56,6 +57,7 @@ struct X64Block {
     arity: i64 = 0,
     is_loop: bool = false,
     position: i64 = 0,
+    outer_handler: i64 = -1,
 }
 
 fn x64_emit_trap_stub(a: X64Asm&, exit_lbl: i64, text: const u8[:]) -> i64 {
@@ -303,6 +305,8 @@ fn x64_compile_func(
 
     if store { x64_sub_ri(a,true,RSP,control_bytes as i32); }
     let epilogue_lbl = x64_new_label(a);
+    let unwind = if a.exceptions { x64_new_label(a) } else { -1 };
+    var handler = unwind;
     var blocks: X64Block[>..<] = [];
     blocks.push(X64Block {
         opcode: 0x00,
@@ -346,9 +350,9 @@ fn x64_compile_func(
         let save_slot = -frame_bytes - (blocks.len * 8) as i32;
         var arity: i64 = 0;
         var params: i64 = 0;
-        if store && op >= 2 && op <= 4 {
+        if store && ((op >= 2 && op <= 4) || op == 0x1f) {
             let bt = ins.u64_val as! i64;
-            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || bt < 0 {
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1f && ins.aux == 1) || bt < 0 {
                 if bt != -64 { arity = if bt == -5 { 2 } else { 1 }; }
             } else {
                 let ty = m.subtypes[bt];
@@ -368,6 +372,27 @@ fn x64_compile_func(
             }
         } else if op == 0x01 {
             // nop
+        } else if store && (op == 8 || op == 10) {
+            store_throw(a,m,ins,traps.bad_call,alloc_fail,handler);
+        } else if store && op == 0x1f {
+            let sl = x64_new_label(a);
+            let el = x64_new_label(a);
+            let outer = handler;
+            store_save_height(a,save_slot,params);
+            if ins.pool_len > 0 {
+                x64_jmp(a,sl);
+                handler = x64_new_label(a);
+                x64_bind(a,handler);
+                for i in ins.pool_start..ins.pool_start+ins.pool_len {
+                    let c = m.catches[i];
+                    let target = blocks[blocks.len-1-(c.label as i64)];
+                    store_catch(a,m,c,save_slot,if target.is_loop { target.start_lbl } else { target.end_lbl },spectre);
+                    if !c.has_tag { break; }
+                }
+                x64_jmp(a,outer);
+            }
+            x64_bind(a,sl);
+            blocks.push(X64Block { opcode: op, start_lbl: sl, end_lbl: el, arity: arity, outer_handler: outer, .. });
         } else if op == 0x02 || op == 0x03 {
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
@@ -393,6 +418,7 @@ fn x64_compile_func(
             blocks[bidx].else_lbl = -1;
         } else if op == 0x0B {
             let blk = blocks.pop();
+            if blk.opcode == 0x1f { handler = blk.outer_handler; }
             if blk.else_lbl >= 0 {
                 x64_bind(a, blk.else_lbl);
             }
@@ -462,6 +488,7 @@ fn x64_compile_func(
             }
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
+            store_check_exception(a,handler);
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
         } else if store && (op == 0x11 || (op >= 0x13 && op <= 0x15)) {
             let tail = op == 0x13 || op == 0x15;
@@ -473,6 +500,7 @@ fn x64_compile_func(
             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
             x64_call(a,dispatch[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
+            store_check_exception(a,if tail { unwind } else { handler });
             if tail { x64_jmp(a,epilogue_lbl); }
         } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
             if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
@@ -1069,7 +1097,12 @@ fn x64_compile_func(
         x64_add_ri(a, true, RSP, dest);
         x64_mov_rr(a, true, RBP, R10);
         x64_push(a, R11);
+        if a.exceptions { x64_xor_rr(a,false,R11,R11); }
         x64_ret(a);
+    }
+    if a.exceptions {
+        x64_bind(a,unwind);
+        store_unwind_exception(a);
     }
     return wtype::err_ok();
 }

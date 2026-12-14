@@ -52,10 +52,9 @@ LAYOUT_GAPS = {
     SPILL: "assertion failed: text.len() + 32 < wave1_bytes",
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
-UNSUPPORTED = (
-    "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
-)
 STORE_CASES = (
+    "cross_module_exceptions_wasm_and_host_thrown",
+    "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
     "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
     "exact_defined_enforced_in_host_global_table_and_imports",
     "host_and_guest_notifications_share_one_wait_queue",
@@ -87,7 +86,6 @@ STORE_CASES = (
     "outlined_constant_arrays_collect_at_non_loop_sites",
     "edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore",
     *LAYOUT_GAPS,
-    *UNSUPPORTED,
 )
 
 
@@ -139,14 +137,13 @@ def tail_pairs(source):
 
 def check_gaps(binary, host, env, allow_known):
     failures = []
-    for case in (*LAYOUT_GAPS, *UNSUPPORTED):
+    for case, marker in LAYOUT_GAPS.items():
         result = subprocess.run([binary, "--exact", case], cwd=host, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
         print(result.stdout, flush=True)
         if result.returncode == 0:
             assert "1 passed" in result.stdout, case
             continue
-        marker = LAYOUT_GAPS.get(case, "unsupported x64 Store module")
         if result.returncode != 101 or marker not in result.stdout:
             result.check_returncode()
         failures.append(case)
@@ -180,6 +177,15 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
     extra = ROOT_CHECK + tail_pairs(source) if suite == "store_suite" else ""
     if extra:
         source += spill_values(source) + outline_values(source)
+        # This test uses a specialized Rust constructor in both iterations.
+        # Goose has a single context restore policy. Preserve the assertions
+        # and build the actual exception module with Goose in each iteration.
+        start = source.index("fn check_cross_module_exceptions(")
+        end = source.index("\n}", start)
+        ctor = "Module::new_with_store_context_restore(&engine, &wasm, policy)"
+        assert source[start:end].count(ctor) == 1
+        source = (source[:start] + source[start:end].replace(ctor, "compile_image(&engine, &wasm)")
+                  .replace("policy: StoreContextRestore", "_policy: StoreContextRestore") + source[end:])
     adapted.write_text(source.replace("Module::new(", "compile_image(") + ADAPTER + extra)
     binary = tmp / suite
     cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
@@ -192,7 +198,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
         selected = cases if exe == original else [
-            case for case in cases if case not in LAYOUT_GAPS and case not in UNSUPPORTED
+            case for case in cases if case not in LAYOUT_GAPS
         ]
         subprocess.run([exe, "--test-threads=1", "--exact", *selected],
                        cwd=host, env=env, check=True, timeout=120)

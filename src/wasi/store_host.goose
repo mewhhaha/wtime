@@ -15,8 +15,7 @@ import wasi.preview1_files;
 import wasi.store_machine;
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
-    var frame: u8[>..] = [];
+    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
     let bounds = native_bounds(m,meta);
     frame.resize(bounds.size,0);
@@ -74,14 +73,15 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     error.clear();
     error.append("failed to instantiate core module: ");
-    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || m.tags.len != 0 ||
-        meta.exceptions || meta.continuations ||
+    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || meta.continuations ||
         meta.memory_max.len > 65 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
         return 1;
     }
     var memories: NativeMemory[>..] = [];
-    let status = native_start(m,meta,code,files,s,memories,limits,error,interrupt);
+    var frame: u8[>..] = [];
+    let status = native_start(m,meta,code,files,s,memories,frame,limits,error,interrupt);
+    if frame.len >= CTX { release_exceptions(frame); }
     release_memories(memories);
     return status;
 }

@@ -78,6 +78,56 @@ fn store_cpu(a: X64Asm&) {
     host_return(a,0,true);
 }
 
+// ABI 5 exn_alloc(StoreState*, global_tag_id, size) returns a stable
+// pointer. A caught exnref can escape to a global, table or another
+// instance, so keep the zero-filled 64 KiB slabs until Store teardown.
+// The first word links to the previous slab. Records are 16-byte aligned.
+fn store_exn_alloc(a: X64Asm&) {
+    let fits = x64_new_label(a);
+    let fail = x64_new_label(a);
+    x64_mov_rr(a,false,RDX,RDX);
+    x64_cmp_ri(a,false,RDX,16);
+    x64_jcc(a,CC_B,fail);
+    x64_cmp_ri(a,false,RDX,65536-16);
+    x64_jcc(a,CC_A,fail);
+    x64_mov_rm(a,true,RAX,RDI,472);
+    x64_mov_rm(a,true,RCX,RDI,480);
+    x64_sub_rr(a,true,RCX,RAX);
+    x64_cmp_rr(a,true,RDX,RCX);
+    x64_jcc(a,CC_BE,fits);
+    x64_push(a,RDI);
+    x64_push(a,RSI);
+    x64_push(a,RDX);
+    x64_mov_ri32(a,RAX,9);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_mov_ri32(a,RSI,65536);
+    x64_mov_ri32(a,RDX,3);
+    x64_mov_ri32(a,R10,0x22);
+    x64_mov_ri64(a,R8,0xffffffffffffffff);
+    x64_xor_rr(a,false,R9,R9);
+    x64_syscall(a);
+    x64_pop(a,RDX);
+    x64_pop(a,RSI);
+    x64_pop(a,RDI);
+    x64_cmp_ri(a,true,RAX,-4095);
+    x64_jcc(a,CC_AE,fail);
+    x64_mov_rm(a,true,RCX,RDI,464);
+    x64_mov_mr(a,true,RAX,0,RCX);
+    x64_mov_mr(a,true,RDI,464,RAX);
+    x64_mov_rr(a,true,RCX,RAX);
+    x64_add_ri(a,true,RCX,65536);
+    x64_mov_mr(a,true,RDI,480,RCX);
+    x64_add_ri(a,true,RAX,16);
+    x64_bind(a,fits);
+    x64_mov_mr(a,false,RAX,0,RSI);
+    x64_add_rr(a,true,RDX,RAX);
+    x64_mov_mr(a,true,RDI,472,RDX);
+    x64_ret(a);
+    x64_bind(a,fail);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_ret(a);
+}
+
 // The first 248 bytes are StoreState. The private continuation slots
 // immediately following it keep the two SysV stacks disjoint. A native
 // host trampoline parks its frame while Goose processes a WASI call.
@@ -90,6 +140,7 @@ fn store_enter(a: X64Asm&) {
     let grow = x64_new_label(a);
     let table_grow = x64_new_label(a);
     let collect = x64_new_label(a);
+    let exn = x64_new_label(a);
     let park = x64_new_label(a);
     let wait = x64_new_label(a);
     let notify = x64_new_label(a);
@@ -111,6 +162,8 @@ fn store_enter(a: X64Asm&) {
     x64_mov_mr(a,true,RBX,184,RAX);
     x64_lea_rip(a,RAX,0,table_grow);
     x64_mov_mr(a,true,RBX,176,RAX);
+    x64_lea_rip(a,RAX,0,exn);
+    x64_mov_mr(a,true,RBX,168,RAX);
     x64_lea_rip(a,RAX,0,collect);
     x64_mov_mr(a,true,RBX,136,RAX);
     x64_lea_rip(a,RAX,0,grow);
@@ -130,6 +183,8 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rr(a,true,RDI,RBX);
     x64_jmp(a,unwind);
 
+    x64_bind(a,exn);
+    store_exn_alloc(a);
     x64_bind(a,wait);
     store_wait(a);
     x64_bind(a,notify);

@@ -213,6 +213,8 @@ fn meta_imports(d: MetaReader&, m: wdec::Module&, meta: StoreMeta&) -> bool {
             } else {
                 imp.kind = wdec::ImportKindTag.Tag;
                 imp.tag_type.function = meta_u32(d);
+                let idx = imp.tag_type.function;
+                if idx >= m.subtypes.len || m.subtypes[idx].comp_kind != wtype::CompositeKind.Func { return false; }
             }
             if !d.ok { return false; }
             grouped.push(imp);
@@ -259,7 +261,9 @@ fn meta_definitions(d: MetaReader&, m: wdec::Module&, meta: StoreMeta&) -> bool 
     }
     for i in meta_count(d,8) {
         if meta_u32(d) != m.imported_tags+i { return false; }
-        m.tags.push(wtype::TagType { function: meta_u32(d) });
+        let idx = meta_u32(d);
+        if idx >= m.subtypes.len || m.subtypes[idx].comp_kind != wtype::CompositeKind.Func { return false; }
+        m.tags.push(wtype::TagType { function: idx });
     }
     for i in meta_count(d,8) {
         let _ = meta_u32(d); // Exception payload size and field layouts

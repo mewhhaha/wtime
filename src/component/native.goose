@@ -31,6 +31,10 @@ fn release_native(inst: ComponentInstance&) {
     inst.native_busy.clear();
     inst.native_tables.clear();
     inst.native_globals.clear();
+    for i in inst.native_layouts.len {
+        wwasi::release_exceptions(inst.native_frames[i*inst.native_stride..]);
+    }
+    inst.native_tags.clear();
     inst.native_layouts.clear();
     for entry in inst.native_modules {
         let _ = wwasi::native_store_release(entry.base,entry.length);
@@ -167,7 +171,7 @@ fn native_global_matches(eng: const wrt::Engine&, m: const wdec::Module&, ids: c
 // record supplies the defining context, including for a typed ref result.
 // Zero entries still go through the checked scalar host trampoline.
 fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: ComponentInstance&,
-    m: const wdec::Module&, entry: NativeModule, refs: u64[>..]&, tables: u64[>..]&, memories: u32[>..]&) -> ComponentError {
+    m: const wdec::Module&, entry: NativeModule, refs: u64[>..]&, tables: u64[>..]&, memories: u32[>..]&, tags: u32[>..]&) -> ComponentError {
     var cells: u64[>..] = [];
     let ids = inst.native_ids[entry.types..entry.types+m.subtypes.len];
     // Resolve names before checking types, preserving declaration order
@@ -190,9 +194,10 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
         let ext = imports[position];
         let kind = if imp.kind == wdec::ImportKindTag.Func { 0 }
             else if imp.kind == wdec::ImportKindTag.Table { 1 }
-            else if imp.kind == wdec::ImportKindTag.Memory { 2 } else { 3 };
-        let kinds: wtype::ExternalKind[4] = [wtype::ExternalKind.Func,wtype::ExternalKind.Table,
-            wtype::ExternalKind.Memory,wtype::ExternalKind.Global];
+            else if imp.kind == wdec::ImportKindTag.Memory { 2 }
+            else if imp.kind == wdec::ImportKindTag.Global { 3 } else { 4 };
+        let kinds: wtype::ExternalKind[5] = [wtype::ExternalKind.Func,wtype::ExternalKind.Table,
+            wtype::ExternalKind.Memory,wtype::ExternalKind.Global,wtype::ExternalKind.Tag];
         if ext.kind != kinds[kind] {
             var msg: u8[>..] = [];
             format(msg,"import #",position," has wrong extern kind (expected kind ",kind,")");
@@ -233,6 +238,13 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             }
             tables.push(table.ptr);
             inst.native_cross_calls = true;
+        } else if imp.kind == wdec::ImportKindTag.Tag {
+            if ext.addr >= inst.native_tags.len || inst.native_tags[ext.addr] != ids[imp.tag_type.function] {
+                var msg: u8[>..] = [];
+                format(msg,"incompatible tag import \x60",group,"\x60::\x60",name,"\x60");
+                return link_error(msg);
+            }
+            tags.push(ext.addr);
         } else if imp.kind == wdec::ImportKindTag.Global {
             if ext.addr >= inst.native_globals.len {
                 return link_error("missing native global import");
@@ -290,8 +302,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) {
         return link_error("invalid native Store descriptor");
     }
-    if m.imported_funcs+m.imported_memories+m.imported_tables+m.imported_globals != m.imports.len || m.tags.len != 0 ||
-        meta.exceptions || meta.continuations ||
+    if m.imported_funcs+m.imported_memories+m.imported_tables+m.imported_globals+m.imported_tags != m.imports.len ||
+        meta.continuations ||
         meta.memory_max.len > 65 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
@@ -304,7 +316,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     var refs: u64[>..] = [];
     var tables: u64[>..] = [];
     var memories: u32[>..] = [];
-    let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories);
+    var tags: u32[>..] = [];
+    let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories,tags);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
     let bounds = wwasi::native_bounds(m,meta,true);
     let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true);
@@ -320,6 +333,13 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-(pos as u64)+440);
     inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs });
     for ptr,i in tables { wwasi::put64(f,bounds.tables+8*i,ptr); }
+    // Separate declarations with identical signatures have distinct
+    // identities. Imported aliases retain the original Store tag ID.
+    for t in m.tags {
+        tags.push(inst.native_tags.len as u32);
+        inst.native_tags.push(inst.native_ids[entry.types+t.function]);
+    }
+    for tag,i in tags { wwasi::put32(f,bounds.tags+4*i,tag); }
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
@@ -374,6 +394,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             let ptr = binary::u64le(finished,bounds.tables+8*ex.index);
             bind_member(inst.bindings,group,name,CORE_TABLE,inst.native_tables.len);
             inst.native_tables.push(NativeTable { ptr,native_table_type(ty,inst.native_ids[entry.types..]) });
+        } else if ex.kind == wtype::ExternalKind.Tag {
+            bind_member(inst.bindings,group,name,0x84,tags[ex.index]);
         } else if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs {
             // Alias the provider's handle, preserving its memory, code
             // and canonical type across a chain of re-exports.

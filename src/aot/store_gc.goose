@@ -319,11 +319,11 @@ fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,if nullable { hit } else { miss });
     let k = h.kind;
-    if k == wtype::HeapKind.Any || k == wtype::HeapKind.Extern || k == wtype::HeapKind.Func {
+    if k == wtype::HeapKind.Any || k == wtype::HeapKind.Extern || k == wtype::HeapKind.Func || k == wtype::HeapKind.Exn {
         x64_jmp(a,hit);
         return;
     }
-    if k == wtype::HeapKind.None || k == wtype::HeapKind.NoExtern || k == wtype::HeapKind.NoFunc {
+    if k == wtype::HeapKind.None || k == wtype::HeapKind.NoExtern || k == wtype::HeapKind.NoFunc || k == wtype::HeapKind.NoExn {
         x64_jmp(a,miss);
         return;
     }

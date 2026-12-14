@@ -28,7 +28,8 @@ fn watch_native_store(fd: i64, timeout: i64) -> i64 {
 // 352..384 StoreMemDesc,
 // 384..392 memory descriptor pointer, 392..396 interrupt word,
 // 400..432 zero memory descriptor for the synthetic host contexts,
-// 432..440 wait queue pointer, 440..464 lock, head and tail.
+// 432..440 wait queue pointer, 440..464 lock, head and tail,
+// 464..488 exception slab head, next record and allocation limit.
 let CTX: i64 = 512;
 let MEM_DESC: i64 = 352;
 let STACK_BYTES: i64 = 4194304;
@@ -98,6 +99,7 @@ struct FrameBounds {
     hosts: i64,
     memories: i64,
     tables: i64,
+    tags: i64,
     elements: i64,
     tail: i64,
     floor: i64,
@@ -173,10 +175,12 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: b
     let tables = memories+8*meta.memory_max.len+32*m.memories.len;
     var limit = tables+8*(m.imported_tables+m.tables.len)+24*m.tables.len;
     for cap in meta.table_caps { limit += 8*(cap as i64); }
+    let tags = limit;
+    limit += 4*(m.imported_tags+m.tags.len);
     let elements = (limit+15)& -16;
     let tail = elements+(meta.elem_bytes as i64)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
     let floor = tail+16*spill+65536;
-    return FrameBounds { canon,refs,funcs,hosts,memories,tables,elements,tail,floor,floor+STACK_BYTES+16 };
+    return FrameBounds { canon,refs,funcs,hosts,memories,tables,tags,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
 fn native_gc_space(f: u8[:], address: u64) {
@@ -297,6 +301,12 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     put64(f,CTX+160,base+(refs as u64));
     put64(f,CTX+168,base+384);
     put64(f,CTX+216,base+392);
+    if wdec::mod_total_tags(m) != 0 {
+        put64(f,CTX+176,base+(bounds.tags as u64));
+        if !shared {
+            for i in m.tags.len { put32(f,bounds.tags+4*i,i as u32); }
+        }
+    }
     for i in m.imported_globals {
         let off = meta.global_offsets[i] as i64;
         let cell = linked[m.imported_funcs+i];
@@ -553,7 +563,21 @@ fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memori
     return result;
 }
 
+fn release_exceptions(f: u8[:]) {
+    var head = binary::u64le(f,464);
+    while head != 0 {
+        var next: u32[2] = [0,0];
+        let _ = native_store_sync(next,head as i64,0);
+        let _ = native_store_release(head as i64,65536);
+        head = (next[0] as u64)|((next[1] as u64)<<32);
+    }
+    put64(f,464,0);
+    put64(f,472,0);
+    put64(f,480,0);
+}
+
 fn native_trap(status: i64) -> const u8[:] {
+    if status == 255 { return "uncaught wasm exception"; }
     if status == 0x7fff0005 { return "native memory sync failed"; }
     if status == 0x7fff0002 { return "execution interrupted"; }
     if status == 0x7fff0004 { return "out of fuel"; }

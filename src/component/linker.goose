@@ -240,6 +240,7 @@ root struct ComponentInstance {
     native_layouts: NativeFrame[>..] = [],
     native_tables: NativeTable[>..] = [],
     native_globals: NativeGlobal[>..] = [],
+    native_tags: u32[>..] = [], // canonical signature by Store-wide tag ID
     native_active: i64 = -1,
     native_cross_calls: bool = false,
     native_memories: wwasi::NativeMemory[>..] = [],

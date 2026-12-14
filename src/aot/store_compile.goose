@@ -51,16 +51,16 @@ fn store_supported(m: const wdec::Module&) -> bool {
     }
     for ins in m.insns {
         let op = ins.opcode;
-        if op >= 2 && op <= 4 {
+        if (op >= 2 && op <= 4) || op == 0x1f {
             let bt = ins.u64_val as! i64;
-            if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1f && ins.aux == 1) {
                 if store_value_type(wdec::block_ref_type(ins)) == 255 { return false; }
-            } else if ins.imm_kind != wdec::IMM_BLOCK ||
-                (bt != -64 && bt < -5 && (bt < -22 || bt > -13)) { return false; }
+            } else if (op != 0x1f && ins.imm_kind != wdec::IMM_BLOCK) ||
+                (bt != -64 && bt < -5 && (bt < -23 || bt > -12)) { return false; }
         } else if op >= 0xfb14 && op <= 0xfb19 {
             let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 { return false; }
-        } else if op > 5 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
+        } else if op > 5 && op != 8 && op != 10 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) &&
@@ -131,6 +131,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         // so its incoming area must end below the Store entry frame.
         x64_sub_ri(a,true,RSP,a.tail_args+16);
         x64_call(a,labels[m.start_func]);
+        store_check_exception(a,done);
         x64_bind(a,skip);
     }
     x64_xor_rr(a,false,R11,R11);
@@ -151,6 +152,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
+    a.exceptions = plan.exceptions;
     let n = a.rodata.len;
     var segments: i64[>..] = [];
     if !store_segments(a,m,segments,plan) { return false; }
@@ -273,6 +275,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,traps.bad_call,plan) { return false; }
     var flags: u32 = if m.has_start { 8 } else { 0 };
     if plan.gc { flags = flags|1; }
+    if plan.exceptions { flags = flags|2; }
     if plan.threads { flags = flags|4; }
     let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);

@@ -48,6 +48,7 @@ root struct X64Asm {
     labels: i64[>..] = [],
     fixups: X64Fixup[>..] = [],
     // Store ABI 5 return addresses and frame-relative root displacements.
+    exceptions: bool = false,
     collect: i64 = -1,
     tail_args: i32 = 0,
     collect_return: i64 = -1,

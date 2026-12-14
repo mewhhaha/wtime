@@ -15,6 +15,8 @@ fn store_scalar(kind: wtype::ValKind) -> u8 {
 fn store_heap_tag(k: wtype::HeapKind) -> u8 {
     if k == wtype::HeapKind.Func { return 0; }
     if k == wtype::HeapKind.Extern { return 1; }
+    if k == wtype::HeapKind.Exn { return 2; }
+    if k == wtype::HeapKind.NoExn { return 11; }
     if k == wtype::HeapKind.Any { return 3; }
     if k == wtype::HeapKind.Eq { return 4; }
     if k == wtype::HeapKind.I31 { return 5; }
@@ -58,15 +60,32 @@ fn store_machine_type(code: u8) -> u8 {
     return code;
 }
 
+fn store_exception_ref(k: wtype::HeapKind) -> bool {
+    return k == wtype::HeapKind.Exn || k == wtype::HeapKind.NoExn;
+}
+
+// Tag payloads use 8-byte scalar slots and naturally aligned vectors.
+// The first word contains the Store-wide tag ID and four reserved bytes.
+fn store_payload(m: const wdec::Module&, ty: wtype::SubTypeRec, offsets: i32[>..]&) -> i32 {
+    var pos: i32 = 8;
+    for i in ty.len1 {
+        let vector = m.val_types[ty.start1+i].kind == wtype::ValKind.V128;
+        if vector { pos = (pos+15)& -16; }
+        offsets.push(pos);
+        pos += if vector { 16 } else { 8 };
+    }
+    return (pos+15)& -16;
+}
+
 // Store ABI 5 packs managed and external references into four bytes
-// inside heap objects. Function references remain full machine words.
+// inside heap objects. Function and exception references remain full machine words.
 fn gc_width(m: const wdec::Module&, s: wtype::StorageType) -> u8 {
     if s.kind == wtype::StorageKind.I8 { return 1; }
     if s.kind == wtype::StorageKind.I16 { return 2; }
     let v = s.val_type;
     if v.kind == wtype::ValKind.V128 { return 16; }
     if v.kind == wtype::ValKind.I64 || v.kind == wtype::ValKind.F64 ||
-        (v.kind == wtype::ValKind.Ref && store_function_ref(m,v.ref_type.heap)) { return 8; }
+        (v.kind == wtype::ValKind.Ref && (store_function_ref(m,v.ref_type.heap) || store_exception_ref(v.ref_type.heap.kind))) { return 8; }
     return 4;
 }
 

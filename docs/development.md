@@ -197,22 +197,37 @@ The [Store comparison](../scripts/check_store_original.py) builds two original t
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run
 ```
 
-By default the comparison exits unsuccessfully with the three failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
+By default the comparison exits unsuccessfully with the two failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
-| `store_suite.rs` | 33/33 | 30/33 | 19 |
+| `store_suite.rs` | 34/34 | 32/34 | 18 |
 
 Both array tests originally failed to compile for Goose. They check every element of i8, i16, i32, i64 and v128 arrays. Construction and fill cover lengths 0 through 35. Copy covers lengths 0 through 65 with overlapping ranges and distinct arrays. The [linked vector fixture](../tests/fixtures/precompiled/gc-vector.wat) also checks alignment, initialization and mutation of vector fields across two modules.
 
 The [validator](../src/validate/validator.goose) records traced reference slots before calls and allocations. The [emitter](../src/aot/store_object.goose) publishes compact V3 stack maps in the Store descriptor. A moving collector can update live locals and suspended operands, including across a change in tail-call argument width. The [nested test](../tests/fixtures/c-api/gc-roots.wat) forces collection with 20,000 allocations in a 64 KiB initial heap. Both compilers return 40,044. The original large-frame test checks 2,300 roots through minor and major collections. The [write barrier](../src/aot/store_gc.goose) marks the card containing an old object’s header on reference writes, including bulk writes. Before this change the generational and snapshot tests read 8,186 and 10,921 where they expected 333 and 9,001. Both now pass.
 
-One selected case still fails to compile. It uses exceptions to test register relocation across calls and host re-entry.
+The original register relocation test now passes, including nested calls, a callback that re-enters Wasm and a catch after moving collection. Another test checks exceptions thrown by the host and guest, including an uncaught payload containing a live struct. This test uses Rust’s specialized constructor with two context restoration policies. The comparison uses the one Goose policy in both iterations and retains all original assertions.
 
-Two more cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
+Two cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
+
+### Native exceptions on Linux x64
+
+The [x64 Store emitter](../src/aot/store_exceptions.goose) supports `throw`, `throw_ref` and all four `try_table` clause kinds. Each tag definition has a distinct Store identity. The [linker](../src/component/native.goose) checks the canonical signature of a tag import and preserves identity through aliases. The Store uses status 255 to unwind guest exceptions across calls. A tail transfer bypasses the caller’s handlers. Traps bypass all handlers.
+
+Use the same checkout and C library as in the descriptor comparison below.
+
+```sh
+python3 -B scripts/check_native_exceptions.py --rust-store "$RUST" --goosew "$GOOSEW" \
+  --wtime-aot "$WTIME_AOT_BIN"
+```
+
+The [comparison](../scripts/check_native_exceptions.py) encodes all four locked scripts. Each compiler built 14 inputs including two rejected at link time, rejected 14 invalid binaries and accepted two result-bearing tags allowed by stack switching. The conformance runner handles two malformed text cases. Both Stores passed 50 returns, 18 uncaught exceptions, two ordinary traps and two rejected links with each compiler’s output. The same checks passed after swapping the provider of an imported throwing function and tag between compilers.
+
+The [Linux callback](../src/aot/x64_store_host.goose) allocates stable records in 64 KiB slabs released at teardown. The [lifetime test](../tests/fixtures/c-api/exception-lifetime.wast) saves an exception containing a vector, throws 20,000 more and rethrows the original twice. Both Stores and C libraries passed with each compiler’s output. The native ABI maps throwing a null reference to an indirect call type mismatch. The Rust host prints the address of an uncaught exception. The Goose host reports the category without the address and lacks the equivalent native API to take the pending payload. Its C snapshot path rejects frames with live exception storage.
 
 ### Native custom descriptors on Linux x64
 
@@ -742,7 +757,7 @@ The loader supports up to 65 memories with 64 KiB pages per core instance. Each 
 
 The [native linker](../src/component/native.goose) interns recursion groups for every core image in the same engine before instantiation. It checks imports in declaration order against canonical types and current sizes. Functions can accept a subtype, mutable globals and table elements require matching types, and immutable globals can expose a wider type. Direct calls between core instances use ABI 5 function records. Managed references stay on the guest stack and can pass through shared global cells and tables.
 
-Each native component that uses GC gets one 8 MiB non-moving heap. Its modules share the allocation cursor and type descriptors. The combined reservation for native frames, descriptors and heap storage is limited to 256 MiB. The loader releases the heap at teardown. Moving collection, exact function imports, exceptions, continuations, threads, signal recovery and deeper native backtraces remain open.
+Each native component that uses GC gets one 8 MiB non-moving heap. Its modules share the allocation cursor and type descriptors. The combined reservation for native frames, descriptors and heap storage is limited to 256 MiB. The loader releases the heap at teardown. Moving collection, exact function imports, continuations, threads, signal recovery and deeper native backtraces remain open.
 
 The [linking comparison](../scripts/check_precompiled.py) checks twelve two-module commands as raw Wasm, as complete bundles from both compilers and with one core image from each compiler in both orders. The seven GC cases cover identity, subtyping, field updates, typed calls, globals, tables, memory growth and start functions. In [one case](../tests/fixtures/precompiled/gc-grow.wat) the provider grows a table from one to three entries before a consumer imports it with a minimum of three. The [vector command](../tests/fixtures/precompiled/vector.wat) passes mixed arguments and results across the spill boundary, reads a vector global and requires 22 fuel units. The [memory command](../tests/fixtures/precompiled/memories.wat) reverses two imported memories with different address widths, copies from a third private memory and checks growth from both modules. All twelve commands match the Rust minimum successful fuel and fail one unit below it. The checks normalize compiler-specific native instruction addresses only when comparing different code layouts. Five more components check the exact error text, exit status and output for incompatible imports, including a function after a memory and a table before a function.
 
@@ -760,7 +775,7 @@ build/wtime-run compile tests/fixtures/precompiled/p2.wasm --output=build/comman
 build/wtime-run --allow-precompiled build/command.cwasm
 ```
 
-The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass raw scalar and vector bits in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel, epoch and Spectre profiles support up to 64 parameters and 64 results per function, including vectors, direct calls, structured control flow, mutable globals, indexed memory access, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes exact function imports, exceptions and more memory layouts.
+The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass raw scalar and vector bits in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel, epoch and Spectre profiles support up to 64 parameters and 64 results per function, including vectors, direct calls, structured control flow, mutable globals, indexed memory access, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes exact function imports, continuations and more memory layouts.
 
 The [native table emitter](../src/aot/store_tables.goose) supports active segments with constant offsets, passive function segments, `call_indirect`, get, set, size, growth, fill, copy, initialization and element drop. A passive segment stores function indices in the image. Each Store resolves them to its own ABI 5 function references and keeps a separate drop flag per segment. Copy checks both ranges before writing and handles overlapping spans even when imports alias. The scalar subset also supports `externref` tables containing nulls. Each frame reserves capacity in advance, up to 131,072 slots per growing table or its larger initial size. The host limits total reserved capacity to ten million slots per frame. For [native array modules](#native-scalar-instructions-on-linux-x64), passive elements live in a per-instance buffer initialized once. Non-null external references through the C interface and C snapshots containing tables remain open.
 

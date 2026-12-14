@@ -25,6 +25,7 @@ fn host_return(a: X64Asm&, argc: i32, result: bool) {
     if argc > 0 { x64_add_ri(a, true, RSP, argc * 8); }
     if result { x64_push(a, RAX); }
     x64_push(a, R11);
+    if a.exceptions { x64_xor_rr(a,false,R11,R11); }
     x64_ret(a);
 }
 

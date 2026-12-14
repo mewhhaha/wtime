@@ -224,6 +224,22 @@ fn store_safepoint(a: X64Asm&, pc: i64, frame: u32, start: i64) {
     binary::write_u32le(a.safepoints,(a.roots.len-start) as u32);
 }
 
+// ABI 5 stores the active record in StoreState, shared by every instance.
+// Guest exceptions return through each suspended call with R11d = 255.
+// Ordinary traps still exit the whole activation and bypass Wasm catches.
+fn store_check_exception(a: X64Asm&, handler: i64) {
+    if !a.exceptions { return; }
+    x64_test_rr(a,false,R11,R11);
+    x64_jcc(a,CC_NE,handler);
+}
+
+fn store_unwind_exception(a: X64Asm&) {
+    x64_mov_rr(a,true,RSP,RBP);
+    x64_pop(a,RBP);
+    x64_mov_ri32(a,R11,255);
+    x64_ret(a);
+}
+
 fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
@@ -245,6 +261,7 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     // Arguments have been copied to traced locals in the body. Walk
     // past the original copies and the six saved registers to the caller.
     if a.collect >= 0 { store_safepoint(a,a.code.len,(48+incoming) as u32,a.roots.len); }
+    store_check_exception(a,done);
     store_pack(a,rets,RSP,0,true,RBP);
     x64_xor_rr(a,false,R11,R11);
     x64_jmp(a,done);
@@ -393,7 +410,15 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_mov_mr(a,true,R12,72,R10);
     store_spills(a,R12,ab,rb,chain+32,true);
     x64_test_rr(a,false,R11,R11);
-    x64_jcc(a,CC_NE,trap);
+    if a.exceptions {
+        let normal = x64_new_label(a);
+        x64_jcc(a,CC_E,normal);
+        x64_cmp_ri(a,false,R11,255);
+        x64_jcc(a,CC_NE,trap);
+        store_mem_regs(a);
+        store_unwind_exception(a);
+        x64_bind(a,normal);
+    } else { x64_jcc(a,CC_NE,trap); }
     // Results replace the arguments and may overwrite both saved words.
     x64_mov_rm(a,true,R11,RBP,8);
     x64_mov_rm(a,true,R12,RBP,0);
@@ -403,6 +428,7 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_mov_rr(a,true,RBP,R12);
     x64_push(a,R11);
     store_mem_regs(a);
+    if a.exceptions { x64_xor_rr(a,false,R11,R11); }
     x64_ret(a);
 }
 
