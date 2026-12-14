@@ -16,7 +16,7 @@ let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
     return name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
-        name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
+        name == "wt_store_heap" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_pool" || name == "wt_parallelism" || name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_cache_dir" || name == "wt_cache_entry" ||

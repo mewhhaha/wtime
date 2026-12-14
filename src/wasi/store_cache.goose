@@ -10,11 +10,12 @@ import wasi.native;
 
 // The local disk cache uses a build salt in addition to the portable
 // component fingerprint. Never derive either identity from a cache file.
-fn cache_identity(profile: waot::StoreProfile, src: const u8[:], fp: u8[>..]&, key: u8[>..]&) {
+fn cache_identity(profile: waot::StoreProfile, src: const u8[:], fp: u8[>..]&, key: u8[>..]&, component: bool) {
     waot::goose_fingerprint(profile,fp,CACHE_BUILD_ID);
     var b: u8[>..] = [];
     b.append("WTIME-AOT-ARTIFACT-KEY-V1\x00");
     b.append(fp);
+    if component { b.append("component-gc-v1"); }
     binary::write_u32le(b,5);
     binary::write_u32le(b,12);
     b.append("x86_64-linux");
@@ -65,19 +66,19 @@ fn cached_elf(dir: i64, name: const u8[:], fp: const u8[:], key: const u8[:], ve
 }
 
 fn compile_cached(src: const u8[:], profile: waot::StoreProfile, elf: u8[>..]&, msg: u8[>..]&,
-    dir: i64) -> bool {
-    if dir < 0 { return waot::store_compile(src,profile,elf,msg); }
+    dir: i64, component: bool = false) -> bool {
+    if dir < 0 { return waot::store_compile(src,profile,elf,msg,component); }
     var fp: u8[>..] = [];
     var key: u8[>..] = [];
     var name: u8[>..] = [];
     var version: u8[>..] = [];
     var identity: u8[>..] = [];
-    cache_identity(profile,src,fp,key);
+    cache_identity(profile,src,fp,key,component);
     wrt::digest_hex(key,name);
     waot::store_version(profile,version);
     wrt::sha256(src,identity);
     if cached_elf(dir,name,fp,key,version,identity,elf) { return true; }
-    if !waot::store_compile(src,profile,elf,msg) { return false; }
+    if !waot::store_compile(src,profile,elf,msg,component) { return false; }
     // A failed cache publication never invalidates a successful compile.
     if elf.len > waot::MAX_BUNDLE-120-64-version.len { return true; }
     var payload: u8[>..] = [];

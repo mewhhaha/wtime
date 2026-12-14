@@ -190,11 +190,19 @@ struct NativeModule {
     base: i64,
     length: i64,
     elf: waot::StoreElf,
+    types: i64,
+    described: bool,
 }
 
 struct NativeTable {
     ptr: u64,
     ty: wtype::TableType,
+}
+
+struct NativeGlobal {
+    cell: u64,
+    ty: wtype::GlobalType,
+    family: wtype::HeapKind,
 }
 
 struct NativeFrame {
@@ -213,6 +221,7 @@ struct NativeExport {
     name: wtype::Span,
     handle: u32,
     trampoline: u64,
+    record: u64,
     code: u64,
     memory: i64,
 }
@@ -222,11 +231,17 @@ root struct ComponentInstance {
     native_funcs: NativeExport[>..] = [],
     native_data: u8[>..] = [],
     native_frames: u8[>..] = [],
+    native_ids: u32[>..] = [],
+    native_descriptors: u8[>..] = [],
+    native_overflow: i64 = 0,
+    native_heap: i64 = 0,
+    native_cursor: u64 = 0,
     native_busy: bool[>..] = [],
     native_layouts: NativeFrame[>..] = [],
     native_tables: NativeTable[>..] = [],
+    native_globals: NativeGlobal[>..] = [],
     native_active: i64 = -1,
-    native_shared_tables: bool = false,
+    native_cross_calls: bool = false,
     native_memory: i64 = 0,
     native_stride: i64 = 0,
     native_count: i64 = 0,

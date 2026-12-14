@@ -157,14 +157,16 @@ fn instantiate_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstanc
     let module_id = lookup(v, CORE_MODULE, it.index);
     if inst.native_modules.len > 0 {
         let group = new_bag(l);
-        let e = bind_native(eng,s,inst,module_id,group);
+        let e = bind_native(eng,s,inst,module_id,group) { kind,addr =>
+            dispatch_component(eng,s,inst,kind,addr,H)
+        };
         s.scope = previous;
         s.links.resize(entries,wrt::LinkEntry {});
         s.link_bytes.resize(bytes,0);
         if e.kind == ComponentErrorKind.None { push_index(v,CORE_INSTANCE,group); }
         return e;
     }
-    let id, err = wrt::instantiate_module_with_host(eng, s, module_id) { kind, addr =>
+    let id, err = wrt::instantiate_module_with_host(eng, s, module_id, true) { kind, addr =>
         dispatch_component(eng, s, inst, kind, addr, H)
     };
     s.scope = previous;
@@ -421,7 +423,7 @@ fn instantiate_prepared<H>(eng: wrt::Engine&, s: wrt::Store&, pre: const Compone
     if pre.engine_id != eng.engine_id || s.engine_id != eng.engine_id { return link_error("component plan and store require the same engine"); }
     if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
     if pre.native_images.len != 0 {
-        let mapped = native_modules(inst,pre.native_bytes,pre.native_images,pre.core_instances);
+        let mapped = native_modules(eng,inst,pre.native_bytes,pre.native_images,pre.core_instances);
         if mapped.kind != ComponentErrorKind.None { release_native(inst); return mapped; }
     }
     return link_component(eng, s.store_id, pre.host, pre.component, inst, pre.limits, pre.modules) { kind, target, scope, it =>

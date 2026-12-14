@@ -158,8 +158,8 @@ fn store_drop_base(m: const wdec::Module&) -> u32 {
     return 256+8*(m.imported_globals+(m.globals.len as u32));
 }
 
-fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&) -> bool {
-    if m.imported_globals > 0 && !store_global_imports_only(m) { return false; }
+fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&, component: bool) -> bool {
+    if !component && m.imported_globals > 0 && !store_global_imports_only(m) { return false; }
     if m.imported_funcs+m.imported_globals+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 1 ||
         m.tags.len > 0 { return false; }
     var types: u8[>..] = [];
@@ -170,6 +170,10 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     }
     for g in m.globals {
         if g.ty.value.kind == wtype::ValKind.Ref { plan.gc = true; }
+    }
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { plan.gc = true; }
+        if imp.kind == wdec::ImportKindTag.Table && store_heap_tag(imp.table_type.element.heap.kind) >= 3 { plan.gc = true; }
     }
     for table in m.tables {
         if store_heap_tag(table.ty.element.heap.kind) >= 3 { plan.gc = true; }
@@ -187,9 +191,9 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if el.items_len > 0 { ranges += 1; }
         } else { plan.elem_offsets.push(-1); }
     }
-    // Imported calls could trigger collection while guest references
-    // are live on our stack. They need precise stack maps first.
-    if plan.gc && m.imports.len > 0 && !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
+    // Only the component linker guarantees all peers use the same
+    // non-moving heap. Arbitrary host calls still need stack maps.
+    if plan.gc && !component && m.imports.len > 0 && !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
     plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+(m.data.len as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");

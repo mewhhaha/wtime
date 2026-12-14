@@ -530,8 +530,16 @@ def check_generator(tmp, rust, runner, conf):
     print("Both invalid input and recompilation of native code preserved the destination")
 
 
+# Smallest successful native budget on Rust 2fe6f48. Test success and
+# exhaustion separately so a guest failing to run cannot look like a win.
+LINKED_FUEL = {
+    "float": 19, "shared": 23, "wide": 22, "gc": 27, "gc-call": 19,
+    "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9,
+}
+
+
 def check_linked_component(tmp, rust, runner, name):
-    """Exercise direct float calls and shared tables across native instances."""
+    """Exercise native core links in both directions across a component."""
     from check_run_limits import execute
 
     source = INPUTS / f"{name}.wasm"
@@ -560,7 +568,45 @@ def check_linked_component(tmp, rust, runner, name):
         image.write_bytes(bundle[:52] + hashlib.sha256(payload).digest() + payload)
         actual = execute(runner, image, "--allow-precompiled")
         assert actual == raw, (name, lib, app, actual)
-    print(f"Preview 2 {name} passed raw, with both producers and with mixed native modules")
+    limit = LINKED_FUEL[name]
+    for compiler in (rust, runner):
+        image.unlink()
+        subprocess.run([compiler, "compile", "--fuel", source, "-o", image], check=True, timeout=30)
+        for host in ((rust, runner) if compiler == rust else (runner,)):
+            success = execute(host, image, "--allow-precompiled", "--fuel", str(limit))
+            assert success == raw, (name, compiler, host, limit, success)
+            failure = execute(host, image, "--allow-precompiled", "--fuel", str(limit-1))
+            if host == rust:
+                oracle = failure
+                assert failure[:2] == (1, b"") and b"out of fuel" in failure[2], (name, failure)
+            elif compiler == rust:
+                assert failure == oracle, (name, failure, oracle)
+            else:
+                # The native entry PC depends on the compiler's code layout.
+                def normalized(result):
+                    return result[:2] + (re.sub(rb"(module\[\d+\]\+)0x[0-9a-f]+", rb"\1PC", result[2]),)
+                assert normalized(failure) == normalized(oracle), (name, failure, oracle)
+    print(f"Preview 2 {name} passed raw, both producers, mixed modules and fuel {limit-1}/{limit}")
+
+
+def check_incompatible_components(tmp, rust, runner):
+    """Report the first incompatible core import in declaration order."""
+    from check_run_limits import execute
+
+    for kind in ("gc-call", "gc-global", "gc-start", "memory", "position"):
+        source = INPUTS / f"wrong-{kind}.wasm"
+        image = tmp / f"wrong-{kind}.cwasm"
+        expected = execute(rust, source)
+        assert expected[:2] == (1, b"") and b"incompatible" in expected[2], (kind, expected)
+        raw = execute(runner, source)
+        assert raw == expected, (kind, raw, expected)
+        for compiler in (rust, runner):
+            image.unlink(missing_ok=True)
+            subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)
+            for host in ((rust, runner) if compiler == rust else (runner,)):
+                actual = execute(host, image, "--allow-precompiled")
+                assert actual == expected, (kind, compiler, host, actual, expected)
+    print("Five incompatible core imports matched Rust diagnostics with raw and native components")
 
 
 def check_consumer(tmp, rust, runner, consumer):
@@ -600,8 +646,9 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
-            for name in ("float", "shared", "wide"):
+            for name in LINKED_FUEL:
                 check_linked_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", name)
+            check_incompatible_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
             from check_run_original import original_tests

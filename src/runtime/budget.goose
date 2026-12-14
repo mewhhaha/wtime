@@ -156,6 +156,29 @@ fn specialized_leaf(eng: const Engine&, start: i64, end: i64, params: i64, local
     return cost,true;
 }
 
+// Identify the local holding the receiver of struct.set. Walk back
+// over one pure value expression, stopping at calls, local assignments,
+// control flow or an unknown stack effect. Keep the work per write bounded.
+fn field_receiver(eng: const Engine&, start: i64, ip: i64) -> i64 {
+    var at = ip;
+    var need: i64 = 1;
+    while at > start && ip-at < 32 {
+        at -= 1;
+        let ins = eng.pool.insns[at];
+        let op = ins.opcode;
+        if need == 0 { return if op == 0x20 { ins.a as i64 } else { -1 }; }
+        if op == 0x20 || op == 0x23 || (op >= 0x41 && op <= 0x44) || op == 0xd0 || op == 0xd2 {
+            need -= 1;
+        } else if (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x66) ||
+            (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) ||
+            (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6) {
+            need += 1;
+        } else if (op < 0xfb02 || op > 0xfb04) && op != 0xd4 && op != 0x25 &&
+            (op < 0x28 || op > 0x35) && (op < 0xa7 || op > 0xc4) { return -1; }
+    }
+    return -1;
+}
+
 // Native wtime charges the first lowered basic block at function and
 // loop entry. Estimate its size from decoded instructions, excluding
 // register aliases, folded immediates and branch terminators. This is
@@ -163,17 +186,37 @@ fn specialized_leaf(eng: const Engine&, start: i64, end: i64, params: i64, local
 recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u64 {
     var cost: u64 = 0;
     var last_expr: i64 = -1;
+    var written_global: i64 = -1;
+    var receiver: i64 = -1;
+    var field_write: i64 = -1;
     var linear_end: i64 = -1;
     var ip = start;
     while ip < end {
         let op = eng.pool.insns[ip].opcode;
         let next = eng.pool.insns[ip+1].opcode;
+        if (op >= 0x10 && op <= 0x15) || op == 0x03 {
+            written_global = -1;
+            field_write = -1;
+        }
         if op == 0x01 || op == 0x02 || op == 0x20 || op == 0x1a {
             // nop, block, local.get and drop emit no instruction.
-        } else if op == 0x23 && ip > start && eng.pool.insns[ip-1].opcode == 0x24 &&
-            eng.pool.insns[ip-1].a == eng.pool.insns[ip].a {
-            // Forward a global just written by the preceding instruction.
+        } else if op == 0x24 {
+            written_global = eng.pool.insns[ip].a;
+            cost += 1;
+        } else if op == 0x23 && eng.pool.insns[ip].a == written_global {
+            // Memory and table operations preserve a just-written global.
+        } else if op == 0xfb05 {
+            receiver = field_receiver(eng,start,ip);
+            field_write = ip;
+            cost += 1;
+        } else if (op == 0xfb02 || op == 0xd4) && receiver >= 0 && ip > start &&
+            eng.pool.insns[ip-1].opcode == 0x20 && eng.pool.insns[ip-1].a == receiver {
+            // A successful write proves non-nullness and forwards the
+            // stored value for a full-width read of the same field.
+            if op != 0xd4 && (field_write < 0 || eng.pool.insns[ip].a != eng.pool.insns[field_write].a ||
+                eng.pool.insns[ip].b != eng.pool.insns[field_write].b) { cost += 1; }
         } else if op == 0x21 || op == 0x22 {
+            if eng.pool.insns[ip].a == receiver { receiver = -1; }
             last_expr = -1;
         } else if op == 0x03 && straight_line(eng,ip+1,eng.ctrl_end[ip]) {
             linear_end = eng.ctrl_end[ip];

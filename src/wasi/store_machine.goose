@@ -102,13 +102,13 @@ struct FrameBounds {
 
 // Keep each descriptor and its reserved slots at a stable address for
 // the lifetime of the Store, including when another module imports it.
-fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false) -> bool {
+fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false, component: bool = false) -> bool {
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
-    if m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
+    if !component && m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
     if meta.gc {
-        // Only isolated struct and array heaps have a native allocation layout so far.
-        if m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
+        // Standalone frames do not share their heap with a callback.
+        if !component && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.has_descriptor || ty.has_describes { return false; }
@@ -137,8 +137,18 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
 // Managed allocations are local to the Store frame. Leave room to select
 // an 8 MiB region wholly within one 8 GiB compressed-reference window.
 let GC_HEAP_BYTES: i64 = 8388608;
+let GC_RESERVE: i64 = 2*GC_HEAP_BYTES+16;
 
-fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameBounds {
+fn native_gc_extra(m: const wdec::Module&) -> i64 {
+    var bytes: i64 = 0;
+    for i in m.subtypes.len {
+        let depth = waot::store_type_depth(m.subtypes,i);
+        if depth >= waot::DISPLAY_LEN { bytes += 4*(depth+1); }
+    }
+    return bytes;
+}
+
+fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: bool = false) -> FrameBounds {
     var spill: i64 = 0;
     for ty in m.subtypes {
         if ty.comp_kind == wtype::CompositeKind.Func && ty.len1 > 6 && ty.len1-6 > spill { spill = ty.len1-6; }
@@ -146,12 +156,10 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
     let canon = (CTX+(meta.ctx_bytes as! i64)+7)& -8;
     var end = canon+4*(meta.canon_count as i64);
     if meta.gc {
-        // Header words followed by the ABI 5 canonical type descriptors.
-        end += 68*(meta.canon_count as i64);
-        for i in m.subtypes.len {
-            let depth = waot::store_type_depth(m.subtypes,i);
-            if depth >= waot::DISPLAY_LEN { end += 4*(depth+1); }
-        }
+        // A component shares descriptors and a heap, but every image
+        // addresses its own canonical map, header words and segments.
+        end += 4*(meta.canon_count as i64);
+        if !shared { end += 64*(meta.canon_count as i64)+native_gc_extra(m); }
     }
     let refs = (end+7)& -8;
     let funcs = refs+8*meta.func_types.len;
@@ -160,18 +168,16 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
     var limit = tables+8*(m.imported_tables+m.tables.len)+24*m.tables.len;
     for cap in meta.table_caps { limit += 8*(cap as i64); }
     let elements = (limit+15)& -16;
-    let tail = if meta.gc { elements+(meta.elem_bytes as i64)+2*GC_HEAP_BYTES+16 } else { elements };
+    let tail = elements+(meta.elem_bytes as i64)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
     let floor = tail+16*spill+65536;
     return FrameBounds { canon,refs,funcs,hosts,tables,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
-fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: FrameBounds,
-    f: u8[:], base: u64) {
+fn native_gc_space(f: u8[:], address: u64) {
     // Compressed reference zero is reserved for null. A nonzero
     // pointer is encoded as the low 32 bits of address >> 1.
     let mask: u64 = 0x1ffffffff;
-    let elements = base+(bounds.elements as u64);
-    var start = (elements+meta.elem_bytes+15)&0xfffffffffffffff8;
+    var start = (address+15)&0xfffffffffffffff8;
     if (start&mask) == 0 { start += 8; }
     if (start&mask)+(GC_HEAP_BYTES as u64) > mask {
         start = (start|mask)+9;
@@ -183,22 +189,16 @@ fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: 
     // reference base. Allocation is still bounded by the limit at +8.
     put64(f,24,(start&mask)+(GC_HEAP_BYTES as u64));
     put64(f,48,GC_HEAP_BYTES as u64);
-    if meta.elem_bytes > 0 {
-        put64(f,CTX+184,elements);
-        put64(f,CTX+192,meta.elem_bytes);
-    }
-    let headers = bounds.canon+4*(meta.canon_count as i64);
-    let descs = headers+4*(meta.canon_count as i64);
-    put64(f,112,base+(descs as u64));
-    var overflow = descs+64*(meta.canon_count as i64);
-    for ty,i in m.subtypes {
-        let slot = meta.canon[i];
-        let kind: u32 = if ty.comp_kind == wtype::CompositeKind.Array { 2 } else { 0 };
-        put32(f,headers+4*slot,(slot<<3)|kind);
+}
 
-        // Only the subtype fields are read for a non-moving heap.
-        // Missing entries must never compare equal to canonical type 0.
-        let at = descs+64*slot;
+// The compiled image indexes header words by local slot. The header's
+// identity and its ancestor display belong to the whole Store.
+fn native_gc_descriptors(m: const wdec::Module&, ids: const u32[:], f: u8[:],
+    base: u64, overflow: i64) -> i64 {
+    var next = overflow;
+    for ty,i in m.subtypes {
+        let kind: u32 = if ty.comp_kind == wtype::CompositeKind.Array { 2 } else { 0 };
+        let at = 64*(ids[i] as i64);
         let depth = waot::store_type_depth(m.subtypes,i);
         f[at] = if ty.comp_kind == wtype::CompositeKind.Struct { 1 } else { kind as u8 };
         f[at+2] = if ty.final_ { 1 } else { 0 };
@@ -207,21 +207,39 @@ fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: 
         var ancestor = i;
         for j in depth+1 {
             let d = depth-j;
-            if d < waot::DISPLAY_LEN { put32(f,at+16+4*d,meta.canon[ancestor]); }
-            if depth >= waot::DISPLAY_LEN { put32(f,overflow+4*d,meta.canon[ancestor]); }
+            if d < waot::DISPLAY_LEN { put32(f,at+16+4*d,ids[ancestor]); }
+            if depth >= waot::DISPLAY_LEN { put32(f,next+4*d,ids[ancestor]); }
             ancestor = m.subtypes[ancestor].supertype;
         }
         if depth >= waot::DISPLAY_LEN {
-            put64(f,at+56,base+(overflow as u64));
-            overflow += 4*(depth+1);
+            put64(f,at+56,base+(next as u64));
+            next += 4*(depth+1);
+        }
+    }
+    return next;
+}
+
+fn native_type_map(m: const wdec::Module&, meta: const waot::StoreMeta&, ids: const u32[:],
+    f: u8[:], bounds: FrameBounds) {
+    let headers = bounds.canon+4*(meta.canon_count as i64);
+    for ty,i in m.subtypes {
+        let slot = meta.canon[i];
+        put32(f,bounds.canon+4*slot,ids[i]);
+        if meta.gc {
+            let kind: u32 = if ty.comp_kind == wtype::CompositeKind.Array { 2 } else { 0 };
+            put32(f,headers+4*slot,(ids[i]<<3)|kind);
         }
     }
 }
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
-    linked: const u64[:] = []) -> bool {
-    if (linked.len > 0 || m.imported_globals > 0) && (linked.len != m.imports.len ||
+    linked: const u64[:] = [], shared: bool = false) -> bool {
+    if shared && linked.len != m.imported_funcs+m.imported_globals {
+        error.append("invalid native component links");
+        return false;
+    }
+    if !shared && (linked.len > 0 || m.imported_globals > 0) && (linked.len != m.imports.len ||
         (!waot::store_declarations_only(m) && !waot::store_global_imports_only(m))) {
         error.append("unsupported direct Store links");
         return false;
@@ -230,7 +248,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
         error.append("invalid native Store context size");
         return false;
     }
-    let bounds = native_bounds(m,meta);
+    let bounds = native_bounds(m,meta,shared);
     let canon = bounds.canon;
     let refs = bounds.refs;
     let funcs = bounds.funcs;
@@ -254,18 +272,32 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     put64(f,CTX+24,base+(MEM_DESC as u64));
     put64(f,CTX+40,base+(floor as u64));
     put64(f,CTX+144,base);
-    if meta.gc { native_gc_heap(m,meta,bounds,f,base); }
+    if meta.gc {
+        let elements = base+(bounds.elements as u64);
+        if meta.elem_bytes > 0 {
+            put64(f,CTX+184,elements);
+            put64(f,CTX+192,meta.elem_bytes);
+        }
+        if !shared {
+            native_gc_space(f,elements+meta.elem_bytes);
+            let at = canon+8*(meta.canon_count as i64);
+            let descs = base+(at as u64);
+            put64(f,112,descs);
+            let _ = native_gc_descriptors(m,meta.canon,f[at..],descs,64*(meta.canon_count as i64));
+        }
+    }
     put64(f,CTX+152,base+(canon as u64));
     put64(f,CTX+160,base+(refs as u64));
     put64(f,CTX+168,base+384);
     put64(f,CTX+216,base+392);
     for i in m.imported_globals {
         let off = meta.global_offsets[i] as i64;
-        if off < 240 || off+8 > (meta.ctx_bytes as i64) || linked[i] == 0 {
+        let cell = linked[m.imported_funcs+i];
+        if off < 240 || off+8 > (meta.ctx_bytes as i64) || cell == 0 {
             error.append("invalid native Store global slot");
             return false;
         }
-        put64(f,CTX+off,linked[i]);
+        put64(f,CTX+off,cell);
     }
     let count = m.imported_tables+m.tables.len;
     if count > 0 {
@@ -289,8 +321,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
         if s.mems[0].ty.index_type == wtype::IndexType.I64 { put64(f,MEM_DESC+24,2); }
         put64(f,384,base+(MEM_DESC as u64));
     }
-    // Reference values do not cross this scalar boundary.
-    for i in meta.canon_count { put32(f,canon+4*i,i as u32); }
+    native_type_map(m,meta,meta.canon,f,bounds);
     var imports: i64[>..] = [];
     for imp, i in m.imports { if imp.kind == wdec::ImportKindTag.Func { imports.push(i); } }
     if imports.len != m.imported_funcs { return false; }
@@ -302,7 +333,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
             put64(f,at,code.defs[i-m.imported_funcs]);
             put64(f,at+8,ctx);
             put32(f,at+20,0xffffffff);
-        } else if linked.len > 0 {
+        } else if linked.len > 0 && linked[i] != 0 {
             put64(f,refs+8*i,linked[i]);
         } else {
             let imp = m.imports[imports[i]];

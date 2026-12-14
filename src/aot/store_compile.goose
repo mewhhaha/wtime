@@ -124,13 +124,13 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     return true;
 }
 
-fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bool {
+fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
-    if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata) { return false; }
+    if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
     let n = a.rodata.len;
     var segments: i64[>..] = [];
     if !store_segments(a,m,segments,plan) { return false; }
@@ -239,13 +239,13 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     return store_object(a,getter,elf);
 }
 
-fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&) -> bool {
+fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, component: bool = false) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
     let _, err = wrt::engine_compile_single(eng,raw);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
-    if profile.isa != 0 || !store_emit(eng,profile,elf) {
+    if profile.isa != 0 || !store_emit(eng,profile,elf,component) {
         error.append("unsupported x64 Store module");
         return false;
     }

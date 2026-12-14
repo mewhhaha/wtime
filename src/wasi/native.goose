@@ -83,6 +83,7 @@ fn native_pool(fd: i64, op: i64) -> i64 { return -38; }
 
 fn native_store_cpu() -> i64 { return -38; }
 fn native_store_image(data: const u8[:], desc: u8[:], rx: i64, end: i64, entry: i64) -> i64 { return -38; }
+fn native_store_heap(size: i64) -> i64 { return -38; }
 fn native_store_release(base: i64, size: i64) -> i64 { return -38; }
 fn native_store_frame(frame: u8[:]) -> i64 { return -38; }
 fn native_store_enter(frame: u8[:], resume: i64) -> i64 { return -38; }

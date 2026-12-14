@@ -413,6 +413,7 @@ export fn wt_store_image(ptr: i64, size: i64, desc: i64, n: i64, rx: i64, end: i
     return base;
 }
 
+export fn wt_store_heap(size: i64) -> i64 { return alloc_buffer(size); }
 export fn wt_store_release(base: i64, size: i64) -> i64 { return free_buffer(base,size); }
 
 export fn wt_store_frame(ptr: i64, n: i64) -> i64 {

@@ -39,7 +39,7 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
         if sec.id != 1 { continue; }
         let source = raw[sec.span.start..sec.span.end];
         var elf: u8[>..] = [];
-        if !wwasi::compile_cached(source,profile,elf,error,dir) { return false; }
+        if !wwasi::compile_cached(source,profile,elf,error,dir,true) { return false; }
         if images.len >= waot::MAX_MODULES || data.len+elf.len+32 > waot::MAX_BUNDLE {
             error.append("component bundle exceeds size limit");
             return false;
