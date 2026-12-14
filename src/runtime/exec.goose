@@ -821,8 +821,11 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
     let inputs = check_host_values(eng, s, fi.mod_id, base, fi.host_params_start, fi.host_params_len);
     if !wtype::err_is_ok(inputs) { return stack_result(inputs); }
     let saved = s.active_roots.len;
+    // Direct host invocations (including resumed host functions) retain
+    // every argument for reentrant rollback. Calls from guest frames
+    // retain only references, as for the other live operands and locals.
     for j in base..s.stack.len {
-        if s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
+        if allow_suspend || s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
     }
     s.active_root_groups += 1;
     let trace_base = s.callback_traps.len;
@@ -2942,7 +2945,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
             let ei = s.elems[eaddr];
             let n: u64 = ei.len as u64;
             if off > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - off {
-                return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access in element segment");
+                return -1, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
             }
             if taddr < cp.tables && n != 0 { cp.exposed = true; }
             var k: u64 = 0;

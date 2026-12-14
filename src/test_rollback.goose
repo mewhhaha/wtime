@@ -7,6 +7,7 @@ import types.features;
 import decode.module;
 import runtime.store;
 import runtime.host;
+import runtime.externals;
 import runtime.exec;
 import runtime.gc;
 import runtime.backtrace;
@@ -26,7 +27,7 @@ fn trap(eng: wrt::Engine&, s: wrt::Store&, m: wrt::ModuleHandle) {
     require(e.kind == wtype::ErrorKind.Trap, "expected trap");
 }
 
-fn private_allocations(eng: wrt::Engine&) {
+fn private_allocations(eng: wrt::Engine&, compare: bool) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
     s.limits.max_gc_mark_work = 16;
@@ -37,8 +38,10 @@ fn private_allocations(eng: wrt::Engine&) {
         1,4,1,96,0,0, 3,2,1,0, 4,4,1,112,0,1, 5,3,1,0,1, 6,6,1,127,0,65,7,11,
         9,7,1,0,65,10,11,1,0, 10,4,1,2,0,11]);
     let start = s.inst_u32s.len;
-    for _ in 20 {
-        trap(eng, s, failing);
+    for i in 20 {
+        let _,err = wrt::instantiate_module(eng,s,failing);
+        require(err.kind == wtype::ErrorKind.Trap,"element trap");
+        if i == 0 && compare { print(err.trap_code," ",err.msg); }
         require(s.funcs.len == 0 && s.mems.len == 0 && s.tables.len == 1 && s.globals.len == 0
             && s.instances.len == 1 && s.inst_u32s.len == start && s.elems.len == 0 && s.elem_vals.len == 0
             && s.table_slots.len == 4096 && s.total_table_elems == 4096 && s.total_mem_bytes == 0,
@@ -201,18 +204,143 @@ fn growth(eng: wrt::Engine&, path: const u8[:]) {
     require(wtype::err_is_ok(en) && next.addr == 1 && wrt::mem_read_u8(s, next.addr, 0) == 0, "fresh sparse memory");
 }
 
+// A failed start must keep a function that a host published through a
+// wrapper, even if the host callback itself returned an error (T043).
+fn wrapped_escape(eng: wrt::Engine&, exception: bool) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,7,1,1,'h',1,'f',0,0,
+        3,2,1,0,8,1,1,10,6,1,4,0,16,0,11]);
+    let empty: wtype::ValType[>..] = [];
+    let host,eh = wrt::store_create_host_func(eng,s,0,0,empty,empty);
+    require(wtype::err_is_ok(eh),"host function");
+    wrt::store_define_link(s,"h","f",wrt::ExternVal { addr: host, .. });
+    var wrapper = wtype::RefVal {};
+    var guest = wtype::RefVal {};
+    let _,err = wrt::instantiate_module_with_host(eng,s,m) { k,id =>
+        let _ = k; let _ = id;
+        guest = wrt::store_func_ref(s,(s.funcs.len-1) as u32);
+        if exception {
+            let tag,et = wrt::store_create_tag(s,[wtype::vt_funcref()],empty);
+            require(wtype::err_is_ok(et),"exception tag");
+            let ex,ec = wrt::store_create_exception(eng,s,tag,[wtype::val_ref(guest)]);
+            require(wtype::err_is_ok(ec),"exception wrapper");
+            wrapper = ex;
+        } else {
+            let obj,ec = wrt::gc_alloc_struct(eng,s,m.index,0,[wtype::val_ref(guest)],false,wtype::RefVal {});
+            require(wtype::err_is_ok(ec),"GC wrapper");
+            wrt::publish_value(s,wtype::val_ref(obj));
+            wrapper = obj;
+        }
+        wtype::err_new(wtype::ErrorKind.Host,"start abort after escape")
+    };
+    require(err.kind == wtype::ErrorKind.Host && err.msg == "start abort after escape","host abort");
+    let _,ec = wrt::store_collect(s);
+    require(wtype::err_is_ok(ec) && s.instances.len == 1,"retain instance");
+    let v = if exception { s.exn_vals[s.exns[wrapper.idx].vals_start] }
+        else { s.gc_vals[s.gc_objs[wrapper.idx].fields_start] };
+    let valid = wrt::validate_reference(s,v.ref_val);
+    require(v == wtype::val_ref(guest) && wtype::err_is_ok(valid),"wrapped function");
+    wrt::release_published(s,[wtype::val_ref(wrapper)]);
+    let _,er = wrt::store_collect(s);
+    let released = wrt::validate_reference(s,wrapper);
+    require(wtype::err_is_ok(er) && !wtype::err_is_ok(released),"released wrapper");
+}
+
+// A second one-page memory fits only if the failed instance was retired.
+fn compare_work(eng: wrt::Engine&, path: const u8[:]) {
+    var bytes: u8[>..] = [];
+    require(read_file(path,bytes),"roots fixture");
+    let roots = compile(eng,bytes);
+    bytes.clear();
+    require(read_file("tests/fixtures/continuations/unhandled.wasm",bytes),"suspension fixture");
+    let suspend = compile(eng,bytes);
+    let start = compile(eng,[0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,8,1,0,10,5,1,3,0,0,11]);
+    let empty: wtype::Value[>..] = [];
+    let types: wtype::ValType[>..] = [];
+    for work in 11 {
+        for kind in 13 {
+            var s = wrt::Store {};
+            wrt::store_init(s,eng);
+            s.limits.max_gc_mark_work = work;
+            s.limits.max_store_memory_bytes = 65536 + 8192;
+            if kind == 1 {
+                for _ in 3 {
+                    let ty = wtype::GlobalType {value: wtype::vt_i32(),mutable: false};
+                    let _,eg = wrt::store_create_global(eng,s,ty,wtype::val_i32(1));
+                    require(wtype::err_is_ok(eg),"scalar global");
+                }
+            } else if kind == 2 {
+                let tag,et = wrt::store_create_tag(s,[wtype::vt_i32()],types);
+                require(wtype::err_is_ok(et),"tag");
+                let _,ee = wrt::store_create_exception(eng,s,tag,[wtype::val_i32(42)]);
+                require(wtype::err_is_ok(ee),"exception");
+            } else if kind == 3 || kind == 12 {
+                if kind == 12 && work > 0 {
+                    let _,er = wrt::root_value(s,wtype::val_i32(7));
+                    require(wtype::err_is_ok(er),"scalar root");
+                }
+                let _,ee = wrt::create_extern_ref(s,17);
+                require(wtype::err_is_ok(ee),"external");
+            } else if kind == 11 {
+                let f,ef = wrt::store_create_host_func(eng,s,0,0,[wtype::vt_i32(),wtype::vt_i32()],types);
+                require(wtype::err_is_ok(ef),"direct host function");
+                let out = wrt::invoke_func_with_host(eng,s,f,[wtype::val_i32(1),wtype::val_i32(2)]) { k,id =>
+                    let _ = k; let _ = id;
+                    let _ = s.stack.pop();
+                    let _ = s.stack.pop();
+                    trap(eng,s,start);
+                    wtype::err_ok()
+                };
+                require(out.kind == wrt::OutcomeKind.Returned,"nested start");
+            } else if kind >= 4 {
+                let m = if kind == 9 { suspend } else { roots };
+                let i,ei = wrt::instantiate_module(eng,s,m);
+                require(wtype::err_is_ok(ei),"root provider");
+                let name: const u8[:] = if kind == 9 { "run" } else if kind == 10 { "park" }
+                    else if kind == 4 { "leaf" } else { "pair" };
+                let f,ok = wrt::store_instance_export(s,i,name);
+                require(ok,name);
+                let out = wrt::invoke_func(eng,s,f.addr,empty);
+                if kind == 9 || kind == 10 {
+                    require(out.kind == wrt::OutcomeKind.Suspended,"suspended");
+                } else {
+                    require(out.kind == wrt::OutcomeKind.Returned && out.results_len == 1,name);
+                    let v = s.last_results[out.results_start];
+                    if kind == 6 || kind == 7 {
+                        let _,er = wrt::gc_root(s,v.ref_val);
+                        require(wtype::err_is_ok(er),"root object");
+                        if kind == 6 { wrt::release_published(s,[v]); }
+                    }
+                    if kind == 8 && work > 0 {
+                        let _,er = wrt::root_value(s,v);
+                        require(wtype::err_is_ok(er),"root value");
+                    }
+                }
+            }
+            if kind != 11 { trap(eng,s,start); }
+            let _,e = wrt::store_create_memory(s,wtype::MemoryType { limits: wtype::Limits { min: 1, .. }, .. });
+            if wtype::err_is_ok(e) { print(kind," ",work," ok"); }
+            else { print(kind," ",work," ",wtype::error_kind_name(e.kind)," ",e.msg); }
+        }
+    }
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_default());
     imported_table(eng);
-    private_allocations(eng);
+    let argv = args();
+    private_allocations(eng,argv.len > 2);
     imported_memory(eng);
     escapes(eng, "continuation");
     escapes(eng, "exception");
     escapes(eng, "passive");
     escapes(eng, "extern");
     callback(eng);
-    let argv = args();
+    wrapped_escape(eng,false);
+    wrapped_escape(eng,true);
     growth(eng, argv[1]);
+    if argv.len > 2 { compare_work(eng,argv[2]); }
 }

@@ -300,7 +300,15 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
         }
         remaining -= work;
     }
+    // Rollback has one budget for roots and pending references. Count
+    // attempts before deduplication, even when a prior visit marked the
+    // object. Collection instead charges for each distinct object and
+    // all its fields, with separate bounds for roots and providers.
+    fn pending_ref(r: wtype::RefVal) -> bool {
+        gc_ref(r) || r.kind == wtype::RefKind.Cont || r.kind == wtype::RefKind.Exn
+    }
     fn enqueue(r: wtype::RefVal) {
+        if cp.exposed && pending_ref(r) { charge(1); }
         if cp.exposed && r.kind == wtype::RefKind.Func && r.idx >= cp.funcs {
             escaped = true;
             return CollectionStats {}, wtype::err_ok() from trace_store;
@@ -318,7 +326,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             let valid = gc_check(s, r);
             if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from trace_store; }
             if objects[r.idx] != 0 { return; }
-            charge(1);
+            if !cp.exposed { charge(1); }
             objects[r.idx] = 1;
         } else if r.kind == wtype::RefKind.Exn {
             if !exception_valid(s, r) {
@@ -331,11 +339,17 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "stale continuation") from trace_store;
             }
             if continuations[r.idx] != 0 { return; }
-            charge(1);
+            if !cp.exposed { charge(1); }
             continuations[r.idx] = 1;
             objects[s.conts[r.idx].gc_slot] = 1;
         } else { return; }
         pending.push(r);
+    }
+    fn child(r: wtype::RefVal) {
+        // A function in a root is checked immediately. A function
+        // reached via a payload is a separate pending reference.
+        if cp.exposed && r.kind == wtype::RefKind.Func { charge(1); }
+        enqueue(r);
     }
     fn marked(r: wtype::RefVal) -> bool {
         if gc_ref(r) { return objects[r.idx] != 0; }
@@ -355,6 +369,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
         waiting[slot] = edges.len-1;
     }
     fn provider(v: wtype::Value) {
+        if cp.exposed { charge(1); }
         if v.kind != wtype::ValKind.Ref { return; }
         if providers == 0 {
             return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit") from trace_store;
@@ -388,8 +403,9 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     for w in s.waiters {
         for j in w.parked_len { provider(s.parked_values[w.parked_start + j]); }
     }
-    for v in s.stack { provider(v); }
-    for v in s.locals { provider(v); }
+    // Only references from guest stacks and locals are active roots.
+    for v in s.stack { if v.kind == wtype::ValKind.Ref { provider(v); } }
+    for v in s.locals { if v.kind == wtype::ValKind.Ref { provider(v); } }
     for root in s.roots {
         if root.object_only { charge(1); enqueue(root.value.ref_val); }
     }
@@ -439,14 +455,13 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             }
             for j in ex.vals_len {
                 let v = s.exn_vals[ex.vals_start + j];
-                if v.kind == wtype::ValKind.Ref { enqueue(v.ref_val); }
+                if v.kind == wtype::ValKind.Ref { child(v.ref_val); }
             }
         } else if r.kind == wtype::RefKind.Cont {
             let c = s.conts[r.idx];
             if c.used { continue; }
             if cp.exposed {
                 if c.func_addr >= cp.funcs { escaped = true; return CollectionStats {}, wtype::err_ok(); }
-                charge(c.saved_frames_len);
                 for i in c.saved_frames_len {
                     let f = s.cont_frames[c.saved_frames_start + i];
                     if f.inst_id >= cp.instances || f.func_addr >= cp.funcs {
@@ -456,16 +471,20 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 }
             }
             let roots = s.gc_objs[c.gc_slot];
-            charge(roots.fields_len);
+            if !cp.exposed { charge(roots.fields_len); }
             for j in roots.fields_len {
-                let v = s.gc_vals[roots.fields_start + j];
-                if gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont { charge(1); }
-                enqueue(v.ref_val);
+                let ref = s.gc_vals[roots.fields_start + j].ref_val;
+                // The continuation registry and its GC wrapper both
+                // expose the captured references to the rollback walk.
+                if cp.exposed {
+                    if pending_ref(ref) || ref.kind == wtype::RefKind.Func { charge(1); }
+                } else if gc_ref(ref) || ref.kind == wtype::RefKind.Cont { charge(1); }
+                child(ref);
             }
         } else {
             let obj = s.gc_objs[r.idx];
             if obj.byte_handle != 0 { continue; }
-            charge(obj.fields_len);
+            if !cp.exposed { charge(obj.fields_len); }
             if obj.weak_table {
                 maps.push(r.idx);
                 for j in (obj.fields_len/2) {
@@ -477,11 +496,14 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             for j in obj.fields_len {
                 let v = s.gc_vals[obj.fields_start + j];
                 if v.kind == wtype::ValKind.Ref {
-                    if gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont { charge(1); }
-                    enqueue(v.ref_val);
+                    if !cp.exposed && (gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont) { charge(1); }
+                    child(v.ref_val);
                 }
             }
-            if obj.has_desc { charge(1); enqueue(obj.desc_ref); }
+            if obj.has_desc {
+                if !cp.exposed { charge(1); }
+                child(obj.desc_ref);
+            }
         }
     }
     if cp.exposed { return CollectionStats {}, wtype::err_ok(); }

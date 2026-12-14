@@ -295,7 +295,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 105 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 115 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -309,8 +309,9 @@ The following comparisons select 105 distinct library tests alongside Goose chec
 | [Reference reflection and collection](#reference-reflection-and-collection) | 18 |
 | [Continuations](#continuation-budgets-and-unwinding) | 17 |
 | [Canonical types and Store limits](#canonical-types-and-store-limits) | 17 |
+| [Failed instantiation](#failed-instantiation) | 10 |
 
-The remaining 125 names include 89 in `execution` and 36 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 115 names include 89 in `execution` and 26 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
@@ -1617,7 +1618,11 @@ The original pooled estimate charged 288 bytes for the p118 capture and admitted
 
 ## Failed instantiation
 
-[The rollback tests](../src/test_rollback.goose) port two T043 cases and the pre-escape, imported table, suspended continuation, exception, passive element and active callback cases from Rust v0.15.0's runtime `lib.rs`. [The binary fixtures](../tests/fixtures/rollback) preserve the Rust test inputs, including a separate externalized GC object round trip. A growth test interleaves imported and private memory writes before a start trap.
+Run `python3 -B scripts/check_rollback.py /path/to/rust-wtime` after building the conformance runner. The [comparison](../scripts/check_rollback.py) runs 10 Rust library tests, regenerates nine Wasm inputs from their constructors and checks the [fixtures](../tests/fixtures/rollback) byte for byte. [The Goose tests](../src/test_rollback.goose) cover the corresponding failures and an externalized GC object round trip. They check that both a GC object and an exception preserve a function published by a failing host callback. A separate growth test interleaves imported and private memory writes before a start trap.
+
+The probe compares an element trap and 13 sets of roots at each work limit from 0 to 10. A start function traps after allocating a private page. The Store budget fits only one page, so creating another one tells the host whether rollback retired the failed instance. Against Rust `2fe6f48`, Goose `4f91aa7` differed on 35 allocations and one trap message. All 144 results now match, including repeated references, a suspended frame holding a GC object and a nested start inside a direct host callback.
+
+Rollback charges one unit for each root, including scalar globals and direct host arguments, and one per pending reference before deduplication. Repeated references count each time, but the walk expands an object only once. Scalar fields and frame headers cost no additional work. Ordinary collection keeps its separate budgets for providers, registrations and marking.
 
 Private allocations made before any possible escape can be discarded without scanning existing roots. Once an element has been written to an imported table or a start function has run, the runtime traces preexisting and host-visible roots before reclaiming the new instance. This preserves a function, continuation or tag reachable from the caller. A failed trace, a changed link or new host allocations during the callback can conservatively retain the instance. Imported memory and table writes and growth survive. Failed start backtraces retain function metadata independently of the reclaimed slots. Raw numeric function addresses are still local indices. Store-bound function references check ownership and generation.
 
