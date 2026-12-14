@@ -209,10 +209,13 @@ class WasiResult(c.Structure):
     _fields_ = [("exit_code", c.c_int32), ("stdout_bytes", Bytes), ("stderr_bytes", Bytes)]
 
 
-def command_results(library, cases):
+def command_results(library, cases, *, pool_limit=0, live_memories=0):
     lib = bindings(library)
     ptr = c.c_void_p
     for name, result, *args in (
+        ("config_new", ptr),
+        ("config_pooling", None, ptr, c.c_bool, c.c_uint32),
+        ("config_delete", None, ptr),
         ("component_new", ptr, ptr, c.c_char_p, c.c_size_t, c.POINTER(ptr)),
         ("component_delete", None, ptr),
         ("wasi_config_new", ptr),
@@ -226,12 +229,34 @@ def command_results(library, cases):
         fn.argtypes = args
         fn.restype = result
     err = ptr()
-    engine = lib.wtime_engine_new(None, c.byref(err))
+    config = None
+    if pool_limit:
+        config = lib.wtime_config_new()
+        lib.wtime_config_pooling(config, True, pool_limit)
+    engine = lib.wtime_engine_new(config, c.byref(err))
+    if config:
+        lib.wtime_config_delete(config)
     if not engine or err:
         raise RuntimeError(f"{library} engine: {message(lib, err)}")
     cfg = lib.wtime_wasi_config_new()
     results = []
+    store = None
     try:
+        if live_memories:
+            # Keep the Store alive after deleting the module and instance
+            # handles. Each definition owns an independent one-page memory.
+            raw = b"\0asm\1\0\0\0\5" + bytes([2*live_memories+1, live_memories]) + b"\0\1"*live_memories
+            store = lib.wtime_store_new(engine, c.byref(err))
+            if not store or err:
+                raise RuntimeError(f"{library} Store: {message(lib, err)}")
+            module = lib.wtime_module_new(engine, raw, len(raw), c.byref(err))
+            if not module or err:
+                raise RuntimeError(f"{library} module: {message(lib, err)}")
+            instance = lib.wtime_instance_new(store, module, c.byref(err))
+            lib.wtime_module_delete(module)
+            if not instance or err:
+                raise RuntimeError(f"{library} instance: {message(lib, err)}")
+            lib.wtime_instance_delete(instance)
         lib.wtime_wasi_config_capture_stdout(cfg, True)
         lib.wtime_wasi_config_capture_stderr(cfg, True)
         for name, data in cases:
@@ -248,6 +273,8 @@ def command_results(library, cases):
                 lib.wtime_wasi_result_delete(c.byref(out))
                 lib.wtime_component_delete(component)
     finally:
+        if store:
+            lib.wtime_store_delete(store)
         lib.wtime_wasi_config_delete(cfg)
         lib.wtime_engine_delete(engine)
     return results
@@ -274,7 +301,46 @@ def compare_commands(rust, candidate):
     print("Matched four Preview 2 C commands with unequal instance sizes")
 
 
-def compare(tmp, checkout, candidate, core):
+def compare_poll(tmp, checkout, rust, candidate):
+    from check_wasip2 import POLL, compile_guest
+
+    # Absolute subscriptions do not need a clock read. There is no stdio,
+    # so the first operation that can need a bridge memory is the poll.
+    declarations = POLL.split("fn main()")[0].replace("subscribe-duration", "subscribe-instant")
+    declarations += r'''
+#[link(wasm_import_module = "wasi:io/poll@0.2.0")]
+unsafe extern "C" {
+    #[link_name="[method]pollable.ready"]
+    fn ready(p: u32) -> i32;
+    #[link_name="[method]pollable.block"]
+    fn block(p: u32);
+}
+'''
+    cases = []
+    for name, op in (
+        ("drop", ""),
+        ("ready", "assert_eq!(ready(p), 1);"),
+        ("block", "block(p);"),
+        ("poll", "wait([p].as_ptr(), 1, out.as_mut_ptr());"),
+        ("empty", "wait([p].as_ptr(), 0, out.as_mut_ptr());"),
+    ):
+        source = ("#![allow(dead_code, unused_variables, unused_mut)]\n" + declarations +
+                  "fn main() { unsafe { let p = subscribe(0); let mut out = [0u32; 2]; " +
+                  op + " release(p); } }")
+        guest = compile_guest(checkout, tmp, f"poll_{name}", source)
+        cases.append((name, guest.read_bytes()))
+    for used in (0, 4):
+        expected = command_results(rust, cases, pool_limit=5, live_memories=used)
+        actual = command_results(candidate, cases, pool_limit=5, live_memories=used)
+        full = "maximum concurrent memories limit of 5 reached" if used else None
+        errors = [None, full, full, full, "CanonicalAbi: poll list must not be empty"]
+        for (name, _), error, ref, got in zip(cases, errors, expected, actual, strict=True):
+            if ref != (error, 0, b"", b"") or got != ref:
+                raise RuntimeError(f"{name} with {used} live memories: Rust {ref!r}, Goose {got!r}")
+    print("Matched ten C polling cases, including memory limits and invalid list precedence")
+
+
+def compare(tmp, checkout, candidate, core, poll):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
     source = host / "tests/c_smoke.rs"
@@ -309,6 +375,8 @@ def compare(tmp, checkout, candidate, core):
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
     compare_commands(rust, candidate)
+    if poll:
+        compare_poll(tmp, checkout, rust, candidate)
 
 
 if __name__ == "__main__":
@@ -316,6 +384,9 @@ if __name__ == "__main__":
     parser.add_argument("rust_checkout", type=Path)
     parser.add_argument("--library", type=Path, default=ROOT / "build" / LIBRARY)
     parser.add_argument("--core", action="store_true", help="Run the core module exchange subset only")
+    parser.add_argument("--poll", action="store_true", help="Also build and compare wasm32-wasip2 poll guests")
     args = parser.parse_args()
+    if args.core and args.poll:
+        parser.error("--poll requires the full C API comparison")
     with tempfile.TemporaryDirectory() as td:
-        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core)
+        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core, args.poll)

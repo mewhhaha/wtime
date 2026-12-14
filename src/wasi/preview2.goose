@@ -600,6 +600,9 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             events.push(Subscription { mask: bit, .. });
         } else { return wcomp::resource_error("invalid pollable"); }
     }
+    // Rust resolves every borrowed handle before it creates the bridge.
+    // Preserve the canonical ABI error for an empty list above.
+    if ctx.bridge_full { return bridge_limit(ctx); }
     let base = sockets.len;
     var now = wasi_peek_time(s, 1);
     var ready: i64 = 0;
