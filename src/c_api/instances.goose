@@ -27,7 +27,8 @@ let MEMORY: u64 = 16;
 let FRAME: u64 = 24;
 let CANON_COUNT: u64 = 32;
 let BINDINGS: u64 = 40;
-let SLOT_SIZE: u64 = 48;
+let EXTRA_MEMORIES: u64 = 48;
+let SLOT_SIZE: u64 = 56;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
@@ -83,6 +84,14 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
 }
 
 fn drop_slot(slot: u64) {
+    let extra = load(slot+EXTRA_MEMORIES);
+    if extra != 0 {
+        for i in 1..load(extra) {
+            let desc = load(extra+8+8*i);
+            if desc != 0 { let _ = unmap(load(desc),RESERVATION); }
+        }
+        release(extra);
+    }
     let mem = load(slot+MEMORY);
     if mem != 0 { let _ = unmap(mem,RESERVATION); }
     drop_bindings(load(slot+BINDINGS));
@@ -128,16 +137,26 @@ fn arm_epoch(eng: u64, s: u64) -> bool {
     return expired;
 }
 
-fn grow(frame: u64, mem: u64) -> u64 {
-    let delta = load(frame+272);
-    let pages = load(frame+MEM_BYTES)>>16;
-    let max = load(frame+MEM_MAX);
+fn grow(frame: u64, slot: u64) -> u64 {
+    let desc = load(frame+264);
     let no: u64 = 0xffffffffffffffff;
-    if mem == 0 || load(frame+264) != frame+(wwasi::MEM_DESC as u64) || pages > max ||
-        pages > 65536 || delta > 65536-pages || delta > max-pages { return no; }
+    if desc != frame+(wwasi::MEM_DESC as u64) {
+        let extra = load(slot+EXTRA_MEMORIES);
+        if extra == 0 { return no; }
+        var found = false;
+        for i in 1..load(extra) {
+            if load(extra+8+8*i) == desc { found = true; break; }
+        }
+        if !found { return no; }
+    }
+    let delta = load(frame+272);
+    let mem = load(desc);
+    let pages = load(desc+8)>>16;
+    let max = load(desc+16);
+    if mem == 0 || pages > max || pages > 65536 || delta > 65536-pages || delta > max-pages { return no; }
     let size = (pages+delta)<<16;
     if delta > 0 && protect(mem,size,3) != 0 { return no; }
-    save(frame+MEM_BYTES,size);
+    save(desc+8,size);
     return pages;
 }
 
@@ -164,7 +183,7 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     var host_error: u64 = 0;
     var status = enter(f,0);
     while status == -2 || status == -1 {
-        if status == -2 { save(f+336,grow(f,load(slot+MEMORY))); }
+        if status == -2 { save(f+336,grow(f,slot)); }
         else {
             host_error = call_host(f,load(slot+BINDINGS));
             save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
@@ -217,7 +236,8 @@ fn link_provider(m: const wdec::Module&, provider: u64, group: const u8[:], refs
                     return error("incompatible import type");
                 }
                 let off = meta.global_offsets[ex.index] as u64;
-                if off < 240 || off+8 > meta.ctx_bytes { return error("invalid native Store global"); }
+                let width: u64 = if ex.index >= source.imported_globals && ty.value.kind == wtype::ValKind.V128 { 16 } else { 8 };
+                if off < 240 || off+width > meta.ctx_bytes { return error("invalid native Store global"); }
                 // Follow re-exports to the original cell so writes stay visible.
                 refs.push(if ex.index < source.imported_globals { load(ctx+off) } else { ctx+off });
                 found = true;
@@ -237,6 +257,37 @@ fn link_provider(m: const wdec::Module&, provider: u64, group: const u8[:], refs
     return 0;
 }
 
+// Keep memory zero in the fixed frame. The ABI 5 descriptor array
+// aliases it at index zero and owns each additional private mapping.
+fn extra_memories(slot: u64, frame: u64, m: const wdec::Module&, meta: const waot::StoreMeta&) -> u64 {
+    let count = m.memories.len as u64;
+    let extra = alloc(8+8*count+32*(count-1));
+    if extra == 0 { return error("failed to allocate memory descriptors"); }
+    save(slot+EXTRA_MEMORIES,extra);
+    save(extra,count);
+    let table = extra+8;
+    save(table,frame+(wwasi::MEM_DESC as u64));
+    save(frame+(wwasi::CTX as u64)+168,table);
+    for i in 1..count {
+        let mt = m.memories[i];
+        let pages = mt.limits.min;
+        if mt.shared || mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[i] {
+            return error("unsupported native memory layout");
+        }
+        let base = reserve(0,RESERVATION,0,0x22,-1,0);
+        if base <= 0 { return error("failed to reserve linear memory"); }
+        let desc = table+8*count+32*(i-1);
+        save(table+8*i,desc);
+        save(desc,base as u64);
+        let size = pages<<16;
+        if size > 0 && protect(base as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
+        save(desc+8,size);
+        save(desc+16,meta.memory_max[i]);
+        save(desc+24,if mt.index_type == wtype::IndexType.I64 { 2 } else { 0 });
+    }
+    return 0;
+}
+
 fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     provider: u64, group: const u8[:]) -> u64 {
     var m = wdec::Module {};
@@ -247,7 +298,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
-    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
+    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
         meta.exceptions || meta.threads || meta.continuations {
         return error("unsupported native Store features");
     }
@@ -287,6 +338,10 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     var msg: u8[>..] = [];
     if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs) { return error(msg); }
     copy_out(frame,layout[..bounds.floor]);
+    if m.memories.len > 1 {
+        let failed = extra_memories(slot,frame,m,meta);
+        if failed != 0 { return failed; }
+    }
     let eng = load(s+STORE_ENGINE);
     save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
     // The guest can publish effects in its start function. A trap from
@@ -369,12 +424,15 @@ fn transfer(s: u64, instance: u64, ptr: u64, offset: u64, buf: u64, n: u64, writ
         if e != 0 { return e; }
     }
     let slot = load(instance+8);
-    if lookup_export(load(slot+MODULE),name,false) == 0 { return error(str("exported memory '",name,"' not found")); }
+    let ex = lookup_export(load(slot+MODULE),name,false);
+    if ex == 0 { return error(str("exported memory '",name,"' not found")); }
     if write && n == 0 { return 0; }
-    let size = load(load(slot+FRAME)+MEM_BYTES);
+    let table = load(load(slot+FRAME)+(wwasi::CTX as u64)+168);
+    let desc = load(table+8*load(ex+24));
+    let size = load(desc+8);
     if offset > size || n > size-offset { return error("out of bounds memory access"); }
     if n == 0 { return 0; }
-    let p = load(slot+MEMORY)+offset;
+    let p = load(desc)+offset;
     if write { native_copy(p,buf,n); }
     else { native_copy(buf,p,n); }
     return 0;
@@ -449,7 +507,11 @@ export fn wtime_instance_call(s: u64, instance: u64, ptr: u64, params: u64, np: 
     sig.resize((np+nr) as i64,0);
     copy_in(ex+48+(name.len as u64),sig);
     var words: u8[>..] = [];
-    words.resize(8*(sig.len+1),0);
+    // A native call can trap before returning an unsupported C value.
+    // Allocate the full ABI buffer even for results the C API rejects.
+    var size = 8*(sig.len+1);
+    for kind in sig[(np as i64)..] { if kind == 4 { size += 8; } }
+    words.resize(size,0);
     for i in (np as i64) {
         let p = params+16*(i as u64);
         let tag = load(p)&255;

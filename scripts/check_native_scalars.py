@@ -10,12 +10,22 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# Self-contained scripts with private memories. The other 16 scripts
+# require imported state, registration or instantiation assertions.
+PRIVATE_MEMORY_SUITES = (
+    "address0", "address1", "align0", "binary0", "data_drop0", "exports0",
+    "float_exprs0", "float_exprs1", "float_memory0", "load0", "load2", "memory-multi",
+    "memory_copy0", "memory_copy1", "memory_fill0", "memory_init0", "memory_size0",
+    "memory_size1", "memory_size2", "memory_size3", "memory_trap0", "memory_trap1",
+    "start0", "store0", "traps0",
+)
 SUITES = (
     "f32", "f64", "f32_cmp", "f64_cmp", "f32_bitwise", "f64_bitwise",
     "float_misc", "float_exprs", "float_literals", "float_memory", "conversions",
     "i32", "i64", "bulk-memory/memory_copy", "bulk-memory/memory_fill",
     "bulk-memory/memory_init", "memory64/memory_init64", "memory64/table_init64",
     "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
+    *(f"multi-memory/{name}" for name in PRIVATE_MEMORY_SUITES),
 )
 KINDS = ("i32", "i64", "f32", "f64")
 
@@ -222,6 +232,15 @@ def reference_cases(tmp, conformance):
     case("box", "i32", 1, "i32", 31)
     case("distinct", "i32", 0xffffffff, "i32", error="allocation too large")
     case("distinct", "i32", 0, "i32", 0)
+    # This body has just one live operand. Reserving control and vector
+    # slots for every instruction would exhaust the 4 MiB native stack.
+    wat = tmp / "shallow.wat"
+    wat.write_text('(module (func (export "answer") (param i32) (result i32) '
+                   + 'nop ' * 180000 + 'local.get 0))')
+    wasm = wat.with_suffix(".wasm")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    cases.append({"type": "module", "filename": wasm.name, "line": 1})
+    case("answer", "i32", 42, "i32", 42)
     fixture.write_text(json.dumps({"commands": cases}))
     return fixture
 
@@ -343,9 +362,9 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None):
         print(f'{counts["rejected"]}/{counts["invalid"]} invalid binaries rejected, '
               f'{counts["excluded"]} text-only cases excluded')
     # A missing input or a change to the encoder must not reduce coverage.
-    if (counts["actions"], counts["modules"], counts["compile_only"]) != (21361, 365, 2):
+    if (counts["actions"], counts["modules"], counts["compile_only"]) != (21993, 402, 2):
         raise SystemExit("unexpected native test count")
-    if not load and (counts["invalid"], counts["excluded"]) != (606, 97):
+    if not load and (counts["invalid"], counts["excluded"]) != (610, 97):
         raise SystemExit("unexpected validation case count")
     reservations = counts["reservation_errors"]
     if reservations:
@@ -353,7 +372,7 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None):
               "See the separate 4 GiB Rust Store replay.")
     return (not counts["failures"] and (reservations, counts["blocked"]) in ((0, 0), (21, 22))
             and counts["passed"] + counts["blocked"] == counts["actions"]
-            and not extra["failures"] and extra["passed"] == extra["actions"] == 33)
+            and not extra["failures"] and extra["passed"] == extra["actions"] == 34)
 
 
 TABLE_SUITES = ("call_indirect", "table_grow", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init")
@@ -388,15 +407,15 @@ def audit_tables(path, cases):
     return total == compiled == 105
 
 
-def build_store_client(root, tmp):
+def build_store_client(root, tmp, fixture="table_growth"):
     from check_run_original import dependencies
 
     checkout = root.resolve() / "tools/wtime-c-api"
     host = dependencies(checkout)["wtime_aot_host"]
     deps = host.parent
-    exe = tmp / "table_growth"
-    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "table_growth", "-L", f"dependency={deps}",
-                    "--extern", f"wtime_aot_host={host}", ROOT / "tests/fixtures/c-api/table_growth.rs.in",
+    exe = tmp / fixture
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", fixture, "-L", f"dependency={deps}",
+                    "--extern", f"wtime_aot_host={host}", ROOT / f"tests/fixtures/c-api/{fixture}.rs.in",
                     "-o", exe], cwd=checkout, check=True)
     return exe
 

@@ -19,6 +19,7 @@ root struct StorePlan {
     signatures: u32[>..] = [],
     slots: u32[>..] = [],
     fields: u32[>..] = [],
+    vectors: u32[>..] = [],
     canon_count: u32 = 0,
     trampolines: u32[>..] = [],
 }
@@ -160,7 +161,7 @@ fn store_drop_base(m: const wdec::Module&) -> u32 {
 
 fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&, component: bool) -> bool {
     if !component && m.imported_globals > 0 && !store_global_imports_only(m) { return false; }
-    if m.imported_funcs+m.imported_globals+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 1 ||
+    if m.imported_funcs+m.imported_globals+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 65 ||
         m.tags.len > 0 { return false; }
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
@@ -194,7 +195,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     // Only the component linker guarantees all peers use the same
     // non-moving heap. Arbitrary host calls still need stack maps.
     if plan.gc && !component && m.imports.len > 0 && !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
-    plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+(m.data.len as u64)+4095)&0xfffffffffffff000;
+    let size = x64_global_layout(m,256,store_drop_base(m)+((m.elements.len+m.data.len) as u32),plan.vectors);
+    plan.ctx_bytes = ((size as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
     binary::write_u32le(out,5);
@@ -223,6 +225,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var funcs: u32 = 0;
     var globals: u32 = 0;
     var tables: u32 = 0;
+    var memories: u32 = 0;
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func {
             out.push(0);
@@ -238,7 +241,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             globals += 1;
         } else {
             out.push(2);
-            binary::write_u32le(out,0);
+            binary::write_u32le(out,memories);
+            memories += 1;
         }
     }
     let counts: u32[4] = [funcs,globals,m.imported_memories,tables];
@@ -269,13 +273,13 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,idx);
         if !store_write_value(m,out,g.ty.value,plan) { return false; }
         out.push(if g.ty.mutable { 1 } else { 0 });
-        binary::write_u32le(out,256+8*idx);
+        binary::write_u32le(out,if plan.vectors[idx] != 0 { plan.vectors[idx] } else { 256+8*idx });
         let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap);
         out.push(if traced { 1 } else { 0 });
     }
     binary::write_u32le(out,m.memories.len as u32);
-    for mt in m.memories {
-        binary::write_u32le(out,0);
+    for mt,i in m.memories {
+        binary::write_u32le(out,m.imported_memories+(i as u32));
         if !store_memory_type(out,mt) { return false; }
     }
     binary::write_u32le(out,m.tables.len as u32);
@@ -316,7 +320,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
                 if !ok { return false; }
                 if !store_write_value(m,out,ty.value,plan) { return false; }
                 out.push(if ty.mutable { 1 } else { 0 });
-                binary::write_u32le(out,256+8*ex.index);
+                binary::write_u32le(out,if plan.vectors[ex.index] != 0 { plan.vectors[ex.index] } else { 256+8*ex.index });
             }
         }
     }

@@ -164,7 +164,7 @@ fn main() {
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
         // Revision 8 fixes x64 floating point and overlapping memory.copy.
-        let revision = if backend == "x64" { "/8/" }
+        let revision = if backend == "x64" { "/9/" }
             else if cdylib && backend == "aarch64" { "/7/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
@@ -209,7 +209,7 @@ fn main() {
         }
         if !m.has_start { fail_aot(1, "initializer function not found"); }
     }
-    let ev = wval::validate_module(m, feats, lims);
+    let ev = wval::validate_for_codegen(m, feats, lims);
     if !wtype::err_is_ok(ev) {
         var msg: u8[>..] = [];
         wtype::format_error(msg, ev);

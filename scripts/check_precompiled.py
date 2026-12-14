@@ -533,7 +533,7 @@ def check_generator(tmp, rust, runner, conf):
 # Smallest successful native budget on Rust 2fe6f48. Test success and
 # exhaustion separately so a guest failing to run cannot look like a win.
 LINKED_FUEL = {
-    "float": 19, "shared": 23, "wide": 22, "gc": 27, "gc-call": 19,
+    "float": 19, "shared": 23, "wide": 22, "vector": 22, "gc": 27, "gc-call": 19,
     "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9,
 }
 

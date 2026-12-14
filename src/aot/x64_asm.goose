@@ -415,7 +415,7 @@ fn x64_movq_gpr_xmm(a: X64Asm&, gpr: u8, xmm: u8) {
 }
 
 fn x64_sse_op(a: X64Asm&, prefix: u8, op: u8, dst: u8, src: u8) {
-    a.code.push(prefix);
+    if prefix != 0 { a.code.push(prefix); }
     x64_rex(a, false, dst, 0, src);
     a.code.push(0x0F); a.code.push(op);
     x64_modrm_reg(a, dst, src);

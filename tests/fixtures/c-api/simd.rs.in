@@ -1,0 +1,63 @@
+// Test-only ABI consumer. Input comes from the local SIMD comparison
+// driver, which only supplies fresh images from the two compilers.
+use std::io::{self, BufRead};
+use wtime_aot_host::{Engine, Instance, Linker, Module, Store, Val};
+
+fn main() {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    let mut instance: Option<Instance> = None;
+    for line in io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut words = line.split('\t');
+        match words.next().unwrap() {
+            "module" => {
+                let bytes = std::fs::read(words.next().unwrap()).unwrap();
+                let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
+                instance = Some(linker.instantiate(&mut store, &module).unwrap());
+            }
+            "register" => {
+                linker
+                    .instance(&mut store, words.next().unwrap(), instance.unwrap())
+                    .unwrap();
+            }
+            "invoke" => {
+                let name = words.next().unwrap();
+                let f = instance.unwrap().get_func(&mut store, name).unwrap();
+                let n = words.next().unwrap().parse().unwrap();
+                let args: Vec<_> = words
+                    .map(|arg| {
+                        let (kind, bits) = arg.split_once(':').unwrap();
+                        match kind {
+                            "v128" => Val::V128(bits.parse().unwrap()),
+                            "i32" => Val::I32(bits.parse::<u32>().unwrap() as i32),
+                            "i64" => Val::I64(bits.parse::<u64>().unwrap() as i64),
+                            "f32" => Val::F32(bits.parse().unwrap()),
+                            "f64" => Val::F64(bits.parse().unwrap()),
+                            _ => panic!("{kind}"),
+                        }
+                    })
+                    .collect();
+                let mut out = vec![Val::I32(0); n];
+                if let Err(e) = f.call(&mut store, &args, &mut out) {
+                    println!("trap {e}");
+                } else {
+                    print!("ok");
+                    for v in out {
+                        match v {
+                            Val::V128(x) => print!(" v128:{x}"),
+                            Val::I32(x) => print!(" i32:{}", x as u32),
+                            Val::I64(x) => print!(" i64:{}", x as u64),
+                            Val::F32(x) => print!(" f32:{x}"),
+                            Val::F64(x) => print!(" f64:{x}"),
+                            _ => panic!("unexpected result"),
+                        }
+                    }
+                    println!();
+                }
+            }
+            _ => panic!("{line}"),
+        }
+    }
+}

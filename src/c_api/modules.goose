@@ -65,6 +65,7 @@ export fn wtime_module_delete(mod: u64) {
 // unsupported-result error for reference results.
 fn c_value_type(t: wtype::ValType) -> u8 {
     if t.kind == wtype::ValKind.Ref { return 5; }
+    if t.kind == wtype::ValKind.V128 { return 4; }
     return waot::store_scalar(t.kind);
 }
 
@@ -79,7 +80,7 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
         var count: i64 = 0;
         var results: i64 = 0;
         var stub: u64 = 0;
-        var body: u64 = 0;
+        var body: u64 = ex.index; // descriptor index for memory exports
         var ty = wtype::SubTypeRec {};
         if func {
             if ex.index < m.imported_funcs { return false; }

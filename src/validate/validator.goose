@@ -34,6 +34,8 @@ struct FunctionBounds {
 
 root struct ValState {
     collect_bounds: bool = false,
+    record_vectors: bool = false,
+    vector_ops: i64[>..] = [],
     current: FunctionBounds = FunctionBounds {},
     bounds: FunctionBounds[>..] = [],
     type_work_left: i64 = 0,
@@ -1468,7 +1470,8 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             }
         } else if op == 0x1A {
             // drop
-            let _, e = pop_any(st);
+            let operand, e = pop_any(st);
+            if st.record_vectors && operand.vt.kind == wtype::ValKind.V128 { st.vector_ops.push(ip); }
             if !wtype::err_is_ok(e) { return e; }
         } else if op == 0x1B {
             // select (untyped)
@@ -1478,6 +1481,9 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             if !wtype::err_is_ok(e2) { return e2; }
             let v1, e1 = pop_any(st);
             if !wtype::err_is_ok(e1) { return e1; }
+            if st.record_vectors && (v1.vt.kind == wtype::ValKind.V128 || v2.vt.kind == wtype::ValKind.V128) {
+                st.vector_ops.push(ip);
+            }
             if !v1.unknown && !v2.unknown {
                 if v1.vt != v2.vt || v1.vt.kind == wtype::ValKind.Ref {
                     return wtype::err_new(wtype::ErrorKind.Validation, "untyped select type mismatch");
@@ -2339,6 +2345,21 @@ fn validate_module_sections(
     }
 
     return wtype::err_ok();
+}
+
+// drop and untyped select have no immediate carrying the operand's
+// width. Preserve that information for the native stack emitter.
+fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+    var st = ValState { record_vectors: true, collect_bounds: true, .. };
+    let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE);
+    if wtype::err_is_ok(err) {
+        for ip in st.vector_ops { m.insns[ip].aux = 1; }
+        for b,i in st.bounds {
+            m.bodies[i].stack_peak = b.stack_peak as u32;
+            m.bodies[i].maximum_nesting = b.maximum_nesting as u32;
+        }
+    }
+    return err;
 }
 
 fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {

@@ -12,6 +12,7 @@ let STORE_RETS: u8[7] = [RAX,RDX,RCX,RSI,RDI,R8,R9];
 
 struct StoreSlot {
     fp: bool = false,
+    vector: bool = false,
     wide: bool = false,
     reg: u8 = 0,
     spill: i32 = -1,
@@ -29,7 +30,8 @@ fn store_layout(m: const wdec::Module&, ty: wtype::SubTypeRec, results: bool, sl
     for i in n {
         let kind = m.val_types[start+i].kind;
         var slot = StoreSlot {
-            fp: kind == wtype::ValKind.F32 || kind == wtype::ValKind.F64,
+            fp: kind == wtype::ValKind.F32 || kind == wtype::ValKind.F64 || kind == wtype::ValKind.V128,
+            vector: kind == wtype::ValKind.V128,
             wide: kind == wtype::ValKind.F64 || kind == wtype::ValKind.I64 || kind == wtype::ValKind.Ref, ..
         };
         if slot.fp && fp < 8 {
@@ -39,20 +41,57 @@ fn store_layout(m: const wdec::Module&, ty: wtype::SubTypeRec, results: bool, sl
             slot.reg = if results { STORE_RETS[gp] } else { STORE_ARGS[gp] };
             gp += 1;
         } else {
+            if slot.vector { bytes = (bytes+15)& -16; }
             slot.spill = bytes;
-            bytes += 8;
+            bytes += if slot.vector { 16 } else { 8 };
         }
         slots.push(slot);
     }
     return (bytes+15)& -16;
 }
 
+// Host buffers pack values in declaration order without padding. A
+// vector occupies two consecutive words, including on the operand stack.
+fn store_bytes(slots: const StoreSlot[:]) -> i32 {
+    var n: i32 = 0;
+    for s in slots { n += if s.vector { 16 } else { 8 }; }
+    return n;
+}
+
+fn x64_vector_move(a: X64Asm&, store: bool, reg: u8, base: u8, disp: i32) {
+    a.code.push(0xf3);
+    x64_rex(a,false,reg,0,base);
+    a.code.push(0x0f);
+    a.code.push(if store { 0x7f } else { 0x6f });
+    x64_modrm_disp(a,reg,base,disp);
+}
+
+fn store_vector_global(a: X64Asm&, offset: u32, imported: bool, write: bool) {
+    if imported {
+        x64_mov_rm(a,true,RDX,R15,offset as i32);
+        x64_vector_move(a,write,0,RDX,0);
+    } else { x64_vector_move(a,write,0,R15,offset as i32); }
+}
+
 // Transfer raw bits between ABI slots and either a flat host buffer or
 // the reversed operand stack. Only R10 is scratch, including on return.
 fn store_pack(a: X64Asm&, slots: const StoreSlot[:], base: u8, offset: i32, reverse: bool, spill: u8) {
-    for s,i in slots {
-        let j = if reverse { slots.len-1-i } else { i };
-        let off = offset+(j*8) as i32;
+    var at = offset+(if reverse { store_bytes(slots) } else { 0 });
+    for s in slots {
+        let size: i32 = if s.vector { 16 } else { 8 };
+        if reverse { at -= size; }
+        let off = at;
+        if !reverse { at += size; }
+        if s.vector {
+            if s.spill < 0 { x64_vector_move(a,false,s.reg,base,off); }
+            else {
+                for j in 2 {
+                    x64_mov_rm(a,true,R10,base,off+(8*j) as i32);
+                    x64_mov_mr(a,true,spill,s.spill+(8*j) as i32,R10);
+                }
+            }
+            continue;
+        }
         if s.spill >= 0 {
             x64_mov_rm(a,s.wide,R10,base,off);
             x64_mov_mr(a,true,spill,s.spill,R10);
@@ -64,9 +103,22 @@ fn store_pack(a: X64Asm&, slots: const StoreSlot[:], base: u8, offset: i32, reve
 }
 
 fn store_unpack(a: X64Asm&, slots: const StoreSlot[:], base: u8, offset: i32, reverse: bool, spill: u8, spill_off: i32 = 0) {
-    for s,i in slots {
-        let j = if reverse { slots.len-1-i } else { i };
-        let off = offset+(j*8) as i32;
+    var at = offset+(if reverse { store_bytes(slots) } else { 0 });
+    for s in slots {
+        let size: i32 = if s.vector { 16 } else { 8 };
+        if reverse { at -= size; }
+        let off = at;
+        if !reverse { at += size; }
+        if s.vector {
+            if s.spill < 0 { x64_vector_move(a,true,s.reg,base,off); }
+            else {
+                for j in 2 {
+                    x64_mov_rm(a,true,R10,spill,spill_off+s.spill+(8*j) as i32);
+                    x64_mov_mr(a,true,base,off+(8*j) as i32,R10);
+                }
+            }
+            continue;
+        }
         if s.spill >= 0 {
             x64_mov_rm(a,s.wide,R10,spill,spill_off+s.spill);
         } else if s.fp {
@@ -136,7 +188,7 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
     if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
     if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
-    if ty.len1 > 0 { x64_sub_ri(a,true,RSP,(ty.len1*8) as i32); }
+    if ty.len1 > 0 { x64_sub_ri(a,true,RSP,store_bytes(args)); }
     store_unpack(a,args,RSP,0,true,R11);
     x64_call(a,body);
     store_pack(a,rets,RSP,0,true,RBP);
@@ -196,8 +248,8 @@ fn store_host_tramp(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     var rets: StoreSlot[>..] = [];
     let ab = store_layout(m,ty,false,args);
     let rb = store_layout(m,ty,true,rets);
-    let bytes = (ty.len1*8) as i32;
-    let xmm = ((ty.len1+ty.len2)*8) as i32;
+    let bytes = store_bytes(args);
+    let xmm = bytes+store_bytes(rets);
     let frame = ((xmm+15)& -16)+96+8;
     store_save(a);
     x64_sub_ri(a,true,RSP,frame);
@@ -233,7 +285,7 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     let rb = store_layout(m,ty,true,rets);
     let chain = ab+rb;
     let frame = chain+48;
-    let dest = 16+((ty.len1-ty.len2)*8) as i32;
+    let dest = 16+store_bytes(args)-store_bytes(rets);
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     // Leave room for return values extending below the old frame.
@@ -288,14 +340,31 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_ret(a);
 }
 
-fn store_grow(a: X64Asm&, wide: bool) {
+// ABI 5 has a direct pointer for memory zero and a descriptor array
+// for indexed accesses. A descriptor holds base, byte length, page limit
+// and flags. Reload the selected pair around a nonzero memory operation.
+fn store_memory_desc(a: X64Asm&, index: u32, reg: u8) {
+    if index == 0 { x64_mov_rm(a,true,reg,R15,24); }
+    else {
+        x64_mov_rm(a,true,reg,R15,168);
+        x64_mov_rm(a,true,reg,reg,(index*8) as i32);
+    }
+}
+
+fn store_select_memory(a: X64Asm&, index: u32) {
+    store_memory_desc(a,index,R10);
+    x64_mov_rm(a,true,R12,R10,0);
+    x64_mov_rm(a,true,R13,R10,8);
+}
+
+fn store_grow(a: X64Asm&, wide: bool, index: u32) {
     x64_pop(a,RDX);
     if !wide { x64_mov_rr(a,false,RDX,RDX); }
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     a.code.append("\x48\x83\xe4\xf0");
     x64_mov_rm(a,true,RDI,R15,144);
-    x64_mov_rm(a,true,RSI,R15,24);
+    store_memory_desc(a,index,RSI);
     x64_mov_rm(a,true,RAX,RDI,144);
     a.code.append("\xff\xd0");
     x64_mov_rr(a,true,RSP,RBP);

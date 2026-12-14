@@ -28,6 +28,9 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if ty.len1 > 4096 { return false; }
         } else if ty.len1 > 64 || ty.len2 > 64 { return false; }
     }
+    for field in m.fields {
+        if field.storage.val_type.kind == wtype::ValKind.V128 { return false; }
+    }
     for t in m.val_types {
         if store_value_type(t) == 255 { return false; }
     }
@@ -41,6 +44,11 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
     }
     for g in m.globals {
+        if g.ty.value.kind == wtype::ValKind.V128 {
+            let op = m.insns[g.init.start].opcode;
+            if g.init.len != 2 || (op != 0xfd0c && op != 0x23) { return false; }
+            continue;
+        }
         if g.ty.value.kind == wtype::ValKind.Ref || (g.init.len == 2 && m.insns[g.init.start].opcode == 0x23) { continue; }
         if g.init.len != 2 || (m.insns[g.init.start].opcode < 0x41 || m.insns[g.init.start].opcode > 0x44) { return false; }
     }
@@ -57,13 +65,13 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
                 if store_value_type(wdec::block_ref_type(ins)) == 255 { return false; }
             } else if ins.imm_kind != wdec::IMM_BLOCK ||
-                (bt != -64 && bt < -4 && (bt < -22 || bt > -13)) { return false; }
+                (bt != -64 && bt < -5 && (bt < -22 || bt > -13)) { return false; }
         } else if op >= 0xfb14 && op <= 0xfb19 {
             let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 && h.kind != wtype::HeapKind.ExactDefined { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
-            (op < 0xfc00 || op > 0xfc11) &&
+            (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) { return false; }
     }
     return true;
@@ -79,15 +87,21 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     x64_add_ri(a,true,R14,256);
     let alloc_fail = x64_new_label(a);
     for g,i in m.globals {
+        if g.ty.value.kind == wtype::ValKind.V128 {
+            x64_init_vector_global(a,m,i,plan.vectors);
+            continue;
+        }
         if g.ty.value.kind == wtype::ValKind.Ref || m.insns[g.init.start].opcode == 0x23 {
             if !store_ref_expr(a,m,g.init,plan,alloc_fail,spectre) { return false; }
         } else { x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init)); }
         x64_mov_mr(a,true,R14,((m.imported_globals+i)*8) as i32,RAX);
     }
     if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail) { return false; }
+    let multiple = m.imported_memories+m.memories.len > 1;
     for d,i in m.data {
         if d.mode == wdec::SegmentModeKind.Passive { continue; }
         store_segment_drop(a,m,(m.elements.len+i) as u32);
+        if multiple { store_select_memory(a,d.mem_idx); }
         let pos = eval_simple_const_u64(m,d.offset_expr);
         let b = wdec::mod_slice(m,d.bytes);
         let n = b.len as u64;
@@ -104,6 +118,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_mov_ri64(a,RCX,n);
         a.code.append("\xf3\xa4"); // rep movsb
     }
+    if multiple { store_mem_regs(a); }
     if m.has_start {
         let skip = x64_new_label(a);
         x64_mov_rm(a,false,RAX,R15,224);
@@ -191,7 +206,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         store_definition(a,m,m.subtypes[id],labels[idx],done);
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {
@@ -243,7 +258,7 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
-    let _, err = wrt::engine_compile_single(eng,raw);
+    let _, err = wrt::engine_compile_single(eng,raw,true);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
     if profile.isa != 0 || !store_emit(eng,profile,elf,component) {
         error.append("unsupported x64 Store module");

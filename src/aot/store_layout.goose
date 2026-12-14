@@ -39,6 +39,7 @@ fn store_function_ref(m: const wdec::Module&, h: wtype::HeapType) -> bool {
 }
 
 fn store_value_type(t: wtype::ValType) -> u8 {
+    if t.kind == wtype::ValKind.V128 { return 4; }
     if t.kind == wtype::ValKind.Ref && store_heap_tag(t.ref_type.heap.kind) != 255 { return 5; }
     return store_scalar(t.kind);
 }
@@ -92,12 +93,30 @@ fn store_declarations_only(m: const wdec::Module&) -> bool {
         m.tags.len == 0 && m.memories.len == 0 && m.elements.len == 0 && m.data.len == 0;
 }
 
-// Scalar globals can be shared across isolated heaps. Their addresses
+// Numeric globals can be shared across isolated heaps. Their addresses
 // remain stable and neither their reads nor writes invoke guest code.
 fn store_global_imports_only(m: const wdec::Module&) -> bool {
     if m.imported_globals == 0 || m.imported_globals != m.imports.len { return false; }
     for imp in m.imports {
-        if store_scalar(imp.global_type.value.kind) == 255 { return false; }
+        if store_value_type(imp.global_type.value) > 4 { return false; }
     }
     return true;
+}
+
+fn x64_global_layout(m: const wdec::Module&, base: u32, start: u32, vectors: u32[>..]&) -> u32 {
+    // Keep scalar and import offsets stable. Defined vectors have aligned
+    // cells after the fixed region. Imported vectors use a pointer slot.
+    var size = start;
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Global {
+            vectors.push(if imp.global_type.value.kind == wtype::ValKind.V128 { base+8*(vectors.len as u32) } else { 0 });
+        }
+    }
+    for g in m.globals {
+        if g.ty.value.kind != wtype::ValKind.V128 { vectors.push(0); continue; }
+        size = (size+15)&0xfffffff0;
+        vectors.push(size);
+        size += 16;
+    }
+    return size;
 }

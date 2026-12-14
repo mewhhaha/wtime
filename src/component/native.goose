@@ -260,9 +260,13 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
     return ComponentError {};
 }
 
-fn has_reference_signature(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
-    for j in ty.start1..ty.start1+ty.len1 { if m.val_types[j].kind == wtype::ValKind.Ref { return true; } }
-    for j in ty.start2..ty.start2+ty.len2 { if m.val_types[j].kind == wtype::ValKind.Ref { return true; } }
+fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
+    for j in ty.start1..ty.start1+ty.len1 {
+        if m.val_types[j].kind == wtype::ValKind.Ref || m.val_types[j].kind == wtype::ValKind.V128 { return true; }
+    }
+    for j in ty.start2..ty.start2+ty.len2 {
+        if m.val_types[j].kind == wtype::ValKind.Ref || m.val_types[j].kind == wtype::ValKind.V128 { return true; }
+    }
     return false;
 }
 
@@ -364,7 +368,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         } else if ex.kind == wtype::ExternalKind.Global {
             let ty,ok = wdec::mod_global_type(m,ex.index);
             let off = meta.global_offsets[ex.index] as u64;
-            if !ok || off < 240 || off+8 > meta.ctx_bytes || ty.value.kind == wtype::ValKind.V128 {
+            let width: u64 = if ex.index >= m.imported_globals && ty.value.kind == wtype::ValKind.V128 { 16 } else { 8 };
+            if !ok || off < 240 || off+width > meta.ctx_bytes {
                 return link_error("invalid native global export");
             }
             var value = NativeGlobal { inst.native_layouts[index].base+(wwasi::CTX as u64)+off,ty,wtype::HeapKind.Any };
@@ -391,7 +396,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             let ty = m.subtypes[meta.func_types[ex.index]];
             let slot = meta.export_slots[i];
             let sig = meta.export_sigs[slot];
-            let direct = has_reference_signature(m,ty);
+            let direct = requires_native_peer(m,ty);
             if ty.len1 > 64 || ty.len2 > 64 || (!direct &&
                 (!wwasi::native_params(m,ty.start1,ty.len1,sig.params) ||
                  !wwasi::native_params(m,ty.start2,ty.len2,sig.results))) {

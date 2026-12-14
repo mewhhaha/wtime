@@ -160,6 +160,9 @@ struct FunctionBodyRec {
     insns_start: i64 = 0,
     insns_len: i64 = 0,
     body_span: wtype::Span = wtype::Span {},
+    // Recorded by codegen validation. Counts are Wasm values and frames.
+    stack_peak: u32 = 0,
+    maximum_nesting: u32 = 0,
 }
 
 struct BranchHintRec {
