@@ -136,7 +136,7 @@ fn main() {
     var rust_name: u8[>..]=[];
     var rt: u8[>..]=[];
     if backend=="rust" {
-        if options.train!=0 { waot::option_error(true,1,"Rust guest training is unavailable"); }
+        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
         if options.name!=0 { rust_name.append(argv[options.name]); }
         if options.rt!=0 {
             let path=argv[options.rt];

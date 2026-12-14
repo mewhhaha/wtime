@@ -180,7 +180,7 @@ For direct native output, `--debug-info` emits DWARF line rows keyed by Wasm bod
 
 The numeric checks exercise `frexp`, `ldexp` and signed and unsigned conversions under memory32 and memory64. The compiler itself uses both host calls to parse fractional time limits.
 
-The adapter compares 24 expired deadlines, deliberately stalls a C compiler probe and then builds with a working compiler in the same cache. An explicit `build --time-limit` uses GNU `timeout` to supervise the launcher and external tools after option parsing. Goose also checks its monotonic clock around module reads, cache lookup, emission and native publication. Direct generation can still run past the limit during a whole-file read or source emission. Exact timeout phase diagnostics, interruption during publication, parallel jobs, per-function reuse in standalone incremental builds, Rust guest training and profiling outside standalone x64 remain open.
+The adapter compares 24 expired deadlines, deliberately stalls a C compiler probe and then builds with a working compiler in the same cache. An explicit `build --time-limit` uses GNU `timeout` to supervise the launcher and external tools after option parsing. Goose also checks its monotonic clock around module reads, cache lookup, emission and native publication. Direct generation can still run past the limit during a whole-file read or source emission. Exact timeout phase diagnostics, interruption during publication, parallel jobs and per-function reuse in standalone incremental builds remain open. See [native profiles](#native-executable-and-library-profiles) and [Rust guest training](#rust-source-backend-on-linux) for separate checks.
 
 #### Linux x64 shared libraries
 
@@ -259,6 +259,16 @@ python3 -B scripts/check_rust_backend.py "$RUST" --oracle "$RUST_AOT" --aot buil
 ```
 
 Omit `--cdylib` for programs. The Linux launcher uses Cargo offline and defaults to toolchain 1.99.0. It publishes a read-only executable named `program` or `library.so` and verifies its digest on reuse. The end-to-end suite tests the linked 18-function protocol probe, a missing entry point and recovery after corrupting a program. Standalone guests have a small built-in host for output, integer and float printing, newlines and exit. For the original Goose host, pass `--rt "$RUST/tools/wtime-aot/rt"` at generation or build time. That adds a local crate dependency to the standalone guest. Use `--module-path` to select the guest's program name. The adapter exercises memory64 with both the default and flat memory configurations of the external host.
+
+For profile-guided Rust guest builds, install the selected toolchain’s `llvm-tools` component. Pass `--train` last, followed by the guest command line. The launcher builds an instrumented program and runs it even when the instrumented build was cached. The guest receives null standard streams and an environment containing only `LLVM_PROFILE_FILE`. LLVM merges its raw profiles in private temporary storage. The merged profile digest distinguishes the final cache entries. The deadline covers both builds, the run and the merge.
+
+```sh
+build/wtime-aot build input.wasm --backend rust --cache build/guest-cache \
+  --rt "$RUST/tools/wtime-aot/rt" --train -- "training input"
+python3 -B scripts/check_rust_training.py "$RUST"
+```
+
+[The training comparison](../scripts/check_rust_training.py) uses the original Rust guest runtime for both compilers. It checks argument forwarding, reuse of the instrumented and final artifacts, and a distinct artifact after changing the training path. Use `--expect-missing` on a toolchain without LLVM tools to check the error. The launcher rejects `--cdylib --train` with status 1. On Linux x64 the Rust reference tried to run its shared library directly and reported a signal. Goose reports that training requires an executable.
 
 The [Rust adapter](../scripts/check_rust_backend.py) extracts the original Wasm constructors from `src/codegen/tests.rs`. Both compilers matched all 14 admission diagnostics and the standalone multiple-memory rejection. The original host view callers passed against projects compiled with warnings denied. The adapter also runs the two memory64 configurations, checks indirect pair returns and an externref callback through a [C caller](../tests/fixtures/aot/pair.c), and compares numeric output, trap text and exit status. At `2fe6f48`, the reference pair project fails to build with E0433 because the root package uses `wtime_aot_rt::zeroed_u64` without declaring the dependency. The adapter reports that failure and adds the missing dependency to the temporary reference manifest for the execution check. The Goose-generated project builds unchanged.
 
@@ -591,7 +601,7 @@ Per backend, the comparison checks these cases against Rust `2fe6f48`.
 - Four library profiles and eight cross-compiler runs cover two indirect sites with different target distributions and four- and 200-iteration loops.
 - 84 comparisons check status, stdout and stderr for malformed, incompatible, oversized, missing and nonregular profiles. Both compilers also accept the legacy site layout.
 
-The compared profiles match byte for byte. More complex control flow can produce different block IDs and edge sets because Rust assigns counters after its SSA transformations. Goose expands only a subset of short counted loops and uses edge counts at function granularity. Polymorphic inlining, simultaneous worker updates, and automatic training with `build --train` remain open. Standalone x64 also lacks imported tables, bulk table operations and table growth.
+The compared profiles match byte for byte. More complex control flow can produce different block IDs and edge sets because Rust assigns counters after its SSA transformations. Goose expands only a subset of short counted loops and uses edge counts at function granularity. Polymorphic inlining and simultaneous worker updates remain open. Both native backends reject `--train`. That option belongs to the [Rust source backend](#rust-source-backend-on-linux). Standalone x64 also lacks imported tables, bulk table operations and table growth.
 
 ### Standalone process I/O
 

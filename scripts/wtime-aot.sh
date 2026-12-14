@@ -19,7 +19,7 @@ rust_tool() (
     env -i PATH="$PATH" HOME="$HOME" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
         CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_TOOLCHAIN="$toolchain" \
         TMPDIR="$WTIME_RUST_STAGE" RUST_MIN_STACK=268435456 \
-        CARGO_ENCODED_RUSTFLAGS="-Ctarget-cpu=$cpu" "$@"
+        CARGO_ENCODED_RUSTFLAGS="$rust_flags" "$@"
 )
 unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
 # The compiler validates build options before any cache or toolchain
@@ -56,7 +56,7 @@ if "$plan"; then
         "plan "*) ;;
         *) printf '%s' "$reply"; exit 0 ;;
     esac
-    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg duration <<EOF
+    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg train_arg duration <<EOF
 ${reply#plan }
 EOF
     i=0
@@ -78,7 +78,7 @@ fi
 # Bound the whole cached build as a group. This includes the external
 # compiler probes, every object and the final link. The child reparses
 # argv itself, and handles TERM via its normal staging cleanup traps.
-if [ "${1-}" = build ] && [ "$limit_arg" -gt 0 ] && [ -f "$input" ]; then
+if [ "${1-}" = build ] && { [ "$limit_arg" -gt 0 ] || [ "$train_arg" -gt 0 ]; } && [ -f "$input" ]; then
     if [ "${WTIME_AOT_TIMER-}" != "$PPID" ]; then
         status=0
         timeout --kill-after=5 "$limit" sh -c 'WTIME_AOT_TIMER=$PPID; export WTIME_AOT_TIMER; exec sh "$0" "$@"' "$0" "$@" || status=$?
@@ -149,6 +149,7 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         trap 'rm -rf -- "$WTIME_C_STAGE"' EXIT
         export WTIME_C_STAGE WTIME_C_TOOLCHAIN
     elif [ "$backend" = rust ]; then
+        rust_flags="-Ctarget-cpu=$cpu"
         WTIME_RUST_STAGE=$(realpath -- "$(mktemp -d)")
         trap 'rm -rf -- "$WTIME_RUST_STAGE"' EXIT
         WTIME_RUST_TOOLCHAIN=$(
@@ -206,38 +207,94 @@ cleanup_c() {
     if [ -n "$tmp" ]; then rm -f -- "$tmp" "$tmp.sha256"; fi
 }
 
-compile --host-publish "$@"
+# Reuse content and mode checks on the instrumented and final artifacts.
+prepare_artifact() {
+    unset WTIME_CACHE_REFRESH
+    compile --host-publish "$@"
+    case "$reply" in
+        "hit "*)
+            if ! immutable "${reply#hit }" 555; then
+                export WTIME_CACHE_REFRESH=1
+                compile --host-publish "$@"
+            fi
+            ;;
+    esac
+}
+
+publish_cache() {
+    chmod 555 -- "$stage"
+    chmod 444 -- "$stage.sha256"
+    mv -fT -- "$stage" "$dest"
+    mv -fT -- "$stage.sha256" "$dest.sha256"
+}
+
+build_rust() {
+    dest=${reply#rust }
+    set -- build --release --quiet --offline --manifest-path "$WTIME_RUST_STAGE/Cargo.toml" --target-dir "$WTIME_RUST_STAGE/target"
+    if [ -n "$jobs" ] && [ "$jobs" != 0 ]; then set -- "$@" --jobs "$jobs"; fi
+    if [ "$limit_arg" -le 0 ] && [ "$train_arg" -le 0 ]; then
+        rust_tool timeout --kill-after=5 "$limit" cargo "$@" </dev/null
+    else
+        rust_tool cargo "$@" </dev/null
+    fi
+    case "$dest" in
+        */library.so) file=libaot_guest.so ;;
+        */program) file=aot-guest ;;
+        *) exit 1 ;;
+    esac
+    stage=$(mktemp -- "$dest.stage-XXXXXXXXXXXX")
+    trap 'rm -rf -- "$WTIME_RUST_STAGE"; rm -f -- "$stage" "$stage.sha256"' EXIT
+    cp -- "$WTIME_RUST_STAGE/target/release/$file" "$stage"
+    digest "$stage" > "$stage.sha256"
+    publish_cache
+}
+
+# The training command receives only the explicitly supplied arguments
+# and LLVM's private output pattern. Nonzero guest exits can be normal.
+train_rust() {
+    shift "$((train_arg-1))"
+    raw=$WTIME_RUST_STAGE/profiles
+    mkdir -- "$raw"
+    env -i LLVM_PROFILE_FILE="$raw/%m-%p.profraw" "$dest" "$@" </dev/null >/dev/null 2>&1 || :
+    set -- "$raw"/*.profraw
+    if [ ! -f "$1" ]; then
+        echo 'wtime-aot build: the training run wrote no profile' >&2
+        exit 1
+    fi
+    sysroot=$(rust_tool rustc --print sysroot)
+    host=$(rust_tool rustc -vV | sed -n 's/^host: //p')
+    merge=$sysroot/lib/rustlib/$host/bin/llvm-profdata
+    if [ ! -f "$merge" ]; then
+        printf 'wtime-aot build: %s is missing: install it with `rustup component add llvm-tools --toolchain %s`\n' "$merge" "$toolchain" >&2
+        exit 1
+    fi
+    merged=$WTIME_RUST_STAGE/merged.profdata
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="$WTIME_RUST_STAGE" \
+        "$merge" merge -o "$merged" "$@" </dev/null >/dev/null
+    hash=$(sha256sum < "$merged")
+    WTIME_RUST_TOOLCHAIN="$identity/profile-use/${hash%% *}"
+    rust_flags="$target_flags$separator-Cprofile-use=$merged"
+}
+
+if [ "${train_arg:-0}" -gt 0 ] && [ -n "${WTIME_RUST_STAGE-}" ]; then
+    identity=$WTIME_RUST_TOOLCHAIN
+    WTIME_RUST_TOOLCHAIN="$identity/profile-generate"
+    target_flags=$rust_flags
+    separator=$(printf '\037')
+    rust_flags="$target_flags$separator-Cprofile-generate"
+    prepare_artifact "$@"
+    case "$reply" in
+        "hit "*) dest=${reply#hit } ;;
+        "rust "*) build_rust ;;
+        *) exit 1 ;;
+    esac
+    train_rust "$@"
+fi
+
+prepare_artifact "$@"
 case "$reply" in
-    "hit "*)
-        if immutable "${reply#hit }" 555; then
-            printf '%s\n' "${reply#hit }"
-            exit 0
-        fi
-        export WTIME_CACHE_REFRESH=1
-        compile --host-publish "$@"
-        ;;
-esac
-case "$reply" in
-    "rust "*)
-        dest=${reply#rust }
-        set -- build --release --quiet --offline --manifest-path "$WTIME_RUST_STAGE/Cargo.toml" --target-dir "$WTIME_RUST_STAGE/target"
-        if [ -n "$jobs" ] && [ "$jobs" != 0 ]; then set -- "$@" --jobs "$jobs"; fi
-        if [ "$limit_arg" -le 0 ]; then
-            rust_tool timeout --kill-after=5 "$limit" cargo "$@" </dev/null
-        else
-            rust_tool cargo "$@" </dev/null
-        fi
-        case "$dest" in
-            */library.so) file=libaot_guest.so ;;
-            */program) file=aot-guest ;;
-            *) exit 1 ;;
-        esac
-        stage=$(mktemp -- "$dest.stage-XXXXXXXXXXXX")
-        trap 'rm -rf -- "$WTIME_RUST_STAGE"; rm -f -- "$stage" "$stage.sha256"' EXIT
-        cp -- "$WTIME_RUST_STAGE/target/release/$file" "$stage"
-        digest "$stage" > "$stage.sha256"
-        kind=cache
-        ;;
+    "hit "*) printf '%s\n' "${reply#hit }"; exit 0 ;;
+    "rust "*) build_rust; printf '%s\n' "$dest"; exit 0 ;;
     "cc "[012]" "*)
         rest=${reply#cc }
         opt=${rest%% *}
@@ -280,10 +337,7 @@ case "$reply" in
     *) printf '%s' "$reply"; exit 0 ;;
 esac
 if [ "$kind" = cache ]; then
-    chmod 555 -- "$stage"
-    chmod 444 -- "$stage.sha256"
-    mv -fT -- "$stage" "$dest"
-    mv -fT -- "$stage.sha256" "$dest.sha256"
+    publish_cache
     printf '%s\n' "$dest"
 else
     chmod 755 -- "$stage"

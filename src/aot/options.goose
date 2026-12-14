@@ -249,7 +249,7 @@ fn check_target(o: const Options&) {
 fn launcher_plan(o: const Options&) {
     var msg: u8[>..]=[];
     format(msg,"plan ",o.backend," ",if o.cdylib { 1 } else { 0 }," ",o.input-1," ",o.cache-1," ",o.rt-1,
-           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1);
+           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1," ",o.train-1);
     msg.push(' ');
     duration_text(msg,o.budget_ns);
     write_stdout(msg);
