@@ -17,6 +17,8 @@ struct CompactCallType {
 }
 
 root struct CompactCallTypes {
+    engine: u64 = 0,
+    source: ModuleHandle = ModuleHandle {},
     work: i64 = 0,
     bytes: i64 = 0,
     entries: CompactCallType[>..<] = [],
@@ -33,6 +35,8 @@ fn compact_numeric(values: const wtype::ValType[:], p: i64, n: i64, r: i64, k: i
 fn prepare_compact_call_types(eng: const Engine&, m: ModuleHandle, out: CompactCallTypes&,
         work_limit: i64 = COMPACT_WORK, byte_limit: i64 = COMPACT_BYTES) -> bool {
     out.entries.clear();
+    out.engine = 0;
+    out.source = ModuleHandle {};
     out.work = 0;
     out.bytes = 0;
     if !module_handle_valid(eng,m) { return false; }
@@ -56,6 +60,8 @@ fn prepare_compact_call_types(eng: const Engine&, m: ModuleHandle, out: CompactC
         let numeric = compact_numeric(eng.pool.val_types,ty.start1,ty.len1,ty.start2,ty.len2);
         out.entries.push(CompactCallType {index,canonical_id(eng,m.index,index),numeric});
     }
+    out.engine = eng.engine_id;
+    out.source = m;
     out.work = work;
     out.bytes = bytes;
     return true;

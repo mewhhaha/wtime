@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay P036, P037 and P040 and compare compact storage, budgets and source maps."""
+"""Replay P036, P037, P040 and P114 and compare compact storage, budgets and source maps."""
 import argparse
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ from test import build_test
 
 
 # Append one observer to the private Rust test module in a temporary
-# workspace. The nineteen original tests run unmodified alongside it.
+# workspace. The twenty-two original tests run unmodified alongside it.
 CAPTURE = r"""
 #[test]
 fn p036_capture() {
@@ -30,6 +30,7 @@ fn p036_capture() {
         std::mem::size_of::<ValType>()).unwrap();
     for path in std::fs::read_to_string(base.join("paths")).unwrap().lines() {
         let (_,module) = p036_module(&std::fs::read(path).unwrap());
+        prefix::capture(&mut output,&module);
         for body in 0..module.data.inner.decoded().code.len() {
             match CompactFunction::from_module(&module,body,usize::MAX,usize::MAX) {
                 Err(e) => writeln!(output,"{body} {e:?}").unwrap(),
@@ -90,6 +91,30 @@ pub(super) fn capture(out: &mut impl std::io::Write, c: &CompactFunction, m: &Mo
 """
 
 
+PREFIX_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, m: &Module) {
+    let calls=CallTypes::prepare(m,MAX_WORK,MAX_BYTES).unwrap();
+    for body in 0..m.data.inner.decoded().code.len() {
+        write!(out,"prefix {body}").unwrap();
+        match Prefix::prepare(m,body,&calls,MAX_WORK,MAX_BYTES) {
+            Err(e)=>writeln!(out," {e:?}").unwrap(),
+            Ok(p)=>{
+                assert!(p.verify(m,&calls,p.work,p.bytes));
+                assert_eq!(std::mem::size_of::<Prefix>(),112);
+                write!(out," {} {} {} {} {} {}",p.type_index,p.work,p.bytes,p.has_calls as u8,
+                       p.exit.pc,p.exit.opcode).unwrap();
+                for op in p.ops {
+                    write!(out," {}.{}.{}.{}",op.opcode,op.form,op.aux,op.payload).unwrap();
+                }
+                writeln!(out).unwrap();
+            }
+        }
+    }
+}
+"""
+
+
 def tiny_modules(source):
     # Reuse the P037 no-else tail call and both typed reference branches.
     # Return bytes so both runtimes admit them through normal validation.
@@ -118,6 +143,8 @@ def collect(root, tmp):
         f.write(MAP_OBSERVER)
     with (crate / "src/execution/compact/lower_control.rs").open("a") as f:
         f.write(CONTROL_OBSERVER)
+    with (crate / "src/execution/compact/prefix.rs").open("a") as f:
+        f.write(PREFIX_OBSERVER)
     fixtures = root / "crates/wtime-runtime/tests/fixtures"
     paths = sorted((fixtures / "performance").rglob("*.wasm"))
     paths.append(fixtures / "feature_profiles/reference_types.wasm")
@@ -128,9 +155,10 @@ def collect(root, tmp):
     tests = subprocess.check_output(["cargo", "test", "--locked", "--lib", "--all-features",
                                      "--", "execution::compact::ir::tests::p036_",
                                      "execution::compact::ir::source_map::tests::p037_",
-                                     "execution::compact::ir::lower_control::p040_private"],
+                                     "execution::compact::ir::lower_control::p040_private",
+                                     "execution::compact::ir::prefix::tests::p114_"],
                                     text=True, cwd=crate, env=env)
-    if "20 passed; 0 failed; 0 ignored;" not in tests:
+    if "23 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError(tests)
     return paths
 
@@ -152,6 +180,15 @@ def main():
         fixtures = root / "crates/wtime-runtime/tests/fixtures"
         goose = subprocess.check_output([exe, "--allow-files", fixtures, "--allow-files", tmp, "--", *paths],
                                         text=True, timeout=60).splitlines()
+        prefixes = [line for line in rust if line.startswith("prefix ")]
+        observed = [line for line in goose if line.startswith("prefix ")]
+        if len(prefixes) != 633 or prefixes != observed:
+            for i, (r, g) in enumerate(zip(prefixes, observed)):
+                if r != g:
+                    raise AssertionError(f"prefix {i} differs, Rust {r[:180]} and Goose {g[:180]}")
+            raise AssertionError(f"expected 633 prefixes, got {len(prefixes)} and {len(observed)}")
+        rust = [line for line in rust if not line.startswith("prefix ")]
+        goose = [line for line in goose if not line.startswith("prefix ")]
         if len(rust) != 633 or len(goose) != len(rust) or len(paths) != 166:
             raise AssertionError(f"expected 166 modules and 633 bodies, got {len(paths)}, {len(rust)}, {len(goose)}")
         ops = sides = declines = maps = verified = edges = unsupported = 0
@@ -180,11 +217,20 @@ def main():
                 maps += 1
                 verified += int(rest[2])
                 edges += sum(targets.count(".") for targets in rest[3:])
-        print(f"19 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
+        print(f"22 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
               f"{sides} side operands and {declines} budget declines")
         print(f"{maps} maps matched with {edges} edges, {verified} within verification budget, "
               f"{unsupported} unsupported")
         print(f"{controls} control plans matched with {blocks} blocks, {refused} unsupported")
+        accepted = [p.split() for p in prefixes if len(p.split()) > 3]
+        count = sum(int(p[6]) for p in accepted)
+        calls = sum(int(p[5]) for p in accepted)
+        rejected = sum(p.endswith(" Unsupported") for p in prefixes)
+        capped = sum(p.endswith(" Budget") for p in prefixes)
+        if (len(accepted), count, calls, rejected, capped) != (566, 1575, 69, 65, 2):
+            raise AssertionError("unexpected prefix coverage")
+        print(f"{len(accepted)} prefixes matched with {count} operations, {calls} containing calls, "
+              f"{rejected} unsupported and {capped} over budget")
 
 
 if __name__ == "__main__":

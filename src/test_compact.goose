@@ -9,6 +9,8 @@ import runtime.plan;
 import runtime.compact;
 import runtime.compact_map;
 import runtime.compact_control;
+import runtime.compact_calls;
+import runtime.compact_prefix;
 import runtime.exec;
 
 fn expect(e: wtype::Error) {
@@ -312,6 +314,60 @@ fn check_controls(eng: wrt::Engine&, m: wrt::ModuleHandle, c: wrt::CompactFuncti
     assert(declined == wrt::CompactStatus.Unsupported);
 }
 
+fn prefixes(eng: const wrt::Engine&, m: wrt::ModuleHandle, path: const u8[:]) {
+    var calls = wrt::CompactCallTypes {};
+    assert(wrt::prepare_compact_call_types(eng,m,calls));
+    var p = wrt::CompactPrefix {};
+    let large: i64 = 0x7fffffffffffffff;
+    let a,_ = wrt::compact_prefix_cost(large,0);
+    let b,_ = wrt::compact_prefix_cost(0,large);
+    assert(a < 0 && b < 0);
+    for body in eng.modules[m.index].bodies_len {
+        let status = wrt::prepare_compact_prefix(eng,m,body,calls,p);
+        if status != wrt::CompactStatus.Ready {
+            assert(p.engine == 0 && p.body == -1 && p.ops.len == 0);
+            if status == wrt::CompactStatus.Budget { print("prefix ",body," Budget"); }
+            else {
+                assert(status == wrt::CompactStatus.Unsupported);
+                print("prefix ",body," Unsupported");
+            }
+            continue;
+        }
+        let work = p.work;
+        let bytes = p.bytes;
+        assert(wrt::prepare_compact_prefix(eng,m,body,calls,p,work-1,bytes) == wrt::CompactStatus.Budget);
+        assert(wrt::prepare_compact_prefix(eng,m,body,calls,p,work,bytes-1) == wrt::CompactStatus.Budget);
+        assert(p.ops.len == 0 && p.source.pool == 0);
+        assert(wrt::prepare_compact_prefix(eng,m,body,calls,p,work,bytes) == wrt::CompactStatus.Ready);
+        var line: u8[>..] = [];
+        format(line,"prefix ",body," ",p.type_index," ",p.work," ",p.bytes," ",if p.has_calls { 1 } else { 0 },
+               " ",p.boundary.pc," ",p.boundary.opcode);
+        for op in p.ops { format(line," ",op.opcode,".",op.form,".",op.aux,".",op.payload); }
+        print(line);
+        if body == 0 && ends_with(path,"/integration_gc_prefix.wasm") {
+            assert(p.ops.len == 67 && p.boundary.pc == 67 && p.boundary.opcode == 0xfb00);
+            for damage in 14 {
+                if damage == 0 { p.engine ^= 1; }
+                if damage == 1 { p.source.index += 1; }
+                if damage == 2 { p.body = large; }
+                if damage == 3 { p.type_index = large; }
+                if damage == 4 { p.ops[0].aux ^= 1; }
+                if damage == 5 { p.boundary.pc -= 1; }
+                if damage == 6 { p.boundary.opcode ^= 1; }
+                if damage == 7 { p.boundary.fuel = 0; }
+                if damage == 8 { p.boundary.checkpoint = false; }
+                if damage == 9 { p.work = large; }
+                if damage == 10 { p.bytes += 1; }
+                if damage == 11 { p.has_calls = !p.has_calls; }
+                if damage == 12 { p.ops[0].form = 0xffff; }
+                if damage == 13 { p.boundary.effect.roots = !p.boundary.effect.roots; }
+                assert(!wrt::verify_compact_prefix(eng,m,calls,p));
+                assert(wrt::prepare_compact_prefix(eng,m,body,calls,p) == wrt::CompactStatus.Ready);
+            }
+        }
+    }
+}
+
 fn main() {
     wide();
     var pool = wdec::Module {};
@@ -331,6 +387,7 @@ fn main() {
         rejected(c);
         assert(wrt::prepare_function_plans(eng,m));
         assert(wrt::prepare_compact(eng,m,large,c) == wrt::CompactStatus.Plan);
+        prefixes(eng,m,argv[i]);
         let count = eng.modules[m.index].bodies_len;
         for body in count {
             let result = wrt::prepare_compact(eng,m,body,c,large,large);
