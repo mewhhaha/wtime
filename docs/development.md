@@ -96,7 +96,7 @@ python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
 
-The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 259 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
+The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 263 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup and the end of conditional blocks, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
 
 On Linux x64, the public `wtime-cli` launcher uses `wtime-cli.host.elf` and ignores SIGPIPE so a closed output pipe can be handled as successful termination. The private Linux reader checks regular file size before allocating module storage. It reads at most the selected byte limit plus one from the same descriptor, including for streams and growing files. The [CLI comparison](../scripts/check_cli.py) adds 18 Linux checks for input path errors, sparse files, standard input, closed pipes and a full output device. The direct `wtime-cli.elf` bootstrap uses whole-file reads and checks the limit after reading. The previous compiler lacks a ranged file read import.
 
@@ -150,6 +150,24 @@ The [profile harness](../src/test_profiles.goose) ports the 28 cases in Rust’s
 Run `python3 -B scripts/check_tiers.py /path/to/rust-checkout` with the bootstrap tools on PATH. The [adapter](../scripts/check_tiers.py) runs Rust's original `multi_tier_fuzz` test with all features. It then builds a temporary copy that records the generated Wasm and decoded results while retaining the register, compact and reference comparisons. The [Goose harness](../src/test_tiers.goose) invokes the same binaries through the public Store API. It compares returned values, exception payloads, and error kinds, trap codes, messages and backtrace names.
 
 Rust seed `0x0400_5eed_cafe_beef` generates 20 modules each for scalar, SIMD, multiple memories, GC descriptors, exceptions and atomics. Each runs once without fuel limits and once with the generated budget of 3 to 47 units. Against `2fe6f48` on Linux x64, Goose matched 240 of 240 outcomes (86 returns, 148 errors and six exceptions). The first run matched 214. Of the differences, 25 were trap messages. The remaining SIMD case first diverged at `f64x2.sub` when Goose discarded a NaN payload later consumed by integer instructions. These results cover one fixed sequence and Goose's default execution path.
+
+### Charged instruction snapshots
+
+Import `runtime.invoke` and `runtime.cursor`. Call `wrt::request_materialization_roundtrip(eng, store, function, pc)` with a checked function handle and a zero-based instruction index. The variant `request_materialization_roundtrip_after_visits` takes one more argument for the number of matching visits to skip, up to 100,000. A successful request clears the previous view and remains pending across invocations until it fires or another request replaces it.
+
+The [interpreter](../src/runtime/exec.goose) uses decoded instructions while a request is pending. After cancellation, fuel and operand checks, it detaches the current invocation, records a [diagnostic view](../src/runtime/cursor.goose), and restores all stacks and fuel before fetching the same instruction. The outer caller stays live during reentry. A branch that skips an empty false arm or passes over an `else` now visits its matching `end`. Both previously finished one unit of fuel early.
+
+Pass a caller-owned `wrt::DiagnosticSnapshot` to `wrt::execution_snapshot(store, view)`. It returns false until capture. Read `wrt::materialization_roundtrips(store)` for the cumulative count. The view retains at most 64 frames, operands, globals and prompt depths, and 64 locals and labels per frame. Use each frame's start indices with its counts capped at 64. Memory and table prefixes are concatenated for up to eight of each, with at most 64 bytes or elements per prefix. Reference identities are local to the view. Reading it does not root guest objects.
+
+Run `python3 -B scripts/check_cursors.py /path/to/rust-checkout` after building the tools. Use `--runner /path/to/wtime-conformance` for a separate build directory. The [comparison](../scripts/check_cursors.py) runs 59 original Rust tests in p018, p037 through p043, p045, p060 through p062, p064 and p115 with all features. Its [Goose probe](../src/test_cursors.goose) uses the default engine. Against Rust `2fe6f48` on Linux x64 it matched the following observations.
+
+- Of 701 cases, 619 captured state and 82 correctly left the request pending. The probes compare results, errors, host calls and every diagnostic field. Cases include suspended and nested calls, reference identity, repeated visits, collection, memory64, one-byte pages, truncation and cancellation. The p043 scalar and p115 prefix cases compare every byte after each tested fuel budget. The 359 dynamic visits from p060 through p062 cover branch tables, repeated loops and mixed numeric slots. Each of those visits has zero fuel left after charging the pending instruction.
+- The original p045 generator with seed 20445 supplied 1,000 modules across six families. All 9,189 fuel probes matched, including full 64 KiB images for the memory family. Each module also matched the Rust snapshot at the selected source instruction.
+- The p064 callback reads a snapshot, collects and invokes a guest child. Its write of 99 survives the return to the guest. The nested case checks the child frame, host root group and independent fuel budget.
+- The [Linux worker comparison](../scripts/check_shared_workers.py) checks that the snapshot sees all eight pages immediately after another Store grows shared memory. The original implementation reported one page until the owner synchronized its budget.
+- The [continuation comparison](#continuation-budgets-and-unwinding) checks p118 before suspension and p119 inside the resumed function. It verifies the instance, source position, charged boundary and roundtrip count.
+
+The original Rust tests also inspect optional executor counters and policy-specific fallback decisions. These internal checks run on Rust only. The Goose comparison covers the observable cases described here and does not establish parity for every assertion in those 59 tests.
 
 ### Runtime limits and exception types
 
@@ -208,7 +226,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the nine [p020 and p023 cases](#store-ownership-and-core-exceptions) and twelve [p116 through p119 cases](#continuation-budgets-and-unwinding).
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), nine [p020 and p023 cases](#store-ownership-and-core-exceptions) and twelve [p116 through p119 cases](#continuation-budgets-and-unwinding).
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |
@@ -1432,7 +1450,7 @@ Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after bui
 | p119 nested capture | 1,264 |
 | Throw into the suspended frames and catch | 280 |
 
-The original pooled estimate charged 288 bytes for the p118 capture and admitted a bind under a 564-byte limit. Goose now tracks signature, argument buffer and segment charges separately from the shared storage pools. The policy follows the default 64-bit Rust layout, including 144-byte frames. The all-feature Rust build has 184-byte frames. Cross-build byte counts, arbitrary allocation histories and the Rust compact executor's internal cursor and dispatch counters remain outside this comparison.
+The original pooled estimate charged 288 bytes for the p118 capture and admitted a bind under a 564-byte limit. Goose now tracks signature, argument buffer and segment charges separately from the shared storage pools. The policy follows the default 64-bit Rust layout, including 144-byte frames. The all-feature Rust build has 184-byte frames. Cross-build byte counts, arbitrary allocation histories and the Rust compact executor's dispatch counters remain outside this comparison.
 
 ## Failed instantiation
 

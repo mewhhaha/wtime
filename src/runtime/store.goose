@@ -10,6 +10,7 @@ import validate.subtype;
 import validate.validator;
 
 import runtime.engine;
+import runtime.diagnostics;
 import runtime.view_io;
 import runtime.canonical;
 
@@ -647,6 +648,22 @@ root struct Store {
     cont_vals: wtype::Value[>..] = [],
     cont_frames: CallFrame[>..] = [],
     cont_labels: LabelFrame[>..] = [],
+
+    cursor_request: CursorRequest = CursorRequest {},
+    snapshot: DiagnosticHeader = DiagnosticHeader {},
+    snapshot_frames: DiagnosticFrame[>..] = [],
+    snapshot_locals: DiagnosticValue[>..] = [],
+    snapshot_labels: DiagnosticLabel[>..] = [],
+    snapshot_operands: DiagnosticValue[>..] = [],
+    snapshot_prompt_depths: PromptDepth[>..] = [],
+    snapshot_memory_lengths: u64[>..] = [],
+    snapshot_memory_prefixes: u8[>..] = [],
+    snapshot_globals: DiagnosticValue[>..] = [],
+    snapshot_table_prefixes: DiagnosticValue[>..] = [],
+    snapshot_table_prefix_lengths: i64[>..] = [],
+    snapshot_ready: bool = false,
+    roundtrips: u64 = 0,
+    active_root_groups: i64 = 0,
 
     // Execution stacks
     stack: wtype::Value[>..<] = [],
@@ -1401,3 +1418,21 @@ fn remaining_labels(s: const Store&) -> i64 {
 
 fn store_cancel(s: Store&) { s.cancelled = true; }
 fn store_reset_cancellation(s: Store&) { s.cancelled = false; }
+
+fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {
+    eng.pool.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
+}
+
+fn block_param_result_counts(eng: const Engine&, mod_id: i64, ins: wdec::Instruction) -> i64, i64 {
+    if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
+        return 0, 1;
+    }
+    if ins.imm_kind == wdec::IMM_TRY_TABLE {
+        if ins.aux == 1 { return 0, 1; }
+    }
+    let bt = ins.u64_val as! i64;
+    if bt == -64 { return 0, 0; }
+    if bt < 0 { return 0, 1; }
+    let st = eng_subtype(eng, mod_id, bt as u32);
+    return st.len1, st.len2;
+}

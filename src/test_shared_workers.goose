@@ -6,6 +6,8 @@ import types.types;
 import decode.module;
 import runtime.store;
 import runtime.exec;
+import runtime.invoke;
+import runtime.cursor;
 import runtime.host;
 import runtime.memory_views;
 import runtime.view_io;
@@ -304,7 +306,14 @@ fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     for i in 4 { workers[i] = spawn(s,v,PROBE,i,a); }
     workers[4] = spawn(s,v,GROW,0,a);
     for i in 5 { check(wrt::join_memory_worker(v,workers[i]) == 0,"growth worker"); }
+    // Observe the worker's growth before synchronizing local budget charges.
+    let size,lookup = wrt::store_export_func(s,inst,"size");
+    require(lookup);
+    require(wrt::request_materialization_roundtrip(eng,s,size,0));
     check(invoke(eng,s,inst,"size",[]) == 8 && read(base) == 4000,"published size");
+    var snapshot = wrt::DiagnosticSnapshot {};
+    check(wrt::execution_snapshot(s,snapshot) && snapshot.memory_lengths[a.owner.addr] == 8*65536,
+          "snapshot after worker growth");
     check(invoke(eng,s,inst,"grow",[wtype::val_i32(1)]) == 0xffffffff,"growth limit");
     for i in 1..8 {
         var buf: u8[>..] = [];

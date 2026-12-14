@@ -135,6 +135,13 @@ def cases(oracle, tmp):
         (try_table (catch_all_ref $b) (throw $a)) unreachable)))""")
     for name in ("ex", "sus", "ref", "i31", "gc", "caught"):
         yield ["run", outcomes, name]
+    branches = tmp / "if-end.wasm"
+    encode(oracle, branches, """(module
+      (func (export "empty") i32.const 0 if nop end)
+      (func (export "skip") i32.const 1 if nop else nop end))""")
+    for name, cost in (("empty", 4), ("skip", 6)):
+        for fuel in (cost - 1, cost):
+            yield ["--fuel", str(fuel), "run", branches, name]
     start = tmp / "start.wasm"
     encode(oracle, start, '(module (func $init (nop)) (start $init) (func (export "f") (result i32) (i32.const 77)))')
     for fuel in range(1, 5):

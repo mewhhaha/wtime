@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.cursor;
 import runtime.exec;
 
 // A failed start function can leave a retained handle in application
@@ -53,4 +54,27 @@ fn invoke_handle_with_outcome<H>(eng: Engine&, s: Store&, f: FuncHandle, args: c
 fn invoke_handle(eng: Engine&, s: Store&, f: FuncHandle, args: const wtype::Value[:]) -> RunOutcome {
     if !func_handle_valid(s,f) { return host_error("foreign or stale handle"); }
     return invoke_func(eng,s,f.addr,args);
+}
+
+fn request_materialization_roundtrip_after_visits(eng: const Engine&, s: Store&, f: FuncHandle,
+        source_pc: i64, skip: i64) -> wtype::Error {
+    if eng.engine_id != s.engine_id || !func_handle_valid(s,f) {
+        return wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
+    }
+    let fun = s.funcs[f.addr];
+    if fun.is_host { return wtype::err_new(wtype::ErrorKind.Host,"host function has no guest cursor"); }
+    let body = eng.pool.bodies[eng.modules[fun.mod_id].bodies_start+fun.local_idx];
+    if source_pc < 0 || source_pc >= body.insns_len {
+        return wtype::err_new(wtype::ErrorKind.Host,"source cursor out of bounds");
+    }
+    if skip < 0 || skip > 100000 {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit,"diagnostic source visit bound exceeded");
+    }
+    reset_snapshot(s);
+    s.cursor_request = CursorRequest { true,f.addr,f.generation,source_pc,skip };
+    return wtype::err_ok();
+}
+
+fn request_materialization_roundtrip(eng: const Engine&, s: Store&, f: FuncHandle, source_pc: i64) -> wtype::Error {
+    request_materialization_roundtrip_after_visits(eng,s,f,source_pc,0)
 }

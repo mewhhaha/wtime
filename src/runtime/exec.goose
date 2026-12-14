@@ -12,6 +12,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.cursor;
 import runtime.view_io;
 import runtime.packed;
 import runtime.gc;
@@ -21,10 +22,6 @@ import runtime.fast;
 import runtime.budget;
 
 // ---- Subtype / runtime type matching helpers over Engine ----
-
-fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {
-    eng.pool.subtypes[eng.modules[mod_id].subtypes_start + (tidx as i64)]
-}
 
 fn eng_is_supertype(eng: const Engine&, m1: i64, sub: u32, m2: i64, sup: u32) -> bool {
     // Both IDs belong to this engine. Registration already checked each
@@ -259,22 +256,6 @@ fn eval_const_expr(
         return wtype::Value {}, wtype::err_new(wtype::ErrorKind.Validation, "empty constant expression");
     }
     return estack[estack.len - 1], wtype::err_ok();
-}
-
-// ---- Helper: block signature arities at runtime ----
-
-fn block_param_result_counts(eng: const Engine&, mod_id: i64, ins: wdec::Instruction) -> i64, i64 {
-    if ins.imm_kind == wdec::IMM_BLOCK_TYPE {
-        return 0, 1;
-    }
-    if ins.imm_kind == wdec::IMM_TRY_TABLE {
-        if ins.aux == 1 { return 0, 1; }
-    }
-    let bt = ins.u64_val as! i64;
-    if bt == -64 { return 0, 0; }
-    if bt < 0 { return 0, 1; }
-    let st = eng_subtype(eng, mod_id, bt as u32);
-    return st.len1, st.len2;
 }
 
 // ---- Helper: prepare & push a call frame ----
@@ -764,7 +745,9 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
     for j in base..s.stack.len {
         if s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
     }
+    s.active_root_groups += 1;
     let out = H(fi.host_kind, fi.host_id);
+    s.active_root_groups -= 1;
     s.active_roots.resize(saved, wtype::Value {});
     if out.kind == OutcomeKind.Returned && out.results_start == -1 {
         return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len));
@@ -939,8 +922,10 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         }
         // Decide once for the whole call graph before changing guest state.
         // A trap from register execution is final and must never be replayed.
-        let outcome, handled = fast_try_invoke(eng, s, fi0, args, H);
-        if handled { return outcome; }
+        if !s.cursor_request.pending {
+            let outcome, handled = fast_try_invoke(eng, s, fi0, args, H);
+            if handled { return outcome; }
+        }
     }
     for a in args { s.stack.push(a); }
 
@@ -1021,6 +1006,16 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             };
         }
 
+        if s.cursor_request.pending {
+            let err = materialization_boundary(eng,s,start_stack,start_frames,start_locals,start_labels);
+            if !wtype::err_is_ok(err) {
+                s.frames.resize(start_frames,CallFrame {});
+                s.locals.resize(start_locals,wtype::Value {});
+                s.labels.resize(start_labels,LabelFrame {});
+                s.stack.resize(start_stack,wtype::Value {});
+                return RunOutcome { kind: OutcomeKind.Error, err: err, .. };
+            }
+        }
         let fi_idx = s.frames.len - 1;
         let ip = s.frames[fi_idx].ip;
         let mod_id = s.frames[fi_idx].mod_id;
@@ -1075,7 +1070,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // Call-free inner loops can run between host calls without
             // losing the enclosing interpreter's locals or control stack.
             var lowered = false;
-            if op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
+            if !s.cursor_request.pending && op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
                 let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],ip,H);
                 lowered = handled;
                 step_err = err;
@@ -1105,30 +1100,20 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let h = s.stack.len - pn;
             let else_ip = eng.ctrl_else[ip];
             let end_ip = eng.ctrl_end[ip];
-            if cond != 0 {
-                s.labels.push(LabelFrame {
-                    opcode: 0x04,
-                    stack_height: h,
-                    arity: rn,
-                    target_ip: end_ip,
-                    open_ip: ip,
-                });
-            } else if else_ip >= 0 {
-                s.labels.push(LabelFrame {
-                    opcode: 0x04,
-                    stack_height: h,
-                    arity: rn,
-                    target_ip: end_ip,
-                    open_ip: ip,
-                });
-                s.frames[fi_idx].ip = else_ip + 1;
-            } else {
-                s.frames[fi_idx].ip = end_ip + 1;
+            s.labels.push(LabelFrame {
+                opcode: 0x04,
+                stack_height: h,
+                arity: rn,
+                target_ip: end_ip,
+                open_ip: ip,
+            });
+            // The matching end is a charged instruction even when the
+            // false arm is empty or the then arm skips an else.
+            if cond == 0 {
+                s.frames[fi_idx].ip = if else_ip >= 0 { else_ip + 1 } else { end_ip };
             }
         } else if op == 0x05 {
-            // else (reached at end of then-branch): jump to end + 1 and pop label
-            let lbl = s.labels.pop();
-            s.frames[fi_idx].ip = lbl.target_ip + 1;
+            s.frames[fi_idx].ip = s.labels[s.labels.len-1].target_ip;
         } else if op == 0x0B {
             // end
             let f = s.frames[fi_idx];

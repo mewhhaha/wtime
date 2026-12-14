@@ -7,6 +7,7 @@ import types.types;
 import decode.module;
 import runtime.store;
 import runtime.exec;
+import runtime.cursor;
 import runtime.invoke;
 import runtime.host;
 import runtime.gc;
@@ -94,6 +95,19 @@ fn configure(fuel: i64) -> wtype::Config {
     return cfg;
 }
 
+fn request(eng: const wrt::Engine&, s: wrt::Store&, inst: i64, name: const u8[:], pc: i64) {
+    let f,e = wrt::store_export_func(s,inst,name);
+    expect(e);
+    expect(wrt::request_materialization_roundtrip(eng,s,f,pc));
+}
+
+fn check_snapshot(s: const wrt::Store&, inst: i64, pc: i64) {
+    var d = wrt::DiagnosticSnapshot {};
+    assert(wrt::execution_snapshot(s,d) && wrt::materialization_roundtrips(s) == 1);
+    assert(d.cursor.instance == inst && d.cursor.source_pc == pc && d.pending_boundary_charged);
+    assert(!d.has_fuel);
+}
+
 fn cross(mode: const u8[:], fuel: i64) {
     var pool = wdec::Module {};
     var eng = wrt::Engine {pool: pool,..};
@@ -112,7 +126,10 @@ fn cross(mode: const u8[:], fuel: i64) {
     fn run(name: const u8[:], inputs: const wtype::Value[:]) -> wrt::RunOutcome {
         call(eng,s,inst,name,inputs)
     }
+    let observe = mode == "plain" && fuel < 0;
+    if observe { request(eng,s,inst,"run",4); }
     let out = run("run",EMPTY);
+    if observe { check_snapshot(s,inst,4); }
     if mode == "short" || (fuel >= 0 && fuel < 5) {
         resource(out,if mode == "short" { "continuation byte budget" } else { "fuel exhausted" });
         check_bytes(s,0);
@@ -216,7 +233,10 @@ fn throwing(mode: const u8[:], fuel: i64) {
         wrt::store_reset_cancellation(s);
     }
     let action = if mode == "plain" { "resume" } else if mode == "local" { "resume_throw_caught_here" } else { "resume_throw" };
+    let observe = mode == "plain" && fuel < 0;
+    if observe { request(eng,s,inst,"run_plain",5); }
     let res = run(action,[v,arg]);
+    if observe { check_snapshot(s,inst,5); }
     check_bytes(s,charge(if caught { 7 } else { 5 }));
     if mode == "unhandled" {
         assert(res.kind == wrt::OutcomeKind.Exception);
