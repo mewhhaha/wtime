@@ -12,6 +12,7 @@ import runtime.invoke;
 import runtime.linker;
 import runtime.inspect;
 import runtime.typed;
+import runtime.results;
 import runtime.gc;
 
 let NONE: wtype::Value[0] = [];
@@ -585,7 +586,219 @@ fn layouts() {
     }
 }
 
+// t007 checks publication of 1,000 scalar host results. Also hold an older
+// dynamic result throughout the loop to detect invalidation of borrowed slots.
+fn scalar_slots() {
+    var p = wdec::Module {};
+    var eng = wrt::Engine {pool: p,..};
+    init(eng);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let frame = load(eng,s,"frames/guest_frame");
+    let older = call(eng,s,frame,"echo_run");
+    expect(older.err);
+    let initial = s.last_results.len;
+    let host,eh = wrt::wrap_host_func<wrt::Unit,i32>(eng,s);
+    expect(eh);
+    let guest,eg = wrt::exported_typed_func<wrt::Unit,i32>(eng,s,frame,"run");
+    expect(eg);
+    var owned = wrt::OwnedOutcome {};
+    for _ in 1000 {
+        let v,ev = wrt::call_typed_host<wrt::Unit,i32>(eng,s,host,wrt::Unit {}) { arg =>
+            let _ = arg;
+            wrt::typed_ok<i32>(7)
+        };
+        expect(ev);
+        require(v == 7,"typed scalar");
+        let answer,ea = wrt::call_typed<wrt::Unit,i32>(eng,s,guest,wrt::Unit {});
+        expect(ea);
+        require(answer == 84,"typed guest");
+        let e = wrt::invoke_into_with_host(eng,s,host.fn_handle.func,NONE,owned) { k,id =>
+            let reply = wrt::reply_typed<wrt::Unit,i32>(s,host,k,id) { arg =>
+                let _ = arg;
+                wrt::typed_ok<i32>(7)
+            };
+            wrt::stack_result(reply)
+        };
+        expect(e);
+        require(owned.kind == wrt::OutcomeKind.Returned && owned.values.len == 1 && owned.values[0] == i(7),"owned scalar");
+        expect(wrt::release_outcome(s,owned));
+        require(s.published.len == 0 && s.last_results.len == initial,"retained scalar slots");
+    }
+    returned(s,older,[i(-17),wide(9223372036854775807),wtype::val_f32_bits(0x80000000),
+        wtype::val_f64_bits(0xc002000000000000),wtype::val_v128(0xffffffff,0x6300000011)]);
+}
+
+fn owned_results() {
+    var p = wdec::Module {};
+    var eng = wrt::Engine {pool: p,..};
+    init(eng);
+    var s = wrt::Store {};
+    var other = wrt::Store {};
+    wrt::store_init(s,eng);
+    wrt::store_init(other,eng);
+    let refs = load(eng,s,"frames/reference_control");
+    let create = func(s,refs,"make_s");
+    let read = func(s,refs,"identity");
+    var a = wrt::OwnedOutcome {};
+    var b = wrt::OwnedOutcome {};
+    expect(wrt::invoke_into(eng,s,create,NONE,a));
+    require(a.values.len == 1 && a.values[0].ref_val.kind == wtype::RefKind.Struct,"owned object");
+    error(wrt::invoke_into(eng,s,create,NONE,a),wtype::ErrorKind.Host);
+    error(wrt::release_outcome(other,a),wtype::ErrorKind.Host);
+    collect(s,1);
+    expect(wrt::invoke_into(eng,s,read,a.values,b));
+    require(b.values.len == 1 && b.values[0] == i(41),"owned reference argument");
+    expect(wrt::release_outcome(s,a));
+    error(wrt::release_outcome(s,a),wtype::ErrorKind.Host);
+    collect(s,0,1);
+    require(b.values[0] == i(41),"independent result lifetime");
+    expect(wrt::release_outcome(s,b));
+
+    let ex = load(eng,s,"uncaught","exceptions");
+    expect(wrt::invoke_into(eng,s,func(s,ex,"f"),NONE,a));
+    require(a.kind == wrt::OutcomeKind.Exception,"owned exception");
+    let _,ec = wrt::store_collect(s);
+    expect(ec);
+    let tag,et = wrt::store_exception_tag(s,a.exception);
+    expect(et);
+    require(tag == item(s,ex,"e"),"owned exception tag");
+    expect(wrt::release_outcome(s,a));
+    collect(s,0);
+
+    let continuation = load(eng,s,"branch/captured_try_table_one");
+    expect(wrt::invoke_into(eng,s,func(s,continuation,"run"),NONE,a));
+    require(a.kind == wrt::OutcomeKind.Suspended && a.values.len == 1 && a.values[0] == i(7),"owned suspension");
+    collect(s,1);
+    expect(wrt::invoke_into(eng,s,func(s,continuation,"resume"),[wtype::val_ref(a.continuation)],b));
+    require(b.kind == wrt::OutcomeKind.Returned && b.values.len == 1 && b.values[0] == i(29),"owned resume");
+    expect(wrt::release_outcome(s,b));
+    expect(wrt::release_outcome(s,a));
+    collect(s,0);
+    require(wrt::continuation_bytes(s) == 0 && s.last_results.len == 0 && s.published.len == 0,"released outcomes");
+}
+
+fn host_references() {
+    var p = wdec::Module {};
+    var eng = wrt::Engine {pool: p,..};
+    init(eng);
+    var a = wrt::Store {};
+    var b = wrt::Store {};
+    wrt::store_init(a,eng);
+    wrt::store_init(b,eng);
+    let first,ef = wrt::store_create_host_func(eng,a,0,0,EMPTY,EMPTY);
+    expect(ef);
+    let refs: wtype::ValType[1] = [wtype::vt_funcref()];
+    let identity,ei = wrt::store_create_host_func(eng,b,0,1,refs,refs);
+    expect(ei);
+    let foreign = wtype::val_ref(wrt::store_func_ref(a,first));
+    var result = wrt::OwnedOutcome {};
+    var entered = false;
+    let invalid = wrt::invoke_into_with_host(eng,b,wrt::func_handle(b,identity),[foreign],result) { k,id =>
+        let _ = k;
+        let _ = id;
+        entered = true;
+        wrt::stack_result(wtype::err_ok())
+    };
+    error(invalid,wtype::ErrorKind.Host);
+    require(!entered && result.owner == 0,"foreign host argument reached callback");
+
+    let m,em = wrt::engine_compile_module(eng,[0,97,115,109,1,0,0,0,1,3,1,95,0]);
+    expect(em);
+    let object,eo = wrt::gc_alloc_struct(eng,b,m.index,0,NONE,false,wtype::RefVal {});
+    expect(eo);
+    let v = wtype::val_ref(object);
+    let types: wtype::ValType[1] = [wtype::vt_ref(wtype::RefType {nullable: false,heap: wtype::heap_abstract(wtype::HeapKind.Any)})];
+    let visit,ev = wrt::store_create_host_func(eng,b,1,0,types,EMPTY);
+    expect(ev);
+    let save,es = wrt::store_create_host_func(eng,b,1,1,EMPTY,types);
+    expect(es);
+    let nested = wrt::invoke_into_with_host(eng,b,wrt::func_handle(b,visit),[v],result) { k,id =>
+        require(k == 1 && id == 0 && b.stack.pop() == v,"object argument");
+        collect(b,1);
+        expect(wrt::gc_check(b,object));
+        wrt::stack_result(wtype::err_ok())
+    };
+    expect(nested);
+    expect(wrt::release_outcome(b,result));
+    let publish = wrt::invoke_into_with_host(eng,b,wrt::func_handle(b,save),NONE,result) { k,id =>
+        require(k == 1 && id == 1,"object result");
+        b.stack.push(v);
+        wrt::stack_result(wtype::err_ok())
+    };
+    expect(publish);
+    require(result.values.len == 1 && result.values[0] == v,"published object");
+    collect(b,1);
+    expect(wrt::release_outcome(b,result));
+    collect(b,0,1);
+}
+
+fn forwarded_payload() {
+    var p = wdec::Module {};
+    var eng = wrt::Engine {pool: p,..};
+    init(eng);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let x = load(eng,s,"branch/captured_try_table_one");
+    let host,eh = wrt::store_create_host_func(eng,s,0,0,EMPTY,[wtype::vt_i32()]);
+    expect(eh);
+    var outer = wrt::OwnedOutcome {};
+    var saved = wrt::RunOutcome {};
+    let e = wrt::invoke_into_with_host(eng,s,wrt::func_handle(s,host),NONE,outer) { k,id =>
+        let _ = k;
+        let _ = id;
+        saved = call(eng,s,x,"run");
+        saved
+    };
+    expect(e);
+    require(outer.kind == wrt::OutcomeKind.Suspended && outer.continuation == saved.continuation,"forwarded suspension");
+    expect(wrt::release_outcome(s,outer));
+    collect(s,1);
+    require(saved.results_start < s.last_results.len && s.last_results[saved.results_start] == i(7),"nested borrowed payload");
+    wrt::release_published(s,[wtype::val_ref(saved.continuation)]);
+    collect(s,0);
+}
+
+// p057, p058 and p130-p132 in a default build. Preparation must give
+// the same results and memory effects through both public policies.
+fn default_calls() {
+    var q = wdec::Module {};
+    var disabled = wrt::Engine {pool: q,..};
+    error(wrt::engine_init_with_policy(disabled,wtype::config_default(),wrt::ExecutionPolicy.Register),
+        wtype::ErrorKind.DisabledFeature);
+    for mode in 3 {
+        var p = wdec::Module {};
+        var eng = wrt::Engine {pool: p,..};
+        if mode == 0 { expect(wrt::engine_init(eng,wtype::config_default())); }
+        else {
+            let policy = if mode == 1 { wrt::ExecutionPolicy.Decoded } else { wrt::ExecutionPolicy.Portable };
+            expect(wrt::engine_init_with_policy(eng,wtype::config_default(),policy));
+        }
+        require(wrt::execution_policy(eng) == wrt::ExecutionPolicy.Decoded,"default policy");
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let nums = load(eng,s,"p058/numeric_slots");
+        check(eng,s,nums,"run",[i(21),i(4)],[i(14)]);
+        let edges = load(eng,s,"p058/edge_values");
+        check(eng,s,edges,"run",NONE,[i(7),wide(9)]);
+        let direct = load(eng,s,"p064/direct_call");
+        check(eng,s,direct,"run",[i(21)],[i(66)]);
+        let memory = item(s,direct,"memory");
+        var bytes: u8[>..] = [];
+        expect(wrt::store_read_memory(s,memory,8,4,bytes));
+        require(bytes.len == 4 && bytes[0] == 21 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0,
+            "direct call memory");
+    }
+}
+
 fn main() {
+    default_calls();
+    print("p057, p058 and p130-p132 default policies, numeric slots and call effects");
+    host_references();
+    forwarded_payload();
+    scalar_slots();
+    owned_results();
+    print("owned outcomes and 1000 calls per scalar path");
     ownership();
     reused_slots();
     let depths: i64[4] = [2,32,64,128];

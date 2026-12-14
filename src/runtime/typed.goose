@@ -155,7 +155,7 @@ fn typed_live<P,R>(s: const Store&, f: TypedFunc<P,R>) -> bool {
     return func_handle_valid(s,f.func);
 }
 
-fn typed_return<R>(s: const Store&, out: RunOutcome) -> R,wtype::Error {
+fn typed_return<R>(s: Store&, out: RunOutcome) -> R,wtype::Error {
     if out.kind == OutcomeKind.Error { return default<R>(),out.err; }
     if out.kind == OutcomeKind.Exception {
         return default<R>(),wtype::err_new(wtype::ErrorKind.Host,
@@ -166,7 +166,12 @@ fn typed_return<R>(s: const Store&, out: RunOutcome) -> R,wtype::Error {
             "unhandled WebAssembly suspension; use Store::invoke to inspect RunOutcome::Suspended");
     }
     if out.kind != OutcomeKind.Returned { return default<R>(),wtype::err_new(wtype::ErrorKind.Host,"execution paused"); }
-    return typed_decode<R>(s.last_results[out.results_start..out.results_start+out.results_len]);
+    let end = out.results_start + out.results_len;
+    let result,e = typed_decode<R>(s.last_results[out.results_start..end]);
+    // The typed result owns its scalar bits. Keep earlier dynamic results
+    // valid across typed calls, including any from reentrant callbacks.
+    if end == s.last_results.len { s.last_results.resize(out.results_start,wtype::Value {}); }
+    return result,e;
 }
 
 fn call_typed_with_host<P,R,H>(eng: Engine&, s: Store&, f: TypedFunc<P,R>, params: P) -> R,wtype::Error {

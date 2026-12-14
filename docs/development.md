@@ -215,6 +215,14 @@ Run `python3 -B scripts/check_calls.py /path/to/rust-checkout` to run the 30 ori
 
 Goose checks the public outcomes on its default engine. Rust's optional reference policy repeats some of the cases. Private frame reuse, allocation counters and dispatch choices remain separate implementation checks.
 
+### Owning invocation results
+
+Import [`runtime.results`](../src/runtime/results.goose) to reuse a caller-owned `wrt::OwnedOutcome {}`. Call `wrt::invoke_into(eng,store,function,args,out)` or supply a callback to `invoke_into_with_host`. Check the returned error before reading `out.kind`. A successful call holds the returned values, the uncaught exception or the suspension tag, payload and continuation. These survive collection and later calls. Treat the fields as read-only and call `wrt::release_outcome(store,out)` on the same Store before reusing the outcome. Release removes the published roots. Retain a separate root for any object you still need.
+
+The older `invoke_handle` returns indices into the Store's result array. These slots remain allocated until Store teardown. A callback can forward a nested borrowed suspension, so the outer call preserves the inner payload slots. Typed calls now discard their own scalar slots after decoding. In the [repeated call check](../src/test_calls.goose), 1,000 scalar calls previously left 1,000 extra slots. The typed guest, typed host and caller-owned paths each leave zero extra slots while retaining a previous five-value borrowed result. This checks array length and published roots. It does not measure allocated capacity.
+
+`scripts/check_calls.py` also runs 14 default Rust library tests from t007, t040, t109 and t113. The [calls](../src/test_calls.goose), [hosts](../src/test_hosts.goose) and [GC](../src/test_gc.goose) checks exercise Store identity, reentrant collection, null reference families and result publication. Rust-specific token cloning and destructor behavior still need separate accounting.
+
 ### Typed core functions
 
 Import `runtime.typed` to check a core function's parameter and result types at lookup. For example, an export that adds two signed integers can be called as follows.
@@ -252,7 +260,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions), twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding) twenty-four [integer and memory cases](#scalar-simd-and-bulk-memory) and thirty [call and GC cases](#core-linking-and-call-frames).
+The 499 all-feature Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps these 60 Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path.
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |
@@ -264,6 +272,23 @@ The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/p
 | `proposals` | 7 | [Runtime limits](../scripts/check_runtime_limits.py) with fixtures and generated binaries |
 | `register_parity_regressions` | 4 | [Runtime limits](../scripts/check_runtime_limits.py) on the default Goose engine |
 | `typed_api` | 3 | [Typed core functions](#typed-core-functions) with the original Wasm inputs |
+
+#### Runtime cases in performance.rs
+
+From `crates/wtime-runtime` at `2fe6f48`, run `cargo test --locked --test performance -- --list` and repeat with `--all-features` before `--`. The two lists have 86 and 218 tests. The default-only case is `p036_public_default_build_does_not_expose_compact_policy`. The comparison scripts run 164 of the 219 distinct names, including all 86 default names. These counts describe the Rust controls selected by each script. They do not imply that Goose implements each optional policy or matches every Rust assertion.
+
+| Comparison | Distinct Rust names | Cases |
+| --- | ---: | --- |
+| [Typed functions](#typed-core-functions) | 6 | p016 and p036 in a default build |
+| [Core API](#store-ownership-and-core-exceptions) | 20 | p017, p020, p022 and p023 |
+| [Continuations](#continuation-budgets-and-unwinding) | 20 | p024 and p116 through p119 |
+| [Memory](#scalar-simd-and-bulk-memory) | 24 | p025 through p028 |
+| [Calls](#core-linking-and-call-frames) | 35 | p029 through p034 with all features, plus p057, p058 and p130 through p132 with default features |
+| [Snapshots](#charged-instruction-snapshots) | 59 | p018, p037 through p043, p045, p115 and five cases in p060 through p064 |
+
+The default policy checks compare numeric results, multi-value returns, and the four bytes stored at offset eight by a direct call under the default, Decoded and Portable configurations. All three select Decoded. Explicit Register selection fails with DisabledFeature.
+
+The remaining 55 names are two reference cases in p016, ten in p047 and p050, 23 in p060 through p066, nine in p120, p121 and p129, and eleven in p134, p138 and p144. The full Rust workspace run includes these cases. They still need a Goose comparison or an explanation of the implementation-specific checks.
 
 #### Runtime implementation notes
 

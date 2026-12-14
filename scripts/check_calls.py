@@ -80,6 +80,20 @@ def main():
     print(tests.stdout, end="")
     if "30 passed; 0 failed; 0 ignored;" not in tests.stdout:
         raise AssertionError("unexpected number of Rust call tests")
+    policies = subprocess.check_output(
+        ["cargo", "test", "--locked", "--test", "performance", "--",
+         "p057::", "p058::", "p130::", "p131::", "p132::"], cwd=root, text=True,
+    )
+    print(policies, end="")
+    if "5 passed; 0 failed; 0 ignored;" not in policies:
+        raise AssertionError("unexpected number of default policy tests")
+    controls = subprocess.run(
+        ["cargo", "test", "--locked", "--lib", "--", "t007_", "t040_", "t113_", "t109_host_null"],
+        cwd=root, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    print(controls.stdout, end="")
+    if "14 passed; 0 failed; 0 ignored;" not in controls.stdout:
+        raise AssertionError("unexpected number of Rust handle and publication tests")
     fixtures = root / "tests/fixtures"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
