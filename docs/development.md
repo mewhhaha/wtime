@@ -163,7 +163,15 @@ Run `python3 -B scripts/check_instructions.py /path/to/rust-checkout` for 19 Rus
 
 Against Rust `2fe6f48`, all 624 results match on Linux x64. Goose `b1dd0de` differed on 126 invalid SIMD modules. The validator now checks alignment, lane, memory index and offset in that order before checking operands. The cases include all 22 vector memory instructions and all three invalid high bits at each of the 16 shuffle positions. A separate local `wtime-cli check` comparison matched status, stdout and stderr on all 183 invalid SIMD modules.
 
-The runner checks that compilation emits no eager register bytecode and repeats short and long loops in the same Store. It compares observable results before and after repeated calls. Rust queries its private heat counters, forces lowering in part of its fused test and checks when code appears in its cache. The Goose comparison does not reproduce those internal scheduling checks.
+The runner replays all 624 cases twice, first under the original limits and then with warmed Decoded bodies. In the second pass it substitutes a full fuel allowance for unlimited execution to keep the separate register shortcut out of the replay. The short and long counting loops start cold in that pass. Both stay cold after the first call, lower during the second and reuse the same slots on the third. The load fixture also checks the remaining fuel after a trap, including the intervening nop in the unfused variant.
+
+### Decoded instruction groups
+
+Run `python3 -B scripts/check_lowered.py /path/to/rust-checkout` for six Rust library tests. The [adapter](../scripts/check_lowered.py) compiles the original Rust grouping functions and records both candidates at the first instruction and every slot after grouping. The [Goose check](../src/test_lowered.goose) compares all 16 bytes of each slot against the encoded Rust fields. All 196,210 cases matched Rust `2fe6f48` on Linux x64. These include the 194,481 sequences from the four-instruction control test, the original pair and expression examples, every numeric opcode from 0x46 to 0xc4 and offsets on both sides of the 32-bit boundary.
+
+The [Decoded interpreter](../src/runtime/lowered.goose) keeps one slot per source position. It selects groups of two to four instructions that minimize dispatches, preserving all interior positions. A conditional can only finish a group. If fuel or transient stack space runs short, the interpreter dispatches the original instructions individually. Sliced execution, worker cancellation polls, block budgets, cursor requests and diagnostic counters also use individual dispatch.
+
+Goose checks for a warm body at function and loop entries after at least 64 instructions and four times the body length. Rust updates shared heat at straight-line run boundaries. Goose counts charged instructions on the eligible Decoded path and keeps the cache in the local engine. The tests cover the two loop transitions above. They do not establish identical cache publication across host calls, traps or threads.
 
 ### Representative runtime workloads
 
@@ -331,7 +339,7 @@ Default and optional plan charges matched Rust on all 160 runtime fixtures and f
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 149 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 155 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -350,8 +358,9 @@ The following comparisons select 149 distinct library tests alongside Goose chec
 | [Canonical types and Store limits](#canonical-types-and-store-limits) | 17 |
 | [Failed instantiation](#failed-instantiation) | 10 |
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
+| [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 81 names include 79 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 75 names include 73 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

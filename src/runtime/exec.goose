@@ -20,6 +20,7 @@ import runtime.gc;
 import runtime.rollback;
 import runtime.canonical;
 import runtime.fast;
+import runtime.lowered;
 import runtime.budget;
 
 // ---- Subtype / runtime type matching helpers over Engine ----
@@ -1057,8 +1058,6 @@ fn pause_invocation(s: Store&, first: i64, caps: CaptureCaps) -> RunOutcome {
     return RunOutcome { kind: OutcomeKind.Paused, .. };
 }
 
-// Run until the invocation completes or its scheduler needs the stacks.
-// A zero quantum is the normal uninterrupted invocation path.
 // The SIMD handlers never call a host. Share one implementation across
 // all callback specializations of the interpreter.
 fn exec_simd(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
@@ -1235,6 +1234,37 @@ fn exec_simd(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
     return step_err;
 }
 
+fn enter_if(s: Store&, fi: i64, ip: i64, params: i64, results: i64, other: i64, end: i64) {
+    s.frames[fi].label_capacity = retained_capacity(s.frames[fi].label_capacity,s.labels.len-s.frames[fi].labels_base);
+    let cond = wtype::val_as_u32(s.stack.pop());
+    s.labels.push(LabelFrame {
+        opcode: 0x04,
+        stack_height: s.stack.len-params,
+        arity: results,
+        target_ip: end,
+        open_ip: ip,
+    });
+    // The matching end is charged even when the false arm is empty.
+    if cond == 0 { s.frames[fi].ip = if other >= 0 { other+1 } else { end }; }
+}
+
+fn finish_group(s: Store&, fi: i64, group: LoweredOp) {
+    let ip = s.frames[fi].ip;
+    s.frames[fi].ip += 1;
+    if s.fuel_active { s.fuel_remaining -= 1; }
+    if group.form == L_INT_IF {
+        let base = s.frames[fi].entry_ip;
+        let other = if group.b == 0xffffffff { -1 } else { base+group.b };
+        enter_if(s,fi,ip,group.c & 0xffff,group.c >> 16,other,base+group.a);
+    } else if group.form == L_INT_BR_IF {
+        if wtype::val_as_u32(s.stack.pop()) != 0 { do_branch(s,fi,group.a); }
+    } else {
+        s.locals[s.frames[fi].locals_base+group.c] = s.stack.pop();
+    }
+}
+
+// Run until the invocation completes or its scheduler needs the stacks.
+// A zero quantum is the normal uninterrupted invocation path.
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
     var event = RunOutcome {};
     var caps = CaptureCaps {};
@@ -1310,6 +1340,14 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             }
         }
         let fi_idx = s.frames.len - 1;
+        var tail = LoweredOp {};
+        if quantum == 0 && !s.budget_active && !s.cursor_request.pending && s.perf == null && s.frames[fi_idx].entry_ip >= 0 {
+            let group = warm_op(eng,s,fi_idx);
+            if group.form != 0 {
+                if begin_group(s,fi_idx,group) { tail = group; }
+                caps.operands = retained_capacity(caps.operands,s.stack.len-start_stack);
+            }
+        }
         let ip = s.frames[fi_idx].ip;
         let mod_id = s.frames[fi_idx].mod_id;
         let inst_id = s.frames[fi_idx].inst_id;
@@ -1390,27 +1428,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 });
             }
         } else if op == 0x04 {
-            // if
-            s.frames[fi_idx].label_capacity = retained_capacity(s.frames[fi_idx].label_capacity,s.labels.len-s.frames[fi_idx].labels_base);
-            let cond = wtype::val_as_u32(s.stack.pop());
-            let pn, rn = block_param_result_counts(eng, mod_id, ins);
-            let h = s.stack.len - pn;
             let bi = frame_body(eng,s,s.frames[fi_idx]);
             ensure_controls(eng,bi);
-            let else_ip = control_else(eng,bi,ip);
-            let end_ip = control_end(eng,bi,ip);
-            s.labels.push(LabelFrame {
-                opcode: 0x04,
-                stack_height: h,
-                arity: rn,
-                target_ip: end_ip,
-                open_ip: ip,
-            });
-            // The matching end is a charged instruction even when the
-            // false arm is empty or the then arm skips an else.
-            if cond == 0 {
-                s.frames[fi_idx].ip = if else_ip >= 0 { else_ip + 1 } else { end_ip };
-            }
+            let pn,rn = block_param_result_counts(eng,mod_id,ins);
+            enter_if(s,fi_idx,ip,pn,rn,control_else(eng,bi,ip),control_end(eng,bi,ip));
         } else if op == 0x05 {
             s.frames[fi_idx].ip = s.labels[s.labels.len-1].target_ip;
         } else if op == 0x0B {
@@ -2665,6 +2686,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             step_err = wtype::err_trap(wtype::TrapCode.Other, "unimplemented opcode");
         }
 
+        if tail.form != 0 && wtype::err_is_ok(step_err) { finish_group(s,fi_idx,tail); }
         if event.kind == OutcomeKind.Exception {
             if !unwind_exception(eng, s, event.exception.idx, start_frames) { return publish_exception(s, event.exception.idx); }
             event.kind = OutcomeKind.Returned;

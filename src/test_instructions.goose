@@ -11,12 +11,13 @@ import runtime.store;
 import runtime.host;
 import runtime.invoke;
 import runtime.exec;
+import runtime.lowered;
 
 fn expect(e: wtype::Error) {
     if !wtype::err_is_ok(e) { print(e.kind," ",e.msg); exit(1); }
 }
 
-fn replay(data: const u8[:], pos: i64&) {
+fn replay(data: const u8[:], pos: i64&, warmed: bool) {
     fn number() -> u64 {
         let v,ok = binary::read_u64le(data,pos);
         assert(ok);
@@ -25,7 +26,8 @@ fn replay(data: const u8[:], pos: i64&) {
     }
     var cfg = wtype::config_default();
     let fuel = number();
-    if fuel != 0xffffffffffffffff {
+    // A full allowance also keeps the register shortcut out of this replay.
+    if warmed || fuel != 0xffffffffffffffff {
         cfg.limits.has_fuel = true;
         cfg.limits.fuel = fuel;
     }
@@ -50,14 +52,19 @@ fn replay(data: const u8[:], pos: i64&) {
         print("compile ",wtype::error_kind_name(ec.kind)," ",offset," ",ec.msg);
         return;
     }
-    assert(eng.fast_code.len == 0);
+    assert(eng.fast_code.len == 0 && eng.lowered.len == 0);
+    // The short and long counting loops test adaptive lowering in the
+    // middle of the second call. Force all other bodies warm up front.
+    if warmed && calls == 1 {
+        for bi in eng.pool.bodies.len { wrt::lower_body(eng,m.index,bi); }
+    }
     var s = wrt::Store {};
     wrt::store_init(s,eng);
     let inst,ei = wrt::instantiate_module(eng,s,m);
     expect(ei);
     let f,found = wrt::store_instance_export(s,inst,name);
     assert(found);
-    for _ in calls {
+    for call in calls {
         let count = number() as i64;
         var args: wtype::Value[>..] = [];
         for _ in count {
@@ -74,6 +81,22 @@ fn replay(data: const u8[:], pos: i64&) {
             }
         }
         let out = wrt::invoke_func(eng,s,f.addr,args);
+        if warmed && calls == 3 {
+            assert(eng.fast_fns[0].heat > 0);
+            if call == 0 { assert(eng.lowered.len == 0); }
+            else { assert(eng.lowered.len == eng.pool.bodies[0].insns_len); }
+        }
+        if warmed && name == "load" {
+            let bi = s.funcs[f.addr].local_idx;
+            let group = eng.lowered[eng.fast_fns[bi].lower_start];
+            let n = eng.pool.bodies[bi].insns_len;
+            assert((n == 5 && group.form == wrt::L_LOAD_SET) || (n == 9 && group.form == 0));
+            // The bad address traps at the load, before local.set or the
+            // next separating nop can be billed.
+            let load: u64 = if n == 5 { 2 } else { 3 };
+            let charged = if out.kind == wrt::OutcomeKind.Error { load } else { n as u64 };
+            assert(s.fuel_remaining == fuel-charged);
+        }
         var line: u8[>..] = [];
         if out.kind == wrt::OutcomeKind.Error {
             format(line,wtype::error_kind_name(out.err.kind)," ",out.err.trap_code," ",out.err.msg);
@@ -104,6 +127,6 @@ fn main() {
     var data: u8[>..] = [];
     assert(read_file(args()[1],data));
     var pos: i64 = 0;
-    while pos < data.len { replay(data,pos); }
+    while pos < data.len { replay(data,pos,args().len == 3); }
     assert(pos == data.len);
 }

@@ -117,6 +117,17 @@ struct ControlEntry {
     other: u32 = 0xffffffff,
 }
 
+// One entry per source PC in warmed Decoded bodies. The three operands
+// hold indices, a split 64-bit immediate, or the end, else and arity.
+struct LoweredOp {
+    opcode: u16 = 0,
+    form: u8 = 0,
+    span: u8 = 1,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+}
+
 root struct Engine {
     // Workers can import memory under a shared engine ID, but each has
     // its own module pool. Keep its original identity for module handles.
@@ -125,6 +136,7 @@ root struct Engine {
     modules: ModuleEntry[>..] = [],
     pool: wdec::Module&,
     hint_offsets: u32[>..] = [],
+    lowered: LoweredOp[>..] = [],
     controls: ControlEntry[>..] = [],
     plans: FunctionPlans[>..] = [],
     function_plans: FunctionPlan[>..] = [],
@@ -150,6 +162,8 @@ root struct Engine {
 }
 
 struct FastFunction {
+    heat: i64 = 0,
+    lower_start: i64 = -1,
     control_start: i64 = -1,
     entry: i64 = -1, // -1 uncompiled, -2 ineligible
     nregs: i64 = 0,

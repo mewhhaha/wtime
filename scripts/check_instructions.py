@@ -265,14 +265,15 @@ def main():
         goosew = build.find_goosew(args.goosew)
         bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
         exe = build_test(tmp, "instructions", goosew, bootstrap)
-        goose = subprocess.check_output([exe, "--allow-files", tmp, "--", batch],
-                                        text=True, timeout=30).splitlines()
-        errors = [(i, r, g) for i, (r, g) in enumerate(zip(rust, goose, strict=True)) if r != g]
-        if errors:
-            for (r,g),count in Counter((r,g) for _,r,g in errors).most_common(10):
-                print(count,r,"vs",g)
-            raise AssertionError(f"{len(errors)}/{len(rust)} mismatches, first at {errors[0]}")
-        print(f"19 Rust controls passed, {len(rust)} instruction results matched")
+        for mode in [[], ["--warm"]]:
+            goose = subprocess.check_output([exe, "--allow-files", tmp, "--", batch, *mode],
+                                            text=True, timeout=30).splitlines()
+            errors = [(i, r, g) for i, (r, g) in enumerate(zip(rust, goose, strict=True)) if r != g]
+            if errors:
+                for (r,g),count in Counter((r,g) for _,r,g in errors).most_common(10):
+                    print(count,r,"vs",g)
+                raise AssertionError(f"{len(errors)}/{len(rust)} mismatches, first at {errors[0]}")
+        print(f"19 Rust controls passed, {len(rust)} instruction results matched in both normal and warmed execution")
 
 
 if __name__ == "__main__":
