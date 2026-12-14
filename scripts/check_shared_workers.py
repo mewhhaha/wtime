@@ -30,12 +30,14 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         module = tmp / "shared-workers.wasm"
+        direct = tmp / "direct_call.wasm"
+        direct.write_bytes((root / "crates/wtime-runtime/tests/fixtures/performance/p064/direct_call.wasm").read_bytes())
         fixture = ROOT / "tests/fixtures/interactions/shared-workers.wat"
         subprocess.run([root / "target/debug/wtime-conformance", "encode", fixture, "-o", module], check=True)
         exe = build_linux_test(tmp, "shared_workers", build.find_goosew(args.goosew),
                                build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
         # A stalled rendezvous must fail the test even if a worker exits early.
-        subprocess.run([exe, "--allow-files", tmp, "--", module], timeout=90, check=True)
+        subprocess.run([exe, "--allow-files", tmp, "--", module, direct], timeout=90, check=True)
 
 
 if __name__ == "__main__":

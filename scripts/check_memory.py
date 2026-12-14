@@ -18,10 +18,10 @@ def main():
     root = args.reference.resolve() / "crates/wtime-runtime"
     tests = subprocess.run(
         ["cargo", "test", "--locked", "--test", "performance", "--all-features", "--",
-         "p025::", "p026::", "p027::", "p028::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True,
+         "p025::", "p026::", "p027::", "p028::", "p063::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True,
     )
     print(tests.stdout, end="")
-    if "24 passed; 0 failed; 0 ignored;" not in tests.stdout:
+    if "29 passed; 0 failed; 0 ignored;" not in tests.stdout:
         raise AssertionError("unexpected number of Rust memory tests")
     cancel = subprocess.run(
         ["cargo", "test", "--locked", "--lib", "t046_cancel_during_bulk_after_committed_first_chunk"],

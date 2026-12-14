@@ -8,6 +8,7 @@ import types.types;
 import decode.module;
 import runtime.store;
 import runtime.invoke;
+import runtime.linker;
 import runtime.exec;
 import runtime.host;
 import runtime.memory_views;
@@ -20,13 +21,18 @@ fn expect(e: wtype::Error) {
     if !wtype::err_is_ok(e) { print(e.kind," ",e.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&, s: wrt::Store&, label: const u8[:]) -> i64 {
+fn compile(eng: wrt::Engine&, label: const u8[:]) -> wrt::ModuleHandle {
     var path: u8[>..] = [];
     format(path,args()[1],"/",label,".wasm");
     var bytes: u8[>..] = [];
     require(read_file(path,bytes),label);
     let m,ec = wrt::engine_compile_module(eng,bytes);
     expect(ec);
+    return m;
+}
+
+fn load(eng: wrt::Engine&, s: wrt::Store&, label: const u8[:]) -> i64 {
+    let m = compile(eng,label);
     let inst,ei = wrt::instantiate_module(eng,s,m);
     expect(ei);
     return inst;
@@ -398,10 +404,94 @@ fn fuel_prefix(fuel: u64) {
     page(s,mem(s,inst),prefix);
 }
 
+// p063 binds one compiled module three times and grows memory while the
+// caller is inside a host callback. Reads must use the current backing.
+fn bindings(eng: wrt::Engine&, is_shared: bool) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let ty = wtype::MemoryType {shared: is_shared,limits: wtype::Limits {1,true,2},..};
+    let left,el = wrt::store_create_memory(s,ty);
+    expect(el);
+    let right,er = wrt::store_create_memory(s,ty);
+    expect(er);
+    expect(wrt::store_write_memory(s,left,0,[11,128,1,2,3]));
+    expect(wrt::store_write_memory(s,right,0,[99,7,8,9,10]));
+    let m = compile(eng,if is_shared { "performance/p043/shared-multi-memory" }
+                        else { "performance/p063/unshared-bindings" });
+    fn pair(a: wrt::HostHandle, b: wrt::HostHandle) -> wrt::InstanceHandle {
+        var links = wrt::Linker {};
+        wrt::linker_init(links,eng);
+        expect(wrt::linker_define(links,"mem","left",a));
+        expect(wrt::linker_define(links,"mem","right",b));
+        let inst,e = wrt::linker_instantiate(links,eng,s,m);
+        expect(e);
+        return inst;
+    }
+    fn run(inst: wrt::InstanceHandle, name: const u8[:], args: const wtype::Value[:]) -> wrt::RunOutcome {
+        let f,e = wrt::store_export_func(s,inst,name);
+        expect(e);
+        return wrt::invoke_handle(eng,s,f,args);
+    }
+    let first = pair(left,right);
+    one(s,run(first,"read_left",[i(0)]),i(11));
+    owned(s,right,0,[99,7,8,9,10]);
+    if is_shared { return; }
+    let second = pair(right,left);
+    let alias = pair(left,left);
+    one(s,run(second,"read_left",[i(0)]),i(99));
+    returned(run(alias,"write_right",[i(0),i(42)]));
+    one(s,run(first,"read_left",[i(0)]),i(42));
+    one(s,run(first,"read_unaligned_left_i32",[i(1)]),i(0x03020180));
+    var before: u8[>..] = [];
+    expect(wrt::store_read_memory(s,left,0,65536,before));
+    bounds(run(first,"write_left",[i(65536),i(123)]));
+    image(s,left,before);
+
+    let empty: wtype::ValType[0] = [];
+    let host,eh = wrt::store_create_host_func(eng,s,7,8,empty,empty);
+    expect(eh);
+    var links = wrt::Linker {};
+    wrt::linker_init(links,eng);
+    expect(wrt::linker_define(links,"env","grow_and_seed",wrt::func_handle(s,host)));
+    expect(wrt::linker_define(links,"mem","left",left));
+    let caller = compile(eng,"performance/p063/growth-caller");
+    let inst,ei = wrt::linker_instantiate(links,eng,s,caller);
+    expect(ei);
+    let f,ef = wrt::store_export_func(s,inst,"read_after_host_growth");
+    expect(ef);
+    var calls: i64 = 0;
+    let result = wrt::invoke_handle_with_outcome(eng,s,f,NONE) { k,id =>
+        require(k == 7 && id == 8,"growth callback");
+        calls += 1;
+        one(s,run(first,"grow_and_seed",NONE),i(77));
+        wrt::stack_result(wtype::err_ok())
+    };
+    require(calls == 1,"growth count");
+    one(s,result,i(77));
+    one(s,run(first,"read_left",[i(65536)]),i(77));
+    owned(s,left,65536,[77]);
+    owned(s,right,0,[99,7,8,9,10]);
+}
+
+fn after_atomic(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"performance/p063/scalar-widths");
+    one(s,call(eng,s,inst,"atomic_promote",NONE),i(128));
+    let result = call(eng,s,inst,"float_raw_bits",NONE);
+    returned(result,2);
+    require(s.last_results[result.results_start] == i(0x3f800000),"f32 after atomic");
+    require(s.last_results[result.results_start+1] == wide(0x3ff0000000000000),"f64 after atomic");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine {pool: pool,..};
     expect(wrt::engine_init(eng,wtype::config_all_phase3()));
+    bindings(eng,false);
+    bindings(eng,true);
+    after_atomic(eng);
+    print("p063 shared, swapped and aliased imports, reentrant growth and reads after atomics");
     integer(eng);
     for j in 18 { fuel_prefix(j as u64); }
     print("p028 i32 and i64 results, full pages at fuel 0 through 17");

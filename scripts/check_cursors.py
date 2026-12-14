@@ -183,7 +183,8 @@ fn main() {
 
 
 def reference(root, tmp):
-    groups = ["p018", "p037", "p038", "p039", "p040", "p041", "p042", "p043", "p047", "p050", "p060", "p064", "p115", "p129"]
+    groups = ["p018", "p037", "p038", "p039", "p040", "p041", "p042", "p043", "p047", "p050", "p060", "p064",
+              "p115", "p121", "p129", "p134", "p138", "p144"]
     targets = [*(f"{group}::" for group in groups), "p061_cancel_before_entry",
                "p061_control_edges_and_repeated_visits", "p061_every_source_prefix_and_logical_limits",
                "p062_mixed_numeric_prefixes_and_vector_fallback", "p061_whole_function_fallback_and_owner_guards"]
@@ -191,7 +192,7 @@ def reference(root, tmp):
         ["cargo", "test", "--locked", "--all-features", "--test", "performance", "--", *targets],
         cwd=root, text=True)
     print(tests, end="")
-    if "75 passed; 0 failed; 0 ignored;" not in tests:
+    if "89 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError("unexpected number of Rust tests")
     return compile_probe(root, tmp, PROBE)
 
@@ -268,6 +269,16 @@ def cases(root, stress):
             yield case("p115/handoff", 6, arg, caller=name, mode="prefix", fuel=fuel)
     yield case("p115/handoff", 0, 8, caller="store_after_prefix", mode="cancel", fuel=0)
 
+    # p121, p134 and p138. Compare public outcomes, independent of
+    # the optional optimized executors' preparation and cache statistics.
+    for name in ("numeric_control", "gc_prefix", "ref_entry_control"):
+        yield case(f"bench_wasm/integration_p113/integration_{name}", 0, 32, fuel=-1)
+    yield case("compact/long_metadata", 0, fuel=-1)
+    for fuel in range(4):
+        yield case("p061/integer_ops", 0, 0, caller="i32_eqz", fuel=fuel)
+    for fuel in range(5):
+        yield case("p138/uniform66", 3, 2147483647, caller="f65", fuel=fuel)
+
     # p129 first and later visits, an unvisited sixth iteration, and
     # another instance executing the same instructions before the target.
     branch = "p047/p047_branch_loop"
@@ -322,6 +333,30 @@ def cases(root, stress):
     for name, events in (("conversion_nan", 2), ("conversion_overflow", 2), ("conversion_success", 3)):
         for fuel in range(events+2):
             yield case("p039/traps", 1, caller=name, fuel=fuel)
+
+    # p063 compare each load at its initial address, at the end of
+    # memory and across the boundary. All stores use the original bits.
+    for name, address, width in (
+        ("i32_load8_s", 0, 1), ("i32_load8_u", 0, 1), ("i32_load16_s", 1, 2),
+        ("i32_load16_u", 1, 2), ("i32_load", 3, 4), ("i64_load8_s", 7, 1),
+        ("i64_load8_u", 7, 1), ("i64_load16_s", 8, 2), ("i64_load16_u", 8, 2),
+        ("i64_load32_s", 10, 4), ("i64_load32_u", 10, 4), ("i64_load", 14, 8),
+        ("f32_load", 22, 4), ("f64_load", 26, 8),
+    ):
+        for fuel in range(5):
+            yield case("p063/scalar_loads", max(0, min(fuel, 3)-1), address,
+                       caller=name, mode="prefix", fuel=fuel)
+        for end in (65536-width, 65537-width, -1):
+            yield case("p063/scalar_loads", 1, end, caller=name, mode="prefix", fuel=-1)
+    for fuel in range(30):
+        yield case("p063/scalar_stores", max(0, min(fuel, 28)-1), caller="store_kinds",
+                   mode="prefix", fuel=fuel)
+    for fuel in range(9):
+        yield case("p063/prior-effects", max(0, min(fuel, 5)-1), mode="prefix", fuel=fuel)
+    yield case("p063/prior-effects", 0, mode="cancel", fuel=-1)
+    for kernel in ("predictable", "shuffled", "read_scan"):
+        for n in (0, 17, 1024):
+            yield case(f"p063/benchmark_{kernel}", 0, n, mode="prefix", fuel=-1)
 
     # p064 writes its argument before entering the leaf. The caller
     # resumes four charged instructions later.
@@ -464,12 +499,16 @@ def main():
             if argv[1] in ("trace", "mixed") and "fuel 0\n" not in actual:
                 raise AssertionError(f"unvisited dynamic boundary {argv}")
             captured += "snapshot " in expected
-        if (count, captured) != (1072, 953):
+        if (count, captured) != (1246, 1105):
             raise AssertionError(f"unexpected cursor coverage {count} cases, {captured} captures")
         print(f"Matched {count} cursor cases with {captured} captures and {count-captured} unvisited boundaries")
         subprocess.run([goose, "--allow-files", "/", "--", root / "tests/fixtures/performance/p064/host_call.wasm",
                         "reentry"], check=True, timeout=10)
-        print("p064 callback and reentrant guest snapshots passed")
+        fixtures = root / "tests/fixtures/performance"
+        subprocess.run([goose, "--allow-files", fixtures, "--", fixtures / "p138/uniform66.wasm",
+                        "sequence", fixtures / "p064/direct_call.wasm", fixtures / "p061/integer_ops.wasm"],
+                       check=True, timeout=15)
+        print("p064, p134, p138 and p144 call sequences, reentry and cancellation passed")
         generated(root, tmp, rust, goose)
 
 

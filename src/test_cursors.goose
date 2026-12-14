@@ -93,10 +93,10 @@ fn invalid_requests(eng: wrt::Engine&, s: wrt::Store&, f: wrt::FuncHandle) {
 
 // p064 observes the caller's charged host call from inside the callback.
 // Repeat with a request for the nested guest to check invocation isolation.
-fn reentry(nested: bool) {
+fn reentry(nested: bool, fuel: u64, cancel: bool) {
     var cfg = wtype::config_all_phase3();
     cfg.limits.has_fuel = true;
-    cfg.limits.fuel = 100;
+    cfg.limits.fuel = fuel;
     cfg.limits.max_call_depth = 10;
     var pool = wdec::Module {};
     var eng = wrt::Engine {pool: pool,..};
@@ -118,7 +118,7 @@ fn reentry(nested: bool) {
         assert(s.stack[s.stack.len-1] == wtype::val_i32(22));
         assert(wrt::mem_read_u8(s,0,8) == 21);
         if !nested {
-            assert(wrt::execution_snapshot(s,d) && d.cursor.source_pc == 7 && d.remaining_fuel == 92);
+            assert(wrt::execution_snapshot(s,d) && d.cursor.source_pc == 7 && d.remaining_fuel == fuel-8);
             assert(d.locals.len == 2 && d.locals[0].lo == 21 && d.locals[1].lo == 22);
             assert(d.operands.len == 1 && d.operands[0].lo == 22 && d.active_root_groups == 0);
         }
@@ -134,21 +134,105 @@ fn reentry(nested: bool) {
         }
         assert(d.pending_boundary_charged && d.memory_prefixes[8] == 21);
         wrt::mem_write_u8(s,0,8,99);
+        if cancel { wrt::store_cancel(s); }
         result
     };
-    expect(out.err);
-    assert(calls == 1 && wrt::materialization_roundtrips(s) == 1);
-    assert(s.last_results[out.results_start] == wtype::val_i32(66));
+    if cancel {
+        assert(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "execution cancelled");
+    } else if fuel < 11 {
+        assert(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "fuel exhausted");
+    } else {
+        expect(out.err);
+        assert(s.last_results[out.results_start] == wtype::val_i32(66));
+    }
+    assert(calls == (if fuel >= 8 { 1 } else { 0 }) && wrt::materialization_roundtrips(s) == (calls as u64));
     for i in 65536 {
-        let expected = if i == 8 { 99 } else if i > 8 && i < 12 { 0 } else { 0x5a };
+        let expected = if fuel < 3 { 0x5a } else if i == 8 { if calls == 1 { 99 } else { 21 } }
+                       else if i > 8 && i < 12 { 0 } else { 0x5a };
         assert(wrt::mem_read_u8(s,0,i as u64) == expected);
     }
 }
 
+fn check_i32(eng: wrt::Engine&, s: wrt::Store&, f: wrt::FuncHandle, x: i32, expected: i32) {
+    let out = wrt::invoke_handle(eng,s,f,[wtype::val_i32(x)]);
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Returned && out.results_len == 1);
+    assert(s.last_results[out.results_start] == wtype::val_i32(expected));
+}
+
+// p134 reuses one compiled module across two Stores. Alternate invocations
+// and check each memory again after the other Store has written its own.
+fn two_stores(eng: wrt::Engine&) {
+    var bytes: u8[>..] = [];
+    assert(read_file(args()[3],bytes));
+    let m,ec = wrt::engine_compile_module(eng,bytes);
+    expect(ec);
+    var a = wrt::Store {};
+    var b = wrt::Store {};
+    wrt::store_init(a,eng);
+    wrt::store_init(b,eng);
+    let ai,ea = wrt::instantiate_module(eng,a,m);
+    let bi,eb = wrt::instantiate_module(eng,b,m);
+    expect(ea);
+    expect(eb);
+    let fa = func(a,ai,"run");
+    let fb = func(b,bi,"run");
+    for _ in 20 {
+        check_i32(eng,a,fa,21,66);
+        check_i32(eng,b,fb,37,114);
+        for j in 4 {
+            assert(wrt::mem_read_u8(a,0,8+(j as u64)) == (if j == 0 { 21 } else { 0 }));
+            assert(wrt::mem_read_u8(b,0,8+(j as u64)) == (if j == 0 { 37 } else { 0 }));
+        }
+    }
+    var pool = wdec::Module {};
+    var foreign = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(foreign,wtype::config_default()));
+    var other = wrt::Store {};
+    wrt::store_init(other,foreign);
+    let _,bad = wrt::instantiate_module(foreign,other,m);
+    assert(!wtype::err_is_ok(bad));
+    assert(wrt::invoke_handle(foreign,other,fa,[wtype::val_i32(21)]).err.kind == wtype::ErrorKind.Host);
+}
+
+// p138 and p144 revisit the first body after calling all 66 exports.
+fn sequence() {
+    var cfg = wtype::config_all_phase3();
+    cfg.limits.has_fuel = true;
+    cfg.limits.fuel = 100;
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,cfg));
+    two_stores(eng);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let integer = load(eng,s,args()[4]);
+    let eqz = func(s,integer,"i32_eqz");
+    for _ in 4 { check_i32(eng,s,eqz,0,1); }
+    let inst = load(eng,s,args()[1]);
+    let first = func(s,inst,"f00");
+    for _ in 5 { check_i32(eng,s,first,2147483647,2147483647); }
+    for _ in 4 { check_i32(eng,s,first,7,7); }
+    for j in 66 {
+        var name: u8[>..] = [];
+        format(name,if j < 10 { "f0" } else { "f" },j);
+        check_i32(eng,s,func(s,inst,name),7,7+(j as i32));
+    }
+    check_i32(eng,s,first,7,7);
+    wrt::store_cancel(s);
+    let out = wrt::invoke_handle(eng,s,first,[wtype::val_i32(7)]);
+    assert(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "execution cancelled");
+    wrt::store_reset_cancellation(s);
+    check_i32(eng,s,first,7,7);
+}
+
 fn main() {
+    if args()[2] == "sequence" { sequence(); return; }
     if args()[2] == "reentry" {
-        reentry(false);
-        reentry(true);
+        for fuel in 12 { reentry(false,fuel as u64,false); }
+        reentry(false,100,false);
+        reentry(true,100,false);
+        reentry(false,100,true);
         return;
     }
     let budget = number(7);

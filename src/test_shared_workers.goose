@@ -20,10 +20,10 @@ fn require(err: wtype::Error) {
     if !wtype::err_is_ok(err) { print("shared memory: ",err.kind," ",err.msg); exit(1); }
 }
 
-fn load(eng: wrt::Engine&) -> wrt::ModuleHandle {
+fn load(eng: wrt::Engine&, index: i64 = 1) -> wrt::ModuleHandle {
     let argv = args();
     var bytes: u8[>..] = [];
-    check(read_file(argv[1],bytes),"read module");
+    check(read_file(argv[index],bytes),"read module");
     let id,e = wrt::engine_compile_module(eng,bytes);
     require(e);
     return id;
@@ -49,6 +49,7 @@ const LANES: i64 = 7;
 const GROW: i64 = 8;
 const PROBE: i64 = 9;
 const FOREIGN: i64 = 10;
+const DIRECT: i64 = 11;
 
 fn link(eng: wrt::Engine&, s: wrt::Store&, h: wrt::HostHandle) -> i64 {
     let m = load(eng);
@@ -97,6 +98,24 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
     let h,e = wrt::import_worker_memory(s,0);
     require(e);
     let base = s.mems[h.addr].view_base;
+    if job == DIRECT {
+        // Each native worker has a separate Engine. Only the rendezvous
+        // page is shared. The p064 guest defines its own private memory.
+        let m = load(eng,2);
+        let inst,ei = wrt::instantiate_module(eng,s,m);
+        require(ei);
+        let mem,em = wrt::store_export_handle(s,inst,"memory");
+        require(em);
+        barrier(base,2);
+        for _ in 20 {
+            let value = invoke(eng,s,inst,"run",[wtype::val_i32(lane as i32)]);
+            check(value == 3*((lane as u64)+1),"worker call");
+            var bytes: u8[>..] = [];
+            require(wrt::store_read_memory(s,mem,8,4,bytes));
+            check(bytes[0] == (lane as u8) && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0,"worker isolation");
+        }
+        return 0;
+    }
     if job == FOREIGN {
         check(wrt::view_io(18,0,0,0) == lane && wrt::view_io(15,0,0,0) != lane,"native thread in same process");
         let owner = wrt::HostHandle { wrt::view_io(17,base,1,0) as! u64,wtype::ExternalKind.Memory,wrt::view_io(17,base,4,0) as u32,1 };
@@ -197,6 +216,12 @@ fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     check(wrt::join_memory_worker(v,foreign) == 0 && wrt::mem_read_u8(s,a.owner.addr,7) == 42,"shared import");
     check(wrt::join_memory_worker(v,foreign) == -1 && !wrt::cancel_memory_worker(v,foreign),"expired worker");
     write(base,0);
+    let first = spawn(s,v,DIRECT,21,a);
+    let second = spawn(s,v,DIRECT,37,a);
+    check(wrt::join_memory_worker(v,first) == 0 && wrt::join_memory_worker(v,second) == 0,"concurrent stores");
+    check(read(base,128) == 2,"two workers entered");
+    write(base,0,128);
+    print("p134 two native workers, 40 direct calls with isolated memories");
     var workers: wrt::MemoryWorker[8] = [wrt::MemoryWorker {};8];
     for i in 4 { workers[i] = spawn(s,v,COUNT,i,a); }
     barrier(base,5);

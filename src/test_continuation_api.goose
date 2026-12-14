@@ -618,6 +618,13 @@ fn numeric_capture(exact: bool, mode: const u8[:], fuel: i64) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
     let inst,t = numeric_instance(eng,s,exact);
+    // p134 repeats the same suspension on three consecutive entries.
+    let repeats: i64 = if fuel == 100 { 3 } else { 1 };
+    for _ in repeats { numeric_round(eng,s,inst,t,index,mode,fuel,exact); }
+}
+
+fn numeric_round(eng: wrt::Engine&, s: wrt::Store&, inst: i64, t: wrt::HostHandle, index: i64,
+    mode: const u8[:], fuel: i64, exact: bool) {
     fn run(name: const u8[:], values: const wtype::Value[:]) -> wrt::RunOutcome {
         call(eng,s,inst,name,values)
     }
