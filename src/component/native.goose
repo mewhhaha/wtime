@@ -610,3 +610,19 @@ fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
     return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
         inst.fiber_handles,inst.fiber_generation,inst.fiber_bound };
 }
+
+// A host import may request a full collection while its caller is parked.
+// Use the active frame's cursor until activate_native hands it back.
+fn collect_native_caller(inst: ComponentInstance&) -> wtype::Error {
+    let index = inst.native_active;
+    if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
+        return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
+    }
+    if inst.native_heap == 0 { return wtype::err_ok(); }
+    var trace = native_trace(inst);
+    var fs = native_fibers(inst);
+    if wwasi::collect_native(trace,inst.native_frames,index*inst.native_stride,wwasi::GC_HEAP_BYTES,fs,true) != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
+    }
+    return wtype::err_ok();
+}

@@ -589,11 +589,7 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
         }
         if result == -4 {
             var fibers = GetFibers();
-            var status: u64 = 12;
-            // Suspended fibers can own roots outside the frame arena.
-            if root < 0 && fibers.handles.len == 0 {
-                status = collect_native(trace,frames[..],begin,GC_HEAP_BYTES);
-            }
+            let status = collect_native(trace,frames[..],begin,GC_HEAP_BYTES,fibers);
             put64(frames[begin..end],336,status);
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }

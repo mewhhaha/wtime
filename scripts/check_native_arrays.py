@@ -157,13 +157,20 @@ def check_collections(tmp, conf, libraries):
                          "action": {"type": "invoke", "field": field, "args": args},
                          "text": "allocation too large", "expected": expected})
 
-    for name in ("gc-roots", "gc-moving"):
+    for name in ("gc-roots", "gc-moving", "gc-continuation"):
         wasm = tmp / f"{name}.wasm"
         subprocess.run([conf, "encode", ROOT / "tests/fixtures/c-api" / f"{name}.wat", "-o", wasm], check=True)
         commands.append({"type": "module", "filename": wasm.name, "line": len(commands)+1})
         if name == "gc-roots":
             for n in (1200000, 20000):
                 invoke("run", [{"type": "i32", "value": str(n)}], [{"type": "i32", "value": str(2*n+44)}])
+        elif name == "gc-continuation":
+            for a, b in ((37, 5), (9, 123)):
+                invoke("park", [{"type": "i32", "value": str(a)}])
+                invoke("collect")
+                invoke("bind", [{"type": "i32", "value": str(b)}])
+                invoke("collect")
+                invoke("finish", expected=[{"type": "i32", "value": str(a+b)}])
         else:
             invoke("_start")
             invoke("oversized", trap=True)
@@ -178,7 +185,7 @@ def check_collections(tmp, conf, libraries):
         assert engine, message(lib, err)
         try:
             counts = replay(lib, engine, file, images, load=load)
-            assert counts["passed"] == 5 and not counts["failures"], (path, counts)
+            assert counts["passed"] == 15 and not counts["failures"], (path, counts)
         finally:
             lib.wtime_engine_delete(engine)
 
@@ -187,7 +194,7 @@ def check_collections(tmp, conf, libraries):
         exercise(compiler, images, False)
         for host in libraries:
             exercise(host, images, True)
-    print("Moving GC passed for nested roots, saved exception payloads and reuse after allocation failure")
+    print("Moving GC passed for nested roots, exceptions, suspended stacks, bound arguments and allocation recovery")
 
 
 def main():

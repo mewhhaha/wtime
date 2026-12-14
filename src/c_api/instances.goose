@@ -180,8 +180,7 @@ fn grow(frame: u64, slot: u64) -> u64 {
 // A C instance owns its frame outside Goose memory. Recreate the tracing
 // directory only on a slow allocation, and mirror the context and stack.
 // The heap itself stays in the external frame and is compacted in place.
-fn collect_guest(slot: u64, f: u64) -> u64 {
-    if load(slot+FIBERS) != 0 { return 12; }
+fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     let mod = load(slot+MODULE);
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
@@ -204,7 +203,7 @@ fn collect_guest(slot: u64, f: u64) -> u64 {
     mirror.resize(bounds.size,0);
     copy_in(f,mirror[..prefix]);
     copy_in(f+(bounds.tail as u64),mirror[bounds.tail..]);
-    let status = wwasi::collect_native(trace,mirror,0,wwasi::GC_HEAP_BYTES);
+    let status = wwasi::collect_native(trace,mirror,0,wwasi::GC_HEAP_BYTES,fs);
     if status == 0 {
         copy_out(f,mirror[..prefix]);
         copy_out(f+(bounds.tail as u64),mirror[bounds.tail..]);
@@ -214,9 +213,8 @@ fn collect_guest(slot: u64, f: u64) -> u64 {
 
 fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
     var status = enter(f,resume);
-    while status == -4 || status == -2 || status == -1 {
-        if status == -4 { save(f+336,collect_guest(slot,f)); }
-        else if status == -2 { save(f+336,grow(f,slot)); }
+    while status == -2 || status == -1 {
+        if status == -2 { save(f+336,grow(f,slot)); }
         else {
             host_error = call_host(f,load(slot+BINDINGS));
             save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
@@ -226,22 +224,28 @@ fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
     return status;
 }
 
-// Only enter the scheduler when the image actually requests a
-// continuation. Host calls and memory growth may occur on a child stack.
-fn resume_fibers(slot: u64, f: u64, host_error: u64&) -> i64 {
+// Load the persisted scheduler once, on the first suspension or GC.
+// Subsequent collections must see the live stacks and bindings.
+fn resume_fibers(slot: u64, f: u64, host_error: u64&, initial: i64) -> i64 {
     fn drive(fs: wwasi::FiberStore&) -> i64 {
         var root: i64 = -1;
         var current: i64 = -1;
         var header: u8[>..] = [];
         header.resize(wwasi::CTX+152,0);
-        var status: i64 = -3;
-        while status == -3 || current != root {
-            copy_in(f,header);
-            let resume = wwasi::fiber_transition(fs,header,0,header.len,root,current,status);
-            copy_out(f,header);
+        var status = initial;
+        while status == -3 || status == -4 || current != root {
+            var resume: i64 = 1;
+            if status == -4 {
+                save(f+336,collect_guest(slot,f,fs));
+            } else {
+                if load(slot+FIBERS) == 0 { return 1; }
+                copy_in(f,header);
+                resume = wwasi::fiber_transition(fs,header,0,header.len,root,current,status);
+                copy_out(f,header);
+            }
             status = enter_guest(slot,f,resume as u64,host_error);
         }
-        fs.stacks[root] = wwasi::Fiber {};
+        if root >= 0 { fs.stacks[root] = wwasi::Fiber {}; }
         return status;
     }
     return with_fibers(slot+FIBERS,drive);
@@ -272,7 +276,7 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     }
     var host_error: u64 = 0;
     var status = enter_guest(slot,f,0,host_error);
-    if status == -3 { status = resume_fibers(slot,f,host_error); }
+    if status == -3 || status == -4 { status = resume_fibers(slot,f,host_error,status); }
     if fuel {
         let left = load(f+232);
         save(s+BALANCE,if status == 0x7fff0004 || left > 0x7fffffffffffffff { 0 } else { excess+left });

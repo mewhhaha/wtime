@@ -35,7 +35,7 @@ fn fiber_image(ptr: u64, fs: const wwasi::FiberStore&) -> bool {
     return true;
 }
 
-fn init_fibers(ptr: u64, m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&, ctx: u64) -> bool {
+fn empty_fibers<Drive>() -> i64 {
     var types: wwasi::FiberType[>..] = [];
     var tags: wwasi::FiberTag[>..] = [];
     var offsets: i32[>..] = [];
@@ -44,7 +44,14 @@ fn init_fibers(ptr: u64, m: const wdec::Module&, meta: const waot::StoreMeta&, c
     var generation: u64 = 0;
     var bound: u8[>..] = [];
     var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound };
-    return wwasi::fiber_link(fs,m,meta,code,ctx) && fiber_image(ptr,fs);
+    return Drive(fs);
+}
+
+fn init_fibers(ptr: u64, m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&, ctx: u64) -> bool {
+    fn init(fs: wwasi::FiberStore&) -> i64 {
+        return if wwasi::fiber_link(fs,m,meta,code,ctx) && fiber_image(ptr,fs) { 0 } else { 1 };
+    }
+    return empty_fibers(init) == 0;
 }
 
 fn drop_fibers(image: u64) {
@@ -63,7 +70,7 @@ fn drop_fibers(image: u64) {
 
 fn with_fibers<Drive>(ptr: u64) -> i64 {
     let image = load(ptr);
-    if image == 0 { return 1; }
+    if image == 0 { return empty_fibers(Drive); }
     var data: u8[>..] = [];
     data.resize(load(image) as i64,0);
     copy_in(image,data);

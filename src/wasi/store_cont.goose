@@ -24,6 +24,7 @@ struct FiberType {
     entry: u64,
     args: i64,
     results: i64,
+    refs: wtype::Span,
 }
 
 struct FiberTag {
@@ -105,7 +106,15 @@ fn fiber_link(fs: FiberStore&, m: const wdec::Module&, meta: const waot::StoreMe
                 break;
             }
         }
-        fs.types.push(FiberType { ctx,i as u32,entry,fiber_words(m,ft.start1,ft.len1),fiber_words(m,ft.start2,ft.len2) });
+        // Bound prefixes use the packed register layout, unlike tags.
+        let first = fs.offsets.len;
+        var words: i64 = 0;
+        for j in ft.start1..ft.start1+ft.len1 {
+            let kind = m.val_types[j].kind;
+            if kind == wtype::ValKind.Ref { fs.offsets.push((8*words) as i32); }
+            words += if kind == wtype::ValKind.V128 { 2 } else { 1 };
+        }
+        fs.types.push(FiberType { ctx,i as u32,entry,words,fiber_words(m,ft.start2,ft.len2),wtype::Span { first,fs.offsets.len } });
     }
     return true;
 }
@@ -355,6 +364,9 @@ fn fiber_request(fs: FiberStore&, f: u8[:], current: i64&) -> u64 {
         if dest < 0 { return 1; }
         let bytes = 8*(count-fs.types[dest].args);
         if bytes < 0 || payload.len < 16+bytes { return 1; }
+        // A detached suspension acquires its signature on first bind.
+        // Later binds extend that same prefix, keeping its original layout.
+        if h.sig < 0 { h.sig = sig; }
         var prefix: u8[>..] = [];
         prefix.append(fs.bound[h.bound.start..h.bound.end]);
         fiber_consume(fs,slot);

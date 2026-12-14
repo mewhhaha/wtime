@@ -143,10 +143,30 @@ fn main() {
     if mapped.kind != wcomp::ComponentErrorKind.None { write_stderr(mapped.message); exit(6); }
     var groups: i64[>..] = [];
     var group: i64 = -1;
+    fn callback(kind: u32, addr: u32) -> wtype::Error {
+        if kind != wrt::HOST_COMPONENT { return reject(kind,addr); }
+        if addr == 0 { return wcomp::collect_native_caller(inst); }
+        if addr != 1 || s.stack.len != 2 { return reject(kind,addr); }
+        let result = wtype::val_as_i32(s.stack[0])*10+wtype::val_as_i32(s.stack[1]);
+        s.stack.clear();
+        s.stack.push(wtype::val_i32(result));
+        return wtype::err_ok();
+    }
     for line in argv[2..] {
         var at: i64 = 0;
         let op = word(line,at);
-        if op == "memory-budget" {
+        if op == "gc-import" {
+            let err = wrt::store_add_host_func(eng,s,"env",word(line,at),wrt::HOST_COMPONENT,0,[],[]);
+            if !wtype::err_is_ok(err) { exit(21); }
+        } else if op == "add-import" {
+            let types: wtype::ValType[2] = [wtype::vt_i32();2];
+            let err = wrt::store_add_host_func(eng,s,"env","host_add",wrt::HOST_COMPONENT,1,types,types[..1]);
+            if !wtype::err_is_ok(err) { exit(22); }
+        } else if op == "gc-count" {
+            var count: u64 = 0;
+            for i in inst.native_layouts.len { count += binary::u64le(inst.native_frames,i*inst.native_stride+56); }
+            print("collections ",count);
+        } else if op == "memory-budget" {
             s.limits.max_store_memory_bytes = number(word(line,at));
         } else if op == "instantiate" {
             group = wcomp::new_bag(inst.bindings);
@@ -191,7 +211,7 @@ fn main() {
                 else { exit(9); }
             }
             if s.stack.len != func.host_params_len { exit(10); }
-            let err = wcomp::native_export(s,inst,func.host_id,reject);
+            let err = wcomp::native_export(s,inst,func.host_id,callback);
             if !wtype::err_is_ok(err) { print("trap ",first_line(err.msg)); continue; }
             var result: u8[>..] = [];
             result.append("ok");

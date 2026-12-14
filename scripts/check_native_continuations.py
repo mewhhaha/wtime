@@ -133,8 +133,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=62, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 12 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=65, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 15 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -271,12 +271,16 @@ def c_calls(library, cases):
 def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
     fixtures = {"lifetime": ROOT / "tests/fixtures/c-api/continuation-lifetime.wat"}
-    for key, name in (("chained", "cont_bind_chained_with_gc_structs_and_v128"),
-                      ("callback", "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw")):
+    for keys, name in (
+        (("chained",), "cont_bind_chained_with_gc_structs_and_v128"),
+        (("callback",), "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw"),
+        (("relocation",), "gc_relocation_across_suspended_continuation_and_bound_args"),
+        (("callee", "caller"), "cross_module_gc_caller_into_cont_only_module_preserves_gc_roots_and_externref"),
+    ):
         test = source.split(f"fn {name}() {{", 1)[1].split("#[test]", 1)[0]
-        wat, = re.findall(r'r#"(.*?)"#', test, re.S)
-        fixtures[key] = tmp / f"{key}.wat"
-        fixtures[key].write_text(wat)
+        for key, wat in zip(keys, re.findall(r'r#"(.*?)"#', test, re.S), strict=True):
+            fixtures[key] = tmp / f"{key}.wat"
+            fixtures[key].write_text(wat)
     binaries = {}
     for key, source in fixtures.items():
         binaries[key] = tmp / f"{key}.wasm"
@@ -284,8 +288,39 @@ def callback_fixtures(root, tmp, conf):
     return binaries
 
 
+def forced_collections(client, fixtures, other=None):
+    """Run the original guests with full collection from a parked host callback."""
+    def instantiate(name):
+        return f"instantiate\t{fixtures[name].with_suffix('.cwasm')}"
+
+    def check(commands, expected):
+        p = subprocess.run([client, "--allow-files", client.parent, "--", "--allow-precompiled",
+                            *commands, "gc-count"], timeout=30, capture_output=True, text=True)
+        assert p.returncode == 0 and p.stdout.splitlines() == expected, (commands, p.returncode, p.stdout, p.stderr)
+
+    check(["gc-import\tgc_and_churn", instantiate("relocation"), "invoke\trun\t1\ti32:5"],
+          ["ok", "ok i32:860", "collections 4"])
+    check(["gc-import\tgc", instantiate("chained"), "invoke\trun\t1\ti32:11\ti32:22\ti32:33\ti32:44"],
+          ["ok", "ok i32:110", "collections 2"])
+    check(["gc-import\tgc", "add-import", instantiate("callback"),
+           "invoke\tbind_suspended\t1\ti32:123\ti32:45", "invoke\thost_cont\t1\ti32:7\ti32:8",
+           "invoke\tthrow_gc_box\t1\ti32:999"],
+          ["ok", "ok i32:168", "ok i32:78", "ok i32:999", "collections 2"])
+    def cross_module(callee, caller):
+        check(["gc-import\ttrigger_gc", callee, "register\tb", caller,
+               *(f"invoke\tentry\t1\ti32:{42+i}\ti32:{99+i}" for i in range(16))],
+              ["ok", "ok", *(f"ok i32:{141+2*i}" for i in range(16)), "collections 16"])
+
+    cross_module(instantiate("callee"), instantiate("caller"))
+    print(f"{client}: 21 calls and 24 forced collections across four original continuation tests")
+    if other:
+        cross_module(other["callee"], instantiate("caller"))
+        cross_module(instantiate("callee"), other["caller"])
+        print(f"{client}: 32 calls and 32 forced collections across mixed compiler images")
+
+
 def c_callbacks(library, fixtures):
-    """Check the scalar C callbacks. Only the original Rust Store test forces GC."""
+    """Check the scalar C callbacks. The C API has no explicit collection hook."""
     lib = bindings(library)
     callback = c.CFUNCTYPE(c.c_void_p, c.c_void_p, c.POINTER(Val), c.c_size_t, c.POINTER(Val), c.c_size_t)
     events = []
@@ -406,10 +441,18 @@ if __name__ == "__main__":
         cases.update(original_examples(args.rust_store, tmp, args.conformance))
         fixtures = callback_fixtures(args.rust_store, tmp, args.conformance)
         libraries = (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so", args.library)
+        other = {}
         for lib in libraries:
             compile_images(lib, cases, fixtures)
             replay(rust, cases)
             replay(goose, cases)
+            forced_collections(goose, fixtures, other)
+            if not other:
+                for key in ("callee", "caller"):
+                    image = fixtures[key].with_suffix(".cwasm")
+                    saved = image.with_suffix(".rust.cwasm")
+                    image.rename(saved)
+                    other[key] = f"instantiate\t{saved}"
             for library in libraries:
                 c_calls(library, cases)
                 c_lifetime(library, fixtures["lifetime"].with_suffix(".cwasm").read_bytes())
