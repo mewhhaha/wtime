@@ -13,6 +13,8 @@ import aot.store_metadata;
 import aot.store_elf;
 import wasi.store_machine;
 import c_api.native;
+import c_api.fibers;
+import wasi.store_cont;
 import c_api.errors;
 import c_api.handles;
 import c_api.layout;
@@ -29,7 +31,8 @@ let CANON_COUNT: u64 = 32;
 let BINDINGS: u64 = 40;
 let EXTRA_MEMORIES: u64 = 48;
 let MEM_SHIFT: u64 = 56;
-let SLOT_SIZE: u64 = 64;
+let FIBERS: u64 = 64;
+let SLOT_SIZE: u64 = 72;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
@@ -85,6 +88,7 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
 }
 
 fn drop_slot(slot: u64) {
+    drop_fibers(load(slot+FIBERS));
     let extra = load(slot+EXTRA_MEMORIES);
     if extra != 0 {
         for i in 1..load(extra) {
@@ -172,6 +176,40 @@ fn grow(frame: u64, slot: u64) -> u64 {
     return pages;
 }
 
+fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
+    var status = enter(f,resume);
+    while status == -2 || status == -1 {
+        if status == -2 { save(f+336,grow(f,slot)); }
+        else {
+            host_error = call_host(f,load(slot+BINDINGS));
+            save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
+        }
+        status = enter(f,1);
+    }
+    return status;
+}
+
+// Only enter the scheduler when the image actually requests a
+// continuation. Host calls and memory growth may occur on a child stack.
+fn resume_fibers(slot: u64, f: u64, host_error: u64&) -> i64 {
+    fn drive(fs: wwasi::FiberStore&) -> i64 {
+        var root: i64 = -1;
+        var current: i64 = -1;
+        var header: u8[>..] = [];
+        header.resize(wwasi::CTX+152,0);
+        var status: i64 = -3;
+        while status == -3 || current != root {
+            copy_in(f,header);
+            let resume = wwasi::fiber_transition(fs,header,0,header.len,root,current,status);
+            copy_out(f,header);
+            status = enter_guest(slot,f,resume as u64,host_error);
+        }
+        fs.stacks[root] = wwasi::Fiber {};
+        return status;
+    }
+    return with_fibers(slot+FIBERS,drive);
+}
+
 fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, debit: bool) -> u64 {
     let eng = load(s+STORE_ENGINE);
     let f = load(slot+FRAME);
@@ -196,15 +234,8 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
         return call_binding(load(slot+BINDINGS),func&0x7fffffffffffffff,args,results);
     }
     var host_error: u64 = 0;
-    var status = enter(f,0);
-    while status == -2 || status == -1 {
-        if status == -2 { save(f+336,grow(f,slot)); }
-        else {
-            host_error = call_host(f,load(slot+BINDINGS));
-            save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
-        }
-        status = enter(f,1);
-    }
+    var status = enter_guest(slot,f,0,host_error);
+    if status == -3 { status = resume_fibers(slot,f,host_error); }
     if fuel {
         let left = load(f+232);
         save(s+BALANCE,if status == 0x7fff0004 || left > 0x7fffffffffffffff { 0 } else { excess+left });
@@ -315,8 +346,8 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
-    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
-        meta.continuations {
+    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0,false,linker != 0) || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
+        (meta.continuations && provider != 0) {
         return error("unsupported native Store features");
     }
     save(slot+CANON_COUNT,meta.canon_count);
@@ -356,6 +387,9 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     var msg: u8[>..] = [];
     if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs) { return error(msg); }
     copy_out(frame,layout[..bounds.floor]);
+    if meta.continuations && !init_fibers(slot+FIBERS,m,meta,code,frame+(wwasi::CTX as u64)) {
+        return error("failed to initialize continuation storage");
+    }
     if m.memories.len > 1 {
         let failed = extra_memories(slot,frame,m,meta);
         if failed != 0 { return failed; }

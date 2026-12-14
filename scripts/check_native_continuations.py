@@ -12,7 +12,7 @@ import tempfile
 
 from test import build_linux_test
 from check_native_descriptors import encode_script
-from check_native_scalars import ROOT, bindings, build_store_client, message, serialize
+from check_native_scalars import KINDS, ROOT, Val, bindings, build_store_client, message, serialize
 
 
 def encode(cache, tmp, conf):
@@ -108,14 +108,15 @@ def original_examples(root, tmp, conf):
     return cases
 
 
-def compile_images(libpath, scripts):
+def compile_images(libpath, scripts, fixtures):
     lib = bindings(libpath)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
     assert engine, message(lib, err)
     counts = Counter()
     try:
-        for script in scripts.values():
+        extra = [(0, "module", "", file) for file in fixtures.values()]
+        for script in [*scripts.values(), extra]:
             for line, op, form, file in script:
                 if not file:
                     continue
@@ -132,8 +133,8 @@ def compile_images(libpath, scripts):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=59, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and nine original examples compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=62, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 12 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -217,6 +218,177 @@ def replay(client, cases):
     print(f"{'Goose' if goose else 'Rust'} Store passed {dict(counts)}")
 
 
+def c_calls(library, cases):
+    """The nine scalar-exporting Rust examples use no imported state."""
+    lib = bindings(library)
+    err = c.c_void_p()
+    engine = lib.wtime_engine_new(None, c.byref(err))
+    assert engine, message(lib, err)
+    passed = 0
+    failures = []
+    try:
+        for name, script in cases.items():
+            if not name.startswith("original-"):
+                continue
+            commands, expected = plan(script, True)
+            store = lib.wtime_store_new(engine, c.byref(err))
+            assert store, message(lib, err)
+            mod = instance = None
+            try:
+                raw = Path(commands[0].split("\t")[1]).read_bytes()
+                mod = lib.wtime_module_deserialize(engine, raw, len(raw), c.byref(err))
+                assert mod, message(lib, err)
+                instance = lib.wtime_instance_new(store, mod, c.byref(err))
+                if not instance:
+                    failures.append((name, message(lib, err)))
+                    continue
+                for command, (_, op, want) in zip(commands[1:], expected[1:], strict=True):
+                    _, export, arity, *inputs = command.split("\t")
+                    values = [Val(KINDS.index(k), int(v)) for k, v in (arg.split(":") for arg in inputs)]
+                    args = (Val * len(values))(*values)
+                    results = (Val * int(arity))()
+                    status = lib.wtime_instance_call(store, instance, export.encode(), args, len(args), results, len(results))
+                    if status:
+                        actual = "trap " + message(lib, status)
+                        if op == "assert_exception" and re.fullmatch(r"trap uncaught wasm exception \(0x[1-9a-f][0-9a-f]*\)", actual):
+                            actual = "trap uncaught wasm exception"
+                    else:
+                        actual = " ".join(["ok", *(f"{KINDS[v.kind]}:{v.bits}" for v in results)])
+                    if actual != want:
+                        failures.append((export, want, actual))
+                    else:
+                        passed += 1
+            finally:
+                lib.wtime_instance_delete(instance)
+                lib.wtime_module_delete(mod)
+                lib.wtime_store_delete(store)
+    finally:
+        lib.wtime_engine_delete(engine)
+    assert passed == 28 and not failures, (library, passed, failures)
+    print(f"{library}: {passed}/28 calls from nine original fixtures")
+
+
+def callback_fixtures(root, tmp, conf):
+    source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
+    fixtures = {"lifetime": ROOT / "tests/fixtures/c-api/continuation-lifetime.wat"}
+    for key, name in (("chained", "cont_bind_chained_with_gc_structs_and_v128"),
+                      ("callback", "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw")):
+        test = source.split(f"fn {name}() {{", 1)[1].split("#[test]", 1)[0]
+        wat, = re.findall(r'r#"(.*?)"#', test, re.S)
+        fixtures[key] = tmp / f"{key}.wat"
+        fixtures[key].write_text(wat)
+    binaries = {}
+    for key, source in fixtures.items():
+        binaries[key] = tmp / f"{key}.wasm"
+        subprocess.run([conf, "encode", source, "-o", binaries[key]], check=True)
+    return binaries
+
+
+def c_callbacks(library, fixtures):
+    """Check the scalar C callbacks. Only the original Rust Store test forces GC."""
+    lib = bindings(library)
+    callback = c.CFUNCTYPE(c.c_void_p, c.c_void_p, c.POINTER(Val), c.c_size_t, c.POINTER(Val), c.c_size_t)
+    events = []
+
+    @callback
+    def host_add(user, args, np, results, nr):
+        events.append(("host_add", np, nr))
+        if (np, nr) == (2, 1):
+            results[0] = Val(0, args[0].bits * 10 + args[1].bits)
+
+    @callback
+    def observe(user, args, np, results, nr):
+        events.append(("gc", np, nr))
+
+    err = c.c_void_p()
+    engine = lib.wtime_engine_new(None, c.byref(err))
+    assert engine, message(lib, err)
+    linker = lib.wtime_linker_new(engine, c.byref(err))
+    assert linker, message(lib, err)
+    try:
+        for name, np, nr, func in ((b"host_add", 2, 1, host_add), (b"gc", 0, 0, observe)):
+            params, results = (c.c_uint8 * np)(), (c.c_uint8 * nr)()
+            status = lib.wtime_linker_define_func(linker, b"env", name, params, np, results, nr, func, None, None)
+            assert not status, message(lib, status)
+        for key, calls in (("chained", [(b"run", (11, 22, 33, 44), 110)]),
+                           ("callback", [(b"bind_suspended", (123, 45), 168),
+                                         (b"host_cont", (7, 8), 78), (b"throw_gc_box", (999,), 999)])):
+            image = fixtures[key].with_suffix(".cwasm").read_bytes()
+            mod = lib.wtime_module_deserialize(engine, image, len(image), c.byref(err))
+            assert mod, message(lib, err)
+            store = lib.wtime_store_new(engine, c.byref(err))
+            assert store, message(lib, err)
+            inst = lib.wtime_linker_instantiate(linker, store, mod, c.byref(err))
+            try:
+                assert inst, (key, message(lib, err))
+                for export, inputs, want in calls:
+                    args = (Val * len(inputs))(*(Val(0, i) for i in inputs))
+                    out = Val()
+                    status = lib.wtime_instance_call(store, inst, export, args, len(args), c.byref(out), 1)
+                    assert not status, (key, export, message(lib, status))
+                    assert (out.kind, out.bits) == (0, want), (export, out.kind, out.bits, want)
+            finally:
+                lib.wtime_instance_delete(inst)
+                lib.wtime_store_delete(store)
+                lib.wtime_module_delete(mod)
+    finally:
+        lib.wtime_linker_delete(linker)
+        lib.wtime_engine_delete(engine)
+    assert events == [("gc", 0, 0)] * 3 + [("host_add", 2, 1), ("gc", 0, 0)], events
+    print(f"{library}: 4 calls and 5 callback events matched, no forced collection")
+
+
+def c_lifetime(library, image):
+    """Interleave two Stores, rebind a suspended handle and abandon a live stack."""
+    lib = bindings(library)
+    err = c.c_void_p()
+    engine = lib.wtime_engine_new(None, c.byref(err))
+    assert engine, message(lib, err)
+    mod = None
+    stores = []
+    instances = []
+
+    def call(i, name, arg=None, result=None, trap=None):
+        value = Val(0, arg or 0)
+        out = Val()
+        status = lib.wtime_instance_call(stores[i], instances[i], name.encode(),
+                                         c.byref(value), int(arg is not None), c.byref(out), int(name == "finish"))
+        text = message(lib, status)
+        assert text == trap, (library, i, name, text, trap)
+        if result is not None:
+            assert (out.kind, out.bits) == (0, result), (library, i, name, out.kind, out.bits, result)
+
+    try:
+        mod = lib.wtime_module_deserialize(engine, image, len(image), c.byref(err))
+        assert mod, message(lib, err)
+        for _ in range(2):
+            stores.append(lib.wtime_store_new(engine, c.byref(err)))
+            assert stores[-1], message(lib, err)
+            instances.append(lib.wtime_instance_new(stores[-1], mod, c.byref(err)))
+            assert instances[-1], message(lib, err)
+        call(0, "park", 37)
+        call(1, "park", 9)
+        call(1, "bind", 123)
+        call(0, "bind", 5)
+        call(0, "finish", result=42)
+        call(0, "finish", trap="continuation already consumed")
+        call(0, "park", 99)
+        call(0, "bind", 8)
+        lib.wtime_instance_delete(instances[0])
+        instances[0] = None
+        lib.wtime_store_delete(stores[0])
+        stores[0] = None
+        call(1, "finish", result=132)
+    finally:
+        for instance in instances:
+            lib.wtime_instance_delete(instance)
+        for store in stores:
+            lib.wtime_store_delete(store)
+        lib.wtime_module_delete(mod)
+        lib.wtime_engine_delete(engine)
+    print(f"{library}: suspended and bound continuations survived interleaved calls and Store teardown")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-store", type=Path, required=True)
@@ -232,7 +404,13 @@ if __name__ == "__main__":
         goose = build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot)
         cases = encode(args.cache, tmp, args.conformance)
         cases.update(original_examples(args.rust_store, tmp, args.conformance))
-        for lib in (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so", args.library):
-            compile_images(lib, cases)
+        fixtures = callback_fixtures(args.rust_store, tmp, args.conformance)
+        libraries = (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so", args.library)
+        for lib in libraries:
+            compile_images(lib, cases, fixtures)
             replay(rust, cases)
             replay(goose, cases)
+            for library in libraries:
+                c_calls(library, cases)
+                c_lifetime(library, fixtures["lifetime"].with_suffix(".cwasm").read_bytes())
+                c_callbacks(library, fixtures)

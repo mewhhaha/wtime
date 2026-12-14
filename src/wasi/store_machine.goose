@@ -104,14 +104,14 @@ struct FrameBounds {
 
 // Keep each descriptor and its reserved slots at a stable address for
 // the lifetime of the Store, including when another module imports it.
-fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false, shared: bool = false, wasi: bool = false) -> bool {
+fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false, shared: bool = false, scalar_callbacks: bool = false) -> bool {
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
     if !shared && m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
     if meta.gc {
-        // WASI callbacks only take scalars. Native component peers share
+        // WASI and C callbacks take scalars. Native component peers share
         // their heap, while separate C API instances do not.
-        if !shared && !wasi && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
+        if !shared && !scalar_callbacks && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.comp_kind != wtype::CompositeKind.Func && ty.comp_kind != wtype::CompositeKind.Cont && !waot::store_object_type(ty.comp_kind) { return false; }
@@ -582,24 +582,8 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
             // Re-entry can grow the instance's arenas. Borrow only for
             // this transition, never across a host callback.
             var fibers = GetFibers();
-            var response: u64 = 0;
-            if result == -3 {
-                var parked = fiber_park(frames[begin..end]);
-                if current < 0 {
-                    root = fiber_slot(fibers,parked);
-                    current = root;
-                } else {
-                    parked.parent = fibers.stacks[current].parent;
-                    parked.results = fibers.stacks[current].results;
-                    fibers.stacks[current] = parked;
-                }
-                response = fiber_request(fibers,frames[begin..end],current);
-            } else {
-                response = fiber_finish(fibers,current,result);
-            }
-            let next = fibers.stacks[current];
-            fiber_restore(frames,begin,end-begin,next,response);
-            result = native_store_enter(frames[begin..end],if next.saved == 0 { 0 } else { 1 });
+            let resume = fiber_transition(fibers,frames,begin,end,root,current,result);
+            result = native_store_enter(frames[begin..end],resume);
             continue;
         }
         if result != -1 && result != -2 { break; }

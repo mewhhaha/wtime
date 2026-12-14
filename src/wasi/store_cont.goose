@@ -115,7 +115,7 @@ fn fiber_type(fs: const FiberStore&, ctx: u64, index: u32) -> i64 {
     return -1;
 }
 
-let FIBER_RESERVE: i64 = STACK_BYTES+131072;
+let FIBER_RESERVE: i64 = STACK_BYTES+131072+160;
 let FIBER_NULL: u64 = 0x7fff0010;
 let FIBER_CONSUMED: u64 = 0x7fff0011;
 let FIBER_UNHANDLED: u64 = 0x7fff0012;
@@ -218,7 +218,7 @@ fn fiber_handle(stack: Fiber, key: u64) -> u64 {
 fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], current: i64&) -> u64 {
     let sig = fs.types[h.sig];
     if sig.entry == 0 || args.len != sig.args*8 || args.len > 65536 || sig.results > 8192 { return 1; }
-    var record: u8[16] = [0;16];
+    var record: u8[24] = [0;24];
     if native_store_sync_page(record,h.func as i64,0) != 0 { return 1; }
     let base = native_store_heap(FIBER_RESERVE);
     if base <= 0 { return 12; }
@@ -230,6 +230,16 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     var child = Fiber { parent: parent,floor: base as u64,top: top as u64,results: sig.results, .. };
     child.state[5] = sig.entry;
     child.state[6] = binary::u64le(record,8);
+    if binary::u32le(record,20) != 0xffffffff {
+        // cont.new can refer directly to a host function. Its 32-byte
+        // HostFuncCtx stores the Store pointer at +16. The outer export
+        // trampoline can additionally read the module field at +144.
+        var ctx: u8[160] = [0;160];
+        let _ = native_store_sync_page(ctx[..32],child.state[6] as i64,0);
+        put64(ctx,144,binary::u64le(ctx,16));
+        let _ = native_store_sync_page(ctx,top+131072,1);
+        child.state[6] = (top+131072) as u64;
+    }
     child.state[7] = binary::u64le(record,0);
     child.state[8] = top as u64;
     child.state[9] = (top+65536) as u64;
@@ -396,4 +406,28 @@ fn fiber_request(fs: FiberStore&, f: u8[:], current: i64&) -> u64 {
     fs.stacks[h.outer].parent = parent;
     current = h.inner;
     return status;
+}
+
+// Both the trusted runner and the C embedding library use the same
+// transitions. Only the frame header through CTX+151 is needed here.
+fn fiber_transition(fibers: FiberStore&, frames: u8[>..]&, begin: i64, end: i64,
+    root: i64&, current: i64&, result: i64) -> i64 {
+    var response: u64 = 0;
+    if result == -3 {
+        var parked = fiber_park(frames[begin..end]);
+        if current < 0 {
+            root = fiber_slot(fibers,parked);
+            current = root;
+        } else {
+            parked.parent = fibers.stacks[current].parent;
+            parked.results = fibers.stacks[current].results;
+            fibers.stacks[current] = parked;
+        }
+        response = fiber_request(fibers,frames[begin..end],current);
+    } else {
+        response = fiber_finish(fibers,current,result);
+    }
+    let next = fibers.stacks[current];
+    fiber_restore(frames,begin,end-begin,next,response);
+    return if next.saved == 0 { 0 } else { 1 };
 }
