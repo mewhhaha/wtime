@@ -27,6 +27,42 @@ import runtime.digest;
 import runtime.budget;
 import runtime.store;
 
+// A validated integer constant expression can use earlier immutable
+// globals. Track dependencies in declaration order so a long chain of
+// global.get instructions takes one pass, even with many segments.
+fn store_needs_import(m: const wdec::Module&, expr: wdec::ExprSpan, dependent: const bool[:]) -> bool {
+    for i in expr.start..expr.start+expr.len {
+        let ins = m.insns[i];
+        if ins.opcode == 0x23 && dependent[ins.a] { return true; }
+    }
+    return false;
+}
+
+fn store_check_offsets(m: const wdec::Module&, error: u8[>..]&) -> bool {
+    if m.imported_globals == 0 || (m.elements.len == 0 && m.data.len == 0) { return true; }
+    var dependent: bool[>..] = [];
+    dependent.resize(m.imported_globals,true);
+    for g in m.globals {
+        let late = store_needs_import(m,g.init,dependent);
+        dependent.push(late);
+    }
+    // The x64 Store compiler requires static offsets. Check in section
+    // order before emitting code or choosing a fallback execution engine.
+    for el in m.elements {
+        if el.mode == wdec::SegmentModeKind.Active && store_needs_import(m,el.offset_expr,dependent) {
+            error.append("wtime-aot x64 compile failed: x64: active element offset must be constant");
+            return false;
+        }
+    }
+    for d in m.data {
+        if d.mode == wdec::SegmentModeKind.Active && store_needs_import(m,d.offset_expr,dependent) {
+            error.append("wtime-aot x64 compile failed: x64: active data offset must be constant");
+            return false;
+        }
+    }
+    return true;
+}
+
 fn store_supported(m: const wdec::Module&) -> bool {
     for ty,i in m.subtypes {
         if store_type_depth(m.subtypes,i) < 0 { return false; }
@@ -478,6 +514,7 @@ fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const
         format(error,"wtime-aot x64 compile failed: x64: memory count (",memories,") exceeds cap 65");
         return CompileOutcome.Failed;
     }
+    if !store_check_offsets(eng.pool,error) { return CompileOutcome.Failed; }
     var order: u32[>..] = [];
     if pgo_data.len != 0 {
         var hints = Pgo {};

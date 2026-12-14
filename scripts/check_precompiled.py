@@ -777,6 +777,53 @@ def check_linked_component(tmp, rust, runner, name):
     print(f"Preview 2 {name} passed raw, both producers, mixed modules and fuel {limit-1}/{limit}")
 
 
+def check_segment_offsets(tmp, rust, runner):
+    """Distinguish folded offsets from those that depend on the importing instance."""
+    from check_run_limits import execute
+
+    original = (INPUTS / "arith.wasm").read_bytes()
+    # Replace i32.const 5 with global.get 0 (import) or global.get 1
+    # (defined as 5 + 1). Equal-width instructions preserve section sizes.
+    define = b"\x41\x05\x41\x01\x6a"
+    elem = b"\x41\x05\x41\x01\x6b"
+    data = b"\x41\x05\x41\x02\x6c"
+    for expr in (define, elem, data):
+        assert original.count(expr) == 1
+    imported = b"\x23\x00"
+    defined = b"\x23\x01"
+    late = original.replace(define, imported + define[2:])
+    cases = {
+        "data": (original.replace(data, imported + data[2:]), "data"),
+        "element": (original.replace(elem, imported + elem[2:]), "element"),
+        "both": (original.replace(elem, imported + elem[2:]).replace(data, imported + data[2:]), "element"),
+        "indirect-data": (late.replace(data, defined + data[2:]), "data"),
+        "indirect-element": (late.replace(elem, defined + elem[2:]), "element"),
+        # 6 - 2 = 4, so the existing indirect call should still reach $read.
+        "folded": (original.replace(elem, defined + b"\x41\x02\x6b"), None),
+    }
+    for name, (payload, kind) in cases.items():
+        source = tmp / f"offset-{name}.wasm"
+        image = source.with_suffix(".cwasm")
+        source.write_bytes(payload)
+        for index, host in enumerate((rust, runner)):
+            expected = (0, b"", b"")
+            if kind:
+                message = (f"wtime-run: failed to compile `{source}`: wtime-aot x64 compile failed: "
+                           f"x64: active {kind} offset must be constant\n")
+                expected = (1, b"", message.encode())
+            for flags in ((), ("--cache-dir", tmp / f"offset-cache-{index}"), ("--spectre",)):
+                actual = execute(host, source, *flags)
+                assert actual == expected, (host, name, flags, actual, expected)
+            image.write_bytes(b"previous output")
+            result = subprocess.run([host, "compile", source, "-o", image], capture_output=True, timeout=30)
+            assert (result.returncode, result.stdout, result.stderr) == expected, (host, name, result)
+            if kind:
+                assert image.read_bytes() == b"previous output"
+            else:
+                assert execute(host, image, "--allow-precompiled") == expected
+    print("Active offsets matched for both segment kinds, import chains, error order and folded globals")
+
+
 def check_incompatible_components(tmp, rust, runner):
     """Report the first incompatible core import in declaration order."""
     from check_run_limits import execute
@@ -888,6 +935,7 @@ if __name__ == "__main__":
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             for name in LINKED_FUEL:
                 check_linked_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", name)
+            check_segment_offsets(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             check_incompatible_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
