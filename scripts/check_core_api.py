@@ -23,7 +23,8 @@ def main():
                                   ("performance", 3, ["p017::"]),
                                   ("performance", 4, ["p020::"]),
                                   ("performance", 8, ["--all-features", "p022::"]),
-                                  ("performance", 5, ["p023::"])):
+                                  ("performance", 5, ["p023::"]),
+                                  ("performance", 5, ["--all-features", "p023::"])):
         target = ["--lib"] if name == "lib" else ["--test", name]
         p = subprocess.run(["cargo", "test", "--locked", *target, *features], cwd=root,
                            stdout=subprocess.PIPE, text=True)

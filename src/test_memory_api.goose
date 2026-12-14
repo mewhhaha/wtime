@@ -86,8 +86,11 @@ fn shared(eng: wrt::Engine&, s: wrt::Store&, views: wrt::MemoryViews&, forward: 
     want.append(bytes);
     let dst: i64 = if forward { 1 } else { 0 };
     for j in 100000 { want[dst+j] = bytes[1-dst+j]; }
+    wrt::reset_performance_counters(s);
     let out = call(eng,s,inst,if forward { "copy_forward" } else { "copy_backward" },[wtype::val_i32(100000)]);
     returned(out);
+    let c = wrt::performance_counters(s);
+    require(c.read_vec_operations == 2 && c.bulk_slice_chunks == 0,"shared copy chunks");
     image(s,left,want);
     image(s,right,want);
 }
@@ -135,7 +138,10 @@ fn scalar(eng: wrt::Engine&) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
     let inst = load(eng,s,"performance/p025/scalar_reads");
+    wrt::reset_performance_counters(s);
     let run = call(eng,s,inst,"run",NONE);
+    let counters = wrt::performance_counters(s);
+    require(counters.read_vec_operations == 14 && counters.read_fixed_operations == 0,"scalar reads");
     let want: wtype::Value[14] = [i(-128),i(128),i(-32767),i(32769),i(-2147483647),
         wide(-2),wide(254),wide(-32767),wide(32769),wide(-2147483647),wide(2147483649),
         wide(-9223372036854775807),wtype::val_f32_bits(0x7fc00001),wtype::val_f64_bits(0x7ff8000000000001)];
@@ -156,7 +162,13 @@ fn scalar(eng: wrt::Engine&) {
         owned(s,mem(s,m),8,[170,0]);
     }
     let linked_inst,h = linked(eng,s,"performance/p025/shared_read",[170,120,86,52,18]);
+    wrt::reset_performance_counters(s);
     let read = call(eng,s,linked_inst,"run",NONE);
+    let before = wrt::performance_counters(s);
+    require(before.read_fixed_operations == 0 && before.read_vec_operations == 1,"shared guest read");
+    var bytes: u8[>..] = [];
+    expect(wrt::store_read_memory(s,h,1,4,bytes));
+    require(wrt::performance_counters(s).read_vec_operations == 2,"shared host read");
     one(s,read,i(0x12345678));
     owned(s,h,1,[120,86,52,18]);
     let custom = load(eng,s,"performance/p025/custom_page");
@@ -185,7 +197,10 @@ fn vectors(eng: wrt::Engine&) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
     fn vector(inst: i64, name: const u8[:], expected: const u8[:], args: const wtype::Value[:] = NONE) {
+        wrt::reset_performance_counters(s);
         let out = call(eng,s,inst,name,args);
+        let c = wrt::performance_counters(s);
+        require(c.read_vec_operations == 1 && c.read_fixed_operations == 0,name);
         returned(out,1);
         require(s.last_results[out.results_start] == bits(expected),name);
     }
@@ -239,7 +254,10 @@ fn overlap(eng: wrt::Engine&) {
         var want: u8[>..] = [];
         want.append(bytes);
         for k in 4096 { want[1-j+k] = bytes[j+k]; }
+        wrt::reset_performance_counters(s);
         returned(call(eng,s,inst,"run",NONE));
+        let c = wrt::performance_counters(s);
+        require(c.bulk_slice_chunks == 1 && c.read_vec_operations == 0 && c.table_copy_snapshot_chunks == 0,"copy within");
         image(s,h,want);
     }
     var s = wrt::Store {};
@@ -271,7 +289,12 @@ fn distinct(eng: wrt::Engine&, n: i32, fill: bool) {
         for j in n { want[65536+j] = source[j]; }
     }
     for j in 2 {
-        returned(call(eng,s,inst,"run",[i(n),i(if j == 0 { 1 } else { 3 })]));
+        wrt::reset_performance_counters(s);
+        let reps: i32 = if j == 0 { 1 } else { 3 };
+        returned(call(eng,s,inst,"run",[i(n),i(reps)]));
+        let c = wrt::performance_counters(s);
+        require(c.bulk_slice_chunks == ((n+65535)/65536*reps) as u64 && c.read_vec_operations == 0
+            && c.table_copy_snapshot_chunks == 0,"copy and fill chunks");
         if !fill { image(s,mem(s,inst,"source"),source); }
         image(s,dest,want);
     }
@@ -307,7 +330,10 @@ fn table_copy(eng: wrt::Engine&) {
     wrt::store_init(s,eng);
     let inst = load(eng,s,"performance/p027/distinct_table_gc_copy");
     returned(call(eng,s,inst,"seed",NONE));
+    wrt::reset_performance_counters(s);
     returned(call(eng,s,inst,"copy_all",NONE));
+    let c = wrt::performance_counters(s);
+    require(c.table_copy_snapshot_chunks == 2 && c.bulk_slice_chunks == 0 && c.read_vec_operations == 0,"table chunks");
     returned(call(eng,s,inst,"clear_source",NONE));
     let live,el = wrt::store_collect(s);
     expect(el);

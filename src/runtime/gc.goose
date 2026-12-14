@@ -573,7 +573,21 @@ fn traceable(v: wtype::Value) -> bool {
     v.kind == wtype::ValKind.Ref && v.ref_val.kind != wtype::RefKind.Null && v.ref_val.kind != wtype::RefKind.I31
 }
 
-fn continuation_bytes(s: const Store&) -> i64 { s.retained_continuation_bytes }
+fn continuation_bytes(s: const Store&) -> i64 {
+    let counters = s.perf;
+    if counters {
+        // The reference scans live entries when queried. The normal
+        // Goose path maintains the sum incrementally on reserve/release.
+        var bytes: i64 = 0;
+        for c in s.conts {
+            if !c.alive { continue; }
+            counter_add(counters.continuation_scan_entries,1);
+            bytes += continuation_storage(c);
+        }
+        assert(bytes == s.retained_continuation_bytes);
+    }
+    return s.retained_continuation_bytes;
+}
 
 fn continuation_storage(c: ContRec) -> i64 {
     return c.header_bytes + c.segment_bytes + 32*c.bound_capacity;

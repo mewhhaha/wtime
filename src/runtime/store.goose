@@ -10,6 +10,7 @@ import validate.subtype;
 import validate.validator;
 
 import runtime.engine;
+import runtime.perf;
 import runtime.diagnostics;
 import runtime.view_io;
 import runtime.canonical;
@@ -695,6 +696,10 @@ struct ExecutionLimits {
 }
 
 root struct Store {
+    // Allocate one stable slot on first use. Read-only Store APIs can
+    // update the event sink without acquiring write access to guest state.
+    counter_storage: CounterSnapshot[>..] = [],
+    perf: CounterSnapshot&? = null,
     store_id: u64 = 0,
     features: wtype::FeatureSet = wtype::FeatureSet {},
     engine_id: u64 = 0,
@@ -877,7 +882,26 @@ fn record_trap_frame(s: Store&, fi: FuncInst) {
     s.trap_funcs.push(TrapFrame {mod_id: fi.mod_id,inst_id: fi.inst_id,local_idx: fi.local_idx,..});
 }
 
+fn performance_counters(s: const Store&) -> CounterSnapshot {
+    let c = s.perf;
+    if c { return c; }
+    return CounterSnapshot {};
+}
+
+// The first reset opts this Store into source-level event collection.
+// Subsequent resets start a fresh measurement without changing guest state.
+fn reset_performance_counters(s: Store&) {
+    if s.counter_storage.len == 0 { s.counter_storage.push(CounterSnapshot {}); }
+    else { s.counter_storage[0] = CounterSnapshot {}; }
+    s.perf .= &s.counter_storage[0];
+}
+
+fn disable_performance_counters(s: Store&) {
+    s.perf .= null;
+}
+
 fn store_init(s: Store&, eng: const Engine&) {
+    disable_performance_counters(s);
     s.budget = ExecutionLimits {};
     s.budget_active = false;
     s.epoch_deadline = -1;
@@ -1282,12 +1306,16 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
         let start = if dst > src { n - done - count } else { done };
         if shared {
             // Complete the read of this chunk before publishing any writes.
+            let counters = s.perf;
+            if counters { counter_add(counters.read_vec_operations,1); }
             scratch.clear();
             let read = mem_read_slice(s,source,src + start,count,scratch);
             if !wtype::err_is_ok(read) { return read; }
             let write = mem_write_slice(s,dest,dst + start,scratch);
             if !wtype::err_is_ok(write) { return write; }
         } else {
+            let counters = s.perf;
+            if counters { counter_add(counters.bulk_slice_chunks,1); }
             var j: u64 = 0;
             while j < count {
                 let i = if dst > src { n - done - j - 1 } else { done + j };
@@ -1309,6 +1337,8 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
     var done: u64 = 0;
     while done < n {
         if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
+        let counters = s.perf;
+        if counters && !s.mems[dest].ty.shared { counter_add(counters.bulk_slice_chunks,1); }
         let end = done + min(n - done,BULK_CHUNK);
         while done < end {
             mem_write_u8(s,dest,dst + done,byte);

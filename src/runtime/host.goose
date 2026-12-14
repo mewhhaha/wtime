@@ -17,6 +17,8 @@ fn reference_matches(s: const Store&, v: wtype::Value, heap: wtype::HeapType) ->
     if heap.kind == wtype::HeapKind.Defined || heap.kind == wtype::HeapKind.ExactDefined {
         return false,wtype::err_new(wtype::ErrorKind.Host,"defined reflection requires a module type context");
     }
+    let counters = s.perf;
+    if counters { counter_add(counters.subtype_probes,1); }
     return v.kind == wtype::ValKind.Ref && abstract_ref_matches(v.ref_val,heap.kind),wtype::err_ok();
 }
 
@@ -53,6 +55,8 @@ fn store_create_memory(s: Store&, ty: wtype::MemoryType) -> HostHandle, wtype::E
 }
 
 fn store_read_memory(s: const Store&, h: HostHandle, offset: u64, len: u64, out: u8[>..]&) -> wtype::Error {
+    let counters = s.perf;
+    if counters { counter_add(counters.read_vec_operations,1); }
     if !handle_valid(s, h, wtype::ExternalKind.Memory, s.mems.len) {
         return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
     }

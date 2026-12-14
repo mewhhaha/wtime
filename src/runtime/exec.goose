@@ -111,6 +111,8 @@ fn ref_matches_heap_runtime(
     nullable: bool,
     target: wtype::HeapType,
 ) -> bool {
+    let counters = s.perf;
+    if counters { counter_add(counters.subtype_probes,1); }
     if rv.kind == wtype::RefKind.Null {
         return nullable;
     }
@@ -159,6 +161,8 @@ fn array_bounds_trap(message: const u8[:] = "out of bounds") -> wtype::Error {
 }
 
 fn descriptor_matches(s: const Store&, value: wtype::RefVal, descriptor: wtype::RefVal) -> bool {
+    let counters = s.perf;
+    if counters { counter_add(counters.subtype_probes,1); }
     if value.kind != wtype::RefKind.Struct || value.external || descriptor.external
         || gc_check(s,value).kind != wtype::ErrorKind.None
         || gc_check(s,descriptor).kind != wtype::ErrorKind.None { return false; }
@@ -313,6 +317,8 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
         target_ip: end_ip,
         open_ip: -1,
     });
+    let counters = s.perf;
+    if counters { counter_add(counters.frame_entries,1); }
     s.frames.push(CallFrame {
         func_addr: faddr,
         mod_id: fi.mod_id,
@@ -334,6 +340,8 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
 
 fn pop_active_frame(s: Store&) {
     let f = s.frames.pop();
+    let counters = s.perf;
+    if counters && f.arity > 0 { counter_add(counters.branch_result_allocations,1); }
     let res_start = s.stack.len - f.arity;
     for i in 0..f.arity {
         s.stack[f.stack_base + i] = s.stack[res_start + i];
@@ -827,6 +835,17 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
     for j in base..s.stack.len {
         if allow_suspend || s.stack[j].kind == wtype::ValKind.Ref { s.active_roots.push(s.stack[j]); }
     }
+    let counters = s.perf;
+    if counters {
+        // Direct invocations retain all arguments. A guest call also
+        // exposes references in the caller's operands and live locals.
+        var roots = s.active_roots.len > saved;
+        if !roots && !allow_suspend {
+            for v in s.stack[..base] { if v.kind == wtype::ValKind.Ref { roots = true; break; } }
+            for v in s.locals { if v.kind == wtype::ValKind.Ref { roots = true; break; } }
+        }
+        if roots { counter_add(counters.root_snapshot_allocations,1); }
+    }
     s.active_root_groups += 1;
     let trace_base = s.callback_traps.len;
     let out = H(fi.host_kind, fi.host_id);
@@ -1013,7 +1032,9 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         }
         // Decide once for the whole call graph before changing guest state.
         // A trap from register execution is final and must never be replayed.
-        if !s.cursor_request.pending {
+        let counters = s.perf;
+        if counters && args.len > 0 { counter_add(counters.argument_allocations,1); }
+        if !s.cursor_request.pending && s.perf == null {
             let outcome, handled = fast_try_invoke(eng, s, fi0, args, H);
             if handled { return outcome; }
         }
@@ -1038,6 +1059,182 @@ fn pause_invocation(s: Store&, first: i64, caps: CaptureCaps) -> RunOutcome {
 
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
+// The SIMD handlers never call a host. Share one implementation across
+// all callback specializations of the interpreter.
+fn exec_simd(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
+    let op = ins.opcode;
+    let counters = s.perf;
+    var step_err = wtype::err_ok();
+    // SIMD & Relaxed SIMD
+    let is_relaxed = op >= 0xFA00 && op <= 0xFAFF;
+    let sub = op & 0xFF;
+    if !is_relaxed && (sub <= 10 || sub == 92 || sub == 93) {
+        let mem_addr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+        let bv = s.stack.pop();
+        let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+        let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+        if !ok {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
+        } else if sub == 0 {
+            let lo, e1 = mem_load_u64(s, mem_addr, ea);
+            let hi, e2 = mem_load_u64(s, mem_addr, ea + 8);
+            if !wtype::err_is_ok(e1) { step_err = e1; }
+            else if !wtype::err_is_ok(e2) { step_err = e2; }
+            else { s.stack.push(wtype::val_v128(lo, hi)); }
+        } else if sub >= 1 && sub <= 6 {
+            let raw, e = mem_load_u64(s, mem_addr, ea);
+            step_err = e;
+            if wtype::err_is_ok(e) {
+                var rlo: u64 = 0;
+                var rhi: u64 = 0;
+                if sub == 1 || sub == 2 {
+                    for k in 8 {
+                        let b = ((raw >> (k * 8)) & 0xFF) as! u8;
+                        let v: u16 = if sub == 1 { ((b as! i8) as i16) as! u16 } else { b };
+                        v128_set_u16(rlo, rhi, k, v);
+                    }
+                } else if sub == 3 || sub == 4 {
+                    for k in 4 {
+                        let h = ((raw >> (k * 16)) & 0xFFFF) as! u16;
+                        let v: u32 = if sub == 3 { ((h as! i16) as i32) as! u32 } else { h };
+                        v128_set_u32(rlo, rhi, k, v);
+                    }
+                } else {
+                    for k in 2 {
+                        let w = ((raw >> (k * 32)) & 0xFFFFFFFF) as! u32;
+                        let v: u64 = if sub == 5 { ((w as! i32) as i64) as! u64 } else { w };
+                        v128_set_u64(rlo, rhi, k, v);
+                    }
+                }
+                s.stack.push(wtype::val_v128(rlo, rhi));
+            }
+        } else if sub >= 7 && sub <= 10 {
+            // load*_splat
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            if sub == 7 {
+                let v, e = mem_load_u8(s, mem_addr, ea); step_err = e;
+                if wtype::err_is_ok(e) { for k in 16 { v128_set_u8(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+            } else if sub == 8 {
+                let v, e = mem_load_u16(s, mem_addr, ea); step_err = e;
+                if wtype::err_is_ok(e) { for k in 8 { v128_set_u16(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+            } else if sub == 9 {
+                let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
+                if wtype::err_is_ok(e) { for k in 4 { v128_set_u32(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
+            } else {
+                let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
+                if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, v)); }
+            }
+        } else if sub == 92 {
+            let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
+            if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
+        } else {
+            let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
+            if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
+        }
+        if counters && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
+    } else if !is_relaxed && sub == 11 {
+        let mem_addr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+        let v = s.stack.pop();
+        let bv = s.stack.pop();
+        let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+        let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+        if !ok {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
+        } else if !mem_check_range(s, mem_addr, ea, 16) {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+        } else {
+            let _ = mem_store_u64(s, mem_addr, ea, v.lo);
+            let _ = mem_store_u64(s, mem_addr, ea + 8, v.hi);
+        }
+    } else if !is_relaxed && sub == 12 {
+        s.stack.push(wtype::val_v128(ins.u64_val, ins.u64_val2));
+    } else if !is_relaxed && sub == 13 {
+        // i8x16.shuffle
+        let b = s.stack.pop();
+        let a = s.stack.pop();
+        var rlo: u64 = 0;
+        var rhi: u64 = 0;
+        for k in 16 {
+            let sel = v128_get_u8(ins.u64_val, ins.u64_val2, k);
+            let byte = if sel < 16 { v128_get_u8(a.lo, a.hi, sel) } else { v128_get_u8(b.lo, b.hi, sel - 16) };
+            v128_set_u8(rlo, rhi, k, byte);
+        }
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    } else if !is_relaxed && sub >= 15 && sub <= 20 {
+        // splats
+        let v = s.stack.pop();
+        var rlo: u64 = 0;
+        var rhi: u64 = 0;
+        if sub == 15 { for k in 16 { v128_set_u8(rlo, rhi, k, v.lo as! u8); } }
+        else if sub == 16 { for k in 8 { v128_set_u16(rlo, rhi, k, v.lo as! u16); } }
+        else if sub == 17 || sub == 19 { for k in 4 { v128_set_u32(rlo, rhi, k, v.lo as! u32); } }
+        else { rlo = v.lo; rhi = v.lo; }
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    } else if !is_relaxed && sub >= 21 && sub <= 34 {
+        let lane: i64 = ins.a;
+        if sub == 21 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u8(v.lo, v.hi, lane) as! i8))); }
+        else if sub == 22 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u8(v.lo, v.hi, lane))); }
+        else if sub == 23 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u8(v.lo, v.hi, lane, e.lo as! u8); s.stack.push(v); }
+        else if sub == 24 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u16(v.lo, v.hi, lane) as! i16))); }
+        else if sub == 25 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u16(v.lo, v.hi, lane))); }
+        else if sub == 26 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u16(v.lo, v.hi, lane, e.lo as! u16); s.stack.push(v); }
+        else if sub == 27 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u32(v.lo, v.hi, lane))); }
+        else if sub == 28 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
+        else if sub == 29 { let v = s.stack.pop(); s.stack.push(wtype::val_u64(v128_get_u64(v.lo, v.hi, lane))); }
+        else if sub == 30 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
+        else if sub == 31 { let v = s.stack.pop(); s.stack.push(wtype::val_f32_bits(v128_get_u32(v.lo, v.hi, lane))); }
+        else if sub == 32 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
+        else if sub == 33 { let v = s.stack.pop(); s.stack.push(wtype::val_f64_bits(v128_get_u64(v.lo, v.hi, lane))); }
+        else { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
+    } else if !is_relaxed && sub >= 84 && sub <= 91 {
+        // load*_lane / store*_lane
+        let mem_addr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+        var vec = s.stack.pop();
+        let bv = s.stack.pop();
+        let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
+        let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+        let lane: i64 = ins.aux;
+        if !ok { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow"); }
+        else if sub == 84 { let x, e = mem_load_u8(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u8(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+        else if sub == 85 { let x, e = mem_load_u16(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u16(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+        else if sub == 86 { let x, e = mem_load_u32(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u32(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+        else if sub == 87 { let x, e = mem_load_u64(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u64(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
+        else if sub == 88 { step_err = mem_store_u8(s, mem_addr, ea, v128_get_u8(vec.lo, vec.hi, lane)); }
+        else if sub == 89 { step_err = mem_store_u16(s, mem_addr, ea, v128_get_u16(vec.lo, vec.hi, lane)); }
+        else if sub == 90 { step_err = mem_store_u32(s, mem_addr, ea, v128_get_u32(vec.lo, vec.hi, lane)); }
+        else { step_err = mem_store_u64(s, mem_addr, ea, v128_get_u64(vec.lo, vec.hi, lane)); }
+        if counters && sub <= 87 && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
+    } else if wdec::simd_ternary(op) {
+        let c = s.stack.pop();
+        let b = s.stack.pop();
+        let a = s.stack.pop();
+        let rlo, rhi = eval_simd_ternary(op, a.lo, a.hi, b.lo, b.hi, c.lo, c.hi);
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    } else if !is_relaxed && (sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196) {
+        let a = s.stack.pop();
+        s.stack.push(wtype::val_u32(eval_simd_to_i32(op, a.lo, a.hi)));
+    } else if !is_relaxed && ((sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || (sub >= 203 && sub <= 205)) {
+        let sh = wtype::val_as_u32(s.stack.pop());
+        let a = s.stack.pop();
+        let rlo, rhi = eval_simd_shift(op, a.lo, a.hi, sh);
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    } else if wdec::simd_unary(op) {
+        let a = s.stack.pop();
+        let rlo, rhi = eval_simd_unary(op, a.lo, a.hi);
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    } else {
+        let b = s.stack.pop();
+        let a = s.stack.pop();
+        let rlo, rhi = eval_simd_binary(op, a.lo, a.hi, b.lo, b.hi);
+        s.stack.push(wtype::val_v128(rlo, rhi));
+    }
+    return step_err;
+}
+
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
     var event = RunOutcome {};
     var caps = CaptureCaps {};
@@ -1120,6 +1317,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         let ins = eng.pool.insns[ip];
         let op = ins.opcode;
         s.frames[fi_idx].ip = ip + 1;
+        let counters = s.perf;
+        if counters { record_dispatch(counters,ins); }
 
         var step_err = wtype::err_ok();
 
@@ -1169,7 +1368,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // Call-free inner loops can run between host calls without
             // losing the enclosing interpreter's locals or control stack.
             var lowered = false;
-            if !s.cursor_request.pending && op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
+            if !s.cursor_request.pending && s.perf == null && op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
                 let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],bi,ip,end_ip,H);
                 lowered = handled;
                 step_err = err;
@@ -1220,7 +1419,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             if s.labels.len - 1 == f.labels_base {
                 pop_active_frame(s);
             } else {
-                let _ = s.labels.pop();
+                let closed = s.labels.pop();
+                if counters {
+                    let _,results = block_param_result_counts(eng,mod_id,eng.pool.insns[closed.open_ip]);
+                    if results > 0 { counter_add(counters.branch_result_allocations,1); }
+                }
             }
         } else if op == 0x0C {
             // br
@@ -1302,6 +1505,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let cfi = s.funcs[callee_addr];
                 let n_params = if cfi.is_host { cfi.host_params_len } else { eng_subtype(eng, cfi.mod_id, cfi.type_idx).len1 };
                 let arg_start = s.stack.len - n_params;
+                if counters && n_params > 0 { counter_add(counters.argument_allocations,1); }
                 if is_tail {
                     // Replace current frame in O(1) stack space
                     let cur = s.frames.pop();
@@ -1440,6 +1644,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 step_err = e;
                 if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
             }
+            // The Decoded API records ReadVec even for a fixed scalar
+            // load, after the memory bounds check succeeds.
+            if counters && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
         } else if op >= 0x36 && op <= 0x3E {
             // Memory stores
             let mem_addr = store_inst_mem(s, inst_id, ins.b);
@@ -1821,6 +2028,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     || dst > s.tables[dst_t].cur_len || n > s.tables[dst_t].cur_len - dst {
                     step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.copy");
                 } else if dst <= src || dst_t != src_t {
+                    if counters && dst_t != src_t && n != 0 {
+                        counter_add(counters.table_copy_snapshot_chunks,1+(n-1)/4096);
+                    }
                     var i: u64 = 0;
                     while i < n {
                         let rv, _ = table_get(s, src_t, src + i);
@@ -2170,171 +2380,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 }
             }
         } else if (op >= 0xFD00 && op <= 0xFDFF) || (op >= 0xFA00 && op <= 0xFAFF) {
-            // SIMD & Relaxed SIMD
-            let is_relaxed = op >= 0xFA00 && op <= 0xFAFF;
-            let sub = op & 0xFF;
-            if !is_relaxed && (sub <= 10 || sub == 92 || sub == 93) {
-                let mem_addr = store_inst_mem(s, inst_id, ins.b);
-                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
-                let bv = s.stack.pop();
-                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
-                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                if !ok {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-                } else if sub == 0 {
-                    let lo, e1 = mem_load_u64(s, mem_addr, ea);
-                    let hi, e2 = mem_load_u64(s, mem_addr, ea + 8);
-                    if !wtype::err_is_ok(e1) { step_err = e1; }
-                    else if !wtype::err_is_ok(e2) { step_err = e2; }
-                    else { s.stack.push(wtype::val_v128(lo, hi)); }
-                } else if sub >= 1 && sub <= 6 {
-                    let raw, e = mem_load_u64(s, mem_addr, ea);
-                    step_err = e;
-                    if wtype::err_is_ok(e) {
-                        var rlo: u64 = 0;
-                        var rhi: u64 = 0;
-                        if sub == 1 || sub == 2 {
-                            for k in 8 {
-                                let b = ((raw >> (k * 8)) & 0xFF) as! u8;
-                                let v: u16 = if sub == 1 { ((b as! i8) as i16) as! u16 } else { b };
-                                v128_set_u16(rlo, rhi, k, v);
-                            }
-                        } else if sub == 3 || sub == 4 {
-                            for k in 4 {
-                                let h = ((raw >> (k * 16)) & 0xFFFF) as! u16;
-                                let v: u32 = if sub == 3 { ((h as! i16) as i32) as! u32 } else { h };
-                                v128_set_u32(rlo, rhi, k, v);
-                            }
-                        } else {
-                            for k in 2 {
-                                let w = ((raw >> (k * 32)) & 0xFFFFFFFF) as! u32;
-                                let v: u64 = if sub == 5 { ((w as! i32) as i64) as! u64 } else { w };
-                                v128_set_u64(rlo, rhi, k, v);
-                            }
-                        }
-                        s.stack.push(wtype::val_v128(rlo, rhi));
-                    }
-                } else if sub >= 7 && sub <= 10 {
-                    // load*_splat
-                    var rlo: u64 = 0;
-                    var rhi: u64 = 0;
-                    if sub == 7 {
-                        let v, e = mem_load_u8(s, mem_addr, ea); step_err = e;
-                        if wtype::err_is_ok(e) { for k in 16 { v128_set_u8(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
-                    } else if sub == 8 {
-                        let v, e = mem_load_u16(s, mem_addr, ea); step_err = e;
-                        if wtype::err_is_ok(e) { for k in 8 { v128_set_u16(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
-                    } else if sub == 9 {
-                        let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
-                        if wtype::err_is_ok(e) { for k in 4 { v128_set_u32(rlo, rhi, k, v); } s.stack.push(wtype::val_v128(rlo, rhi)); }
-                    } else {
-                        let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
-                        if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, v)); }
-                    }
-                } else if sub == 92 {
-                    let v, e = mem_load_u32(s, mem_addr, ea); step_err = e;
-                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
-                } else {
-                    let v, e = mem_load_u64(s, mem_addr, ea); step_err = e;
-                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_v128(v, 0)); }
-                }
-            } else if !is_relaxed && sub == 11 {
-                let mem_addr = store_inst_mem(s, inst_id, ins.b);
-                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
-                let v = s.stack.pop();
-                let bv = s.stack.pop();
-                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
-                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                if !ok {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-                } else if !mem_check_range(s, mem_addr, ea, 16) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-                } else {
-                    let _ = mem_store_u64(s, mem_addr, ea, v.lo);
-                    let _ = mem_store_u64(s, mem_addr, ea + 8, v.hi);
-                }
-            } else if !is_relaxed && sub == 12 {
-                s.stack.push(wtype::val_v128(ins.u64_val, ins.u64_val2));
-            } else if !is_relaxed && sub == 13 {
-                // i8x16.shuffle
-                let b = s.stack.pop();
-                let a = s.stack.pop();
-                var rlo: u64 = 0;
-                var rhi: u64 = 0;
-                for k in 16 {
-                    let sel = v128_get_u8(ins.u64_val, ins.u64_val2, k);
-                    let byte = if sel < 16 { v128_get_u8(a.lo, a.hi, sel) } else { v128_get_u8(b.lo, b.hi, sel - 16) };
-                    v128_set_u8(rlo, rhi, k, byte);
-                }
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            } else if !is_relaxed && sub >= 15 && sub <= 20 {
-                // splats
-                let v = s.stack.pop();
-                var rlo: u64 = 0;
-                var rhi: u64 = 0;
-                if sub == 15 { for k in 16 { v128_set_u8(rlo, rhi, k, v.lo as! u8); } }
-                else if sub == 16 { for k in 8 { v128_set_u16(rlo, rhi, k, v.lo as! u16); } }
-                else if sub == 17 || sub == 19 { for k in 4 { v128_set_u32(rlo, rhi, k, v.lo as! u32); } }
-                else { rlo = v.lo; rhi = v.lo; }
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            } else if !is_relaxed && sub >= 21 && sub <= 34 {
-                let lane: i64 = ins.a;
-                if sub == 21 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u8(v.lo, v.hi, lane) as! i8))); }
-                else if sub == 22 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u8(v.lo, v.hi, lane))); }
-                else if sub == 23 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u8(v.lo, v.hi, lane, e.lo as! u8); s.stack.push(v); }
-                else if sub == 24 { let v = s.stack.pop(); s.stack.push(wtype::val_i32((v128_get_u16(v.lo, v.hi, lane) as! i16))); }
-                else if sub == 25 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u16(v.lo, v.hi, lane))); }
-                else if sub == 26 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u16(v.lo, v.hi, lane, e.lo as! u16); s.stack.push(v); }
-                else if sub == 27 { let v = s.stack.pop(); s.stack.push(wtype::val_u32(v128_get_u32(v.lo, v.hi, lane))); }
-                else if sub == 28 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
-                else if sub == 29 { let v = s.stack.pop(); s.stack.push(wtype::val_u64(v128_get_u64(v.lo, v.hi, lane))); }
-                else if sub == 30 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
-                else if sub == 31 { let v = s.stack.pop(); s.stack.push(wtype::val_f32_bits(v128_get_u32(v.lo, v.hi, lane))); }
-                else if sub == 32 { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u32(v.lo, v.hi, lane, e.lo as! u32); s.stack.push(v); }
-                else if sub == 33 { let v = s.stack.pop(); s.stack.push(wtype::val_f64_bits(v128_get_u64(v.lo, v.hi, lane))); }
-                else { let e = s.stack.pop(); var v = s.stack.pop(); v128_set_u64(v.lo, v.hi, lane, e.lo); s.stack.push(v); }
-            } else if !is_relaxed && sub >= 84 && sub <= 91 {
-                // load*_lane / store*_lane
-                let mem_addr = store_inst_mem(s, inst_id, ins.b);
-                let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
-                var vec = s.stack.pop();
-                let bv = s.stack.pop();
-                let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
-                let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                let lane: i64 = ins.aux;
-                if !ok { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow"); }
-                else if sub == 84 { let x, e = mem_load_u8(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u8(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
-                else if sub == 85 { let x, e = mem_load_u16(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u16(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
-                else if sub == 86 { let x, e = mem_load_u32(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u32(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
-                else if sub == 87 { let x, e = mem_load_u64(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u64(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
-                else if sub == 88 { step_err = mem_store_u8(s, mem_addr, ea, v128_get_u8(vec.lo, vec.hi, lane)); }
-                else if sub == 89 { step_err = mem_store_u16(s, mem_addr, ea, v128_get_u16(vec.lo, vec.hi, lane)); }
-                else if sub == 90 { step_err = mem_store_u32(s, mem_addr, ea, v128_get_u32(vec.lo, vec.hi, lane)); }
-                else { step_err = mem_store_u64(s, mem_addr, ea, v128_get_u64(vec.lo, vec.hi, lane)); }
-            } else if wdec::simd_ternary(op) {
-                let c = s.stack.pop();
-                let b = s.stack.pop();
-                let a = s.stack.pop();
-                let rlo, rhi = eval_simd_ternary(op, a.lo, a.hi, b.lo, b.hi, c.lo, c.hi);
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            } else if !is_relaxed && (sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196) {
-                let a = s.stack.pop();
-                s.stack.push(wtype::val_u32(eval_simd_to_i32(op, a.lo, a.hi)));
-            } else if !is_relaxed && ((sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || (sub >= 203 && sub <= 205)) {
-                let sh = wtype::val_as_u32(s.stack.pop());
-                let a = s.stack.pop();
-                let rlo, rhi = eval_simd_shift(op, a.lo, a.hi, sh);
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            } else if wdec::simd_unary(op) {
-                let a = s.stack.pop();
-                let rlo, rhi = eval_simd_unary(op, a.lo, a.hi);
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            } else {
-                let b = s.stack.pop();
-                let a = s.stack.pop();
-                let rlo, rhi = eval_simd_binary(op, a.lo, a.hi, b.lo, b.hi);
-                s.stack.push(wtype::val_v128(rlo, rhi));
-            }
+            step_err = exec_simd(s,inst_id,ins);
         } else if op >= 0xFE00 && op <= 0xFEFF {
             // Atomics execute within a single scheduling step, including RMW and wait admission.
             let sub = op & 0xFF;

@@ -482,7 +482,11 @@ fn branch_values() {
         assert(value(s,caught) == wtype::val_i32(if j == 0 { 1105 } else { 1117 }));
     }
     let plain = load(eng,s,"branch/try_table_normal");
+    wrt::reset_performance_counters(s);
     let sum = call(eng,s,plain,"run",[wtype::val_i32(32)]);
+    let counters = wrt::performance_counters(s);
+    assert(counters.branch_result_allocations > 0 && counters.instruction_clone_bytes > 0);
+    assert(counters.source_dispatches == counters.instruction_clone_events);
     assert(value(s,sum) == wtype::val_i32(496));
 }
 
@@ -500,7 +504,9 @@ fn captured_handlers(name: const u8[:], sample: i64, external: bool = false) {
         wrt::store_define_link(s,"provider","yield",wrt::ExternVal {kind: h.kind,addr: h.addr});
     }
     let inst = load(eng,s,name);
+    wrt::reset_performance_counters(s);
     let suspended = call(eng,s,inst,"run",EMPTY);
+    assert(wrt::performance_counters(s).source_dispatches > 0);
     expect(suspended.err);
     assert(suspended.kind == wrt::OutcomeKind.Suspended);
     if external { assert(suspended.results_len == 0); }

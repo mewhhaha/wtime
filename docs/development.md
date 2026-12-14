@@ -220,7 +220,7 @@ The eight p022 tests run with all Rust features. Goose checks the shared behavio
 
 Four more tests from Rust's `performance/p020.rs` check observable instruction boundaries. The [Goose harness](../src/test_core_api.goose) checks the first four bytes of memory for every fuel budget from zero through seven. The store takes effect at three units and the function returns at six. A separate callback cancels execution before the next write. With the operand stack limited to two, the caller retains a value while the callee pushes two more. Fuel exhaustion wins at four units and the operand stack limit wins at five. The last case compares 1,024 ordinary and tail calls at a call depth limit of 16.
 
-The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. The default Rust configuration omits the optional dispatch counter assertion.
+The same command runs Rust's five `performance/p023.rs` tests in both default and all-feature builds. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. Goose and the all-feature Rust build both check the optional dispatch count at each fuel boundary.
 
 ### Reference reflection and collection
 
@@ -307,11 +307,21 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 Run `python3 -B scripts/check_control_maps.py /path/to/rust` after building the Rust debug conformance runner. This runs the original T044 test and compares 19 modules with fuel, then 18 without fuel. The infinite loop runs only with fuel. The original 21 comparisons all differed with eager maps. For example, the 36-byte T044 module used to report 64 bytes immediately. Both runtimes now report zero on compilation, 32 after the loop and the same 32 through a copy after a second invocation. Two additional skipped-call cases exposed premature map allocation in register lowering. All 37 comparisons now match, including the source length and retained validation bounds in bytes.
 
+#### Decoded Store diagnostics
+
+Call `reset_performance_counters(s)` before the first operation to enable collection on an individual Store. Subsequent resets clear that Store's totals. `performance_counters(s)` returns a value snapshot. `counter_snapshot_json(snapshot, out)` appends its JSON representation to the supplied buffer. Counters saturate at the maximum unsigned 64-bit value. `disable_performance_counters(s)` stops collection, clears the visible snapshot and restores eligibility for register execution. A fresh Store has collection disabled.
+
+[The event definitions](../src/runtime/perf.goose) follow the 64-bit Rust Decoded diagnostic format. The allocation and clone fields represent source operations in that format. For example, Rust counts a successful scalar load as `read_vec_operations` even when it reads into a fixed buffer. `instruction_clone_bytes` uses the sizes of the Rust immediate payloads. Goose shares those payloads in the module pool. Use a separate allocator measurement to determine actual heap traffic. Collection selects decoded dispatch so that optimized groups cannot hide source operations. The fields for other execution policies stay zero.
+
+Run `python3 -B scripts/check_counters.py /path/to/rust` after building the Rust debug conformance runner. The [comparison](../scripts/check_counters.py) runs the three original P006 tests and compares 162 return values or errors and byte-exact snapshots for 27 modules. It checks two calls per Store with fuel disabled, two units and 64 units. It also checks direct host roots, reset, isolation and saturation. Before moving the SIMD event after the bounds check, six snapshots counted a read on a trapped load. All 162 now match.
+
+The core, continuation and memory comparisons add assertions from p022 through p027 for dispatch, typed select fuel boundaries, catch metadata, host reads, SIMD loads and bulk copies. The register and compact diagnostics, coverage of every host and GC path, and the cost of collecting diagnostics remain open.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 136 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 139 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -319,6 +329,7 @@ The following comparisons select 136 distinct library tests alongside Goose chec
 | [Typed functions](#typed-core-functions) | 7 |
 | [Core API](../scripts/check_core_api.py) | 2 |
 | [Control map and validation storage](#control-map-and-validation-storage) | 1 |
+| [Decoded Store diagnostics](#decoded-store-diagnostics) | 3 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -329,7 +340,7 @@ The following comparisons select 136 distinct library tests alongside Goose chec
 | [Failed instantiation](#failed-instantiation) | 10 |
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 
-The remaining 94 names include 89 in `execution`, three counter tests and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 91 names include 89 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
@@ -589,7 +600,7 @@ For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_ho
 
 ### Scalar, SIMD and bulk memory
 
-On Linux x64, run `python3 -B scripts/check_memory.py /path/to/rust-checkout`. The [adapter](../scripts/check_memory.py) runs 29 all-feature Rust tests from p025 through p028 and p063, plus the default library's t046 cancellation test. The [Goose harness](../src/test_memory_api.goose) reads the same Wasm fixtures and checks the observable results on the default engine. Rust's reference executor and internal operation counters are exercised only on the Rust side.
+On Linux x64, run `python3 -B scripts/check_memory.py /path/to/rust-checkout`. The [adapter](../scripts/check_memory.py) runs 29 all-feature Rust tests from p025 through p028 and p063, plus the default library's t046 cancellation test. The [Goose harness](../src/test_memory_api.goose) reads the same Wasm fixtures and checks the observable results on the default engine. The [Store diagnostics](#decoded-store-diagnostics) check scalar, vector, shared and bulk events in Goose. The optional reference executor still runs only on Rust.
 
 - Integer checks cover wrapping arithmetic, bitwise operations, shifts, comparisons and unary operations at both widths. The full 64 KiB image changes at fuel budgets 5, 10 and 15. The call returns 42 at budget 17.
 - Scalar reads cover signed and unsigned extension, unaligned addresses, NaN payloads, independent host copies, shared imports, custom pages and 64-bit address overflow.

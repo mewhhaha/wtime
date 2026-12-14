@@ -350,7 +350,9 @@ fn borrowed_inputs() {
         let inst = load(eng,s,"performance/borrow/vector_immediates");
         let select = func(s,inst,"select");
         if budget < 6 {
+            wrt::reset_performance_counters(s);
             let out = wrt::invoke_handle(eng,s,select,[i(1)]);
+            require(wrt::performance_counters(s).source_dispatches == budget as u64,"select dispatch count");
             if budget < 5 {
                 require(out.err.kind == wtype::ErrorKind.ResourceLimit && out.err.msg == "fuel exhausted","select fuel");
             } else { require(result(s,out) == i(7),"select exact fuel"); }
