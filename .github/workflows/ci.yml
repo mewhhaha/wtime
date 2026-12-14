@@ -106,6 +106,7 @@ jobs:
           python3 -B scripts/check_control_maps.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_plans.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_compact.py .cache/rust-oracle --wtime-aot "$bootstrap"
+          python3 -B scripts/check_register.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_bindings.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_compact_memory.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_counters.py .cache/rust-oracle --wtime-aot "$bootstrap"

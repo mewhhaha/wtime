@@ -413,6 +413,7 @@ fn test_p130(fixtures: const u8[:]) {
     var rev: wrt::RegEdgeMove[>..] = [];
     var gvals: u64[>..] = [];
     var rev_plan = wrt::RegMovePlan {};
+    var graph: u8[>..] = [];
     for gcase in 4096 {
         let count = 2 + (gcase % 7);
         reqs.clear();
@@ -436,6 +437,10 @@ fn test_p130(fixtures: const u8[:]) {
         var rb = wrt::reg_budget_new(wrt::MAX_REG_WORK, wrt::MAX_REG_BYTES);
         assert(wrt::reg_prepare_move_plan(rev, count as u32, rb, rev_plan) == wrt::RegDeclined.Ok);
         assert(rev_plan.steps[..] == plan.steps[..]);
+        graph.clear();
+        format(graph, "graph ", gcase);
+        observe_moves(graph, plan.work, plan.retained_bytes, plan.scratch, plan.steps);
+        print(graph);
         total_steps += plan.steps.len;
         for st in plan.steps { if st.is_save { total_cycles += 1; } }
         total_work += plan.work;
@@ -1267,6 +1272,61 @@ fn test_p133_p138_p134_p144(fixtures: const u8[:]) {
 
 // ---- Corpus observer matching Rust byte-for-byte ----
 
+fn observed_type(t: wrt::RegNumericType) -> const u8[:] {
+    match t {
+        I32 => { return "I32"; },
+        I64 => { return "I64"; },
+        F32 => { return "F32"; },
+        F64 => { return "F64"; },
+    }
+}
+
+fn observe_moves(out: u8[>..]&, work: i64, bytes: i64, scratch: bool, steps: const wrt::RegMoveStep[:]) {
+    format(out, " M.", work, ".", bytes, if scratch { ".1" } else { ".0" });
+    for step in steps {
+        if step.is_save { format(out, " S.", step.from, ".", observed_type(step.ty)); }
+        else if step.from_scratch { format(out, " R.", step.to, ".", observed_type(step.ty)); }
+        else { format(out, " C.", step.from, ".", step.to, ".", observed_type(step.ty)); }
+    }
+}
+
+fn observe_body(out: u8[>..]&, f: const wrt::RegPreparedFn&) {
+    for pc in f.operations.len {
+        let e = f.events[pc];
+        format(out, " @", e.source_pc, ".", e.opcode, ".", e.fuel_charge,
+            if e.cancellation_checkpoint { ".1." } else { ".0." }, e.stack_start, ".",
+            e.stack_end, ".", e.succ_start, ".", e.succ_end);
+        let op = f.operations[pc];
+        if op.kind == wrt::ROP_EXIT_TO_DECODED { out.append(" decoded"); }
+        else if op.kind == wrt::ROP_MOVE { format(out, " move.", op.a, ".", op.b, ".", observed_type(op.in_ty)); }
+        else if op.kind == wrt::ROP_CONST { format(out, " const.", op.a, ".", op.b); }
+        else if op.kind == wrt::ROP_UNARY {
+            format(out, " unary.", op.opcode, ".", op.a, ".", op.b, ".", observed_type(op.in_ty), ".", observed_type(op.out_ty));
+        } else if op.kind == wrt::ROP_BINARY {
+            format(out, " binary.", op.opcode, ".", op.a, ".", op.b, ".", op.c, ".", observed_type(op.in_ty), ".", observed_type(op.out_ty));
+        } else if op.kind == wrt::ROP_JUMP { format(out, " jump.", op.a); }
+        else if op.kind == wrt::ROP_BRANCH { format(out, " branch.", op.a, ".", op.b, ".", op.c); }
+        else if op.kind == wrt::ROP_TABLE { format(out, " table.", op.a, ".", op.b, ".", op.c); }
+        else if op.kind == wrt::ROP_MEMORY { format(out, " memory.", op.a, ".", op.b, ".", op.c); }
+        else {
+            assert(op.kind == wrt::ROP_EXIT);
+            format(out, " exit.", op.a, ".", op.b);
+        }
+        let edges = f.pc_edges[pc];
+        for i in edges.start..edges.start + edges.len {
+            let edge = f.edge_plans[i];
+            format(out, " E.", edge.target);
+            observe_moves(out, edge.work, edge.retained_bytes, edge.scratch,
+                f.move_steps[edge.steps_start..edge.steps_start + edge.steps_len]);
+        }
+    }
+    for c in f.constants { format(out, " K.", observed_type(c.ty), ".", c.bits); }
+    for x in f.stack_slots { format(out, " V.", x.slot, ".", observed_type(x.ty)); }
+    for x in f.memory { format(out, " A.", x.memory, ".", x.offset, ".", x.align); }
+    for x in f.targets { format(out, " T.", x); }
+    for x in f.result_slots { format(out, " O.", x); }
+}
+
 fn observe_corpus() {
     let argv = args();
     var pool = wdec::Module {};
@@ -1276,6 +1336,7 @@ fn observe_corpus() {
     expect(wrt::engine_init(eng, cfg));
     var input: u8[>..] = [];
     var pm = wrt::RegPreparedModule {};
+    var body = wrt::RegPreparedFn {};
     var line: u8[>..] = [];
     for i in 2..argv.len {
         read_bytes(argv[i], input);
@@ -1284,12 +1345,14 @@ fn observe_corpus() {
         line.append("regmod");
         if wrt::reg_prepare_module(eng, m, pm) {
             format(line, " ", pm.slots.len, " ", pm.prepared_count);
-            for slot in pm.slots {
+            for slot, bi in pm.slots {
                 if !slot.present {
                     line.append(" -");
                 } else {
                     format(line, " P.", slot.ops_len, ".", slot.slots, ".", slot.program_work, ".", slot.program_bytes,
                            ".", slot.lowered_work, ".", slot.lowered_bytes, ".", slot.edge_plans_len);
+                    assert(wrt::reg_module_load_fn(pm, bi, body));
+                    observe_body(line, body);
                 }
             }
         }
