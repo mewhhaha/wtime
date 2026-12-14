@@ -16,6 +16,7 @@ import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.x64_library;
+import aot.library;
 import aot.store_encode;
 import aot.store_calls;
 import aot.store_integer;
@@ -380,10 +381,15 @@ fn x64_compile_func(
             memory = ins.a;
         }
         if memory != 0 {
-            if !store { return wtype::err_new(wtype::ErrorKind.DisabledFeature,"indexed memory requires a Store"); }
+            if !checked { return wtype::err_new(wtype::ErrorKind.DisabledFeature,"indexed memory requires a Store"); }
             let mt,_ = wdec::mod_memory_type(m,memory);
             memory64 = mt.index_type == wtype::IndexType.I64;
-            store_select_memory(a,memory);
+            if store { store_select_memory(a,memory); }
+            else {
+                let off = xl_view_offset(memory);
+                x64_mov_rm(a,true,R12,R15,off);
+                x64_mov_rm(a,true,R13,R15,off+8);
+            }
         } else if store && first_memory.shared && (ins.imm_kind == wdec::IMM_MEMARG ||
             ins.imm_kind == wdec::IMM_MEMLANE || op == 0x3f || op == 0xfc08 || op == 0xfc0a || op == 0xfc0b) {
             // A different Store may grow the memory while we are running.
@@ -833,6 +839,10 @@ fn x64_compile_func(
             x64_push(a,RAX);
         } else if store && op == 0x40 {
             store_grow(a,memory64,memory);
+        } else if op == 0x3F && memory != 0 {
+            x64_mov_rr(a,true,RAX,R13);
+            x64_shift_imm(a,true,5,RAX,16);
+            x64_push(a,RAX);
         } else if op == 0x3F {
             x64_mov_rm(a, true, RAX, R15, 0);
             x64_push(a, RAX);
@@ -869,6 +879,7 @@ fn x64_compile_func(
             x64_mov_mr(a, true, R15, 0, RDX);
             if first_memory.page_size_log2 != 0 { x64_shift_imm(a, true, 4, RDX, 16); }
             x64_mov_rr(a, true, R13, RDX);
+            if library_stack_trap >= 0 { x64_mov_mr(a,true,R15,XL_LENGTH,R13); }
             x64_push(a, RAX);
             x64_jmp(a, l_ok);
             x64_bind(a, l_fail);
@@ -1137,8 +1148,9 @@ fn x64_compile_func(
                 if !src64 { x64_mov_rr(a,false,RSI,RSI); }
                 if !memory64 { x64_mov_rr(a,false,RDI,RDI); }
                 if ins.a != ins.b {
-                    if !store { return wtype::err_new(wtype::ErrorKind.DisabledFeature,"indexed memory requires a Store"); }
-                    store_memory_desc(a,ins.b,R10);
+                    if !checked { return wtype::err_new(wtype::ErrorKind.DisabledFeature,"indexed memory requires a Store"); }
+                    if store { store_memory_desc(a,ins.b,R10); }
+                    else { x64_lea_disp(a,R10,R15,xl_view_offset(ins.b)); }
                     x64_mov_rm(a,true,R9,R10,8);
                     x64_mov_rm(a,true,R10,R10,0);
                 }
@@ -1178,7 +1190,13 @@ fn x64_compile_func(
             a.next_map += 1;
             a.collect_return = -1;
         }
-        if memory != 0 { store_mem_regs(a); }
+        if memory != 0 {
+            if store { store_mem_regs(a); }
+            else {
+                x64_mov_rm(a,true,R12,R15,XL_MEMORY);
+                x64_mov_rm(a,true,R13,R15,XL_LENGTH);
+            }
+        }
     }
 
     a.frame_end = a.code.len;
@@ -1446,19 +1464,22 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","") { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&, spectre: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 // The build-only embedding linker supplies its own import resolver.
 // Public wtime-aot never links native C pointer operations.
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&,
-    direct_name: const u8[:], direct_code: const u8[:]) -> wtype::Error {
+    direct_name: const u8[:], direct_code: const u8[:], spectre: bool) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
-    if library && (m.imported_funcs != m.imports.len || m.memories.len > 1) {
-        return wtype::err_new(wtype::ErrorKind.Link,"x64 library requires function imports and at most one memory");
+    var roles: u8[>..] = [];
+    if library {
+        if m.imported_funcs != m.imports.len { return wtype::err_new(wtype::ErrorKind.Link,"x64 library requires function imports"); }
+        let views = library_views(m,roles);
+        if !wtype::err_is_ok(views) { return views; }
     }
     var a = X64Asm {};
 
@@ -1520,7 +1541,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
                 x64_bind(a,func_lbls[imp_f_idx]);
-                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap) {
+                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap,roles) {
                     return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 library callback signature");
                 }
                 imp_f_idx += 1;
@@ -1555,14 +1576,15 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         scalar_end = store_drop_base(m)+(segments.len as u32);
     }
     let context_bytes = x64_global_layout(m,base,scalar_end,vectors);
-    if cdylib && context_bytes > 16384 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
+    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+    if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
     for i in m.imported_globals {
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
     }
     // Compile all defined functions
     for bi in m.bodies.len {
         let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
-            -1,-1,[],false,-1,[],segments,0,-1,[],false,stack_trap);
+            -1,-1,[],spectre,-1,[],segments,0,-1,[],false,stack_trap);
         if !wtype::err_is_ok(e) { return e; }
     }
 
@@ -1631,7 +1653,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             xl_status(a,8);
             syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
         } else {
-            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,sym_names,syms);
+            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms);
         }
 
         for ex in m.exports {
@@ -1644,7 +1666,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                     // Legacy direct calls lack an import callback and a way to
                     // carry multi-value or vector results. Keep only scalar names.
                     let name = wdec::mod_slice(m,ex.name);
-                    if name.len == 0 || (name.len >= 10 && name[..10] == "wtime_aot_") ||
+                    if roles.len > 1 || name.len == 0 || (name.len >= 10 && name[..10] == "wtime_aot_") ||
                         ft.len2 > 1 || x64_value_slots(m,ft.start1,ft.len1) != ft.len1 ||
                         x64_value_slots(m,ft.start2,ft.len2) != ft.len2 { continue; }
                     var nul = false;

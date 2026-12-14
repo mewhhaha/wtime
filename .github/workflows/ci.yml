@@ -151,7 +151,7 @@ jobs:
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_x64_library.py .cache/rust-oracle \
-            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
           python3 -B scripts/check_c_api.py .cache/rust-oracle --poll
           python3 -B scripts/check_c_api.py .cache/rust-oracle --core
           python3 -B scripts/check_store_original.py .cache/rust-oracle \

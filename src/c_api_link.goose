@@ -48,6 +48,6 @@ fn main() {
     var tick = waot::X64Asm {};
     waot::epoch_entry(tick);
     check(waot::compile_x64_with_linker(m,true,true,NUMBERS,PROCESS,pgo,out,
-        "wtime_engine_increment_epoch",tick.code,waot::c_binding));
+        "wtime_engine_increment_epoch",tick.code,false,waot::c_binding));
     if !write_file_atomic(argv[2],out) { exit(1); }
 }

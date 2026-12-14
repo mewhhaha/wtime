@@ -1,6 +1,8 @@
 namespace waot;
 
+import std;
 import types.types;
+import types.error;
 import decode.module;
 
 // Library Protocol v1 uses one-based trap codes on every target.
@@ -45,4 +47,103 @@ fn library_fixed_target(m: const wdec::Module&, funcs: const i64[:], name: const
         }
     }
     return target;
+}
+
+// Host view roles are properties of the memory index, including when
+// the same memory has several exported names.
+let VIEW_RO: u8 = 1;
+let VIEW_RW: u8 = 2;
+
+fn library_role(name: const u8[:]) -> u8 {
+    if name.len < 13 || (name.len > 13 && name[13] != '_') { return 0; }
+    if name[..13] == "squid:host_ro" { return VIEW_RO; }
+    if name[..13] == "squid:host_rw" { return VIEW_RW; }
+    return 0;
+}
+
+fn library_views(m: const wdec::Module&, roles: u8[>..]&) -> wtype::Error {
+    var message: u8[>..] = [];
+    roles.resize(m.memories.len,0);
+    for ex in m.exports {
+        if ex.kind != wtype::ExternalKind.Memory { continue; }
+        let role = library_role(wdec::mod_slice(m,ex.name));
+        if role == 0 { continue; }
+        if ex.index == 0 || ex.index >= roles.len {
+            return wtype::err_new(wtype::ErrorKind.Link,"host view must target extra memory >= 1");
+        }
+        let mt = m.memories[ex.index];
+        if mt.shared || mt.index_type != wtype::IndexType.I32 || mt.page_size_log2 != 16 ||
+            mt.limits.min != 0 || !mt.limits.has_max {
+            format(message,"host memory ",ex.index," requires non-shared memory32, min 0 and an explicit max");
+            return wtype::err_new(wtype::ErrorKind.Link,message);
+        }
+        if roles[ex.index] != 0 && roles[ex.index] != role {
+            format(message,"conflicting host memory roles on memory ",ex.index);
+            return wtype::err_new(wtype::ErrorKind.Link,message);
+        }
+        roles[ex.index] = role;
+    }
+    for i in 1..roles.len {
+        if roles[i] == 0 { return wtype::err_new(wtype::ErrorKind.Link,"extra library memory requires a host view"); }
+    }
+    if roles.len <= 1 { return wtype::err_ok(); }
+    for d in m.data {
+        if d.mode == wdec::SegmentModeKind.Active && d.mem_idx != 0 {
+            format(message,"x64: active data segment cannot initialize host memory ",d.mem_idx);
+            return wtype::err_new(wtype::ErrorKind.Link,message);
+        }
+    }
+    for ins in m.insns {
+        let op = ins.opcode;
+        let fixed = op == 0x40 || op == 0xfc08;
+        let store = (op >= 0x36 && op <= 0x3e) || op == 0xfd0b || (op >= 0xfd58 && op <= 0xfd5b);
+        if !fixed && !store && op != 0xfc0a && op != 0xfc0b { continue; }
+        let index = if store || op == 0xfc08 { ins.b } else { ins.a };
+        if index == 0 { continue; }
+        if roles[index] == VIEW_RO {
+            format(message,"x64: read-only host memory ",index," cannot be mutated");
+            return wtype::err_new(wtype::ErrorKind.Link,message);
+        }
+        if fixed {
+            format(message,"cannot grow or initialize host memory ",index);
+            return wtype::err_new(wtype::ErrorKind.Link,message);
+        }
+    }
+    return wtype::err_ok();
+}
+
+// A parallel call may target only a defined function in a static table.
+// A zero entry is null. Other entries hold a function index plus one.
+fn library_workers(m: const wdec::Module&, slots: u32[>..]&) -> u64 {
+    if m.tables.len == 0 || m.tables[0].ty.index_type == wtype::IndexType.I64 { return 0; }
+    for ins in m.insns {
+        if (ins.opcode == 0x26 || ins.opcode == 0xfc0e || ins.opcode == 0xfc0f ||
+            ins.opcode == 0xfc11) && ins.a == 0 { return 0; }
+        if ins.opcode == 0xfc0c && ins.b == 0 { return 0; }
+    }
+    let size = m.tables[0].ty.limits.min;
+    if size > 65536 { return size; }
+    slots.resize(size as i64,0);
+    for el in m.elements {
+        if el.mode != wdec::SegmentModeKind.Active || el.table_idx != 0 { continue; }
+        let offset = m.insns[el.offset_expr.start];
+        if el.offset_expr.len != 2 || offset.opcode != 0x41 ||
+            (offset.a as u64)+(el.items_len as u64) > size { continue; }
+        for i in el.items_len {
+            let item = m.elem_exprs[el.items_start+i];
+            let op = m.insns[item.start];
+            slots[offset.a+i] = if item.len == 2 && op.opcode == 0xd2 { op.a+1 } else { 0 };
+        }
+    }
+    return size;
+}
+
+fn library_worker_width(m: const wdec::Module&, entry: u32) -> u8 {
+    if entry <= m.imported_funcs { return 0; }
+    let ft = m.subtypes[m.functions[entry-1-m.imported_funcs]];
+    if ft.len1 != 4 || ft.len2 != 1 { return 0; }
+    let k = m.val_types[ft.start2].kind;
+    if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { return 0; }
+    for i in 4 { if m.val_types[ft.start1+i].kind != k { return 0; } }
+    return if k == wtype::ValKind.I64 { 8 } else { 4 };
 }

@@ -11,6 +11,7 @@ import aot.cache;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
+import aot.library;
 import aot.a64_codegen;
 import aot.c_codegen;
 import aot.rust_codegen;
@@ -163,9 +164,9 @@ fn main() {
         let _ = make_dir(cache_dir);
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // Revision 8 fixes x64 floating point and overlapping memory.copy.
-        let revision = if backend == "x64" { "/13/" }
-            else if backend == "aarch64" { "/12/" } else { "/6/" };
+        // Native revisions include host view support and the ActiveCall layout.
+        let revision = if backend == "x64" { "/14/" }
+            else if backend == "aarch64" { "/15/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -219,6 +220,10 @@ fn main() {
     let admitting = clock_ns();
     if native {
         for ex in m.exports {
+            if !cdylib && ex.kind == wtype::ExternalKind.Memory &&
+                waot::library_role(wdec::mod_slice(m,ex.name)) == waot::VIEW_RW {
+                fail_aot(4,"squid:host_rw requires a cdylib");
+            }
             if ex.kind == wtype::ExternalKind.Table || ex.kind == wtype::ExternalKind.Tag {
                 var msg: u8[>..] = [];
                 format(msg, backend, ": unsupported export \"", wdec::mod_slice(m, ex.name),
@@ -245,7 +250,7 @@ fn main() {
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
     if backend == "x64" {
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre);
     } else if backend == "aarch64" {
         ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact);
     } else if backend == "c" {
@@ -256,6 +261,7 @@ fn main() {
         fail_aot(1, "backend must be x64, aarch64, c, or rust");
     }
     if !wtype::err_is_ok(ce) {
+        if native && ce.kind == wtype::ErrorKind.Link { fail_aot(4,ce.msg); }
         var msg: u8[>..] = [];
         wtype::format_error(msg, ce);
         fail_aot(2, msg);

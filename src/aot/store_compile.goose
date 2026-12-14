@@ -12,6 +12,7 @@ import decode.decoder;
 import validate.validator;
 import aot.x64_asm;
 import aot.x64_codegen;
+import aot.library;
 import aot.pgo;
 import aot.store_calls;
 import aot.store_gc;
@@ -453,6 +454,12 @@ fn compile_validated_store(session: StoreSession&, eng: const wrt::Engine&, raw:
             error.append("::");
             store_quoted_name(error,wdec::mod_slice(eng.pool,imp.name_span));
             error.push(')');
+            return CompileOutcome.Failed;
+        }
+    }
+    for ex in eng.pool.exports {
+        if ex.kind == wtype::ExternalKind.Memory && library_role(wdec::mod_slice(eng.pool,ex.name)) == VIEW_RW {
+            error.append("wtime-aot x64 compile failed: squid:host_rw requires a cdylib");
             return CompileOutcome.Failed;
         }
     }

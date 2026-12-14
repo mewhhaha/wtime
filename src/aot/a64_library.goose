@@ -214,7 +214,8 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     a64_get_sp(a,6);
     a64_sub_imm(a,true,31,28,48);
     a64_str64_uoff(a,26,31,0);
-    a64_str64_uoff(a,6,31,8);
+    a64_str64_uoff(a,19,31,8); // ActiveCall.mem
+    a64_str64_uoff(a,6,31,40);
     a64_str64_uoff(a,31,31,16);
     a64_str64_uoff(a,30,31,24);
     a64_str64_uoff(a,22,31,32);
@@ -226,7 +227,7 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     a64_ldr64_uoff(a,30,31,24);
     a64_ldr64_uoff(a,20,26,LIB_LENGTH);
     a64_ldr64_uoff(a,1,31,16);
-    a64_ldr64_uoff(a,6,31,8);
+    a64_ldr64_uoff(a,6,31,40);
     a64_add_imm(a,true,31,6,0);
     a64_mov_imm64(a,2,1);
     a64_str64_uoff(a,2,26,LIB_STATE);
@@ -435,7 +436,7 @@ fn a64_fixed_call(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], name:
     a64_ldr64_uoff(a,24,26,LIB_TABLES);
     a64_library_stacks(a);
     if active {
-        a64_ldr64_uoff(a,6,9,8);
+        a64_ldr64_uoff(a,6,9,40);
         a64_add_imm(a,true,31,6,0);
         a64_ldr64_uoff(a,22,9,32);
     }

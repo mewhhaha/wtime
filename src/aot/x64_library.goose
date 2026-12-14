@@ -21,6 +21,7 @@ let XL_STATE: i32 = 80; // 0 idle, 1 guest executing, 2 host callback
 let XL_FLOOR: i32 = 88;
 let XL_DEPTH: i32 = 96;
 let XL_RESERVED: i32 = 104;
+let XL_WORKER_LEN: i32 = 112;
 let XL_STACK_TOP: i32 = 16384+8388608;
 
 fn xl_symbol(a: X64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
@@ -217,12 +218,21 @@ fn xl_switch(a: X64Asm&, active: bool) {
     x64_lea_disp(a,R14,R15,128);
     x64_mov_rm(a,true,R12,R15,XL_MEMORY);
     x64_mov_rm(a,true,R13,R15,XL_LENGTH);
-    if active { x64_mov_rm(a,true,RSP,R10,8); }
+    if active { x64_mov_rm(a,true,RSP,R10,24); }
     else { x64_lea_disp(a,RSP,R15,XL_STACK_TOP); }
 }
 
 // Guest returns and traps use the same path to resume a suspended callback.
 fn xl_resume(a: X64Asm&) {
+    let normal = x64_new_label(a);
+    x64_mov_rm(a,true,RSI,R15,XL_WORKER_LEN);
+    xl_zero(a,RSI,normal);
+    x64_mov_rr(a,true,R8,RAX);
+    x64_mov_rr(a,true,RDI,R15);
+    xl_unmap(a);
+    x64_mov_rr(a,true,RAX,R8);
+    xl_leave(a);
+    x64_bind(a,normal);
     let save = x64_new_label(a);
     x64_mov_mr(a,true,R15,XL_LENGTH,R13);
     x64_mov_rm(a,true,RDX,RSP,24);
@@ -238,7 +248,7 @@ fn xl_resume(a: X64Asm&) {
     xl_leave(a);
 }
 
-fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: u32, fail: i64) -> bool {
+fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: u32, fail: i64, roles: const u8[:]) -> bool {
     let ft = m.subtypes[imp.type_idx];
     if ft.len1 > 2 || ft.len2 > 1 { return false; }
     // Direct scalar exports have no callback channel. Preserve their
@@ -249,6 +259,9 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     x64_jcc(a,CC_NE,protocol);
     host_return(a,ft.len1 as i32,ft.len2 > 0);
     x64_bind(a,protocol);
+    if wdec::mod_slice(m,imp.module_span) == "squid:par" && wdec::mod_slice(m,imp.name_span) == "dispatch" {
+        xl_check_rw(a,roles,R15,fail);
+    }
     x64_mov_rm(a,true,RAX,R15,XL_CALLBACK);
     xl_zero(a,RAX,fail);
     x64_mov_ri32(a,RCX,0);
@@ -272,7 +285,8 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     a.code.append([0x0f,0xae,0x14,0x24]);
     x64_sub_ri(a,true,RSP,32);
     x64_mov_mr(a,true,RSP,0,R15);
-    x64_mov_mr(a,true,RSP,8,R11);
+    x64_mov_mr(a,true,RSP,8,R12); // ActiveCall.mem
+    x64_mov_mr(a,true,RSP,24,R11);
     x64_mov_ri32(a,RDX,0);
     x64_mov_mr(a,true,RSP,16,RDX);
     x64_mov_rm(a,true,RDI,R15,XL_USER);
@@ -283,7 +297,7 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     a.code.append([0x0f,0xae,0x54,0x24,36]); // restore guest MXCSR
     x64_mov_rm(a,true,R13,R15,XL_LENGTH);
     x64_mov_rm(a,true,RCX,RSP,16);
-    x64_mov_rm(a,true,RSP,RSP,8);
+    x64_mov_rm(a,true,RSP,RSP,24);
     x64_mov_ri32(a,RDX,1);
     x64_mov_mr(a,true,R15,XL_STATE,RDX);
     x64_test_rr(a,false,RAX,RAX);
@@ -390,6 +404,8 @@ fn xl_failure(a: X64Asm&, landing: i64, release: i64, exit: i64) {
     x64_jcc(a,CC_NE,resume);
     x64_mov_ri32(a,RAX,2);
     x64_bind(a,resume);
+    // A failed access may still have the host view in R12/R13.
+    x64_mov_rm(a,true,R13,R15,XL_LENGTH);
     xl_resume(a);
     x64_bind(a,constructing);
     x64_mov_rr(a,true,RDI,R15);
@@ -479,7 +495,7 @@ fn xl_fixed(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const
 }
 
 fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: bool,
-    init: i64, landing: i64, exit: i64, names: u8[>..]&, syms: ElfSym[>..]&) {
+    init: i64, landing: i64, exit: i64, roles: const u8[:], names: u8[>..]&, syms: ElfSym[>..]&) {
     let release = x64_new_label(a);
     xl_failure(a,landing,release,exit);
     xl_metadata(a,m,names,syms);
@@ -511,6 +527,16 @@ fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: b
     xl_fixed(a,m,funcs,"wtime:reset",true);
     xl_symbol(a,names,syms,"wtime_aot_active_get_global");
     xl_global(a,m,true,false);
+    xl_symbol(a,names,syms,"wtime_aot_bind_ro_memory");
+    xl_bind_view(a,m,roles,VIEW_RO,true,guards);
+    xl_symbol(a,names,syms,"wtime_aot_unbind_ro_memory");
+    xl_bind_view(a,m,roles,VIEW_RO,false,guards);
+    xl_symbol(a,names,syms,"wtime_aot_bind_rw_memory");
+    xl_bind_view(a,m,roles,VIEW_RW,true,guards);
+    xl_symbol(a,names,syms,"wtime_aot_unbind_rw_memory");
+    xl_bind_view(a,m,roles,VIEW_RW,false,guards);
+    xl_symbol(a,names,syms,"wtime_aot_call_pure_worker");
+    xl_worker(a,m,funcs,roles);
     syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
 }
 
@@ -542,5 +568,198 @@ fn xl_reservation(a: X64Asm&, m: const wdec::Module&, guards: bool, limit: i64, 
     x64_bind(a,ready);
     x64_mov_mr(a,true,R15,8,RSI);
     x64_shift_imm(a,true,4,RSI,shift);
-    if guards { x64_add_ri(a,true,RSI,131072); }
+    if guards {
+        // The entire memory32 effective address range, including the
+        // maximum offset and the guard, must be disjoint from host views.
+        if !wide { x64_mov_ri64(a,RSI,8589934592); }
+        x64_add_ri(a,true,RSI,131072);
+    }
+}
+
+// Extra memories use descriptors at the top of the context, in reverse
+// index order. Each records base, live byte length and the RW bound bit.
+fn xl_view_offset(index: u32) -> i32 {
+    if index == 0 { return XL_MEMORY; }
+    return 16384-24*(index as i32);
+}
+
+fn xl_check_rw(a: X64Asm&, roles: const u8[:], ctx: u8, fail: i64) {
+    for role,i in roles {
+        if role != VIEW_RW { continue; }
+        x64_mov_rm(a,true,RAX,ctx,xl_view_offset(i as u32)+16);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_NE,fail);
+    }
+}
+
+// Candidate [RDX,R8) is nonempty. Strict comparisons allow adjacent
+// spans. An empty binding still prevents dispatch when the role is RW.
+fn xl_disjoint(a: X64Asm&, base: i32, length: i32, leading: i32, fail: i64) {
+    let next = x64_new_label(a);
+    x64_mov_rm(a,true,RAX,RDI,length);
+    xl_zero(a,RAX,next);
+    x64_mov_rm(a,true,R10,RDI,base);
+    if leading != 0 { x64_sub_ri(a,true,R10,leading); }
+    x64_cmp_rr(a,true,R8,R10);
+    x64_jcc(a,CC_BE,next);
+    x64_add_rr(a,true,RAX,R10);
+    x64_cmp_rr(a,true,RDX,RAX);
+    x64_jcc(a,CC_B,fail);
+    x64_bind(a,next);
+}
+
+fn xl_bind_view(a: X64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8, bind: bool, guards: bool) {
+    let fail = x64_new_label(a);
+    let selected = x64_new_label(a);
+    let publish = x64_new_label(a);
+    xl_handle(a,false,fail);
+    for kind,i in roles {
+        if kind != role { continue; }
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RSI,i as i32);
+        x64_jcc(a,CC_NE,next);
+        x64_lea_disp(a,R9,RDI,xl_view_offset(i as u32));
+        if bind { x64_mov_ri64(a,R8,m.memories[i].limits.max<<16); }
+        x64_jmp(a,selected);
+        x64_bind(a,next);
+    }
+    x64_bind(a,fail);
+    xl_status(a,1);
+    x64_bind(a,selected);
+    if bind {
+        x64_cmp_rr(a,true,RCX,R8);
+        x64_jcc(a,CC_A,fail);
+        xl_zero(a,RCX,publish);
+        xl_zero(a,RDX,fail);
+        x64_mov_rr(a,true,R8,RDX);
+        x64_add_rr(a,true,R8,RCX);
+        x64_jcc(a,CC_B,fail);
+        xl_disjoint(a,XL_MEMORY,XL_RESERVED,if guards { 65536 } else { 0 },fail);
+        for kind,i in roles {
+            if i == 0 || (role == VIEW_RO && kind == VIEW_RO) { continue; }
+            let next = x64_new_label(a);
+            x64_cmp_ri(a,false,RSI,i as i32);
+            x64_jcc(a,CC_E,next);
+            let off = xl_view_offset(i as u32);
+            xl_disjoint(a,off,off+8,0,fail);
+            x64_bind(a,next);
+        }
+    } else {
+        x64_mov_ri32(a,RDX,0);
+        x64_mov_ri32(a,RCX,0);
+    }
+    x64_bind(a,publish);
+    x64_mov_mr(a,true,R9,0,RDX);
+    x64_mov_mr(a,true,R9,8,RCX);
+    if role == VIEW_RW {
+        x64_mov_ri32(a,RAX,if bind { 1 } else { 0 });
+        x64_mov_mr(a,true,R9,16,RAX);
+    }
+    xl_status(a,0);
+}
+
+// Worker threads share linear memory with the suspended guest. Each gets
+// a separate context, table copy, stack and trap return frame. The mapping
+// is released on both the normal and trap path by xl_resume.
+fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: const u8[:]) {
+    let fail = x64_new_label(a);
+    let bounds = x64_new_label(a);
+    let invalid = x64_new_label(a);
+    let enter = x64_new_label(a);
+    let failed = x64_new_label(a);
+    let done = x64_new_label(a);
+    xl_handle(a,true,fail);
+    xl_zero(a,RDX,fail);
+    xl_check_rw(a,roles,RDI,fail);
+    var slots: u32[>..] = [];
+    let size = library_workers(m,slots);
+    if size < 4294967296 {
+        x64_mov_ri32(a,RAX,size as u32);
+        x64_cmp_rr(a,false,RSI,RAX);
+        x64_jcc(a,CC_AE,bounds);
+    }
+    let table_bytes = table_offset(m,m.tables.len);
+    var targets: i64[>..] = [];
+    for entry,i in slots {
+        let width = library_worker_width(m,entry);
+        if width == 0 { continue; }
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RSI,i as i32);
+        x64_jcc(a,CC_NE,next);
+        x64_mov_ri32(a,R9,targets.len as u32);
+        x64_jmp(a,enter);
+        x64_bind(a,next);
+        targets.push(i);
+    }
+    x64_jmp(a,invalid);
+    x64_bind(a,fail);
+    xl_error(a,R8,19);
+    x64_bind(a,bounds);
+    xl_error(a,R8,3);
+    x64_bind(a,invalid);
+    xl_error(a,R8,4);
+    if targets.len == 0 { return; }
+    x64_bind(a,enter);
+    xl_enter(a,RCX,R8,3);
+    x64_mov_rr(a,true,RBP,RDI);
+    x64_mov_rr(a,true,RBX,RDX);
+    x64_mov_rr(a,false,R14,R9);
+    let length = (XL_STACK_TOP as u64)+table_bytes;
+    x64_mov_ri32(a,RAX,9);
+    x64_mov_ri32(a,RDI,0);
+    x64_mov_ri64(a,RSI,length);
+    x64_mov_ri32(a,RDX,3);
+    x64_mov_ri32(a,R10,0x22);
+    x64_mov_ri64(a,R8,0xffffffffffffffff);
+    x64_mov_ri32(a,R9,0);
+    x64_syscall(a);
+    x64_cmp_ri(a,true,RAX,-4095);
+    x64_jcc(a,CC_AE,failed);
+    x64_mov_rr(a,true,R15,RAX);
+    x64_mov_rr(a,true,RDI,RAX);
+    x64_mov_rr(a,true,RSI,RBP);
+    x64_mov_ri32(a,RCX,16384/8);
+    a.code.append([0xf3,0x48,0xa5]); // rep movsq
+    x64_mov_rm(a,true,RSI,R15,TABLE_BASE);
+    x64_lea_disp(a,RDI,R15,XL_STACK_TOP);
+    x64_mov_mr(a,true,R15,TABLE_BASE,RDI);
+    x64_mov_ri64(a,RCX,table_bytes/8);
+    a.code.append([0xf3,0x48,0xa5]);
+    x64_mov_ri64(a,RAX,length);
+    x64_mov_mr(a,true,R15,XL_WORKER_LEN,RAX);
+    x64_mov_ri32(a,RAX,0);
+    x64_mov_mr(a,true,R15,XL_CALLBACK,RAX);
+    x64_mov_mr(a,true,R15,XL_HOST_SP,RAX);
+    x64_mov_rm(a,true,RAX,R15,0);
+    x64_mov_mr(a,true,R15,8,RAX);
+    x64_lea_disp(a,RAX,R15,16384);
+    x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
+    x64_mov_rr(a,false,R9,R14);
+    xl_switch(a,false);
+    for slot,i in targets {
+        let next = x64_new_label(a);
+        let entry = slots[slot];
+        let wide = library_worker_width(m,entry) == 8;
+        if i+1 < targets.len {
+            x64_cmp_ri(a,false,R9,i as i32);
+            x64_jcc(a,CC_NE,next);
+        }
+        for arg in 4 {
+            x64_mov_rm(a,wide,RAX,RBX,(8*arg) as i32);
+            x64_push(a,RAX);
+        }
+        x64_call(a,funcs[entry-1]);
+        x64_pop(a,RAX);
+        if !wide { x64_mov_rr(a,false,RAX,RAX); }
+        x64_jmp(a,done);
+        x64_bind(a,next);
+    }
+    x64_bind(a,done);
+    xl_success(a,8);
+    x64_bind(a,failed);
+    x64_mov_rm(a,true,RDX,RSP,16);
+    x64_mov_ri32(a,RAX,19);
+    xl_optional(a,RDX,RAX,1);
+    x64_mov_ri32(a,RAX,2);
+    xl_leave(a);
 }

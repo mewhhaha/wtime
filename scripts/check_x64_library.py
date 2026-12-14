@@ -108,17 +108,113 @@ def check(reference, oracle, aot, tmp):
     print("All six original x64 library drivers passed for both producers", flush=True)
 
 
+def view_cases(reference, tmp):
+    directory = reference / "tools/wtime-aot/src/x64"
+    src = (directory / "tests_abi_faults.rs").read_text()
+    helpers = (directory / "tests_unit/helpers.rs").read_text()
+    rw = (directory / "tests_abi_faults/host_rw.rs").read_text()
+    pieces = [helpers[:helpers.index("pub(crate)")],
+              between(rw, "const COPY_DIRS:", "#[test]"),
+              between(rw, "fn admission_module(", "#[test]"), "fn main() {"]
+    for case, function, start, end in [
+        ("ro", "cdylib_host_ro_", "let push_sec =", "let err_x64 ="),
+        ("worker", "cdylib_call_pure_worker_", "let mut imp_p =", "let x64_bytes ="),
+    ]:
+        test = src[src.index("fn " + function):]
+        chunk = between(test, start, end)
+        pieces += ["{", chunk, f'std::fs::write("{case}.wasm", wasm).unwrap();']
+        if case == "ro":
+            pieces.append('std::fs::write("bad-store.wasm",bad_store_wasm).unwrap();')
+        pieces.append("}")
+        driver = between(test, 'const DRIVER_C: &str = r#"', '"#;').split('r#"', 1)[1]
+        (tmp / f"{case}.c").write_text(driver)
+    pieces += ['std::fs::write("rw.wasm",bindings_module()).unwrap();',
+               between(rw, "let roles =", "let cold ="),
+               between(rw, "let passive:", "    compile_wasm_to_x64_so(&ok"),
+               'std::fs::write("ok.wasm",ok).unwrap();',
+               '''let mut index = 0;
+               let mut reject = |bad: Vec<u8>, reason: &str| {
+                   index += 1;
+                   std::fs::write(format!("bad-{index}.wasm"),bad).unwrap();
+                   println!("{} {}", index, reason);
+               };''',
+               between(rw, "for mem in [1, 2]", "let store = X64CompileOptions"), "}"]
+    source = tmp / "views.rs"
+    source.write_text("\n".join(pieces).replace("super::tests_unit::", ""))
+    subprocess.run(["rustc", "--edition=2024", source, "-o", tmp / "views"], check=True, timeout=60)
+    rejected = subprocess.check_output([tmp / "views"], cwd=tmp, text=True, timeout=30)
+    for case in ("ro", "worker", "rw"):
+        driver = directory / "tests_abi_faults/host_rw_driver.c" if case == "rw" else tmp / (case + ".c")
+        subprocess.run(["cc", "-O1", "-o", tmp / case, driver, "-ldl", "-pthread"], check=True, timeout=60)
+    return [("store", "cannot be mutated"), *(line.split(" ", 1) for line in rejected.splitlines())]
+
+
+def compare_rejection(programs, args, reason, status):
+    results = []
+    for compiler in programs:
+        result = subprocess.run([compiler, *args], capture_output=True, text=True, timeout=60)
+        if result.returncode != status or reason not in result.stderr:
+            raise RuntimeError(f"{compiler} {args} expected {status}/{reason!r}, got {result.returncode}/{result.stderr!r}")
+        results.append((result.stdout, result.stderr))
+    if results[0] != results[1]:
+        raise RuntimeError(f"{args} outputs differ: {results}")
+
+
+def check_views(reference, oracle, aot, tmp):
+    rejected = view_cases(reference, tmp)
+    if len(rejected) != 18:
+        raise RuntimeError("Unexpected original host view fixture count")
+    for index, reason in rejected:
+        compare_rejection((oracle, aot), [tmp / f"bad-{index}.wasm", "--backend", "x64",
+                          "--cdylib", "-o", tmp / "bad.so"], reason, 4)
+    for compiler in (oracle, aot):
+        subprocess.run([compiler, tmp / "ok.wasm", "--backend", "x64", "--cdylib",
+                        "-o", tmp / "ok.so"], check=True, timeout=60)
+    for backend in ("x64", "aarch64"):
+        compare_rejection((oracle, aot), [tmp / "ok.wasm", "--backend", backend, "-o", tmp / "bad"],
+                          "squid:host_rw requires a cdylib", 4)
+    print(f"{len(rejected)} invalid host view modules matched exactly, one accepted by both libraries", flush=True)
+    for case in ("ro", "worker", "rw"):
+        wasm = tmp / f"{case}.wasm"
+        c_lib = auxiliary(reference, oracle, tmp, wasm, "c")
+        if case == "rw":
+            subprocess.run([tmp / case, c_lib, "c"], check=True, timeout=60)
+        for compiler in (oracle, aot):
+            libs = []
+            modes = {"x64": []}
+            if case != "worker":
+                modes["x64-hardened"] = ["--spectre-mitigations"]
+            if case == "rw":
+                modes["x64-guard"] = ["--guard-pages"]
+            for mode, flags in modes.items():
+                lib = tmp / f"{case}_{mode}.so"
+                subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", *flags, "-o", lib],
+                               check=True, timeout=60)
+                libs.append(lib)
+                if case == "rw":
+                    subprocess.run([tmp / case, lib, mode], check=True, timeout=60)
+            if case != "rw":
+                subprocess.run([tmp / case, *libs, c_lib], check=True, timeout=60)
+            print(f"{compiler} passed the original {case} driver", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--aot", type=Path, required=True)
+    parser.add_argument("--runner", type=Path, help="Goose wtime-run for the Store admission check")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         for compiler in (args.oracle, args.aot):
             library_probe(tmp, None, compiler.resolve(), None, "x64")
         check(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
+        check_views(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
+        if args.runner:
+            reference_runner = args.reference / "tools/wtime-component-host/target/debug/wtime-run"
+            compare_rejection((reference_runner, args.runner), ["compile", tmp / "ok.wasm",
+                              "-o", tmp / "store.cwasm"], "squid:host_rw requires a cdylib", 1)
 
 
 if __name__ == "__main__":
