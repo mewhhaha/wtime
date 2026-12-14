@@ -406,24 +406,20 @@ PLACEMENT_CASES = {
 }
 
 
-def placement_execution(suite, source):
-    """Keep the original test intact. Add a separate execution-only test
-    with Goose's ordinary shared-context layout and the same Rust host."""
-    name = PLACEMENT_CASES[suite]
-    start = source.index(f"fn {name}()")
-    body = source[source.index("{", start)+1:source.index("\n}", start)]
-    setup = body[:body.index("    let build = ")]
-    # The signed offsets in the original plan identify Rust machine
-    # code. Check recovery and the recursion limit in two real Goose
-    # layouts without applying those offsets to a different producer.
-    compile_module = """
-    let base = compile_layout(&engine, &wasm, &[], StoreContextRestore::Shared).unwrap();
-    let compiled = compile_layout(&engine, &wasm, &[1, 0], StoreContextRestore::Shared).unwrap();
-    assert_ne!(base.serialize().unwrap(), compiled.serialize().unwrap());
-"""
-    calls = body[body.index("    let depths = "):]
-    return (LAYOUT_ADAPTER + "\nuse wtime_aot_host::CrossModuleInline;\n"
-            + f"#[test]\nfn goose_{suite}_execution() {{" + setup + compile_module + calls + "\n}\n")
+def outline_profile(source):
+    # The fixture pins offsets in a particular compiler's unlinked bodies.
+    # Preserve the Rust inputs for a negative check before selecting the
+    # equivalent Goose instruction spans. Keep all original assertions.
+    source = source.replace("Module::new_with_store_context_restore_layout_and_outline(", "compile_outline(")
+    source = source.replace("Module::new_with_store_context_restore_and_layout(", "ordinary(")
+    source = source.replace("&NativeOutlinePlan", "&OutlineInputs")
+    marker = "    let base = build("
+    assert source.count(marker) == 1
+    return source.replace(marker, """
+    assert!(build(&OutlineInputs::new(vec![a,b]).unwrap()).unwrap_err().contains("digest mismatch"));
+    let a = goose_site_0();
+    let b = goose_site_1();
+""" + marker)
 
 
 def inventory(binary):
@@ -562,7 +558,8 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
             source = source.replace(ctor, adapter)
         bridge = LAYOUT_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_startup.rs.in").read_text()
     if suite == "native_outline":
-        bridge = placement_execution(suite, source)
+        source = outline_profile(source)
+        bridge = LAYOUT_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_outline.rs.in").read_text()
     if suite == "fast_compile":
         assert source.count("#[test]") == 9
         for args, disabled in (("&engine, bad", "none"), ("&engine, &bytes", "none"),
@@ -617,9 +614,6 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
             else:
                 print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
                 selection = (*cases, "dwarf_readelf_and_incremental")
-        elif suite == "native_outline" and label == "Goose":
-            print(f"Execution only. Goose profile assertions outstanding for {PLACEMENT_CASES[suite]}", flush=True)
-            selection = (f"goose_{suite}_execution",)
         run_selection(exe, host, env, selection)
     if extra:
         if scriptw_dir:

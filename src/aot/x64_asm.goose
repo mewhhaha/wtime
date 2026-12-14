@@ -82,7 +82,12 @@ struct X64Region {
     maps: i64 = 0,
 }
 
+struct X64LeafInstruction { start: i64, end: i64 }
+
 root struct X64Asm {
+    outlining: bool = false,
+    leaf_instructions: X64LeafInstruction[>..] = [],
+    short_guards: X64LeafInstruction[>..] = [],
     recording_layout: bool = false,
     splitting: bool = false,
     regions: X64Region[>..] = [],
@@ -270,21 +275,27 @@ fn x64_cdq(a: X64Asm&) { a.code.push(0x99); }
 fn x64_cqo(a: X64Asm&) { a.code.push(0x48); a.code.push(0x99); }
 
 fn x64_mov_rr(a: X64Asm&, w64: bool, dst: u8, src: u8) {
+    let start = a.code.len;
     x64_rex(a, w64, src, 0, dst);
     a.code.push(0x89);
     x64_modrm_reg(a, src, dst);
+    if a.outlining && dst != RSP && src != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_mov_ri64(a: X64Asm&, dst: u8, imm: u64) {
+    let start = a.code.len;
     x64_rex(a, true, 0, 0, dst);
     a.code.push(0xB8 | (dst & 7));
     binary::write_u64le(a.code, imm);
+    if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_mov_ri32(a: X64Asm&, dst: u8, imm: u32) {
+    let start = a.code.len;
     x64_rex(a, false, 0, 0, dst);
     a.code.push(0xB8 | (dst & 7));
     binary::write_u32le(a.code, imm);
+    if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_mov_ri_opt(a: X64Asm&, w64: bool, dst: u8, imm: u64) {
@@ -343,15 +354,19 @@ fn x64_lea_rip(a: X64Asm&, dst: u8, kind: u8, off: i64) {
 }
 
 fn x64_mov_rm(a: X64Asm&, w64: bool, dst: u8, base: u8, disp: i32) {
+    let start = a.code.len;
     x64_rex(a, w64, dst, 0, base);
     a.code.push(0x8B);
     x64_modrm_disp(a, dst, base, disp);
+    if a.outlining && dst != RSP && base != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_mov_mr(a: X64Asm&, w64: bool, base: u8, disp: i32, src: u8) {
+    let start = a.code.len;
     x64_rex(a, w64, src, 0, base);
     a.code.push(0x89);
     x64_modrm_disp(a, src, base, disp);
+    if a.outlining && src != RSP && base != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 // Indexed memory loads/stores [base + idx]
@@ -536,9 +551,11 @@ fn x64_store_disp8(a: X64Asm&, base: u8, disp: i32, src: u8) {
 
 // ALU r/r
 fn x64_alu_rr(a: X64Asm&, w64: bool, op: u8, dst: u8, src: u8) {
+    let start = a.code.len;
     x64_rex(a, w64, src, 0, dst);
     a.code.push(op);
     x64_modrm_reg(a, src, dst);
+    if a.outlining && dst != RSP && src != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_add_rr(a: X64Asm&, w64: bool, d: u8, s: u8) { x64_alu_rr(a, w64, 0x01, d, s); }
@@ -550,6 +567,7 @@ fn x64_cmp_rr(a: X64Asm&, w64: bool, d: u8, s: u8) { x64_alu_rr(a, w64, 0x39, d,
 fn x64_test_rr(a: X64Asm&, w64: bool, d: u8, s: u8) { x64_alu_rr(a, w64, 0x85, d, s); }
 
 fn x64_add_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
+    let start = a.code.len;
     x64_rex(a, w64, 0, 0, dst);
     if imm >= -128 && imm <= 127 {
         a.code.push(0x83);
@@ -560,9 +578,11 @@ fn x64_add_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
         x64_modrm_reg(a, 0, dst);
         binary::write_i32le(a.code, imm);
     }
+    if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_sub_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
+    let start = a.code.len;
     x64_rex(a, w64, 0, 0, dst);
     if imm >= -128 && imm <= 127 {
         a.code.push(0x83);
@@ -573,9 +593,11 @@ fn x64_sub_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
         x64_modrm_reg(a, 5, dst);
         binary::write_i32le(a.code, imm);
     }
+    if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_cmp_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
+    let start = a.code.len;
     x64_rex(a, w64, 0, 0, dst);
     if imm >= -128 && imm <= 127 {
         a.code.push(0x83);
@@ -586,6 +608,7 @@ fn x64_cmp_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
         x64_modrm_reg(a, 7, dst);
         binary::write_i32le(a.code, imm);
     }
+    if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start,a.code.len }); }
 }
 
 fn x64_alu_ri(a: X64Asm&, w64: bool, sub: u8, dst: u8, imm: i32) {

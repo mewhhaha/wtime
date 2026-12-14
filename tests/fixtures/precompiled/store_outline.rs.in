@@ -1,0 +1,112 @@
+use wtime_aot_host::CrossModuleInline;
+
+#[derive(Default)]
+struct OutlineInputs(Vec<NativeOutlineFunction>);
+impl OutlineInputs {
+    fn new(functions: Vec<NativeOutlineFunction>) -> Result<Self, String> {
+        NativeOutlinePlan::new(functions.clone())?;
+        Ok(Self(functions))
+    }
+}
+
+fn ordinary(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[u32]) -> Result<Module, String> {
+    compile_layout(engine,wasm,order,policy)
+}
+
+fn compile_outline(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[u32],
+                   inputs: &OutlineInputs) -> Result<Module,String> {
+    outline_image(engine,wasm,policy,order,inputs,"--outline")
+}
+
+fn outline_image(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[u32],
+                 inputs: &OutlineInputs, mode: &str) -> Result<Module,String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("outline.wasm");
+    let dst = dir.join("outline.cwasm");
+    let indices = dir.join("ordinals");
+    let options = dir.join("outline-plan");
+    std::fs::write(&src, wasm).unwrap();
+    std::fs::write(&indices, order.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    let mut hints = vec![];
+    for f in &inputs.0 {
+        hints.extend(f.defined_ordinal.to_le_bytes());
+        hints.extend(f.body_sha256);
+        hints.extend((f.sites.len() as u32).to_le_bytes());
+        for s in &f.sites {
+            hints.extend(s.start.to_le_bytes());
+            hints.extend(s.end.to_le_bytes());
+            hints.extend(s.group.to_le_bytes());
+        }
+    }
+    std::fs::write(&options, hints).unwrap();
+    if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+    let out = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
+        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(indices)
+        .arg(mode).arg(options)
+        .arg(if matches!(policy, StoreContextRestore::Shared) { "shared" } else { "inline" })
+        .output().unwrap();
+    if !out.status.success() {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!dst.exists());
+        return Err(String::from_utf8(out.stderr).unwrap());
+    }
+    let bytes = std::fs::read(dst).unwrap();
+    // SAFETY: this is the fresh compiler output for the same host configuration.
+    Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
+}
+
+// Pinned Goose body digests before relocation. The first pair moves
+// the load bounds calculation. The second moves the interrupt word
+// load and test, retaining the conditional branch in the caller.
+fn goose_site_0() -> NativeOutlineFunction {
+    profile_function(0, [96, 203, 59, 60, 75, 73, 124, 140, 188, 2, 26, 49, 216, 145, 39, 71, 155, 244, 244, 24, 230, 179, 189, 252, 38, 72, 240, 220, 116, 83, 213, 3], 0x1a6, 0x1ad, 0)
+}
+fn goose_site_1() -> NativeOutlineFunction {
+    profile_function(1, [211, 57, 166, 59, 167, 87, 253, 117, 32, 186, 74, 71, 33, 190, 116, 226, 113, 73, 24, 55, 49, 100, 216, 83, 136, 245, 62, 165, 201, 74, 194, 123], 0x7, 0xd, 1)
+}
+
+#[test]
+fn shared_helper_and_rejected_sites() {
+    let wasm = wat::parse_str(GUARD).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
+    let build = |functions| compile_outline(&engine,&wasm,StoreContextRestore::Shared,&[],&OutlineInputs(functions));
+    let mut both = goose_site_0();
+    both.sites.push(NativeOutlineSite { start: 0x1d0, end: 0x1d7, group: 0 });
+    let image = build(vec![both.clone()]).unwrap();
+    let bytes = image.serialize().unwrap();
+    // Two calls to one copy of "mov rdx,rax; add rdx,4; ret".
+    let helper = [0x48,0x89,0xc2,0x48,0x83,0xc2,0x04,0xc3];
+    let entries: Vec<_> = bytes.windows(helper.len()).enumerate()
+        .filter_map(|(i,b)| (b == helper).then_some(i)).collect();
+    assert_eq!(entries.len(),1);
+    let calls = bytes.windows(5).enumerate().filter(|(i,b)| {
+        b[0] == 0xe8 && *i as i64+5+i32::from_le_bytes(b[1..].try_into().unwrap()) as i64 == entries[0] as i64
+    }).count();
+    assert_eq!(calls,2);
+    let split = outline_image(&engine,&wasm,StoreContextRestore::Shared,&[],
+        &OutlineInputs(vec![both.clone()]),"--outline-split").unwrap();
+    assert_ne!(bytes,split.serialize().unwrap());
+    for image in [image,split] {
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &image, &[]).unwrap();
+        let run = inst.get_typed_func::<(i32,i32), i32>(&mut store,"run").unwrap();
+        assert_eq!(run.call(&mut store,(0,3)).unwrap(),10);
+    }
+    // Keep the correct digest while requesting a partial instruction, a
+    // branch, an overlapping span, an invalid group or an absent body.
+    let mut middle = goose_site_0();
+    middle.sites[0].start += 1;
+    let mut branch = goose_site_1();
+    branch.sites[0].end += 6;
+    let mut overlap = both;
+    overlap.sites[1].start = overlap.sites[0].start;
+    let mut group = goose_site_0();
+    group.sites[0].group = 65536;
+    let mut missing = goose_site_0();
+    missing.defined_ordinal = 2;
+    for (f,msg) in [(middle,"unproved instruction"), (branch,"unproved instruction"),
+                    (overlap,"invalid native outline site"), (group,"invalid native outline site"),
+                    (missing,"missing definition")] {
+        assert!(build(vec![f]).unwrap_err().contains(msg));
+    }
+}

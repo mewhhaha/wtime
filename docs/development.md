@@ -677,7 +677,7 @@ The [Store comparison](../scripts/check_store_original.py) builds ten original t
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
 ```
 
-The comparison checks the test names reported by each binary and requires every selected case to report a pass, except for the explicitly ignored benchmark. The original host loads each Goose image. The outline fixture still has a separate execution check while its profile API is missing.
+The comparison checks the test names reported by each binary and requires every selected case to report a pass, except for the explicitly ignored benchmark. The original host loads each Goose image. The placement fixtures use the original Rust assertions with profiles for the compiler that emitted each image.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
@@ -688,15 +688,17 @@ The comparison checks the test names reported by each binary and requires every 
 | `short_trap_guards.rs` | 1/1 | 1/1 | 0 |
 | `wave2_runtime.rs` | 26/26 | 23/23 | 3 Rust host tests without a Goose port |
 | `startup_layout.rs` | 1/1 | 1/1 | 0 |
-| `native_outline.rs` | 1/1 | Execution only | Outlining selected instructions, body digests and conflicting groups |
+| `native_outline.rs` | 1/1 | 1/1 | The two compilers use different signed instruction ranges |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
 | `store_suite.rs` | 39/39 | 39/39 | 13 |
 
 The [startup layout API](../src/aot/store_startup.goose) records half-open ELF byte ranges for each definition, its reachable blocks, its jump tables and the Store metadata. Call `waot::store_precompile_startup` with a null plan for ordinary placement. Keep the receipt with the exact image that produced it. The function’s `blocks` span indexes `layout.blocks` in reachable reverse postorder. An empty `cold` or `local_rodata` span means the fragment is absent. A plan supplies the input Wasm SHA-256, increasing definition ordinals and increasing hot block indices starting at zero. The compiler puts selected entry fragments first, followed by unselected definitions and cold fragments. It bypasses cached bodies to retain block labels.
 
-The [fixture adapter](../tests/fixtures/precompiled/store_startup.rs.in) passes the original plan inputs to Goose and reads the linked offsets back into the original Rust range types. The original assertions check byte-identical ordinary compilation, hot and cold placement, unchanged metadata and rejection of stale hashes and block counts. The Rust host reloads the split image and collects at all six jump-table destinations with seven keys. An additional check compares both cached bodies with a fresh build. A second test splits two functions with a loop, checks calls and fallthrough across fragments and rejects malformed hints. This covers Linux x64. Splitting with debug information and combining the startup plan with an outline plan remain open.
+The [fixture adapter](../tests/fixtures/precompiled/store_startup.rs.in) passes the original plan inputs to Goose and reads the linked offsets back into the original Rust range types. The original assertions check byte-identical ordinary compilation, hot and cold placement, unchanged metadata and rejection of stale hashes and block counts. The Rust host reloads the split image and collects at all six jump-table destinations with seven keys. An additional check compares both cached bodies with a fresh build. A second test splits two functions with a loop, checks calls and fallthrough across fragments and rejects malformed hints. This covers Linux x64. Splitting with debug information remains open.
 
-The outline fixture runs two distinct Goose function orders with a 64 KiB stack. It checks the bounds trap, interruption, recovery and identical recursion thresholds. The signed outline offsets in the original fixture identify Rust machine code. The Goose execution check does not apply those offsets.
+The [outline API](../src/aot/store_outline.goose) accepts non-overlapping native instruction ranges grouped by definition. `waot::store_precompile_outline` checks each SHA-256 digest against the unlinked body before patching displacements. The entry bridge is outside the digest. The compiler shares a helper for matching groups and updates the caller’s labels, fixups, collector return addresses and frame offsets. Only sequences of up to 24 recognized stack-neutral integer instructions are eligible. Stack-relative operands, interior labels, branches and safepoints are excluded. Rust also supports some stack-relative operands.
+
+The [outline fixture adapter](../tests/fixtures/precompiled/store_outline.rs.in) verifies that Goose rejects the Rust body digests before using separate pinned Goose digests and offsets. These cover a bounds calculation and the interrupt word load and test. The original host checks stale and conflicting requests, bounds traps, interrupts, recovery and identical recursion thresholds with a 64 KiB stack. A supplemental test checks that two calls target one helper in the linked image. It executes the same recursive function with and without a startup split and checks rejection of malformed instruction ranges, groups and definition ordinals.
 
 The [native profile](../src/aot/serialized.goose) accepts `ShortRun` and `FastCompile` as aliases for `Speed` through both configuration setters. The tests compare the resulting images byte for byte with the default. `None` skips the integer leaf and fixed-constructor optimizations. `SpeedAndSize` allows sharing fixed constructors at two eligible sites instead of eight. These settings affect cache reuse. The loader can still use a different optimization setting.
 

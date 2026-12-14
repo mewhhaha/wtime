@@ -6,6 +6,7 @@ import types.types;
 import runtime.digest;
 import aot.x64_asm;
 import aot.store_object;
+import aot.store_outline;
 
 // Hot block numbers are indices in the original reachable reverse
 // postorder. The input slices are borrowed only during compilation.
@@ -41,6 +42,7 @@ root struct NativeStartupLayout {
 struct StorePlacement {
     layout: NativeStartupLayout&? = null,
     startup: const NativeStartupPlan&? = null,
+    outline: const NativeOutlinePlan&? = null,
 }
 
 fn check_startup(plan: const NativeStartupPlan&, raw: const u8[:], count: i64, error: u8[>..]&) -> bool {

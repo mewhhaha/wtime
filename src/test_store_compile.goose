@@ -5,7 +5,9 @@ import aot.serialized;
 import aot.store_compile;
 import aot.store_session;
 import aot.store_startup;
+import aot.store_outline;
 import types.types;
+import runtime.digest;
 import aot.store_incremental;
 
 fn write_span(data: u8[>..]&, span: wtype::Span) {
@@ -52,12 +54,53 @@ fn startup_image(raw: const u8[:], order: const u32[:], options: const u8[:], re
     return true;
 }
 
+fn outline_image(raw: const u8[:], order: const u32[:], options: const u8[:], shared: bool, split: bool,
+                 out: u8[>..]&, error: u8[>..]&) -> bool {
+    var data: u8[>..] = [];
+    if !read_file(options,data) { exit(2); }
+    var sites: waot::NativeOutlineSite[>..] = [];
+    var functions: waot::NativeOutlineFunction[>..] = [];
+    var p: i64 = 0;
+    while p < data.len {
+        if data.len-p < 40 { exit(2); }
+        let n = binary::u32le(data,p+36) as i64;
+        if n > (data.len-p-40)/12 { exit(2); }
+        let base = sites.len;
+        for i in n {
+            let at = p+40+i*12;
+            sites.push(waot::NativeOutlineSite { binary::u32le(data,at),binary::u32le(data,at+4),binary::u32le(data,at+8) });
+        }
+        functions.push(waot::NativeOutlineFunction { binary::u32le(data,p),data[p+4..p+36],sites[base..] });
+        p += 40+12*n;
+    }
+    let plan = waot::NativeOutlinePlan { functions };
+    let profile = waot::StoreProfile {};
+    if !split { return waot::store_precompile_outline(raw,profile,out,error,shared,order,plan); }
+    // Derive a second profile from an unsplit receipt for this same build.
+    var original = waot::NativeStartupLayout {};
+    var image: u8[>..] = [];
+    if !waot::store_precompile_startup(raw,profile,image,error,shared,order,original,null,&plan) { return false; }
+    var digest: u8[>..] = [];
+    wrt::sha256(raw,digest);
+    let entry: u32[1] = [0];
+    var hints: waot::NativeStartupFunction[>..] = [];
+    for f in original.functions {
+        let n = f.blocks.end-f.blocks.start;
+        if n > 1 { hints.push(waot::NativeStartupFunction { f.defined_ordinal,n as u32,entry }); }
+    }
+    let startup = waot::NativeStartupPlan { digest,hints,true };
+    var packed = waot::NativeStartupLayout {};
+    if !waot::store_precompile_startup(raw,profile,out,error,shared,order,packed,&startup,&plan) { return false; }
+    if hints.len == 0 || packed.functions[hints[0].defined_ordinal].cold.end == 0 { exit(2); }
+    return true;
+}
+
 // Test bridge for options supplied by an embedding rather than the CLI.
 // Additional files carry layout ordinals, a WTPGO profile and inline
 // records (function indices, byte length, then a Wasm binary).
 fn main() {
     let argv = args();
-    if argv.len < 3 || (argv.len > 6 && argv.len != 8 && argv.len != 9 && argv.len != 10) { exit(2); }
+    if argv.len < 3 || (argv.len > 8 && argv.len != 9 && argv.len != 10) { exit(2); }
     var profile = waot::StoreProfile {};
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
@@ -122,6 +165,12 @@ fn main() {
         var data: u8[>..] = [];
         if !read_file(argv[3],data) || data.len%4 != 0 { exit(2); }
         for i in data.len/4 { order.push(binary::u32le(data,i*4)); }
+    }
+    if argv.len == 7 && (argv[4] == "--outline" || argv[4] == "--outline-split") {
+        var image: u8[>..] = [];
+        if !outline_image(raw,order,argv[5],argv[6] == "shared",argv[4] == "--outline-split",image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
     }
     if argv.len == 8 && argv[4] == "--startup" {
         var image: u8[>..] = [];

@@ -8,6 +8,7 @@ import aot.store_layout;
 import aot.store_inline;
 import aot.store_incremental;
 import aot.store_startup;
+import aot.store_outline;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -240,6 +241,11 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
+    let outline = placement.outline;
+    var pool = OutlinePool {};
+    if outline {
+        if !check_outlines(outline,m.functions.len,pool,error) { return false; }
+    }
     let layout = placement.layout;
     let startup = placement.startup;
     var adjacent = false;
@@ -389,8 +395,18 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         let body = a.code.len;
         if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
+            let local_labels = a.labels.len;
+            if pool.index.len != 0 && pool.index[i] >= 0 {
+                a.leaf_instructions.clear();
+                a.short_guards.clear();
+                a.outlining = true;
+            }
             let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
             if !wtype::err_is_ok(err) { return false; }
+            if outline {
+                if a.outlining && !outline_body(a,outline.functions[pool.index[i]],pool,body,local_labels,
+                                               base.fixes,base.maps,region,error) { return false; }
+            }
             if session.enabled { session_save(session,a,base); }
         }
         if layout { startup_definition(a,layout,i,region,fixes); }
@@ -407,6 +423,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         }
         startup_place(a,layout,first);
     }
+    emit_outline_pool(a,pool);
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
         store_import(a,m,m.subtypes[plan.func_types[i]],i,done,shared,stack);
@@ -656,15 +673,21 @@ fn store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, erro
     return store_precompile_session(session,raw,profile,out,error,omit_version,defined_order,inlines,pgo_data);
 }
 
+fn store_precompile_outline(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
+                            shared: bool, order: const u32[:], plan: const NativeOutlinePlan&) -> bool {
+    var session = StoreSession { shared_restore: shared, .. };
+    return store_precompile_session(session,raw,profile,out,error,false,order,[],"",StorePlacement { outline: plan, .. });
+}
+
 // Record the actual linked ELF placement. A null plan observes ordinary
 // compilation and must produce the same bytes as that compilation.
 fn store_precompile_startup(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
                             shared: bool, order: const u32[:], layout: NativeStartupLayout&,
-                            plan: const NativeStartupPlan&? = null) -> bool {
+                            plan: const NativeStartupPlan&? = null, outline: const NativeOutlinePlan&? = null) -> bool {
     layout.functions.clear();
     layout.blocks.clear();
     var session = StoreSession { shared_restore: shared, .. };
-    return store_precompile_session(session,raw,profile,out,error,false,order,[],"",StorePlacement { layout,plan });
+    return store_precompile_session(session,raw,profile,out,error,false,order,[],"",StorePlacement { layout,plan,outline });
 }
 
 fn store_precompile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,

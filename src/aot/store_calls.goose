@@ -441,6 +441,7 @@ fn store_import_guard(a: X64Asm&, exit: i64, last: i64&) {
     x64_test_rr(a,false,R11,R11);
     let delta = last-(a.code.len+2);
     if last >= 0 && delta >= -128 {
+        if a.outlining { a.short_guards.push(X64LeafInstruction { last,a.code.len+2 }); }
         a.code.push(0x75);
         a.code.push(delta as! u8);
     } else {
