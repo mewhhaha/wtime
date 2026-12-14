@@ -187,6 +187,8 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
         next += obj.fields_len;
     }
     s.gc_order.resize(live, 0);
+    s.gc_promoted = live;
+    s.host_nursery_used = 0;
     s.gc_vals.resize(next, wtype::Value {});
     s.gc_bytes = live * GC_HEADER + next * GC_FIELD;
     return CollectionStats { live: live, reclaimed: count - live };
@@ -220,15 +222,41 @@ fn sweep_exceptions(s: Store&, marked: const u8[:]) {
 
 // Trace exceptions and the heap together so cycles across the two arenas
 // can die. All marks are temporary until the whole walk has succeeded.
+fn retire_weak(s: Store&, slot: u32) {
+    let gen = s.weak_entries[slot].generation;
+    s.weak_entries[slot] = WeakEntry { generation: gen, .. };
+    if gen != 0xffffffffffffffff {
+        s.weak_entries[slot].generation += 1;
+        s.weak_free.push(slot);
+    }
+}
+
+// Temporary per-collection lists, indexed by object or external slot.
+// A conditional edge moves from its owner to its key at most once.
+struct ConditionalEdge {
+    next: i64,
+    key: wtype::RefVal,
+    value: wtype::RefVal,
+}
+
 fn store_collect(s: Store&) -> CollectionStats, wtype::Error {
     var escaped = false;
     return trace_store(s, InstantiationCheckpoint {}, escaped);
 }
 
+// All survivors are promoted by each successful sweep. Since allocation
+// order is stable, the old generation is a prefix of gc_order. Trace old
+// objects for young references, retaining even unrooted old objects until
+// the next major collection. External resources also wait for a major.
+fn store_collect_minor(s: Store&) -> CollectionStats, wtype::Error {
+    var escaped = false;
+    return trace_store(s, InstantiationCheckpoint {}, escaped, true);
+}
+
 // During rollback only roots that existed before instantiation and values
 // visible to the host count. Stop at an escaped function, tag or frame.
 // This walk never sweeps or changes any registrations in rollback mode.
-fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> CollectionStats, wtype::Error {
+fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bool = false) -> CollectionStats, wtype::Error {
     var objects: u8[>..] = [];
     var exceptions: u8[>..] = [];
     var continuations: u8[>..] = [];
@@ -238,6 +266,9 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
     exceptions.resize(s.exns.len, 0);
     continuations.resize(s.conts.len, 0);
     var pending: wtype::RefVal[>..] = [];
+    var waiting: i64[>..] = [];
+    var edges: ConditionalEdge[>..] = [];
+    var maps: u32[>..] = [];
     let cap = s.limits.max_gc_mark_work;
     var remaining = cap;
     var providers = cap;
@@ -257,7 +288,9 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
             if !external_valid(s, r) {
                 return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from trace_store;
             }
+            if external[r.idx] != 0 { return; }
             external[r.idx] = 1;
+            if waiting.len > 0 && waiting[objects.len+r.idx] >= 0 { pending.push(r); }
             return;
         }
         if gc_ref(r) {
@@ -282,6 +315,23 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
             objects[s.conts[r.idx].gc_slot] = 1;
         } else { return; }
         pending.push(r);
+    }
+    fn marked(r: wtype::RefVal) -> bool {
+        if gc_ref(r) { return objects[r.idx] != 0; }
+        if r.kind == wtype::RefKind.Extern { return external[r.idx] != 0; }
+        return r.kind == wtype::RefKind.I31;
+    }
+    fn mark_slot(r: wtype::RefVal) -> i64 {
+        return if r.kind == wtype::RefKind.Extern { objects.len+r.idx } else { r.idx as i64 };
+    }
+    fn conditional(owner: wtype::RefVal, key: wtype::RefVal, value: wtype::RefVal) {
+        if key.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.I31 { return; }
+        let missing = if !marked(owner) { owner } else { key };
+        if marked(missing) { enqueue(value); return; }
+        if waiting.len == 0 { waiting.resize(objects.len+external.len,-1); }
+        let slot = mark_slot(missing);
+        edges.push(ConditionalEdge { waiting[slot],key,value });
+        waiting[slot] = edges.len-1;
     }
     fn provider(v: wtype::Value) {
         if v.kind != wtype::ValKind.Ref { return; }
@@ -322,8 +372,38 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
     for root in s.roots {
         if root.object_only { charge(1); enqueue(root.value.ref_val); }
     }
+    if minor {
+        for j in s.gc_promoted {
+            let idx = s.gc_order[j];
+            let obj = s.gc_objs[idx];
+            if obj.continuation { objects[idx] = 1; continue; }
+            let kind = if obj.is_array { wtype::RefKind.Array } else { wtype::RefKind.Struct };
+            enqueue(wtype::RefVal { kind: kind, idx: idx, gen: obj.gen, owner: s.store_id, .. });
+        }
+        for c,i in s.conts {
+            if c.alive && objects[c.gc_slot] != 0 {
+                enqueue(wtype::RefVal { kind: wtype::RefKind.Cont, idx: i as u32, gen: c.gen, owner: s.store_id, .. });
+            }
+        }
+    }
+    for entry in s.weak_entries {
+        if !entry.live { continue; }
+        charge(1);
+        if !entry.weak { conditional(entry.owner,entry.key,entry.value); }
+    }
     while pending.len > 0 {
         let r = pending.pop();
+        if waiting.len > 0 && (gc_ref(r) || r.kind == wtype::RefKind.Extern) {
+            let slot = mark_slot(r);
+            var head = waiting[slot];
+            waiting[slot] = -1;
+            while head >= 0 {
+                let edge = edges[head];
+                head = edge.next;
+                conditional(r,edge.key,edge.value);
+            }
+        }
+        if r.kind == wtype::RefKind.Extern { continue; }
         if r.kind == wtype::RefKind.Exn {
             let ex = s.exns[r.idx];
             if cp.exposed && (ex.serial > cp.exceptions || ex.tag_addr >= cp.tags) {
@@ -358,6 +438,14 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
         } else {
             let obj = s.gc_objs[r.idx];
             charge(obj.fields_len);
+            if obj.weak_table {
+                maps.push(r.idx);
+                for j in (obj.fields_len/2) {
+                    let pos = obj.fields_start+2*j;
+                    conditional(r,s.gc_vals[pos].ref_val,s.gc_vals[pos+1].ref_val);
+                }
+                continue;
+            }
             for j in obj.fields_len {
                 let v = s.gc_vals[obj.fields_start + j];
                 if v.kind == wtype::ValKind.Ref {
@@ -369,8 +457,28 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&) -> Collec
         }
     }
     if cp.exposed { return CollectionStats {}, wtype::err_ok(); }
-    for i in s.externs.len {
-        if s.externs[i].alive && external[i] == 0 { retire_external(s, i); }
+    // Only retire handles and clear fields after the fixed point. Failed
+    // traces must leave the entire heap, including host resources, intact.
+    for entry,i in s.weak_entries {
+        if entry.live && (!marked(entry.owner) || !marked(entry.key)) { retire_weak(s,i as u32); }
+    }
+    for idx in maps {
+        let obj = s.gc_objs[idx];
+        for j in (obj.fields_len/2) {
+            let pos = obj.fields_start+2*j;
+            if !marked(s.gc_vals[pos].ref_val) {
+                let null_ref = wtype::val_ref(wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.None)));
+                s.gc_vals[pos] = null_ref;
+                s.gc_vals[pos+1] = null_ref;
+            }
+        }
+    }
+    if minor { s.gc_minor_count += 1; }
+    else {
+        s.gc_major_count += 1;
+        for i in s.externs.len {
+            if s.externs[i].alive && external[i] == 0 { retire_external(s, i); }
+        }
     }
     sweep_exceptions(s, exceptions);
     sweep_continuations(s, continuations);

@@ -1229,7 +1229,7 @@ def main() -> int:
         print("  [PASS] HPACK, Huffman, HTTP/2 headers, frames, continuations and window limits")
         hosts = build_test(tmp, "hosts", goosew, bootstrap)
         run([str(hosts), "--allow-files", "/", "--"])
-        print("  [PASS] typed host callbacks, vector recovery, scoped roots, packed arrays, exact imports, tags and nulls")
+        print("  [PASS] typed host callbacks, vector recovery, scoped roots, packed arrays, weak maps, minor GC, exact imports, tags and nulls")
         # Replace the empty env.collect from the WAST driver with a real host
         # callback. The descriptor must remain live in the captured segment.
         fixture = (ROOT / "tests/fixtures/interactions/captured-descriptor.wast").read_text()

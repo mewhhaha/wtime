@@ -46,6 +46,24 @@ fn close_roots(s: Store&, scope: RootScope&) -> wtype::Error {
     return wtype::err_ok();
 }
 
+// Schedule minor collections by the logical size of host allocations.
+// Interpreter Value storage still obeys the independent Store byte limit.
+// A zero budget keeps explicit-only collection for existing embedders.
+fn set_host_nursery(s: Store&, bytes: i64) -> wtype::Error {
+    if bytes < 0 { return wtype::err_new(wtype::ErrorKind.Host,"negative nursery size"); }
+    s.host_nursery_limit = bytes;
+    return wtype::err_ok();
+}
+
+fn field_width(storage: wtype::StorageType) -> i64 {
+    if storage.kind == wtype::StorageKind.I8 { return 1; }
+    if storage.kind == wtype::StorageKind.I16 { return 2; }
+    let kind = storage.val_type.kind;
+    if kind == wtype::ValKind.V128 { return 16; }
+    if kind == wtype::ValKind.I64 || kind == wtype::ValKind.F64 { return 8; }
+    return 4;
+}
+
 fn scope_object(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayout,
                 fields: const wtype::Value[:]) -> RootToken, wtype::Error {
     if layout.engine != eng.engine_id || s.engine_id != layout.engine || (scope.owner != 0 && scope.owner != s.store_id) {
@@ -61,14 +79,26 @@ fn scope_object(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayo
     if s.root_serial == 0xffffffffffffffff {
         return RootToken {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"root identity exhaustion");
     }
+    var size: i64 = 8;
     for value,i in fields {
         let field = eng.pool.fields[ty.start1+(if array { 0 } else { i })];
+        size += field_width(field.storage);
         if !value_matches(eng,s,layout.mod_id,value,wtype::storage_unpacked(field.storage)) {
             return RootToken {},wtype::err_new(wtype::ErrorKind.Host,"field type mismatch");
         }
     }
+    size = (size+7)& -8;
+    if s.host_nursery_limit > 0 && s.host_nursery_used > 0 && size > s.host_nursery_limit-s.host_nursery_used {
+        // Preserve references passed directly as initializer values.
+        let base = s.active_roots.len;
+        for v in fields { if traceable(v) { s.active_roots.push(v); } }
+        let _,collected = store_collect_minor(s);
+        s.active_roots.resize(base,wtype::Value {});
+        if !wtype::err_is_ok(collected) { return RootToken {},collected; }
+    }
     let refval,err = gc_allocate(s,layout.mod_id,layout.type_idx,array,fields,false,wtype::RefVal {});
     if !wtype::err_is_ok(err) { return RootToken {},err; }
+    if s.host_nursery_limit > 0 { s.host_nursery_used += size; }
     let token,e = gc_root(s,refval);
     if wtype::err_is_ok(e) {
         scope.owner = s.store_id;
@@ -188,4 +218,119 @@ fn with_i16_slice<Read>(eng: const Engine&, s: const Store&, token: RootToken) -
     for i in obj.fields_len { units.push(s.gc_vals[obj.fields_start+i].lo as! u16); }
     let view: const u16[:] = units;
     return Read(view),wtype::err_ok();
+}
+
+// The raw Goose representation is a Store-qualified slot and generation.
+// An unrooted copy is only usable until its object is collected.
+fn root_ref(s: const Store&, token: RootToken) -> wtype::RefVal, wtype::Error {
+    if token.store == s.store_id {
+        for entry in s.roots {
+            if entry.id == token.id && entry.value.kind == wtype::ValKind.Ref {
+                return entry.value.ref_val,validate_reference(s,entry.value.ref_val);
+            }
+        }
+    }
+    return wtype::RefVal {},wtype::err_new(wtype::ErrorKind.Host,"foreign or expired reference root");
+}
+
+fn weak_operand(s: const Store&, r: wtype::RefVal, optional: bool) -> bool {
+    if optional && (r.kind == wtype::RefKind.Null || r.kind == wtype::RefKind.I31) { return true; }
+    return (gc_ref(r) || r.kind == wtype::RefKind.Extern) && validate_reference(s,r).kind == wtype::ErrorKind.None;
+}
+
+fn insert_ephemeron(s: Store&, owner: wtype::RefVal, key: wtype::RefVal,
+                    value: wtype::RefVal, weak: bool = false) -> WeakHandle, wtype::Error {
+    if !weak_operand(s,owner,false) || !weak_operand(s,key,false) || !weak_operand(s,value,true)
+        || (weak && value.kind != wtype::RefKind.Null) {
+        return WeakHandle {},wtype::err_new(wtype::ErrorKind.Host,"invalid weak reference operands");
+    }
+    var slot = s.weak_entries.len as u32;
+    if s.weak_free.len > 0 { slot = s.weak_free.pop(); }
+    else {
+        if s.weak_entries.len >= s.limits.max_gc_mark_work || s.weak_entries.len >= 0xffffffff {
+            return WeakHandle {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"weak reference limit");
+        }
+        s.weak_entries.push(WeakEntry {});
+    }
+    let gen = s.weak_entries[slot].generation;
+    s.weak_entries[slot] = WeakEntry { gen,owner,key,value,weak,true };
+    return WeakHandle { s.store_id,slot,gen },wtype::err_ok();
+}
+
+fn weak_ref(s: Store&, owner: wtype::RefVal, target: wtype::RefVal) -> WeakHandle, wtype::Error {
+    return insert_ephemeron(s,owner,target,wtype::RefVal {},true);
+}
+
+fn weak_live(s: const Store&, handle: WeakHandle) -> bool, wtype::Error {
+    if handle.store != s.store_id { return false,wtype::err_new(wtype::ErrorKind.Host,"foreign weak handle"); }
+    return handle.slot < s.weak_entries.len && s.weak_entries[handle.slot].live
+        && s.weak_entries[handle.slot].generation == handle.generation,wtype::err_ok();
+}
+
+fn remove_weak(s: Store&, handle: WeakHandle) -> wtype::Error {
+    let live,err = weak_live(s,handle);
+    if live { retire_weak(s,handle.slot); }
+    return err;
+}
+
+fn upgrade_weak(s: Store&, scope: RootScope&, handle: WeakHandle) -> RootToken, bool, wtype::Error {
+    let live,err = weak_live(s,handle);
+    if !live { return RootToken {},false,err; }
+    let entry = s.weak_entries[handle.slot];
+    if !entry.weak || (scope.owner != 0 && scope.owner != s.store_id) {
+        return RootToken {},false,wtype::err_new(wtype::ErrorKind.Host,"expected weak reference and local scope");
+    }
+    let token,e = root_value(s,wtype::val_ref(entry.key),gc_ref(entry.key));
+    if !wtype::err_is_ok(e) { return RootToken {},false,e; }
+    scope.owner = s.store_id;
+    scope.tokens.push(token);
+    return token,true,wtype::err_ok();
+}
+
+enum EphemeronUpdate { Retired, Mismatch, Updated }
+
+fn ephemeron_value(s: const Store&, handle: WeakHandle) -> wtype::RefVal, bool, wtype::Error {
+    let live,err = weak_live(s,handle);
+    if !live { return wtype::RefVal {},false,err; }
+    let entry = s.weak_entries[handle.slot];
+    if entry.weak { return wtype::RefVal {},false,wtype::err_new(wtype::ErrorKind.Host,"expected ephemeron"); }
+    return entry.value,true,wtype::err_ok();
+}
+
+fn ephemeron_matches(s: const Store&, handle: WeakHandle, owner: wtype::RefVal, key: wtype::RefVal) -> bool,wtype::Error {
+    let live,err = weak_live(s,handle);
+    if !live { return false,err; }
+    let entry = s.weak_entries[handle.slot];
+    return !entry.weak && entry.owner == owner && entry.key == key,wtype::err_ok();
+}
+
+fn update_ephemeron(s: Store&, handle: WeakHandle, owner: wtype::RefVal, key: wtype::RefVal,
+                    value: wtype::RefVal) -> EphemeronUpdate,wtype::Error {
+    let live,err = weak_live(s,handle);
+    if !live { return EphemeronUpdate.Retired,err; }
+    let same,e = ephemeron_matches(s,handle,owner,key);
+    if !same { return EphemeronUpdate.Mismatch,e; }
+    if !weak_operand(s,value,true) {
+        return EphemeronUpdate.Mismatch,wtype::err_new(wtype::ErrorKind.Host,"invalid ephemeron value");
+    }
+    s.weak_entries[handle.slot].value = value;
+    return EphemeronUpdate.Updated,wtype::err_ok();
+}
+
+fn register_weak_table(eng: const Engine&, s: Store&, token: RootToken) -> wtype::Error {
+    let obj,err = rooted_object(eng,s,token);
+    if !wtype::err_is_ok(err) { return err; }
+    if !obj.is_array || obj.fields_len%2 != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,"expected array of key/value pairs");
+    }
+    let ty = eng_subtype(eng,obj.mod_id,obj.type_idx);
+    let field = eng.pool.fields[ty.start1];
+    let elem = wtype::storage_unpacked(field.storage);
+    if !field.mutable || elem.kind != wtype::ValKind.Ref || !elem.ref_type.nullable
+        || (elem.ref_type.heap.kind != wtype::HeapKind.Eq && elem.ref_type.heap.kind != wtype::HeapKind.Any) {
+        return wtype::err_new(wtype::ErrorKind.Host,"expected mutable eqref or anyref array");
+    }
+    let r,e = root_ref(s,token);
+    if wtype::err_is_ok(e) { s.gc_objs[r.idx].weak_table = true; }
+    return e;
 }

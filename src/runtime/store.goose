@@ -373,7 +373,26 @@ struct LinkEntry {
     val: ExternVal = ExternVal {},
 }
 
+// Weak references use the same two reachability conditions as an
+// ephemeron, but have no value edge. Slot generations invalidate copies
+// of a handle on removal, even when the owner and target are still live.
+struct WeakHandle {
+    store: u64 = 0,
+    slot: u32 = 0,
+    generation: u64 = 0,
+}
+
+struct WeakEntry {
+    generation: u64 = 1,
+    owner: wtype::RefVal = wtype::RefVal {},
+    key: wtype::RefVal = wtype::RefVal {},
+    value: wtype::RefVal = wtype::RefVal {},
+    weak: bool = false,
+    live: bool = false,
+}
+
 struct GcObjRec {
+    weak_table: bool = false,
     continuation: bool = false,
     is_array: bool = false,
     mod_id: i64 = 0,
@@ -573,8 +592,15 @@ root struct Store {
     gc_objs: GcObjRec[>..] = [],
     gc_vals: wtype::Value[>..] = [],
     gc_free: u32[>..] = [],
+    weak_entries: WeakEntry[>..] = [],
+    weak_free: u32[>..] = [],
     gc_order: u32[>..] = [],
     gc_bytes: i64 = 0,
+    gc_promoted: i64 = 0,
+    gc_major_count: u64 = 0,
+    gc_minor_count: u64 = 0,
+    host_nursery_limit: i64 = 0,
+    host_nursery_used: i64 = 0,
     root_serial: u64 = 0,
     roots: RootEntry[>..] = [],
     published: wtype::Value[>..] = [],

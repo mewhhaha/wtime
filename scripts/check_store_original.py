@@ -151,6 +151,8 @@ HOST_PORTS = (
     "nested_root_scopes_keep_outer_roots_and_reject_cross_engine_layouts",
     "packed_i16_array_borrow_preserves_units_and_checks_store_and_storage",
     "packed_i8_array_has_zeroed_padding_after_collection",
+    "weak_anyref_ephemeron_chains_weakmap_table_and_externref_finalization",
+    "generational_minor_gc_weakmap_ephemeron_and_externref_semantics",
 )
 STORE_CASES = (
     SPILL,

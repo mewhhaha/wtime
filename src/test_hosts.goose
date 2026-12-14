@@ -10,6 +10,7 @@ import runtime.exec;
 import runtime.host;
 import runtime.host_gc;
 import runtime.gc;
+import runtime.externals;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print("host functions: ", label); exit(1); }
@@ -422,6 +423,8 @@ fn scoped_objects() {
 }
 
 fn main() {
+    weak_references();
+    young_references();
     scoped_objects();
     wide_callback();
     interrupted_recursion();
@@ -431,4 +434,269 @@ fn main() {
     results();
     resource_handles();
     resource_limits();
+}
+
+fn raw_ref(s: const wrt::Store&, token: wrt::RootToken) -> wtype::RefVal {
+    let v,e = wrt::root_ref(s,token);
+    check(succeeded(e),"root reference");
+    return v;
+}
+
+fn weak_alive(s: const wrt::Store&, handle: wrt::WeakHandle) -> bool {
+    let live,e = wrt::weak_live(s,handle);
+    check(succeeded(e),"weak handle lookup");
+    return live;
+}
+
+fn weak_target(s: wrt::Store&, handle: wrt::WeakHandle) -> wtype::RefVal {
+    var scope = wrt::RootScope {};
+    let token,live,e = wrt::upgrade_weak(s,scope,handle);
+    check(succeeded(e),"weak upgrade");
+    if !live { return wtype::RefVal {}; }
+    let r = raw_ref(s,token);
+    check(succeeded(wrt::close_roots(s,scope)),"close upgrade scope");
+    return r;
+}
+
+fn check_gc(s: wrt::Store&) {
+    let _,e = wrt::store_collect(s);
+    check(succeeded(e),"successful host collection");
+}
+
+fn field_word(eng: const wrt::Engine&, s: wrt::Store&, r: wtype::RefVal, idx: i64) -> u64 {
+    var token,e = wrt::gc_root(s,r);
+    check(succeeded(e),"root field receiver");
+    let field,err = wrt::host_field(eng,s,token,idx);
+    check(succeeded(err) && succeeded(wrt::release_root(s,token)),"read field");
+    return field.lo;
+}
+
+fn weak_references() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    // (struct (field (mut eqref)) (field i32)), (array (mut eqref))
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,10,2,0x5f,2,0x6d,1,0x7f,0,0x5e,0x6d,1]);
+    let record,er = wrt::gc_layout(eng,m,0);
+    let array,ea = wrt::gc_layout(eng,m,1);
+    check(succeeded(er) && succeeded(ea),"weak layouts");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    var outer = wrt::RootScope {};
+    var inner = wrt::RootScope {};
+    let nil = wtype::val_ref(wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.None)));
+    fn make(scope: wrt::RootScope&, n: i32, link: wtype::Value) -> wtype::RefVal {
+        let t,e = wrt::scope_object(eng,s,scope,record,[link,wtype::val_i32(n)]);
+        check(succeeded(e),"weak object");
+        return raw_ref(s,t);
+    }
+    let owner = make(outer,1,nil);
+    fn weak(r: wtype::RefVal) -> wrt::WeakHandle {
+        let h,e = wrt::weak_ref(s,owner,r);
+        check(succeeded(e),"weak create");
+        return h;
+    }
+    fn pair(k: wtype::RefVal, v: wtype::RefVal) -> wrt::WeakHandle {
+        let h,e = wrt::insert_ephemeron(s,owner,k,v);
+        check(succeeded(e),"ephemeron create");
+        return h;
+    }
+    fn retain(r: wtype::RefVal) -> wrt::RootToken {
+        let t,e = wrt::gc_root(s,r);
+        check(succeeded(e),"own weak target");
+        return t;
+    }
+    fn drop_inner() {
+        check(succeeded(wrt::close_roots(s,inner)),"close weak scope");
+    }
+    let dead = weak(make(inner,42,nil));
+    drop_inner();
+    check_gc(s);
+    let target = make(inner,99,nil);
+    let live = weak(target);
+    var owned = retain(target);
+    drop_inner();
+    for pass in 6 {
+        check_gc(s);
+        let r = weak_target(s,live);
+        check(r == target && field_word(eng,s,r,1) == 99,"retained weak target");
+        check(weak_target(s,dead).kind == wtype::RefKind.Null,"no revival on reused weak slot");
+    }
+    check(succeeded(wrt::release_root(s,owned)),"drop long lived target");
+    check_gc(s);
+    check(!weak_alive(s,live),"collected weak target");
+
+    let a = make(inner,10,nil);
+    let b = make(inner,20,nil);
+    let c = make(inner,30,nil);
+    let bc = pair(b,c);
+    let ab = pair(a,b);
+    let wc = weak(c);
+    let ck = make(inner,55,nil);
+    let cv = make(inner,66,wtype::val_ref(ck));
+    let cycle = pair(ck,cv);
+    let wk = weak(ck);
+    owned = retain(a);
+    drop_inner();
+    check_gc(s);
+    check(!weak_alive(s,cycle) && !weak_alive(s,wk),"collect key reachable only from value");
+    check(weak_alive(s,ab) && weak_alive(s,bc) && field_word(eng,s,weak_target(s,wc),1) == 30,"reverse chain");
+    check(succeeded(wrt::release_root(s,owned)),"release head");
+    check_gc(s);
+    check(!weak_alive(s,ab) && !weak_alive(s,bc) && !weak_alive(s,wc),"release chain");
+
+    let k = make(inner,7,nil);
+    let ext,ee = wrt::create_owned_extern_ref(s,42,99);
+    var boxed = ext.ref_val;
+    wrt::convert_extern(boxed,false);
+    let held = pair(k,boxed);
+    wrt::release_published(s,[ext]);
+    owned = retain(k);
+    drop_inner();
+    var drops: i64 = 0;
+    fn collect_resources() {
+        let _,e = wrt::store_collect_with_release(s) { id,resource =>
+            check(id == 42 && resource == 99,"released resource identity");
+            drops += 1;
+        };
+        check(succeeded(e),"collect externref");
+    }
+    collect_resources();
+    check(succeeded(ee) && weak_alive(s,held) && drops == 0,"ephemeron protects external");
+    check(succeeded(wrt::release_root(s,owned)),"release external key");
+    collect_resources();
+    check(!weak_alive(s,held) && drops == 1,"release external exactly once");
+
+    let table,et = wrt::scope_object(eng,s,outer,array,[nil;4]);
+    check(succeeded(et) && succeeded(wrt::register_weak_table(eng,s,table)),"register weak map");
+    let key = make(inner,101,nil);
+    let v1 = make(inner,202,nil);
+    let k2 = make(inner,303,nil);
+    let v2 = make(inner,404,nil);
+    let entries: wtype::RefVal[4] = [key,v1,k2,v2];
+    for r,i in entries { check(succeeded(wrt::host_set_field(eng,s,table,i,wtype::val_ref(r))),"set weak map"); }
+    let w1 = weak(v1);
+    let w2 = weak(v2);
+    owned = retain(key);
+    drop_inner();
+    fn get(i: i64) -> wtype::RefVal {
+        let v,e = wrt::host_field(eng,s,table,i);
+        check(succeeded(e),"weak table get");
+        return v.ref_val;
+    }
+    let cap = s.limits.max_gc_mark_work;
+    s.limits.max_gc_mark_work = 12;
+    let _,limited = wrt::store_collect(s);
+    s.limits.max_gc_mark_work = cap;
+    check(limited.kind == wtype::ErrorKind.ResourceLimit && get(2) == k2 && weak_alive(s,w2),"failed trace leaves weak map intact");
+    for pass in 3 {
+        check_gc(s);
+        check(get(0) == key && field_word(eng,s,get(1),1) == 202 && weak_target(s,w1) == v1,"live weak map pair");
+        check(get(2).kind == wtype::RefKind.Null && get(3).kind == wtype::RefKind.Null && !weak_alive(s,w2),"dead weak map pair");
+    }
+    check(succeeded(wrt::release_root(s,owned)),"release table key");
+    check_gc(s);
+    check(get(0).kind == wtype::RefKind.Null && get(1).kind == wtype::RefKind.Null && !weak_alive(s,w1),"clear last pair");
+
+    let imm = wtype::ref_i31(7);
+    let _,bad = wrt::weak_ref(s,owner,imm);
+    let _,bad_nil = wrt::insert_ephemeron(s,owner,nil.ref_val,imm);
+    check(!succeeded(bad) && !succeeded(bad_nil),"reject immediate targets and null keys");
+    let raw = make(outer,88,nil);
+    let h = pair(raw,nil.ref_val);
+    let mismatch,em = wrt::update_ephemeron(s,h,owner,owner,imm);
+    let updated,eu = wrt::update_ephemeron(s,h,owner,raw,imm);
+    let value,present,ev = wrt::ephemeron_value(s,h);
+    check(succeeded(em) && mismatch == wrt::EphemeronUpdate.Mismatch && succeeded(eu)
+          && updated == wrt::EphemeronUpdate.Updated && succeeded(ev) && present && value == imm,"match before update");
+    var other = wrt::Store {};
+    wrt::store_init(other,eng);
+    let _,ef = wrt::ephemeron_matches(other,h,owner,raw);
+    check(!succeeded(ef) && succeeded(wrt::remove_weak(s,h)),"reject foreign and remove local entry");
+    let retired,ex = wrt::update_ephemeron(s,h,owner,raw,imm);
+    check(succeeded(ex) && retired == wrt::EphemeronUpdate.Retired,"stale update");
+    check(succeeded(wrt::close_roots(s,outer)),"release weak owners");
+}
+
+// Original generational_minor_gc_weakmap_ephemeron_and_externref_semantics.
+// Use a 128 KiB nursery as in the 256 KiB initial Rust heap.
+fn young_references() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,13,3,0x5f,2,0x7f,1,0x6f,1,0x5e,0x6e,1,0x5e,0x78,1]);
+    let record,er = wrt::gc_layout(eng,m,0);
+    let array,ea = wrt::gc_layout(eng,m,1);
+    let bytes,eb = wrt::gc_layout(eng,m,2);
+    check(succeeded(er) && succeeded(ea) && succeeded(eb),"generational layouts");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    check(succeeded(wrt::set_host_nursery(s,128*1024)),"enable host nursery");
+    var old = wrt::RootScope {};
+    var young = wrt::RootScope {};
+    var held = wrt::RootScope {};
+    let nil = wtype::val_ref(wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.None)));
+    let noext = wtype::val_ref(wtype::ref_null(wtype::heap_abstract(wtype::HeapKind.NoExtern)));
+    fn make(scope: wrt::RootScope&, n: i32) -> wtype::RefVal {
+        let t,e = wrt::scope_object(eng,s,scope,record,[wtype::val_i32(n),noext]);
+        check(succeeded(e),"young object");
+        return raw_ref(s,t);
+    }
+    let ext,e0 = wrt::create_owned_extern_ref(s,1,10);
+    let unused,e1 = wrt::create_owned_extern_ref(s,2,20);
+    let holder,e2 = wrt::scope_object(eng,s,held,record,[wtype::val_i32(99),ext]);
+    check(succeeded(e0) && succeeded(e1) && succeeded(e2),"create resources");
+    wrt::release_published(s,[ext,unused]);
+    let wm,e3 = wrt::scope_object(eng,s,old,array,[nil;6]);
+    check(succeeded(e3) && succeeded(wrt::register_weak_table(eng,s,wm)),"generational map");
+    let owner = make(old,1);
+    let key = make(old,2);
+    var drops: u64 = 0;
+    fn major() {
+        let _,e = wrt::store_collect_with_release(s) { id,resource =>
+            check(id*10 == resource,"major release identity");
+            drops += resource;
+        };
+        check(succeeded(e),"major collection");
+    }
+    major();
+    check(drops == 20 && s.gc_major_count == 1,"promote old generation");
+    let old_value = make(young,777);
+    let young_key = make(held,888);
+    let young_value = make(young,889);
+    let dead_key = make(young,666);
+    let dead_value = make(young,667);
+    let via_edge = make(young,555);
+    let entries: wtype::RefVal[6] = [key,old_value,young_key,young_value,dead_key,dead_value];
+    for r,i in entries { check(succeeded(wrt::host_set_field(eng,s,wm,i,wtype::val_ref(r))),"old map young values"); }
+    let live,el = wrt::insert_ephemeron(s,owner,key,via_edge);
+    let dead,ed = wrt::insert_ephemeron(s,owner,dead_key,dead_value);
+    let wl,ew = wrt::weak_ref(s,owner,young_key);
+    let wd,ex = wrt::weak_ref(s,owner,dead_key);
+    check(succeeded(el) && succeeded(ed) && succeeded(ew) && succeeded(ex),"register young references");
+    check(succeeded(wrt::close_roots(s,young)),"release temporary young roots");
+    var data: u8[>..] = [];
+    data.resize(24*1024,3);
+    for pass in 12 {
+        let _,e = wrt::scope_i8_array(eng,s,young,bytes,data);
+        check(succeeded(e) && succeeded(wrt::close_roots(s,young)),"short lived packed array");
+    }
+    check(s.gc_minor_count >= 2 && s.gc_major_count == 1 && drops == 20 && wrt::external_valid(s,ext.ref_val),"minor collections only");
+    fn get(i: i64) -> wtype::RefVal {
+        let v,e = wrt::host_field(eng,s,wm,i);
+        check(succeeded(e),"generational table get");
+        return v.ref_val;
+    }
+    check(field_word(eng,s,get(1),0) == 777 && field_word(eng,s,get(3),0) == 889,"old and young keys");
+    check(get(4).kind == wtype::RefKind.Null && get(5).kind == wtype::RefKind.Null,"clear young pair");
+    let ev,present,ee = wrt::ephemeron_value(s,live);
+    check(succeeded(ee) && present && field_word(eng,s,ev,0) == 555 && !weak_alive(s,dead),"minor ephemerons");
+    check(weak_target(s,wl) == young_key && weak_target(s,wd).kind == wtype::RefKind.Null,"minor weak targets");
+    let promoted = raw_ref(s,holder);
+    check(succeeded(wrt::close_roots(s,held)),"release old holder");
+    let _,em = wrt::store_collect_minor(s);
+    check(succeeded(em) && succeeded(wrt::gc_check(s,promoted)) && weak_alive(s,wl),"unrooted old objects survive minor");
+    major();
+    check(drops == 30 && !weak_alive(s,wl) && !succeeded(wrt::gc_check(s,promoted)),"major releases old generation");
+    check(succeeded(wrt::close_roots(s,old)),"close old roots");
 }
