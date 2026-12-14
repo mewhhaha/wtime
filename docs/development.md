@@ -157,6 +157,14 @@ Run `python3 -B scripts/check_numeric_cases.py /path/to/rust-checkout` for the f
 
 All 24,421 calls match Rust `2fe6f48` on Linux x64. Initially 16 trapping conversions of NaNs disagreed on the message. The eight trapping instructions now report `invalid integer conversion`. The [snapshot checks](#charged-instruction-snapshots) also cover divide and conversion traps with exactly enough fuel to reach the trapping instruction.
 
+### Instruction results and diagnostics
+
+Run `python3 -B scripts/check_instructions.py /path/to/rust-checkout` for 19 Rust library tests. The [adapter](../scripts/check_instructions.py) uses the Rust test module builder, counting loop and original fused and unfused call sequences. It sends the Wasm bytes, limits and arguments to the [Goose runner](../src/test_instructions.goose). The comparison checks compilation messages and byte offsets, scalar and vector bits, both halves of wide arithmetic results, trap codes and fuel errors. It reads 128 bytes after each fused and unfused call, including calls interrupted by a trap.
+
+Against Rust `2fe6f48`, all 624 results match on Linux x64. Goose `b1dd0de` differed on 126 invalid SIMD modules. The validator now checks alignment, lane, memory index and offset in that order before checking operands. The cases include all 22 vector memory instructions and all three invalid high bits at each of the 16 shuffle positions. A separate local `wtime-cli check` comparison matched status, stdout and stderr on all 183 invalid SIMD modules.
+
+The runner checks that compilation emits no eager register bytecode and repeats short and long loops in the same Store. It compares observable results before and after repeated calls. Rust queries its private heat counters, forces lowering in part of its fused test and checks when code appears in its cache. The Goose comparison does not reproduce those internal scheduling checks.
+
 ### Representative runtime workloads
 
 Run `python3 -B scripts/check_workloads.py /path/to/rust-checkout` for the three p066 tests. The [adapter](../scripts/check_workloads.py) loads Rust's original inputs and checks the bytecode and sizes against the test module. The [Goose harness](../src/test_workloads.goose) compares results, error messages and every byte of the 64 KiB memory for each observation.
@@ -295,7 +303,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 115 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 134 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -310,8 +318,9 @@ The following comparisons select 115 distinct library tests alongside Goose chec
 | [Continuations](#continuation-budgets-and-unwinding) | 17 |
 | [Canonical types and Store limits](#canonical-types-and-store-limits) | 17 |
 | [Failed instantiation](#failed-instantiation) | 10 |
+| [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 
-The remaining 115 names include 89 in `execution` and 26 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 96 names include 89 in `execution` and seven elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

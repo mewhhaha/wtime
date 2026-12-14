@@ -336,17 +336,16 @@ fn validate_mem_access(
 ) -> wtype::Error {
     let mt, ok = wdec::mod_memory_type(m, ins.b);
     if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
-    let is_simd = (ins.opcode & 0xFF00) == 0xFD00;
     if is_atomic {
         if ins.a != nat_align {
             return wtype::err_new(wtype::ErrorKind.Validation, "atomic alignment must equal natural alignment");
         }
     } else if ins.a > nat_align {
-        return wtype::err_new(wtype::ErrorKind.Validation, if is_simd { "SIMD memory alignment too large" } else { "memory alignment too large" });
+        return wtype::err_new(wtype::ErrorKind.Validation, "memory alignment too large");
     }
     if mt.index_type == wtype::IndexType.I32 && ins.u64_val > 0xFFFFFFFF {
         return wtype::err_new(wtype::ErrorKind.Validation,
-            if is_simd { "SIMD memory offset overflow" } else if is_atomic { "atomic memory offset overflow" } else { "memory offset overflow" });
+            if is_atomic { "atomic memory offset overflow" } else { "memory offset overflow" });
     }
     let _, e = pop_expect(m, st, wtype::index_val_type(mt.index_type));
     return e;
@@ -571,17 +570,30 @@ fn validate_simd_insn(
         return push_op(st, op_val(wtype::vt_v128()), max_stack);
     }
     let sub = op & 0xFF;
-    // Loads: 0..10, 92, 93
-    if sub <= 10 || sub == 92 || sub == 93 {
-        let e = validate_mem_access(m, st, ins, natural_align_log2(op), false);
-        if !wtype::err_is_ok(e) { return e; }
+    // SIMD memory instructions check the complete immediate before
+    // touching the stack. Error order is observable for invalid modules.
+    let lane_access = sub >= 84 && sub <= 91;
+    if sub <= 11 || lane_access || sub == 92 || sub == 93 {
+        let align = natural_align_log2(op);
+        if ins.a > align {
+            return wtype::err_new(wtype::ErrorKind.Validation, "SIMD memory alignment too large");
+        }
+        if lane_access && ins.aux >= ((16 as u32) >> align) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "SIMD lane out of bounds");
+        }
+        let mt, ok = wdec::mod_memory_type(m, ins.b);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "SIMD memory index out of bounds"); }
+        if mt.index_type == wtype::IndexType.I32 && ins.u64_val > 0xFFFFFFFF {
+            return wtype::err_new(wtype::ErrorKind.Validation, "SIMD memory offset overflow");
+        }
+        if sub == 11 || lane_access {
+            let _, ev = pop_expect(m, st, wtype::vt_v128());
+            if !wtype::err_is_ok(ev) { return ev; }
+        }
+        let _, ea = pop_expect(m, st, wtype::index_val_type(mt.index_type));
+        if !wtype::err_is_ok(ea) { return ea; }
+        if sub == 11 || (lane_access && sub >= 88) { return wtype::err_ok(); }
         return push_op(st, op_val(wtype::vt_v128()), max_stack);
-    }
-    // Store: 11
-    if sub == 11 {
-        let _, ev = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(ev) { return ev; }
-        return validate_mem_access(m, st, ins, 4, false);
     }
     // v128.const: 12
     if sub == 12 {
@@ -589,14 +601,9 @@ fn validate_simd_insn(
     }
     // i8x16.shuffle: 13
     if sub == 13 {
-        // Check all 16 lane bytes < 32
-        for k in 0..8 {
-            if ((ins.u64_val >> (k * 8)) & 0xFF) >= 32 {
-                return wtype::err_new(wtype::ErrorKind.Validation, "invalid shuffle lane index");
-            }
-            if ((ins.u64_val2 >> (k * 8)) & 0xFF) >= 32 {
-                return wtype::err_new(wtype::ErrorKind.Validation, "invalid shuffle lane index");
-            }
+        // A lane index uses five bits. Reject any high bits in either half.
+        if ((ins.u64_val | ins.u64_val2) & 0xE0E0E0E0E0E0E0E0) != 0 {
+            return wtype::err_new(wtype::ErrorKind.Validation, "SIMD shuffle lane out of bounds");
         }
         let _, e1 = pop_expect(m, st, wtype::vt_v128());
         if !wtype::err_is_ok(e1) { return e1; }
@@ -644,26 +651,6 @@ fn validate_simd_insn(
         let _, e1 = pop_expect(m, st, wtype::vt_v128());
         if !wtype::err_is_ok(e1) { return e1; }
         return push_op(st, op_val(elt), max_stack);
-    }
-    // Load/store lane: 84..91
-    if sub >= 84 && sub <= 91 {
-        let is_store = sub >= 88;
-        var max_lanes: u8 = 16;
-        if sub == 84 || sub == 88 { max_lanes = 16; }
-        else if sub == 85 || sub == 89 { max_lanes = 8; }
-        else if sub == 86 || sub == 90 { max_lanes = 4; }
-        else { max_lanes = 2; }
-        if ins.aux >= max_lanes {
-            return wtype::err_new(wtype::ErrorKind.Validation, "invalid SIMD memory lane index");
-        }
-        let _, ev = pop_expect(m, st, wtype::vt_v128());
-        if !wtype::err_is_ok(ev) { return ev; }
-        let em = validate_mem_access(m, st, ins, natural_align_log2(op), false);
-        if !wtype::err_is_ok(em) { return em; }
-        if !is_store {
-            return push_op(st, op_val(wtype::vt_v128()), max_stack);
-        }
-        return wtype::err_ok();
     }
     // v128 -> i32 (any_true, all_true, bitmask): 83, 99, 100, 131, 132, 163, 164, 195, 196
     if sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196 {
