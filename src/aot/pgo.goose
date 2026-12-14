@@ -23,6 +23,28 @@ fn pgo_hash(raw: const u8[:]) -> u64 {
     return binary::u64le(digest, 0);
 }
 
+struct ProfileCount {
+    calls: u64,
+    ordinal: u32,
+}
+
+struct ProfileEdge {
+    body: u32,
+    blocks: u64,
+}
+
+// Use definition counts only after pgo_prepare verifies the source hash,
+// indirect sites and profile layout. Resolve ties in declaration order.
+fn pgo_text_order(data: const u8[:], order: u32[>..]&) {
+    let start: i64 = if data[..6] == "WTPGO2" { 40 } else { 32 };
+    var counts: ProfileCount[>..] = [];
+    for i in binary::u32le(data,8) as i64 {
+        counts.push(ProfileCount { binary::u64le(data,start+8*i),i as u32 });
+    }
+    sort(counts) { x,y => x.calls > y.calls || (x.calls == y.calls && x.ordinal < y.ordinal) }
+    for entry in counts { order.push(entry.ordinal); }
+}
+
 // Decode only after checking the whole bounded layout. Counter values are
 // hints. Code emission independently checks the module's actual signatures.
 fn pgo_prepare(p: Pgo&, m: const wdec::Module&, raw: const u8[:], data: const u8[:]) -> bool {
@@ -82,18 +104,26 @@ fn pgo_prepare(p: Pgo&, m: const wdec::Module&, raw: const u8[:], data: const u8
             for i in arms {
                 if binary::u64le(data, pos + 40 + i * 8) > hits { return false; }
             }
-        } else if arms != 0 || top > hits { return false; }
+        } // WTPGO1 treats the last four bytes as padding.
         let minimum = (hits / 5) * 3 + ((hits % 5) * 3 + 4) / 5;
         if hits >= 64 && top >= minimum && top <= hits && target < wdec::mod_total_funcs(m) {
             p.preferred.push(target);
         } else { p.preferred.push(-1); }
         pos += width;
     }
+    var keys: ProfileEdge[>..] = [];
     for _ in edges {
         let bi = binary::u32le(data, pos);
         if bi >= count { return false; }
+        keys.push(ProfileEdge { bi,binary::u64le(data,pos+4) });
         if binary::u64le(data, pos + 12) >= threshold { p.hot[bi] = true; }
         pos += 20;
+    }
+    if keys.len > 1 {
+        sort(keys) { x,y => x.body < y.body || (x.body == y.body && x.blocks < y.blocks) }
+        for i in 1..keys.len {
+            if keys[i].body == keys[i-1].body && keys[i].blocks == keys[i-1].blocks { return false; }
+        }
     }
     for hot in p.hot { if hot { p.hot_count += 1; } }
     return true;

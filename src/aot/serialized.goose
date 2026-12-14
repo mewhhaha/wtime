@@ -38,12 +38,22 @@ struct StoreProfile {
     isa: u32 = 0,
 }
 
+// Import and export indices are Wasm function indices, including imports.
+// The supplied implementation is part of the module's meaning. Only an
+// embedding configured with the same ordered list may load the result.
+struct CrossModuleInline {
+    import_idx: u32,
+    export_func_idx: u32,
+    wasm: const u8[:],
+}
+
 fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
     binary::write_u64le(bytes,tag.len as u64);
     bytes.append(tag);
 }
 
-fn store_compatibility(profile: StoreProfile, omit_version: bool = false) -> u64 {
+fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
+                       inlines: const CrossModuleInline[:] = []) -> u64 {
     var bytes: u8[>..] = [];
     version_tag(bytes,"x86_64");
     binary::write_u32le(bytes,5);
@@ -53,14 +63,26 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false) -> u64
     bytes.push(if profile.fuel { 1 } else { 0 });
     if profile.fuel { version_tag(bytes,"store-fuel-v2"); }
     if profile.spectre { version_tag(bytes,"spectre-mitigations-v1"); }
+    if inlines.len != 0 {
+        version_tag(bytes,"cross-module-inlines-v1");
+        binary::write_u32le(bytes,inlines.len as u32);
+        for spec in inlines {
+            binary::write_u32le(bytes,spec.import_idx);
+            binary::write_u32le(bytes,spec.export_func_idx);
+            binary::write_u64le(bytes,spec.wasm.len as u64);
+            binary::write_u64le(bytes,32); // Rust hashes the array length before the digest.
+            wrt::sha256(spec.wasm,bytes);
+        }
+    }
     bytes.push(if omit_version { 2 } else { 0 });
     var hash: u64 = 0xcbf29ce484222325;
     for b in bytes { hash = (hash ^ (b as u64)) * 1099511628211; }
     return hash;
 }
 
-fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = false) {
-    binary::write_u64le(out,store_compatibility(profile,omit_version));
+fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = false,
+                 inlines: const CrossModuleInline[:] = []) {
+    binary::write_u64le(out,store_compatibility(profile,omit_version,inlines));
     if !omit_version { out.append("wtime-store-x86_64-v5"); }
 }
 

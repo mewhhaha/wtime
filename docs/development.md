@@ -203,11 +203,17 @@ By default the comparison exits unsuccessfully with the two failures below. CI p
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
-| `store_suite.rs` | 36/36 | 34/36 | 16 |
+| `store_suite.rs` | 38/38 | 36/38 | 14 |
 
 Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. Goose uses one context restoration policy in both iterations. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
 
-Of the 16 remaining tests, 12 exercise host APIs without compiling a module. Three require incremental compilation, profile input or cross-module inlining. The last requires external Scriptw files. Add `--scriptw-dir DIR` to the comparison to run it separately with both compilers. It loads the runtime and program into one Rust Engine and checks the exports without instantiating or executing the guests. Both producers passed with these inputs. CI reports a skip when no directory is supplied.
+Two more tests supply profile data and cross-module inline settings. Before the change the Rust Engine configured with the provider rejected the Goose image and the default Engine accepted it. The [embedding compiler](../src/aot/store_compile.goose) now binds each target index, provider function index, module length and SHA-256 digest into the version in configuration order. The original tests now pass, including rejection by an Engine with a different provider.
+
+The [extra checks](../tests/fixtures/precompiled/store_options.rs.in) deliberately make the host callback return a different value. Both producers expand direct and tail calls, preserve indirect dispatch, handle multi-value results and trap on division by zero. Both reject six invalid configurations. The [Goose implementation](../src/aot/store_inline.goose) measures leaf complexity on decoded Wasm. Its limits differ from Rust’s SSA checks. Metered loops in imported leaves remain unsupported.
+
+WTPGO1 and WTPGO2 function counts guide Store text placement unless the caller specifies an order. Tests compare both placements with explicitly ordered images and reject mismatched module hashes and duplicate WTPGO2 edges. The Store compiler does not yet specialize indirect sites or reorder basic blocks from profile counters.
+
+Of the 14 remaining tests, 12 exercise host APIs without compiling a module. One requires incremental compilation. The last requires external Scriptw files. Add `--scriptw-dir DIR` to the comparison to run it separately with both compilers. It loads the runtime and program into one Rust Engine and checks the exports without instantiating or executing the guests. Both producers passed with these inputs. CI reports a skip when no directory is supplied.
 
 | Input | Bytes | SHA-256 |
 | --- | ---: | --- |

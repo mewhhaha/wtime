@@ -42,24 +42,41 @@ fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<
 """
 
 LAYOUT_ADAPTER = r"""
-fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32]) -> Result<Module, String> {
+fn configured_bytes(wasm: &[u8], order: &[u32], profile: &[u8], specs: &[CrossModuleInline])
+    -> Result<Vec<u8>, String> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("ordered.wasm");
     let dst = dir.join("ordered.cwasm");
     let layout = dir.join("order");
+    let pgo = dir.join("profile");
+    let inlines = dir.join("inlines");
     std::fs::write(&src, wasm).unwrap();
     std::fs::write(&layout, order.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    std::fs::write(&pgo, profile).unwrap();
+    let mut blob = vec![];
+    for leaf in specs {
+        blob.extend_from_slice(&leaf.import_idx.to_le_bytes());
+        blob.extend_from_slice(&leaf.export_func_idx.to_le_bytes());
+        blob.extend_from_slice(&(leaf.wasm_body_module_bytes.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&leaf.wasm_body_module_bytes);
+    }
+    std::fs::write(&inlines, blob).unwrap();
     if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
     let out = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
-        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(layout).output().unwrap();
+        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(layout)
+        .arg(pgo).arg(inlines).output().unwrap();
     if !out.status.success() {
         assert_eq!(out.status.code(), Some(1));
         assert!(!dst.exists());
-        let msg = String::from_utf8(out.stderr).unwrap();
-        assert!(msg.starts_with("layout ordinal ") || msg.starts_with("duplicate layout ordinal "), "{msg}");
-        return Err(msg);
+        return Err(String::from_utf8(out.stderr).unwrap());
     }
-    let bytes = std::fs::read(dst).unwrap();
+    Ok(std::fs::read(dst).unwrap())
+}
+
+fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32]) -> Result<Module, String> {
+    let bytes = configured_bytes(wasm, order, &[], &[]).inspect_err(|msg| {
+        assert!(msg.starts_with("layout ordinal ") || msg.starts_with("duplicate layout ordinal "), "{msg}");
+    })?;
     Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
 }
 """
@@ -95,6 +112,8 @@ LAYOUT_GAPS = {
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
 STORE_CASES = (
+    "config_pgo_profile_and_cross_module_inlines_native",
+    "serialized_module_compatibility_tracks_cross_module_inlines",
     "precompile_layout_preserves_function_identity_and_calls",
     "precompiled_module_deserializes_across_opt_levels_and_reports_image_range",
     "cross_module_exceptions_wasm_and_host_thrown",
@@ -230,6 +249,31 @@ def stack_profiles(source):
     return source
 
 
+def store_options(source):
+    # Capture the actual settings before Rust takes ownership. Preserve the
+    # original engines and their compatibility and execution assertions.
+    for cfg, specs, name in (
+        ("cm_cfg", "CrossModuleInline::new(0, callee_wasm, 0)", "mix_specs"),
+        ("cfg_one", "CrossModuleInline::new(0, leaf_one_wasm.clone(), 0)", "one_specs"),
+    ):
+        line = f"{cfg}.cross_module_inlines(vec![{specs}]);"
+        assert source.count(line) == 1
+        source = source.replace(line, f"let {name} = vec![{specs}];\n    {cfg}.cross_module_inlines({name}.clone());")
+    for before, after in (
+        ("pgo_cfg.pgo_profile(Some(profile));",
+         "let pgo_data = profile.to_v2_bytes().unwrap();\n    pgo_cfg.pgo_profile(Some(profile));"),
+        ("Module::new(&pgo_engine, &pgo_wasm)",
+         "unsafe { Module::deserialize(&pgo_engine, &configured_bytes(&pgo_wasm, &[], &pgo_data, &[]).unwrap()) }"),
+        ("Module::new(&cm_engine, &caller_wasm)",
+         "unsafe { Module::deserialize(&cm_engine, &configured_bytes(&caller_wasm, &[], &[], &mix_specs).unwrap()) }"),
+        ("engine_one\n        .precompile_module(&caller_wasm)",
+         "configured_bytes(&caller_wasm, &[], &[], &one_specs)"),
+    ):
+        assert source.count(before) == 1, before
+        source = source.replace(before, after)
+    return source
+
+
 def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, scriptw_dir=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
@@ -257,6 +301,8 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         if scriptw_dir:
             extra += scriptw_pair(source)
         extra += LAYOUT_ADAPTER
+        extra += (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_options.rs.in").read_text()
+        source = store_options(source)
         start = source.index("fn precompile_layout_preserves_function_identity_and_calls()")
         end = source.index("\n}", start)
         ordered = "Module::new_with_store_context_restore_and_layout(&engine, &wasm, policy, order)"
@@ -313,7 +359,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
         subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots",
-                        "goose_caller_rust_callee", "goose_caller_goose_callee"],
+                        "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"],
                        cwd=host, env=env, check=True, timeout=30)
         # All module compilations use the same private input and output paths.
         subprocess.run([binary, "--test-threads=1", "--exact", "spill_values", "outline_values", "--nocapture"],

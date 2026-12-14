@@ -42,6 +42,13 @@ struct X64Fixup {
     kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss
 }
 
+struct X64Leaf {
+    start: i64 = 0,
+    end: i64 = 0,
+    first_fixup: i64 = 0,
+    last_fixup: i64 = 0,
+}
+
 root struct X64Asm {
     code: u8[>..] = [],
     rodata: u8[>..] = [],
@@ -57,6 +64,19 @@ root struct X64Asm {
     next_map: i64 = 0,
     safepoints: u8[>..] = [],
     roots: u32[>..] = [],
+    leaves: X64Leaf[>..] = [],
+    leaf_code: u8[>..] = [],
+    leaf_fixups: X64Fixup[>..] = [],
+}
+
+// Branches inside a leaf retain their displacements. References to shared
+// traps and read-only data need a relocation at each copy of the body.
+fn x64_expand_leaf(a: X64Asm&, leaf: X64Leaf) {
+    let delta = a.code.len-leaf.start;
+    a.code.append(a.leaf_code[leaf.start..leaf.end]);
+    for fx in a.leaf_fixups[leaf.first_fixup..leaf.last_fixup] {
+        a.fixups.push(X64Fixup { fx.pos+delta,fx.label,fx.kind });
+    }
 }
 
 fn x64_new_label(a: X64Asm&) -> i64 {

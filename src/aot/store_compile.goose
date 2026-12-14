@@ -5,6 +5,7 @@ import types.error;
 import types.features;
 import types.types;
 import aot.store_layout;
+import aot.store_inline;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -148,14 +149,13 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
 }
 
 fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
-              order: const u32[:]) -> bool {
+              order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
-    a.exceptions = plan.exceptions;
     if plan.continuations { a.cont_op = x64_new_label(a); }
     if fuel && m.root_maps_complete {
         plan.mapped = true;
@@ -196,6 +196,13 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     var start_debit: u64 = 0;
     var dispatch: i64[>..] = [];
     var pgo = Pgo {};
+    if inlines.len != 0 {
+        a.leaves.resize(m.imported_funcs,X64Leaf {});
+        for spec in inlines {
+            if !prepare_inline(a,m,spec,profile,traps,stack,done,error) { return false; }
+        }
+    }
+    a.exceptions = plan.exceptions;
     if plan.mapped {
         a.collect = x64_new_label(a);
         // Keep the caller's return slot at a fixed offset even when a
@@ -332,7 +339,8 @@ fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {
 // Unlisted functions follow in declaration order. An empty prefix keeps
 // the default order without allocating a permutation.
 fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&,
-                 component: bool = false, defined_order: const u32[:] = []) -> bool {
+                 component: bool = false, defined_order: const u32[:] = [],
+                 inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "") -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
@@ -351,6 +359,14 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
         }
     }
     var order: u32[>..] = [];
+    if pgo_data.len != 0 {
+        var hints = Pgo {};
+        if !pgo_prepare(hints,eng.pool,raw,pgo_data) {
+            error.append("invalid or mismatched Store PGO profile");
+            return false;
+        }
+        if defined_order.len == 0 { pgo_text_order(pgo_data,order); }
+    }
     if defined_order.len != 0 {
         let n = eng.pool.functions.len;
         var seen: u8[>..] = [];
@@ -369,9 +385,23 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
         }
         for i in n { if seen[i] == 0 { order.push(i as u32); } }
     }
-    if profile.isa != 0 || !store_emit(eng,profile,elf,component,order) {
-        error.append("unsupported x64 Store module");
+    if profile.isa != 0 || !store_emit(eng,profile,elf,component,order,inlines,error) {
+        if error.len == 0 { error.append("unsupported x64 Store module"); }
         return false;
     }
     return true;
+}
+
+// Bind the image to the same implementations that were expanded into its
+// code. Profile counts and layout only change code placement.
+fn store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
+                     omit_version: bool = false, defined_order: const u32[:] = [],
+                     inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "") -> bool {
+    var elf: u8[>..] = [];
+    if !store_compile(raw,profile,elf,error,false,defined_order,inlines,pgo_data) { return false; }
+    var version: u8[>..] = [];
+    store_version(profile,version,omit_version,inlines);
+    var hash: u8[>..] = [];
+    wrt::sha256(raw,hash);
+    return write_module_image(out,elf,version,hash,profile.isa);
 }

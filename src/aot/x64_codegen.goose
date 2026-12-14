@@ -227,6 +227,7 @@ fn x64_compile_func(
     canon_count: u32 = 0,
     alloc_fail: i64 = -1,
     field_offsets: const u32[:] = [],
+    inline_body: bool = false,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -237,7 +238,7 @@ fn x64_compile_func(
     let first_memory,_ = wdec::mod_memory_type(m,0);
     let primary64 = first_memory.index_type == wtype::IndexType.I64;
 
-    let fn_lbl = func_lbls[(m.imported_funcs as i64) + body_idx];
+    let fn_lbl = if inline_body { x64_new_label(a) } else { func_lbls[(m.imported_funcs as i64) + body_idx] };
     x64_bind(a, fn_lbl);
     let recording = pgo.path.len != 0;
     let store = store_stack_trap >= 0;
@@ -281,8 +282,10 @@ fn x64_compile_func(
         x64_sub_ri(a, true, RSP, frame_bytes);
     }
     // Caller and local slots have the same ordering, including vector halves.
+    // Expanded leaves save the caller's frame pointer but have no return PC.
+    let arg_base: i32 = if inline_body { 8 } else { 16 };
     for i in 0..(param_bytes / 8) {
-        let src_disp = 16 + incoming - ((i + 1) * 8) as i32;
+        let src_disp = arg_base + incoming - ((i + 1) * 8) as i32;
         let dst_disp = (0 - (i + 1) * 8) as! i32;
         x64_mov_rm(a, true, RAX, RBP, src_disp);
         x64_mov_mr(a, true, RBP, dst_disp, RAX);
@@ -479,6 +482,17 @@ fn x64_compile_func(
             x64_jmp(a, if def_t.is_loop { def_t.start_lbl } else { def_t.end_lbl });
         } else if op == 0x0F {
             x64_jmp(a, epilogue_lbl);
+        } else if store && (op == 0x10 || op == 0x12) && ins.a < a.leaves.len && a.leaves[ins.a].end != 0 {
+            x64_expand_leaf(a,a.leaves[ins.a]);
+            // A pure leaf has no calls or allocations. Skip the original
+            // direct call's map without emitting a fictitious return PC.
+            if op == 0x10 && a.collect >= 0 {
+                if a.next_map >= m.root_maps.len || m.root_maps[a.next_map].instruction != ip {
+                    return wtype::err_new(wtype::ErrorKind.ResourceLimit,"missing inline root map");
+                }
+                a.next_map += 1;
+            }
+            if op == 0x12 { x64_jmp(a,epilogue_lbl); }
         } else if store && op == 0x12 {
             let target, _ = wdec::mod_func_type_idx(m,ins.a);
             if ins.a < m.imported_funcs {
@@ -1137,12 +1151,15 @@ fn x64_compile_func(
         if result_slots == 1 { x64_pop(a, RAX); }
         x64_mov_rr(a, true, RSP, RBP);
         x64_pop(a, RBP);
-        host_return(a, incoming / 8, result_slots == 1);
+        if inline_body {
+            if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
+            if result_slots == 1 { x64_push(a,RAX); }
+        } else { host_return(a, incoming / 8, result_slots == 1); }
     } else {
         // Copy from high to low addresses in case results overlap the frame.
-        x64_mov_rm(a, true, R11, RBP, 8);
+        if !inline_body { x64_mov_rm(a, true, R11, RBP, 8); }
         x64_mov_rm(a, true, R10, RBP, 0);
-        let dest = 16 + incoming - (result_slots * 8) as i32;
+        let dest = arg_base + incoming - (result_slots * 8) as i32;
         for i in result_slots {
             let off = ((result_slots - 1 - i) * 8) as i32;
             x64_mov_rm(a, true, RAX, RSP, off);
@@ -1151,9 +1168,11 @@ fn x64_compile_func(
         x64_mov_rr(a, true, RSP, RBP);
         x64_add_ri(a, true, RSP, dest);
         x64_mov_rr(a, true, RBP, R10);
-        x64_push(a, R11);
-        if a.exceptions { x64_xor_rr(a,false,R11,R11); }
-        x64_ret(a);
+        if !inline_body {
+            x64_push(a, R11);
+            if a.exceptions { x64_xor_rr(a,false,R11,R11); }
+            x64_ret(a);
+        }
     }
     if a.exceptions {
         x64_bind(a,unwind);

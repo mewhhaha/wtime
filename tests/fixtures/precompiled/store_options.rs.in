@@ -1,0 +1,91 @@
+// Additional tests compiled alongside store_suite.rs on the Rust host.
+// Deliberately different import results distinguish expansion from dispatch.
+#[test]
+fn configured_calls() {
+    let source = parse_wat(r#"(module
+        (type $unary (func (param i32) (result i32)))
+        (type $item (struct (field i32)))
+        (import "env" "mix" (func $mix (type $unary)))
+        (import "env" "pair" (func $pair (param i32) (result i64 i64)))
+        (table (export "table") 1 funcref)
+        (elem (i32.const 0) $mix)
+        (func (export "twice") (param i32) (result i32)
+            local.get 0 call $mix call $mix
+            struct.new $item struct.get $item 0)
+        (func (export "tail") (param i32) (result i32)
+            local.get 0 return_call $mix)
+        (func (export "indirect") (param i32) (result i32)
+            local.get 0 i32.const 0 call_indirect (type $unary))
+        (func (export "wide") (param i32) (result i64)
+            i64.const 3 local.get 0 call $pair i64.sub i64.add))"#);
+    let provider = parse_wat(r#"(module
+        (func)
+        (func (param i32) (result i32)
+            local.get 0 i32.const 0 i32.lt_s
+            if (result i32) i32.const 5
+            else i32.const 60 local.get 0 i32.div_s end)
+        (func (param i32) (result i64 i64)
+            local.get 0 i64.extend_i32_s i64.const 11))"#);
+    let specs = vec![CrossModuleInline::new(1, provider.clone(), 2),
+                     CrossModuleInline::new(0, provider.clone(), 1)];
+    let mut cfg = Config::new();
+    cfg.cross_module_inlines(specs.clone());
+    let engine = Engine::new(&cfg).unwrap();
+    let bytes = configured_bytes(&source, &[], &[], &specs).unwrap();
+    let goose = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
+    for module in [Module::new(&engine, &source).unwrap(), goose] {
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker.func_wrap("env", "mix", |_: i32| 99i32).unwrap();
+        linker.func_wrap("env", "pair", |_: i32| (0i64, 0i64)).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let call = |store: &mut Store<()>, name, n| {
+            inst.get_typed_func::<i32, i32>(&mut *store, name).unwrap().call(store, n)
+        };
+        assert_eq!(call(&mut store, "twice", -2).unwrap(), 12);
+        assert_eq!(call(&mut store, "tail", 3).unwrap(), 20);
+        assert_eq!(call(&mut store, "indirect", 7).unwrap(), 99);
+        assert_eq!(call(&mut store, "tail", 0).unwrap_err().downcast_ref::<Trap>(),
+                   Some(&Trap::IntegerDivisionByZero));
+        let wide = inst.get_typed_func::<i32, i64>(&mut store, "wide").unwrap();
+        assert_eq!(wide.call(&mut store, 29).unwrap(), 21);
+    }
+    let impure = parse_wat("(module (memory 1) (func (param i32) (result i32) local.get 0 i32.load))");
+    for invalid in [
+        vec![CrossModuleInline::new(0, impure, 0)],
+        vec![CrossModuleInline::new(0, provider.clone(), 0)],
+        vec![CrossModuleInline::new(2, provider.clone(), 1)],
+        vec![CrossModuleInline::new(0, provider.clone(), 3)],
+        vec![specs[0].clone(), specs[0].clone()],
+        vec![CrossModuleInline::new(0, vec![0], 0)],
+    ] {
+        let mut bad = Config::new();
+        bad.cross_module_inlines(invalid.clone());
+        assert!(Module::new(&Engine::new(&bad).unwrap(), &source).is_err());
+        let err = configured_bytes(&source, &[], &[], &invalid).unwrap_err();
+        assert!(err.contains("cross-module inline"), "{err}");
+    }
+}
+
+#[test]
+fn profile_order() {
+    let source = parse_wat(r#"(module
+        (func (export "a")) (func (export "b")) (func (export "c")))"#);
+    let profile = PgoProfile::from_v2(pgo_module_hash_lo(&source), vec![3, 10, 10],
+                                     vec![], Default::default()).unwrap();
+    let expected = configured_bytes(&source, &[1, 2, 0], &[], &[]).unwrap();
+    let explicit = configured_bytes(&source, &[2], &[], &[]).unwrap();
+    assert_ne!(expected, explicit);
+    for mut bytes in [profile.to_bytes(), profile.to_v2_bytes().unwrap()] {
+        assert_eq!(configured_bytes(&source, &[], &bytes, &[]).unwrap(), expected);
+        assert_eq!(configured_bytes(&source, &[2], &bytes, &[]).unwrap(), explicit);
+        bytes[16] ^= 1;
+        assert!(configured_bytes(&source, &[], &bytes, &[]).unwrap_err().contains("profile"));
+    }
+    // Two entries for the same basic-block edge are ambiguous.
+    let mut duplicate = profile.to_v2_bytes().unwrap();
+    duplicate[24..28].copy_from_slice(&2u32.to_le_bytes());
+    duplicate.extend_from_slice(&[0; 40]);
+    assert!(PgoProfile::parse(&duplicate).is_err());
+    assert!(configured_bytes(&source, &[], &duplicate, &[]).unwrap_err().contains("profile"));
+}
