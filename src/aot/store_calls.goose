@@ -243,6 +243,15 @@ fn store_unwind_exception(a: X64Asm&) {
 // A long list of uniform integer arguments is contiguous in the ABI
 // spill buffer. Push in declaration order to form the reversed stack.
 fn store_push_arguments(a: X64Asm&, args: const StoreSlot[:], padding: i32) -> bool {
+    if args.len <= STORE_ARGS.len {
+        for arg in args { if arg.fp { return false; } }
+        for arg in args {
+            if !arg.wide { x64_mov_rr(a,false,arg.reg,arg.reg); }
+            x64_push(a,arg.reg);
+        }
+        if padding > 0 { x64_sub_ri(a,true,RSP,padding); }
+        return true;
+    }
     if args.len < STORE_ARGS.len+4 { return false; }
     let wide = args[0].wide;
     for arg in args { if arg.fp || arg.wide != wide { return false; } }
@@ -270,8 +279,7 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     store_mem_regs(a);
-    x64_mov_rr(a,true,R14,R15);
-    x64_add_ri(a,true,R14,256);
+    x64_lea_disp(a,R14,R15,256);
     if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
     if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
     if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
@@ -347,32 +355,41 @@ fn store_host_xmm(a: X64Asm&, off: i32, save: bool) {
     }
 }
 
+// All SysV callbacks have the same XMM preservation requirement. The
+// caller passes the function address in RAX with RSP aligned to 16.
+fn store_callback_bridge(a: X64Asm&, label: i64) {
+    x64_bind(a,label);
+    x64_sub_ri(a,true,RSP,104);
+    store_host_xmm(a,0,true);
+    a.code.append("\xff\xd0");
+    store_host_xmm(a,0,false);
+    x64_add_ri(a,true,RSP,104);
+    x64_ret(a);
+}
+
 // HostFuncCtx starts with the synthetic memory base and host function
 // index. The host callback takes (StoreState*, id, args, results).
-fn store_host_tramp(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+fn store_host_tramp(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, bridge: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
     let ab = store_layout(m,ty,false,args);
     let rb = store_layout(m,ty,true,rets);
     let bytes = store_bytes(args);
-    let xmm = bytes+store_bytes(rets);
-    let frame = ((xmm+15)& -16)+96+8;
+    let frame = ((bytes+store_bytes(rets)+15)& -16)+8;
     store_save(a);
     x64_sub_ri(a,true,RSP,frame);
     x64_mov_rm(a,true,RBX,R15,16);
     if ab > 0 { x64_mov_rm(a,true,R11,RBX,208); }
     if rb > 0 { x64_mov_rm(a,true,RBP,RBX,192); }
     store_unpack(a,args,RSP,0,false,R11);
-    store_host_xmm(a,xmm,true);
     x64_mov_rr(a,true,RDI,RBX);
     x64_mov_rm(a,false,RSI,R15,8);
     x64_mov_rr(a,true,RDX,RSP);
     x64_mov_rr(a,true,RCX,RSP);
     x64_add_ri(a,true,RCX,bytes);
     x64_mov_rm(a,true,RAX,RBX,184);
-    a.code.append("\xff\xd0"); // call rax
+    x64_call(a,bridge);
     x64_mov_rr(a,false,R11,RAX);
-    store_host_xmm(a,xmm,false);
     if ty.len2 > 0 {
         let skip = x64_new_label(a);
         x64_test_rr(a,false,R11,R11);

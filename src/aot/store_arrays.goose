@@ -59,7 +59,7 @@ fn store_array_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
             x64_mov_ri64(a,RCX,(ins.b as u64)*(width as u64));
             x64_bind(a,loop_lbl);
             gc_pop(a,width);
-            if gc_compressed(m,storage) { gc_compress(a,RAX); }
+            if gc_compressed(m,storage) { gc_compress(a); }
             x64_sub_ri(a,true,RCX,width as i32);
             gc_write(a,width);
             x64_jcc(a,CC_NE,loop_lbl);
@@ -67,7 +67,7 @@ fn store_array_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     } else {
         if ins.opcode == 0xfb06 {
             gc_pop(a,width);
-            if gc_compressed(m,storage) { gc_compress(a,RAX); }
+            if gc_compressed(m,storage) { gc_compress(a); }
         } else if width == 16 { a.code.append("\x66\x0f\xef\xc0"); } // pxor xmm0,xmm0
         else { x64_xor_rr(a,false,RAX,RAX); }
         x64_mov_rr(a,true,RCX,RSI);
@@ -98,7 +98,7 @@ fn store_array_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction
     x64_mov_ri32(a,R10,width);
     x64_imul_rr(a,true,RCX,R10);
     if op == 0xfb0e {
-        if gc_compressed(m,storage) { gc_compress(a,RAX); }
+        if gc_compressed(m,storage) { gc_compress(a); }
         gc_write(a,width);
         return;
     }
@@ -144,7 +144,7 @@ fn store_array_bulk(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     array_range(a,RDI,width,null_trap,bounds,spectre,gc_compressed(m,storage));
     if spectre { store_fence(a); }
     if fill {
-        if gc_compressed(m,storage) { gc_compress(a,RAX); }
+        if gc_compressed(m,storage) { gc_compress(a); }
         array_fill(a,width);
     } else {
         x64_mov_ri32(a,R10,width);

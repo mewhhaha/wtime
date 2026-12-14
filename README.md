@@ -34,7 +34,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 The build script bootstraps all nine entrypoints in two stages.
 
-1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit.
+1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit. The direct x64 `wtime-run.elf` bootstrap uses `-O1` to fit the previous compiler’s signature limit. The Linux x64 launcher uses the second-stage host built at `-O2` by default.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
 
 On Linux x64 a private Goose linker emits [the C library](docs/development.md#c-linking-and-embedding) at `build/libwtime_c_api.so`. It exports the 77 public functions in `include/wtime.h`. Its native module compiler supports a subset of Wasm. Other targets retain the scalar interface.

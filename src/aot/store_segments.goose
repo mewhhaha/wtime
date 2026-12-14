@@ -79,7 +79,7 @@ fn store_elements(a: X64Asm&, offset: i64, compress: bool) {
             let again = x64_new_label(a);
             x64_bind(a,again);
             x64_mov_rm(a,true,RAX,RSI,0);
-            gc_compress(a,RAX);
+            gc_compress(a);
             a.code.push(0xab); // stosd
             x64_add_ri(a,true,RSI,8);
             x64_sub_ri(a,true,RCX,1);

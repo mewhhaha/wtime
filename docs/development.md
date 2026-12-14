@@ -39,6 +39,8 @@ python3 -B scripts/test.py
 
 Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`. On Linux x64, `--target wtime-run` also builds Goose `wtime-aot` using the previous compiler. The [build script](../scripts/build.py) retains the bootstrap executable at `build/wtime-run.elf` and uses the new compiler for `build/wtime-run.host.elf`. The latter runs through the normal `build/wtime-run` launcher. This additional compilation supplies the standard stream imports missing from the previous compiler. It adds a second Wasm and native artifact and requires a Linux x64 build host. Other platforms use the bootstrap executable.
 
+The direct x64 `wtime-run.wasm` bootstrap uses `-O1` when the requested level is `-O2`. At `-O2`, the sum of parameter and result counts across functions and direct calls reached 1,001,098 with `goosew` v2026.6-2. The previous x64 compiler limits this to 1,000,000. At `-O1` the count was 859,794. The Linux `wtime-run.host.wasm` and other entrypoints retain the requested optimization level.
+
 ## Locked conformance suites
 
 The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from `main` (v0.15.0 at `2fe6f48`). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.
@@ -197,13 +199,13 @@ The [Store comparison](../scripts/check_store_original.py) builds three original
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
 ```
 
-By default the comparison exits unsuccessfully with the fixed allocation failure below. CI passes `--allow-known` to report it and require the expected diagnostic. The other tests and the separate functional checks must pass.
+CI requires all selected tests to pass with both producers. The original host loads each Goose image and runs the same execution and layout assertions.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
-| `store_suite.rs` | 39/39 | 38/39 | 13 |
+| `store_suite.rs` | 39/39 | 39/39 | 13 |
 
 Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
 
@@ -236,7 +238,9 @@ Reversing all five definitions in the nested test initially failed because compi
 
 The original integer spill test now passes both instruction selection and numerical checks. The [entry bridge](../src/aot/store_calls.goose) pushes long lists of uniform integer arguments in a loop. The [straight-line leaf emitter](../src/aot/store_integer.goose) retains intermediates in registers and reads arguments directly from the incoming stack. Unsupported operations and register pressure fall back to the general emitter. Text size fell from 4,337 to 1,362 bytes for i32 and from 4,975 to 1,549 bytes for i64. The limits are strictly below 1,586 and 1,603 bytes.
 
-The fixed allocation test expects six calls to a shared helper for four cold sites and finds none. The comparison runs an additional copy without the layout checks so the allocation, exhaustion and recovery paths execute. This copy passes. It does not count as a pass of the original test.
+The [shared constructor](../src/aot/store_gc.goose) handles ordinary struct allocations in functions marked by a valid `squid:cold` v1 hint. In other functions with at least eight ordinary struct sites outside loops, only non-loop sites share code. This uses the decoded instruction count for those sites. Rust also considers allocation batches in its intermediate representation. Descriptor-bearing constructors still use inline code. The collector sees the original Wasm allocation PC and roots even when the constructor calls back into the host.
+
+The original fixed allocation test now passes. The cold function uses six calls and the larger function uses thirteen. Module text shrank from 1,705 to 719 bytes and from 3,081 to 1,012 bytes respectively. These are the host’s guest text ranges. Host trampolines, including the shared callback bridge, are separate. The test checks a minor collection, a forced collection, out-of-memory unwinding and reuse. The nested roots test also checks that unknown versions and truncated hints have no effect.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
 

@@ -115,8 +115,19 @@ fn nested_roots() {
     let mut cfg = Config::new();
     cfg.collector(Collector::Copying).wasm_gc(true).gc_heap_initial_size(64 * 1024);
     let engine = Engine::new(&cfg).unwrap();
-    let wasm = wat::parse_file(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
-    for module in [Module::new(&engine, &wasm).unwrap(), compile_image(&engine, &wasm).unwrap(),
+    let text = std::fs::read_to_string(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
+    let wasm = parse_wat(&text);
+    let hinted = |bytes| {
+        let source = text.replacen("(module", &format!(r#"(module (@custom "squid:cold" "{bytes}")"#), 1);
+        compile_image(&engine, parse_wat(&source)).unwrap()
+    };
+    let normal = compile_image(&engine, &wasm).unwrap();
+    // A truncated second index must invalidate the entire hint.
+    assert_eq!(hinted("\\01\\02\\00\\80").text(), normal.text());
+    assert_eq!(hinted("\\02\\01\\00").text(), normal.text());
+    let cold = hinted("\\01\\01\\00");
+    assert_ne!(cold.text(), normal.text());
+    for module in [Module::new(&engine, &wasm).unwrap(), normal, cold,
                    compile_layout(&engine, &wasm, &[4, 3, 2, 1, 0], StoreContextRestore::Inline).unwrap()] {
         let mut store = Store::new(&engine, ());
         let inst = Instance::new(&mut store, &module, &[]).unwrap();
@@ -132,11 +143,6 @@ fn nested_roots() {
 SPILL = "integer_spill_operands_match_wrapping_reference"
 OUTLINE = "outlined_fixed_allocations_keep_roots_and_unwind_on_oom"
 SCRIPTW = "real_scriptw_r_and_p_load_into_shared_engine"
-# Emit the failures in CI. Only the exact known failure in each of these
-# tests may pass the optional baseline check.
-LAYOUT_GAPS = {
-    OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
-}
 INCREMENTAL = "store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged"
 STORE_CASES = (
     SPILL,
@@ -177,7 +183,7 @@ STORE_CASES = (
     "dynamic_array_segment_initializers_return_the_array_base",
     "outlined_constant_arrays_collect_at_non_loop_sites",
     "edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore",
-    *LAYOUT_GAPS,
+    OUTLINE,
 )
 
 
@@ -194,19 +200,6 @@ def scriptw_pair(source):
     assert body.count("Module::new(") == 2 and body.count("assert!(") == 4
     return "".join(f"\n#[test]\nfn {SCRIPTW}_{label}() {{\n" + body.replace("Module::new(", ctor)
                    for label, ctor in (("rust", "Module::new("), ("goose", "compile_image(")))
-
-
-def outline_values(source):
-    # The original checks the call opcode and exact helper prologue
-    # before running the allocation, collection and recovery assertions.
-    start = source.index(f"fn {OUTLINE}()")
-    layout = source.index("        let f = module.functions()", start)
-    values = source.index("        let mut store =", layout)
-    end = source.index("\n}", values) + 2
-    assert "assert_eq!(calls, expected," in source[layout:values]
-    assert "Trap::AllocationTooLarge" in source[values:end]
-    return ("\n#[test]\n" + source[start:layout].replace(OUTLINE, "outline_values")
-            + source[values:end])
 
 
 def tail_pairs(source):
@@ -226,25 +219,6 @@ def tail_pairs(source):
         + test.replace(callee, constructor)
         for name, constructor in (("goose", "compile_image(engine, &r)"), ("rust", callee))
     )
-
-
-def check_gaps(binary, host, env, allow_known):
-    failures = []
-    for case, marker in LAYOUT_GAPS.items():
-        result = subprocess.run([binary, "--exact", case], cwd=host, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
-        print(result.stdout, flush=True)
-        if result.returncode == 0:
-            assert "1 passed" in result.stdout, case
-            continue
-        if result.returncode != 101 or marker not in result.stdout:
-            result.check_returncode()
-        failures.append(case)
-    print(f"Goose failed {len(failures)} of {len(STORE_CASES)} selected Store tests", flush=True)
-    for case in failures:
-        print(f"KNOWN FAILURE: {case}", flush=True)
-    if failures and not allow_known:
-        raise SystemExit(1)
 
 
 def stack_profiles(source):
@@ -320,7 +294,7 @@ def store_options(source):
     return source
 
 
-def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, scriptw_dir=None):
+def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
                             check=True, stdout=subprocess.PIPE)
@@ -363,7 +337,6 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         assert source.count(precompile) == 1
         source = source.replace(precompile, 'compile_bytes(&wasm, false, false)').replace(
             "let compile_engine = Engine::new(&compile_cfg)", "let _compile_engine = Engine::new(&compile_cfg)")
-        source += outline_values(source)
         for args in ("&engine, &wasm", "engine, &p"):
             ctor = f"Module::new_with_store_context_restore({args}, policy)"
             assert source.count(ctor) == 1
@@ -382,12 +355,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         env["GOOSE_BUILD_ID"] = hashlib.sha256(embedding.read_bytes()).hexdigest()
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
-        selected = cases if exe == original else [
-            case for case in cases if case not in LAYOUT_GAPS
-        ]
-        if cases and not selected:
-            continue
-        subprocess.run([exe, "--test-threads=1", "--exact", *selected],
+        subprocess.run([exe, "--test-threads=1", "--exact", *cases],
                        cwd=host, env=env, check=True, timeout=120)
     if extra:
         if scriptw_dir:
@@ -405,10 +373,6 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots", "incremental_roots", "integer_leaves",
                         "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"],
                        cwd=host, env=env, check=True, timeout=30)
-        # All module compilations use the same private input and output paths.
-        subprocess.run([binary, "--test-threads=1", "--exact", "outline_values", "--nocapture"],
-                       cwd=host, env=env, check=True, timeout=30)
-        check_gaps(binary, host, env, allow_known)
 
 
 if __name__ == "__main__":
@@ -418,8 +382,6 @@ if __name__ == "__main__":
     parser.add_argument("--scriptw-dir", type=Path, help="directory with smoke.wasm and smoke.wasm.runtime.wasm")
     parser.add_argument("--goosew", default=os.environ.get("GOOSEW", "goosew"))
     parser.add_argument("--wtime-aot", default=os.environ.get("WTIME_AOT_BIN", "wtime-aot"))
-    parser.add_argument("--allow-known", action="store_true",
-                        help="accept only the listed x64 compiler gaps after reporting all failures")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         host = args.rust_store.resolve() / "tools/wtime-aot/host"
@@ -427,5 +389,5 @@ if __name__ == "__main__":
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "stack_switching", (), embedding=compiler)
-        compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES, args.allow_known,
+        compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)

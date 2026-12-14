@@ -1,6 +1,9 @@
 namespace waot;
 
 import types.types;
+import types.error;
+import types.features;
+import decode.reader;
 import decode.module;
 import aot.x64_asm;
 import aot.store_calls;
@@ -28,13 +31,8 @@ fn gc_mark_card(a: X64Asm&) {
 // The low two bits distinguish aligned heap pointers from immediate
 // values. The heap base is aligned to 8 GiB, so dropping bit zero
 // leaves the remaining address offset in one u32.
-fn gc_compress(a: X64Asm&, reg: u8) {
-    let done = x64_new_label(a);
-    x64_mov_ri32(a,R10,3);
-    x64_test_rr(a,false,reg,R10);
-    x64_jcc(a,CC_NE,done);
-    x64_shift_imm(a,true,5,reg,1);
-    x64_bind(a,done);
+fn gc_compress(a: X64Asm&) {
+    a.code.append("\xa8\x03\x75\x03\x48\xd1\xe8"); // test al,3; jnz +3; shr rax,1
 }
 
 fn gc_expand(a: X64Asm&, external: bool) {
@@ -86,23 +84,28 @@ fn gc_write(a: X64Asm&, width: u8) {
 // StoreState.collect(state, requested bytes, address of the return PC).
 // The walker expects the five canonical saved registers immediately
 // below that PC. Keep the requested size and array length across SysV.
-fn store_collect_stub(a: X64Asm&) {
+fn store_collect_stub(a: X64Asm&, bridge: i64) {
     x64_bind(a,a.collect);
-    let regs: u8[7] = [RBX,RBP,R12,R13,R14,RCX,RSI];
+    // A shared constructor adds a private return address. Move it out
+    // of the walker's way before publishing the allocating Wasm PC.
+    let common = x64_new_label(a);
+    x64_xor_rr(a,false,R9,R9);
+    x64_jmp(a,common);
+    x64_bind(a,a.collect_nested);
+    x64_pop(a,R9);
+    x64_bind(a,common);
+    x64_mov_rr(a,true,RDX,RSP);
+    let regs: u8[8] = [RBX,RBP,R12,R13,R14,RCX,RSI,R9];
     for r in regs { x64_push(a,r); }
     x64_mov_rr(a,true,RBP,RSP);
-    x64_mov_rr(a,true,RDX,RSP);
-    x64_add_ri(a,true,RDX,56);
     x64_mov_rr(a,true,RSI,RCX);
     x64_mov_rr(a,true,RDI,R11);
     a.code.append("\x48\x83\xe4\xf0"); // and rsp,-16
-    x64_sub_ri(a,true,RSP,96);
-    store_host_xmm(a,0,true);
     x64_mov_rm(a,true,RAX,RDI,136);
-    a.code.append("\xff\xd0"); // call rax
-    store_host_xmm(a,0,false);
+    x64_call(a,bridge);
     x64_mov_rr(a,true,RSP,RBP);
     for i in regs.len { x64_pop(a,regs[regs.len-1-i]); }
+    a.code.append("\x4d\x85\xc9\x74\x03\x41\xff\xe1"); // test r9,r9; jz ret; jmp r9
     x64_ret(a);
 }
 
@@ -141,6 +144,10 @@ fn gc_allocate(a: X64Asm&, failed: i64, spectre: bool, mapped: bool = false) {
 
 fn gc_reserve(a: X64Asm&, slot: u32, count: u32, failed: i64, spectre: bool) {
     gc_allocate(a,failed,spectre,true);
+    gc_header(a,slot,count);
+}
+
+fn gc_header(a: X64Asm&, slot: u32, count: u32) {
     x64_mov_rm(a,true,R10,R15,152);
     x64_mov_rm(a,false,RAX,R10,(4*(count+slot)) as i32);
     x64_mov_mr(a,true,RDX,0,RAX);
@@ -180,15 +187,24 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         x64_test_rr(a,true,RAX,RAX);
         x64_jcc(a,CC_E,null_trap);
     }
+    let bytes = struct_bytes(m,ty,offsets);
+    x64_mov_ri32(a,RCX,bytes);
+    gc_reserve(a,slot,count,failed,spectre);
+    struct_fields(a,m,ty,offsets,bytes,ins.opcode == 0xfb01 || ins.opcode == 0xfb21);
+}
+
+fn struct_bytes(m: const wdec::Module&, ty: wtype::SubTypeRec, offsets: const u32[:]) -> u32 {
     var bytes: u32 = if ty.has_descriptor { 16 } else { 8 };
     if ty.len1 > 0 {
         let last = ty.start1+ty.len1-1;
         bytes = (offsets[last]+gc_width(m,m.fields[last].storage)+7)&0xfffffff8;
     }
-    x64_mov_ri32(a,RCX,bytes);
-    gc_reserve(a,slot,count,failed,spectre);
+    return bytes;
+}
+
+fn struct_fields(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, offsets: const u32[:],
+                 bytes: u32, defaults: bool) {
     x64_mov_rr(a,true,RDI,RDX);
-    let defaults = ins.opcode == 0xfb01 || ins.opcode == 0xfb21;
     if defaults {
         if bytes > 8 {
             x64_add_ri(a,true,RDI,8);
@@ -199,7 +215,7 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     }
     if ty.has_descriptor {
         x64_pop(a,RAX);
-        gc_compress(a,RAX);
+        gc_compress(a);
         x64_mov_mr(a,false,RDX,8,RAX);
     }
     if !defaults {
@@ -207,9 +223,14 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
             let at = ty.start1+ty.len1-1-j;
             let storage = m.fields[at].storage;
             gc_pop(a,gc_width(m,storage));
-            if gc_compressed(m,storage) { gc_compress(a,RAX); }
-            x64_mov_ri32(a,RCX,offsets[at]);
-            gc_write(a,gc_width(m,storage));
+            if gc_compressed(m,storage) { gc_compress(a); }
+            let width = gc_width(m,storage);
+            if width == 4 || width == 8 {
+                x64_mov_mr(a,width == 8,RDI,offsets[at] as i32,RAX);
+            } else {
+                x64_mov_ri32(a,RCX,offsets[at]);
+                gc_write(a,width);
+            }
         }
     }
     x64_mov_rr(a,true,RAX,RDX);
@@ -225,11 +246,17 @@ fn store_struct_access(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     x64_test_rr(a,true,RDI,RDI);
     x64_jcc(a,CC_E,null_trap);
     if spectre { store_fence(a); }
+    let width = gc_width(m,storage);
+    if !write && (width == 4 || width == 8) && !gc_compressed(m,storage) {
+        x64_mov_rm(a,width == 8,RAX,RDI,offsets[at] as i32);
+        x64_push(a,RAX);
+        return;
+    }
     x64_mov_ri32(a,RCX,offsets[at]);
     if write {
         if gc_compressed(m,storage) {
             gc_mark_card(a);
-            gc_compress(a,RAX);
+            gc_compress(a);
         }
         gc_write(a,gc_width(m,storage));
     } else { gc_read(m,a,storage,ins.opcode == 0xfb03); }
@@ -366,4 +393,85 @@ fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
         }
     }
     x64_jmp(a,hit);
+}
+
+// A malformed optional section contributes no hints, including any
+// valid prefix before a truncated index. Indices include imports.
+fn store_cold_functions(m: const wdec::Module&, cold: u8[>..]&) {
+    for section in m.customs {
+        if wdec::mod_slice(m,section.name) != "squid:cold" { continue; }
+        let data = wdec::mod_slice(m,section.data);
+        if data.len < 2 || data[0] != 1 { continue; }
+        var r = wdec::reader_new(data,wtype::features_all_phase3_core());
+        r.pos = 1;
+        let count,err = wdec::r_u64(r);
+        if !wtype::err_is_ok(err) || count > ((data.len-r.pos) as u64) { continue; }
+        var indices: u32[>..] = [];
+        var valid = true;
+        for i in (count as i64) {
+            let idx,e = wdec::r_u64(r);
+            if !wtype::err_is_ok(e) { valid = false; break; }
+            if idx >= m.imported_funcs && idx < wdec::mod_total_funcs(m) {
+                indices.push((idx as u32)-m.imported_funcs);
+            }
+        }
+        if valid && indices.len > 0 {
+            if cold.len == 0 { cold.resize(m.functions.len,0); }
+            for idx in indices { cold[idx] = 1; }
+        }
+    }
+}
+
+fn many_fixed_sites(m: const wdec::Module&, bi: i64) -> bool {
+    let b = m.bodies[bi];
+    var sites: i64 = 0;
+    var depth: i64 = 0;
+    for ip in b.insns_start..b.insns_start+b.insns_len {
+        let op = m.insns[ip].opcode;
+        if depth != 0 {
+            if (op >= 2 && op <= 4) || op == 0x1f { depth += 1; }
+            if op == 0x0b { depth -= 1; }
+        } else if op == 3 { depth = 1; }
+        else if op == 0xfb00 || op == 0xfb01 {
+            sites += 1;
+            if sites >= 8 { return true; }
+        }
+    }
+    return false;
+}
+
+// R10 starts with the aligned allocation size. Keep the arguments on
+// the operand stack until after a possible collection, exactly as at an
+// inline site. Each caller has its own return PC and its own root map.
+fn fixed_constructor(a: X64Asm&, m: const wdec::Module&, id: i64, offsets: const u32[:],
+                     slot: u32, count: u32, failed: i64, spectre: bool, defaults: bool) {
+    let ty = m.subtypes[id];
+    let bytes = struct_bytes(m,ty,offsets);
+    let fits = x64_new_label(a);
+    x64_mov_rm(a,true,R11,R15,144);
+    a.code.append("\x4d\x03\x13"); // add r10,[r11]
+    x64_jcc(a,CC_B,failed);
+    a.code.append("\x4d\x3b\x53\x08"); // cmp r10,[r11+8]
+    x64_jcc(a,CC_BE,fits);
+    a.code.append("\x49\x83\x7b\x40\x00"); // cmp qword [r11+64],0
+    x64_jcc(a,CC_E,failed);
+    x64_mov_ri32(a,RCX,bytes);
+    x64_call(a,a.collect_nested);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_NE,failed);
+    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R10,R11,0);
+    x64_add_rr(a,true,R10,RCX);
+    x64_jcc(a,CC_B,failed);
+    a.code.append("\x4d\x3b\x53\x08");
+    x64_jcc(a,CC_A,failed);
+    x64_bind(a,fits);
+    if spectre { store_fence(a); }
+    x64_mov_rm(a,true,RDX,R11,0);
+    x64_mov_mr(a,true,R11,0,R10);
+    gc_header(a,slot,count);
+    x64_pop(a,R11);
+    struct_fields(a,m,ty,offsets,bytes,defaults);
+    x64_push(a,R11);
+    x64_ret(a);
 }

@@ -14,6 +14,7 @@ import aot.x64_asm;
 import aot.x64_codegen;
 import aot.pgo;
 import aot.store_calls;
+import aot.store_gc;
 import aot.store_cont;
 import aot.store_tables;
 import aot.store_segments;
@@ -206,6 +207,8 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     a.exceptions = plan.exceptions;
     if plan.mapped {
         a.collect = x64_new_label(a);
+        a.collect_nested = x64_new_label(a);
+        store_cold_functions(m,a.cold);
         // Keep the caller's return slot at a fixed offset even when a
         // tail call replaces its arguments with a wider signature.
         for ins in m.insns {
@@ -284,7 +287,19 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     }
     let faults: i64[10] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack,alloc_fail,traps.unaligned];
     let codes: u32[10] = [1,2,3,4,5,6,7,8,12,13];
+    // Only keep reachable trap exits. Initializers and continuation
+    // stubs emitted below may also use these four fault labels.
+    var used: u8[>..] = [];
+    used.resize(traps.unaligned+1,0);
+    for fx in a.fixups {
+        if fx.kind == 0 && fx.label < used.len { used[fx.label] = 1; }
+    }
+    used[traps.bad_call] = 1;
+    if m.data.len != 0 { used[traps.bounds] = 1; }
+    if m.elements.len != 0 || m.tables.len != 0 { used[traps.table_bounds] = 1; }
+    if a.cont_op >= 0 { used[traps.unreachable] = 1; }
     for lbl,i in faults {
+        if used[lbl] == 0 { continue; }
         x64_bind(a,lbl);
         x64_mov_ri32(a,R11,codes[i]);
         x64_jmp(a,done);
@@ -301,17 +316,19 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     x64_bind(a,success);
     x64_mov_rr(a,true,RSP,RBX);
     store_restore(a);
-    if a.collect >= 0 { store_collect_stub(a); }
+    let bridge = x64_new_label(a);
+    if a.collect >= 0 { store_collect_stub(a,bridge); }
     if a.cont_op >= 0 { store_suspend_stub(a,a.cont_op,traps.unreachable,false); }
     if a.refill >= 0 { store_suspend_stub(a,a.refill,fuel_trap,true); }
     x64_bind(a,end);
+    if a.collect >= 0 || plan.signatures.len != 0 { store_callback_bridge(a,bridge); }
     for id in plan.signatures {
         let h = x64_new_label(a);
         let ex = x64_new_label(a);
         hosts.push(h);
         exports.push(ex);
         x64_bind(a,h);
-        store_host_tramp(a,m,m.subtypes[id]);
+        store_host_tramp(a,m,m.subtypes[id],bridge);
         x64_bind(a,ex);
         store_export(a,m,m.subtypes[id]);
     }

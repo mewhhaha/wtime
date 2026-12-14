@@ -270,8 +270,7 @@ fn x64_compile_func(
     if store {
         store_poll_interrupt(a,interrupt_exit);
         let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4096;
-        x64_mov_rr(a,true,RAX,RSP);
-        x64_sub_ri(a,true,RAX,needed as i32);
+        x64_lea_disp(a,RAX,RSP,-(needed as i32));
         x64_mov_rm(a,true,RDX,R15,40);
         x64_cmp_rr(a,true,RAX,RDX);
         x64_jcc(a,CC_B,store_stack_trap);
@@ -322,6 +321,9 @@ fn x64_compile_func(
         is_loop: false,
     });
 
+    let cold = store && a.cold.len != 0 && a.cold[body_idx] != 0;
+    let outline = store && a.collect_nested >= 0 && (cold || many_fixed_sites(m,body_idx));
+    var helpers: i64[>..] = [];
     var skip_until: i64 = 0;
     var fuel_map = wdec::RootMap { -1,0,0,0 };
     for ip in body.insns_start..body.insns_start + body.insns_len {
@@ -627,7 +629,20 @@ fn x64_compile_func(
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
             return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
         } else if store && (op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21) {
-            store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,spectre);
+            var share = outline && op <= 0xfb01 && !m.subtypes[ins.a].has_descriptor;
+            if share && !cold {
+                for ctrl in blocks { if ctrl.is_loop { share = false; break; } }
+            }
+            if share {
+                if helpers.len == 0 { helpers.resize(2*m.subtypes.len,-1); }
+                let key = 2*(ins.a as i64)+(op&1);
+                if helpers[key] < 0 { helpers[key] = x64_new_label(a); }
+                x64_mov_ri32(a,R10,struct_bytes(m,m.subtypes[ins.a],field_offsets));
+                x64_call(a,helpers[key]);
+                a.collect_return = a.code.len;
+            } else {
+                store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,spectre);
+            }
             x64_push(a,RAX);
         } else if store && op >= 0xfb02 && op <= 0xfb05 {
             store_struct_access(a,m,ins,field_offsets,traps.bad_call,spectre);
@@ -697,9 +712,11 @@ fn x64_compile_func(
             x64_setcc(a,CC_E,RAX);
             x64_movzx_r8(a,RAX,RAX);
             x64_push(a,RAX);
-        } else if op == 0xD0 || op == 0xD2 {
-            if store && op == 0xD2 { store_ref(a,ins.a); }
-            else { x64_mov_ri64(a, RAX, if op == 0xD0 { 0 } else { (ins.a as u64) + 1 }); }
+        } else if op == 0xD0 {
+            a.code.append("\x6a\x00"); // push 0
+        } else if op == 0xD2 {
+            if store { store_ref(a,ins.a); }
+            else { x64_mov_ri64(a, RAX, (ins.a as u64) + 1); }
             x64_push(a, RAX);
         } else if op == 0xD1 {
             x64_pop(a, RAX);
@@ -732,7 +749,9 @@ fn x64_compile_func(
         } else if op >= 0x20 && op <= 0x22 {
             let disp = 0 - offsets[ins.a + 1];
             let vector = offsets[ins.a + 1] - offsets[ins.a] == 16;
-            if op == 0x20 {
+            if !vector && op != 0x22 {
+                x64_stack_slot(a,RBP,disp,op == 0x20);
+            } else if op == 0x20 {
                 if vector {
                     x64_mov_rm(a, true, RAX, RBP, disp + 8);
                     x64_push(a, RAX);
@@ -752,17 +771,12 @@ fn x64_compile_func(
             if op == 0x24 { x64_vec_stack(a,false,0,0); x64_add_ri(a,true,RSP,16); }
             store_vector_global(a,vector_globals[ins.a],ins.a < m.imported_globals,op == 0x24);
             if op == 0x23 { x64_sub_ri(a,true,RSP,16); x64_vec_stack(a,true,0,0); }
-        } else if op == 0x23 {
-            if store { store_global_get(a,m,ins.a); }
-            else { x64_mov_rm(a,true,RAX,R14,((ins.a as i64)*8) as! i32); }
-            x64_push(a, RAX);
-        } else if op == 0x24 {
+        } else if op == 0x23 || op == 0x24 {
             let disp = ((ins.a as i64) * 8) as! i32;
-            x64_pop(a, RAX);
             if store && ins.a < m.imported_globals {
                 x64_mov_rm(a,true,RDX,R14,disp);
-                x64_mov_mr(a,true,RDX,0,RAX);
-            } else { x64_mov_mr(a,true,R14,disp,RAX); }
+                x64_stack_slot(a,RDX,0,op == 0x23);
+            } else { x64_stack_slot(a,R14,disp,op == 0x23); }
         } else if op >= 0x28 && op <= 0x35 {
             x64_pop(a, RAX);
             var w: u64 = 4;
@@ -1152,8 +1166,7 @@ fn x64_compile_func(
     x64_bind(a, epilogue_lbl);
     if result_slots <= 1 {
         if result_slots == 1 { x64_pop(a, RAX); }
-        x64_mov_rr(a, true, RSP, RBP);
-        x64_pop(a, RBP);
+        a.code.push(0xc9); // leave
         if inline_body {
             if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
             if result_slots == 1 { x64_push(a,RAX); }
@@ -1180,6 +1193,11 @@ fn x64_compile_func(
     if a.exceptions {
         x64_bind(a,unwind);
         store_unwind_exception(a);
+    }
+    for label,key in helpers {
+        if label < 0 { continue; }
+        x64_bind(a,label);
+        fixed_constructor(a,m,key/2,field_offsets,store_slots[key/2],canon_count,alloc_fail,spectre,key%2 == 1);
     }
     return wtype::err_ok();
 }

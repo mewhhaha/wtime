@@ -57,6 +57,8 @@ root struct X64Asm {
     // Store ABI 5 return addresses and frame-relative root displacements.
     exceptions: bool = false,
     collect: i64 = -1,
+    collect_nested: i64 = -1,
+    cold: u8[>..] = [],
     cont_op: i64 = -1,
     refill: i64 = -1,
     tail_args: i32 = 0,
@@ -157,6 +159,20 @@ fn x64_push(a: X64Asm&, r: u8) {
 fn x64_pop(a: X64Asm&, r: u8) {
     if (r & 8) != 0 { a.code.push(0x41); }
     a.code.push(0x58 | (r & 7));
+}
+
+// The address base must be independent of RSP. pop computes the
+// destination address after advancing the stack pointer.
+fn x64_stack_slot(a: X64Asm&, base: u8, disp: i32, push: bool) {
+    x64_rex(a,false,0,0,base);
+    a.code.push(if push { 0xff } else { 0x8f });
+    x64_modrm_disp(a,if push { 6 } else { 0 },base,disp);
+}
+
+fn x64_lea_disp(a: X64Asm&, dst: u8, base: u8, disp: i32) {
+    x64_rex(a,true,dst,0,base);
+    a.code.push(0x8d);
+    x64_modrm_disp(a,dst,base,disp);
 }
 
 fn x64_ret(a: X64Asm&) { a.code.push(0xC3); }
