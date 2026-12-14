@@ -671,13 +671,13 @@ Both compilers now build all 474 modules plus all eight from the seven relaxed S
 
 ### Native GC stack maps on Linux x64
 
-The [Store comparison](../scripts/check_store_original.py) builds eight original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
+The [Store comparison](../scripts/check_store_original.py) builds ten original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
 
 ```sh
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
 ```
 
-CI requires all selected tests to pass with both producers. The original host loads each Goose image and runs the same execution and layout assertions.
+The comparison checks the test names reported by each binary and requires every selected case to report a pass, except for the explicitly ignored benchmark. The original host loads each Goose image. Two suites have separate execution checks while the compiler profile APIs are missing.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
@@ -686,9 +686,13 @@ CI requires all selected tests to pass with both producers. The original host lo
 | `fast_compile.rs` | 9/9 | 9/9 | 0 |
 | `join_allocation.rs` | 1/1 | 1/1 | 0 |
 | `short_trap_guards.rs` | 1/1 | 1/1 | 0 |
-| `wave2_runtime.rs` | 23/23 | 23/23 | 3 |
+| `wave2_runtime.rs` | 26/26 | 23/23 | 3 Rust host tests without a Goose port |
+| `startup_layout.rs` | 1/1 | Execution only | Hot and cold block placement, metadata map and profile validation |
+| `native_outline.rs` | 1/1 | Execution only | Outlining selected instructions, body digests and conflicting groups |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
 | `store_suite.rs` | 39/39 | 39/39 | 13 |
+
+The two execution checks use the original Wasm and Rust host assertions. The startup fixture serializes and reloads a Goose image in reverse definition order, then triggers collection at all six jump-table destinations with seven keys. The outline fixture runs two distinct Goose function orders with a 64 KiB stack. It checks the bounds trap, interruption, recovery and identical recursion thresholds. The signed outline offsets in the original fixture identify Rust machine code. Neither execution check applies a native profile to Goose code.
 
 The [native profile](../src/aot/serialized.goose) accepts `ShortRun` and `FastCompile` as aliases for `Speed` through both configuration setters. The tests compare the resulting images byte for byte with the default. `None` skips the integer leaf and fixed-constructor optimizations. `SpeedAndSize` allows sharing fixed constructors at two eligible sites instead of eight. These settings affect cache reuse. The loader can still use a different optimization setting.
 
@@ -696,7 +700,7 @@ Two [supplemental tests](../tests/fixtures/precompiled/store_features.rs.in) exe
 
 The [shared context bridge](../src/aot/store_calls.goose) can return trap status to a direct call site. A short conditional branch can use the preceding long branch to the same trap exit in that function. The original short-guard test checks this machine code, 36 host failures, 36 divide-by-zero traps and a final successful call. The join test collects twice per callback and checks swapped live references after normal and exceptional cross-instance returns.
 
-The runtime cases cover fuel, async calls, moving roots, incremental collection, stack limits, one-byte pages, pooling and the original host’s profiler and conditional memory protection tests. The resident compiler test checks actual Goose reuse counts and compares a fresh image with one built after a function edit. The three remaining cases exercise only the Rust host and cover large objects, old-generation reuse and protection-key exhaustion. Rust supplies the host services for these comparisons. The [prepared restore check](#restoring-a-prepared-native-instance) also runs on the Goose host.
+The runtime cases cover fuel, async calls, moving roots, incremental collection, stack limits, one-byte pages, pooling and the original host’s profiler and conditional memory protection tests. The resident compiler test checks actual Goose reuse counts and compares a fresh image with one built after a function edit. The three Rust-only cases cover large objects, old-generation reuse and protection-key exhaustion. The last case returns early on machines without hardware support. Rust supplies the host services for these comparisons. The [prepared restore check](#restoring-a-prepared-native-instance) also runs on the Goose host.
 
 Set `StoreProfile.debug_info` to emit [x64 Store debug records](../src/aot/store_dwarf.goose). The loader checks this setting against the Engine. The read-only segment contains PC-relative `.eh_frame` records for entry bridges and Wasm bodies. The non-allocated DWARF v4 `.debug_line` maps native entries and prologue ends to `module.wasm`. The line is the byte offset of the Wasm body, the column is the function index plus one and the discriminator is the function index. Frame coverage ends before the body’s return sequence, which can move the return PC. It does not cover import adapters, out-of-line helpers or every stack transition in a tail call. Standalone and public cdylib images still need separate debug support.
 

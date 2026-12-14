@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from test import build_linux_test, build_test
@@ -391,6 +392,70 @@ RUNTIME_CASES = (
     "incremental_old_gen_sweep_survives_mid_sweep_minor_gc_weakmaps_descriptors_and_drains",
 )
 
+# These exercise the Rust allocator and host configuration without a
+# compiler entry point. Keep them in the reference run and show the gap.
+RUNTIME_HOST_ONLY = (
+    "direct_to_old_los_bypasses_nursery_and_roundtrips_snapshot",
+    "mark_sweep_old_gen_reuses_holes_in_place_above_heap_cap_without_2x_rss",
+    "mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto",
+)
+
+PLACEMENT_CASES = {
+    "startup_layout": "split_br_table_preserves_return_pcs_and_store_metadata",
+    "native_outline": "checked_leaf_preserves_interrupt_fault_recovery_and_recursive_stack_budget",
+}
+
+
+def placement_execution(suite, source):
+    """Keep the original test intact. Add a separate execution-only test
+    with Goose's ordinary shared-context layout and the same Rust host."""
+    name = PLACEMENT_CASES[suite]
+    start = source.index(f"fn {name}()")
+    body = source[source.index("{", start)+1:source.index("\n}", start)]
+    setup = body[:body.index("    let build = ")]
+    if suite == "startup_layout":
+        # Preserve the non-default order, serialize and reload, then
+        # trigger a collection on each of the jump table's destinations.
+        compile_module = """
+    let module = compile_layout(&engine, &wasm, &order, StoreContextRestore::Shared).unwrap();
+    let native = module.serialize().unwrap();
+"""
+        calls = body[body.index("    let loaded = "):body.index("    let wrong_count = ")]
+    else:
+        # The signed offsets in the original plan identify Rust machine
+        # code. Check recovery and the recursion limit in two real Goose
+        # layouts without applying those offsets to a different producer.
+        compile_module = """
+    let base = compile_layout(&engine, &wasm, &[], StoreContextRestore::Shared).unwrap();
+    let compiled = compile_layout(&engine, &wasm, &[1, 0], StoreContextRestore::Shared).unwrap();
+    assert_ne!(base.serialize().unwrap(), compiled.serialize().unwrap());
+"""
+        calls = body[body.index("    let depths = "):]
+    return (LAYOUT_ADAPTER + "\nuse wtime_aot_host::CrossModuleInline;\n"
+            + f"#[test]\nfn goose_{suite}_execution() {{" + setup + compile_module + calls + "\n}\n")
+
+
+def inventory(binary):
+    items = subprocess.check_output([binary, "--list", "--format", "terse"], text=True).splitlines()
+    return {item.removesuffix(": test") for item in items if item.endswith(": test")}
+
+
+def run_selection(exe, host, env, selection):
+    tests = inventory(exe)
+    expected = set(selection) if selection else tests
+    if not expected or expected - tests:
+        raise RuntimeError(f"{exe.name} missing Store tests {sorted(expected - tests)}")
+    result = subprocess.run([exe, "--test-threads=1", "--exact", *selection],
+                            cwd=host, env=env, stdout=subprocess.PIPE, text=True, timeout=120)
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    passed = set(re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M))
+    ignored = set(re.findall(r"^test (\S+) \.\.\. ignored", result.stdout, re.M))
+    benchmark = expected & {"bench_cont_switch_and_pooled_fanout"}
+    if passed != expected - benchmark or ignored != benchmark:
+        raise RuntimeError(f"{exe.name} missing passes {sorted(expected - passed)}, ignored {sorted(ignored)}")
+
+
 RUNTIME_ADAPTER = r"""
 use wtime_aot_host::{CrossModuleInline, StoreContextRestore};
 
@@ -455,6 +520,13 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
             if path.endswith(".rlib"):
                 libs[record["target"]["name"]] = Path(path)
     source = (host / f"tests/{suite}.rs").read_text()
+    tests = inventory(original)
+    if suite == "store_suite":
+        assert tests == {*STORE_CASES, *HOST_PORTS, SCRIPTW}, tests
+    elif suite == "wave2_runtime":
+        assert tests == {*RUNTIME_CASES, *RUNTIME_HOST_ONLY}, tests
+    elif suite in PLACEMENT_CASES:
+        assert tests == {PLACEMENT_CASES[suite]}, tests
     if suite == "gc_array_bulk":
         assert source.count("Module::new(") == source.count("#[test]") == 2
     if suite == "stack_switching":
@@ -488,6 +560,8 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
             assert source.count(ctor) == 1
             source = source.replace(ctor, f"compile_layout({args}, &[], policy)")
     bridge = LEVEL_ADAPTER if suite in ("store_suite", "fast_compile") else ""
+    if suite in PLACEMENT_CASES:
+        bridge = placement_execution(suite, source)
     if suite == "fast_compile":
         assert source.count("#[test]") == 9
         for args, disabled in (("&engine, bad", "none"), ("&engine, &bytes", "none"),
@@ -536,10 +610,16 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
         selection = cases
-        if suite == "wave2_runtime" and label == "Goose":
-            selection = (*cases, "dwarf_readelf_and_incremental")
-        subprocess.run([exe, "--test-threads=1", "--exact", *selection],
-                       cwd=host, env=env, check=True, timeout=120)
+        if suite == "wave2_runtime":
+            if label == "Rust":
+                selection = (*cases, *RUNTIME_HOST_ONLY)
+            else:
+                print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
+                selection = (*cases, "dwarf_readelf_and_incremental")
+        elif suite in PLACEMENT_CASES and label == "Goose":
+            print(f"Execution only. Goose profile assertions outstanding for {PLACEMENT_CASES[suite]}", flush=True)
+            selection = (f"goose_{suite}_execution",)
+        run_selection(exe, host, env, selection)
     if extra:
         if scriptw_dir:
             env["SCRIPTW_DIR"] = str(scriptw_dir.resolve(strict=True))
@@ -553,9 +633,8 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         else:
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
-        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots", "incremental_roots", "integer_leaves",
-                        "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"],
-                       cwd=host, env=env, check=True, timeout=30)
+        run_selection(binary, host, env, ("nested_roots", "incremental_roots", "integer_leaves",
+                      "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"))
 
 
 def compare_host_ports(host, tmp, goosew, bootstrap):
@@ -588,7 +667,7 @@ if __name__ == "__main__":
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
-        for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching"):
+        for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching", *PLACEMENT_CASES):
             compare(host, runner, Path(work).resolve(), suite, (), embedding=compiler)
         compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES, embedding=compiler)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
