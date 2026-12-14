@@ -51,7 +51,9 @@ export fn wtime_component_new(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
     if !wcomp::is_component_binary(raw) { return fail(err,"expected WebAssembly component binary"); }
     var msg: u8[>..] = [];
     var bundle: u8[>..] = [];
-    if !wcomp::compile_artifact(raw,profile(eng),bundle,msg) { return fail(err,msg); }
+    var cache: u8[>..] = [];
+    engine_cache(eng,cache);
+    if !wcomp::compile_artifact(raw,profile(eng),bundle,msg,cache,true) { return fail(err,msg); }
     return component_handle(eng,bundle,err);
 }
 

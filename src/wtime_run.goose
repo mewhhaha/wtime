@@ -133,7 +133,7 @@ fn run_command(argv: u8[:][:]) {
     var cert = false;
     var key = false;
     var ca = false;
-    var cache = false;
+    var cache: u8[>..] = [];
     var diagnostic: u8[>..] = [];
     var plugs: Plug[>..] = [];
     var options = wwasi::HttpServerConfig {};
@@ -152,11 +152,11 @@ fn run_command(argv: u8[:][:]) {
         }
         let flag = path_flag(arg,serve);
         if flag.len > 0 {
-            let _ = take_path(argv,path,flag);
+            let value = take_path(argv,path,flag);
             if flag == "--tls-cert" { cert = true; }
             else if flag == "--tls-key" { key = true; }
             else if flag == "--tls-ca-cert" { ca = true; }
-            else { cache = true; }
+            else { cache.clear(); cache.append(value); }
             continue;
         }
         if plug_option(argv[path]) { parse_plug(argv,path,plugs); continue; }
@@ -257,7 +257,6 @@ fn run_command(argv: u8[:][:]) {
         return;
     }
     if cert || ca { write_stderr("wtime-run: TLS is unavailable in this build\n"); exit(1); }
-    if cache { write_stderr("wtime-run: --cache-dir is unavailable in this build\n"); exit(1); }
     var raw: u8[>..] = [];
     if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
     var kind = waot::detect_precompiled_kind(raw);
@@ -279,15 +278,21 @@ fn run_command(argv: u8[:][:]) {
             write_stderr("wtime-run: "); write_stderr(err); write_stderr("\n"); exit(1);
         }
     }
-    if spectre && kind == waot::PrecompiledKind.None {
-        // Only execute the image compiled here from validated Wasm.
-        // Artifacts supplied by the caller still require explicit trust.
+    if (spectre || cache.len != 0) && kind == waot::PrecompiledKind.None {
+        // This path accepts validated source and the selected private
+        // compiler cache. Standalone artifacts still require explicit trust.
         var generated: u8[>..] = [];
         var error: u8[>..] = [];
-        let profile = waot::StoreProfile { spectre: true,fuel: options.limits.has_fuel,
+        let profile = waot::StoreProfile { spectre: spectre,fuel: options.limits.has_fuel,
             epoch: options.limits.timeout_ns >= 0, .. };
-        if !wcomp::compile_artifact(raw,profile,generated,error) {
-            write_stderr("wtime-run: failed to compile module: "); write_stderr(error); write_stderr("\n");
+        if !wcomp::compile_artifact(raw,profile,generated,error,cache) {
+            if cache.len == 0 { write_stderr("wtime-run: failed to compile module: "); }
+            else {
+                write_stderr("wtime-run: failed to compile \x60");
+                write_stderr(argv[path]);
+                write_stderr("\x60: ");
+            }
+            write_stderr(error); write_stderr("\n");
             exit(1);
         }
         raw.clear();
@@ -488,7 +493,7 @@ fn option_number(argv: u8[:][:], path: i64&, flag: const u8[:]) -> u64 {
 }
 
 fn usage() -> const u8[:] {
-    return "usage: wtime-run [--plug [IMPORT=]PATH] [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--plug [IMPORT=]PATH] [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compose [--plug [IMPORT=]PATH] SOCKET.wasm -o OUTPUT.wasm\n       wtime-run compile [--plug [IMPORT=]PATH] [--fuel] [--epoch|--epoch-ms [N]] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
+    return "usage: wtime-run [--cache-dir DIR] [--plug [IMPORT=]PATH] [--max-threads N] [--allow-precompiled] [--spectre] [--fuel N] [--epoch-ms N] [--allow-loopback|--allow-net] [--env K=V] [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] MODULE.wasm|MODULE.cwasm [-- args...]\n       --allow-precompiled executes trusted native code with host privileges\n       wtime-run serve [--cache-dir DIR] [--plug [IMPORT=]PATH] [--allow-precompiled] [--workers N] [--pooling] [--pooling-max-instances N] [--fuel N] [--epoch-ms N] [--addr HOST:PORT] [--access-log] [--shutdown-timeout-ms N] [--no-http2] COMPONENT.wasm|COMPONENT.cwasm\n       wtime-run compose [--plug [IMPORT=]PATH] SOCKET.wasm -o OUTPUT.wasm\n       wtime-run compile [--cache-dir DIR] [--plug [IMPORT=]PATH] [--fuel] [--epoch|--epoch-ms [N]] [--spectre] INPUT.wasm -o OUTPUT.cwasm\n       wtime-run inspect FILE.wasm|FILE.wit\n       wtime-run check FILE.wasm|FILE.wit\n       wtime-run run MODULE.wasm [-- args...]\n";
 }
 
 fn compile_command(argv: u8[:][:]) {
@@ -497,6 +502,7 @@ fn compile_command(argv: u8[:][:]) {
     var input: i64 = -1;
     var output: i64 = -1;
     var skip: i64 = 0;
+    var cache: u8[>..] = [];
     var profile = waot::StoreProfile {};
     var i: i64 = 2;
     var msg: u8[>..] = [];
@@ -506,9 +512,9 @@ fn compile_command(argv: u8[:][:]) {
         if arg == "--version" || arg == "-V" { print("wtime-run 0.15.0"); return; }
         if plug_option(arg) { parse_plug(argv,i,plugs); continue; }
         if !compose && path_flag(arg,false) == "--cache-dir" {
-            let _ = take_path(argv,i,"--cache-dir");
-            write_stderr("wtime-run: --cache-dir is unavailable in this build\n");
-            exit(1);
+            cache.clear();
+            cache.append(take_path(argv,i,"--cache-dir"));
+            continue;
         }
         if !compose && arg == "--spectre" { profile.spectre = true; }
         else if !compose && (arg == "--epoch" || epoch_option(arg)) {
@@ -571,7 +577,7 @@ fn compile_command(argv: u8[:][:]) {
         } else {
             var out: u8[>..] = [];
             var error: u8[>..] = [];
-            if !wcomp::compile_artifact(raw,profile,out,error) {
+            if !wcomp::compile_artifact(raw,profile,out,error,cache) {
                 format(msg,"failed to compile \x60",path,"\x60: ",error);
             } else if !write_file_atomic(dest,out) { format(msg,"failed to write \x60",dest,"\x60"); }
         }

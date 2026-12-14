@@ -1245,6 +1245,9 @@ def main() -> int:
             limits = run([sys.executable, "-B", "scripts/check_run_limits.py", "--runner", str(build_dir / "wtime-run"),
                           "--encoder", str(build_dir / "wtime-conformance")])
             print("  [WASI] " + limits.stdout.strip())
+            cached = run([sys.executable, "-B", "scripts/check_store_cache.py", str(build_dir / "wtime-run"),
+                          "--library", str(build_dir / "libwtime_c_api.so")])
+            print("  [WASI] " + cached.stdout.strip())
             threads = run([sys.executable, "-B", "scripts/check_wasi_threads.py", "--runner", str(build_dir / "wtime-run"),
                            "--conf", str(build_dir / "wtime-conformance")])
             print("  [WASI] " + threads.stdout.strip())

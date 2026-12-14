@@ -19,6 +19,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_pool" || name == "wt_parallelism" || name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
+        name == "wt_cache_dir" || name == "wt_cache_entry" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
         name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
@@ -199,6 +200,8 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_write" { process_syscall(a, 1, 3, 2); }
     else if name == "sys_mkdirat" { process_syscall(a, 258, 3, 2); }
     else if name == "sys_openat" { process_syscall(a, 257, 4, 2); }
+    else if name == "sys_fchmod" { process_syscall(a, 91, 2, 0); }
+    else if name == "sys_geteuid" { process_syscall(a, 107, 0, 0); }
     else if name == "sys_fstat" { process_syscall(a, 5, 2, 2); }
     else if name == "sys_fsync" { process_syscall(a, 74, 1, 0); }
     else if name == "sys_getdents" { process_syscall(a, 217, 3, 2); }

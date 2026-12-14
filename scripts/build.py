@@ -180,7 +180,22 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
         (stage / "wasi").mkdir()
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name
-            (stage / "wasi" / source.name).symlink_to(selected if selected.exists() else source)
+            dest = stage / "wasi" / source.name
+            if source.name == "native.goose":
+                # Bind disk entries to the actual compiler sources, host and
+                # build configuration. Exclude ephemeral output and cache paths.
+                salt = hashlib.sha256()
+                salt.update(digest(Path(goosew)).encode())
+                salt.update(entrypoint.encode())
+                for flag in flags:
+                    if flag.startswith("-O"):
+                        salt.update(flag.encode())
+                for path in sorted((ROOT / "src").rglob("*.goose")):
+                    salt.update(path.relative_to(ROOT).as_posix().encode())
+                    salt.update(bytes.fromhex(digest(path)))
+                dest.write_text(selected.read_text() + f'\nlet CACHE_BUILD_ID: const u8[:] = "{salt.hexdigest()}";\n')
+            else:
+                dest.symlink_to(selected if selected.exists() else source)
         entry = stage / entrypoint
         shutil.copyfile(ROOT / "src" / entry.name, entry)
         run([goosew, str(entry), *flags])

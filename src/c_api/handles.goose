@@ -117,6 +117,13 @@ export fn wtime_engine_new(c: u64, err: u64) -> u64 {
     return eng;
 }
 
+fn engine_cache(eng: u64, dir: u8[>..]&) {
+    let path = load(eng+CACHE);
+    if path == 0 { return; }
+    dir.resize(strlen(path) as i64,0);
+    copy_in(path,dir);
+}
+
 fn retain_engine(eng: u64) {
     save(eng+REFS,load(eng+REFS)+1);
 }

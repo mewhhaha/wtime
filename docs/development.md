@@ -221,7 +221,7 @@ The nonblocking listener runs on a separate Linux thread with its own Goose memo
 
 The [linker](../src/c_api/linker.goose) supports scalar function imports. A callback can return an owned error, including one created by reentering the library on the same thread. Each Store retains its bindings until deletion. A single finalizer runs after the linker and last Store release the definition. Calls on another thread wait for the current call to finish.
 
-This implementation supports scalar core instances with at most one private memory. Native compilation covers a subset of integer and floating-point operations. The C WASI Preview 1 and component Preview 2 and 3 commands use the native Store path. The HTTP server accepts Preview 2 and 3 handlers. The same native restrictions apply to their nested modules, including unsupported tables, GC and continuations. The library accepts trusted precompiled components with the pinned Rust or Goose build identity. The Rust host rejects Goose's distinct component fingerprint. Pool, stack and cache options can be set but do not yet provide the corresponding resource management. Input buffers for compilation and deserialization are limited to 256 MiB.
+This implementation supports scalar core instances with at most one private memory. Native compilation covers a subset of integer and floating-point operations. The C WASI Preview 1 and component Preview 2 and 3 commands use the native Store path. The HTTP server accepts Preview 2 and 3 handlers. The same native restrictions apply to their nested modules, including unsupported tables, GC and continuations. The library accepts trusted precompiled components with the pinned Rust or Goose build identity. The Rust host rejects Goose's distinct component fingerprint. The [native cache](#native-store-cache-on-linux-x64) is shared by engines with compatible configurations. Pool and stack options can be set but do not yet provide the corresponding resource management. Input buffers for compilation and deserialization are limited to 256 MiB.
 
 ## Component binary format
 
@@ -578,13 +578,30 @@ build/wtime-run compile tests/fixtures/precompiled/p2.wasm --output=build/comman
 build/wtime-run --allow-precompiled build/command.cwasm
 ```
 
-The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel, epoch and Spectre profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables, more memory layouts and cache management.
+The [Store call adapters](../src/aot/store_calls.goose) translate between Store ABI 5 and the internal operand stack. They pass integer arguments in registers and a spill area, dispatch host imports, and return trap status to the embedding. The compiler shares the interpreter’s block fuel estimates. The default, fuel, epoch and Spectre profiles support a subset of integer Wasm with up to 64 parameters and a single result per function, direct calls, scalar control flow, mutable globals, one memory, active data segments and memory growth. The emitter rejects unsupported inputs. Open work includes multivalue and indexed block types, floating point, vectors, reference types, tables and more memory layouts.
 
 Compile with `--epoch` or `--epoch-ms [N]` and run with `--allow-precompiled --epoch-ms N`. The optional compile-time value selects the profile. The run-time value sets the deadline. The comparison builds Preview 2 bundles with four flag forms on both compilers, checks that the Goose runner rejects the wrong profile, and tests both native core producers on both hosts. A nonterminating loop reports the same interruption and entry frame on both. The deadline watcher runs in the command process and signals a word shared by all native Store frames. Guest code checks it on function entry and loop iteration. Blocking host calls can delay interruption.
 
 With `--spectre`, the x64 Store compiler emits `lfence` after memory bounds checks on the supported loads, stores, fills and active data segments. On raw Wasm the runner compiles an image in memory, then executes it. Existing images still require `--allow-precompiled`. The tests check profile compatibility, fence emission and execution on a small fixture. They make no claim of complete mitigation coverage.
 
 With `--bin-dir`, [the comparison](../scripts/check_precompiled.py) also runs Goose-generated core images under both CLIs, including all 37 fuel boundaries. It builds the original `v070_integration.rs` with `CARGO_BIN_EXE_wtime-run` pointing to the Goose launcher. The selected test compiles all three fixtures, checks trust errors and runs the two commands and the HTTP server. The Rust host library and its dependencies are required for this test only.
+
+### Native Store cache on Linux x64
+
+Use a dedicated directory that you control. The cache contains executable code and the host sets the directory permissions to `0700`. Keep it separate from guest preopens. Only use cache contents from a trusted source. Content digests detect corruption but do not authenticate the producer.
+
+```sh
+build/wtime-run compile --cache-dir build/native-cache tests/fixtures/precompiled/p2.wasm -o build/command.cwasm
+build/wtime-run --cache-dir build/native-cache tests/fixtures/precompiled/p2.wasm
+build/wtime-run serve --cache-dir build/native-cache --addr 127.0.0.1:8080 tests/fixtures/precompiled/p3.wasm
+# Stop the server before running the comparisons.
+python3 -B scripts/check_store_cache.py "$RUST_RUN" build/wtime-run --rust-checkout "$RUST" \
+  --library "$RUST/tools/wtime-c-api/target/debug/libwtime_c_api.so" --library build/libwtime_c_api.so
+```
+
+With `--cache-dir`, compiling, running or serving raw Wasm uses the native Store compiler and its [current restrictions](#compiling-store-images-on-linux-x64). Passing a separate precompiled file still requires `--allow-precompiled`. In C, call `wtime_config_artifact_cache_dir` before creating the engine. Each core module, including a module embedded in a component, gets its own [cache entry](../src/wasi/store_cache.goose). The key includes the source, compiler profile, Goose sources, compiler binary digest, optimization level and host entrypoint. The CLI, C library and Rust reference therefore use different keys. The loader checks the `WTAOTC01` header, length, SHA-256, ABI, configuration, source identity and ELF layout. It accepts files up to 512 MiB. A miss or invalid entry triggers compilation. The host publishes the replacement read-only by atomic rename.
+
+The [comparison](../scripts/check_store_cache.py) checks Preview 1 and 2 output, stable cache entries across compilation and execution, separate fuel settings, recovery from truncation, path diagnostics, a Preview 3 HTTP restart and reuse across C engines. After building the original Rust `artifact_cache` test, pass `--rust-checkout` to compile its own Wasm generator against the reference `wat` library. The [C client](../tests/fixtures/c-api/cache.c) runs the resulting 48-helper guest twice and the 16-helper guest with eight callers sharing an engine, then with eight fresh engines. Both waves check results and the single published file. Goose serializes C calls. These checks cover correctness and reuse. They omit the Rust test’s timing assertion, Rust-only engine options and PGO configurations. Linux cache paths currently reject `..` components. Windows and macOS caches remain unverified.
 
 ### Component composition
 

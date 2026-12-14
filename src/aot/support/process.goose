@@ -387,7 +387,9 @@ export fn gs_os_append_file(ptr: i64, len: i64, src: i64, size: i64) -> i32 {
     return write_file(ptr, len, src, size, 0xa0441);
 }
 
-fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64) -> bool {
+extern fn sys_fchmod(fd: i64, mode: i64) -> i64;
+
+fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool = false) -> bool {
     var tmp: u8[256] = [0; 256];
     let prefix = ".goose-tmp-";
     let digits = "0123456789abcdef";
@@ -412,6 +414,7 @@ fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64) -> bool {
             var rc: i64 = -4;
             while rc == -4 { rc = sys_fsync(fd); }
             ok = rc == 0;
+            if ok && readonly { ok = sys_fchmod(fd,292) == 0; }
         }
         if sys_close(fd) == 0 && ok && sys_renameat(dir, tmp, dir, name) == 0 { return true; }
         let _ = sys_unlinkat(dir, tmp, 0);

@@ -66,9 +66,13 @@ fn store_version(profile: StoreProfile, out: u8[>..]&) {
 
 // A build identity is supplied by the embedding. Never infer compatibility
 // from the fingerprint made by the artifact's producer.
-fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&) {
+fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&, salt: const u8[:] = "") {
     var b: u8[>..] = [];
-    b.append("WTIME-AOT-BUNDLE-FP-V1\x00");
+    if salt.len == 0 { b.append("WTIME-AOT-BUNDLE-FP-V1\x00"); }
+    else {
+        b.append("WTIME-AOT-ARTIFACT-CACHE-FP-V2\x00");
+        wrt::sha256(salt,b);
+    }
     binary::write_u32le(b,5);
     b.append("0.15.0\x00");
     b.append(build_id);
@@ -276,8 +280,8 @@ fn write_bundle(out: u8[>..]&, component: const u8[:], data: const u8[:], entrie
 
 // Separate the Goose producer from Rust builds. Bump this identity for
 // incompatible changes to the native emitter or component runtime.
-fn goose_fingerprint(profile: StoreProfile, out: u8[>..]&) {
+fn goose_fingerprint(profile: StoreProfile, out: u8[>..]&, salt: const u8[:] = "") {
     var id: u8[>..] = [];
     wrt::sha256("wtime-goose-x64-store-v5-1",id);
-    store_fingerprint(profile,id,out);
+    store_fingerprint(profile,id,out,salt);
 }

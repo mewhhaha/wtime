@@ -6,7 +6,8 @@ import types.types;
 import decode.module;
 import runtime.digest;
 import aot.serialized;
-import aot.store_compile;
+import wasi.store_cache;
+import wasi.native;
 import aot.store_elf;
 import aot.store_metadata;
 import aot.store_encode;
@@ -197,7 +198,13 @@ export fn wtime_module_new(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
     var elf: u8[>..] = [];
     var msg: u8[>..] = [];
     let cfg = profile(eng);
-    if !waot::store_compile(raw,cfg,elf,msg) { return fail(err,msg); }
+    var cache: u8[>..] = [];
+    engine_cache(eng,cache);
+    let dir = wwasi::cache_open(cache,true,msg);
+    if dir == -2 { return fail(err,msg); }
+    let compiled = wwasi::compile_cached(raw,cfg,elf,msg,dir);
+    if dir >= 0 { let _ = wwasi::native_ctl(dir,0,0); }
+    if !compiled { return fail(err,msg); }
     var version: u8[>..] = [];
     var digest: u8[>..] = [];
     var artifact: u8[>..] = [];

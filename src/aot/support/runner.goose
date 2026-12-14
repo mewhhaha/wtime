@@ -462,3 +462,97 @@ fn watch_request(control: i64, timeout: i64) -> i64 {
     if result < 0 { let _ = free_buffer(base,65536); return result; }
     return base;
 }
+
+// The runner and the C host pin the cache directory once per compilation.
+// Only the C host takes its directory directly from the embedding application.
+extern fn sys_geteuid() -> i64;
+
+fn existing_cache_dir(path: u8[4096]&, end: i64, embedding: bool) -> i64 {
+    if !embedding { return open_granted(path,end,0xb0000,0,false); }
+    var how: i64[3] = [0xb0000,0,0];
+    let saved = path[end];
+    path[end] = 0;
+    let fd = sys_openat2(-100,path,how,24);
+    path[end] = saved;
+    return fd;
+}
+
+fn owned_cache_inode(fd: i64, directory: bool) -> i64 {
+    var st: i64[18] = [0;18];
+    let rc = sys_fstat(fd,st);
+    if rc < 0 { return rc; }
+    let kind = st[3] & 0xf000;
+    if kind == 0xa000 { return -40; }
+    if kind != (if directory { 0x4000 } else { 0x8000 }) { return -20; }
+    if ((st[3] >> 32) & 0xffffffff) != sys_geteuid() { return -13; }
+    if directory {
+        if (st[3] & 511) != 448 { return sys_fchmod(fd,448); }
+    } else if (st[3] & 18) != 0 { return -13; }
+    return 0;
+}
+
+export fn wt_cache_dir(ptr: i64, size: i64, embedding: i64) -> i64 {
+    var path: u8[4096] = [0;4096];
+    let n = normalize(ptr,size,true,path);
+    if n <= 1 { return -22; }
+    // Locate the nearest available parent, then create missing directories
+    // relative to pinned descriptors. Never follow the terminal component.
+    var pos = n;
+    var dir: i64 = -1;
+    while dir < 0 {
+        while pos > 1 && path[pos-1] != '/' { pos -= 1; }
+        if pos > 1 { pos -= 1; }
+        dir = existing_cache_dir(path,pos,embedding != 0);
+        if pos == 1 && dir < 0 { return dir; }
+    }
+    while pos < n {
+        if path[pos] == '/' { pos += 1; }
+        let start = pos;
+        while pos < n && path[pos] != '/' { pos += 1; }
+        var name: u8[256] = [0;256];
+        for i in pos-start { name[i] = path[start+i]; }
+        var next = sys_openat(dir,name,0xb0000,0);
+        if next == -2 {
+            let rc = sys_mkdirat(dir,name,448);
+            if rc == 0 || rc == -17 { next = sys_openat(dir,name,0xb0000,0); }
+            else { next = rc; }
+        }
+        if next == -20 {
+            let check = sys_openat(dir,name,0x2a0000,0);
+            if check >= 0 {
+                var st: i64[18] = [0;18];
+                if sys_fstat(check,st) == 0 && (st[3] & 0xf000) == 0xa000 { next = -40; }
+                let _ = sys_close(check);
+            }
+        }
+        let _ = sys_close(dir);
+        if next < 0 { return next; }
+        dir = next;
+    }
+    let status = owned_cache_inode(dir,true);
+    if status < 0 { let _ = sys_close(dir); return status; }
+    return dir;
+}
+
+// An empty input opens an existing entry for bounded reading. Otherwise
+// publish a new, read-only envelope with a single rename in the same directory.
+export fn wt_cache_entry(dir: i64, ptr: i64, len: i64, src: i64, size: i64) -> i64 {
+    if len != 64 || size < 0 || size > 536870912 { return -22; }
+    var name: u8[256] = [0;256];
+    guest_copy(ptr,name[..len]);
+    for i in len {
+        let c = name[i];
+        if (c < '0' || c > '9') && (c < 'a' || c > 'f') { return -22; }
+    }
+    let ext = ".wtaot";
+    for i in ext.len { name[len+i] = ext[i]; }
+    if size != 0 {
+        guest_check(src,size);
+        return if atomic_replace(dir,name,src,size,true) { 0 } else { -1 };
+    }
+    let fd = sys_openat(dir,name,0xa0800,0);
+    if fd < 0 { return fd; }
+    let check = owned_cache_inode(fd,false);
+    if check < 0 { let _ = sys_close(fd); return check; }
+    return fd;
+}

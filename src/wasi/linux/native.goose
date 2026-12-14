@@ -2,6 +2,8 @@ namespace wwasi;
 
 // Only the temporary compiler used to link trusted WASI runners has these imports.
 // Descriptors never cross the component resource boundary.
+extern fn native_cache_dir(path: const u8[:], embedding: i64) -> i64 = "wt_cache_dir";
+extern fn native_cache_entry(dir: i64, name: const u8[:], data: const u8[:]) -> i64 = "wt_cache_entry";
 extern fn native_preopen(path: const u8[:]) -> i64 = "wt_preopen";
 extern fn native_open(path: const u8[:], fd: i64, flags: i64) -> i64 = "wt_open";
 extern fn native_mutate(path: const u8[:], dest: const u8[:], fd: i64, other: i64, op: i64) -> i64 = "wt_mutate";
