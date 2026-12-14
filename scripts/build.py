@@ -18,6 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# The AOT compiler holds the guest and two independently decoded support
+# modules. goosew partitions address space among allocation regions. The
+# instruction array for the HTTP integration guest exceeds its 16 GiB build's
+# partition. Reserve 32 GiB virtually for the public and private AOT compilers.
+AOT_PAGES = "524288"
+
 TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),
     ("wtime-aot", "src/wtime_aot.goose"),
@@ -257,7 +263,7 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
         stage = Path(tmp)
         linker = stage / "wtime-aot"
         build_goose(goosew, "src/wtime_aot.goose", [
-            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", "262144",
+            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
             "--cache-dir", str(cache_dir), opt, "-o", str(linker.with_suffix(".wasm")),
         ], runner=True)
         identity = compiler_hash + digest(linker.with_suffix(".wasm")) + digest(ROOT / "scripts/wtime-aot.sh")
@@ -382,7 +388,7 @@ def main() -> int:
                 # goosew partitions the virtual address space across owners.
                 # Store.locals needs room for one million active Value slots.
                 # The isolated probe runs under a 256 MiB address space cap.
-                "3072" if name == "wtime-probe" else "262144",
+                "3072" if name == "wtime-probe" else AOT_PAGES if name == "wtime-aot" else "262144",
                 "--cache-dir",
                 str(cache_dir),
                 bootstrap_opt,

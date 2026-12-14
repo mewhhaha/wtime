@@ -9,6 +9,7 @@ import decode.decoder;
 import types.features;
 import validate.validator;
 import aot.x64_numbers;
+import aot.number_imports;
 import aot.x64_process;
 import aot.elf;
 import aot.x64_asm;

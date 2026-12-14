@@ -6,6 +6,7 @@ import types.types;
 import decode.module;
 import validate.subtype;
 import aot.x64_asm;
+import aot.table_refs;
 
 // Tables use a single mapping independent of linear memory. Null is zero,
 // and function references hold a module index plus one, never a code address.
@@ -15,14 +16,6 @@ fn table_offset(m: const wdec::Module&, index: i64) -> u64 {
     var offset: u64 = 0;
     for i in index { offset += m.tables[i].ty.limits.min * 8; }
     return offset;
-}
-
-fn table_ref(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64, bool {
-    if expr.len != 2 { return 0, false; }
-    let ins = m.insns[expr.start];
-    if ins.opcode == 0xD0 { return 0, true; }
-    if ins.opcode == 0xD2 { return (ins.a as u64) + 1, true; }
-    return 0, false;
 }
 
 fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Error {

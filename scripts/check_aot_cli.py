@@ -10,10 +10,27 @@ import subprocess
 import tempfile
 
 
+def replay_arm(source):
+    """Run the ARM binaries already compiled by two x64 integration tests."""
+    replacements = (
+        ('Command::new(&exe_x64)', 'Command::new(env!("WTIME_QEMU")).arg(&exe_a64)', 3),
+        ('let mut child = Command::new(&binary)', 'let mut child = Command::new(env!("WTIME_QEMU")).arg(&binary_a64)', 1),
+        ('.arg(&reent_exe)\n        .args(["--backend", "x64"])',
+         '.arg(&reent_exe)\n        .args(["--backend", "aarch64"])', 1),
+        ('Command::new(&reent_exe)', 'Command::new(env!("WTIME_QEMU")).arg(&reent_exe)', 1),
+    )
+    for old, new, count in replacements:
+        if source.count(old) != count:
+            raise RuntimeError(f"Unexpected execution count for {old}")
+        source = source.replace(old, new)
+    return source
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime checkout at 2fe6f48")
     parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
+    parser.add_argument("--qemu", help="also replay the two cross-compiled standalone cases with qemu-aarch64")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("x64_cli.rs requires Linux x86-64")
@@ -39,7 +56,27 @@ def main() -> int:
             env={**os.environ, "CARGO_BIN_EXE_wtime-aot": str(launcher)}, cwd=root, check=True,
         )
         print("Goose launcher", flush=True)
-        return subprocess.run([replay, "--test-threads=1"], cwd=root, timeout=120).returncode
+        status = subprocess.run([replay, "--test-threads=1"], cwd=root, timeout=120).returncode
+        if status or not args.qemu:
+            return status
+        source = Path(tmp) / "arm_cli.rs"
+        source.write_text(replay_arm((root / "tests/x64_cli.rs").read_text()))
+        for label, compiler in (("Rust", targets["wtime-aot"]["executable"]), ("Goose", launcher)):
+            print(label, "AArch64 standalone replay", flush=True)
+            subprocess.run(
+                ["rustc", "--edition=2024", "--test", source, "-L", f"dependency={library.parent}",
+                 "--extern", f"wtime_aot={library}", "-o", replay],
+                env={**os.environ, "CARGO_BIN_EXE_wtime-aot": str(compiler), "WTIME_QEMU": args.qemu},
+                cwd=root, check=True,
+            )
+            result = subprocess.run(
+                [replay, "--test-threads=1", "standalone_goose_os_search", "standalone_x64_goose_remove"],
+                cwd=root, timeout=120, stdout=subprocess.PIPE,
+            )
+            print(result.stdout.decode(), flush=True)
+            if result.returncode or b"2 passed; 0 failed; 0 ignored" not in result.stdout:
+                return 1
+        return 0
 
 
 if __name__ == "__main__":

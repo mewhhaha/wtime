@@ -165,7 +165,7 @@ fn main() {
         var tag: u8[>..] = [];
         // Revision 8 fixes x64 floating point and overlapping memory.copy.
         let revision = if backend == "x64" { "/9/" }
-            else if cdylib && backend == "aarch64" { "/7/" } else { "/6/" };
+            else if backend == "aarch64" { "/10/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -217,15 +217,28 @@ fn main() {
     }
 
     let admitting = clock_ns();
-    if backend == "x64" {
+    if native {
         for ex in m.exports {
             if ex.kind == wtype::ExternalKind.Table || ex.kind == wtype::ExternalKind.Tag {
                 var msg: u8[>..] = [];
-                format(msg, "x64: unsupported export \"", wdec::mod_slice(m, ex.name),
+                format(msg, backend, ": unsupported export \"", wdec::mod_slice(m, ex.name),
                     "\" (", wtype::external_kind_name(ex.kind), ")");
                 fail_aot(4, msg);
             }
         }
+    }
+    if backend == "aarch64" && !cdylib {
+        var entry = m.has_start;
+        for ex in m.exports {
+            if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != "_start" { continue; }
+            let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+            let ty = m.subtypes[idx];
+            if ty.len1 != 0 || ty.len2 > 1 || (ty.len2 == 1 && m.val_types[ty.start2].kind != wtype::ValKind.I32) {
+                fail_aot(4,"x64: standalone _start export must have no parameters and return () or (i32)");
+            }
+            entry = true;
+        }
+        if !entry { fail_aot(4,"x64: standalone executable requires an exported `_start` function or start section"); }
     }
     if !waot::pgo_prepare(pgo, m, raw, profile_data) { fail_aot(2, "invalid, oversized or mismatched PGO profile"); }
     let emitting = clock_ns();
@@ -234,7 +247,7 @@ fn main() {
     if backend == "x64" {
         ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact);
     } else if backend == "aarch64" {
-        ce = waot::compile_aarch64_elf(m, cdylib, artifact);
+        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact);
     } else if backend == "c" {
         ce = waot::compile_c99(m, cdylib, artifact);
     } else if backend == "rust" {
