@@ -1,6 +1,7 @@
 // Ported from wtime-runtime t040 (lib.rs) and t152 (linker.rs).
 import std;
 import os;
+import binary;
 import types.error;
 import types.features;
 import types.types;
@@ -423,7 +424,156 @@ fn scoped_objects() {
     }
 }
 
+fn report(e: wtype::Error) {
+    if wtype::err_is_ok(e) { print("ok"); }
+    else if e.kind == wtype::ErrorKind.Trap { print(e.trap_code," ",e.msg); }
+    else { print(wtype::error_kind_name(e.kind)," ",e.msg); }
+}
+
+// Compare private and shared memory at the same offsets, including a
+// zero-length access at the end and overflow of the 64-bit address.
+fn memory_boundaries() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_default();
+    cfg.features.simd128 = false;
+    cfg.features.relaxed_simd = true;
+    report(wrt::engine_init(eng,cfg));
+    check(succeeded(wrt::engine_init(eng,wtype::config_default())), "default engine");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let max: u64 = 0xffffffffffffffff;
+    let offsets: u64[6] = [65535,65536,65535,65537,max,max];
+    let lengths: i64[6] = [1,0,2,0,0,2];
+    let bytes: u8[2] = [42,43];
+    for shared in [false,true] {
+        let m,e = wrt::store_create_memory(s,wtype::MemoryType { shared: shared,
+            limits: wtype::Limits { min: 1,has_max: true,max: 1 }, .. });
+        check(succeeded(e),"memory for range checks");
+        var data: u8[>..] = [];
+        for i in offsets.len {
+            data.clear();
+            report(wrt::store_write_memory(s,m,offsets[i],bytes[..lengths[i]]));
+            report(wrt::store_read_memory(s,m,offsets[i],lengths[i] as u64,data));
+        }
+        data.clear();
+        check(succeeded(wrt::store_read_memory(s,m,65535,1,data)) && data.len == 1 && data[0] == 42,
+            "failed write preserves last byte");
+    }
+    let sizes: u64[4] = [(max >> 16),(max >> 16)+1,max,max];
+    for n,i in sizes {
+        let _,e = wrt::store_create_memory(s,wtype::MemoryType { shared: true,index_type: wtype::IndexType.I64,
+            limits: wtype::Limits { min: 0,has_max: true,max: n },page_size_log2: if i == 3 { 0 } else { 16 } });
+        report(e);
+    }
+}
+
+// T036. Exercise the reusable external arena through collection. Rust's
+// private global removal has no public counterpart in either runtime.
+fn retired_slots() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_default();
+    cfg.limits.max_store_objects = 2;
+    check(succeeded(wrt::engine_init(eng,cfg)), "limited engine");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let first,e1 = wrt::create_extern_ref(s,7);
+    let second,e2 = wrt::create_extern_ref(s,8);
+    check(succeeded(e1) && succeeded(e2),"fill two slots");
+    let ty = wtype::GlobalType { value: wtype::vt_i32(),mutable: false };
+    let _,over = wrt::store_create_global(eng,s,ty,wtype::val_i32(1));
+    report(over);
+    wrt::release_published(s,[first]);
+    let _,collected = wrt::store_collect(s);
+    check(succeeded(collected),"sweep first slot");
+    let _,_,stale = wrt::extern_identity(s,first);
+    report(stale);
+    let id,found,ok = wrt::extern_identity(s,second);
+    check(succeeded(ok) && found && id == 8,"unrelated slot retained");
+    let next,en = wrt::create_extern_ref(s,9);
+    check(succeeded(en) && first.ref_val.idx == next.ref_val.idx && first.ref_val.gen != next.ref_val.gen,"reuse slot");
+    let _,_,again = wrt::extern_identity(s,first);
+    report(again);
+    let n,present,live = wrt::extern_identity(s,next);
+    check(succeeded(live) && present && n == 9,"new generation");
+    wrt::release_published(s,[next]);
+    s.externs[next.ref_val.idx].generation = 0xffffffffffffffff;
+    let _,swept = wrt::store_collect(s);
+    check(succeeded(swept) && s.extern_free.len == 0,"exhausted generation retired");
+    let _,eg = wrt::store_create_global(eng,s,ty,wtype::val_i32(2));
+    report(eg);
+    // Neither external slot can be reused. Force a fresh allocation.
+    s.limits.max_store_objects = 3;
+    let replacement,er = wrt::create_extern_ref(s,10);
+    check(succeeded(er) && replacement.ref_val.idx == 2,"no reuse after exhaustion");
+}
+
+// The memory32 limit still applies when both byte budgets are relaxed.
+fn memory32_limit() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_default();
+    cfg.limits.max_memory_pages = 1 << 20;
+    cfg.limits.max_memory_bytes = 0xffffffffffffffff;
+    cfg.limits.max_store_memory_bytes = 0xffffffffffffffff;
+    check(succeeded(wrt::engine_init(eng,cfg)), "memory32 engine");
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let m = compile(eng,[0,97,115,109,1,0,0,0,1,5,1,0x60,0,1,0x7f,3,2,1,0,5,3,1,0,1,
+        7,5,1,1,'f',0,0,10,10,1,8,0,0x41,0x80,0x80,0x04,0x40,0,0x0b]);
+    let inst = instantiate(eng,s,m);
+    let f,found = wrt::store_instance_export(s,inst,"f");
+    check(found,"memory32 export");
+    let none: wtype::Value[0] = [];
+    let ret = wrt::invoke_func(eng,s,f.addr,none);
+    check(ret.kind == wrt::OutcomeKind.Returned && ret.results_len == 1
+        && s.last_results[ret.results_start] == wtype::val_i32(-1)
+        && s.mems[0].cur_pages == 1 && s.total_mem_bytes == 65536,"memory32 address space");
+}
+
+fn number(r: binary::Reader&) -> u64 {
+    let value,ok = binary::read_u64le(r);
+    check(ok,"memory fixture header");
+    return value;
+}
+
+fn memory_limits(path: const u8[:]) {
+    var data: u8[>..] = [];
+    check(read_file(path,data),"memory fixture");
+    var r = binary::reader(data);
+    while r.pos < data.len {
+        var pool = wdec::Module {};
+        var eng = wrt::Engine { pool: pool, .. };
+        var cfg = wtype::config_default();
+        cfg.limits.max_memory_pages = number(r);
+        cfg.limits.max_memory_bytes = number(r);
+        cfg.limits.max_store_memory_bytes = number(r);
+        let first = number(r) as i64;
+        let size = number(r) as i64;
+        let bytes,ok = binary::read_bytes(r,size);
+        check(ok,"memory module");
+        check(succeeded(wrt::engine_init(eng,cfg)), "memory limits");
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let m = compile(eng,bytes);
+        let inst,e = wrt::instantiate_module(eng,s,m);
+        if !succeeded(e) { report(e); continue; }
+        let f,found = wrt::store_instance_export(s,inst,"grow");
+        check(found,"grow export");
+        var results: i64[>..] = [];
+        for delta in [first,1,0] {
+            let ret = wrt::invoke_func(eng,s,f.addr,[wtype::val_i64(delta)]);
+            check(ret.kind == wrt::OutcomeKind.Returned && ret.results_len == 1,"grow outcome");
+            results.push(wtype::val_as_i64(s.last_results[ret.results_start]));
+        }
+        print("grow ",results[0]," ",results[1]," ",results[2]);
+    }
+}
+
 fn main() {
+    if args().len > 1 { memory_boundaries(); retired_slots(); memory_limits(args()[1]); }
+    memory32_limit();
     weak_references();
     young_references();
     packed_storage();

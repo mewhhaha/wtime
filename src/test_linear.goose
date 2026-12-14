@@ -13,6 +13,8 @@ fn ok(e: wtype::Error) {
 // Reserve the first slot for the dense backing. The subsequent memories
 // exercise sparse storage even for a single small aligned page.
 fn sparse(s: wrt::Store&, size: u64) -> u32 {
+    // These backing-store cases use one guest page per byte, up to 4 GiB.
+    s.limits.max_memory_pages = s.limits.max_memory_bytes;
     if s.mems.len == 0 {
         let _,e = wrt::mem_alloc(s,wtype::MemoryType {});
         ok(e);

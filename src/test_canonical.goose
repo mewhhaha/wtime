@@ -2,6 +2,7 @@
 // Exercise the decoder, validator and persistent engine together where possible.
 import std;
 import os;
+import binary;
 import types.error;
 import types.features;
 import decode.module;
@@ -133,6 +134,40 @@ fn boundary(section: const u8[:], bytes: i64, work: i64, expected: const u8[:]) 
     }
 }
 
+fn word(r: binary::Reader&) -> i64 {
+    let value,ok = binary::read_u16le(r);
+    assert(ok);
+    return value as i64;
+}
+
+// Each sequence has one registry. Preserve it across failed compilations
+// so the comparison also observes the budget available to later modules.
+fn replay(path: const u8[:]) {
+    var data: u8[>..] = [];
+    assert(read_file(path,data));
+    var r = binary::reader(data);
+    while r.pos < data.len {
+        var pool = wdec::Module {};
+        var eng = wrt::Engine { pool: pool, .. };
+        var cfg = wtype::config_default();
+        cfg.limits.max_type_work = word(r);
+        cfg.limits.max_canonical_type_bytes = word(r);
+        cfg.limits.max_canonical_types = word(r);
+        let init = wrt::engine_init(eng,cfg);
+        assert(wtype::err_is_ok(init));
+        let count = word(r);
+        for _ in count {
+            let size = word(r);
+            let module,ok = binary::read_bytes(r,size);
+            assert(ok);
+            let _,err = wrt::engine_compile_module(eng,module);
+            assert(eng.canonical_ids.len == eng.pool.subtypes.len);
+            if wtype::err_is_ok(err) { print("ok"); }
+            else { print(wtype::error_kind_name(err.kind)," ",err.msg); }
+        }
+    }
+}
+
 fn main() {
     recursive_groups();
     descriptor_edges();
@@ -152,4 +187,6 @@ fn main() {
     boundary(rec, 136, 2, "canonical type work limit");
     boundary(rec, 136, 3, "canonical supertype work limit");
     boundary(rec, 136, 4, "");
+    let argv = args();
+    if argv.len > 1 { replay(argv[1]); }
 }

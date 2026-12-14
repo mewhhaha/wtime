@@ -997,7 +997,8 @@ fn grow_shared_view(s: Store&, addr: u32, delta: u64) -> u64,bool {
         let mem = s.mems[addr];
         let shift = mem.ty.page_size_log2;
         if delta > mem.ty.limits.max-mem.cur_pages || delta > ((4294967296-mem.byte_len) >> shift)
-            || (shift == 16 && delta > s.limits.max_memory_pages-mem.cur_pages) { return 0,false; }
+            || mem.cur_pages > s.limits.max_memory_pages
+            || delta > s.limits.max_memory_pages-mem.cur_pages { return 0,false; }
         let add = delta << shift;
         let length = mem.byte_len+add;
         if length > s.limits.max_memory_bytes || add > s.limits.max_store_memory_bytes-s.total_mem_bytes { return 0,false; }
@@ -1215,6 +1216,14 @@ fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
 
 fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..]&) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, len) {
+        // The shared backend diagnoses read overflow separately. Host
+        // writes use the common range check before entering that backend.
+        if s.mems[mem_addr].ty.shared {
+            if len > (0xffffffffffffffff as u64) - ea {
+                return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "memory address overflow");
+            }
+            return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds shared memory access");
+        }
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     var i: u64 = 0;
@@ -1297,17 +1306,30 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
     return wtype::err_ok();
 }
 
+// Rust's shared backing addresses 2^26 chunks of 64 KiB, independent
+// of the guest's page size. A larger declared maximum is still legal.
+let SHARED_DIRECTORY_BYTES: u64 = (1 as u64) << 42;
+
 fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
-    let page_bytes: u64 = (1 as u64) << mt.page_size_log2;
-    if mt.limits.min > s.limits.max_memory_pages && mt.page_size_log2 == 16 {
-        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory initial pages exceed limit");
+    let page_limit = (0xffffffffffffffff as u64) >> mt.page_size_log2;
+    if mt.limits.min > page_limit {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory allocation overflow");
     }
-    if mt.limits.min > 0 && page_bytes > s.limits.max_memory_bytes / mt.limits.min {
-        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory initial bytes exceed limit");
+    let byte_len = mt.limits.min << mt.page_size_log2;
+    if mt.limits.min > s.limits.max_memory_pages || byte_len > s.limits.max_memory_bytes {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory limit");
     }
-    let byte_len = mt.limits.min * page_bytes;
-    if !sync_memory_usage(s) || byte_len > s.limits.max_memory_bytes || s.total_mem_bytes + byte_len > s.limits.max_store_memory_bytes {
-        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "store memory budget exceeded");
+    if !sync_memory_usage(s) || s.total_mem_bytes > s.limits.max_store_memory_bytes
+        || byte_len > s.limits.max_store_memory_bytes - s.total_mem_bytes {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "Store memory byte budget");
+    }
+    if mt.shared {
+        if mt.limits.has_max && mt.limits.max > page_limit {
+            return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "shared memory maximum");
+        }
+        if byte_len > SHARED_DIRECTORY_BYTES {
+            return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "shared memory allocation failed");
+        }
     }
     let addr = s.mems.len as u32;
     var flat0 = false;
@@ -1329,13 +1351,14 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     let max_addr = wtype::memory_addressable_pages(mi.ty);
     if new_pages > max_addr { return 0, false; }
     if mi.ty.limits.has_max && new_pages > mi.ty.limits.max { return 0, false; }
-    if mi.ty.page_size_log2 == 16 && new_pages > s.limits.max_memory_pages { return 0, false; }
+    if new_pages > s.limits.max_memory_pages { return 0, false; }
     let page_bytes: u64 = (1 as u64) << mi.ty.page_size_log2;
     if delta > 0 && page_bytes > (s.limits.max_memory_bytes - mi.byte_len) / delta { return 0, false; }
     let add_bytes = delta * page_bytes;
     let new_bytes = mi.byte_len + add_bytes;
-    if new_bytes > s.limits.max_memory_bytes { return 0, false; }
-    if !sync_memory_usage(s) || s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
+    if new_bytes > s.limits.max_memory_bytes || (mi.ty.shared && new_bytes > SHARED_DIRECTORY_BYTES) { return 0, false; }
+    if !sync_memory_usage(s) || s.total_mem_bytes > s.limits.max_store_memory_bytes
+        || add_bytes > s.limits.max_store_memory_bytes - s.total_mem_bytes { return 0, false; }
     if mi.view_base != 0 && (new_bytes > 4294967296 || view_io(1,mi.view_base,new_bytes as i64,0) != 0) {
         return 0,false;
     }

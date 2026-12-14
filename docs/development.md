@@ -295,7 +295,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 88 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 105 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -308,8 +308,9 @@ The following comparisons select 88 distinct library tests alongside Goose check
 | [Shared workers](#cross-store-memory-and-embedding-interactions) | 11 |
 | [Reference reflection and collection](#reference-reflection-and-collection) | 18 |
 | [Continuations](#continuation-budgets-and-unwinding) | 17 |
+| [Canonical types and Store limits](#canonical-types-and-store-limits) | 17 |
 
-The remaining 142 names include 89 in `execution`, eight in `canonical` and 45 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 125 names include 89 in `execution` and 36 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
@@ -353,7 +354,7 @@ The last 14 Rust controls cover optional execution policies. Goose exercises the
 
 Goose errors carry an optional module entity context and can borrow [structured frames](#trap-backtraces). Error messages are limited to 256 bytes. The compile thread policy defaults to the calling thread under the standalone bootstrap.
 
-Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. `src/test_canonical.goose` covers the registry cases from Rust, including cross-engine identity, descriptor links, exact matches, hash collisions and the work and byte boundaries. The byte thresholds have been checked on x64 only.
+Each engine interns complete recursion groups. The registry accounts for identities, retained bytes and work using Rust v0.15.0 x64 policy units. Repeated definitions share the original charge. See [canonical types and Store limits](#canonical-types-and-store-limits) for the comparison with Rust.
 
 [The host harness](../src/test_hosts.goose) ports ten Rust cases. These cover t007 foreign global handles, t038 table budgets, the four t040 callback tests, t043 memory bounds, t109 null reference families, t152 exact imports and t162 host memory features. Additional checks exercise tag identity, cross-engine registration, object reservations and result types. The conformance runner builds the spectest module with these same host interfaces.
 
@@ -582,9 +583,18 @@ Two imports of one shared memory have separate Store addresses. Previously a 100
 
 The interpreter checks cancellation between 64 KiB chunks. The harness sets `bulk_cancel_after` to 65,536 on a fresh Store to trigger cancellation deterministically after a chunk commits. A fill leaves bytes 65,535 and 65,536 at 42 and 0. A separate Goose check verifies that a reverse copy commits the last chunk first. Both operations complete after resetting cancellation. This checks the state at a chunk boundary. Independent cross-thread cancellation of a running interpreter remains unverified.
 
+### Canonical types and Store limits
+
+Run `python3 -B scripts/check_registry.py /path/to/rust-checkout` on Linux x64. The [comparison](../scripts/check_registry.py) runs eight Rust canonical type tests and nine Store, arena and linker tests. It compares 1,491 compilation outcomes and 51 host and guest results with the default Rust library. The byte thresholds have been checked on x64 only.
+
+- [Type identity](../src/test_canonical.goose) covers cross-engine IDs, a 50,000-entry parent chain, exact subtyping, descriptor links and collisions. The public comparison compiles 17 type sections at different work limits. It retries definitions in the same engine after a rejected group to check how many identities and bytes remain.
+- [Store handles](../src/test_hosts.goose) cover the feature dependencies, exact imports, table and object budgets, generation reuse and permanent retirement after generation exhaustion. The Rust t036 test removes a global from a private arena. Goose checks the same live-object budget by collecting the first of two external references, reusing its slot and creating a global after collection. Goose has no individual global removal operation.
+- The runtime enforces `max_memory_pages` for both one-byte and 64 KiB pages. With a four-page limit, growing a three-page memory twice by one page now returns 3 and then −1, leaving the size at four. The shared memory directory allows up to 4 TiB of logical memory. A declared maximum above this can still be valid if its byte count fits in 64 bits. Linux shared views retain their separate 4 GiB mapping limit.
+- Shared host reads distinguish an overflowing address from a range past the memory end. Writes use the common bounds diagnostic. The comparison includes zero-length accesses, the last byte, and a read and write at the largest 64-bit offset.
+
 ### Sparse linear memory
 
-`scripts/check_memory.py` also runs all 12 `linear::tests` controls from Rust and the [Goose storage checks](../src/test_linear.goose). The checks cover untouched 4 GiB memory, end-of-memory empty accesses, cross-page reads and writes, overlapping copies, zero fills, growth failure, partial pages and migration from dense to sparse storage.
+`scripts/check_memory.py` also runs all 12 `linear::tests` controls from Rust and the [Goose storage checks](../src/test_linear.goose). The sparse backing tests explicitly allow one page per byte up to the 4 GiB byte budget. The checks cover untouched 4 GiB memory, end-of-memory empty accesses, cross-page reads and writes, overlapping copies, zero fills, growth failure, partial pages and migration from dense to sparse storage.
 
 - A one-byte write to a one-byte sparse memory previously allocated 65,536 bytes of page data. It now allocates one. Growing a written page by one byte at a time to 65,536 bytes changed its capacity 16 times. The Rust test allows 17. These counts measure logical backing lengths, excluding container capacity and metadata.
 - A zero-valued 32-bit store and a zero-valued 64-bit store on two untouched pages previously allocated 131,072 bytes together. They now allocate zero. Zero stores still clear existing data.
