@@ -302,7 +302,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
             } else if op == 0xFC0A || op == 0xFC0B {
                 a64_bulk(a,ins,wide,a.traps[2]);
-            } else if op == 0xFD00 || op == 0xFD0B || (op >= 0xfd54 && op <= 0xfd5b) {
+            } else if (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) {
                 a64_memory_access(a,ins,wide,a.traps[2]);
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);

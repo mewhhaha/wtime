@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import tempfile
 
-from aot_library import compare_rejection, library_probe, view_cases
+from aot_library import compare_rejection, extended_views, library_probe, view_cases
 
 
 def check_views(reference, tmp, env, compilers, qemu):
@@ -18,6 +18,7 @@ def check_views(reference, tmp, env, compilers, qemu):
         compare_rejection(compilers, [tmp / f"bad-{index}.wasm", "--backend", "aarch64",
                           "--cdylib", "-o", tmp / "bad.so"], reason, 4)
     for compiler in compilers:
+        extended_views(reference, tmp, compiler, 'aarch64', env=env, qemu=qemu)
         for case in ("ro", "rw", "worker"):
             for flags in ([], ["--spectre-mitigations"]):
                 lib = tmp / f"{case}.so"

@@ -26,6 +26,27 @@ fn c_memory(out: u8[>..]&, ins: wdec::Instruction) {
     }
 }
 
+// Extending loads read eight bytes, splats one lane and zeroing
+// loads four or eight bytes. No read can touch a byte beyond that span.
+fn c_extended_load(out: u8[>..]&, ins: wdec::Instruction) {
+    let op=ins.opcode;
+    let extend=op<=0xfd06;
+    let splat=op>=0xfd07 && op<=0xfd0a;
+    let width: i64=if extend { 1<<((op-0xfd01)/2) } else if splat { 1<<(op-0xfd07) }
+        else if op==0xfd5c { 4 } else { 8 };
+    let bytes=if extend { 8 } else { width };
+    format(out,"    p=range(ctx->mem[",ins.b,"],s[sp-1].u,",ins.u64_val,"ULL,",bytes,"); if (!p) return 2;\n");
+    if extend {
+        format(out,"    for (unsigned j=0;j<8;j+=",width,") {\n",
+            "        a=0; memcpy(&a,p+j,",width,");\n");
+        if (op&1)==1 { format(out,"        a=(int",width*8,"_t)a;\n"); }
+        format(out,"        memcpy(v.bytes+2*j,&a,",width*2,");\n    }\n");
+    } else if splat {
+        format(out,"    for (unsigned j=0;j<16;j+=",width,") memcpy(v.bytes+j,p,",width,");\n");
+    } else { format(out,"    v=(V){0}; memcpy(v.bytes,p,",width,");\n"); }
+    out.append("    s[sp-1]=v;\n");
+}
+
 // Operands are normalized when produced. Keep all integer arithmetic
 // unsigned except signed comparisons, shifts, and checked division.
 fn c_numeric(out: u8[>..]&, op: u16) -> bool {
@@ -124,6 +145,8 @@ fn c_basic(out: u8[>..]&, ins: wdec::Instruction, wide: bool) -> bool {
         } else if op==0xfc0a {
             format(out,"    q=range(ctx->mem[",ins.b,"],b,0,n); if (!q) return 2; memmove(p,q,n);\n");
         } else { out.append("    memset(p,b,n);\n"); }
+    } else if (op>=0xfd01 && op<=0xfd0a) || op==0xfd5c || op==0xfd5d {
+        c_extended_load(out,ins);
     } else if op==0xfd0c {
         format(out,"    s[sp++]=(V){.words={",ins.u64_val,"ULL,",ins.u64_val2,"ULL}};\n");
     } else if op==0xfd64 {

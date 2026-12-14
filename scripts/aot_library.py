@@ -28,9 +28,13 @@ def view_cases(reference, tmp, *, arm=False, env=None):
     src = (directory / "tests_abi_faults.rs").read_text()
     helpers = (directory / "tests_unit/helpers.rs").read_text()
     rw = (directory / "tests_abi_faults/host_rw.rs").read_text()
+    codegen = (directory.parent / "codegen/tests.rs").read_text()
+    fixture = between(codegen, "fn host_views_fixture()", "#[cfg")
     pieces = [helpers[:helpers.index("pub(crate)")],
               between(rw, "const COPY_DIRS:", "#[test]"),
-              between(rw, "fn admission_module(", "#[test]"), "fn main() {"]
+              between(rw, "fn admission_module(", "#[test]"),
+              fixture.replace("use crate::x64::tests_unit::{", "use crate::{"),
+              "fn main() {", 'std::fs::write("extended.wasm",host_views_fixture()).unwrap();']
     for case, function, start, end in [
         ("ro", "cdylib_host_ro_", "let push_sec =", "let err_x64 ="),
         ("worker", "cdylib_call_pure_worker_", "let mut imp_p =", "let x64_bytes ="),
@@ -80,3 +84,21 @@ def compare_rejection(programs, args, reason, status):
         results.append((result.stdout, result.stderr))
     if results[0] != results[1]:
         raise RuntimeError(f"{args} outputs differ: {results}")
+
+
+def extended_views(reference, tmp, compiler, backend, *, env=None, qemu=None):
+    """Run the original extended-load and concurrent worker caller on another backend."""
+    guest = tmp / "extended.wasm"
+    flags = [guest, "--backend", backend, "--cdylib"]
+    if backend in ("c", "rust"):
+        path = subprocess.check_output([compiler, "build", *flags, "--cache", tmp / "cache",
+                                        "--rt", reference / "tools/wtime-aot/rt"], text=True, timeout=300)
+        library = Path(path.strip()).resolve(strict=True)
+    else:
+        library = tmp / "extended.so"
+        subprocess.run([compiler, *flags, "-o", library], env=env, check=True, timeout=60)
+    driver = reference / "tools/wtime-aot/src/codegen/host_views_driver.c"
+    client = tmp / "extended-client"
+    subprocess.run(["cc", driver, library, "-pthread", "-o", client], env=env, check=True, timeout=120)
+    subprocess.run([qemu, client] if qemu else [client], env=env, check=True, timeout=60)
+    print(f"{compiler} {backend} passed 12 extended SIMD loads and concurrent worker calls", flush=True)

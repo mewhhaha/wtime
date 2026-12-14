@@ -12,7 +12,7 @@ import re
 import subprocess
 import tempfile
 
-from aot_library import between, compare_rejection, library_probe, view_cases
+from aot_library import between, compare_rejection, extended_views, library_probe, view_cases
 
 
 def builders(reference, tmp):
@@ -114,6 +114,8 @@ def check_views(reference, oracle, aot, tmp):
         compare_rejection((oracle, aot), [tmp / f"bad-{index}.wasm", "--backend", "c",
                           "--cdylib", "-o", tmp / "bad-c"], reason, 1)
     for compiler in (oracle, aot):
+        extended_views(reference, tmp, compiler, "x64")
+        extended_views(reference, tmp, compiler, "c")
         subprocess.run([compiler, tmp / "ok.wasm", "--backend", "x64", "--cdylib",
                         "-o", tmp / "ok.so"], check=True, timeout=60)
     for backend in ("x64", "aarch64"):

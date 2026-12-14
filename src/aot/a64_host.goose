@@ -49,7 +49,7 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
         0xB9000001,0xF9000001,0xB9000001,0xF9000001,
         0x39000001,0x79000001,0x39000001,0x79000001,0xB9000001
     ];
-    let vector = op == 0xFD00 || op == 0xFD0B;
+    let vector = (op >= 0xfd00 && op <= 0xfd0b) || op == 0xfd5c || op == 0xfd5d;
     let lane = op >= 0xfd54 && op <= 0xfd5b;
     let code: u32 = if vector || lane { 0 } else { codes[op-0x28] };
     if op == 0xFD0B { a64_emit(a,0x3CC106C0); } // ldr q0,[x22],#16
@@ -63,7 +63,11 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
         a64_bcond(a,2,trap);
     }
     let log_size: u32 = if lane { op&3 } else { code>>30 };
-    a64_mov_imm64(a,2,if vector { 16 } else { (1 as u64)<<log_size });
+    let bytes: u64 = if !vector { (1 as u64)<<log_size }
+        else if op == 0xfd00 || op == 0xfd0b { 16 }
+        else if op >= 0xfd07 && op <= 0xfd0a { (1 as u64)<<(op-0xfd07) }
+        else if op == 0xfd5c { 4 } else { 8 };
+    a64_mov_imm64(a,2,bytes);
     a64_address(a,ins.b,0,2,trap);
     if lane {
         // The vector starts 24 bytes below the current operand cursor.
@@ -84,8 +88,19 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
             a64_emit(a,load|lane_bits|(3<<5)|1);
             a64_emit(a,store|1);
         }
-    } else if op == 0xFD00 {
-        a64_emit(a,0x3DC00000); // ldr q0,[x0]
+    } else if vector && op != 0xfd0b {
+        if op == 0xfd00 { a64_emit(a,0x3DC00000); } // ldr q0,[x0]
+        else if op <= 0xfd06 {
+            a64_emit(a,0xfd400000); // ldr d0,[x0]
+            // sxtl or uxtl, with immh encoding the source lane width.
+            let lane_size: u32 = 8 << ((op-0xfd01)/2);
+            a64_emit(a,(if (op&1)==1 { 0x0f00a400 } else { 0x2f00a400 }) | (lane_size<<16));
+        } else if op <= 0xfd0a {
+            a64_emit(a,0x4d40c000 | (((op-0xfd07) as u32)<<10)); // ld1r
+        } else {
+            // Scalar SIMD loads clear the remaining bits of the vector.
+            a64_emit(a,if op==0xfd5c { 0xbd400000 } else { 0xfd400000 });
+        }
         a64_sub_imm(a,true,22,22,16);
         a64_emit(a,0x3D8002C0); // str q0,[x22]
     } else if op == 0xFD0B { a64_emit(a,0x3D800000); } // str q0,[x0]
