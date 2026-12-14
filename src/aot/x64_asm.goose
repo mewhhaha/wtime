@@ -38,8 +38,8 @@ let CC_G: u8 = 0xF;
 
 struct X64Fixup {
     pos: i64 = 0,       // offset of rel32 or imm64 to patch
-    label: i64 = 0,     // label index (kind 0/4), rodata offset (kind 1/2), or bss offset (kind 3)
-    kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = slot-rel32 table
+    label: i64 = 0,     // label index (kind 0/4/5), rodata offset (kind 1/2), or bss offset (kind 3)
+    kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = inline table, 5 = Store table
 }
 
 struct X64Block {
@@ -70,7 +70,22 @@ struct X64Leaf {
     last_fixup: i64 = 0,
 }
 
+// A movable region begins at a Wasm control-flow boundary. The linker
+// fills in its file placement after the entire function has been emitted.
+struct X64Region {
+    start: i64,
+    ordinal: i64,
+    falls_through: bool = true,
+    slot: i64 = -1,
+    hot: bool = true,
+    dest: i64 = 0,
+    maps: i64 = 0,
+}
+
 root struct X64Asm {
+    recording_layout: bool = false,
+    splitting: bool = false,
+    regions: X64Region[>..] = [],
     native_program: bool = false,
     // Standalone instances use private heap state and local type indices.
     native_gc: bool = false,
@@ -600,12 +615,17 @@ fn x64_cmovcc(a: X64Asm&, w64: bool, cc: u8, dst: u8, src: u8) {
 }
 
 // PIC O(1) jump table indexed by EAX; emits relative i32 offsets from each slot.
-fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectre: bool) {
-    let tbl_lbl = x64_new_label(a);
+fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectre: bool, store: bool = false) {
+    let tbl_lbl = if store { -1 } else { x64_new_label(a) };
     x64_cmp_ri(a, false, RAX, targets.len as! i32);
     x64_jcc(a, CC_AE, def_lbl);
     x64_mov_rr(a, false, RAX, RAX);
-    x64_lea_rip(a, RCX, 0, tbl_lbl);
+    if store {
+        // Keep one relocation per slot at the LEA displacement until the
+        // linker assigns contiguous read-only storage for this definition.
+        x64_lea_rip(a,RCX,5,targets[0]);
+        for t in targets[1..] { a.fixups.push(X64Fixup { a.code.len-4,t,5 }); }
+    } else { x64_lea_rip(a, RCX, 0, tbl_lbl); }
     // lea rcx, [rcx + rax*4]
     a.code.append([0x48, 0x8D, 0x0C, 0x81]);
     // movsxd rdx, dword [rcx]
@@ -614,6 +634,7 @@ fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectr
     if spectre { a.code.append([0x0F, 0xAE, 0xE8]); } // lfence
     // jmp rcx
     a.code.append([0xFF, 0xE1]);
+    if store { return; }
     x64_bind(a, tbl_lbl);
     for t in targets {
         a.fixups.push(X64Fixup { pos: a.code.len, label: t, kind: 4 });
@@ -780,6 +801,10 @@ fn x64_patch_fixups_pic(a: X64Asm&, code_vaddr: u64, rodata_vaddr: u64, bss_vadd
             for k in 8 {
                 a.code[fx.pos + k] = ((addr >> (k * 8)) & 0xFF) as! u8;
             }
+        } else if fx.kind == 5 {
+            let slot = (rodata_vaddr as i64)+fx.pos;
+            let rel = ((code_vaddr as i64)+a.labels[fx.label]-slot) as! u32;
+            for k in 4 { a.rodata[fx.pos+k] = (rel>>(8*k)) as! u8; }
         } else if fx.kind == 4 {
             let target = a.labels[fx.label];
             let rel = (target - fx.pos) as! i32;

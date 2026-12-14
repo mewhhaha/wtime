@@ -276,6 +276,15 @@ fn x64_native_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec, slot:
     x64_bind(a,next);
 }
 
+fn x64_region(a: X64Asm&, ordinal: i64, fallthrough: bool, last_guard: i64&) {
+    // A short branch to a previous import guard cannot cross fragments.
+    if a.splitting { last_guard = -1; }
+    let last = a.regions.len-1;
+    if a.regions[last].start == a.code.len { return; }
+    a.regions[last].falls_through = fallthrough;
+    a.regions.push(X64Region { start: a.code.len, ordinal: ordinal, .. });
+}
+
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -628,6 +637,7 @@ fn x64_compile_func(
             let el = x64_new_label(a);
             if controls { store_save_height(a,save_slot,params); }
             x64_bind(a, sl);
+            if a.recording_layout && op == 3 { x64_region(a,body_idx,true,last_guard); }
             if controls && op == 0x03 {
                 store_restore_height(a,save_slot,params);
                 if store { store_poll_interrupt(a,interrupt_exit); }
@@ -652,6 +662,7 @@ fn x64_compile_func(
             let bidx = blocks.len - 1;
             x64_jmp(a, blocks[bidx].end_lbl);
             x64_bind(a, blocks[bidx].else_lbl);
+            if a.recording_layout { x64_region(a,body_idx,false,last_guard); }
             blocks[bidx].else_lbl = -1;
         } else if op == 0x0B {
             let blk = blocks.pop();
@@ -661,6 +672,7 @@ fn x64_compile_func(
             }
             if blocks.len > 0 {
                 x64_bind(a, blk.end_lbl);
+                if a.recording_layout { x64_region(a,body_idx,true,last_guard); }
                 if controls { store_restore_height(a,save_slot+8,blk.arity); }
             }
         } else if op == 0x0C {
@@ -683,14 +695,14 @@ fn x64_compile_func(
             let n_tbl = wdec::pool_len(ins);
             let def_t = blocks[blocks.len - 1 - (ins.b as i64)];
             let def_lbl = if def_t.is_loop { def_t.start_lbl } else { def_t.end_lbl };
-            if n_tbl >= 6 {
+            if n_tbl >= 6 || (store && n_tbl == 5) {
                 var targets: i64[>..] = [];
                 for k in 0..n_tbl {
                     let lbl_d = m.u32_pool[ins.pool_start + k];
                     let target = blocks[blocks.len - 1 - (lbl_d as i64)];
                     targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
                 }
-                x64_emit_br_table_pic(a, targets, def_lbl, spectre);
+                x64_emit_br_table_pic(a, targets, def_lbl, spectre, store);
             } else {
                 for k in 0..n_tbl {
                     let lbl_d = m.u32_pool[ins.pool_start + k];
@@ -1373,6 +1385,14 @@ fn x64_compile_func(
             }
             a.next_map += 1;
             a.collect_return = -1;
+        }
+        if a.recording_layout {
+            if op == 4 || op == 0x0d || op == 0xd5 || op == 0xd6 || op == 0xfb18 || op == 0xfb19 {
+                x64_region(a,body_idx,true,last_guard);
+            } else if op == 0 || op == 8 || op == 10 || op == 12 || op == 14 || op == 15 ||
+                      op == 0x12 || op == 0x13 || op == 0x15 {
+                x64_region(a,body_idx,false,last_guard);
+            }
         }
         if vs_reloaded {
             vs_reload_caller(a, vs, offsets, false);

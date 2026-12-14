@@ -105,7 +105,8 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
         let target = binary::u32le(data,q+4) as i64;
         let kind = binary::u32le(data,q+8);
         if (binary::u32le(data,q) as i64)+4 > n ||
-            !((kind == 0 && target < s.external) || (kind == 2 && target <= a.rodata.len)) { return false; }
+            !((kind == 0 && target < s.external) || (kind == 2 && target <= a.rodata.len) ||
+              (kind == 5 && target < n)) { return false; }
     }
     for j in nm {
         let q = maps+16*j;
@@ -125,7 +126,13 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     a.code.append(data[text..fixes]);
     for j in nf {
         let q = fixes+12*j;
-        a.fixups.push(X64Fixup { base+binary::u32le(data,q),binary::u32le(data,q+4) as i64,binary::u32le(data,q+8) as u8 });
+        let kind = binary::u32le(data,q+8) as u8;
+        var target = binary::u32le(data,q+4) as i64;
+        if kind == 5 {
+            a.labels.push(base+target);
+            target = a.labels.len-1;
+        }
+        a.fixups.push(X64Fixup { base+binary::u32le(data,q),target,kind });
     }
     for j in nm {
         let q = maps+16*j;
@@ -163,7 +170,9 @@ fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
             for k in 4 { s.next[start+pos+k] = (delta>>(8*k)) as! u8; }
         } else {
             binary::write_u32le(s.next,pos as u32);
-            binary::write_u32le(s.next,fx.label as u32);
+            // Table slots refer to local labels even after a cache hit.
+            let target = if fx.kind == 5 { a.labels[fx.label]-b.code } else { fx.label };
+            binary::write_u32le(s.next,target as u32);
             binary::write_u32le(s.next,fx.kind as u32);
         }
     }

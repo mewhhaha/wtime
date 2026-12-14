@@ -413,24 +413,15 @@ def placement_execution(suite, source):
     start = source.index(f"fn {name}()")
     body = source[source.index("{", start)+1:source.index("\n}", start)]
     setup = body[:body.index("    let build = ")]
-    if suite == "startup_layout":
-        # Preserve the non-default order, serialize and reload, then
-        # trigger a collection on each of the jump table's destinations.
-        compile_module = """
-    let module = compile_layout(&engine, &wasm, &order, StoreContextRestore::Shared).unwrap();
-    let native = module.serialize().unwrap();
-"""
-        calls = body[body.index("    let loaded = "):body.index("    let wrong_count = ")]
-    else:
-        # The signed offsets in the original plan identify Rust machine
-        # code. Check recovery and the recursion limit in two real Goose
-        # layouts without applying those offsets to a different producer.
-        compile_module = """
+    # The signed offsets in the original plan identify Rust machine
+    # code. Check recovery and the recursion limit in two real Goose
+    # layouts without applying those offsets to a different producer.
+    compile_module = """
     let base = compile_layout(&engine, &wasm, &[], StoreContextRestore::Shared).unwrap();
     let compiled = compile_layout(&engine, &wasm, &[1, 0], StoreContextRestore::Shared).unwrap();
     assert_ne!(base.serialize().unwrap(), compiled.serialize().unwrap());
 """
-        calls = body[body.index("    let depths = "):]
+    calls = body[body.index("    let depths = "):]
     return (LAYOUT_ADAPTER + "\nuse wtime_aot_host::CrossModuleInline;\n"
             + f"#[test]\nfn goose_{suite}_execution() {{" + setup + compile_module + calls + "\n}\n")
 
@@ -560,7 +551,17 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
             assert source.count(ctor) == 1
             source = source.replace(ctor, f"compile_layout({args}, &[], policy)")
     bridge = LEVEL_ADAPTER if suite in ("store_suite", "fast_compile") else ""
-    if suite in PLACEMENT_CASES:
+    if suite == "startup_layout":
+        for ctor, adapter in (
+            ("Module::new_with_store_startup_layout(", "compile_startup("),
+            ("Module::new_with_store_context_restore_and_layout(", "ordinary("),
+            ("Option<&NativeStartupPlan>", "Option<&StartupInputs>"),
+            ("NativeStartupPlan::new(", "StartupInputs::new("),
+        ):
+            assert ctor in source
+            source = source.replace(ctor, adapter)
+        bridge = LAYOUT_ADAPTER + (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_startup.rs.in").read_text()
+    if suite == "native_outline":
         bridge = placement_execution(suite, source)
     if suite == "fast_compile":
         assert source.count("#[test]") == 9
@@ -616,7 +617,7 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
             else:
                 print("Rust host only:", *RUNTIME_HOST_ONLY, flush=True)
                 selection = (*cases, "dwarf_readelf_and_incremental")
-        elif suite in PLACEMENT_CASES and label == "Goose":
+        elif suite == "native_outline" and label == "Goose":
             print(f"Execution only. Goose profile assertions outstanding for {PLACEMENT_CASES[suite]}", flush=True)
             selection = (f"goose_{suite}_execution",)
         run_selection(exe, host, env, selection)

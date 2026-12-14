@@ -4,14 +4,60 @@ import binary;
 import aot.serialized;
 import aot.store_compile;
 import aot.store_session;
+import aot.store_startup;
+import types.types;
 import aot.store_incremental;
+
+fn write_span(data: u8[>..]&, span: wtype::Span) {
+    binary::write_u32le(data,span.start as u32);
+    binary::write_u32le(data,span.end as u32);
+}
+
+fn startup_image(raw: const u8[:], order: const u32[:], options: const u8[:], receipt: const u8[:],
+                 shared: bool, out: u8[>..]&, error: u8[>..]&) -> bool {
+    var data: u8[>..] = [];
+    if !read_file(options,data) { exit(2); }
+    var layout = waot::NativeStartupLayout {};
+    let profile = waot::StoreProfile {};
+    if data.len == 0 {
+        if !waot::store_precompile_startup(raw,profile,out,error,shared,order,layout) { return false; }
+    } else {
+        if data.len < 33 { exit(2); }
+        var indices: u32[>..] = [];
+        var functions: waot::NativeStartupFunction[>..] = [];
+        var p: i64 = 33;
+        while p < data.len {
+            if data.len-p < 12 { exit(2); }
+            let n = binary::u32le(data,p+8) as i64;
+            if n > (data.len-p-12)/4 { exit(2); }
+            let base = indices.len;
+            for k in n { indices.push(binary::u32le(data,p+12+4*k)); }
+            functions.push(waot::NativeStartupFunction { binary::u32le(data,p),binary::u32le(data,p+4),indices[base..] });
+            p += 12+4*n;
+        }
+        let plan = waot::NativeStartupPlan { data[..32],functions,data[32] != 0 };
+        if !waot::store_precompile_startup(raw,profile,out,error,shared,order,layout,&plan) { return false; }
+    }
+    var map: u8[>..] = [];
+    write_span(map,layout.store_metadata);
+    for f in layout.functions {
+        binary::write_u32le(map,f.defined_ordinal);
+        write_span(map,f.entry);
+        write_span(map,f.cold);
+        write_span(map,f.local_rodata);
+        binary::write_u32le(map,(f.blocks.end-f.blocks.start) as u32);
+        for b in layout.blocks[f.blocks.start..f.blocks.end] { write_span(map,b); }
+    }
+    if !write_file(receipt,map) { exit(2); }
+    return true;
+}
 
 // Test bridge for options supplied by an embedding rather than the CLI.
 // Additional files carry layout ordinals, a WTPGO profile and inline
 // records (function indices, byte length, then a Wasm binary).
 fn main() {
     let argv = args();
-    if argv.len < 3 || (argv.len > 6 && argv.len != 9 && argv.len != 10) { exit(2); }
+    if argv.len < 3 || (argv.len > 6 && argv.len != 8 && argv.len != 9 && argv.len != 10) { exit(2); }
     var profile = waot::StoreProfile {};
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
@@ -76,6 +122,12 @@ fn main() {
         var data: u8[>..] = [];
         if !read_file(argv[3],data) || data.len%4 != 0 { exit(2); }
         for i in data.len/4 { order.push(binary::u32le(data,i*4)); }
+    }
+    if argv.len == 8 && argv[4] == "--startup" {
+        var image: u8[>..] = [];
+        if !startup_image(raw,order,argv[5],argv[6],argv[7] == "shared",image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
     }
     var pgo: u8[>..] = [];
     if argv.len >= 5 && !read_file(argv[4],pgo) { exit(2); }

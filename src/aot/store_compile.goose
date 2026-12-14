@@ -7,6 +7,7 @@ import types.types;
 import aot.store_layout;
 import aot.store_inline;
 import aot.store_incremental;
+import aot.store_startup;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -228,7 +229,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
 }
 
 fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
-              order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&) -> bool {
+              order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&,
+                          placement: StorePlacement = StorePlacement {}) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
@@ -238,13 +240,32 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
-    if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
+    let layout = placement.layout;
+    let startup = placement.startup;
+    var adjacent = false;
+    if layout {
+        a.recording_layout = true;
+        for i in m.functions.len { layout.functions.push(NativeStartupFunctionRange {}); }
+        if startup {
+            adjacent = startup.metadata_adjacent;
+            a.splitting = startup.functions.len > 0;
+            if a.splitting && profile.debug_info {
+                error.append("split startup layout does not support debug info");
+                return false;
+            }
+        }
+    }
+    var metadata: u8[>..] = [];
+    if !store_supported(m) { return false; }
+    if adjacent {
+        if !encode_store_metadata(m,plan,metadata,component) { return false; }
+    } else if !encode_store_metadata(m,plan,a.rodata,component) { return false; }
     if plan.continuations { a.cont_op = x64_new_label(a); }
     if fuel && m.root_maps_complete {
         plan.mapped = true;
         a.refill = x64_new_label(a);
     }
-    let n = a.rodata.len;
+    let n = if adjacent { metadata.len } else { a.rodata.len };
     var segments: i64[>..] = [];
     if !store_segments(a,m,segments,plan) { return false; }
     let first = x64_new_label(a);
@@ -340,6 +361,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         }
         let lbl = x64_new_label(a);
         x64_bind(a,lbl);
+        let region = a.regions.len;
+        let fixes = a.fixups.len;
+        if layout { a.regions.push(X64Region { start: a.code.len, ordinal: i, .. }); }
         defs[i] = lbl;
         let idx = m.imported_funcs+(i as u32);
         if fuel && wrt::debit_in_caller(eng,0,idx) {
@@ -369,10 +393,19 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
             if !wtype::err_is_ok(err) { return false; }
             if session.enabled { session_save(session,a,base); }
         }
+        if layout { startup_definition(a,layout,i,region,fixes); }
+        let table = store_local_tables(a,fixes);
+        if layout { layout.functions[i].local_rodata = table; }
         if profile.debug_info {
             debug.push(DebugDefinition { a.labels[lbl],save,body,a.frame_push,a.frame_end,
                 a.code.len,idx,m.bodies[i].body_span.start as i64 });
         }
+    }
+    if layout {
+        if startup {
+            if !startup_select(a,layout,startup,error) { return false; }
+        }
+        startup_place(a,layout,first);
     }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
@@ -443,8 +476,13 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     if plan.exceptions { flags = flags|2; }
     if plan.threads { flags = flags|4; }
     if plan.continuations { flags = flags|16; }
-    let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
-    return store_object(a,getter,elf,debug);
+    let offset = if adjacent { a.rodata.len } else { 0 };
+    if adjacent { a.rodata.append(metadata); }
+    let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,offset,n,defs,hosts,exports);
+    var text: i64 = 0;
+    if !store_object(a,getter,elf,debug,text) { return false; }
+    if layout { startup_file_offsets(layout,text,offset,n); }
+    return true;
 }
 
 fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {
@@ -478,8 +516,9 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
 
 fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
-                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
-    return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data) == CompileOutcome.Compiled;
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:],
+                          placement: StorePlacement = StorePlacement {}) -> bool {
+    return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data,placement) == CompileOutcome.Compiled;
 }
 
 fn format_compile_error(error: u8[>..]&, err: const wtype::Error&, stage: wrt::CompileStage) {
@@ -502,7 +541,8 @@ enum CompileOutcome { Compiled, Unsupported, Failed }
 
 fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
-                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> CompileOutcome {
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:],
+                          placement: StorePlacement = StorePlacement {}) -> CompileOutcome {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     var cfg = wtype::config_all_phase3();
@@ -515,14 +555,15 @@ fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StorePro
         else { format_compile_error(error,err,stage); }
         return CompileOutcome.Failed;
     }
-    return compile_validated_store(session,eng,raw,profile,elf,error,component,defined_order,inlines,pgo_data);
+    return compile_validated_store(session,eng,raw,profile,elf,error,component,defined_order,inlines,pgo_data,placement);
 }
 
 // Source commands validate a fresh module once. The Store compiler needs
 // the module's own type directory before any host signatures are interned.
 fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
-                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> CompileOutcome {
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:],
+                          placement: StorePlacement = StorePlacement {}) -> CompileOutcome {
     // ABI 5 has no exactness bit on function imports. Never weaken the
     // link requirement by serializing such a declaration as a plain import.
     for imp in eng.pool.imports {
@@ -577,7 +618,26 @@ fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const
         }
         for i in n { if seen[i] == 0 { order.push(i as u32); } }
     }
-    if profile.isa != 0 || !store_emit(session,eng,profile,elf,component,order,inlines,error) {
+    let startup = placement.startup;
+    if startup {
+        let n = eng.pool.functions.len;
+        if !check_startup(startup,raw,n,error) { return CompileOutcome.Failed; }
+        if startup.functions.len != 0 {
+            var hinted: u8[>..] = [];
+            hinted.resize(n,0);
+            for f in startup.functions { hinted[f.defined_ordinal] = 1; }
+            var packed: u32[>..] = [];
+            for pass in 2 {
+                for j in n {
+                    let i = if order.len == 0 { j as u32 } else { order[j] };
+                    if hinted[i] == 1-pass { packed.push(i); }
+                }
+            }
+            order.clear();
+            order.append(packed);
+        }
+    }
+    if profile.isa != 0 || !store_emit(session,eng,profile,elf,component,order,inlines,error,placement) {
         if error.len == 0 {
             error.append("unsupported x64 Store module");
             return CompileOutcome.Unsupported;
@@ -596,11 +656,23 @@ fn store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, erro
     return store_precompile_session(session,raw,profile,out,error,omit_version,defined_order,inlines,pgo_data);
 }
 
+// Record the actual linked ELF placement. A null plan observes ordinary
+// compilation and must produce the same bytes as that compilation.
+fn store_precompile_startup(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
+                            shared: bool, order: const u32[:], layout: NativeStartupLayout&,
+                            plan: const NativeStartupPlan&? = null) -> bool {
+    layout.functions.clear();
+    layout.blocks.clear();
+    var session = StoreSession { shared_restore: shared, .. };
+    return store_precompile_session(session,raw,profile,out,error,false,order,[],"",StorePlacement { layout,plan });
+}
+
 fn store_precompile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                              out: u8[>..]&, error: u8[>..]&, omit_version: bool, defined_order: const u32[:],
-                             inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
+                             inlines: const CrossModuleInline[:], pgo_data: const u8[:],
+                          placement: StorePlacement = StorePlacement {}) -> bool {
     var elf: u8[>..] = [];
-    if !store_compile_session(session,raw,profile,elf,error,false,defined_order,inlines,pgo_data) { return false; }
+    if !store_compile_session(session,raw,profile,elf,error,false,defined_order,inlines,pgo_data,placement) { return false; }
     var version: u8[>..] = [];
     store_version(profile,version,omit_version,inlines);
     var hash: u8[>..] = [];

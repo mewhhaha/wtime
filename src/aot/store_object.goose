@@ -24,7 +24,7 @@ fn store_dynamic(out: u8[>..]&, tag: u64, value: u64) {
     binary::write_u64le(out,value);
 }
 
-fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinition[:]) -> bool {
+fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinition[:], text_start: i64&) -> bool {
     var frames: u8[>..] = [];
     var lines: u8[>..] = [];
     let data_end = STORE_RO+(a.rodata.len as u64);
@@ -32,11 +32,12 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinit
     if a.debug_info { dwarf_frames(debug,frames); }
     let ro_end = if a.debug_info { frame_addr+(frames.len as u64) } else { data_end };
     let code = align_up(ro_end,4096);
+    text_start = code as i64;
     let size = a.code.len as u64;
     let rw = align_up(code+size,4096);
     if rw > 0x7fffffff || out.len != 0 { return false; }
     for fx in a.fixups {
-        if fx.kind == 1 || fx.kind == 3 || (fx.kind == 0 && a.labels[fx.label] < 0) { return false; }
+        if fx.kind == 1 || fx.kind == 3 || ((fx.kind == 0 || fx.kind == 5) && a.labels[fx.label] < 0) { return false; }
     }
     x64_patch_fixups_pic(a,code,STORE_RO,0);
     // Keep wt_store_get_desc discoverable both by the dynamic loader
@@ -190,7 +191,7 @@ fn store_write_maps(a: X64Asm&) {
 }
 
 fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, init: i64,
-    meta_len: i64, defs: const i64[:], hosts: const i64[:], exports: const i64[:]) -> i64 {
+    meta_offset: i64, meta_len: i64, defs: const i64[:], hosts: const i64[:], exports: const i64[:]) -> i64 {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
     let maps = a.rodata.len;
     if a.safepoints.len > 0 { store_write_maps(a); }
@@ -214,7 +215,7 @@ fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, in
     if a.safepoints.len > 0 { x64_lea_rip(a,RAX,2,maps); }
     else { x64_xor_rr(a,false,RAX,RAX); }
     x64_mov_mr(a,true,RDI,32,RAX);
-    x64_lea_rip(a,RAX,2,0);
+    x64_lea_rip(a,RAX,2,meta_offset);
     x64_mov_mr(a,true,RDI,40,RAX);
     x64_mov_mr(a,true,RDI,48,RAX);
     x64_mov_ri64(a,RAX,meta_len as u64);
