@@ -51,6 +51,7 @@ fn cache_hit(path: const u8[:]) -> bool {
     format(sidecar, path, ".sha256");
     var expected: u8[>..] = [];
     var artifact: u8[>..] = [];
+    if !file_exists(sidecar) || !file_exists(path) { return false; }
     if !read_file(sidecar, expected) || (expected.len != 65 && expected.len != 76) || !read_file(path, artifact) { return false; }
     var digest: u8[>..] = [];
     sidecar_digest(artifact, digest);

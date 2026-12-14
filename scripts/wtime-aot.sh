@@ -22,26 +22,82 @@ rust_tool() (
         CARGO_ENCODED_RUSTFLAGS="-Ctarget-cpu=$cpu" "$@"
 )
 unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
-if [ "${1-}" = build ]; then
-    prev= backend= rt= jobs= lib= toolchain=1.99.0 cpu=native limit=3600
-    for item do
-        if [ -n "$prev" ]; then
-            case "$prev" in
-                --backend) backend=$item ;;
-                --toolchain) toolchain=$item ;;
-                --target-cpu) cpu=$item ;;
-                --time-limit) limit=$item ;;
-                --rt) rt=$item ;;
-                --jobs) jobs=$item ;;
-            esac
-            prev=
-        else
-            case "$item" in
-                --cdylib) lib=1 ;;
-                --backend|--cache|--rt|--toolchain|--target-cpu|--time-limit|--jobs|--module-path|--name|--c-opt|--init-export|--pgo-gen|--pgo-use|-o) prev=$item ;;
-            esac
+input= cache= prev= backend= rt= jobs= lib= toolchain=1.99.0 cpu=native limit=3600
+first=yes
+for item do
+    if [ "$first" = yes ]; then
+        first=no
+        if [ "$item" = build ]; then continue; fi
+    fi
+    if [ -n "$prev" ]; then
+        case "$prev" in
+            --backend) backend=$item ;;
+            --cache) cache=$item ;;
+            --toolchain) toolchain=$item ;;
+            --target-cpu) cpu=$item ;;
+            --time-limit) limit=$item ;;
+            --rt) rt=$item ;;
+            --jobs) jobs=$item ;;
+        esac
+        prev=
+    else
+        case "$item" in
+            --cdylib|--blot-cdylib) lib=1 ;;
+            --backend|--cache|--rt|--toolchain|--target-cpu|--time-limit|--jobs|--module-path|--name|--c-opt|--init-export|--pgo-gen|--pgo-use|-o) prev=$item ;;
+            -*) ;;
+            *) if [ -z "$input" ]; then input=$item; fi ;;
+        esac
+    fi
+done
+# goosew's file API cannot inspect size before reading. Preserve the
+# spelling of the module name separately from its resolved input file.
+unset WTIME_INPUT_SIZE WTIME_INPUT_REAL WTIME_CACHE_ROOT WTIME_CACHE_REFRESH
+if [ -n "$input" ]; then
+    if [ -f "$input" ]; then
+        WTIME_INPUT_SIZE=$(stat -Lc %s -- "$input")
+        if [ -L "$input" ]; then
+            resolved=$(realpath -e -- "$input" && printf .)
+            WTIME_INPUT_REAL=${resolved%??}
+            export WTIME_INPUT_REAL
         fi
-    done
+    elif [ -e "$input" ]; then WTIME_INPUT_SIZE=nonregular
+    else WTIME_INPUT_SIZE=missing
+    fi
+    export WTIME_INPUT_SIZE
+fi
+if [ "${1-}" = build ]; then
+    umask 077
+    uid=$(id -u)
+    if [ -n "$cache" ] && [ -f "$input" ]; then
+        root=$(realpath -m -- "$cache" && printf .)
+        lexical=$(realpath -ms -- "$cache" && printf .)
+        if [ "$root" != "$lexical" ]; then
+            printf 'wtime-aot build: %s: cache hierarchy traverses non-root symlink %s\n' "$cache" "${lexical%??}" >&2
+            exit 1
+        fi
+        WTIME_CACHE_ROOT=${root%??}
+        if [ "$WTIME_CACHE_ROOT" = / ]; then
+            printf 'wtime-aot build: %s: refusing to use filesystem root as cache directory\n' "$cache" >&2
+            exit 1
+        fi
+        if [ ! -e "$WTIME_CACHE_ROOT" ]; then mkdir -p -- "$WTIME_CACHE_ROOT"; fi
+        if [ ! -d "$WTIME_CACHE_ROOT" ] || [ -L "$WTIME_CACHE_ROOT" ]; then
+            printf 'wtime-aot build: %s: cache path must be a real directory (not a symlink)\n' "$cache" >&2
+            exit 1
+        fi
+        info=$(stat -c '%u %a' -- "$WTIME_CACHE_ROOT")
+        owner=${info% *}
+        mode=${info#* }
+        if [ "$owner" != "$uid" ]; then
+            printf 'wtime-aot build: %s: cache directory owner uid %s does not match effective uid %s\n' "$cache" "$owner" "$uid" >&2
+            exit 1
+        fi
+        if [ "$((0$mode & 022))" != 0 ]; then
+            printf 'wtime-aot build: %s: refusing pre-existing group/world-writable cache directory (mode %s)\n' "$cache" "$mode" >&2
+            exit 1
+        fi
+        export WTIME_CACHE_ROOT
+    fi
     if [ "$backend" = c ]; then
         cc_path=$(command -v cc)
         WTIME_C_TOOLCHAIN=$(sha256sum < "$cc_path"; sha256sum < "$DIR/wtime-aot.elf"; cc --version; cc -dumpmachine
@@ -77,6 +133,15 @@ digest() {
     "$DIR/wtime-aot.elf" --allow-files / -- --host-digest "$1"
 }
 
+# Check both files before reusing a digest match. A mode change alone
+# must invalidate the entry even when the file contents are unchanged.
+immutable() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$1.sha256" ] && [ ! -L "$1.sha256" ] || return 1
+    meta=$(stat -c '%u %a' -- "$1" "$1.sha256") || return 1
+    [ "$meta" = "$uid $2
+$uid 444" ]
+}
+
 compile_unit() {
     unit=$1
     shift
@@ -84,7 +149,7 @@ compile_unit() {
     cc "$@" -E -P "$WTIME_C_STAGE/$unit.c" -o "$pp"
     key=$( { printf '%s\0' "$WTIME_C_TOOLCHAIN" "$unit" "$@"; cat "$pp"; } | sha256sum)
     obj=$objects/${key%% *}.o
-    if [ -f "$obj" ] && [ -f "$obj.sha256" ] && digest "$obj" | cmp -s - "$obj.sha256"; then
+    if immutable "$obj" 444 && digest "$obj" | cmp -s - "$obj.sha256"; then
         return
     fi
     tmp=$(mktemp -- "$obj.stage-XXXXXXXXXXXX")
@@ -103,10 +168,22 @@ cleanup_c() {
 }
 
 # Preserve trailing newlines in filenames through command substitution.
-reply=$("$DIR/wtime-aot.elf" --allow-files / --allow-env '*' -- --host-publish "$@" && printf .)
-reply=${reply%.}
+compile() {
+    reply=$("$DIR/wtime-aot.elf" --allow-files / --allow-env '*' -- --host-publish "$@" && printf .)
+    reply=${reply%.}
+}
+compile "$@"
 case "$reply" in
-    "hit "*) printf '%s\n' "${reply#hit }"; exit 0 ;;
+    "hit "*)
+        if immutable "${reply#hit }" 555; then
+            printf '%s\n' "${reply#hit }"
+            exit 0
+        fi
+        export WTIME_CACHE_REFRESH=1
+        compile "$@"
+        ;;
+esac
+case "$reply" in
     "rust "*)
         dest=${reply#rust }
         set -- build --release --quiet --offline --manifest-path "$WTIME_RUST_STAGE/Cargo.toml" --target-dir "$WTIME_RUST_STAGE/target"

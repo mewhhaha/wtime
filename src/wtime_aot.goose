@@ -31,6 +31,48 @@ fn fail_aot(code: i32, msg: const u8[:]) {
     exit(code);
 }
 
+// The previous compiler exposes whole-file reads only. The Linux launcher
+// supplies stat information before that read and resolves input symlinks.
+fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, raw: u8[>..]&) {
+    let limit: u64=if native { 67108864 } else { 268435456 };
+    var path: u8[>..]=[];
+    if !launcher || !env("WTIME_INPUT_REAL",path) { path.append(input); }
+    var meta: u8[>..]=[];
+    var msg: u8[>..]=[];
+    if build { msg.append("wtime-aot build: "); }
+    else if native { msg.append("wtime-aot: "); }
+    if launcher && env("WTIME_INPUT_SIZE",meta) {
+        if meta=="missing" {
+            format(msg,input,": No such file or directory (os error 2)\n");
+            write_stderr(msg);
+            exit(1);
+        }
+        if meta=="nonregular" {
+            format(msg,input,": input must be a regular file (refusing FIFO, device, or directory)\n");
+            write_stderr(msg);
+            exit(1);
+        }
+        var size: u64=0;
+        for b in meta {
+            if b<'0' || b>'9' { fail_aot(1,"invalid input size"); }
+            size=size*10+(b-'0');
+        }
+        if size>limit {
+            if native { msg.append("x64: "); }
+            format(msg,input,": input size (",size," B) exceeds ",if native { "x64 " } else { "" },
+                   "maximum module limit (",limit," B)\n");
+            write_stderr(msg);
+            exit(if native { 4 } else { 1 });
+        }
+    }
+    if !file_exists(path) || !read_file(path,raw) {
+        format(msg,"failed to read ",input,"\n");
+        write_stderr(msg);
+        exit(1);
+    }
+    if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
+}
+
 fn main() {
     let start = clock_ns();
     let argv = args();
@@ -193,20 +235,21 @@ fn main() {
     }
 
     var raw: u8[>..] = [];
-    if !read_file(input_path, raw) {
-        var msg: u8[>..] = [];
-        format(msg, "failed to read ", input_path);
-        fail_aot(1, msg);
-    }
+    read_module(input_path,native,is_build,launcher,raw);
 
     if is_build {
         if cache_dir.len == 0 { fail_aot(1, "build requires --cache DIR"); }
-        let _ = make_dir(cache_dir);
+        var root: u8[>..]=[];
+        if launcher && env("WTIME_CACHE_ROOT",root) {
+            cache_dir.clear();
+            cache_dir.append(root);
+        }
+        if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
         // Native revisions include host view support and the ActiveCall layout.
-        let revision = if backend == "x64" { "/14/" }
-            else if backend == "aarch64" { "/16/" } else if backend=="c" { "/7/" } else { "/8/" };
+        let revision = if backend == "x64" { "/15/" }
+            else if backend == "aarch64" { "/17/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -231,11 +274,10 @@ fn main() {
         wrt::sha256_hex(tag, key);
         out_path.clear();
         format(out_path, cache_dir, "/", key);
-        if backend=="c" || backend=="rust" {
-            if !make_dir(out_path) { fail_aot(1,"failed to create cache directory"); }
-            out_path.append(if cdylib { "/library.so" } else { "/program" });
-        } else if cdylib { out_path.append(".so"); }
-        if waot::cache_hit(out_path) {
+        if !make_dir(out_path) { fail_aot(1,"failed to create cache entry"); }
+        out_path.append(if cdylib { "/library.so" } else { "/program" });
+        var refresh: u8[>..]=[];
+        if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(out_path) {
             if launcher { write_stdout("hit "); } else { out_path.push('\n'); }
             write_stdout(out_path);
             exit(0);
