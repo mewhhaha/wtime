@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.store_calls;
+import aot.store_integer;
 import aot.store_cont;
 import aot.store_exceptions;
 import aot.store_atomic;
@@ -274,6 +275,14 @@ fn x64_compile_func(
         x64_mov_rm(a,true,RDX,R15,40);
         x64_cmp_rr(a,true,RAX,RDX);
         x64_jcc(a,CC_B,store_stack_trap);
+        if fuel_trap < 0 && !inline_body {
+            let start = a.code.len;
+            if store_integer_leaf(a,m,body_idx,incoming) {
+                host_return(a,incoming/8,true);
+                return wtype::err_ok();
+            }
+            a.code.resize(start,0);
+        }
     }
     // Prologue: save RBP, set RBP = RSP, allocate local slots
     x64_push(a, RBP);
@@ -853,13 +862,7 @@ fn x64_compile_func(
             x64_pop(a, RCX);
             x64_pop(a, RAX);
             x64_cmp_rr(a, w64, RAX, RCX);
-            var cc: u8 = CC_E;
-            if k == 0 { cc = CC_E; } else if k == 1 { cc = CC_NE; }
-            else if k == 2 { cc = CC_L; } else if k == 3 { cc = CC_B; }
-            else if k == 4 { cc = CC_G; } else if k == 5 { cc = CC_A; }
-            else if k == 6 { cc = CC_LE; } else if k == 7 { cc = CC_BE; }
-            else if k == 8 { cc = CC_GE; } else { cc = CC_AE; }
-            x64_setcc(a, cc, RAX);
+            x64_setcc(a, INTEGER_CC[k], RAX);
             x64_movzx_r8(a, RAX, RAX);
             x64_push(a, RAX);
         } else if (op >= 0x5B && op <= 0x60) || (op >= 0x61 && op <= 0x66) {

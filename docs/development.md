@@ -197,13 +197,13 @@ The [Store comparison](../scripts/check_store_original.py) builds three original
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
 ```
 
-By default the comparison exits unsuccessfully with the two failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
+By default the comparison exits unsuccessfully with the fixed allocation failure below. CI passes `--allow-known` to report it and require the expected diagnostic. The other tests and the separate functional checks must pass.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
-| `store_suite.rs` | 39/39 | 37/39 | 13 |
+| `store_suite.rs` | 39/39 | 38/39 | 13 |
 
 Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
 
@@ -234,7 +234,9 @@ The original register relocation test now passes, including nested calls, a call
 
 Reversing all five definitions in the nested test initially failed because compilation still consumed root maps in source order. The emitter now looks up each reordered function’s first map by instruction index. The test passes in both orders.
 
-Two cases fail code layout assertions. The integer spill test produces 4,337 and 4,975 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
+The original integer spill test now passes both instruction selection and numerical checks. The [entry bridge](../src/aot/store_calls.goose) pushes long lists of uniform integer arguments in a loop. The [straight-line leaf emitter](../src/aot/store_integer.goose) retains intermediates in registers and reads arguments directly from the incoming stack. Unsupported operations and register pressure fall back to the general emitter. Text size fell from 4,337 to 1,362 bytes for i32 and from 4,975 to 1,549 bytes for i64. The limits are strictly below 1,586 and 1,603 bytes.
+
+The fixed allocation test expects six calls to a shared helper for four cold sites and finds none. The comparison runs an additional copy without the layout checks so the allocation, exhaustion and recovery paths execute. This copy passes. It does not count as a pass of the original test.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
 

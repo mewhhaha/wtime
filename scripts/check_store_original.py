@@ -135,11 +135,11 @@ SCRIPTW = "real_scriptw_r_and_p_load_into_shared_engine"
 # Emit the failures in CI. Only the exact known failure in each of these
 # tests may pass the optional baseline check.
 LAYOUT_GAPS = {
-    SPILL: "assertion failed: text.len() + 32 < wave1_bytes",
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
 INCREMENTAL = "store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged"
 STORE_CASES = (
+    SPILL,
     INCREMENTAL,
     "config_pgo_profile_and_cross_module_inlines_native",
     "serialized_module_compatibility_tracks_cross_module_inlines",
@@ -194,20 +194,6 @@ def scriptw_pair(source):
     assert body.count("Module::new(") == 2 and body.count("assert!(") == 4
     return "".join(f"\n#[test]\nfn {SCRIPTW}_{label}() {{\n" + body.replace("Module::new(", ctor)
                    for label, ctor in (("rust", "Module::new("), ("goose", "compile_image(")))
-
-
-def spill_values(source):
-    # Keep the original test. Add a second copy so a size failure cannot
-    # prevent the independent numerical checks from running on both widths.
-    start = source.index(f"fn {SPILL}()")
-    layout = source.index("        let wave1_bytes =", start)
-    values = source.index("        let mut store =", layout)
-    end = source.index("\n}", values) + 2
-    assert "assert!(text.len() + 32 < wave1_bytes);" in source[layout:values]
-    assert "assert_eq!(actual, acc);" in source[values:end]
-    return ("\n#[test]\n" + source[start:layout].replace(SPILL, "spill_values")
-            + '        println!("{ty} text length {} bytes", text.len());\n'
-            + source[values:end])
 
 
 def outline_values(source):
@@ -377,7 +363,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         assert source.count(precompile) == 1
         source = source.replace(precompile, 'compile_bytes(&wasm, false, false)').replace(
             "let compile_engine = Engine::new(&compile_cfg)", "let _compile_engine = Engine::new(&compile_cfg)")
-        source += spill_values(source) + outline_values(source)
+        source += outline_values(source)
         for args in ("&engine, &wasm", "engine, &p"):
             ctor = f"Module::new_with_store_context_restore({args}, policy)"
             assert source.count(ctor) == 1
@@ -399,6 +385,8 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         selected = cases if exe == original else [
             case for case in cases if case not in LAYOUT_GAPS
         ]
+        if cases and not selected:
+            continue
         subprocess.run([exe, "--test-threads=1", "--exact", *selected],
                        cwd=host, env=env, check=True, timeout=120)
     if extra:
@@ -414,11 +402,11 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, 
         else:
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
-        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots", "incremental_roots",
+        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots", "incremental_roots", "integer_leaves",
                         "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"],
                        cwd=host, env=env, check=True, timeout=30)
         # All module compilations use the same private input and output paths.
-        subprocess.run([binary, "--test-threads=1", "--exact", "spill_values", "outline_values", "--nocapture"],
+        subprocess.run([binary, "--test-threads=1", "--exact", "outline_values", "--nocapture"],
                        cwd=host, env=env, check=True, timeout=30)
         check_gaps(binary, host, env, allow_known)
 

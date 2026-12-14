@@ -240,6 +240,28 @@ fn store_unwind_exception(a: X64Asm&) {
     x64_ret(a);
 }
 
+// A long list of uniform integer arguments is contiguous in the ABI
+// spill buffer. Push in declaration order to form the reversed stack.
+fn store_push_arguments(a: X64Asm&, args: const StoreSlot[:], padding: i32) -> bool {
+    if args.len < STORE_ARGS.len+4 { return false; }
+    let wide = args[0].wide;
+    for arg in args { if arg.fp || arg.wide != wide { return false; } }
+    for reg in STORE_ARGS {
+        if !wide { x64_mov_rr(a,false,reg,reg); }
+        x64_push(a,reg);
+    }
+    let again = x64_new_label(a);
+    x64_mov_ri32(a,R10,(args.len-STORE_ARGS.len) as u32);
+    x64_bind(a,again);
+    x64_mov_rm(a,wide,RAX,R11,0);
+    x64_push(a,RAX);
+    x64_add_ri(a,true,R11,8);
+    x64_sub_ri(a,false,R10,1);
+    x64_jcc(a,CC_NE,again);
+    if padding > 0 { x64_sub_ri(a,true,RSP,padding); }
+    return true;
+}
+
 fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
@@ -255,8 +277,10 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
     let bytes = store_bytes(args);
     let incoming = if a.tail_args > bytes { a.tail_args } else { bytes };
-    if incoming > 0 { x64_sub_ri(a,true,RSP,incoming); }
-    store_unpack(a,args,RSP,incoming-bytes,true,R11);
+    if !store_push_arguments(a,args,incoming-bytes) {
+        if incoming > 0 { x64_sub_ri(a,true,RSP,incoming); }
+        store_unpack(a,args,RSP,incoming-bytes,true,R11);
+    }
     x64_call(a,body);
     // Arguments have been copied to traced locals in the body. Walk
     // past the original copies and the six saved registers to the caller.
