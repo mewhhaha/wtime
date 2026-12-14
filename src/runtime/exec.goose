@@ -10,6 +10,7 @@ import types.types;
 import decode.module;
 import validate.subtype;
 import runtime.numeric;
+import runtime.scalar_memory;
 import runtime.v128;
 import runtime.store;
 import runtime.links;
@@ -1608,63 +1609,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
             if !ok {
                 step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-            } else if op == 0x28 {
-                let v, e = mem_load_u32(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
-            } else if op == 0x29 {
-                let v, e = mem_load_u64(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
-            } else if op == 0x2A {
-                let v, e = mem_load_u32(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_f32_bits(v)); }
-            } else if op == 0x2B {
-                let v, e = mem_load_u64(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_f64_bits(v)); }
-            } else if op == 0x2C {
-                let v, e = mem_load_u8(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32((v as! i8))); }
-            } else if op == 0x2D {
-                let v, e = mem_load_u8(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
-            } else if op == 0x2E {
-                let v, e = mem_load_u16(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i32((v as! i16))); }
-            } else if op == 0x2F {
-                let v, e = mem_load_u16(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u32(v)); }
-            } else if op == 0x30 {
-                let v, e = mem_load_u8(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i8))); }
-            } else if op == 0x31 {
-                let v, e = mem_load_u8(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
-            } else if op == 0x32 {
-                let v, e = mem_load_u16(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i16))); }
-            } else if op == 0x33 {
-                let v, e = mem_load_u16(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
-            } else if op == 0x34 {
-                let v, e = mem_load_u32(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_i64((v as! i32))); }
-            } else {
-                let v, e = mem_load_u32(s, mem_addr, ea);
-                step_err = e;
-                if wtype::err_is_ok(e) { s.stack.push(wtype::val_u64(v)); }
-            }
+            } else { step_err = scalar_load(s,mem_addr,ea,op); }
             // The Decoded API records ReadVec even for a fixed scalar
             // load, after the memory bounds check succeeds.
             if counters && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
@@ -1678,15 +1623,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
             if !ok {
                 step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-            } else if op == 0x36 || op == 0x38 || op == 0x3E {
-                step_err = mem_store_u32(s, mem_addr, ea, wtype::val_as_u32(val));
-            } else if op == 0x37 || op == 0x39 {
-                step_err = mem_store_u64(s, mem_addr, ea, wtype::val_as_u64(val));
-            } else if op == 0x3A || op == 0x3C {
-                step_err = mem_store_u8(s, mem_addr, ea, val.lo as! u8);
-            } else {
-                step_err = mem_store_u16(s, mem_addr, ea, val.lo as! u16);
-            }
+            } else { step_err = scalar_store(s,mem_addr,ea,op,val); }
         } else if op == 0x3F {
             // memory.size
             let mem_addr = store_inst_mem(s, inst_id, ins.a);

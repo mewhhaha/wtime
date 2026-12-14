@@ -365,11 +365,19 @@ The [indirect call cache](../src/runtime/compact_indirect.goose) accepts up to 2
 
 Run `python3 -B scripts/check_bindings.py /path/to/rust-checkout`. The [adapter](../scripts/check_bindings.py) runs the six P041 and P042 library tests and observes 160 original modules and two generated modules at the site limit and one above. Both implementations matched on 650 signatures, 279 sites and 55 binding slots in 12 instances. Probing each site in the linked cases with every function forward and backward yielded 154 hits, 98 accepted misses, 168 rejections and 70 evictions. The [Goose checks](../src/test_bindings.goose) also exercise corrupt metadata, stale handles and two links of a single consumer to different guest exports. The adapter supplies host functions for function imports. The failing start and the consumer that imports a table contribute module metadata only.
 
+#### Compact scalar memory access
+
+The [memory planner](../src/runtime/compact_memory.goose) builds an ordered directory of imported and defined memories and records scalar access widths, offsets and address types. It verifies those records against both the decoded instructions and the compact side operands. Each instance binding keeps a Store handle, its generation and the declared memory class. Access checks use the current memory length, including after growth. Decoded and compact operations share the [scalar load and store code](../src/runtime/scalar_memory.goose). Preparing a map leaves the default execution policy unchanged.
+
+Private memory keeps its declared type after an atomic load, store or read-modify-write operation. Rust promotes its backing to synchronized storage. The Goose Store serializes private instructions and records the promotion for access checks, diagnostics and counters. On the original scalar-width fixture a host read at byte 65,536 after the atomic load previously reported `out of bounds`. It now matches Rust's `out of bounds shared memory access`. A compact guest access still checks the entire range first and reports `out of bounds`.
+
+Run `python3 -B scripts/check_compact_memory.py /path/to/rust-checkout`. The [adapter](../scripts/check_compact_memory.py) runs the three P043 library tests and observes all 626 bodies of the 160 performance fixtures. Rust and Goose matched on 88 access maps with 225 scalar operands. On the six P043 fixtures, including a second run of the scalar-width module after atomic promotion, 270 loads, 125 stores and 165 traps matched. The comparison covers loaded bits, written bytes, bounds and address overflow messages, and counters. The [Goose harness](../src/test_compact_memory.goose) also checks metadata corruption, exact work and byte limits, private backing growth and generation reuse. The probes invoke the individual memory operations directly. The [ordinary memory checks](../scripts/check_memory.py) exercise linked guest functions and host growth.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 181 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 184 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -383,6 +391,7 @@ The following comparisons select 181 distinct library tests alongside Goose chec
 | [Compact source maps](#compact-source-maps) | 3 |
 | [Compact block signatures](#compact-block-signatures) | 3 |
 | [Compact call bindings](#compact-call-bindings) | 6 |
+| [Compact scalar memory access](#compact-scalar-memory-access) | 3 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -395,7 +404,7 @@ The following comparisons select 181 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 49 names include 48 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 46 names include 45 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

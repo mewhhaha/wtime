@@ -345,6 +345,10 @@ struct SparsePage {
 struct MemInst {
     generation: u64 = 1,
     concurrent: bool = false,
+    // Atomic loads, stores and RMW promote the access rules of a private
+    // memory without changing its declared type or making it exportable
+    // as shared memory. The Store serializes private instructions.
+    atomic_private: bool = false,
     view_base: i64 = 0,
     ty: wtype::MemoryType = wtype::MemoryType {},
     cur_pages: u64 = 0,
@@ -1061,12 +1065,27 @@ fn mem_effective_addr(base: u64, offset: u64, is_mem64: bool) -> u64, bool {
     return sum, true;
 }
 
+fn synchronized_access(mem: MemInst) -> bool {
+    mem.ty.shared || mem.atomic_private
+}
+
 // Private notify uses ordinary memory bounds. All other admitted atomic
 // operations use shared-memory access rules, even on private storage.
-fn check_atomic_range(s: const Store&, mem_addr: u32, ea: u64, ok: bool, width: u64, sub: u32) -> wtype::Error {
+fn check_atomic_range(s: Store&, mem_addr: u32, ea: u64, ok: bool, width: u64, sub: u32) -> wtype::Error {
     let shared = s.mems[mem_addr].ty.shared;
     if (sub == 1 || sub == 2) && !shared {
         return wtype::err_trap(wtype::TrapCode.Other, "atomic wait needs shared memory");
+    }
+    if sub >= 0x10 && !shared && !s.mems[mem_addr].atomic_private {
+        let mt = s.mems[mem_addr].ty;
+        let maximum = if mt.limits.has_max { mt.limits.max } else { s.limits.max_memory_pages };
+        if maximum > ((0xffffffffffffffff as u64) >> mt.page_size_log2) {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit,"memory maximum");
+        }
+        if s.mems[mem_addr].byte_len > SHARED_DIRECTORY_BYTES {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit,"shared memory allocation failed");
+        }
+        s.mems[mem_addr].atomic_private = true;
     }
     if !ok { return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow"); }
     let private_notify = sub == 0 && !shared;
@@ -1256,7 +1275,7 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
     if !mem_check_range(s, mem_addr, ea, len) {
         // The shared backend diagnoses read overflow separately. Host
         // writes use the common range check before entering that backend.
-        if s.mems[mem_addr].ty.shared {
+        if synchronized_access(s.mems[mem_addr]) {
             if len > (0xffffffffffffffff as u64) - ea {
                 return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "memory address overflow");
             }
@@ -1298,7 +1317,7 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
     }
     // Distinct handles can import the same backing memory. Copy from the
     // far end whenever dst > src, even across different index spaces.
-    let shared = s.mems[dest].ty.shared || s.mems[source].ty.shared;
+    let shared = synchronized_access(s.mems[dest]) || synchronized_access(s.mems[source]);
     var scratch: u8[>..] = [];
     var done: u64 = 0;
     while done < n {
@@ -1339,7 +1358,7 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
     while done < n {
         if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
         let counters = s.perf;
-        if counters && !s.mems[dest].ty.shared { counter_add(counters.bulk_slice_chunks,1); }
+        if counters && !synchronized_access(s.mems[dest]) { counter_add(counters.bulk_slice_chunks,1); }
         let end = done + min(n - done,BULK_CHUNK);
         while done < end {
             mem_write_u8(s,dest,dst + done,byte);
@@ -1400,7 +1419,7 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     if delta > 0 && page_bytes > (s.limits.max_memory_bytes - mi.byte_len) / delta { return 0, false; }
     let add_bytes = delta * page_bytes;
     let new_bytes = mi.byte_len + add_bytes;
-    if new_bytes > s.limits.max_memory_bytes || (mi.ty.shared && new_bytes > SHARED_DIRECTORY_BYTES) { return 0, false; }
+    if new_bytes > s.limits.max_memory_bytes || (synchronized_access(mi) && new_bytes > SHARED_DIRECTORY_BYTES) { return 0, false; }
     if !sync_memory_usage(s) || s.total_mem_bytes > s.limits.max_store_memory_bytes
         || add_bytes > s.limits.max_store_memory_bytes - s.total_mem_bytes { return 0, false; }
     if mi.view_base != 0 && (new_bytes > 4294967296 || view_io(1,mi.view_base,new_bytes as i64,0) != 0) {
