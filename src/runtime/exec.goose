@@ -12,6 +12,7 @@ import validate.subtype;
 import runtime.numeric;
 import runtime.v128;
 import runtime.store;
+import runtime.view_io;
 import runtime.packed;
 import runtime.gc;
 import runtime.rollback;
@@ -1286,7 +1287,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         } else if op == 0x3F {
             // memory.size
             let mem_addr = store_inst_mem(s, inst_id, ins.a);
-            let pages = s.mems[mem_addr].cur_pages;
+            let pages = mem_byte_length(s,mem_addr) >> s.mems[mem_addr].ty.page_size_log2;
             if s.mems[mem_addr].ty.index_type == wtype::IndexType.I64 {
                 s.stack.push(wtype::val_u64(pages));
             } else {
@@ -2184,7 +2185,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // Atomics execute within a single scheduling step, including RMW and wait admission.
             let sub = op & 0xFF;
             if sub == 3 {
-                // atomic.fence (no-op on single thread)
+                let _ = view_io(12,0,0,0);
             } else {
                 let mem_addr = store_inst_mem(s, inst_id, ins.b);
                 let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
@@ -2196,7 +2197,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
                     if !ok || !mem_check_range(s, mem_addr, ea, 4) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.notify"); }
                     else if (ea & 3) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
-                    else {
+                    else if s.mems[mem_addr].concurrent {
+                        let n = view_wait(s.mems[mem_addr].view_base,ea,0,count,0);
+                        if n < 0 { step_err = wtype::err_new(wtype::ErrorKind.Host,"atomic notification failed"); }
+                        else { s.stack.push(wtype::val_u32(n as u32)); }
+                    } else {
                         var woken: u32 = 0;
                         for i in s.waiters.len {
                             if woken == count { break; }
@@ -2224,7 +2229,24 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if !s.mems[mem_addr].ty.shared { step_err = wtype::err_trap(wtype::TrapCode.Other, "expected shared memory"); }
                     else if !ok || !mem_check_range(s, mem_addr, ea, width) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.wait"); }
                     else if (ea & (width - 1)) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
-                    else {
+                    else if s.mems[mem_addr].concurrent {
+                        let value: u64 = if sub == 1 { wtype::val_as_u32(exp) } else { wtype::val_as_u64(exp) };
+                        var limit = timeout;
+                        var interrupt = false;
+                        if s.epoch_deadline >= 0 {
+                            let left = s.epoch_deadline-clock_ns();
+                            if timeout < 0 || timeout >= left {
+                                limit = if left > 0 { left } else { 0 };
+                                interrupt = true;
+                            }
+                        }
+                        let rc = view_wait(s.mems[mem_addr].view_base,ea,width,value,limit);
+                        if rc == -125 || (rc == 2 && interrupt) {
+                            step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted");
+                        } else if rc < 0 {
+                            step_err = wtype::err_new(wtype::ErrorKind.Host,"atomic wait failed");
+                        } else { s.stack.push(wtype::val_u32(rc as u32)); }
+                    } else {
                         var equal = false;
                         if sub == 1 {
                             let cur, _ = mem_load_u32(s, mem_addr, ea);
@@ -2277,6 +2299,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic access");
                     } else if (ea & (width - 1)) != 0 {
                         step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic");
+                    } else if s.mems[mem_addr].view_base != 0 {
+                        let old = view_atomic(s.mems[mem_addr].view_base,ea,width,kind,arg1,arg2);
+                        if kind != 1 {
+                            s.stack.push(if is_i64_res { wtype::val_u64(old) } else { wtype::val_u32(old as! u32) });
+                        }
                     } else {
                         var old: u64 = 0;
                         if width == 1 { let v, _ = mem_load_u8(s, mem_addr, ea); old = v; }
@@ -2556,7 +2583,7 @@ fn instantiate_inner<H>(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationC
                 if ext.kind != wtype::ExternalKind.Memory { return -1, wtype::err_new(wtype::ErrorKind.Link, "import kind mismatch"); }
                 let actual = s.mems[ext.addr];
                 if actual.ty.index_type != imp.mem_type.index_type { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
-                if actual.cur_pages < imp.mem_type.limits.min { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
+                if (mem_byte_length(s,ext.addr) >> actual.ty.page_size_log2) < imp.mem_type.limits.min { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
                 if actual.ty.shared != imp.mem_type.shared { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
                 if actual.ty.page_size_log2 != imp.mem_type.page_size_log2 { return -1, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
                 if imp.mem_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.mem_type.limits.max) {

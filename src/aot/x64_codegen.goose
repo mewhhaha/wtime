@@ -1639,7 +1639,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
-                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&) -> wtype::Error {
+                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1) -> wtype::Error {
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -1725,7 +1725,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         if imp.kind != wdec::ImportKindTag.Func { return wtype::err_new(wtype::ErrorKind.Link, "unexpected support import"); }
         x64_bind(a, labels[i]);
         if process {
-            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure);
+            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread);
         } else {
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
         }
@@ -1741,6 +1741,68 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
 
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false) -> wtype::Error {
     compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small) { asm, module, imp, trap, init, functions => -1 as i64 }
+}
+
+// A public compiler may see arbitrary import names. Only the private
+// host linker includes this export in its embedded support library.
+fn supports_memory_workers(bytes: const u8[:]) -> bool {
+    var lib = wdec::Module {};
+    let features = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    let ed = wdec::decode_module(bytes,features,limits,lib);
+    if !wtype::err_is_ok(ed) { return false; }
+    for ex in lib.exports {
+        if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(lib,ex.name) == "wt_view_spawn" { return true; }
+    }
+    return false;
+}
+
+// Emit a second entry into the standalone initializer. Only argument and
+// grant metadata cross the thread boundary. The owner joins before exit.
+fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, bytes: i32) -> i64 {
+    let init = x64_new_label(a);
+    let command = x64_new_label(a);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_mov_mr(a,true,R15,THREAD_CONTROL,RAX);
+    x64_call(a,init);
+    x64_jmp(a,command);
+
+    x64_bind(a,entry);
+    x64_pop(a,RDX);
+    x64_pop(a,RSI);
+    x64_sub_ri(a,true,RSP,bytes);
+    x64_mov_rr(a,true,R15,RSP);
+    x64_mov_rr(a,true,RDI,RSP);
+    x64_mov_ri32(a,RCX,1024);
+    a.code.append([0xf3,0xa4]); // rep movsb
+    x64_lea_disp(a,R14,R15,1024);
+    x64_push(a,RDX);
+    x64_call(a,init);
+    x64_mov_rm(a,true,RDX,RSP,0);
+    // The guarded linear mapping has one extra page on either side.
+    x64_lea_disp(a,RAX,R12,-65536);
+    x64_mov_mr(a,true,RDX,48,RAX);
+    x64_mov_rm(a,true,RAX,R15,8);
+    x64_shift_imm(a,true,4,RAX,16);
+    x64_add_ri(a,true,RAX,131072);
+    x64_mov_mr(a,true,RDX,56,RAX);
+    if m.tables.len > 0 {
+        x64_mov_rm(a,true,RAX,R15,TABLE_BASE);
+        x64_mov_mr(a,true,RDX,64,RAX);
+        x64_mov_ri64(a,RAX,table_offset(m,m.tables.len));
+        x64_mov_mr(a,true,RDX,72,RAX);
+    }
+    // goosew initializes the region allocator and data from _start.
+    // The host dispatches the worker before entering its main command.
+    x64_mov_mr(a,true,R15,THREAD_CONTROL,RDX);
+    x64_call(a,target);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_mov_ri32(a,RAX,60);
+    x64_syscall(a);
+    x64_ud2(a);
+
+    x64_bind(a,init);
+    return command;
 }
 
 // The build-only embedding linker supplies its own import resolver.
@@ -1766,7 +1828,23 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     }
 
     let entry_lbl = x64_new_label(a);
-    let exit_lbl = host_exit(a, !cdylib);
+    var worker: i64 = -1;
+    var thread: i64 = -1;
+    if guards && !cdylib && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
+        for imp in m.imports {
+            if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
+            for ex in m.exports {
+                if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs
+                    || wdec::mod_slice(m,ex.name) != "_start" { continue; }
+                let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+                let sig = m.subtypes[idx];
+                if sig.len1 == 0 && sig.len2 == 0 { worker = func_lbls[ex.index]; }
+            }
+        }
+        if worker >= 0 && supports_memory_workers(process_lib) { thread = x64_new_label(a); }
+    }
+    let normal_exit = host_exit(a, !cdylib);
+    let exit_lbl = if thread >= 0 { view_thread_exit(a,normal_exit) } else { normal_exit };
     let landing = if library { x64_new_label(a) } else { -1 };
     let stack_trap = if library { xl_trap(a,landing,8) } else { -1 };
     let host_trap = if library { xl_trap(a,landing,19) } else { -1 };
@@ -1803,7 +1881,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         for imp in m.imports {
             if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
                 var os = SupportCode {};
-                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers);
+                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread);
                 if !wtype::err_is_ok(e) { return e; }
                 break;
             }
@@ -2057,6 +2135,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 1024);      // globals at R14
     host_options(a);
+    let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,context_bytes as i32) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
 
@@ -2077,6 +2156,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_call(a, func_lbls[m.start_func]);
         store_check_exception(a,a.uncaught);
     }
+    if command >= 0 { x64_ret(a); x64_bind(a,command); }
     x64_xor_rr(a,false,RDI,RDI);
     for ex in m.exports {
         if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != "_start" { continue; }

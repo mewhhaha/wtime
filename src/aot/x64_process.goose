@@ -15,7 +15,8 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_view" || name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
+    return name == "wt_view" || name == "wt_view_atomic" || name == "wt_view_wait" || name == "wt_view_spawn" || name == "wt_view_join" ||
+        name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
         name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_store_sync_page" || name == "wt_pool" || name == "wt_parallelism" ||
         name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
@@ -141,7 +142,54 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     host_return(a, 3, false);
 }
 
-fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64) {
+// Imported only by the private Linux host support module. The child
+// enters a fresh instance, never the caller's Goose stack or allocator.
+fn view_clone_thread(a: X64Asm&, entry: i64) {
+    let parent = x64_new_label(a);
+    x64_mov_rm(a,true,RDX,RSP,16);
+    x64_mov_rr(a,true,R10,RDX);
+    x64_mov_rm(a,true,RSI,RSP,8);
+    x64_sub_ri(a,true,RSI,16);
+    x64_mov_mr(a,true,RSI,0,RDX);
+    // Snapshot the command context before the parent can modify it.
+    x64_mov_rr(a,true,R8,RSI);
+    x64_lea_disp(a,RDI,RDX,128);
+    x64_mov_mr(a,true,R8,8,RDI);
+    x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
+    x64_mov_ri32(a,RCX,1024);
+    a.code.append([0xf3,0xa4]);
+    x64_mov_rr(a,true,RSI,R8);
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |
+    // PARENT_SETTID | CHILD_CLEARTID
+    x64_mov_ri32(a,RDI,0x350f00);
+    x64_mov_ri32(a,RAX,56);
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,parent);
+    x64_jmp(a,entry);
+    x64_bind(a,parent);
+    host_return(a,2,true);
+}
+
+// Do not let exit or a guest trap in a worker terminate its siblings.
+// The result stays at -1 until the thread entrypoint returns normally.
+fn view_thread_exit(a: X64Asm&, normal: i64) -> i64 {
+    let label = x64_new_label(a);
+    x64_bind(a,label);
+    x64_mov_ri32(a,RAX,186);
+    x64_syscall(a);
+    x64_mov_rr(a,true,RSI,RAX);
+    x64_mov_ri32(a,RAX,39);
+    x64_syscall(a);
+    x64_cmp_rr(a,true,RAX,RSI);
+    x64_jcc(a,CC_E,normal);
+    x64_mov_ri32(a,RAX,60);
+    x64_syscall(a);
+    x64_ud2(a);
+    return label;
+}
+
+fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "store_cpu_mask" { store_cpu(a); }
@@ -178,6 +226,17 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
     else if name == "sys_socketpair" { process_syscall(a, 53, 4, 8); }
+    else if name == "view_control" {
+        if thread >= 0 {
+            x64_mov_rm(a,true,RAX,R15,SAVED_CTX);
+            x64_mov_rm(a,true,RAX,RAX,THREAD_CONTROL);
+        } else { x64_xor_rr(a,false,RAX,RAX); }
+        host_return(a,0,true);
+    }
+    else if name == "view_clone" && thread >= 0 { view_clone_thread(a,thread); }
+    else if name == "view_tid" { process_syscall(a,186,0,0); }
+    else if name == "view_clock" { process_syscall(a,228,2,2); }
+    else if name == "view_futex" { process_syscall(a,202,4,8); }
     else if name == "sys_clone" { process_syscall(a, 56, 5, 0); }
     else if name == "sys_eventfd2" { process_syscall(a, 290, 2, 0); }
     else if name == "sys_affinity" { process_syscall(a, 204, 3, 4); }
@@ -235,6 +294,15 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
         x64_mov_ri32(a, RAX, 9);
         x64_syscall(a);
         host_return(a, 1, true);
+    } else if name == "buffer_cas" {
+        x64_mov_rm(a,true,RDI,RSP,24);
+        x64_mov_rm(a,true,RAX,RSP,16);
+        x64_mov_rm(a,true,RDX,RSP,8);
+        a.code.append([0xf0,0x48,0x0f,0xb1,0x17]); // lock cmpxchg [rdi],rdx
+        host_return(a,3,true);
+    } else if name == "view_fence" {
+        a.code.append([0x0f,0xae,0xf0]); // mfence
+        host_return(a,0,false);
     } else if name == "buffer_get" || name == "buffer_byte" {
         x64_mov_rm(a, true, RDI, RSP, 8);
         if name == "buffer_get" { x64_mov_rm(a, true, RAX, RDI, 0); }

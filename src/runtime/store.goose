@@ -290,6 +290,7 @@ struct FuncInst {
 }
 
 struct MemInst {
+    concurrent: bool = false,
     view_base: i64 = 0,
     ty: wtype::MemoryType = wtype::MemoryType {},
     cur_pages: u64 = 0,
@@ -563,6 +564,7 @@ root struct Store {
     mem_used: u8[>..<] = [],
     mem_map_count: i64 = 0,
     total_mem_bytes: u64 = 0,
+    has_concurrent_memory: bool = false,
 
     tables: TableInst[>..] = [],
     table_slots: wtype::RefVal[>..] = [],
@@ -793,8 +795,60 @@ fn mem_ensure_chunk(s: Store&, mem_addr: u32, chunk_idx: u64) -> i64 {
     return off;
 }
 
+// The mapping header is authoritative while other Stores are active.
+// Keep the local accounting snapshot separate from the published length.
+fn mem_byte_length(s: const Store&, addr: u32) -> u64 {
+    let mem = s.mems[addr];
+    if mem.concurrent { return view_io(9,mem.view_base,0,0) as u64; }
+    return mem.byte_len;
+}
+
+fn sync_view_length(s: Store&, addr: u32) -> bool {
+    let mem = s.mems[addr];
+    let length = mem_byte_length(s,addr);
+    if length < mem.byte_len || length > s.limits.max_memory_bytes
+        || length-mem.byte_len > s.limits.max_store_memory_bytes-s.total_mem_bytes { return false; }
+    s.total_mem_bytes += length-mem.byte_len;
+    // Publish the snapshot to every alias in this Store so subsequent
+    // growth via any of them charges the same backing exactly once.
+    for i in s.mems.len {
+        if s.mems[i].view_base == mem.view_base {
+            s.mems[i].byte_len = length;
+            s.mems[i].cur_pages = length >> mem.ty.page_size_log2;
+        }
+    }
+    return true;
+}
+
+fn sync_memory_usage(s: Store&) -> bool {
+    if !s.has_concurrent_memory { return true; }
+    for i in s.mems.len {
+        if s.mems[i].concurrent && s.mems[i].byte_len != mem_byte_length(s,i as u32)
+            && !sync_view_length(s,i as u32) { return false; }
+    }
+    return true;
+}
+
+fn grow_shared_view(s: Store&, addr: u32, delta: u64) -> u64,bool {
+    loop {
+        if !sync_memory_usage(s) { return 0,false; }
+        let mem = s.mems[addr];
+        let shift = mem.ty.page_size_log2;
+        if delta > mem.ty.limits.max-mem.cur_pages || delta > ((4294967296-mem.byte_len) >> shift)
+            || (shift == 16 && delta > s.limits.max_memory_pages-mem.cur_pages) { return 0,false; }
+        let add = delta << shift;
+        let length = mem.byte_len+add;
+        if length > s.limits.max_memory_bytes || add > s.limits.max_store_memory_bytes-s.total_mem_bytes { return 0,false; }
+        let seen = view_io(11,mem.view_base,mem.byte_len as i64,length as i64);
+        if seen < 0 { return 0,false; }
+        if (seen as u64) != mem.byte_len { continue; }
+        let _ = sync_view_length(s,addr);
+        return mem.cur_pages,true;
+    }
+}
+
 fn mem_check_range(s: const Store&, mem_addr: u32, ea: u64, size: u64) -> bool {
-    let blen = s.mems[mem_addr].byte_len;
+    let blen = mem_byte_length(s,mem_addr);
     if ea > blen { return false; }
     return size <= blen - ea;
 }
@@ -1007,7 +1061,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
         return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory initial bytes exceed limit");
     }
     let byte_len = mt.limits.min * page_bytes;
-    if byte_len > s.limits.max_memory_bytes || s.total_mem_bytes + byte_len > s.limits.max_store_memory_bytes {
+    if !sync_memory_usage(s) || byte_len > s.limits.max_memory_bytes || s.total_mem_bytes + byte_len > s.limits.max_store_memory_bytes {
         return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "store memory budget exceeded");
     }
     let addr = s.mems.len as u32;
@@ -1022,6 +1076,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
 }
 
 fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
+    if s.mems[mem_addr].concurrent { return grow_shared_view(s,mem_addr,delta); }
     let mi = s.mems[mem_addr];
     let old_pages = mi.cur_pages;
     let new_pages = old_pages + delta;
@@ -1035,7 +1090,7 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     let add_bytes = delta * page_bytes;
     let new_bytes = mi.byte_len + add_bytes;
     if new_bytes > s.limits.max_memory_bytes { return 0, false; }
-    if s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
+    if !sync_memory_usage(s) || s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
     if mi.view_base != 0 && (new_bytes > 4294967296 || view_io(1,mi.view_base,new_bytes as i64,0) != 0) {
         return 0,false;
     }

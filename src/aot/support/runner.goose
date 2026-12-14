@@ -582,6 +582,17 @@ extern fn store_exchange_byte(addr: i64, value: i64) -> i64;
 export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     let reserve: i64 = 4294967296+4096;
     if n < 0 || n > 4294967296 { return -22; }
+    if op == 15 { return view_tid(); }
+    if op == 18 { return sys_getpid(); }
+    if op == 12 { view_fence(); return 0; }
+    if op == 13 {
+        let control = view_control();
+        if control == 0 { return 0; }
+        if n == 0 { return 1; }
+        if n <= 4 { return buffer_get(control+8+8*n); }
+        if n == 5 { buffer_set(control+8,arg); return 1; }
+        return -22;
+    }
     if op == 0 {
         let start = alloc_shared_buffer(reserve);
         if start <= 0 { return start; }
@@ -624,6 +635,22 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     }
     if op == 8 { return free_buffer(base-4096,reserve); }
     if op == 9 { return buffer_get(base-4088); }
+    // Shared workers may have separate process page tables. Make the
+    // sparse range accessible before publishing it, then use an atomic
+    // logical size for bounds checks and concurrent memory.grow.
+    if op == 10 {
+        if store_protect(base,4294967296,3) != 0 { return -12; }
+        buffer_set(base-4080,n);
+        return 0;
+    }
+    if op == 11 {
+        if arg < n || arg > buffer_get(base-4080) { return -12; }
+        return buffer_cas(base-4088,n as u64,arg as u64) as i64;
+    }
+    if op == 14 { buffer_set(base+80,1); return 0; }
+    // Immutable memory descriptor published before spawning any workers.
+    if op == 16 && n <= 4 { buffer_set(base-4072+8*n,arg); return 0; }
+    if op == 17 && n <= 4 { return buffer_get(base-4072+8*n); }
     return -22;
 }
 
@@ -672,4 +699,167 @@ export fn wt_cli_input(ptr: i64, len: i64, limit: i64, control: i64) -> i64 {
     }
     let _ = sys_close(fd);
     return -27;
+}
+
+// Apply a single Wasm atomic operation to one naturally aligned lane.
+// The backing word is always mapped in full, even at the end of a
+// one-byte-page memory. A failed CAS reloads adjacent lanes as well.
+extern fn buffer_cas(addr: i64, old: u64, next: u64) -> u64;
+extern fn view_fence();
+
+export fn wt_view_atomic(base: i64, offset: u64, width: u64, kind: u32, arg: u64, replacement: u64) -> u64 {
+    if base <= 4096 || (width != 1 && width != 2 && width != 4 && width != 8)
+        || offset > 4294967296-width || (offset & (width-1)) != 0 { host_fail(); }
+    let at = base + ((offset & ~7) as i64);
+    let shift = ((offset & 7)*8) as u32;
+    let mask: u64 = 0xffffffffffffffff >> (((8-width)*8) as u32);
+    var word = buffer_get(at) as! u64;
+    loop {
+        let old = (word >> shift) & mask;
+        if kind == 0 { return old; }
+        var value = arg;
+        if kind == 2 { value = old + arg; }
+        else if kind == 3 { value = old - arg; }
+        else if kind == 4 { value = old & arg; }
+        else if kind == 5 { value = old | arg; }
+        else if kind == 6 { value = old ^ arg; }
+        else if kind == 8 {
+            if old != (arg & mask) { return old; }
+            value = replacement;
+        }
+        let next = (word & ~(mask << shift)) | ((value & mask) << shift);
+        let seen = buffer_cas(at,word,next);
+        if seen == word { return old; }
+        word = seen;
+    }
+}
+
+// The join word is cleared by Linux after the child has stopped using
+// its stack. Keep the control page mapped until the joining thread has
+// collected the result, the table reservation and the private Wasm heap.
+extern fn view_tid() -> i64;
+extern fn view_control() -> i64;
+extern fn view_clone(control: i64, top: i64) -> i64;
+extern fn view_futex(addr: i64, operation: i64, expected: i64, timeout: i64[2]&) -> i64;
+const VIEW_THREAD_BYTES: i64 = 8388608 + 8192;
+
+export fn wt_view_spawn(job: i64, lane: i64, first: i64, second: i64) -> i64 {
+    let control = alloc_buffer(VIEW_THREAD_BYTES);
+    if control <= 0 { return control; }
+    if store_protect(control+4096,4096,0) != 0 {
+        let _ = free_buffer(control,VIEW_THREAD_BYTES);
+        return -12;
+    }
+    buffer_set(control+8,-1);
+    buffer_set(control+16,job);
+    buffer_set(control+24,lane);
+    buffer_set(control+32,first);
+    buffer_set(control+40,second);
+    let tid = view_clone(control,control+VIEW_THREAD_BYTES);
+    if tid < 0 { let _ = free_buffer(control,VIEW_THREAD_BYTES); return tid; }
+    return control;
+}
+
+export fn wt_view_join(control: i64) -> i64 {
+    if control <= 0 { return -22; }
+    var timeout: i64[2] = [1,0];
+    loop {
+        let tid = buffer_get(control);
+        if tid == 0 { break; }
+        let rc = view_futex(control,0,tid,timeout);
+        if rc < 0 && rc != -4 && rc != -11 && rc != -110 { host_fail(); }
+    }
+    let result = buffer_get(control+8);
+    if buffer_get(control+48) != 0 { let _ = free_buffer(buffer_get(control+48),buffer_get(control+56)); }
+    if buffer_get(control+64) != 0 { let _ = free_buffer(buffer_get(control+64),buffer_get(control+72)); }
+    let _ = free_buffer(control,VIEW_THREAD_BYTES);
+    return result;
+}
+
+// Each blocked Linux thread lends a node from its own control page.
+// Check the word and publish the waiter under the same lock as notify.
+// Unlink before returning so no peer can access a joined worker.
+// Wait32 and wait64 share the same address queue.
+extern fn view_clock(clock: i64, stamp: i64[2]&) -> i64;
+
+fn view_now() -> i64 {
+    var stamp: i64[2] = [0;2];
+    if view_clock(1,stamp) != 0 { host_fail(); }
+    return stamp[0]*1000000000+stamp[1];
+}
+
+fn view_lock(lock: i64) {
+    while buffer_cas(lock,0,1) != 0 {}
+}
+
+export fn wt_view_wait(base: i64, offset: u64, width: u64, expected: u64, timeout: i64) -> i64 {
+    if base <= 4096 || offset > 4294967292 { return -22; }
+    let lock = base-4096+64;
+    let head = lock+8;
+    let tail = lock+16;
+    let control = view_control();
+    var interval: i64[2] = [0;2];
+    view_lock(lock);
+    if width == 0 || width == 1 {
+        // Width zero notifies up to 'expected' pending waiters. Width
+        // one only observes registrations for the embedding host.
+        var count: i64 = 0;
+        var current = buffer_get(head);
+        while current != 0 {
+            if width == 0 && (count as u64) == expected { break; }
+            let signal = current+8;
+            current = buffer_get(current+16);
+            if buffer_get(signal) != 1 || buffer_get(signal-8) != (offset as i64) { continue; }
+            if width == 0 {
+                buffer_set(signal,2);
+                // The changed signal also prevents a late wait from parking.
+                let _ = view_futex(signal,1,1,interval);
+            }
+            count += 1;
+        }
+        buffer_set(lock,0);
+        return count;
+    }
+    if wt_view_atomic(base,offset,width,0,0,0) != expected {
+        buffer_set(lock,0);
+        return 1;
+    }
+    if timeout == 0 { buffer_set(lock,0); return 2; }
+    let last = buffer_get(tail);
+    // The main thread has no worker control page. Its node occupies
+    // the reserved portion of this mapping's header. Each thread can
+    // block on at most one instruction at a time.
+    let node = if control != 0 { control+88 } else { base-4096+128 };
+    let slot = node+8;
+    buffer_set(node,offset as i64);
+    buffer_set(slot,1);
+    buffer_set(node+16,0);
+    buffer_set(node+24,last);
+    if last == 0 { buffer_set(head,node); }
+    else { buffer_set(last+16,node); }
+    buffer_set(tail,node);
+    let begin = view_now();
+    var result: i64 = 2;
+    loop {
+        if buffer_get(slot) == 2 { result = 0; break; }
+        if control != 0 && buffer_get(control+80) != 0 { result = -125; break; }
+        let left = if timeout < 0 { 1000000000 } else { timeout-(view_now()-begin) };
+        if left <= 0 { break; }
+        // A cancellation token is separate from the memory's queue.
+        let slice = if control != 0 && left > 5000000 { 5000000 } else { left };
+        interval[0] = slice/1000000000;
+        interval[1] = slice%1000000000;
+        buffer_set(lock,0);
+        let rc = view_futex(slot,0,1,interval);
+        view_lock(lock);
+        if rc < 0 && rc != -4 && rc != -11 && rc != -110 { result = rc; break; }
+    }
+    let prev = buffer_get(node+24);
+    let next = buffer_get(node+16);
+    if prev == 0 { buffer_set(head,next); }
+    else { buffer_set(prev+16,next); }
+    if next == 0 { buffer_set(tail,prev); }
+    else { buffer_set(next+24,prev); }
+    buffer_set(lock,0);
+    return result;
 }

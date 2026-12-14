@@ -2,7 +2,6 @@
 // scripts/check_interactions.py obtains the modules directly from those tests.
 import std;
 import os;
-import binary;
 import types.error;
 import types.features;
 import types.types;
@@ -12,7 +11,6 @@ import runtime.exec;
 import runtime.gc;
 import runtime.host;
 import runtime.memory_views;
-import wasi.native;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print("interaction failed: ",label); exit(1); }
@@ -209,23 +207,9 @@ fn wide(eng: wrt::Engine&, s: wrt::Store&, views: wrt::MemoryViews&) {
     let h = wrt::handle(s,ex.kind,ex.addr);
     let shared,e = wrt::share_memory(s,views,h);
     require(e);
-    var channel: u8[4] = [0;4];
-    let pid = wwasi::native_request_worker(0,channel);
-    check(pid >= 0,"spawn shared memory worker");
-    let _ = wwasi::native_ctl(binary::u32le(channel,0),0,0);
-    if pid == 0 {
-        let imported = wrt::with_imported_memory(eng,s,views,shared) { other,mem =>
-            check(other.store_id != s.store_id,"separate worker Store");
-            let prior,read = wrt::mem_load_u32(other,mem.addr,16);
-            require(read);
-            check(prior == 12,"shared memory migration");
-            require(wrt::store_write_memory(other,mem,16,[100,0,0,0]));
-        };
-        require(imported);
-        exit(0);
-    }
-    var empty: u8[>..] = [];
-    check(wwasi::native_request_worker(pid,empty) == 0,"join shared memory worker");
+    let worker,spawn = wrt::spawn_memory_worker(s,views,0,0,shared);
+    require(spawn);
+    check(wrt::join_memory_worker(views,worker) == 0,"join shared memory worker");
     require(wrt::sync_shared_memory(s,views,shared));
     let after = call(eng,s,inst,"read");
     result(s,after,100);
@@ -287,6 +271,12 @@ fn sharing_limits() {
     var previous = wrt::ShareableMemory {};
     let e = wrt::with_view_store(eng,views) { s,v => previous = growth(eng,s,v); };
     require(e);
+    let retained = wrt::with_retained_memory(eng,views,previous) { reopened,mem =>
+        let value,read = wrt::mem_load_u32(reopened,mem.addr,65535);
+        require(read);
+        check(reopened.store_id != previous.owner.store && value == 0x04030201,"retain beyond Store");
+    };
+    require(retained);
     require(wrt::close_memory_views(views));
     let again = wrt::with_view_store(eng,views) { s,v =>
         let stale = wrt::sync_shared_memory(s,v,previous);
@@ -297,7 +287,22 @@ fn sharing_limits() {
     print("shared memory growth, budget and lifetime");
 }
 
+fn wide_worker(job: i64, lane: i64) -> i64 {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var other = wrt::Store {};
+    require(wrt::init_memory_worker(eng,other,wtype::config_all_phase3()));
+    let mem,e = wrt::import_worker_memory(other,0);
+    require(e);
+    let prior,read = wrt::mem_load_u32(other,mem.addr,16);
+    require(read);
+    check(prior == 12,"shared memory migration");
+    require(wrt::store_write_memory(other,mem,16,[100,0,0,0]));
+    return 0;
+}
+
 fn main() {
+    if wrt::dispatch_memory_worker(wide_worker) { return; }
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     require(wrt::engine_init(eng,wtype::config_all_phase3()));
