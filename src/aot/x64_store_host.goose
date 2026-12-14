@@ -2,6 +2,7 @@ namespace waot;
 
 import aot.x64_asm;
 import aot.x64_host;
+import aot.x64_store_wait;
 
 // Native Store ABI 5 bridge. These primitives are linked only into the
 // private process support module of the Linux runner.
@@ -90,6 +91,8 @@ fn store_enter(a: X64Asm&) {
     let table_grow = x64_new_label(a);
     let collect = x64_new_label(a);
     let park = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let notify = x64_new_label(a);
 
     x64_mov_rm(a,true,RDI,RSP,16); // address of StoreState
     x64_mov_rm(a,true,RAX,RSP,8);  // resume
@@ -112,6 +115,10 @@ fn store_enter(a: X64Asm&) {
     x64_mov_mr(a,true,RBX,136,RAX);
     x64_lea_rip(a,RAX,0,grow);
     x64_mov_mr(a,true,RBX,144,RAX);
+    x64_lea_rip(a,RAX,0,wait);
+    x64_mov_mr(a,true,RBX,152,RAX);
+    x64_lea_rip(a,RAX,0,notify);
+    x64_mov_mr(a,true,RBX,160,RAX);
     x64_mov_rm(a,true,RSP,RBX,288);
     x64_mov_rm(a,true,RAX,RBX,296);
     x64_mov_rm(a,true,RDI,RBX,304);
@@ -122,6 +129,11 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rr(a,false,RAX,RAX);
     x64_mov_rr(a,true,RDI,RBX);
     x64_jmp(a,unwind);
+
+    x64_bind(a,wait);
+    store_wait(a);
+    x64_bind(a,notify);
+    store_notify(a);
 
     // A Rust image calls the collection hook when the bump area is
     // exhausted. The frame owns a fixed heap, so signal allocation failure.

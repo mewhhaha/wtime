@@ -274,7 +274,7 @@ fn extra_memories(slot: u64, frame: u64, m: const wdec::Module&, meta: const wao
     for i in 1..count {
         let mt = m.memories[i];
         let pages = mt.limits.min;
-        if mt.shared || mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[i] {
+        if mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[i] {
             return error("unsupported native memory layout");
         }
         let base = reserve(0,RESERVATION,0,0x22,-1,0);
@@ -286,7 +286,7 @@ fn extra_memories(slot: u64, frame: u64, m: const wdec::Module&, meta: const wao
         if size > 0 && protect(base as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
         save(desc+8,size);
         save(desc+16,meta.memory_max[i]);
-        save(desc+24,if mt.index_type == wtype::IndexType.I64 { 2 } else { 0 });
+        save(desc+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
     }
     return 0;
 }
@@ -302,7 +302,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
     if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
-        meta.exceptions || meta.threads || meta.continuations {
+        meta.exceptions || meta.continuations {
         return error("unsupported native Store features");
     }
     save(slot+CANON_COUNT,meta.canon_count);
@@ -322,7 +322,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     if m.memories.len > 0 {
         let mt = m.memories[0];
         let pages = mt.limits.min;
-        if mt.shared || mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[0] {
+        if mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[0] {
             return error("unsupported native memory layout");
         }
         memory = acquire_memory(load(s+STORE_ENGINE));

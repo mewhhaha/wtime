@@ -5,7 +5,7 @@ import aot.x64_asm;
 import aot.x64_float;
 import aot.store_calls;
 
-fn x64_emit_mem_bounds(a: X64Asm&, is64: bool, offset: u64, width: u64, trap_lbl: i64) {
+fn x64_emit_mem_bounds(a: X64Asm&, is64: bool, offset: u64, width: u64, trap_lbl: i64, unaligned: i64 = -1) {
     // Expects base address in RAX; computes effective address in RAX, traps if out of bounds
     if !is64 {
         x64_mov_rr(a, false, RAX, RAX); // zero-extend 32 -> 64
@@ -14,6 +14,11 @@ fn x64_emit_mem_bounds(a: X64Asm&, is64: bool, offset: u64, width: u64, trap_lbl
         x64_mov_ri64(a, RDX, offset);
         x64_add_rr(a, true, RAX, RDX);
         x64_jcc(a, CC_B, trap_lbl); // overflow check
+    }
+    if unaligned >= 0 && width > 1 {
+        x64_mov_ri32(a,RDX,(width-1) as u32);
+        x64_test_rr(a,false,RAX,RDX);
+        x64_jcc(a,CC_NE,unaligned);
     }
     x64_mov_rr(a, true, RDX, RAX);
     x64_add_ri(a, true, RDX, width as! i32);

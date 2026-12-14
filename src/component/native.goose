@@ -203,7 +203,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             }
             let mt = imp.mem_type;
             let stored = s.mems[ext.addr];
-            if mt.page_size_log2 != 16 || mt.shared || mt.index_type != stored.ty.index_type ||
+            if mt.page_size_log2 != 16 || mt.shared != stored.ty.shared || mt.index_type != stored.ty.index_type ||
                 mt.limits.min > stored.cur_pages || (mt.limits.has_max &&
                 (!stored.ty.limits.has_max || stored.ty.limits.max > mt.limits.max)) {
                 return runtime_error(wrt::import_mismatch(imp.kind,group,name,position));
@@ -290,7 +290,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         return link_error("invalid native Store descriptor");
     }
     if m.imported_funcs+m.imported_memories+m.imported_tables+m.imported_globals != m.imports.len || m.tags.len != 0 ||
-        meta.exceptions || meta.threads || meta.continuations ||
+        meta.exceptions || meta.continuations ||
         meta.memory_max.len > 65 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
@@ -315,6 +315,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         for i in bounds.floor { if i >= f.len { break; } f[i] = 0; }
         return link_error(message);
     }
+    // All frames in the same component use the first frame's wait queue.
+    wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-(pos as u64)+440);
     inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs });
     for ptr,i in tables { wwasi::put64(f,bounds.tables+8*i,ptr); }
     let linked = native_types(inst,id,m,meta,pos,bounds);

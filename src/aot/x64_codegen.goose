@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.store_calls;
+import aot.store_atomic;
 import aot.store_layout;
 import aot.store_tables;
 import aot.store_segments;
@@ -181,6 +182,7 @@ struct X64Traps {
     bad_call: i64,
     unreachable: i64,
     invalid_conversion: i64,
+    unaligned: i64,
 }
 
 // A label consumes the block parameters. A loop branch supplies new
@@ -335,6 +337,10 @@ fn x64_compile_func(
             let mt,_ = wdec::mod_memory_type(m,memory);
             memory64 = mt.index_type == wtype::IndexType.I64;
             store_select_memory(a,memory);
+        } else if store && first_memory.shared && (ins.imm_kind == wdec::IMM_MEMARG ||
+            ins.imm_kind == wdec::IMM_MEMLANE || op == 0x3f || op == 0xfc08 || op == 0xfc0a || op == 0xfc0b) {
+            // A different Store may grow the memory while we are running.
+            store_mem_regs(a);
         }
         if fuel_trap >= 0 { store_debit(a,costs[ip],fuel_trap); }
         let save_slot = -frame_bytes - (blocks.len * 8) as i32;
@@ -352,6 +358,8 @@ fn x64_compile_func(
         }
         if op == 0x00 {
             x64_jmp(a, traps.unreachable);
+        } else if store && op >= 0xfe00 && op <= 0xfe4e {
+            store_atomic(a,m,ins,memory64,traps.bounds,traps.unaligned,traps.unreachable,spectre);
         } else if op >= 0xfa00 && op <= 0xfa13 {
             vec_relaxed(a,ins);
         } else if op >= 0xfd00 && op <= 0xfdff {
@@ -1273,6 +1281,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         bad_call: x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n"),
         unreachable: x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n"),
         invalid_conversion: x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n"),
+        unaligned: -1,
     };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);

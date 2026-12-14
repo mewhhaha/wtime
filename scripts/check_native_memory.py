@@ -1,4 +1,4 @@
-"""Run locked multi-memory and tail-call scripts with both Store compilers and linkers."""
+"""Run locked multi-memory, tail-call and atomic scripts with both Store compilers and linkers."""
 import argparse
 from collections import Counter
 import ctypes as c
@@ -6,9 +6,10 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
-from check_native_scalars import ROOT, KINDS, Val, bindings, build_store_client, message, serialize
+from check_native_scalars import ROOT, KINDS, Val, bindings, build_store_client, message, replay, serialize
 from test import build_linux_test
 
 # Rust v0.15.0's x64 compiler only accepts literal data offsets. These
@@ -23,22 +24,29 @@ SPECTEST = """(module
   (func (export "print_i32") (param i32)))"""
 
 
-def cases(tmp, cache, tails):
+SUITES = {
+    # Locked path prefix, WABT options, file count, totals (valid including fixtures, invalid, text).
+    "memory": ("spec/test/core/multi-memory/", [], 41, (120, 4, 0)),
+    "tail": ("spec/test/core/return_call", ["--enable-all"], 3, (13, 46, 11)),
+    "atomic": ("threads/test/core/threads/atomic.wast", ["--enable-threads"], 1, (5, 93, 0)),
+}
+
+
+def cases(tmp, cache, suite):
+    prefix, flags, files, _ = SUITES[suite]
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     out = {}
     for item in lock["files"]:
-        prefix = "return_call" if tails else "multi-memory/"
-        if not item["path"].startswith("spec/test/core/" + prefix):
+        if not item["path"].startswith(prefix):
             continue
         source = cache / item["path"]
         if sha256(source.read_bytes()).hexdigest() != item["sha256"]:
             raise ValueError(f"unlocked spec file {source}")
         path = tmp / (source.stem + ".json")
-        flags = ["--enable-all"] if tails else []
         subprocess.run(["wast2json", *flags, source, "-o", path], check=True)
         out[source.stem] = json.loads(path.read_text())["commands"]
-    assert len(out) == (3 if tails else 41)
-    if tails:
+    assert len(out) == files
+    if suite == "tail":
         fixture = ROOT / "tests/fixtures/c-api/tail-links.wast"
         path = tmp / "tail-links.json"
         subprocess.run(["wast2json", "--enable-all", fixture, "-o", path], check=True)
@@ -54,7 +62,7 @@ def cases(tmp, cache, tails):
     return out
 
 
-def compile_images(tmp, scripts, path, rust, tails):
+def compile_images(tmp, scripts, path, rust, suite):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
@@ -97,7 +105,7 @@ def compile_images(tmp, scripts, path, rust, tails):
         lib.wtime_engine_delete(engine)
     print(f"{path}: {len(images)-1} modules compiled, {rejected} invalid rejected, "
           f"{text_cases} text cases excluded, blocked {sorted(blocked)}")
-    assert (len(images)-1 + len(blocked), rejected, text_cases) == ((13, 46, 11) if tails else (120, 4, 0))
+    assert (len(images)-1 + len(blocked), rejected, text_cases) == SUITES[suite][3]
     return images, blocked
 
 
@@ -146,6 +154,9 @@ def check(cmd, actual):
         text = cmd["text"]
         if text in ("uninitialized element", "null function reference"):
             text = "indirect call type mismatch"
+        elif text == "expected shared memory":
+            # Store ABI 5 has no distinct private-memory wait trap.
+            text = "unreachable"
         elif text == "undefined element":
             text = "out of bounds table access"
         return actual == "trap " + text
@@ -191,11 +202,23 @@ def check_rollback(tmp, client, library, provider):
     print("Goose Store recovered the last page after a partial allocation failed")
 
 
-def run(tmp, cache, root, library, rust_client, goose_client, tails):
-    scripts = cases(tmp, cache, tails)
+def run(tmp, cache, root, library, rust_client, goose_client, suite):
+    scripts = cases(tmp, cache, suite)
     rust = root / "tools/wtime-c-api/target/debug/libwtime_c_api.so"
     for path in (rust, library):
-        images, blocked = compile_images(tmp, scripts, path, path == rust, tails)
+        images, blocked = compile_images(tmp, scripts, path, path == rust, suite)
+        if suite == "atomic":
+            blobs = {tmp / file: image.read_bytes() for file, image in images.items()}
+            for client in (rust, library):
+                lib = bindings(client)
+                err = c.c_void_p()
+                engine = lib.wtime_engine_new(None, c.byref(err))
+                assert engine, message(lib, err)
+                try:
+                    counts = replay(lib, engine, tmp / "atomic.json", blobs, load=True)
+                    assert counts == Counter(modules=5, passed=274, actions=274), (client, counts)
+                finally:
+                    lib.wtime_engine_delete(engine)
         diagnostics = {}
         for client in (rust_client, goose_client):
             counts = Counter()
@@ -224,21 +247,26 @@ def run(tmp, cache, root, library, rust_client, goose_client, tails):
                         counts[cmd["type"]] += 1
             required = Counter(module=78, assert_unlinkable=22, assert_uninstantiable=20,
                                assert_return=484, action=49, assert_trap=238)
-            if tails:
+            if suite == "tail":
                 required = Counter(module=13, assert_return=110, assert_trap=11)
+            if suite == "atomic":
+                required = Counter(module=5, assert_return=154, action=65, assert_trap=55)
             for name, line in blocked:
                 command = next(c for c in scripts[name] if c["line"] == line)
                 required[command["type"]] -= 1
             if counts != required or failures:
                 raise AssertionError((client.name, counts, failures[:10]))
             host = "Rust" if client == rust_client else "Goose"
-            if tails:
+            if suite == "tail":
                 print(f"{host} Store passed 119 locked tail-call actions including 11 traps, "
                       "plus 2 linked fixture checks")
                 continue
+            if suite == "atomic":
+                print(f"{host} Store passed 274 locked atomic actions including 55 traps")
+                continue
             print(f"{host} Store passed 771 actions, {counts['module']} instantiations, "
                   f"22 link errors and {counts['assert_uninstantiable']} initialization traps")
-        if path == library and not tails:
+        if path == library and suite == "memory":
             check_rollback(tmp, goose_client, library, images["spectest.wasm"])
 
 
@@ -254,8 +282,15 @@ def main():
         tmp = Path(work)
         rust = build_store_client(args.rust_store, tmp, "simd")
         goose = build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot)
-        for tails in (False, True):
-            run(tmp, args.cache, args.rust_store, args.library, rust, goose, tails)
+        builder = build_linux_test(tmp, "store_wait", args.goosew, args.wtime_aot)
+        queue = tmp / "queue.so"
+        subprocess.run([builder, "--allow-files", tmp, "--", queue], check=True)
+        for lib in (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so", args.library):
+            # Bound a native worker loop even if neither worker makes progress.
+            subprocess.run([sys.executable, "-B", ROOT / "scripts/check_store_wait.py", queue,
+                            args.cache, lib], timeout=30, check=True)
+        for suite in SUITES:
+            run(tmp, args.cache, args.rust_store, args.library, rust, goose, suite)
 
 
 if __name__ == "__main__":

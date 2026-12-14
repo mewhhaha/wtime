@@ -63,7 +63,8 @@ fn store_supported(m: const wdec::Module&) -> bool {
         } else if op > 5 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
-            (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) { return false; }
+            (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) &&
+            (op < 0xfe00 || op > 0xfe4e) { return false; }
     }
     return true;
 }
@@ -176,7 +177,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     let stack = x64_new_label(a);
     let alloc_fail = x64_new_label(a);
     let init_done = x64_new_label(a);
-    let traps = X64Traps { x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a) };
+    let traps = X64Traps { x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a) };
     var labels: i64[>..] = [];
     var defs: i64[>..] = [];
     var hosts: i64[>..] = [];
@@ -236,8 +237,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
         x64_bind(a,lbl);
         store_import(a,m,m.subtypes[i],-1,done);
     }
-    let faults: i64[9] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack,alloc_fail];
-    let codes: u32[9] = [1,2,3,4,5,6,7,8,12];
+    let faults: i64[10] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack,alloc_fail,traps.unaligned];
+    let codes: u32[10] = [1,2,3,4,5,6,7,8,12,13];
     for lbl,i in faults {
         x64_bind(a,lbl);
         x64_mov_ri32(a,R11,codes[i]);

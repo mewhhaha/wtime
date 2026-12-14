@@ -106,9 +106,9 @@ def invoke(lib, store, instance, cmd):
         if text != cmd["text"]:
             return f'expected {cmd["text"]!r}, got {text!r}'
     elif trap:
-        # Store ABI 5 uses the same indirect-call trap for a null
-        # table entry and for a signature mismatch.
+        # Store ABI 5 combines some traps and reports private waits as unreachable.
         wanted = {
+            "expected shared memory": "unreachable",
             "uninitialized element": "indirect call type mismatch",
             "undefined element": "out of bounds table access",
         }.get(cmd["text"], cmd["text"])

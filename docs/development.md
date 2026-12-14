@@ -197,22 +197,30 @@ The [Store comparison](../scripts/check_store_original.py) builds two original t
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run
 ```
 
-By default the comparison exits unsuccessfully with the seven failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
+By default the comparison exits unsuccessfully with the five failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
-| `store_suite.rs` | 33/33 | 26/33 | 19 |
+| `store_suite.rs` | 33/33 | 28/33 | 19 |
 
 Both array tests originally failed to compile for Goose. They check every element of i8, i16, i32, i64 and v128 arrays. Construction and fill cover lengths 0 through 35. Copy covers lengths 0 through 65 with overlapping ranges and distinct arrays. The [linked vector fixture](../tests/fixtures/precompiled/gc-vector.wat) also checks alignment, initialization and mutation of vector fields across two modules.
 
 The [validator](../src/validate/validator.goose) records traced reference slots before calls and allocations. The [emitter](../src/aot/store_object.goose) publishes compact V3 stack maps in the Store descriptor. A moving collector can update live locals and suspended operands, including across a change in tail-call argument width. The [nested test](../tests/fixtures/c-api/gc-roots.wat) forces collection with 20,000 allocations in a 64 KiB initial heap. Both compilers return 40,044. The original large-frame test checks 2,300 roots through minor and major collections. The [write barrier](../src/aot/store_gc.goose) marks the card containing an old object’s header on reference writes, including bulk writes. Before this change the generational and snapshot tests read 8,186 and 10,921 where they expected 333 and 9,001. Both now pass.
 
-Five selected cases still fail to compile. They cover a register relocation test using exceptions, custom descriptors, exact types and two atomic wait and notification cases. Shared memory declarations now survive serialization and two non-atomic tests run on the Rust host. The Goose native hosts still reject shared images.
+Three selected cases still fail to compile. They cover a register relocation test using exceptions, custom descriptors and exact types.
 
 Two more cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
+
+### Native atomics on Linux x64
+
+The [Store emitter](../src/aot/store_atomic.goose) supports all 67 atomic instructions. It checks address overflow, alignment and bounds, reloads the shared memory length after growth and uses locked updates for read-modify-write operations. Two original Rust Store tests now pass with Goose images. They cover concurrent guest updates, memory growth, host and guest notification and wait timeouts.
+
+The [native replay](../scripts/check_native_memory.py) uses the multi-memory command below. Both compilers built five modules and rejected 93 invalid binaries from the locked `atomic.wast` script. Both native Stores and both C libraries passed all 274 actions with each compiler’s output. These include 154 checked returns, 65 actions and 55 traps. In two cases the script requires “expected shared memory” and both native implementations report “unreachable” for a wait on private memory. The native comparison checks that ABI mapping. The conformance runner checks the script directly.
+
+The [Linux host](../src/aot/x64_store_wait.goose) shares a FIFO queue across a component’s frames. Notifications select by host address. Each waiter parks on its own futex word and polls for interruption at intervals of up to 10 ms. The [native thread test](../scripts/check_store_wait.py) checks wake counts, address isolation, mixed-width waiters, deadlines and interruption. WABT 1.0.42 cannot parse the `thread` commands in the locked `wait_notify.wast` script. The test extracts its two unchanged worker modules, supplies one shared page through a test ABI 5 loader and checks their three calls on two OS threads. Both compilers’ images passed using the Goose callbacks. This test supplies the worker threads. The WASI command runner and conformance scheduler still use cooperative workers.
 
 ### Native tail calls on Linux x64
 
@@ -796,7 +804,7 @@ At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 7/9, includin
 
 For raw core Wasm, `wtime-run` detects `wasi.thread-spawn` and checks the signature of `wasi_thread_start`. Use `--max-threads N` to change the default limit of 64 live children. Spawns beyond the limit return -1. Imported shared memories and file descriptors are shared across the group. Each child has its own instance, globals, arguments and fuel allowance. A normal return joins outstanding children. An exit or trap ends the group.
 
-The [WASI scheduler](../src/wasi/threads.goose) uses the same [parked stacks](../src/runtime/workers.goose) and atomic wait queues as the conformance scripts. It schedules workers cooperatively in one Store. Blocking host calls can delay all workers. The Store retains completed instances and applies aggregate allocation limits. Wasm start sections run synchronously and cannot spawn workers. Native threads and precompiled shared-memory commands remain open.
+The [WASI scheduler](../src/wasi/threads.goose) uses the same [parked stacks](../src/runtime/workers.goose) and atomic wait queues as the conformance scripts. It schedules workers cooperatively in one Store. Blocking host calls can delay all workers. The Store retains completed instances and applies aggregate allocation limits. Wasm start sections run synchronously and cannot spawn workers. Native WASI worker creation and precompiled commands using `wasi.thread-spawn` remain open.
 
 ```sh
 python3 -B scripts/check_wasi_threads.py --oracle "$RUST_RUN"

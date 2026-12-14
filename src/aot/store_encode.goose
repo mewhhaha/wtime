@@ -172,6 +172,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if mt.shared { plan.threads = true; }
     }
     for ins in m.insns {
+        if (ins.opcode>>8) == 0xfe { plan.threads = true; }
         if ins.opcode == 0xfb1a { plan.gc = true; }
     }
     for g in m.globals {

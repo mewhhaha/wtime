@@ -1,4 +1,6 @@
 // Replay incoming and outgoing components from wasi_http_sockets_async.rs.
+// Check component dependencies first to avoid slow checking in goosew v2026.6-2.
+import component.linker;
 import std;
 import dictionary;
 import wasi.sockets;
@@ -7,7 +9,6 @@ import types.features;
 import decode.module;
 import runtime.store;
 import runtime.exec;
-import component.linker;
 import component.resource;
 import component.canonical;
 import component.instance;

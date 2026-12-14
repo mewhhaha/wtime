@@ -27,7 +27,8 @@ fn watch_native_store(fd: i64, timeout: i64) -> i64 {
 // 0..248 StoreState, 248..344 stack switch, 344..352 failed callback PC,
 // 352..384 StoreMemDesc,
 // 384..392 memory descriptor pointer, 392..396 interrupt word,
-// 400..432 zero memory descriptor for the synthetic host contexts.
+// 400..432 zero memory descriptor for the synthetic host contexts,
+// 432..440 wait queue pointer, 440..464 lock, head and tail.
 let CTX: i64 = 512;
 let MEM_DESC: i64 = 352;
 let STACK_BYTES: i64 = 4194304;
@@ -274,6 +275,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     let ctx = base+(CTX as u64);
     put64(f,288,(base+(size as u64))&0xfffffffffffffff0);
     put64(f,304,ctx);
+    put64(f,432,base+440);
     put64(f,CTX,memory as u64);
     put64(f,CTX+24,base+(MEM_DESC as u64));
     put64(f,CTX+40,base+(floor as u64));
@@ -324,7 +326,9 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
         put64(f,MEM_DESC,memory as u64);
         put64(f,MEM_DESC+8,s.mems[0].byte_len);
         put64(f,MEM_DESC+16,meta.memory_max[0]);
-        if s.mems[0].ty.index_type == wtype::IndexType.I64 { put64(f,MEM_DESC+24,2); }
+        // StoreMemDesc flags are bit 0 for shared and bit 1 for memory64.
+        let mt = s.mems[0].ty;
+        put64(f,MEM_DESC+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
         put64(f,384,base+(MEM_DESC as u64));
     }
     native_type_map(m,meta,meta.canon,f,bounds);
@@ -410,7 +414,7 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
     put64(f,CTX+168,base+(at as u64));
     for mt,i in m.memories {
         let max = meta.memory_max[m.imported_memories+i];
-        if mt.shared || mt.page_size_log2 != 16 || mt.limits.min > (STORE_MIRROR_MAX>>16) || mt.limits.min > max {
+        if mt.page_size_log2 != 16 || mt.limits.min > (STORE_MIRROR_MAX>>16) || mt.limits.min > max {
             return "unsupported native memory layout";
         }
         let addr,err = wrt::mem_alloc(s,mt);
@@ -426,7 +430,7 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         put64(f,desc,memory as u64);
         put64(f,desc+8,size);
         put64(f,desc+16,max);
-        put64(f,desc+24,if mt.index_type == wtype::IndexType.I64 { 2 } else { 0 });
+        put64(f,desc+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
         memories.push(NativeMemory { memory,begin+desc });
         indices.push(addr);
     }
