@@ -16,30 +16,7 @@ struct CollectionStats {
     reclaimed: i64 = 0,
 }
 
-fn gc_ref(r: wtype::RefVal) -> bool {
-    r.kind == wtype::RefKind.Struct || r.kind == wtype::RefKind.Array
-}
-
-fn gc_check(s: const Store&, r: wtype::RefVal) -> wtype::Error {
-    if r.owner != s.store_id { return wtype::err_new(wtype::ErrorKind.Host, "foreign GC reference"); }
-    if !gc_ref(r) || r.idx >= s.gc_objs.len { return wtype::err_new(wtype::ErrorKind.Host, "invalid GC reference"); }
-    let obj = s.gc_objs[r.idx];
-    if obj.continuation || !obj.alive || obj.gen != r.gen || obj.is_array != (r.kind == wtype::RefKind.Array) {
-        return wtype::err_new(wtype::ErrorKind.Host, "stale GC reference");
-    }
-    return wtype::err_ok();
-}
-
-fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
-    if gc_ref(r) { return gc_check(s, r); }
-    if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
-        || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
-        || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
-        || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len || r.gen != s.funcs[r.idx].generation)) {
-        return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
-    }
-    return wtype::err_ok();
-}
+fn gc_payload_bytes(s: const Store&) -> i64 { s.gc_bytes }
 
 fn gc_check_payload(s: const Store&, count: i64, array: bool) -> wtype::Error {
     if array && (count as u64) > s.limits.max_table_elements {
@@ -148,6 +125,15 @@ fn gc_root(s: Store&, r: wtype::RefVal) -> RootToken, wtype::Error {
     return root_value(s, wtype::val_ref(r), true);
 }
 
+fn rooted_value(s: const Store&, token: RootToken) -> wtype::Value, wtype::Error {
+    if token.store == s.store_id {
+        for entry in s.roots {
+            if entry.id == token.id { return entry.value,wtype::err_ok(); }
+        }
+    }
+    return wtype::Value {},wtype::err_new(wtype::ErrorKind.Host,"invalid root");
+}
+
 fn clone_root(s: Store&, token: RootToken) -> RootToken, wtype::Error {
     for i in s.roots.len {
         if token.store == s.store_id && s.roots[i].id == token.id {
@@ -173,10 +159,6 @@ fn release_root(s: Store&, token: RootToken&) -> wtype::Error {
 fn exception_value(s: const Store&, idx: u32) -> wtype::Value {
     wtype::val_ref(wtype::RefVal { kind: wtype::RefKind.Exn, heap: wtype::heap_abstract(wtype::HeapKind.Exn),
         idx: idx, gen: s.exns[idx].gen, owner: s.store_id, .. })
-}
-
-fn exception_valid(s: const Store&, r: wtype::RefVal) -> bool {
-    r.kind == wtype::RefKind.Exn && r.owner == s.store_id && r.idx < s.exns.len && s.exns[r.idx].alive && s.exns[r.idx].gen == r.gen
 }
 
 // Objects retain their slot and generation. Walking allocation order lets
@@ -561,11 +543,6 @@ fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
         }
     }
     return wtype::err_ok();
-}
-
-fn continuation_valid(s: const Store&, r: wtype::RefVal) -> bool {
-    r.kind == wtype::RefKind.Cont && r.owner == s.store_id && r.idx < s.conts.len
-        && s.conts[r.idx].alive && r.gen == s.conts[r.idx].gen
 }
 
 fn traceable(v: wtype::Value) -> bool {

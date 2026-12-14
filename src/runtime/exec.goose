@@ -80,19 +80,10 @@ fn func_inst_matches(eng: const Engine&, fi: FuncInst, mod_id: i64, type_idx: u3
     return matches;
 }
 
-fn ref_matches_heap_runtime(
-    eng: const Engine&,
-    s: const Store&,
-    mod_id: i64,
-    rv: wtype::RefVal,
-    nullable: bool,
-    target: wtype::HeapType,
-) -> bool {
-    if rv.kind == wtype::RefKind.Null {
-        return nullable;
-    }
-    if rv.external { return target.kind == wtype::HeapKind.Extern; }
-    match target.kind {
+fn abstract_ref_matches(rv: wtype::RefVal, target: wtype::HeapKind) -> bool {
+    if rv.kind == wtype::RefKind.Null { return false; }
+    if rv.external { return target == wtype::HeapKind.Extern; }
+    match target {
         Any => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array || rv.kind == wtype::RefKind.Extern,
         Eq => rv.kind == wtype::RefKind.I31 || rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array,
         I31 => rv.kind == wtype::RefKind.I31,
@@ -107,6 +98,24 @@ fn ref_matches_heap_runtime(
         NoExtern => false,
         NoExn => false,
         NoCont => false,
+        Defined => false,
+        ExactDefined => false,
+    }
+}
+
+fn ref_matches_heap_runtime(
+    eng: const Engine&,
+    s: const Store&,
+    mod_id: i64,
+    rv: wtype::RefVal,
+    nullable: bool,
+    target: wtype::HeapType,
+) -> bool {
+    if rv.kind == wtype::RefKind.Null {
+        return nullable;
+    }
+    if rv.external { return target.kind == wtype::HeapKind.Extern; }
+    match target.kind {
         Defined => {
             if rv.kind == wtype::RefKind.Struct || rv.kind == wtype::RefKind.Array {
                 let obj = s.gc_objs[rv.idx];
@@ -139,11 +148,20 @@ fn ref_matches_heap_runtime(
             }
             return false;
         },
+        _ => abstract_ref_matches(rv,target.kind),
     }
 }
 
+fn array_bounds_trap(message: const u8[:] = "out of bounds") -> wtype::Error {
+    var err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,message);
+    err.array_bounds = true;
+    return err;
+}
+
 fn descriptor_matches(s: const Store&, value: wtype::RefVal, descriptor: wtype::RefVal) -> bool {
-    if value.kind != wtype::RefKind.Struct { return false; }
+    if value.kind != wtype::RefKind.Struct || value.external || descriptor.external
+        || gc_check(s,value).kind != wtype::ErrorKind.None
+        || gc_check(s,descriptor).kind != wtype::ErrorKind.None { return false; }
     let obj = s.gc_objs[value.idx];
     return obj.has_desc && obj.desc_ref.idx == descriptor.idx && obj.desc_ref.gen == descriptor.gen;
 }
@@ -1825,7 +1843,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 if sub == 32 || sub == 33 {
                     desc_ref = s.stack[s.stack.len-1].ref_val;
                     if desc_ref.kind == wtype::RefKind.Null {
-                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                     } else { has_desc = true; }
                 }
                 if wtype::err_is_ok(step_err) { step_err = guest_payload(s, sr.len1, false); }
@@ -1849,7 +1867,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 // struct.get / get_s / get_u
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null struct reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     let obj = s.gc_objs[rv.idx];
                     let v = s.gc_vals[obj.fields_start + (ins.b as i64)];
@@ -1868,7 +1886,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let v = s.stack.pop();
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null struct reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     let obj = s.gc_objs[rv.idx];
                     s.gc_vals[obj.fields_start + (ins.b as i64)] = v;
@@ -1903,11 +1921,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let start = wtype::val_as_u32(s.stack.pop()) as i64;
                     let array = s.stack.pop().ref_val;
                     if array.kind == wtype::RefKind.Null {
-                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                     } else {
                         let obj = s.gc_objs[array.idx];
                         if start > obj.fields_len || n > obj.fields_len - start {
-                            step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                            step_err = array_bounds_trap();
                         }
                         dst = start;
                         dest_obj = obj;
@@ -1927,7 +1945,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
                     let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
                     if off > dlen || n * elem_sz > dlen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
                     } else if !wtype::err_is_ok(budget) {
                         step_err = budget;
                     } else {
@@ -1952,7 +1970,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let el = s.elems[eaddr];
                     let elen = if el.dropped { 0 } else { el.len };
                     if off > elen || n > elen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
+                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds table access");
                     } else if !wtype::err_is_ok(budget) {
                         step_err = budget;
                     } else {
@@ -1970,11 +1988,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let idx = wtype::val_as_u32(s.stack.pop()) as i64;
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     let obj = s.gc_objs[rv.idx];
                     if idx >= obj.fields_len {
-                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                        step_err = array_bounds_trap("array out of bounds");
                     } else {
                         let v = array_read(s,obj,idx);
                         let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
@@ -1993,11 +2011,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let idx = wtype::val_as_u32(s.stack.pop()) as i64;
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     let obj = s.gc_objs[rv.idx];
                     if idx >= obj.fields_len {
-                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
+                        step_err = array_bounds_trap("array out of bounds");
                     } else {
                         array_write(s,obj,idx,v);
                     }
@@ -2005,7 +2023,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else if sub == 15 {
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     s.stack.push(wtype::val_u32(s.gc_objs[rv.idx].fields_len as u32));
                 }
@@ -2016,11 +2034,11 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let d = wtype::val_as_u32(s.stack.pop()) as i64;
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     let obj = s.gc_objs[rv.idx];
                     if d > obj.fields_len || n > obj.fields_len - d {
-                        step_err = wtype::err_trap(wtype::TrapCode.Other, "out of bounds array.fill");
+                        step_err = array_bounds_trap();
                     } else {
                         for k in 0..n { array_write(s,obj,d+k,val); }
                     }
@@ -2033,9 +2051,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let dst_off = wtype::val_as_u32(s.stack.pop()) as i64;
                 let dst_ref = s.stack.pop().ref_val;
                 if src_ref.kind == wtype::RefKind.Null || dst_ref.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null array reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else {
                     step_err = gc_copy_fields(s, src_ref, src_off, src_off + n, dst_ref, dst_off, dst_off + n);
+                    if step_err.kind == wtype::ErrorKind.Trap { step_err = array_bounds_trap(); }
                 }
             } else if sub == 20 || sub == 21 {
                 let rv = s.stack.pop().ref_val;
@@ -2044,7 +2063,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else if sub == 22 || sub == 23 {
                 let v = s.stack[s.stack.len - 1];
                 if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, wdec::heap_immediate(ins)) {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "cast failure");
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "reference cast failed");
                 }
             } else if sub == 24 || sub == 25 {
                 let v = s.stack[s.stack.len - 1];
@@ -2081,7 +2100,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let desc = s.stack.pop().ref_val;
                 let v = s.stack[s.stack.len - 1];
                 if desc.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
                 } else if v.ref_val.kind == wtype::RefKind.Null {
                     if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed"); }
                 } else if !descriptor_matches(s, v.ref_val, desc) {

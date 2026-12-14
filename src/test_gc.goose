@@ -212,7 +212,11 @@ fn exceptions(eng: const wrt::Engine&) {
         let v = wtype::val_ref(object(s, [wtype::val_i32(0)]));
         let ex, new_err = wrt::store_create_exception(eng, s, tag, [v]);
         require(wtype::err_is_ok(new_err), "allocate exception");
-        if i > 0 { require(ex.idx == previous.idx && ex.gen != previous.gen, "exception slot reuse"); }
+        if i > 0 {
+            require(ex.idx == previous.idx && ex.gen != previous.gen, "exception slot reuse");
+            let _,expired = wrt::store_exception_tag(s,previous);
+            require(expired.kind == wtype::ErrorKind.Host, "exception generation after reuse");
+        }
         var values: wtype::Value[>..] = [];
         let read = wrt::store_exception_payload(s, ex, values);
         require(wtype::err_is_ok(read) && values.len == 1 && values[0] == v, "exception payload");
@@ -384,10 +388,83 @@ fn parked(eng: const wrt::Engine&) {
     collect(s, 0, 1);
 }
 
+// P079 compares the logical x64 field charge and number of arena slots.
+// The growable Goose buffers do not expose the allocator's capacity.
+fn snapshot(s: const wrt::Store&, label: const u8[:]) {
+    let count = s.gc_order.len;
+    let fields = s.gc_vals.len * wrt::GC_FIELD;
+    let payload = wrt::gc_payload_bytes(s);
+    require(payload == count*wrt::GC_HEADER + fields, "payload follows live fields");
+    require(count+s.gc_free.len == s.gc_objs.len, "bounded metadata");
+    print(label," ",count," ",payload," ",fields," ",s.gc_objs.len);
+}
+
+fn reuse(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    s.limits.max_store_objects = 1024;
+    var fields: wtype::Value[>..] = [];
+    fields.resize(16,wtype::val_i32(7));
+    var roots: wrt::RootToken[>..] = [];
+    snapshot(s,"gc_large_small before");
+    for pass in 2 {
+        let n: i64 = if pass == 0 { 1024 } else { 4 };
+        if pass == 1 { fields.resize(1,wtype::Value {}); }
+        for j in n {
+            let r,e = wrt::gc_alloc_array(s,0,0,fields);
+            require(wtype::err_is_ok(e),"allocate array");
+            roots.push(root(s,r));
+        }
+        let bytes = s.gc_bytes;
+        collect(s,n,0);
+        require(bytes == s.gc_bytes && s.gc_objs.len == 1024, "retain charge and reuse slots");
+        if pass == 0 { snapshot(s,"gc_large_small large"); }
+        else { snapshot(s,"gc_large_small small"); }
+        while roots.len > 0 {
+            var token = roots.pop();
+            release(s,token);
+        }
+        collect(s,0,n);
+        if pass == 0 { snapshot(s,"gc_large_small cleared"); }
+        else { snapshot(s,"gc_large_small final"); }
+    }
+}
+
+fn failed_allocation(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    var fields: wtype::Value[>..] = [];
+    fields.resize(4,wtype::val_i32(7));
+    s.limits.max_store_objects = 1;
+    let r,e = wrt::gc_alloc_array(s,0,0,fields);
+    require(wtype::err_is_ok(e),"initial four fields");
+    snapshot(s,"gc_failure before");
+    let bytes = s.gc_bytes;
+    for pass in 2 {
+        if pass == 1 {
+            s.limits.max_store_objects = 1024;
+            s.limits.max_gc_bytes = bytes;
+            fields.resize(512,wtype::val_i32(7));
+        }
+        let _,fail = wrt::gc_alloc_array(s,0,0,fields);
+        require(fail.kind == wtype::ErrorKind.ResourceLimit && s.gc_bytes == bytes
+            && s.gc_order.len == 1 && s.gc_objs.len == 1 && s.gc_free.len == 0
+            && s.gc_vals.len == 4, "failure preserves arena");
+        for v in s.gc_vals { require(v == wtype::val_i32(7),"failure preserves fields"); }
+    }
+    var token = root(s,r);
+    collect(s,1,0);
+    release(s,token);
+    collect(s,0,1);
+    snapshot(s,"gc_failure final");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    reuse(eng);
+    failed_allocation(eng);
     cycles(eng);
     descriptors(eng);
     budgets(eng);

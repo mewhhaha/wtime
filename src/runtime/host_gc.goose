@@ -285,12 +285,9 @@ fn with_i16_slice<Read>(eng: const Engine&, s: const Store&, token: RootToken) -
 // The raw Goose representation is a Store-qualified slot and generation.
 // An unrooted copy is only usable until its object is collected.
 fn root_ref(s: const Store&, token: RootToken) -> wtype::RefVal, wtype::Error {
-    if token.store == s.store_id {
-        for entry in s.roots {
-            if entry.id == token.id && entry.value.kind == wtype::ValKind.Ref {
-                return entry.value.ref_val,validate_reference(s,entry.value.ref_val);
-            }
-        }
+    let v,e = rooted_value(s,token);
+    if wtype::err_is_ok(e) && v.kind == wtype::ValKind.Ref {
+        return v.ref_val,validate_reference(s,v.ref_val);
     }
     return wtype::RefVal {},wtype::err_new(wtype::ErrorKind.Host,"foreign or expired reference root");
 }

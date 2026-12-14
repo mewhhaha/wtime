@@ -644,6 +644,23 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     """)
     rejected = run([conf, "run", str(negative)], expect=1)
     assert "total: passed=0 failed=7 unsupported=1 setup=1" in rejected.stdout, rejected.stdout
+    # Array destinations and data sources can produce the same public
+    # error. Only assertions naming the failing operand should pass.
+    bounds = tmp / "array_bounds.wast"
+    bounds.write_text("""(module
+      (type $a (array (mut i8)))
+      (data $d "x")
+      (func (export "init") (param i32 i32)
+        (array.init_data $a $d (array.new_default $a (i32.const 1))
+          (local.get 0) (local.get 1) (i32.const 1))))
+    (assert_trap (invoke "init" (i32.const 1) (i32.const 0)) "out of bounds array access")
+    (assert_trap (invoke "init" (i32.const 0) (i32.const 1)) "out of bounds memory access")
+    """)
+    result = run([conf, "run", str(bounds)])
+    assert "total: passed=2 failed=0 unsupported=0 setup=1" in result.stdout, result.stdout
+    bounds.write_text(bounds.read_text().replace("(local.get 0) (local.get 1)", "(local.get 1) (local.get 0)"))
+    result = run([conf, "run", str(bounds)], expect=1)
+    assert "total: passed=0 failed=2 unsupported=0 setup=1" in result.stdout, result.stdout
     print(f"  [PASS] wtime-conformance ({r.stdout.strip().splitlines()[-1]})")
 
 

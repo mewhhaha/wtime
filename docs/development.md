@@ -214,6 +214,16 @@ Four more tests from Rust's `performance/p020.rs` check observable instruction b
 
 The same command runs Rust's five default `performance/p023.rs` tests. Goose checks six branch table indices, three typed select conditions, all six fuel budgets from zero through five, a cross-call catch, and suspension followed by collection and resumption. The default Rust configuration omits the optional dispatch counter assertion.
 
+### Reference reflection and collection
+
+Import `runtime.host` to call `wrt::reference_matches(store,value,heap)`. It returns a boolean and an error. Scalars and nulls return false for abstract types. Defined and exact defined types require a module context and return a Host error. Both this query and `wrt::extern_identity` check the Store and generation before inspecting the value. The latter returns the original identity even after `any.convert_extern`. Read a registered value with `wrt::rooted_value(store,token)` and the current guest heap charge with `wrt::gc_payload_bytes(store)`.
+
+Build the reference encoder with `cargo build --locked -p wtime-conformance` in the Rust checkout. On Linux x64, run `python3 -B scripts/check_gc.py /path/to/rust-checkout`. The [adapter](../scripts/check_gc.py) runs 22 original Rust controls and the following checks.
+
+- The [reflection harness](../src/test_gc_reflection.goose) and a Rust client run the same [module](../tests/fixtures/runtime/gc-reflection.wat). They compare 32 identity queries and 512 type queries in the original Store, a different Store and after collection. Eleven foreign or stale values previously returned an empty identity. All now return the same error as Rust.
+- The same clients check signed packed reads, overlapping copies, both i31 views and descriptor identity. All 15 trap codes and messages match, including 13 cases that previously differed. The WAST runner separately distinguishes an invalid array destination from an invalid data source. Swapping the two operands must fail both assertions.
+- The [collection harness](../src/test_gc.goose) and [host checks](../src/test_hosts.goose) cover cycles, exception payloads, stale handles, root registrations, reentry and null families. Seven p079 snapshots compare live counts, payload charges, logical field bytes and slot counts. The charge drops from 606,208 bytes for 1,024 arrays to zero, then rises to 448 bytes for four small arrays reusing those slots. Host allocator capacity, Rust destructor behavior and root registry capacity remain separate.
+
 ### Core linking and call frames
 
 Import [`runtime.linker`](../src/runtime/linker.goose) to keep import definitions separate from a Store's script bindings. Initialize a `wrt::Linker {}` with `linker_init(links,eng)`. Register a `FuncHandle` or `HostHandle` with `linker_define(links,group,name,item)`. The linker owns its names. Repeating a definition returns a Link error and preserves the original item. Importing `runtime.typed` adds a `register_typed_host_func<P,R>(links,eng,store,group,name)` overload. It rejects a duplicate before allocating the host function.
@@ -285,7 +295,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 53 distinct library tests alongside Goose checks. These are counts of Rust controls. Some check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 71 distinct library tests alongside Goose checks. Four of the 22 GC controls also run in the core calls group. The table counts those four only once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -296,8 +306,9 @@ The following comparisons select 53 distinct library tests alongside Goose check
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
 | [Shared workers](#cross-store-memory-and-embedding-interactions) | 11 |
+| [Reference reflection and collection](#reference-reflection-and-collection) | 18 |
 
-The remaining 177 names include 89 in `execution`, 17 in `continuation`, 15 in `gc` and `gc_exec`, eight in `canonical` and 48 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 159 names include 89 in `execution`, 17 in `continuation`, eight in `canonical` and 45 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

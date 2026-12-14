@@ -7,6 +7,19 @@ import runtime.store;
 import runtime.exec;
 import runtime.gc;
 
+// Defined types require a module context. Always check ownership first,
+// even when a value cannot match the requested abstract heap type.
+fn reference_matches(s: const Store&, v: wtype::Value, heap: wtype::HeapType) -> bool, wtype::Error {
+    if v.kind == wtype::ValKind.Ref {
+        let valid = validate_reference(s,v.ref_val);
+        if !wtype::err_is_ok(valid) { return false,valid; }
+    }
+    if heap.kind == wtype::HeapKind.Defined || heap.kind == wtype::HeapKind.ExactDefined {
+        return false,wtype::err_new(wtype::ErrorKind.Host,"defined reflection requires a module type context");
+    }
+    return v.kind == wtype::ValKind.Ref && abstract_ref_matches(v.ref_val,heap.kind),wtype::err_ok();
+}
+
 // Host-created resources have no module type context. Guest definitions
 // instead use the validated module types and initializers during linking.
 fn store_create_memory(s: Store&, ty: wtype::MemoryType) -> HostHandle, wtype::Error {

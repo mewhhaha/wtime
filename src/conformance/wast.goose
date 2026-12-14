@@ -207,7 +207,7 @@ fn trap_category(msg: const u8[:]) -> const u8[:] {
     if find(msg, "indirect call type") >= 0 || find(msg, "call_ref type") >= 0 || msg == "indirect call" { return "indirect"; }
     if find(msg, "uninitialized") >= 0 || find(msg, "null indirect") >= 0 { return "uninitialized"; }
     if find(msg, "undefined element") >= 0 || msg == "undefined" || find(msg, "table out of bounds") >= 0 || find(msg, "out of bounds table") >= 0 { return "table"; }
-    if find(msg, "out of bounds array") >= 0 { return "array"; }
+    if find(msg, "out of bounds array") >= 0 || msg == "array out of bounds" { return "array"; }
     if find(msg, "out of bounds") >= 0 || find(msg, "address overflow") >= 0 { return "memory"; }
     if find(msg, "null") >= 0 { return "null"; }
     if find(msg, "cast") >= 0 { return "cast"; }
@@ -215,7 +215,9 @@ fn trap_category(msg: const u8[:]) -> const u8[:] {
 }
 
 fn trap_matches(err: const wtype::Error&, message: const u8[:]) -> bool {
-    err.kind == wtype::ErrorKind.Trap && trap_category(err.msg) == trap_category(message)
+    if err.kind != wtype::ErrorKind.Trap { return false; }
+    let category = if err.array_bounds { "array" } else { trap_category(err.msg) };
+    return category == trap_category(message);
 }
 
 fn run_wast_invoke(

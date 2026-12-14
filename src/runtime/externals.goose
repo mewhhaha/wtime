@@ -5,14 +5,11 @@ import types.types;
 import types.error;
 import runtime.store;
 
-fn external_valid(s: const Store&, r: wtype::RefVal) -> bool {
-    r.kind == wtype::RefKind.Extern && r.owner == s.store_id && r.idx < s.externs.len
-        && s.externs[r.idx].alive && r.gen == s.externs[r.idx].generation
-}
-
 fn extern_identity(s: const Store&, v: wtype::Value) -> u32, bool, wtype::Error {
-    if v.kind != wtype::ValKind.Ref || v.ref_val.kind != wtype::RefKind.Extern { return 0, false, wtype::err_ok(); }
-    if !external_valid(s, v.ref_val) { return 0, false, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle"); }
+    if v.kind != wtype::ValKind.Ref { return 0, false, wtype::err_ok(); }
+    let valid = validate_reference(s,v.ref_val);
+    if !wtype::err_is_ok(valid) { return 0, false, valid; }
+    if v.ref_val.kind != wtype::RefKind.Extern { return 0, false, wtype::err_ok(); }
     return s.externs[v.ref_val.idx].identity, true, wtype::err_ok();
 }
 

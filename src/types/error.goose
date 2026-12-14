@@ -51,6 +51,9 @@ struct Error {
     kind: ErrorKind = ErrorKind.None,
     trap_code: TrapCode = TrapCode.None,
     has_offset: bool = false,
+    // The public code and message for a bulk array range failure are
+    // identical to linear memory. Keep the distinction for WAST assertions.
+    array_bounds: bool = false,
     offset: i64 = 0,
     msg: u8[..256] = "",
     context: ErrorContext = ErrorContext.None,

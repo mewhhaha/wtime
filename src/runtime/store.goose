@@ -588,6 +588,47 @@ fn handle_valid(s: const Store&, h: HostHandle, kind: wtype::ExternalKind, len: 
     h.kind == kind && h.addr < len && external_valid(s,h)
 }
 
+// Both host reflection and the collector check references before
+// accessing arena slots, including values converted to externref.
+fn external_valid(s: const Store&, r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Extern && r.owner == s.store_id && r.idx < s.externs.len
+        && s.externs[r.idx].alive && r.gen == s.externs[r.idx].generation
+}
+
+fn gc_ref(r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Struct || r.kind == wtype::RefKind.Array
+}
+
+fn gc_check(s: const Store&, r: wtype::RefVal) -> wtype::Error {
+    if r.owner != s.store_id { return wtype::err_new(wtype::ErrorKind.Host, "foreign GC reference"); }
+    if !gc_ref(r) || r.idx >= s.gc_objs.len { return wtype::err_new(wtype::ErrorKind.Host, "invalid GC reference"); }
+    let obj = s.gc_objs[r.idx];
+    if obj.continuation || !obj.alive || obj.gen != r.gen || obj.is_array != (r.kind == wtype::RefKind.Array) {
+        return wtype::err_new(wtype::ErrorKind.Host, "stale GC reference");
+    }
+    return wtype::err_ok();
+}
+
+fn exception_valid(s: const Store&, r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Exn && r.owner == s.store_id && r.idx < s.exns.len && s.exns[r.idx].alive && s.exns[r.idx].gen == r.gen
+}
+
+fn continuation_valid(s: const Store&, r: wtype::RefVal) -> bool {
+    r.kind == wtype::RefKind.Cont && r.owner == s.store_id && r.idx < s.conts.len
+        && s.conts[r.idx].alive && r.gen == s.conts[r.idx].gen
+}
+
+fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
+    if gc_ref(r) { return gc_check(s, r); }
+    if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
+        || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
+        || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
+        || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len || r.gen != s.funcs[r.idx].generation)) {
+        return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+    }
+    return wtype::err_ok();
+}
+
 enum OutcomeKind {
     Returned,
     Exception,
