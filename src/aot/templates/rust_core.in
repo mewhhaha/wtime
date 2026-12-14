@@ -1,0 +1,66 @@
+// Generated Wasm code and its calling convention use only safe Rust.
+#![forbid(unsafe_code)]
+pub type V = u128;
+pub type R<T> = Result<T, u8>;
+pub type Func = fn(&mut dyn Guest, &mut [V]) -> R<()>;
+
+pub trait Guest {
+    fn room(&self, bytes: usize) -> bool;
+    fn import(&mut self, index: usize, args: &mut [V]) -> R<()>;
+    fn global(&self, index: usize) -> V;
+    fn set_global(&mut self, index: usize, value: V);
+    fn size(&self, index: usize) -> u64;
+    fn grow(&mut self, pages: u64) -> u64;
+    fn load(&self, index: usize, pos: u64, size: usize) -> R<V>;
+    fn store(&mut self, index: usize, pos: u64, size: usize, value: V) -> R<()>;
+    fn copy(&mut self, d: usize, s: usize, to: u64, from: u64, n: u64) -> R<()>;
+    fn fill(&mut self, d: usize, to: u64, byte: u8, n: u64) -> R<()>;
+    fn data(&mut self, segment: usize, to: u64, from: u64, n: u64) -> R<()>;
+    fn drop_data(&mut self, segment: usize);
+    fn table_get(&self, table: usize, index: u64) -> R<u64>;
+    fn table_set(&mut self, table: usize, index: u64, value: u64) -> R<()>;
+    fn table_size(&self, table: usize) -> u64;
+}
+
+pub fn slots<T: Default + Clone>(n: usize) -> R<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(n).map_err(|_| 12u8)?;
+    buffer.resize(n, T::default());
+    Ok(buffer)
+}
+
+pub fn extend_lanes(value: V, width: usize, signed: bool) -> V {
+    let input = value.to_le_bytes();
+    let mut bytes = [0; 16];
+    for i in (0..8).step_by(width) {
+        bytes[2 * i..2 * i + width].copy_from_slice(&input[i..i + width]);
+        if signed && input[i + width - 1] & 128 != 0 {
+            bytes[2 * i + width..2 * i + 2 * width].fill(255);
+        }
+    }
+    V::from_le_bytes(bytes)
+}
+
+pub fn splat(value: V, width: usize) -> V {
+    let mut bytes = [0; 16];
+    for lane in bytes.chunks_exact_mut(width) {
+        lane.copy_from_slice(&value.to_le_bytes()[..width]);
+    }
+    V::from_le_bytes(bytes)
+}
+
+pub fn bitmask(value: V) -> V {
+    value
+        .to_le_bytes()
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (i, x)| bits | (((x >> 7) as V) << i))
+}
+
+pub fn checked_range(start: u64, n: u64, len: u64) -> R<usize> {
+    if start > len || n > len - start {
+        Err(2)
+    } else {
+        Ok(start as usize)
+    }
+}

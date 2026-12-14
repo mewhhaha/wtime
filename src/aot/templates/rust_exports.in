@@ -1,0 +1,344 @@
+// The C caller owns each output slot and may omit it with a null pointer.
+// Handles are serialized by the caller except during synchronous workers.
+fn put<T>(p: *mut T, x: T) {
+    if !p.is_null() {
+        unsafe {
+            p.write(x);
+        }
+    }
+}
+fn status(trap: *mut u8, code: u8) -> i32 {
+    put(trap, code);
+    if code == 19 { 2 } else { 1 }
+}
+fn active<'a>(ac: *const Active) -> Option<&'a Handle> {
+    let a = unsafe { ac.as_ref() }?;
+    let h = unsafe { a.handle.as_ref() }?;
+    (h.busy() && a.memory as usize == h.allocation.addr).then_some(h)
+}
+fn idle<'a>(ptr: *const Handle) -> Option<&'a Handle> {
+    unsafe { ptr.as_ref() }.filter(|h| !h.busy())
+}
+fn matches(name: &[u8], p: *const u8, n: usize) -> bool {
+    name.len() == n
+        && (n == 0 || (!p.is_null() && name == unsafe { std::slice::from_raw_parts(p, n) }))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn wtime_aot_abi_version() -> u32 {
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_trap_message(code: u8, p: *mut *const u8, n: *mut usize) -> i32 {
+    let Some(s) = MESSAGES.get(code.wrapping_sub(1) as usize) else {
+        return 1;
+    };
+    put(p, s.as_ptr());
+    put(n, s.len());
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn wtime_aot_import_count() -> u32 {
+    IMPORTS.len() as u32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_import_name(
+    i: u32,
+    m: *mut *const u8,
+    ml: *mut usize,
+    p: *mut *const u8,
+    n: *mut usize,
+) -> i32 {
+    let Some(d) = IMPORTS.get(i as usize) else {
+        return 1;
+    };
+    put(m, d.module.as_ptr());
+    put(ml, d.module.len());
+    put(p, d.field.as_ptr());
+    put(n, d.field.len());
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_new(
+    user: *mut c_void,
+    cb: Option<Host>,
+    limit: u64,
+    trap: *mut u8,
+) -> *mut Handle {
+    match instantiate(user, cb, limit) {
+        Ok(h) => Box::into_raw(h),
+        Err(code) => {
+            put(trap, code);
+            ptr::null_mut()
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_drop(h: *mut Handle) {
+    if idle(h).is_some() {
+        unsafe {
+            drop(Box::from_raw(h));
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_call_export(
+    h: *const Handle,
+    p: *const u8,
+    n: usize,
+    arg: u64,
+    out: *mut u64,
+    trap: *mut u8,
+) -> i32 {
+    let Some(h) = (unsafe { h.as_ref() }) else {
+        return 3;
+    };
+    if h.busy() {
+        return status(trap, 19);
+    }
+    let Some(e) = EXPORTS.iter().find(|e| matches(e.name, p, n)) else {
+        return 3;
+    };
+    let mut args = [if e.narrow { arg as u32 as V } else { arg as V }];
+    match invoke(h, e.run, &mut args) {
+        Ok(()) => {
+            put(out, if e.result { args[0] as u64 } else { 0 });
+            0
+        }
+        Err(code) => status(trap, code),
+    }
+}
+fn fixed(h: Option<&Handle>, f: Option<Func>, arg: u32, out: *mut u32, trap: *mut u8) -> i32 {
+    let Some(f) = f else {
+        return 3;
+    };
+    let Some(h) = h else {
+        return status(trap, 19);
+    };
+    let mut a = [arg as V];
+    match invoke(h, f, &mut a) {
+        Ok(()) => {
+            put(out, a[0] as u32);
+            0
+        }
+        Err(code) => status(trap, code),
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_call_allocate(
+    h: *const Handle,
+    arg: u32,
+    out: *mut u32,
+    trap: *mut u8,
+) -> i32 {
+    fixed(idle(h), ALLOCATE, arg, out, trap)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_call_reset(
+    h: *const Handle,
+    arg: u32,
+    out: *mut u32,
+    trap: *mut u8,
+) -> i32 {
+    fixed(idle(h), RESET, arg, out, trap)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_call_finish_invocation(
+    h: *const Handle,
+    out: *mut u32,
+    trap: *mut u8,
+) -> i32 {
+    fixed(idle(h), FINISH, 0, out, trap)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_active_allocate(
+    ac: *const Active,
+    arg: u32,
+    out: *mut u32,
+    trap: *mut u8,
+) -> i32 {
+    fixed(active(ac), ALLOCATE, arg, out, trap)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_active_reset(
+    ac: *const Active,
+    arg: u32,
+    out: *mut u32,
+    trap: *mut u8,
+) -> i32 {
+    fixed(active(ac), RESET, arg, out, trap)
+}
+fn memory(h: Option<&Handle>, p: *mut *mut u8, n: *mut usize) {
+    let view = h.map(|h| h.state().views[0]).unwrap_or_default();
+    put(p, view.addr as *mut u8);
+    put(n, view.len);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_mem_data(h: *const Handle, p: *mut *mut u8, n: *mut usize) {
+    memory(idle(h), p, n)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_active_mem_data(
+    ac: *const Active,
+    p: *mut *mut u8,
+    n: *mut usize,
+) {
+    memory(active(ac), p, n)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_mem_grow(h: *const Handle, delta: u64) -> i64 {
+    idle(h).map_or(-1, |h| h.state().grow(delta) as i64)
+}
+fn get(h: Option<&Handle>, p: *const u8, n: usize, val: *mut u64, kind: *mut u8) -> i32 {
+    let Some(h) = h else {
+        return 1;
+    };
+    let Some(g) = GLOBALS.iter().find(|g| matches(g.name, p, n)) else {
+        return 1;
+    };
+    put(val, h.state().globals[g.index] as u64);
+    put(kind, g.kind);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_get_global(
+    h: *const Handle,
+    p: *const u8,
+    n: usize,
+    val: *mut u64,
+    kind: *mut u8,
+) -> i32 {
+    get(idle(h), p, n, val, kind)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_active_get_global(
+    ac: *const Active,
+    p: *const u8,
+    n: usize,
+    val: *mut u64,
+    kind: *mut u8,
+) -> i32 {
+    get(active(ac), p, n, val, kind)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_set_global(
+    h: *const Handle,
+    p: *const u8,
+    n: usize,
+    val: u64,
+) -> i32 {
+    let Some(h) = idle(h) else {
+        return 1;
+    };
+    let Some(g) = GLOBALS.iter().find(|g| g.writable && matches(g.name, p, n)) else {
+        return 1;
+    };
+    h.state().globals[g.index] = if g.kind == 0 || g.kind == 2 {
+        val as u32 as V
+    } else {
+        val as V
+    };
+    0
+}
+fn bind(h: *const Handle, index: u32, p: *const u8, n: usize, role: u8, bound: bool) -> i32 {
+    let Some(h) = idle(h) else {
+        return 1;
+    };
+    let i = index as usize;
+    if ROLES.get(i) != Some(&role) || n as u64 > LIMITS[i] || (p.is_null() && n > 0) {
+        return 1;
+    }
+    let addr = p as usize;
+    let Some(end) = addr.checked_add(n) else {
+        return 1;
+    };
+    let mut st = h.state();
+    if n != 0 {
+        for (j, m) in st.views.iter().enumerate() {
+            if i == j || (role == 1 && ROLES[j] == 1) {
+                continue;
+            }
+            let size = if j == 0 {
+                h.allocation.layout.size()
+            } else {
+                m.len
+            };
+            if size > 0 && m.addr < end && addr < m.addr + size {
+                return 1;
+            }
+        }
+    }
+    st.views[i] = View {
+        addr,
+        len: n,
+        bound,
+    };
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_bind_ro_memory(
+    h: *const Handle,
+    i: u32,
+    p: *const u8,
+    n: usize,
+) -> i32 {
+    bind(h, i, p, n, 1, true)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_bind_rw_memory(
+    h: *const Handle,
+    i: u32,
+    p: *mut u8,
+    n: usize,
+) -> i32 {
+    bind(h, i, p, n, 2, true)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_unbind_ro_memory(h: *const Handle, i: u32) -> i32 {
+    bind(h, i, ptr::null(), 0, 1, false)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_unbind_rw_memory(h: *const Handle, i: u32) -> i32 {
+    bind(h, i, ptr::null(), 0, 2, false)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wtime_aot_call_pure_worker(
+    ac: *const Active,
+    i: u32,
+    args: *const u64,
+    out: *mut u64,
+    trap: *mut u8,
+) -> i32 {
+    let Some(parent) = active(ac) else {
+        return status(trap, 19);
+    };
+    if args.is_null() || parent.state().writable() {
+        return status(trap, 19);
+    }
+    let Some(slot) = WORKERS.get(i as usize) else {
+        return status(trap, 3);
+    };
+    let Some((run, narrow)) = *slot else {
+        return status(trap, 4);
+    };
+    let mut st = parent.state().clone();
+    st.depth = 0;
+    st.max = (st.views[0].len >> 16) as u64;
+    let h = Handle {
+        inner: Mutex::new(st),
+        allocation: parent.allocation.clone(),
+        user: 0,
+        callback: None,
+    };
+    let mut a = [0; 4];
+    for (j, v) in a.iter_mut().enumerate() {
+        let x = unsafe { args.add(j).read() };
+        *v = if narrow { x as u32 as V } else { x as V };
+    }
+    match invoke(&h, run, &mut a) {
+        Ok(()) => {
+            put(out, a[0] as u64);
+            0
+        }
+        Err(code) => status(trap, code),
+    }
+}

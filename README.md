@@ -4,7 +4,7 @@
 
 **Conformance is in progress.** The Goose implementation does not yet match the Rust v0.15.0 release. The [locked corpus comparison](docs/development.md#locked-conformance-suites) measures the remaining gaps. Historical release evidence in `docs/verification` describes Rust.
 
-Zero Rust toolchain required · Zero external C/LLVM runtime dependencies · Direct `goosew` -> Wasm64 -> `wtime-aot` native ELF64 bootstrap
+No Rust toolchain required to build wtime · Zero external C/LLVM runtime dependencies · Direct `goosew` -> Wasm64 -> `wtime-aot` native ELF64 bootstrap
 
 ---
 
@@ -51,6 +51,8 @@ python3 -B scripts/build.py --goosew /path/to/goosew --wtime-aot /path/to/prev-w
 # Run the full end-to-end verification suite
 python3 -B scripts/test.py
 ```
+
+The full test suite compiles generated C and [Rust guest projects](docs/development.md#rust-source-backend-on-linux). Install a C compiler and Rust 1.99.0 with Cargo for these tests.
 
 `scripts/build.py` automatically discovers `goosew` (`$GOOSEW`, `PATH`, `~/.local/bin/goosew`) and the previous `wtime-aot` (`$WTIME_AOT_BIN`, `PATH`, `~/.local/lib/goose-to-wasm/wtime-aot`, `~/.local/bin/wtime-aot`).
 

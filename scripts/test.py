@@ -908,9 +908,32 @@ int main(void) {
     for library in (generated, cached_c):
         run(["cc", "-std=c99", str(fixtures / "library.c"), str(library), "-o", str(linked)])
         run([str(linked)])
-    rs_out = tmp / "add_aot.rs"
+    rs_out = tmp / "Rust project"
     run([aot, str(add_wasm), "--backend", "rust", "-o", str(rs_out)])
-    assert "#![forbid(unsafe_code)]" in rs_out.read_text(encoding="utf-8")
+    for source in ("src/main.rs", "core/src/lib.rs", "p0/src/lib.rs"):
+        assert "#![forbid(unsafe_code)]" in (rs_out / source).read_text(encoding="utf-8")
+    run(["cargo", "build", "--quiet", "--offline", "--target-dir", str(rs_out / "target"),
+         "--manifest-path", str(rs_out / "Cargo.toml")])
+    missing = run([str(rs_out / "target/debug/aot-add-so")], expect=1)
+    assert missing.stderr == "module does not export _start\n", missing
+    flags = ["--backend", "rust", "--cache", str(tmp / "Rust cache")]
+    build_rs = [aot, "build", str(module), *flags, "--cdylib"]
+    cached_rs = Path(run(build_rs).stdout.strip())
+    assert cached_rs.name == "library.so"
+    assert cached_rs == Path(run(build_rs).stdout.strip())
+    run(["cc", "-std=c99", str(fixtures / "library.c"), str(cached_rs), "-o", str(linked)])
+    run([str(linked)])
+
+    program = [aot, "build", str(scalar), *flags]
+    cached_program = Path(run(program).stdout.strip())
+    assert cached_program.name == "program"
+    from check_c_backend import artifact
+    artifact(cached_program)
+    cached_program.unlink()
+    cached_program.write_bytes(b"corrupt")
+    assert cached_program == Path(run(program).stdout.strip())
+    artifact(cached_program)
+    assert run([str(cached_program)], expect=1).stderr == "Trap: integer overflow\n"
 
     print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")
 

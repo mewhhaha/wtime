@@ -61,6 +61,9 @@ fn main() {
     var guards = false;
     var spectre = false;
     var flat = false;
+    var rust_name: u8[>..]=[];
+    var rt: u8[>..]=[];
+    var module_path: u8[>..]=[];
     var c_opt: u8='a';
     var input_path: u8[>..] = [];
     var out_path: u8[>..] = [];
@@ -114,8 +117,16 @@ fn main() {
             if a == "--spectre-mitigations" { spectre = true; }
             if a == "--flat-memory64" { flat = true; }
             idx += 1;
-        } else if a == "--jobs" || a == "--time-limit" || a == "--target-cpu" || a == "--c-opt" || a == "--name" || a == "--rt" {
+        } else if a == "--jobs" || a == "--time-limit" || a == "--target-cpu" || a == "--c-opt" || a == "--name" || a == "--rt" || a=="--module-path" || a=="--toolchain" {
             if idx + 1 >= argv.len { fail_aot(1, "missing option value"); }
+            if a=="--module-path" { module_path.clear(); module_path.append(argv[idx+1]); }
+            if a=="--rt" {
+                rt.clear();
+                let path=argv[idx+1];
+                if path.len>0 && path[0]!='/' && env("PWD",rt) && rt.len>0 { rt.push('/'); }
+                rt.append(path);
+            }
+            if a=="--name" { rust_name.clear(); rust_name.append(argv[idx+1]); }
             if a == "--c-opt" {
                 let v=argv[idx+1];
                 if v=="auto" { c_opt='a'; }
@@ -151,6 +162,16 @@ fn main() {
         fail_aot(1, "backend must be x64, aarch64, c, or rust");
     }
     if backend=="c" && !cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
+    if module_path.len==0 {
+        var base: i64=0;
+        if is_build {
+            for b,i in input_path { if b=='/' { base=i+1; } }
+        }
+        module_path.append(input_path[base..]);
+    }
+    if backend=="rust" && spectre {
+        fail_aot(2,"--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c");
+    }
     if guards && (!native || spectre) {
         fail_aot(2, "--guard-pages requires x64 or aarch64 without --spectre-mitigations");
     }
@@ -185,7 +206,7 @@ fn main() {
         var tag: u8[>..] = [];
         // Native revisions include host view support and the ActiveCall layout.
         let revision = if backend == "x64" { "/14/" }
-            else if backend == "aarch64" { "/16/" } else if backend=="c" { "/7/" } else { "/6/" };
+            else if backend == "aarch64" { "/16/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -197,16 +218,23 @@ fn main() {
             tag.push(c_opt);
             format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
         }
+        if backend=="rust" {
+            var toolchain: u8[>..]=[];
+            if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
+                fail_aot(1,"Rust builds require the wtime-aot launcher and a Rust compiler");
+            }
+            format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
+            if !cdylib { format(tag,module_path.len,"/",module_path,"/",rt.len,"/",rt,"/"); }
+        }
         tag.append(profile_data);
         tag.append(raw);
         wrt::sha256_hex(tag, key);
         out_path.clear();
         format(out_path, cache_dir, "/", key);
-        if backend=="c" {
-            if !make_dir(out_path) { fail_aot(1,"failed to create C cache directory"); }
-            out_path.append("/library.so");
+        if backend=="c" || backend=="rust" {
+            if !make_dir(out_path) { fail_aot(1,"failed to create cache directory"); }
+            out_path.append(if cdylib { "/library.so" } else { "/program" });
         } else if cdylib { out_path.append(".so"); }
-        else if backend == "rust" { out_path.append(".rs"); }
         if waot::cache_hit(out_path) {
             if launcher { write_stdout("hit "); } else { out_path.push('\n'); }
             write_stdout(out_path);
@@ -316,7 +344,28 @@ fn main() {
         }
         exit(0);
     } else if backend == "rust" {
-        ce = waot::compile_rust(m, cdylib, artifact);
+        var dir: u8[>..]=[];
+        if is_build {
+            if !env("WTIME_RUST_STAGE",dir) || dir.len==0 { fail_aot(1,"missing Rust staging directory"); }
+            rust_name.clear();
+            rust_name.append("aot-guest");
+        } else { dir.append(out_path); }
+        ce=waot::compile_rust(m,cdylib,input_path,rust_name,dir,module_path,rt,flat);
+        if !wtype::err_is_ok(ce) {
+            if is_build {
+                var msg: u8[>..]=[];
+                format(msg,"wtime-aot build: ",ce.msg,"\n");
+                write_stderr(msg);
+                exit(1);
+            }
+            fail_aot(1,ce.msg);
+        }
+        if is_build {
+            var reply: u8[>..]=[];
+            format(reply,"rust ",out_path);
+            write_stdout(reply);
+        }
+        exit(0);
     } else {
         fail_aot(1, "backend must be x64, aarch64, c, or rust");
     }

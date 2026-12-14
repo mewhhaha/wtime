@@ -1,0 +1,10 @@
+    let mut sp=0usize;
+    let mut value:V;
+    let mut pos:u64;
+    macro_rules! push { ($x:expr) => {{ let val:V=$x; s[sp]=val; sp+=1; }} }
+    macro_rules! unary { (|$a:ident| $x:expr) => {{
+        let $a=s[sp-1]; s[sp-1]=$x;
+    }} }
+    macro_rules! binary { (|$a:ident,$b:ident| $x:expr) => {{
+        sp-=1; let $a=s[sp-1]; let $b=s[sp]; s[sp-1]=$x;
+    }} }

@@ -49,7 +49,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Install Rust for generated guest projects
+        run: rustup toolchain install 1.99.0 --profile minimal
+
       - name: Run full end-to-end & differential test suite
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
         run: >
           python3 -B scripts/test.py --skip-build
           --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
@@ -151,6 +156,8 @@ jobs:
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_c_backend.py .cache/rust-oracle \
+            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+          python3 -B scripts/check_rust_backend.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_x64_library.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
