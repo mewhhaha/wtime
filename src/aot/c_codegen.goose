@@ -103,9 +103,7 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
         rt.append("},\n");
         let ft=m.subtypes[imp.type_idx];
         let token=ft.len1>0 && m.val_types[ft.start1].kind==wtype::ValKind.Ref;
-        if ft.len1>2 || (ft.len1==2 && !token) || ft.len2>1 ||
-            (ft.len1>0 && m.val_types[ft.start1+ft.len1-1].kind==wtype::ValKind.V128) ||
-            (ft.len2>0 && m.val_types[ft.start2].kind==wtype::ValKind.V128) { return false; }
+        if callback_mismatch(m,imp,false).len!=0 { return false; }
         let narrow=ft.len2>0 && library_narrow(m.val_types[ft.start2].kind);
         let par=module=="squid:par" && field=="dispatch";
         format(out,"uint8_t f",i,"(Ctx *ctx,V *a) {\n    return host_call(ctx,",i,",",

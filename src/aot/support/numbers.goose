@@ -1,4 +1,8 @@
 import types.decimal;
+// These lower directly to Wasm reinterpret instructions. Importing the
+// full binary module here would recursively pull in the numeric host.
+extern fn f64_of_bits(bits: u64) -> f64 = "gs_f64_from_bits";
+extern fn bits_of_f64(v: f64) -> u64 = "gs_f64_to_bits";
 
 // Compiled separately by goosew, then linked by wtime-aot into programs
 // importing numeric I/O. Only these three primitives cross into native code.
@@ -72,4 +76,43 @@ export fn number_decimal() -> f64 {
     }
     while power < 0 && x != 0.0 { x /= 10.0; power += 1; }
     return if negative { -x } else { x };
+}
+
+// Shared by the frexp and ldexp host adapters. Return bits verbatim for
+// signed zero, infinity and NaNs, including the original NaN payload.
+export fn number_scale(value: u64, power: i32, split: i32) -> u64 {
+    var bits = value;
+    var field = (bits>>52)&2047;
+    let finite = field != 2047 && (bits<<1) != 0;
+    if split != 0 {
+        var exponent: i32 = 0;
+        if finite {
+            if field == 0 {
+                bits = bits_of_f64(f64_of_bits(bits)*18014398509481984.0);
+                field = (bits>>52)&2047;
+                exponent = -54;
+            }
+            exponent += (field as i32)-1022;
+            bits = (bits&0x800fffffffffffff)|0x3fe0000000000000;
+        }
+        // Send the four bytes to the private numeric scratch area. The
+        // host validates the destination before copying them to the guest.
+        for i in 4 { put(i,(exponent>>(i*8))&255); }
+        return bits;
+    }
+    if !finite { return bits; }
+    var n = power;
+    if n > 4096 { n = 4096; }
+    if n < -4096 { n = -4096; }
+    var x = f64_of_bits(bits);
+    while n > 1023 {
+        x *= f64_of_bits(0x7fe0000000000000);
+        n -= 1023;
+    }
+    // Leave 53 bits of headroom to avoid rounding a subnormal twice.
+    while n < -1022 {
+        x *= f64_of_bits(0x0360000000000000);
+        n += 969;
+    }
+    return bits_of_f64(x*f64_of_bits(((n+1023) as u64)<<52));
 }

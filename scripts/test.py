@@ -649,9 +649,18 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     aot = str(build_dir / "wtime-aot")
     conf = str(build_dir / "wtime-conformance")
 
-    # 1. Compile memory64-table64.wasm to native static Linux x86-64 ELF and execute it natively!
+    # The example is a library. Give the roundtrip function a command
+    # export to exercise the same memory64 code in a standalone program.
     mem64_elf = tmp / "mem64_native"
-    run([aot, str(ROOT / "examples/memory64-table64.wasm"), "--backend", "x64", "-o", str(mem64_elf)])
+    example = ROOT / "examples/memory64-table64.wasm"
+    rejection = run([aot, str(example), "--backend", "x64", "-o", str(mem64_elf)], expect=4)
+    assert "requires an exported `_start` function or start section" in rejection.stderr
+    source = tmp / "command-memory64.wat"
+    source.write_text(example.with_suffix(".wat").read_text().replace(
+        '(export "memory_roundtrip")', '(export "memory_roundtrip") (export "_start")'))
+    module = source.with_suffix(".wasm")
+    run([conf, "encode", str(source), "-o", str(module)])
+    run([aot, str(module), "--backend", "x64", "-o", str(mem64_elf)])
     run([str(mem64_elf)], expect=42)
 
     # 2. Compile a looping Fibonacci Wasm module -> native x86-64 ELF and execute it natively!
@@ -714,7 +723,7 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
                         "i32.const 1 i32.load i32.const 0x44434241 i32.ne if unreachable end "
                         "f32.const -0.5 f32.nearest i32.reinterpret_f32 i32.const 0x80000000 i32.ne if unreachable end "
                         f"f64.const {value} i64.trunc_f64_u drop")
-        path = run([aot, "build", str(scalar), "--cache", str(tmp / "scalar-cache")]).stdout.strip()
+        path = run([aot, "build", str(scalar), "--backend", "x64", "--cache", str(tmp / "scalar-cache")]).stdout.strip()
         result = run([path], expect=1)
         assert result.stderr == f"Trap: {reason}\n", result
 
@@ -755,7 +764,7 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
         call $clock call $print call $nl
         i32.const 5 i32.const 0 i32.div_u drop))""")
     run([conf, "encode", str(standalone_wat), "-o", str(standalone_wasm)])
-    run([aot, str(standalone_wasm), "-o", str(standalone)])
+    run([aot, str(standalone_wasm), "--backend", "x64", "-o", str(standalone)])
     result = run([str(standalone), "--no-clock", "--timing-json", str(timing)], expect=1)
     assert result.stdout == "-1\n42\n0\n", result.stdout
     assert result.stderr == "Trap: integer divide by zero\n", result.stderr
@@ -847,7 +856,7 @@ int main(void) {
     run([str(linked)])
 
     guarded = tmp / "guarded library.so"
-    run([aot, str(add_wasm), "--cdylib", "--guard-pages", "-o", str(guarded)])
+    run([aot, str(add_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(guarded)])
     guarded_lib = ctypes.CDLL(str(guarded))
     assert guarded_lib.read_hi() == lib.read_hi()
     assert guarded_lib.grow(0) == 1
@@ -863,7 +872,7 @@ int main(void) {
     r2 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     assert r1.stdout.strip() == r2.stdout.strip()
     # The compatibility spelling must not select different code or a new cache entry.
-    legacy = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--baseline"])
+    legacy = run([aot, "build", str(fib_wasm), "--backend", "x64", "--cache", str(cache_dir), "--baseline"])
     assert legacy.stdout == r1.stdout
     cached = Path(r1.stdout.strip())
     digest = Path(str(cached) + ".sha256")
@@ -873,13 +882,13 @@ int main(void) {
     for damaged in (cached, digest):
         damaged.unlink()
         damaged.write_bytes(b"corrupt")
-        rebuilt = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir)])
+        rebuilt = run([aot, "build", str(fib_wasm), "--backend", "x64", "--cache", str(cache_dir)])
         assert rebuilt.stdout == r1.stdout
         assert cached.read_bytes() == fib_elf.read_bytes()
         assert digest.read_text().strip() == hashlib.sha256(cached.read_bytes()).hexdigest()
     run([str(cached)], expect=55)
     legacy_elf = tmp / "fib_legacy"
-    run([aot, str(fib_wasm), "--baseline", "-o", str(legacy_elf)])
+    run([aot, str(fib_wasm), "--backend", "x64", "--baseline", "-o", str(legacy_elf)])
     assert legacy_elf.read_bytes() == fib_elf.read_bytes()
 
     # 6. --backend aarch64 ELF64 header check (EM_AARCH64 = 183)

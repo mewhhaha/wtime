@@ -157,6 +157,8 @@ jobs:
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_aot_cache.py \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+          python3 -B scripts/check_aot_options.py \
+            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_c_backend.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_rust_backend.py .cache/rust-oracle \
@@ -219,4 +221,6 @@ jobs:
           sudo apt-get install -y wabt
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
+          python3 -B scripts/check_aot_options.py --native-only \
+            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_aarch64.py .cache/rust-oracle --oracle "$reference/target/debug/wtime-aot"

@@ -8,6 +8,7 @@ import decode.decoder;
 import validate.validator;
 import runtime.digest;
 import aot.cache;
+import aot.options;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
@@ -20,9 +21,6 @@ let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 
 let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
-
-let AOT_HELP: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--backend x64|aarch64|c|rust] [--cdylib] [--init-export NAME]\n       wtime-aot build module.wasm --cache DIR [--backend x64|aarch64|c|rust] [--cdylib]\n\nOptimization is automatic. --baseline is accepted for compatibility.\nStandalone x64 profiles use --pgo-gen PATH or --pgo-use PATH.\n";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -75,7 +73,7 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
 
 fn main() {
     let start = clock_ns();
-    let argv = args();
+    var argv = args();
     if argv.len==3 && argv[1]=="--host-digest" {
         var image: u8[>..]=[];
         if !read_file(argv[2],image) { fail_aot(1,"failed to read linked library"); }
@@ -85,157 +83,74 @@ fn main() {
         write_stdout(digest);
         exit(0);
     }
-    let launcher = argv.len > 1 && argv[1] == "--host-publish";
-    var idx: i64 = if launcher { 2 } else { 1 };
-    if argv.len <= idx {
-        write_stdout(AOT_HELP);
-        exit(0);
+    let plan=argv.len>1 && argv[1]=="--host-plan";
+    let launcher=argv.len>1 && argv[1]=="--host-publish";
+    var options=waot::Options {};
+    waot::parse_options(argv,if launcher || plan { 2 } else { 1 },options);
+    let is_build=options.build;
+    var profile_data: u8[>..]=[];
+    if options.profile!=0 {
+        waot::read_pgo_file(argv[options.profile],is_build,profile_data);
     }
-    let is_build = argv[idx] == "build";
-    if is_build { idx += 1; }
-
-    var cpu: u8[>..] = [];
-    cpu.append("native");
-    var pgo = waot::Pgo {};
-    var profile_path: u8[>..] = [];
-    var profile_data: u8[>..] = [];
-    var baseline = false;
-    var guards = false;
-    var spectre = false;
-    var flat = false;
+    waot::check_target(options);
+    if plan { waot::launcher_plan(options); exit(0); }
+    let backend=options.backend[..];
+    let native=backend=="x64" || backend=="aarch64";
+    let input_path=argv[options.input];
+    var cache_dir: u8[>..]=[];
+    var out_path: u8[>..]=[];
+    if is_build { cache_dir.append(argv[options.cache]); }
+    else { out_path.append(argv[options.output]); }
+    var cpu: u8[>..]=[];
+    cpu.append(if options.cpu!=0 { argv[options.cpu] } else { "native" });
+    let cdylib=options.cdylib;
+    let flat=options.flat;
+    let guards=options.guards;
+    let spectre=options.spectre;
+    var c_opt: u8=if options.c_opt==0 { 'a' } else { options.c_opt };
+    var init_export: u8[>..]=[];
+    if options.init!=0 { init_export.append(argv[options.init]); }
+    var pgo=waot::Pgo {};
+    if options.generate!=0 { pgo.path.append(argv[options.generate]); }
+    pgo.mixed=options.baseline && options.profile!=0;
+    if (options.generate!=0 || options.profile!=0) && (backend!="x64" || cdylib) {
+        waot::option_error(is_build,2,"profiling requires standalone x64");
+    }
+    var profile: i32=0;
+    if backend=="x64" && (is_build || cpu!="native") {
+        profile=waot::x64_profile(cpu);
+        if profile==0 {
+            var msg: u8[>..]=[];
+            msg.append("unsupported --target-cpu ");
+            waot::option_quote(msg,cpu);
+            msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
+            waot::option_error(is_build,1,msg);
+        }
+    }
+    var module_path: u8[>..]=[];
     var rust_name: u8[>..]=[];
     var rt: u8[>..]=[];
-    var module_path: u8[>..]=[];
-    var c_opt: u8='a';
-    var input_path: u8[>..] = [];
-    var out_path: u8[>..] = [];
-    var cache_dir: u8[>..] = [];
-    var backend: u8[>..] = [];
-    backend.append("x64");
-    var cdylib = false;
-    var init_export: u8[>..] = [];
-
-    while idx < argv.len {
-        let a = argv[idx];
-        if a == "-h" || a == "--help" {
-            write_stdout(AOT_HELP);
-            exit(0);
-        } else if a == "-V" || a == "--version" {
-            var vo: u8[>..] = [];
-            format(vo, "wtime-aot ", WTIME_AOT_VERSION, "\n");
-            write_stdout(vo);
-            exit(0);
-        } else if a == "-o" {
-            if idx + 1 >= argv.len { fail_aot(1, "missing value for -o"); }
-            out_path.clear();
-            out_path.append(argv[idx + 1]);
-            idx += 2;
-        } else if a == "--cache" {
-            if idx + 1 >= argv.len { fail_aot(1, "missing value for --cache"); }
-            cache_dir.clear();
-            cache_dir.append(argv[idx + 1]);
-            idx += 2;
-        } else if a == "--backend" {
-            if idx + 1 >= argv.len { fail_aot(1, "missing value for --backend"); }
-            backend.clear();
-            backend.append(argv[idx + 1]);
-            idx += 2;
-        } else if a == "--init-export" {
-            if idx + 1 >= argv.len || argv[idx + 1].len == 0 { fail_aot(1, "missing --init-export name"); }
-            init_export.clear();
-            init_export.append(argv[idx + 1]);
-            idx += 2;
-        } else if a == "--cdylib" || a == "--blot-cdylib" {
-            cdylib = true;
-            idx += 1;
-        } else if a == "--pgo-gen" || a == "--pgo-use" {
-            if idx + 1 >= argv.len || argv[idx + 1].len == 0 { fail_aot(2, "missing profile path"); }
-            if a == "--pgo-gen" { pgo.path.clear(); pgo.path.append(argv[idx + 1]); }
-            else { profile_path.clear(); profile_path.append(argv[idx + 1]); }
-            idx += 2;
-        } else if a == "--baseline" || a == "--guard-pages" || a == "--spectre-mitigations" || a == "--flat-memory64" {
-            if a == "--baseline" { baseline = true; }
-            if a == "--guard-pages" { guards = true; }
-            if a == "--spectre-mitigations" { spectre = true; }
-            if a == "--flat-memory64" { flat = true; }
-            idx += 1;
-        } else if a == "--jobs" || a == "--time-limit" || a == "--target-cpu" || a == "--c-opt" || a == "--name" || a == "--rt" || a=="--module-path" || a=="--toolchain" {
-            if idx + 1 >= argv.len { fail_aot(1, "missing option value"); }
-            if a=="--module-path" { module_path.clear(); module_path.append(argv[idx+1]); }
-            if a=="--rt" {
-                rt.clear();
-                let path=argv[idx+1];
-                if path.len>0 && path[0]!='/' && env("PWD",rt) && rt.len>0 { rt.push('/'); }
-                rt.append(path);
-            }
-            if a=="--name" { rust_name.clear(); rust_name.append(argv[idx+1]); }
-            if a == "--c-opt" {
-                let v=argv[idx+1];
-                if v=="auto" { c_opt='a'; }
-                else if v=="O2" || v=="2" { c_opt='2'; }
-                else if v=="O1" || v=="1" { c_opt='1'; }
-                else if v=="O0" || v=="0" { c_opt='0'; }
-                else { fail_aot(2,"invalid --c-opt (expected auto, O2, O1, or O0)"); }
-            }
-            if a == "--target-cpu" {
-                cpu.clear();
-                cpu.append(argv[idx + 1]);
-            }
-            idx += 2;
-        } else if a.len > 0 && a[0] == '-' {
-            var msg: u8[>..] = [];
-            format(msg, "unknown option ", a);
-            fail_aot(1, msg);
-        } else {
-            if input_path.len == 0 {
-                input_path.append(a);
-            }
-            idx += 1;
+    if backend=="rust" {
+        if options.train!=0 { waot::option_error(true,1,"Rust guest training is unavailable"); }
+        if options.name!=0 { rust_name.append(argv[options.name]); }
+        if options.rt!=0 {
+            let path=argv[options.rt];
+            if path.len>0 && path[0]!='/' && env("PWD",rt) && rt.len>0 { rt.push('/'); }
+            rt.append(path);
         }
-    }
-
-    if input_path.len == 0 { fail_aot(1, "missing input .wasm module"); }
-
-    if init_export.len > 0 && (backend != "x64" || !cdylib) {
-        fail_aot(1, "--init-export requires --backend x64 --cdylib");
-    }
-    let native = backend == "x64" || backend == "aarch64";
-    if !native && backend != "c" && backend != "rust" {
-        fail_aot(1, "backend must be x64, aarch64, c, or rust");
-    }
-    if backend=="c" && !cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
-    if module_path.len==0 {
-        var base: i64=0;
-        if is_build {
-            for b,i in input_path { if b=='/' { base=i+1; } }
+        if options.module_path!=0 { module_path.append(argv[options.module_path]); }
+        else {
+            var base: i64=0;
+            if is_build {
+                for b,i in input_path { if b=='/' { base=i+1; } }
+            }
+            module_path.append(input_path[base..]);
         }
-        module_path.append(input_path[base..]);
-    }
-    if backend=="rust" && spectre {
-        fail_aot(2,"--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c");
-    }
-    if guards && (!native || spectre) {
-        fail_aot(2, "--guard-pages requires x64 or aarch64 without --spectre-mitigations");
-    }
-    if pgo.path.len != 0 && profile_path.len != 0 { fail_aot(2, "--pgo-gen and --pgo-use are mutually exclusive"); }
-    if (pgo.path.len != 0 || profile_path.len != 0) && (backend != "x64" || cdylib) {
-        fail_aot(2, "profiling requires standalone x64");
-    }
-    if pgo.path.len >= 4096 { fail_aot(2, "profile path too long"); }
-    if profile_path.len != 0 {
-        if !read_file(profile_path, profile_data) || profile_data.len == 0 || profile_data.len > 16777216 {
-            fail_aot(2, "failed to read profile or invalid profile size");
-        }
-        pgo.mixed = baseline;
-    }
-    var profile: i32 = 0;
-    if backend == "x64" && (is_build || cpu != "native") {
-        profile = waot::x64_profile(cpu);
-        if profile == 0 { fail_aot(1, "unsupported --target-cpu for --backend x64"); }
     }
 
     var raw: u8[>..] = [];
     read_module(input_path,native,is_build,launcher,raw);
+    if backend=="c" && !cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
 
     if is_build {
         if cache_dir.len == 0 { fail_aot(1, "build requires --cache DIR"); }
@@ -247,9 +162,9 @@ fn main() {
         if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // Native revisions include host view support and the ActiveCall layout.
-        let revision = if backend == "x64" { "/15/" }
-            else if backend == "aarch64" { "/17/" } else if backend=="c" { "/7/" } else { "/8/" };
+        // Invalidate old entries that could call an arbitrary export or lack numeric host imports.
+        let revision = if backend == "x64" { "/16/" }
+            else if backend == "aarch64" { "/18/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -317,6 +232,7 @@ fn main() {
     }
 
     let admitting = clock_ns();
+    if cdylib { waot::check_callbacks(options,m); }
     if native {
         for ex in m.exports {
             if !cdylib && ex.kind == wtype::ExternalKind.Memory &&
@@ -331,27 +247,15 @@ fn main() {
             }
         }
     }
-    if backend == "aarch64" && !cdylib {
-        var entry = m.has_start;
-        for ex in m.exports {
-            if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != "_start" { continue; }
-            let idx,_ = wdec::mod_func_type_idx(m,ex.index);
-            let ty = m.subtypes[idx];
-            if ty.len1 != 0 || ty.len2 > 1 || (ty.len2 == 1 && m.val_types[ty.start2].kind != wtype::ValKind.I32) {
-                fail_aot(4,"x64: standalone _start export must have no parameters and return () or (i32)");
-            }
-            entry = true;
-        }
-        if !entry { fail_aot(4,"x64: standalone executable requires an exported `_start` function or start section"); }
-    }
+    if native && !cdylib { waot::check_entry(options,m); }
     if !waot::pgo_prepare(pgo, m, raw, profile_data) { fail_aot(2, "invalid, oversized or mismatched PGO profile"); }
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
     if backend == "x64" {
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small);
     } else if backend == "aarch64" {
-        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact);
+        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact, options.debug, options.small);
     } else if backend == "c" {
         var dir: u8[>..]=[];
         if is_build {
@@ -375,11 +279,6 @@ fn main() {
             var reply: u8[>..]=[];
             reply.append("cc ");
             reply.push(c_opt);
-            for b in cpu {
-                if !((b>='a' && b<='z') || (b>='A' && b<='Z') || (b>='0' && b<='9') || b=='-' || b=='_' || b=='+') {
-                    fail_aot(2,"invalid C --target-cpu");
-                }
-            }
             format(reply," ",cpu);
             format(reply," ",out_path);
             write_stdout(reply);

@@ -4,6 +4,7 @@ import std;
 import types.types;
 import decode.module;
 import aot.a64_asm;
+import aot.number_imports;
 import aot.a64_host;
 import aot.a64_process;
 
@@ -54,17 +55,20 @@ fn a64_number_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     let digits = name == "gs_f64_digits";
     let print = name == "print_f32" || name == "print_f64";
     let single = name == "print_f32" || name == "format_f32";
-    let target = if !input { "number_format" } else if name == "bench_input" { "number_integer" } else { "number_decimal" };
+    let scale = name == "frexp" || name == "ldexp";
+    let target = if scale { "number_scale" } else if !input { "number_format" } else if name == "bench_input" { "number_integer" } else { "number_decimal" };
     var label: i64 = -1;
     for ex in lib.exports {
         if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(lib,ex.name) == target { label = labels[ex.index]; }
     }
     let ty = m.subtypes[imp.type_idx];
     if label < 0 || ty.len2 != (if print { 0 } else { 1 }) { return false; }
-    if digits {
+    if scale {
+        if !scale_signature(m,imp) { return false; }
+    } else if digits {
         if ty.len1 != 3 && ty.len1 != 4 { return false; }
     } else if ty.len1 != (if input { 0 } else if print { 1 } else { 2 }) { return false; }
-    let arg = if digits { 0 } else { ty.len1-1 };
+    let arg = if digits || scale { 0 } else { ty.len1-1 };
     for i in ty.len1 {
         let k = m.val_types[ty.start1+i].kind;
         if i == arg {
@@ -74,7 +78,13 @@ fn a64_number_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     a64_frame(a,48,true);
     for reg,i in [19,20,21,23,30] { a64_str64_uoff(a,reg as u32,31,(i as u32)*8); }
     a64_context(a,ARM_NUM_CTX,false);
-    if !input {
+    if scale {
+        // Retain the pointer until the private context is restored.
+        a64_ldr64_uoff(a,0,22,0);
+        a64_str64_uoff(a,0,31,40);
+        a64_mov_imm64(a,0,if name == "frexp" { 1 } else { 0 });
+        a64_push_x22(a,0);
+    } else if !input {
         a64_ldr64_uoff(a,0,22,((ty.len1-1-arg) as u32)*8);
         if single != (m.val_types[ty.start1+arg].kind == wtype::ValKind.F32) { a64_float_convert(a,single); }
         a64_push_x22(a,0);
@@ -84,6 +94,20 @@ fn a64_number_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     a64_bl(a,label);
     a64_context(a,ARM_NUM_CTX,true);
     for reg,i in [19,20,21,23,30] { a64_ldr64_uoff(a,reg as u32,31,(i as u32)*8); }
+    if scale {
+        if name == "frexp" {
+            a64_ldr64_uoff(a,0,31,40);
+            if m.val_types[ty.start1+1].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,0,0); }
+            a64_mov_imm64(a,2,4);
+            a64_range(a,0,2,trap);
+            a64_add_rr(a,true,0,19,0);
+            a64_ldr64_uoff(a,1,26,ARM_DIGITS);
+            a64_emit(a,0xB9000001); // str w1,[x0]
+        }
+        a64_frame(a,48,false);
+        a64_host_return(a);
+        return true;
+    }
     a64_frame(a,48,false);
     a64_pop_x22(a,0);
     if input {

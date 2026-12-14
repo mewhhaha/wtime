@@ -12,6 +12,7 @@ import aot.x64_numbers;
 import aot.number_imports;
 import aot.x64_process;
 import aot.elf;
+import aot.guest_dwarf;
 import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
@@ -126,6 +127,7 @@ fn x64_emit_import_stub(
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
     if number_import(mname, iname) {
+        if (iname == "frexp" || iname == "ldexp") && !scale_signature(m,imp) { return -1; }
         number_call(a, m, imp, numbers);
         return lbl;
     }
@@ -234,6 +236,7 @@ fn x64_compile_func(
     field_offsets: const u32[:] = [],
     inline_body: bool = false,
     library_stack_trap: i64 = -1,
+    debug_info: bool = false,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -252,7 +255,8 @@ fn x64_compile_func(
     let checked = store || library_stack_trap >= 0;
     let optimize = !checked && !recording && (!pgo.mixed || pgo.hot[body_idx]);
     if recording { x64_count(a, 40 + body_idx * 8); }
-    if optimize && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
+    // The recursive scalar lowering has multiple untracked stack frames.
+    if optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
     var offsets: i32[>..] = [];
     var local_roots: u32[>..] = [];
@@ -1409,11 +1413,12 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 process_call(a, m, imp, code.init, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
             }
         }
+        if name == "number_scale" { code.scale = labels[ex.index]; }
         if name == "number_format" { code.render = labels[ex.index]; }
         if name == "number_integer" { code.integer = labels[ex.index]; }
         if name == "number_decimal" { code.decimal = labels[ex.index]; }
     }
-    if (!process && (code.render < 0 || code.integer < 0 || code.decimal < 0)) || lib.globals.len > 12 {
+    if (!process && (code.render < 0 || code.integer < 0 || code.decimal < 0 || code.scale < 0)) || lib.globals.len > 12 {
         return wtype::err_new(wtype::ErrorKind.Link, "invalid support library");
     }
     x64_bind(a, code.init);
@@ -1464,15 +1469,15 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&, spectre: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 // The build-only embedding linker supplies its own import resolver.
 // Public wtime-aot never links native C pointer operations.
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&,
-    direct_name: const u8[:], direct_code: const u8[:], spectre: bool) -> wtype::Error {
+    direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     var roles: u8[>..] = [];
@@ -1581,11 +1586,16 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     for i in m.imported_globals {
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
     }
-    // Compile all defined functions
+    var debug = GuestDebug {};
     for bi in m.bodies.len {
+        let entry = a.code.len;
         let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
-            -1,-1,[],spectre,-1,[],segments,0,-1,[],false,stack_trap);
+            -1,-1,[],spectre,-1,[],segments,0,-1,[],false,stack_trap,debug_info);
         if !wtype::err_is_ok(e) { return e; }
+        if debug_info {
+            guest_x64_frame(debug,entry,a.frame_push,a.frame_end,a.code.len,
+                m.imported_funcs+(bi as u32),m.bodies[bi].body_span.start as i64);
+        }
     }
 
     for label, ty in dispatch {
@@ -1733,9 +1743,10 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             }
         }
 
+        let frame = guest_frames(debug,a.rodata);
         let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards);
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
-        emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards);
+        emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,debug.defs,frame,small);
         return wtype::err_ok();
     }
 
@@ -1760,58 +1771,29 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
 
     x64_init_data(a,m,false,trap_lbl);
 
-    // Find entry function: `start` section, or `_start` export, or `main` export, or first 0-arg export
+    // Run the start section during instantiation, then invoke the command export if present.
     if pgo.path.len != 0 { x64_profile_init(a, pgo, trap_lbl); }
     host_timestamp(a, START_NS);
     if m.has_start {
         x64_call(a, func_lbls[m.start_func]);
     }
-    var run_fn: i64 = -1;
-    var run_returns_i32 = false;
+    x64_xor_rr(a,false,RDI,RDI);
     for ex in m.exports {
-        if ex.kind == wtype::ExternalKind.Func {
-            let nm = wdec::mod_slice(m, ex.name);
-            if nm == "_start" || nm == "main" {
-                let tidx, _ = wdec::mod_func_type_idx(m, ex.index);
-                let ft = m.subtypes[tidx];
-                if ft.len1 == 0 {
-                    run_fn = ex.index;
-                    run_returns_i32 = ft.len2 == 1;
-                    break;
-                }
-            }
-        }
-    }
-    if run_fn < 0 {
-        for ex in m.exports {
-            if ex.kind == wtype::ExternalKind.Func {
-                let tidx, _ = wdec::mod_func_type_idx(m, ex.index);
-                let ft = m.subtypes[tidx];
-                if ft.len1 == 0 {
-                    run_fn = ex.index;
-                    run_returns_i32 = ft.len2 == 1;
-                    break;
-                }
-            }
-        }
-    }
-    if run_fn >= 0 {
-        x64_call(a, func_lbls[run_fn]);
-        if run_returns_i32 {
-            x64_pop(a, RDI); // return value becomes exit code!
-        } else {
-            x64_xor_rr(a, false, RDI, RDI);
-        }
-    } else {
-        x64_xor_rr(a, false, RDI, RDI);
+        if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != "_start" { continue; }
+        let tidx,_ = wdec::mod_func_type_idx(m,ex.index);
+        x64_call(a,func_lbls[ex.index]);
+        if m.subtypes[tidx].len2 == 1 { x64_pop(a,RDI); }
+        else { x64_xor_rr(a,false,RDI,RDI); }
+        break;
     }
     if pgo.path.len != 0 { x64_profile_finish(a, pgo); }
     x64_jmp(a, exit_lbl);
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
-    let ro_off = align_up(ELF_CODE_OFFSET + (a.code.len as u64), 0x1000);
+    let frame = guest_frames(debug,a.rodata);
+    let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,small);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
     x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, 0);
-    let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out);
+    let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,debug.defs,frame,small);
     return wtype::err_ok();
 }

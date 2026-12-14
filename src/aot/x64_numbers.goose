@@ -10,6 +10,7 @@ struct SupportCode {
     render: i64 = -1,
     integer: i64 = -1,
     decimal: i64 = -1,
+    scale: i64 = -1,
     init: i64 = -1,
     failure: i64 = -1,
 }
@@ -87,6 +88,30 @@ fn number_digits(a: X64Asm&, packed: bool, wide: bool, failure: i64) {
 fn number_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, code: SupportCode) {
     let name = wdec::mod_slice(m, imp.name_span);
     let ty = m.subtypes[imp.type_idx];
+    if name == "frexp" || name == "ldexp" {
+        let split = name == "frexp";
+        support_enter(a,code.init);
+        x64_mov_rm(a,true,RAX,RSP,SUPPORT_SAVED+16);
+        x64_push(a,RAX);
+        x64_mov_rm(a,false,RAX,RSP,SUPPORT_SAVED+16);
+        x64_push(a,RAX);
+        x64_mov_ri32(a,RAX,if split { 1 } else { 0 });
+        x64_push(a,RAX);
+        x64_call(a,code.scale);
+        x64_pop(a,RAX);
+        support_leave(a);
+        if split {
+            x64_mov_rr(a,true,RCX,RAX);
+            x64_mov_rm(a,m.val_types[ty.start1+1].kind == wtype::ValKind.I64,RDI,RSP,8);
+            x64_mov_ri32(a,RDX,4);
+            host_range(a,RDI,RDX,code.failure);
+            x64_mov_rm(a,false,RDX,RSI,0);
+            x64_store_idx32(a,R12,RDI,RDX);
+            x64_mov_rr(a,true,RAX,RCX);
+        }
+        host_return(a,2,true);
+        return;
+    }
     if name == "bench_input" || name == "bench_input_f64" {
         if ty.len1 != 0 || ty.len2 != 1 { x64_jmp(a, code.failure); return; }
         support_enter(a, code.init);

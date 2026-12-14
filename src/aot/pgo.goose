@@ -1,6 +1,9 @@
 namespace waot;
 
 import std;
+import os;
+import aot.options;
+import types.types;
 import binary;
 import decode.module;
 import runtime.digest;
@@ -127,4 +130,26 @@ fn pgo_prepare(p: Pgo&, m: const wdec::Module&, raw: const u8[:], data: const u8
     }
     for hot in p.hot { if hot { p.hot_count += 1; } }
     return true;
+}
+
+fn read_pgo_file(path: const u8[:], build: bool, data: u8[>..]&) {
+    var msg: u8[>..]=[];
+    if is_dir(path) {
+        format(msg,"pgo: ",path," must be a regular file");
+    } else if !file_exists(path) || !read_file(path,data) {
+        format(msg,"pgo: failed to open ",path,": No such file or directory (os error 2)");
+    } else if data.len>16777216 {
+        format(msg,"pgo: ",path," (",data.len," B) exceeds cap 16777216 B");
+    } else if data.len<8 {
+        format(msg,"pgo: truncated header (",data.len," B < 8 B)");
+    } else if data[6]!=0 || data[7]!=0 || (data[..6]!="WTPGO1" && data[..6]!="WTPGO2") {
+        msg.append("pgo: invalid WTPGO1/WTPGO2 magic header");
+    } else {
+        let v2=data[..6]=="WTPGO2";
+        let size:i64=if v2 { 40 } else { 32 };
+        if data.len<size {
+            format(msg,"pgo: truncated ",data[..6]," header (",data.len," B < ",size," B)");
+        }
+    }
+    if msg.len>0 { option_error(build,1,msg); }
 }

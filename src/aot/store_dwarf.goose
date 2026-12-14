@@ -69,12 +69,16 @@ fn dwarf_frame(out: u8[>..]&, first: i64, limit: i64, saved: i64, bridge: bool) 
     dwarf_record_end(out,at);
 }
 
-fn dwarf_frames(defs: const DebugDefinition[:], out: u8[>..]&) {
+fn dwarf_x64_cie(out: u8[>..]&) {
     // zR CIE, signed PC-relative 32-bit addresses. The return address
     // starts at CFA-8 and the initial CFA is RSP+8.
     binary::write_u64le(out,0);
     out.append([1,'z','R',0,1,0x78,16,1,0x1b,0x0c,7,8,0x90,1]);
     dwarf_record_end(out,0);
+}
+
+fn dwarf_frames(defs: const DebugDefinition[:], out: u8[>..]&) {
+    dwarf_x64_cie(out);
     for f in defs {
         dwarf_frame(out,f.entry,f.body,f.save,true);
         // Wasm result shuffling can repurpose the saved return slot.

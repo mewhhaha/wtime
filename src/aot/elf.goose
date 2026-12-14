@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import binary;
+import aot.store_dwarf;
 
 let EM_X86_64: u16 = 62;
 let EM_AARCH64: u16 = 183;
@@ -20,6 +21,14 @@ fn push_zeros(out: u8[>..]&, count: i64) {
     for _ in 0..count { out.push(0); }
 }
 
+// A compact executable can share the header's read-only page with
+// constants. Keep executable and writable data in separate mappings.
+let ELF_PACKED_RO: u64 = 176; // ELF header and two program headers
+fn static_ro_offset(code: u64, ro: u64, small: bool) -> u64 {
+    if small && ro > 0 && ro <= ELF_CODE_OFFSET-ELF_PACKED_RO { return ELF_PACKED_RO; }
+    return align_up(ELF_CODE_OFFSET+code,0x1000);
+}
+
 // Emit a statically linked Linux ELF64 executable (ET_EXEC) with:
 //   - Segment 0 (PT_LOAD, PF_R): ELF header + phdrs at [0..0x1000]
 //   - Segment 1 (PT_LOAD, PF_R|PF_X): code at [0x1000..], vaddr = 0x401000
@@ -30,12 +39,16 @@ fn emit_static_elf64(
     rodata: const u8[:],
     entry_code_off: u64,
     out: u8[>..]&,
+    defs: const DebugDefinition[:],
+    frame: i64,
+    small: bool,
 ) -> u64 {
     let code_len: u64 = code.len as u64;
-    let ro_off: u64 = align_up(ELF_CODE_OFFSET + code_len, 0x1000);
+    let ro_off = static_ro_offset(code_len,rodata.len as u64,small);
+    let packed = ro_off == ELF_PACKED_RO;
     let ro_vaddr: u64 = ELF_BASE_VADDR + ro_off;
     let ro_len: u64 = rodata.len as u64;
-    let phnum: u16 = if ro_len > 0 { 3 } else { 2 };
+    let phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
 
     // ELF64 Header (64 bytes)
     out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
@@ -64,8 +77,9 @@ fn emit_static_elf64(
     binary::write_u64le(out, 0);
     binary::write_u64le(out, ELF_BASE_VADDR);
     binary::write_u64le(out, ELF_BASE_VADDR);
-    binary::write_u64le(out, 64 + (phnum as u64) * 56);
-    binary::write_u64le(out, 64 + (phnum as u64) * 56);
+    let header_len = if packed { ro_off+ro_len } else { 64+(phnum as u64)*56 };
+    binary::write_u64le(out,header_len);
+    binary::write_u64le(out,header_len);
     binary::write_u64le(out, 0x1000);
 
     // PHDR 1: .text (PF_R | PF_X = 5)
@@ -79,7 +93,8 @@ fn emit_static_elf64(
     binary::write_u64le(out, 0x1000);
 
     // PHDR 2: .rodata (PF_R = 4) if non-empty
-    if ro_len > 0 {
+    if packed { out.append(rodata); }
+    else if ro_len > 0 {
         binary::write_u32le(out, 1); // PT_LOAD
         binary::write_u32le(out, 4); // PF_R
         binary::write_u64le(out, ro_off);
@@ -95,10 +110,17 @@ fn emit_static_elf64(
     push_zeros(out, pad1);
     out.append(code);
 
-    if ro_len > 0 {
+    if !packed && ro_len > 0 {
         let pad2 = (ro_off as i64) - out.len;
         push_zeros(out, pad2);
         out.append(rodata);
+    }
+    if frame >= 0 {
+        var sections = ElfSections {};
+        elf_section(sections,"",0,0,0,0,0,0,0,0);
+        elf_section(sections,".text",1,6,ELF_CODE_OFFSET,code_len,16,0,0,0,ELF_BASE_VADDR);
+        elf_debug(sections,machine,ELF_BASE_VADDR,ELF_CODE_OFFSET,ro_off,ro_len,frame,defs,out);
+        elf_finish(sections,out);
     }
     return ro_vaddr;
 }
@@ -137,19 +159,47 @@ root struct ElfSections {
 }
 
 fn elf_section(t: ElfSections&, name: const u8[:], kind: u32, flags: u64,
-               off: u64, size: u64, align: u64, link: u32, info: u32, entry: u64) {
+               off: u64, size: u64, align: u64, link: u32, info: u32, entry: u64, base: u64 = 0) {
     binary::write_u32le(t.headers,t.names.len as u32);
     t.names.append(name);
     t.names.push(0);
     binary::write_u32le(t.headers,kind);
     binary::write_u64le(t.headers,flags);
-    binary::write_u64le(t.headers,if (flags & 2) != 0 { off } else { 0 });
+    binary::write_u64le(t.headers,if (flags & 2) != 0 { base+off } else { 0 });
     binary::write_u64le(t.headers,off);
     binary::write_u64le(t.headers,size);
     binary::write_u32le(t.headers,link);
     binary::write_u32le(t.headers,info);
     binary::write_u64le(t.headers,align);
     binary::write_u64le(t.headers,entry);
+}
+
+fn elf_debug(t: ElfSections&, machine: u16, base: u64, text: u64, ro: u64, size: u64,
+             frame: i64, defs: const DebugDefinition[:], out: u8[>..]&) {
+    let data = if frame < 0 { size } else { frame as u64 };
+    if data > 0 { elf_section(t,".rodata",1,2,ro,data,16,0,0,0,base); }
+    if frame < 0 { return; }
+    let kind: u32 = if machine == EM_X86_64 { 0x70000001 } else { 1 };
+    elf_section(t,".eh_frame",kind,2,ro+data,size-data,8,0,0,0,base);
+    dwarf_relocate(out[((ro+data) as i64)..((ro+size) as i64)],base+ro+data,base+text);
+    var lines: u8[>..] = [];
+    dwarf_lines(defs,base+text,lines);
+    elf_section(t,".debug_line",1,0,out.len as u64,lines.len as u64,1,0,0,0);
+    out.append(lines);
+}
+
+fn elf_finish(t: ElfSections&, out: u8[>..]&) {
+    let strtab = ".shstrtab";
+    let size = (t.names.len+strtab.len+1) as u64;
+    elf_section(t,strtab,3,0,out.len as u64,size,1,0,0,0);
+    out.append(t.names);
+    while (out.len&7) != 0 { out.push(0); }
+    let count = t.headers.len/64;
+    for k in 8 { out[40+k] = (out.len>>(8*k)) as! u8; }
+    out[58] = 64;
+    out[60] = count as u8;
+    out[62] = (count-1) as u8;
+    out.append(t.headers);
 }
 
 fn emit_cdylib_elf64(
@@ -160,6 +210,9 @@ fn emit_cdylib_elf64(
     syms: const ElfSym[:],
     out: u8[>..]&,
     nodelete: bool = false,
+    defs: const DebugDefinition[:] = [],
+    frame: i64 = -1,
+    small: bool = false,
 ) {
     // Layout:
     // 0x0000: ELF64 header (64) + PHDRs -> .dynsym, .dynstr, .hash, .dynamic (PF_R | PF_W)
@@ -235,15 +288,7 @@ fn emit_cdylib_elf64(
     elf_section(sections,".dynstr",3,2,dynstr_off,dynstr.len as u64,1,0,0,0);
     elf_section(sections,".hash",5,2,hash_off,hash_sec.len as u64,4,2,0,4);
     elf_section(sections,".dynamic",6,3,dynamic_off,dynamic.len as u64,8,3,0,16);
-    if ro_len > 0 { elf_section(sections,".rodata",1,2,actual_ro_off,ro_len,16,0,0,0); }
-    elf_section(sections,".data",1,3,actual_bss_off,0x1000,16,0,0,0);
-    let names_off = actual_bss_off + 0x1000;
-    elf_section(sections,".bss",8,3,names_off,0x3000,16,0,0,0);
-    let strtab = ".shstrtab";
-    let names_len = (sections.names.len + strtab.len + 1) as u64;
-    elf_section(sections,strtab,3,0,names_off,names_len,1,0,0,0);
-    let shoff = align_up(names_off + names_len,8);
-    let shnum = (sections.headers.len / 64) as u16;
+    let initialized: u64 = if small { 0 } else { 0x1000 };
 
     // ELF64 header
     out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
@@ -254,14 +299,14 @@ fn emit_cdylib_elf64(
     binary::write_u32le(out, 1);
     binary::write_u64le(out, 0);  // e_entry
     binary::write_u64le(out, 64); // e_phoff
-    binary::write_u64le(out, shoff);
+    binary::write_u64le(out, 0);
     binary::write_u32le(out, 0);
     binary::write_u16le(out, 64);
     binary::write_u16le(out, 56);
     binary::write_u16le(out, phnum);
     binary::write_u16le(out, 64);
-    binary::write_u16le(out, shnum);
-    binary::write_u16le(out, shnum-1);
+    binary::write_u16le(out, 0);
+    binary::write_u16le(out, 0);
 
     // PHDR 0: metadata + .dynamic (PF_R | PF_W so ld.so can relocate DT_* pointers in place)
     binary::write_u32le(out, 1); binary::write_u32le(out, 6);
@@ -298,7 +343,7 @@ fn emit_cdylib_elf64(
     // PHDR 5 (or 4): persistent RW .data/.bss state (16 KiB, 4 KiB file-backed zero page)
     binary::write_u32le(out, 1); binary::write_u32le(out, 6);
     binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off);
-    binary::write_u64le(out, 0x1000); binary::write_u64le(out, 0x4000);
+    binary::write_u64le(out, initialized); binary::write_u64le(out, 0x4000);
     binary::write_u64le(out, 0x1000);
 
     push_zeros(out, (dynsym_off as i64) - out.len); out.append(dynsym);
@@ -311,8 +356,9 @@ fn emit_cdylib_elf64(
         out.append(rodata);
     }
     push_zeros(out, (actual_bss_off as i64) - out.len);
-    push_zeros(out, 0x1000);
-    out.append(sections.names);
-    push_zeros(out,(shoff as i64)-out.len);
-    out.append(sections.headers);
+    push_zeros(out,initialized as i64);
+    elf_debug(sections,machine,0,actual_code_off,actual_ro_off,ro_len,frame,defs,out);
+    if initialized > 0 { elf_section(sections,".data",1,3,actual_bss_off,initialized,16,0,0,0); }
+    elf_section(sections,".bss",8,3,actual_bss_off+initialized,0x4000-initialized,16,0,0,0);
+    elf_finish(sections,out);
 }

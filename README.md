@@ -64,6 +64,8 @@ The Store automatically selects register bytecode for eligible loops and direct 
 
 ## Quick Start
 
+`wtime-aot` defaults to generating a Rust guest project. For a native Linux executable, specify `--backend x64` or `--backend aarch64` and provide a module with a start section or an exported `_start` function. See [AOT options and checks](docs/development.md#aot-options-and-entry-points).
+
 ```sh
 # Validate, inspect, and execute Wasm modules
 build/wtime-cli check examples/memory64-table64.wasm
@@ -77,9 +79,10 @@ build/wtime-conformance encode tests/fixtures/cli/add.wat -o /tmp/add.wasm
 # Run a named suite and save the assertions, input hashes and replay command
 build/wtime-conformance run --profile all-phase3-core --suite interactions --report build/report.json
 
-# Compile a .wasm module ahead of time with Goose wtime-aot
-build/wtime-aot examples/memory64-table64.wasm --backend x64 -o /tmp/mem64
-chmod +x /tmp/mem64 && /tmp/mem64
+# Compile and run the Goose example on Linux x64
+goosew examples/hello.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 32 -O2 -o build/hello.wasm
+build/wtime-aot build/hello.wasm --backend x64 -o build/hello
+build/hello
 
 # Generate bindings from WIT
 build/wtime-bindgen tests/fixtures/wit/calc.wit --lang goose

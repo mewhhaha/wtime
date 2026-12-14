@@ -35,6 +35,22 @@ fn library_narrow(k: wtype::ValKind) -> bool {
     return k == wtype::ValKind.I32 || k == wtype::ValKind.F32;
 }
 
+// A callback receives an optional reference token, a scalar payload
+// and at most one result. main's Rust source backend accepts a 64-bit
+// numeric payload only when the token is present.
+fn callback_mismatch(m: const wdec::Module&, imp: wdec::ImportRec, rust: bool) -> const u8[:] {
+    let ft=m.subtypes[imp.type_idx];
+    if ft.len1>2 || (ft.len1==2 && m.val_types[ft.start1].kind!=wtype::ValKind.Ref) { return "params"; }
+    if ft.len1!=0 {
+        let k=m.val_types[ft.start1+ft.len1-1].kind;
+        if k==wtype::ValKind.V128 || (rust && ft.len1==1 && (k==wtype::ValKind.I64 || k==wtype::ValKind.F64)) {
+            return "params";
+        }
+    }
+    if ft.len2>1 || (ft.len2==1 && m.val_types[ft.start2].kind==wtype::ValKind.V128) { return "results"; }
+    return "";
+}
+
 fn library_fixed_target(m: const wdec::Module&, funcs: const i64[:], name: const u8[:], arg: bool) -> i64 {
     var target: i64 = -1;
     for ex in m.exports {

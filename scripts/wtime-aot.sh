@@ -22,33 +22,40 @@ rust_tool() (
         CARGO_ENCODED_RUSTFLAGS="-Ctarget-cpu=$cpu" "$@"
 )
 unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
-input= cache= prev= backend= rt= jobs= lib= toolchain=1.99.0 cpu=native limit=3600
-first=yes
-for item do
-    if [ "$first" = yes ]; then
-        first=no
-        if [ "$item" = build ]; then continue; fi
-    fi
-    if [ -n "$prev" ]; then
-        case "$prev" in
-            --backend) backend=$item ;;
-            --cache) cache=$item ;;
-            --toolchain) toolchain=$item ;;
-            --target-cpu) cpu=$item ;;
-            --time-limit) limit=$item ;;
-            --rt) rt=$item ;;
-            --jobs) jobs=$item ;;
+# The compiler validates build options before any cache or toolchain
+# work. Its plan holds only flags and indices into the original argv.
+# Preserve trailing newlines in filenames through command substitution.
+compile() {
+    reply=$("$DIR/wtime-aot.elf" --allow-files / --allow-env '*' -- "$@" && printf .)
+    reply=${reply%.}
+}
+input= cache= rt= jobs= toolchain=1.99.0 cpu=native limit=3600
+case "${1-}" in
+    build|-*|'')
+        compile --host-plan "$@"
+        case "$reply" in
+            "plan "*) ;;
+            *) printf '%s' "$reply"; exit 0 ;;
         esac
-        prev=
-    else
-        case "$item" in
-            --cdylib|--blot-cdylib) lib=1 ;;
-            --backend|--cache|--rt|--toolchain|--target-cpu|--time-limit|--jobs|--module-path|--name|--c-opt|--init-export|--pgo-gen|--pgo-use|-o) prev=$item ;;
-            -*) ;;
-            *) if [ -z "$input" ]; then input=$item; fi ;;
-        esac
-    fi
-done
+        read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg <<EOF
+${reply#plan }
+EOF
+        i=0
+        for item do
+            i=$((i+1))
+            case "$i" in
+                "$module_arg") input=$item ;;
+                "$cache_arg") cache=$item ;;
+                "$rt_arg") rt=$item ;;
+                "$cpu_arg") cpu=$item ;;
+                "$jobs_arg") jobs=${item#+} ;;
+                "$limit_arg") limit=$item ;;
+                "$toolchain_arg") toolchain=$item ;;
+            esac
+        done
+        ;;
+    *) input=$1 ;;
+esac
 # goosew's file API cannot inspect size before reading. Preserve the
 # spelling of the module name separately from its resolved input file.
 unset WTIME_INPUT_SIZE WTIME_INPUT_REAL WTIME_CACHE_ROOT WTIME_CACHE_REFRESH
@@ -107,9 +114,6 @@ if [ "${1-}" = build ]; then
         trap 'rm -rf -- "$WTIME_C_STAGE"' EXIT
         export WTIME_C_STAGE WTIME_C_TOOLCHAIN
     elif [ "$backend" = rust ]; then
-        case "$cpu" in ''|-*|*[!0-9A-Za-z._-]*) echo 'wtime-aot build: --target-cpu takes a CPU name' >&2; exit 2 ;; esac
-        case "$limit" in ''|*[!0-9.]*) echo 'wtime-aot build: --time-limit takes a positive number of seconds' >&2; exit 2 ;; esac
-        case "$jobs" in *[!0-9]*) echo 'wtime-aot build: --jobs takes a number' >&2; exit 2 ;; esac
         WTIME_RUST_STAGE=$(realpath -- "$(mktemp -d)")
         trap 'rm -rf -- "$WTIME_RUST_STAGE"' EXIT
         WTIME_RUST_TOOLCHAIN=$(
@@ -120,7 +124,7 @@ if [ "${1-}" = build ]; then
             for config in "${CARGO_HOME:-$HOME/.cargo}"/config "${CARGO_HOME:-$HOME/.cargo}"/config.toml; do
                 if [ -f "$config" ]; then sha256sum -- "$config"; fi
             done
-            if [ -z "$lib" ] && [ -n "$rt" ]; then
+            if [ "$lib" = 0 ] && [ -n "$rt" ]; then
                 (cd -- "$rt" && sha256sum Cargo.toml && find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
             fi
         )
@@ -167,12 +171,7 @@ cleanup_c() {
     if [ -n "$tmp" ]; then rm -f -- "$tmp" "$tmp.sha256"; fi
 }
 
-# Preserve trailing newlines in filenames through command substitution.
-compile() {
-    reply=$("$DIR/wtime-aot.elf" --allow-files / --allow-env '*' -- --host-publish "$@" && printf .)
-    reply=${reply%.}
-}
-compile "$@"
+compile --host-publish "$@"
 case "$reply" in
     "hit "*)
         if immutable "${reply#hit }" 555; then
@@ -180,7 +179,7 @@ case "$reply" in
             exit 0
         fi
         export WTIME_CACHE_REFRESH=1
-        compile "$@"
+        compile --host-publish "$@"
         ;;
 esac
 case "$reply" in

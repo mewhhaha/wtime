@@ -38,6 +38,7 @@ struct A64Fixup {
 }
 
 root struct A64Asm {
+    memory_trap: i64 = -1,
     traps: i64[20] = [0; 20],
     words: u32[>..] = [],
     rodata: u8[>..] = [],
@@ -219,14 +220,15 @@ fn a64_rodata(a: A64Asm&, rd: u32, data: const u8[:]) {
     a64_add_imm(a,true,rd,rd,0);
 }
 
-fn a64_patch(a: A64Asm&) -> bool {
-    let ro = (a.words.len*4+4095)/4096;
+fn a64_patch(a: A64Asm&, packed: bool = false) -> bool {
+    let ro = if packed { -1 } else { (a.words.len*4+4095)/4096 };
     for i in a.ro_refs.len/2 {
         let w = a.ro_refs[i*2];
-        let offset = a.ro_refs[i*2+1];
+        let offset = a.ro_refs[i*2+1] + (if packed { ELF_PACKED_RO as i64 } else { 0 });
         let pages = ro + offset/4096 - w/1024;
-        if pages >= 1048576 { return false; }
-        a.words[w] |= (((pages as u32) & 3)<<29) | (((pages as u32)>>2)<<5);
+        if pages < -1048576 || pages >= 1048576 { return false; }
+        let imm = (pages as! u32)&0x1fffff;
+        a.words[w] |= ((imm&3)<<29) | ((imm>>2)<<5);
         a.words[w+1] |= ((offset%4096) as u32)<<10;
     }
     for fx in a.fixups {
