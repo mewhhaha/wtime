@@ -420,7 +420,14 @@ def main() -> int:
                              args.opt, "-o", str(host_wasm)], Path(src).name, parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
-        write_launcher(out_dir / name, elf_path.name)
+        if name == "wtime-cli" and linux_x64:
+            cli_out = out_dir / name
+            if cli_out.exists() or cli_out.is_symlink():
+                cli_out.unlink()
+            shutil.copyfile(elf_path, cli_out)
+            cli_out.chmod(cli_out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        else:
+            write_launcher(out_dir / name, elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(
             f"{'built' if rebuilt else 'reused'} {name} -> {display_path(elf_path)} "

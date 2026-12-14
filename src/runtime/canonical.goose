@@ -192,6 +192,42 @@ fn intern_module_types(eng: Engine&, m: const wdec::Module&) -> wtype::Error {
     return wtype::err_ok();
 }
 
+// Zero-allocation fast check for metadata-only commands (`check` / `exports`):
+// proves `intern_module_types` on a fresh Engine will succeed without building an Engine.
+fn module_types_fit_simple(m: const wdec::Module&, limits: const wtype::ResourceLimits&) -> bool {
+    if m.subtypes.len > limits.max_canonical_types || m.subtypes.len >= 0x80000000 { return false; }
+    var total_bytes: i64 = 0;
+    for g in m.type_groups {
+        if g.len == 0 { continue; }
+        var work = limits.max_type_work - g.len;
+        total_bytes += g.len * TYPE_BYTES;
+        if total_bytes > limits.max_canonical_type_bytes { return false; }
+        for i in g.start..g.start + g.len {
+            let t = m.subtypes[i];
+            if t.comp_kind != wtype::CompositeKind.Func || t.has_super || t.has_descriptor || t.has_describes {
+                return false;
+            }
+            work -= t.len1 + t.len2 + 1;
+            if work < 0 { return false; }
+            total_bytes += (t.len1 + t.len2) * VALUE_BYTES;
+            if total_bytes > limits.max_canonical_type_bytes { return false; }
+            for j in t.start1..t.start1 + t.len1 {
+                let v = m.val_types[j];
+                if v.kind == wtype::ValKind.Ref && (v.ref_type.heap.kind == wtype::HeapKind.Defined || v.ref_type.heap.kind == wtype::HeapKind.ExactDefined) {
+                    return false;
+                }
+            }
+            for j in t.start2..t.start2 + t.len2 {
+                let v = m.val_types[j];
+                if v.kind == wtype::ValKind.Ref && (v.ref_type.heap.kind == wtype::HeapKind.Defined || v.ref_type.heap.kind == wtype::HeapKind.ExactDefined) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 fn canonical_id(eng: const Engine&, mod_id: i64, idx: u32) -> CanonicalTypeId {
     let me = eng.modules[mod_id];
     return CanonicalTypeId { engine: eng.engine_id, index: eng.canonical_ids[me.subtypes_start + idx] };

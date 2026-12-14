@@ -257,9 +257,11 @@ fn main() {
 
         // Engine::compile also enforces canonical type budgets for
         // metadata-only requests, without retaining function bodies here.
-        var metadata = wrt::Engine { config: cfg, pool: m, .. };
-        let ec = wrt::intern_module_types(metadata, m);
-        if !wtype::err_is_ok(ec) { fail_wtime(ec); }
+        if !wrt::module_types_fit_simple(m, cfg.limits) {
+            var metadata = wrt::Engine { config: cfg, pool: m, .. };
+            let ec = wrt::intern_module_types(metadata, m);
+            if !wtype::err_is_ok(ec) { fail_wtime(ec); }
+        }
 
         if cmd == "check" {
             cli_output("valid\n");

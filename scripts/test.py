@@ -497,6 +497,85 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
         run([aot, wasm, "--backend", "x64", "-o", str(native)])
         run([str(native)], expect=result)
 
+    # A branch keeps the target arguments and discards intermediate values.
+    # Test the taken and untaken paths with a value below the target block.
+    for taken, result in [(0, 35), (1, 21)]:
+        verify(encode(f"branch_height{taken}", f"""(module
+          (func (export "_start") (result i32)
+            i32.const 16
+            block (result i32)
+              i32.const 14 i32.const 5 i32.const {taken} br_if 0
+              i32.add
+            end
+            i32.add))"""), result)
+
+    # The table entries leave different numbers of intermediate operands
+    # behind. Include the default path and both ends of the jump table.
+    for index, result in [(0, 33), (5, 16), (6, 16)]:
+        verify(encode(f"table_height{index}", f"""(module
+          (func (export "_start") (result i32) (local i32)
+            i32.const 16
+            block
+              i32.const 17
+              block
+                i32.const 35 i32.const {index} br_table 0 1 0 1 0 1 1
+              end
+              local.set 0
+            end
+            local.get 0 i32.add))"""), result)
+
+    # A constant with nonzero upper bits must survive spilling while all
+    # scratch registers hold other values.
+    verify(encode("wide_spill", """(module
+      (global i64 (i64.const 7))
+      (func (export "_start") (result i32)
+        i64.const 4294967327
+        global.get 0 global.get 0 global.get 0 global.get 0 global.get 0
+        block end
+        i64.add i64.add i64.add i64.add i64.add
+        i64.const 4294967362 i64.eq))"""), 1)
+
+    # The guard writes its condition into a parameter. Returning that
+    # parameter is an identity only if it was not overwritten.
+    for slot, flag, result in [(0, 0, 0), (1, 0, 37), (1, 1, 52)]:
+        verify(encode(f"guard{slot}_{flag}", f"""(module
+          (global i32 (i32.const {flag}))
+          (func $f (param i32 i32) (result i32)
+            block loop
+              global.get 0 local.set {slot}
+              loop
+                local.get {slot} i32.eqz br_if 2
+                i32.const 52 return
+              end
+            end end
+            local.get 0)
+          (func (export "_start") (result i32)
+            i32.const 37 i32.const 5 call $f))"""), result)
+
+    # Both parameters stay live across the branch and the indirect return
+    # from a host function. Exercise both paths with the same calculation.
+    for boundary, imports, code in [
+        ("if", "", "local.get 0 if i32.const 77 i32.const 1 br_if 0 drop end"),
+        ("tail", """
+          (import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32)))
+          (memory 1)
+          (func $wrapper (result i32) i32.const 0 i32.const 4 return_call $args)
+        """, "call $wrapper drop"),
+    ]:
+        wasm = encode(f"live_params_{boundary}", f"""(module {imports}
+          (func $f (param i32 i32) (result i32)
+            {code}
+            local.get 0 local.get 0 i32.add local.get 0 i32.add
+            local.get 1 local.get 1 i32.add local.get 1 i32.add i32.add)
+          (func (export "_start") (result i32)
+            i32.const 1 i32.const 5 call $f))""")
+        if not imports:
+            verify(wasm, 18)
+        else:
+            native = tmp / "tail_host.elf"
+            run([aot, wasm, "--backend", "x64", "-o", str(native)])
+            run([str(native)], expect=18)
+
     # Read the induction variable on both sides of its update. Cover even
     # and odd trip counts, first-step wrap, overshoot, and a single iteration.
     for width, start, stride, bound in [(32, 1, 3, 14), (64, 4, 2, 15), (64, -1, 1, 4), (32, 9, 2, 4)]:
@@ -736,7 +815,7 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     # Verify a standalone cached executable, including both conversion
     # trap kinds. The copy must preserve the overlapping source bytes.
     from check_run_limits import encode
-    for value, reason in (("nan", "invalid conversion to integer"), ("inf", "integer overflow")):
+    for value, reason in (("nan", "invalid integer conversion"), ("inf", "integer overflow")):
         scalar = encode(conf, tmp, '(memory 1) (data (i32.const 0) "ABCDE")',
                         "i32.const 1 i32.const 0 i32.const 4 memory.copy "
                         "i32.const 1 i32.load i32.const 0x44434241 i32.ne if unreachable end "

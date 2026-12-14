@@ -127,7 +127,9 @@ fn x64_try_scalar(a: X64Asm&, m: const wdec::Module&, bi: i64) -> bool {
     let repeat = x64_new_label(a);
     let otherwise = x64_new_label(a);
     x64_mov_rm(a, wide, RDI, RSP, 8);
+    if reduction != 0 { x64_push(a, RSI); }
     x64_call(a, entry);
+    if reduction != 0 { x64_pop(a, RSI); }
     x64_mov_mr(a, true, RSP, 8, RAX);
     x64_ret(a);
 

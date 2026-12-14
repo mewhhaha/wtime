@@ -33,6 +33,7 @@ import aot.store_arrays;
 import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_scalar;
+import aot.x64_vreg;
 import aot.x64_float;
 import aot.x64_tables;
 import aot.pgo;
@@ -57,16 +58,6 @@ import validate.subtype;
 // Callees save RBP below the return address. Arguments start at RBP+16,
 // last argument first. A v128 uses two contiguous slots, low half first.
 // Locals grow down from RBP. The epilogue replaces arguments with results.
-
-struct X64Block {
-    opcode: u16 = 0,
-    start_lbl: i64 = 0,
-    else_lbl: i64 = -1,
-    end_lbl: i64 = 0,
-    arity: i64 = 0,
-    is_loop: bool = false,
-    outer_handler: i64 = -1,
-}
 
 fn x64_emit_trap_stub(a: X64Asm&, exit_lbl: i64, text: const u8[:]) -> i64 {
     let lbl = x64_new_label(a);
@@ -177,17 +168,6 @@ fn x64_emit_import_stub(
     return lbl;
 }
 
-struct X64Traps {
-    bounds: i64,
-    overflow: i64,
-    divide: i64,
-    table_bounds: i64,
-    bad_call: i64,
-    unreachable: i64,
-    invalid_conversion: i64,
-    unaligned: i64,
-}
-
 // A label consumes the block parameters. A loop branch supplies new
 // parameters, whereas a branch to the end supplies the block results.
 fn store_save_height(a: X64Asm&, slot: i32, params: i64) {
@@ -220,7 +200,7 @@ fn x64_tail_frame(a: X64Asm&, argc: i64, incoming: i32) {
     // when the next activation needs more argument space.
     let dest = 16+incoming-(8*argc) as i32;
     x64_mov_rm(a,true,R11,RBP,8);
-    x64_mov_rm(a,true,R10,RBP,0);
+    x64_mov_rm(a,true,RCX,RBP,0);
     for i in argc {
         let pos = ((argc-1-i)*8) as i32;
         x64_mov_rm(a,true,RAX,RSP,pos);
@@ -228,7 +208,7 @@ fn x64_tail_frame(a: X64Asm&, argc: i64, incoming: i32) {
     }
     x64_mov_rr(a,true,RSP,RBP);
     x64_add_ri(a,true,RSP,if a.tail_args > 0 { 16 } else { dest });
-    x64_mov_rr(a,true,RBP,R10);
+    x64_mov_rr(a,true,RBP,RCX);
     x64_push(a,R11);
 }
 
@@ -319,6 +299,9 @@ fn x64_compile_func(
     inline_body: bool = false,
     library_stack_trap: i64 = -1,
     debug_info: bool = false,
+    guard_funcs: const GuardFuncInfo[:] = [],
+    // Callers that did not inspect the whole module must allow host tail calls.
+    host_tail: bool = true,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -335,8 +318,9 @@ fn x64_compile_func(
     let recording = pgo.path.len != 0;
     let store = store_stack_trap >= 0;
     let checked = store || library_stack_trap >= 0;
-    let controls = checked || a.exceptions || a.native_gc;
-    let optimize = !controls && !recording && (!pgo.mixed || pgo.hot[body_idx]);
+    let managed = checked || a.exceptions || a.native_gc;
+    let controls = managed || body.needs_stack_restore;
+    let optimize = !managed && !recording && (!pgo.mixed || pgo.hot[body_idx]);
     var flow = ProfileFlow {};
     if recording { x64_count(a, 40 + body_idx * 8); }
     // The recursive scalar lowering has multiple untracked stack frames.
@@ -379,28 +363,82 @@ fn x64_compile_func(
             a.code.resize(start,0);
         }
     }
+    var vs = X64VState {};
+    if optimize && !debug_info && !inline_body {
+        let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+            first_memory.limits.min << first_memory.page_size_log2
+        } else { 0 };
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo.mixed && !recording);
+    }
+
     a.frame_push = a.code.len;
-    // Prologue: save RBP, set RBP = RSP, allocate local slots
+    // Prologue: save RBP, set RBP = RSP, allocate local slots + callee-saved reg slots
     x64_push(a, RBP);
     x64_mov_rr(a, true, RBP, RSP);
-    if frame_bytes > 0 {
-        x64_sub_ri(a, true, RSP, frame_bytes);
+    let save_bytes = (vs.saved_regs.len * 8) as! i32;
+    let alloc_bytes = frame_bytes + save_bytes;
+    if alloc_bytes > 0 {
+        x64_sub_ri(a, true, RSP, alloc_bytes);
+    }
+    if save_bytes > 0 {
+        vs.save_base_disp = 0 - (frame_bytes + 8);
+        vs_emit_save_callee(a, vs);
     }
     // Caller and local slots have the same ordering, including vector halves.
     // Expanded leaves save the caller's frame pointer but have no return PC.
     let arg_base: i32 = if inline_body { 8 } else { 16 };
-    for i in 0..(param_bytes / 8) {
-        let src_disp = arg_base + incoming - ((i + 1) * 8) as i32;
-        let dst_disp = (0 - (i + 1) * 8) as! i32;
-        x64_mov_rm(a, true, RAX, RBP, src_disp);
-        x64_mov_mr(a, true, RBP, dst_disp, RAX);
-    }
-    // Zero-initialize declared locals
-    if body.locals_len > 0 {
-        x64_xor_rr(a, false, RAX, RAX);
-        for i in (param_bytes / 8)..(frame_bytes / 8) {
+    if vs.active {
+        for i in 0..fn_ty.len1 {
+            if offsets[i + 1] - offsets[i] == 16 {
+                let d0 = offsets[i] + 8;
+                let d1 = offsets[i + 1];
+                x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d0);
+                x64_mov_mr(a, true, RBP, 0 - d0, RAX);
+                x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d1);
+                x64_mov_mr(a, true, RBP, 0 - d1, RAX);
+            } else {
+                let src_disp = arg_base + incoming - offsets[i + 1];
+                let dst_disp = 0 - offsets[i + 1];
+                let lr = vs.local_reg[i];
+                if lr >= 0 {
+                    let r = lr as! u8;
+                    x64_mov_rm(a, true, r, RBP, src_disp);
+                    if vs.has_clobbers && vs.local_ro[i] {
+                        x64_mov_mr(a, true, RBP, dst_disp, r);
+                    }
+                } else {
+                    x64_mov_rm(a, true, RAX, RBP, src_disp);
+                    x64_mov_mr(a, true, RBP, dst_disp, RAX);
+                }
+            }
+        }
+        var zeroed_rax = false;
+        for i in fn_ty.len1..total_locs {
+            let lr = vs.local_reg[i];
+            if lr >= 0 {
+                x64_xor_rr(a, false, lr as! u8, lr as! u8);
+            } else {
+                if !zeroed_rax { x64_xor_rr(a, false, RAX, RAX); zeroed_rax = true; }
+                x64_mov_mr(a, true, RBP, 0 - offsets[i + 1], RAX);
+                if offsets[i + 1] - offsets[i] == 16 {
+                    x64_mov_mr(a, true, RBP, 0 - (offsets[i] + 8), RAX);
+                }
+            }
+        }
+    } else {
+        for i in 0..(param_bytes / 8) {
+            let src_disp = arg_base + incoming - ((i + 1) * 8) as i32;
             let dst_disp = (0 - (i + 1) * 8) as! i32;
+            x64_mov_rm(a, true, RAX, RBP, src_disp);
             x64_mov_mr(a, true, RBP, dst_disp, RAX);
+        }
+        // Zero-initialize declared locals
+        if body.locals_len > 0 {
+            x64_xor_rr(a, false, RAX, RAX);
+            for i in (param_bytes / 8)..(frame_bytes / 8) {
+                let dst_disp = (0 - (i + 1) * 8) as! i32;
+                x64_mov_mr(a, true, RBP, dst_disp, RAX);
+            }
         }
     }
 
@@ -434,8 +472,21 @@ fn x64_compile_func(
         let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
         if ip < skip_until { continue; }
         if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
+            if vs.active { vs_flush(a, vs, offsets); }
+            let code_mark = a.code.len;
+            if vs.active {
+                if vs.pinned_locals.len > 0 { vs_spill_caller(a, vs, offsets, true); }
+                x64_push(a, R8); x64_push(a, R9); x64_push(a, R10);
+            }
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
-            if skip_until > ip { continue; }
+            if skip_until > ip {
+                if vs.active {
+                    x64_pop(a, R10); x64_pop(a, R9); x64_pop(a, R8);
+                    if vs.pinned_locals.len > 0 { vs_reload_caller(a, vs, offsets, true); }
+                }
+                continue;
+            }
+            if vs.active { a.code.resize(code_mark, 0); }
         }
         var ins = m.insns[ip];
         if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
@@ -480,6 +531,7 @@ fn x64_compile_func(
             memory = ins.a;
         }
         if memory != 0 {
+            if vs.active { vs_flush(a, vs, offsets); }
             let mt,_ = wdec::mod_memory_type(m,memory);
             memory64 = mt.index_type == wtype::IndexType.I64;
             if store { store_select_memory(a,memory); }
@@ -493,7 +545,20 @@ fn x64_compile_func(
             // A different Store may grow the memory while we are running.
             store_mem_regs(a);
         }
-        let save_slot = -frame_bytes - (blocks.len * 8) as i32;
+        var vs_reloaded = false;
+        if vs.active && steps.len == 0 {
+            let handled, next_ip = vs_step(a, vs, m, ip, body.insns_start + body.insns_len, offsets, blocks, traps, memory, memory64, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls);
+            if handled {
+                if next_ip > ip + 1 { skip_until = next_ip; }
+                continue;
+            }
+            vs_flush(a, vs, offsets);
+            if vs.pinned_locals.len > 0 && vs_clobbers(ins, m.imported_funcs, vs.callee_saved_calls) {
+                vs_spill_caller(a, vs, offsets, false);
+                vs_reloaded = true;
+            }
+        }
+        let save_slot = -alloc_bytes - (blocks.len * 8) as i32;
         var arity: i64 = 0;
         var params: i64 = 0;
         if controls && ((op >= 2 && op <= 4) || op == 0x1f) {
@@ -613,14 +678,26 @@ fn x64_compile_func(
             } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
         } else if op == 0x0E {
             x64_pop(a, RAX);
-            for k in 0..wdec::pool_len(ins) {
-                let lbl_d = m.u32_pool[ins.pool_start + k];
-                let target = blocks[blocks.len - 1 - (lbl_d as i64)];
-                x64_cmp_ri(a, false, RAX, k as! i32);
-                x64_jcc(a, CC_E, if target.is_loop { target.start_lbl } else { target.end_lbl });
-            }
+            let n_tbl = wdec::pool_len(ins);
             let def_t = blocks[blocks.len - 1 - (ins.b as i64)];
-            x64_jmp(a, if def_t.is_loop { def_t.start_lbl } else { def_t.end_lbl });
+            let def_lbl = if def_t.is_loop { def_t.start_lbl } else { def_t.end_lbl };
+            if n_tbl >= 6 {
+                var targets: i64[>..] = [];
+                for k in 0..n_tbl {
+                    let lbl_d = m.u32_pool[ins.pool_start + k];
+                    let target = blocks[blocks.len - 1 - (lbl_d as i64)];
+                    targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
+                }
+                x64_emit_br_table_pic(a, targets, def_lbl, spectre);
+            } else {
+                for k in 0..n_tbl {
+                    let lbl_d = m.u32_pool[ins.pool_start + k];
+                    let target = blocks[blocks.len - 1 - (lbl_d as i64)];
+                    x64_cmp_ri(a, false, RAX, k as! i32);
+                    x64_jcc(a, CC_E, if target.is_loop { target.start_lbl } else { target.end_lbl });
+                }
+                x64_jmp(a, def_lbl);
+            }
         } else if op == 0x0F {
             x64_jmp(a, epilogue_lbl);
         } else if store && (op == 0x10 || op == 0x12) && ins.a < a.leaves.len && a.leaves[ins.a].end != 0 {
@@ -642,6 +719,7 @@ fn x64_compile_func(
             }
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             native_gc_leave(a,native_slot);
+            if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
             x64_tail_frame(a,argc,incoming);
             x64_jmp(a,func_lbls[ins.a]);
         } else if op == 0x10 {
@@ -679,11 +757,12 @@ fn x64_compile_func(
             if dispatch.len == 0 { dispatch.resize(m.subtypes.len, -1); }
             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
             if op == 0x13 || op == 0x15 {
-                x64_mov_rr(a,true,RDX,RAX);
+                x64_mov_rr(a,true,RDI,RAX);
                 let ty = m.subtypes[ins.a];
                 native_gc_leave(a,native_slot);
+                if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
                 x64_tail_frame(a,x64_value_slots(m,ty.start1,ty.len1),incoming);
-                x64_mov_rr(a,true,RAX,RDX);
+                x64_mov_rr(a,true,RAX,RDI);
                 x64_jmp(a,dispatch[ins.a]);
                 continue;
             }
@@ -1293,6 +1372,9 @@ fn x64_compile_func(
             a.next_map += 1;
             a.collect_return = -1;
         }
+        if vs_reloaded {
+            vs_reload_caller(a, vs, offsets, false);
+        }
         if memory != 0 {
             if store { store_mem_regs(a); }
             else {
@@ -1302,11 +1384,13 @@ fn x64_compile_func(
         }
     }
 
+    if vs.active { vs_flush(a, vs, offsets); }
     a.frame_end = a.code.len;
     x64_bind(a, epilogue_lbl);
     native_gc_leave(a,native_slot);
     if result_slots <= 1 {
         if result_slots == 1 { x64_pop(a, RAX); }
+        if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
         a.code.push(0xc9); // leave
         if inline_body {
             if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
@@ -1315,7 +1399,8 @@ fn x64_compile_func(
     } else {
         // Copy from high to low addresses in case results overlap the frame.
         if !inline_body { x64_mov_rm(a, true, R11, RBP, 8); }
-        x64_mov_rm(a, true, R10, RBP, 0);
+        x64_mov_rm(a, true, RCX, RBP, 0);
+        if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
         let dest = arg_base + incoming - (result_slots * 8) as i32;
         for i in result_slots {
             let off = ((result_slots - 1 - i) * 8) as i32;
@@ -1324,7 +1409,7 @@ fn x64_compile_func(
         }
         x64_mov_rr(a, true, RSP, RBP);
         x64_add_ri(a, true, RSP, dest);
-        x64_mov_rr(a, true, RBP, R10);
+        x64_mov_rr(a, true, RBP, RCX);
         if !inline_body {
             x64_push(a, R11);
             if a.exceptions { x64_xor_rr(a,false,R11,R11); }
@@ -1342,6 +1427,7 @@ fn x64_compile_func(
         x64_bind(a,label);
         fixed_constructor(a,m,key/2,field_offsets,store_slots[key/2],canon_count,alloc_fail,spectre,key%2 == 1);
     }
+    if vs.cold_stubs.len > 0 { vs_emit_cold_stubs(a, vs, offsets); }
     return wtype::err_ok();
 }
 
@@ -1645,7 +1731,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     let limits = wtype::limits_default();
     let ed = wdec::decode_module(bytes, features, limits, lib);
     if !wtype::err_is_ok(ed) { return ed; }
-    let ev = wval::validate_module(lib, features, limits);
+    let ev = wval::validate_for_codegen(lib, features, limits);
     if !wtype::err_is_ok(ev) { return ev; }
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(lib) { labels.push(x64_new_label(a)); }
@@ -1858,7 +1944,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         table_bounds: if library { xl_trap(a,landing,3) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n") },
         bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n") },
         unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n") },
-        invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n") },
+        invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid integer conversion\n") },
         // The original executable reports protocol message 13 here.
         unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n") },
     };
@@ -1894,6 +1980,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     // Bind import stubs
     var imp_f_idx: i64 = 0;
     var sparse_host = false;
+    var direct_cli = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
@@ -1908,6 +1995,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             if guards && i < wrappers.len && wrappers[i] >= 0 {
                 let name = wdec::mod_slice(m, imp.name_span);
                 if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
+                if name == "wt_cli_input" { direct_cli = true; }
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
@@ -1959,11 +2047,16 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     var debug = GuestDebug {};
     // The standalone argv slot is unused in a Library Protocol context.
     if cdylib { a.profile_base = 24; }
+    var guard_funcs: GuardFuncInfo[>..] = [];
+    let host_tail = vs_has_host_tail(m);
+    if !host_tail && !a.exceptions && !a.native_gc && pgo.path.len == 0 && !pgo.mixed && !debug_info {
+        vs_detect_guard_funcs(m, vectors, guard_funcs);
+    }
     for ordinal in m.bodies.len {
         let bi = pgo_body(pgo,ordinal);
         let entry = a.code.len;
         let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
-            -1,-1,[],spectre,-1,heap.slots,segments,0,allocation,heap.fields,false,stack_trap,debug_info);
+            -1,-1,[],spectre,-1,heap.slots,segments,0,allocation,heap.fields,false,stack_trap,debug_info,guard_funcs,host_tail);
         if !wtype::err_is_ok(e) { return e; }
         if debug_info {
             guest_x64_frame(debug,entry,a.frame_push,a.frame_end,a.code.len,
@@ -2135,7 +2228,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     x64_mov_rr(a, true, R15, RSP);       // ctx at R15
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 1024);      // globals at R14
-    host_options(a);
+    if direct_cli { host_cli_options(a); } else { host_options(a); }
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,context_bytes as i32) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }

@@ -98,7 +98,7 @@ python3 -B scripts/check_cli.py /path/to/rust/target/release
 
 The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 263 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup and the end of conditional blocks, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
 
-On Linux x64, the public `wtime-cli` launcher uses `wtime-cli.host.elf` and ignores SIGPIPE so a closed output pipe can be handled as successful termination. The private Linux reader checks regular file size before allocating module storage. It reads at most the selected byte limit plus one from the same descriptor, including for streams and growing files. The [CLI comparison](../scripts/check_cli.py) adds 18 Linux checks for input path errors, sparse files, standard input, closed pipes and a full output device. The direct `wtime-cli.elf` bootstrap uses whole-file reads and checks the limit after reading. The previous compiler lacks a ranged file read import.
+On Linux x64, the public `wtime-cli` is a copy of the native `wtime-cli.host.elf`. It accepts CLI arguments directly and ignores SIGPIPE so a closed pipe ends output successfully. The private linker selects this entry point for the CLI reader. Use `wtime-cli.elf` for the bootstrap host options. The private Linux reader checks regular file size before allocating module storage. It reads at most the selected byte limit plus one from the same descriptor, including for streams and growing files. The [CLI comparison](../scripts/check_cli.py) adds 18 Linux checks for input path errors, sparse files, standard input, closed pipes and a full output device. The direct `wtime-cli.elf` bootstrap uses whole-file reads and checks the limit after reading. The previous compiler lacks a ranged file read import.
 
 The end-to-end suite also builds [a decoder test program](../src/test_decoder.goose) using the same two compilers. It checks all 584 assigned encodings and 93 reserved samples from the opcode ledger with the immediates used by Rust's t008 test. It decodes the nine generated Wasm modules for t024. These checks cover instruction dispatch and binary decoding. They do not measure execution coverage.
 
@@ -509,6 +509,22 @@ Run each with `cargo test --locked --no-fail-fast --manifest-path tools/wtime-<n
 Run `python3 -B scripts/check_aot_cli.py /path/to/rust-checkout` after building Goose. The script runs the original Rust `x64_cli.rs` tests first, then recompiles the same tests with the binary path pointed at the Goose launcher. Rust supplies the independent profile reader. A failure from either suite makes the script exit nonzero.
 
 Rust passed 9/9. Goose originally failed 9/9. The publication and guard changes brought Goose to 3/9. The standalone clock and host changes brought Goose to 4/9. The numeric library brought Goose to 5/9, covering AArch64 artifact production, cache and CLI behavior, guard option validation, standalone clock policy and the combined standalone test. The process library brought Goose to 8/9. With profile generation and use, both compilers now pass 9/9. This covers the CLI integration tests only. The Rust AOT unit tests, host and runtime in the inventory above require separate checks. The combined standalone test covers stdin and arguments, memory64 SIMD, integer printing, abort, trap reporting, float formatting and benchmark input. The original x64 tests inspect AArch64 ELF headers without exercising those guest binaries.
+
+#### Standalone x64 operand and call checks
+
+The [x64 register emitter](../src/aot/x64_vreg.goose) keeps scalar operands in registers, defers constant and local loads, and writes pending operands to the machine stack before entering a shared code path. During validation, the compiler records whether a branch can discard operands below its label arguments. In that case the emitter saves block heights below the register save area and restores them on entry to a loop or exit from a block. Direct calls can preserve pinned locals across functions. A module with a possible tail call to an import uses caller saves because control can return directly from the host.
+
+Run `python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli`. The [optimized execution checks](../scripts/test.py) compare the default CLI, metered source execution, Rust and standalone x64 exit values for import-free examples. The WASI tail call runs as a standalone executable. During development, five small standalone modules using `proc_exit` exposed these differences against Rust `2fe6f48`. Each now returns the Rust value.
+
+| Case | Before correction | Rust and corrected Goose |
+| --- | ---: | ---: |
+| Early exit after overwriting parameter zero | 37 | 0 |
+| Large constant below five live registers | 90 | 66 |
+| Taken branch discarding one extra operand | 17 | 16 |
+| Read-only parameters live across a conditional | 3 | 18 |
+| Read-only parameters live across a tail call to `args_sizes_get` | 15 | 18 |
+
+The regression tests also cover both paths of a conditional with a result, and a branch table with targets at different heights. The constant test checks all 64 bits before returning a boolean.
 
 #### AOT options and entry points
 

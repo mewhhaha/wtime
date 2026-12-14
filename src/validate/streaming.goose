@@ -454,52 +454,96 @@ fn sv_validate_body(
     var cur_unreach = false;
     var body_insns: i64 = 0;
 
-    // Keep the cursor and stack height in registers across straight-line
-    // scalar instructions. Stop before a slow immediate or stack growth,
+    // Keep the cursor, stack height, and local slice views in registers across
+    // straight-line scalar instructions. Stop before a slow immediate or stack growth,
     // leaving that opcode for the full dispatch below.
     let mem_tag: u8 = if n_mems == 0 { 255 } else if ctx.mem_is64[0] { SV_I64 } else { SV_I32 };
+    let locals: const u8[:] = ctx.locals;
+    let glob_tag: const u8[:] = ctx.glob_tag;
     while pos < end {
-        var pc = pos;
-        var top = vsp;
-        let capacity = ctx.vstack.len;
-        while pc + 2 < end && top < capacity {
-            let code = bytes[pc];
-            let imm = bytes[pc + 1];
-            if imm >= 128 && (code < 0x6A || code > 0x8A) { break; }
-            if code == 0x20 {
-                if (imm as i64) >= n_locals { return SV_FALLBACK; }
-                ctx.vstack[top] = ctx.locals[imm];
-                top += 1;
-                pc += 2;
-            } else if code == 0x41 || code == 0x42 {
-                ctx.vstack[top] = if code == 0x41 { SV_I32 } else { SV_I64 };
-                top += 1;
-                pc += 2;
-            } else if code == 0x21 || code == 0x22 {
-                if top <= cur_h || (imm as i64) >= n_locals || ctx.vstack[top - 1] != ctx.locals[imm] { break; }
-                if code == 0x21 { top -= 1; }
-                pc += 2;
-            } else if (code >= 0x6A && code <= 0x78) || (code >= 0x7C && code <= 0x8A) {
-                let t: u8 = if code < 0x7C { SV_I32 } else { SV_I64 };
-                if top < cur_h + 2 || ctx.vstack[top - 1] != t || ctx.vstack[top - 2] != t { break; }
-                top -= 1;
-                pc += 1;
-            } else if code == 0x29 || code == 0x28 {
-                if top <= cur_h || ctx.vstack[top - 1] != mem_tag || imm > code - 0x26 || bytes[pc + 2] >= 128 { break; }
-                ctx.vstack[top - 1] = if code == 0x29 { SV_I64 } else { SV_I32 };
-                pc += 3;
-            } else if code == 0x3A || code == 0x36 || code == 0x37 {
-                let t: u8 = if code == 0x37 { SV_I64 } else { SV_I32 };
-                let align: u8 = if code == 0x3A { 0 } else { code - 0x34 };
-                if top < cur_h + 2 || ctx.vstack[top - 1] != t || ctx.vstack[top - 2] != mem_tag
-                    || imm > align || bytes[pc + 2] >= 128 { break; }
-                top -= 2;
-                pc += 3;
-            } else { break; }
-            body_insns += 1;
+        {
+            let vstack: u8[:] = ctx.vstack;
+            let capacity = vstack.len;
+            var pc = pos;
+            var top = vsp;
+            while pc + 2 < end && top < capacity {
+                let code = bytes[pc];
+                let imm = bytes[pc + 1];
+                if code == 0x20 {
+                    if imm >= 128 { break; }
+                    if (imm as i64) >= n_locals { return SV_FALLBACK; }
+                    vstack[top] = locals[imm];
+                    top += 1;
+                    pc += 2;
+                } else if code == 0x41 || code == 0x42 {
+                    if imm >= 128 { break; }
+                    vstack[top] = if code == 0x41 { SV_I32 } else { SV_I64 };
+                    top += 1;
+                    pc += 2;
+                } else if code == 0x21 || code == 0x22 {
+                    if imm >= 128 || top <= cur_h || (imm as i64) >= n_locals || vstack[top - 1] != locals[imm] { break; }
+                    if code == 0x21 { top -= 1; }
+                    pc += 2;
+                } else if code == 0x23 {
+                    if imm >= 128 || (imm as i64) >= n_globals { break; }
+                    let gt = glob_tag[imm];
+                    if gt == 255 { break; }
+                    vstack[top] = gt;
+                    top += 1;
+                    pc += 2;
+                } else if code == 0x1A {
+                    if top <= cur_h { break; }
+                    top -= 1;
+                    pc += 1;
+                } else if (code >= 0x6A && code <= 0x78) || (code >= 0x7C && code <= 0x8A) {
+                    let t: u8 = if code < 0x7C { SV_I32 } else { SV_I64 };
+                    if top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != t { break; }
+                    top -= 1;
+                    pc += 1;
+                } else if code == 0x45 || code == 0x50 {
+                    let t: u8 = if code == 0x45 { SV_I32 } else { SV_I64 };
+                    if top <= cur_h || vstack[top - 1] != t { break; }
+                    vstack[top - 1] = SV_I32;
+                    pc += 1;
+                } else if (code >= 0x46 && code <= 0x4F) || (code >= 0x51 && code <= 0x5A) {
+                    let t: u8 = if code < 0x50 { SV_I32 } else { SV_I64 };
+                    if top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != t { break; }
+                    vstack[top - 2] = SV_I32;
+                    top -= 1;
+                    pc += 1;
+                } else if code == 0xA7 {
+                    if top <= cur_h || vstack[top - 1] != SV_I64 { break; }
+                    vstack[top - 1] = SV_I32;
+                    pc += 1;
+                } else if code == 0xAC || code == 0xAD {
+                    if top <= cur_h || vstack[top - 1] != SV_I32 { break; }
+                    vstack[top - 1] = SV_I64;
+                    pc += 1;
+                } else if code == 0x29 || code == 0x28 {
+                    if imm >= 128 || top <= cur_h || vstack[top - 1] != mem_tag || imm > code - 0x26 || bytes[pc + 2] >= 128 { break; }
+                    vstack[top - 1] = if code == 0x29 { SV_I64 } else { SV_I32 };
+                    pc += 3;
+                } else if code == 0x2D {
+                    if imm != 0 || top <= cur_h || vstack[top - 1] != mem_tag || bytes[pc + 2] >= 128 { break; }
+                    vstack[top - 1] = SV_I32;
+                    pc += 3;
+                } else if code == 0x3A || code == 0x36 || code == 0x37 {
+                    let t: u8 = if code == 0x37 { SV_I64 } else { SV_I32 };
+                    let align: u8 = if code == 0x3A { 0 } else { code - 0x34 };
+                    if imm >= 128 || top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != mem_tag
+                        || imm > align || bytes[pc + 2] >= 128 { break; }
+                    top -= 2;
+                    pc += 3;
+                } else if code == 0xFD && allow_simd && imm == 29 {
+                    if top <= cur_h || vstack[top - 1] != SV_V128 || bytes[pc + 2] >= 2 { break; }
+                    vstack[top - 1] = SV_I64;
+                    pc += 3;
+                } else { break; }
+                body_insns += 1;
+            }
+            pos = pc;
+            vsp = top;
         }
-        pos = pc;
-        vsp = top;
         if pos >= end { return SV_FALLBACK; }
         let op = bytes[pos];
         pos += 1;
@@ -520,7 +564,7 @@ fn sv_validate_body(
                 idx = v;
             }
             if (idx as i64) >= n_locals { return SV_FALLBACK; }
-            let tag = ctx.locals[idx];
+            let tag = locals[idx];
             if op != 0x20 {
                 if vsp > cur_h {
                     vsp -= 1;
@@ -533,8 +577,8 @@ fn sv_validate_body(
                 }
             }
             if op != 0x21 {
-                if vsp >= ctx.vstack.len && !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) {
-                    return SV_FALLBACK;
+                if vsp >= ctx.vstack.len {
+                    if !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) { return SV_FALLBACK; }
                 }
                 ctx.vstack[vsp] = tag;
                 vsp += 1;
@@ -551,8 +595,8 @@ fn sv_validate_body(
                     if !ok { return SV_FALLBACK; }
                 }
             }
-            if vsp >= ctx.vstack.len && !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) {
-                return SV_FALLBACK;
+            if vsp >= ctx.vstack.len {
+                if !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) { return SV_FALLBACK; }
             }
             ctx.vstack[vsp] = if op == 0x41 { SV_I32 } else { SV_I64 };
             vsp += 1;

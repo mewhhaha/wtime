@@ -36,8 +36,10 @@ struct FunctionBounds {
 
 root struct ValState {
     collect_bounds: bool = false,
-    record_vectors: bool = false,
+    record_codegen: bool = false,
     vector_ops: i64[>..] = [],
+    needs_stack_restore: bool = false,
+    restore_bodies: i64[>..] = [],
     record_roots: bool = false,
     native_boxes: bool = false,
     fuel_points: bool = false,
@@ -1098,6 +1100,7 @@ fn begin_body(
     let body = m.bodies[body_idx];
 
     st.current = FunctionBounds {};
+    st.needs_stack_restore = false;
     st.stack.clear();
     st.ctrls.clear();
     st.block_types.clear();
@@ -1358,6 +1361,9 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             let ls, ll = label_types_span(target);
             let ep = pop_block_types(m, st, ls, ll);
             if !wtype::err_is_ok(ep) { return ep; }
+            // The label arguments are already popped. Anything above the
+            // destination height is discarded on the taken path only.
+            if st.stack.len > target.height { st.needs_stack_restore = true; }
             if op == 0x0C {
                 set_unreachable(st);
             } else {
@@ -1383,6 +1389,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                 if tll != dll {
                     return wtype::err_new(wtype::ErrorKind.Validation, "br_table label arity mismatch");
                 }
+                if st.stack.len > t.height + tll { st.needs_stack_restore = true; }
                 // Check the actual branch arguments against every target.
                 // The default label may have a broader reference type, or
                 // the stack may be polymorphic after unreachable.
@@ -1402,6 +1409,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                     }
                 }
             }
+            if st.stack.len > def_target.height + dll { st.needs_stack_restore = true; }
             let ep = pop_block_types(m, st, dls, dll);
             if !wtype::err_is_ok(ep) { return ep; }
             set_unreachable(st);
@@ -1497,7 +1505,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
         } else if op == 0x1A {
             // drop
             let operand, e = pop_any(st);
-            if st.record_vectors && operand.vt.kind == wtype::ValKind.V128 { st.vector_ops.push(ip); }
+            if st.record_codegen && operand.vt.kind == wtype::ValKind.V128 { st.vector_ops.push(ip); }
             if !wtype::err_is_ok(e) { return e; }
         } else if op == 0x1B {
             // select (untyped)
@@ -1507,7 +1515,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             if !wtype::err_is_ok(e2) { return e2; }
             let v1, e1 = pop_any(st);
             if !wtype::err_is_ok(e1) { return e1; }
-            if st.record_vectors && (v1.vt.kind == wtype::ValKind.V128 || v2.vt.kind == wtype::ValKind.V128) {
+            if st.record_codegen && (v1.vt.kind == wtype::ValKind.V128 || v2.vt.kind == wtype::ValKind.V128) {
                 st.vector_ops.push(ip);
             }
             if !v1.unknown && !v2.unknown {
@@ -1836,6 +1844,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             if op == 0xD5 {
                 let ep = pop_block_types(m, st, ls, ll);
                 if !wtype::err_is_ok(ep) { return ep; }
+                if st.stack.len > target.height { st.needs_stack_restore = true; }
                 let epu = push_block_types(st, ls, ll, max_stack);
                 if !wtype::err_is_ok(epu) { return epu; }
                 if !v.unknown {
@@ -1849,6 +1858,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                 if ll < 1 { return wtype::err_new(wtype::ErrorKind.Validation, "br_on_non_null target must expect reference"); }
                 let ep = pop_block_types(m, st, ls, ll - 1);
                 if !wtype::err_is_ok(ep) { return ep; }
+                if st.stack.len > target.height { st.needs_stack_restore = true; }
                 let epu = push_block_types(st, ls, ll - 1, max_stack);
                 if !wtype::err_is_ok(epu) { return epu; }
             }
@@ -2391,7 +2401,7 @@ fn validate_for_runtime(m: wdec::Module&, features: const wtype::FeatureSet&, li
 // width. Preserve that information for the native stack emitter.
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
     fuel: bool = false, native_boxes: bool = false) -> wtype::Error {
-    var st = ValState { record_vectors: true, collect_bounds: true, native_boxes: native_boxes, fuel_points: fuel, record_roots: fuel, .. };
+    var st = ValState { record_codegen: true, collect_bounds: true, native_boxes: native_boxes, fuel_points: fuel, record_roots: fuel, .. };
     for ty in m.subtypes {
         // Non-final function hierarchies also require the native type
         // display, including modules that only re-export a subtype.
@@ -2420,6 +2430,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
         m.root_maps_complete = st.record_roots;
         m.root_maps.append(st.root_maps);
         m.root_words.append(st.root_words);
+        for bi in st.restore_bodies { m.bodies[bi].needs_stack_restore = true; }
         for ip in st.vector_ops { m.insns[ip].aux = 1; }
         retain_bounds(m,st.bounds);
     }
@@ -2542,6 +2553,7 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
         }
         let eb = validate_function_body(m, features, limits, bi, st);
         if !wtype::err_is_ok(eb) { return eb; }
+        if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
         if st.collect_bounds { st.bounds.push(st.current); }
     }
 

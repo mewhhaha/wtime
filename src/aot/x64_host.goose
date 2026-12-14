@@ -253,6 +253,64 @@ fn host_options(a: X64Asm&) {
     x64_mov_mr(a, true, R15, 24, R9);
 }
 
+// Direct standalone CLI startup: ignore SIGPIPE natively via rt_sigaction and pass
+// all arguments directly without host-option parsing or a /bin/sh wrapper.
+fn host_cli_options(a: X64Asm&) {
+    let done = x64_new_label(a);
+    host_timestamp(a, CLOCK_ORIGIN);
+    x64_mov_mr(a, true, R15, START_NS, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
+    x64_mov_mr(a, true, R15, DIR_COUNT, RAX);
+    x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
+    x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
+    x64_mov_mr(a, true, R15, PROGRAM, RAX);
+    x64_mov_rr(a, true, RAX, R8);
+    x64_shift_imm(a, true, 4, RAX, 3);
+    x64_add_rr(a, true, RAX, R9);
+    x64_add_ri(a, true, RAX, 8);
+    x64_mov_mr(a, true, R15, ENVP, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, RESERVING, RAX);
+    x64_mov_ri32(a, RAX, 268435456);
+    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
+    // Grant "/" to DIR_FDS[0] so wt_cli_input preserves native kernel path resolution
+    let slash_off = x64_add_rodata(a, "/");
+    a.rodata.push(0);
+    x64_mov_rodata_addr(a, RDI, slash_off);
+    x64_mov_ri32(a, RSI, 0x90000); // O_DIRECTORY | O_CLOEXEC
+    x64_mov_ri32(a, RAX, 2); // SYS_open
+    x64_syscall(a);
+    let no_root = x64_new_label(a);
+    x64_cmp_ri(a, true, RAX, 0);
+    x64_jcc(a, CC_L, no_root);
+    x64_mov_mr(a, true, R15, DIR_FDS, RAX);
+    x64_mov_ri32(a, RAX, 1);
+    x64_mov_mr(a, true, R15, DIR_COUNT, RAX);
+    x64_bind(a, no_root);
+    // rt_sigaction(SIGPIPE=13, {SIG_IGN=1, 0, 0, 0}, NULL, 8)
+    x64_sub_ri(a, true, RSP, 32);
+    x64_mov_ri32(a, RAX, 1);
+    x64_mov_mr(a, true, RSP, 0, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, RSP, 8, RAX);
+    x64_mov_mr(a, true, RSP, 16, RAX);
+    x64_mov_mr(a, true, RSP, 24, RAX);
+    x64_mov_ri32(a, RDI, 13);
+    x64_mov_rr(a, true, RSI, RSP);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_mov_ri32(a, R10, 8);
+    x64_mov_ri32(a, RAX, 13);
+    x64_syscall(a);
+    x64_add_ri(a, true, RSP, 32);
+    host_next_arg(a, done); // program name
+    x64_mov_mr(a, true, R15, PROGRAM, RSI);
+    x64_bind(a, done);
+    x64_mov_mr(a, true, R15, 16, R8);
+    x64_mov_mr(a, true, R15, 24, R9);
+}
+
 // Write to RDI. An interrupted or short write can leave a suffix to retry.
 fn host_write(a: X64Asm&) {
     let again = x64_new_label(a);

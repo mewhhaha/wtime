@@ -15,7 +15,14 @@ fn http_bytes(ctx: const Preview2&, buf: HttpBuf) -> const u8[:] {
 }
 
 fn free_http_block(ctx: Preview2&, buf: HttpBuf) {
-    if buf.cap > 0 { ctx.http_free.push(FreeHttpBlock { start: buf.start, cap: buf.cap }); }
+    if buf.cap <= 0 { return; }
+    for i in ctx.http_free.len {
+        if ctx.http_free[i].cap == 0 {
+            ctx.http_free[i] = FreeHttpBlock { start: buf.start, cap: buf.cap };
+            return;
+        }
+    }
+    ctx.http_free.push(FreeHttpBlock { start: buf.start, cap: buf.cap });
 }
 
 // The adapter's byte arena is transient. Keep message bytes in reusable
@@ -30,8 +37,7 @@ fn http_put(ctx: Preview2&, buf: HttpBuf&, data: const u8[:], append: bool = fal
         for i in ctx.http_free.len {
             if ctx.http_free[i].cap == cap {
                 start = ctx.http_free[i].start;
-                ctx.http_free[i] = ctx.http_free[ctx.http_free.len-1];
-                ctx.http_free.resize(ctx.http_free.len-1, FreeHttpBlock {});
+                ctx.http_free[i].cap = 0;
                 break;
             }
         }

@@ -181,6 +181,8 @@ struct FunctionBodyRec {
     // Recorded by runtime and codegen validation. Counts are Wasm values and frames.
     stack_peak: i64 = 0,
     maximum_nesting: i64 = 0,
+    // Codegen needs a saved block height if a taken edge discards operands.
+    needs_stack_restore: bool = false,
 }
 
 struct BranchHintRec {
