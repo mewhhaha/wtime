@@ -160,14 +160,55 @@ fn store_save(a: X64Asm&) {
     x64_push(a,R15);
 }
 
-fn store_restore(a: X64Asm&) {
+fn store_pop_saved(a: X64Asm&) {
     x64_pop(a,R15);
     x64_pop(a,R14);
     x64_pop(a,R13);
     x64_pop(a,R12);
     x64_pop(a,RBP);
     x64_pop(a,RBX);
+}
+
+fn store_restore(a: X64Asm&) {
+    store_pop_saved(a);
     x64_ret(a);
+}
+
+// RAX is a checked StoreFuncRef. When this is the outermost body of
+// a Store definition, hand its caller's return PC directly to the new
+// target. A nested call first needs the adapter that translates the
+// Store results back to the operand stack of its suspended caller.
+fn store_tail_transfer(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, incoming: i32) {
+    let nested = x64_new_label(a);
+    x64_mov_rr(a,true,R10,RBP);
+    x64_add_ri(a,true,R10,16+incoming);
+    x64_cmp_rr(a,true,R10,RBX);
+    x64_jcc(a,CC_NE,nested);
+    var args: StoreSlot[>..] = [];
+    if store_layout(m,ty,false,args) > 0 {
+        // The target copies overflow arguments before any re-entry.
+        // The existing return spill buffer belongs to our caller.
+        x64_mov_rm(a,true,R10,R15,144);
+        x64_mov_rm(a,true,R11,R10,216);
+        x64_test_rr(a,true,R11,R11);
+        x64_jcc(a,CC_E,nested);
+        x64_mov_mr(a,true,R10,208,R11);
+    }
+    store_pack(a,args,RSP,0,true,R11);
+    x64_mov_rr(a,true,RSP,RBX);
+    store_pop_saved(a);
+    x64_mov_rm(a,true,R10,RAX,8);
+    x64_mov_rm(a,true,RAX,RAX,0);
+    let enter = x64_new_label(a);
+    x64_cmp_rr(a,true,R15,R10);
+    x64_jcc(a,CC_E,enter);
+    x64_mov_rr(a,true,R15,R10);
+    x64_mov_rm(a,true,R14,R15,0);
+    x64_mov_rm(a,true,R10,R15,24);
+    x64_mov_rm(a,true,R13,R10,8);
+    x64_bind(a,enter);
+    a.code.append("\xff\xe0"); // jmp rax
+    x64_bind(a,nested);
 }
 
 fn store_mem_regs(a: X64Asm&) {

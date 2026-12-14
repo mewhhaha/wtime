@@ -53,8 +53,6 @@ LAYOUT_GAPS = {
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
 UNSUPPORTED = (
-    "cross_instance_tail_calls_preserve_the_suspended_callers_context",
-    "local_indirect_tail_calls_reuse_frames_and_stack_arguments",
     "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
     "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
     "exact_defined_enforced_in_host_global_table_and_imports",
@@ -62,6 +60,8 @@ UNSUPPORTED = (
     "shared_memory_multithreaded_atomics_wait_notify_and_grow",
 )
 STORE_CASES = (
+    "cross_instance_tail_calls_preserve_the_suspended_callers_context",
+    "local_indirect_tail_calls_reuse_frames_and_stack_arguments",
     "compact_v3_large_frame_roots_survive_minor_and_major_gc",
     "multi_module_r_and_p_linking_globals_tables_memory_and_multivalue",
     "generational_minor_gc_write_barriers_preserve_old_to_young_edges",
@@ -118,6 +118,25 @@ def outline_values(source):
             + source[values:end])
 
 
+def tail_pairs(source):
+    # The original builds the caller through a specialized Rust API,
+    # so replacing Module::new only exercises a Goose callee. Also run
+    # the original assertions with a Goose caller and each callee.
+    start = source.index("fn check_suspended_caller(")
+    body = source.index("    let r = parse_wat(", start)
+    end = source.index("\n}", body) + 2
+    caller = "Module::new_with_store_context_restore(engine, &p, policy)"
+    callee = "Module::new(engine, &r)"
+    test = source[body:end]
+    assert test.count(caller) == test.count(callee) == 1
+    test = test.replace(caller, "compile_image(engine, &p)")
+    return "".join(
+        f"\n#[test]\nfn goose_caller_{name}_callee() {{\n    let engine = &default_engine();\n"
+        + test.replace(callee, constructor)
+        for name, constructor in (("goose", "compile_image(engine, &r)"), ("rust", callee))
+    )
+
+
 def check_gaps(binary, host, env, allow_known):
     failures = []
     for case in (*LAYOUT_GAPS, *UNSUPPORTED):
@@ -158,7 +177,7 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
     for case in cases:
         assert f"fn {case}()" in source, case
     adapted = tmp / f"{suite}.rs"
-    extra = ROOT_CHECK if suite == "store_suite" else ""
+    extra = ROOT_CHECK + tail_pairs(source) if suite == "store_suite" else ""
     if extra:
         source += spill_values(source) + outline_values(source)
     adapted.write_text(source.replace("Module::new(", "compile_image(") + ADAPTER + extra)
@@ -178,8 +197,10 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
         subprocess.run([exe, "--test-threads=1", "--exact", *selected],
                        cwd=host, env=env, check=True, timeout=120)
     if extra:
-        print("Checking nested stack roots on both compilers", flush=True)
-        subprocess.run([binary, "--exact", "nested_roots"], cwd=host, env=env, check=True, timeout=30)
+        print("Checking nested stack roots and cross-instance tail calls", flush=True)
+        subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots",
+                        "goose_caller_rust_callee", "goose_caller_goose_callee"],
+                       cwd=host, env=env, check=True, timeout=30)
         # All module compilations use the same private input and output paths.
         subprocess.run([binary, "--test-threads=1", "--exact", "spill_values", "outline_values", "--nocapture"],
                        cwd=host, env=env, check=True, timeout=30)

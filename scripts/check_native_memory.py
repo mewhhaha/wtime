@@ -1,4 +1,4 @@
-"""Run locked multi-memory scripts with both native Store compilers and linkers."""
+"""Run locked multi-memory and tail-call scripts with both Store compilers and linkers."""
 import argparse
 from collections import Counter
 import ctypes as c
@@ -19,41 +19,59 @@ SPECTEST = """(module
   (global (export "global_i32") i32 (i32.const 666))
   (table (export "table") 10 20 funcref)
   (func (export "print"))
+  (func (export "print_i32_f32") (param i32 f32))
   (func (export "print_i32") (param i32)))"""
 
 
-def cases(tmp, cache):
+def cases(tmp, cache, tails):
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     out = {}
     for item in lock["files"]:
-        if not item["path"].startswith("spec/test/core/multi-memory/"):
+        prefix = "return_call" if tails else "multi-memory/"
+        if not item["path"].startswith("spec/test/core/" + prefix):
             continue
         source = cache / item["path"]
         if sha256(source.read_bytes()).hexdigest() != item["sha256"]:
             raise ValueError(f"unlocked spec file {source}")
         path = tmp / (source.stem + ".json")
-        subprocess.run(["wast2json", source, "-o", path], check=True)
+        flags = ["--enable-all"] if tails else []
+        subprocess.run(["wast2json", *flags, source, "-o", path], check=True)
         out[source.stem] = json.loads(path.read_text())["commands"]
-    assert len(out) == 41
+    assert len(out) == (3 if tails else 41)
+    if tails:
+        fixture = ROOT / "tests/fixtures/c-api/tail-links.wast"
+        path = tmp / "tail-links.json"
+        subprocess.run(["wast2json", "--enable-all", fixture, "-o", path], check=True)
+        commands = json.loads(path.read_text())["commands"]
+        # WABT 1.0.42 writes the unindexed (ref.func) matcher as 0.
+        assert '(assert_return (invoke "reference") (ref.func))' in fixture.read_text()
+        assert commands[1]["expected"] == [{"type": "funcref", "value": "0"}]
+        commands[1]["expected"][0]["value"] = "nonnull"
+        out[fixture.stem] = commands
     wat = tmp / "spectest.wat"
     wat.write_text(SPECTEST)
     subprocess.run(["wat2wasm", wat, "-o", tmp / "spectest.wasm"], check=True)
     return out
 
 
-def compile_images(tmp, scripts, path, rust):
+def compile_images(tmp, scripts, path, rust, tails):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
     assert engine, message(lib, err)
     images = {}
     rejected = 0
+    text_cases = 0
     blocked = set()
     try:
         for name, commands in [("fixture", [{"filename": "spectest.wasm", "line": 0, "type": "module"}]),
                                *scripts.items()]:
             for cmd in commands:
                 if "filename" not in cmd:
+                    continue
+                if cmd.get("module_type") == "text":
+                    assert cmd["type"] == "assert_malformed"
+                    text_cases += 1
                     continue
                 file = tmp / cmd["filename"]
                 raw = file.read_bytes()
@@ -77,8 +95,9 @@ def compile_images(tmp, scripts, path, rust):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    print(f"{path}: {len(images)-1} modules compiled, {rejected} invalid rejected, blocked {sorted(blocked)}")
-    assert len(images)-1 + len(blocked) == 120 and rejected == 4
+    print(f"{path}: {len(images)-1} modules compiled, {rejected} invalid rejected, "
+          f"{text_cases} text cases excluded, blocked {sorted(blocked)}")
+    assert (len(images)-1 + len(blocked), rejected, text_cases) == ((13, 46, 11) if tails else (120, 4, 0))
     return images, blocked
 
 
@@ -125,8 +144,10 @@ def check(cmd, actual):
         return actual == "error " + cmd["text"]
     if op == "assert_trap":
         text = cmd["text"]
-        if text == "uninitialized element":
+        if text in ("uninitialized element", "null function reference"):
             text = "indirect call type mismatch"
+        elif text == "undefined element":
+            text = "out of bounds table access"
         return actual == "trap " + text
     if op == "module":
         return actual == "ok"
@@ -135,6 +156,10 @@ def check(cmd, actual):
         return False
     for value, expected in zip(values, cmd["expected"]):
         kind, bits = value.split(":")
+        if kind == "funcref":
+            if expected != {"type": kind, "value": bits}:
+                return False
+            continue
         if not Val(KINDS.index(kind), int(bits)).matches(expected):
             return False
     return True
@@ -166,11 +191,11 @@ def check_rollback(tmp, client, library, provider):
     print("Goose Store recovered the last page after a partial allocation failed")
 
 
-def run(tmp, cache, root, library, rust_client, goose_client):
-    scripts = cases(tmp, cache)
+def run(tmp, cache, root, library, rust_client, goose_client, tails):
+    scripts = cases(tmp, cache, tails)
     rust = root / "tools/wtime-c-api/target/debug/libwtime_c_api.so"
     for path in (rust, library):
-        images, blocked = compile_images(tmp, scripts, path, path == rust)
+        images, blocked = compile_images(tmp, scripts, path, path == rust, tails)
         diagnostics = {}
         for client in (rust_client, goose_client):
             counts = Counter()
@@ -199,15 +224,21 @@ def run(tmp, cache, root, library, rust_client, goose_client):
                         counts[cmd["type"]] += 1
             required = Counter(module=78, assert_unlinkable=22, assert_uninstantiable=20,
                                assert_return=484, action=49, assert_trap=238)
+            if tails:
+                required = Counter(module=13, assert_return=110, assert_trap=11)
             for name, line in blocked:
                 command = next(c for c in scripts[name] if c["line"] == line)
                 required[command["type"]] -= 1
             if counts != required or failures:
                 raise AssertionError((client.name, counts, failures[:10]))
             host = "Rust" if client == rust_client else "Goose"
+            if tails:
+                print(f"{host} Store passed 119 locked tail-call actions including 11 traps, "
+                      "plus 2 linked fixture checks")
+                continue
             print(f"{host} Store passed 771 actions, {counts['module']} instantiations, "
                   f"22 link errors and {counts['assert_uninstantiable']} initialization traps")
-        if path == library:
+        if path == library and not tails:
             check_rollback(tmp, goose_client, library, images["spectest.wasm"])
 
 
@@ -223,7 +254,8 @@ def main():
         tmp = Path(work)
         rust = build_store_client(args.rust_store, tmp, "simd")
         goose = build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot)
-        run(tmp, args.cache, args.rust_store, args.library, rust, goose)
+        for tails in (False, True):
+            run(tmp, args.cache, args.rust_store, args.library, rust, goose, tails)
 
 
 if __name__ == "__main__":

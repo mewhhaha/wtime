@@ -70,6 +70,8 @@ fn main() {
                             Val::I64(x) => print!(" i64:{}", x as u64),
                             Val::F32(x) => print!(" f32:{x}"),
                             Val::F64(x) => print!(" f64:{x}"),
+                            Val::FuncRef(None) => print!(" funcref:null"),
+                            Val::FuncRef(Some(_)) => print!(" funcref:nonnull"),
                             _ => panic!("unexpected result"),
                         }
                     }

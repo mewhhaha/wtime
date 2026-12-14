@@ -197,22 +197,30 @@ The [Store comparison](../scripts/check_store_original.py) builds two original t
 python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run
 ```
 
-By default the comparison exits unsuccessfully with the nine failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
+By default the comparison exits unsuccessfully with the seven failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
 
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
-| `store_suite.rs` | 33/33 | 24/33 | 19 |
+| `store_suite.rs` | 33/33 | 26/33 | 19 |
 
 Both array tests originally failed to compile for Goose. They check every element of i8, i16, i32, i64 and v128 arrays. Construction and fill cover lengths 0 through 35. Copy covers lengths 0 through 65 with overlapping ranges and distinct arrays. The [linked vector fixture](../tests/fixtures/precompiled/gc-vector.wat) also checks alignment, initialization and mutation of vector fields across two modules.
 
 The [validator](../src/validate/validator.goose) records traced reference slots before calls and allocations. The [emitter](../src/aot/store_object.goose) publishes compact V3 stack maps in the Store descriptor. A moving collector can update live locals and suspended operands, including across a change in tail-call argument width. The [nested test](../tests/fixtures/c-api/gc-roots.wat) forces collection with 20,000 allocations in a 64 KiB initial heap. Both compilers return 40,044. The original large-frame test checks 2,300 roots through minor and major collections. The [write barrier](../src/aot/store_gc.goose) marks the card containing an old object’s header on reference writes, including bulk writes. Before this change the generational and snapshot tests read 8,186 and 10,921 where they expected 333 and 9,001. Both now pass.
 
-Seven selected cases still fail to compile. They cover local and cross-instance indirect tail calls, a register relocation test using exceptions, custom descriptors, exact types and two atomic wait and notification cases. Shared memory declarations now survive serialization and two non-atomic tests run on the Rust host. The Goose native hosts still reject shared images.
+Five selected cases still fail to compile. They cover a register relocation test using exceptions, custom descriptors, exact types and two atomic wait and notification cases. Shared memory declarations now survive serialization and two non-atomic tests run on the Rust host. The Goose native hosts still reject shared images.
 
 Two more cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
 
 The Goose native host still allocates from a fixed 8 MiB heap and traps on exhaustion. Initializer expressions and external reference boxing do not request collection. Very large projections can exceed the compiler’s map budget and retain checked allocation failure. Mixed-compiler stacks with references held in registers across re-entry remain unverified.
+
+### Native tail calls on Linux x64
+
+The [native replay](../scripts/check_native_memory.py) runs the three hash-locked Core scripts for `return_call`, `return_call_indirect` and `return_call_ref` with the same command as the multi-memory checks below. Each compiler built all 11 valid modules and rejected 46 invalid binaries. All four compiler and Store combinations passed 108 returns and 11 traps, including mutual recursion up to 1,000,001 transfers. The native ABI reports a null function as an indirect call type mismatch and an undefined table element as out-of-bounds table access. The conformance runner separately checks 11 malformed text commands.
+
+The [Store call adapter](../src/aot/store_calls.goose) transfers the original return address and result buffer to the next target. Overflow arguments travel through the active Store’s tail argument buffer. A suspended operand-stack caller still needs an adapter to receive the results. The [linked fixture](../tests/fixtures/c-api/tail-links.wast) uses a typed tail call during initialization, then switches to a module with nine arguments for a 100,000-iteration loop. It also checks a non-null exported function reference. Both checks passed on all four combinations. The Goose host can recover a Store handle for an exported native function but still rejects unexported non-null references.
+
+Two original Store tests now pass. One alternates between typed references and a table with nine arguments. The second runs a cross-instance loop for 100,000 and 100,001 calls and reads the suspended caller’s memory and global after each return. The original uses a Rust-only constructor for the caller. The comparison also replays the assertions with a Goose caller and each compiler’s callee.
 
 ### Native multi-memory on Linux x64
 

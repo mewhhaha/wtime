@@ -421,6 +421,10 @@ fn x64_compile_func(
             x64_jmp(a, epilogue_lbl);
         } else if store && op == 0x12 {
             let target, _ = wdec::mod_func_type_idx(m,ins.a);
+            if ins.a < m.imported_funcs {
+                store_ref(a,ins.a);
+                store_tail_transfer(a,m,m.subtypes[target],incoming);
+            }
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             // Keep the original return address. Copy high slots first
             // when the next activation needs more argument space.
@@ -451,14 +455,17 @@ fn x64_compile_func(
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
-        } else if store && (op == 0x11 || op == 0x14) {
-            if op == 0x11 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
+        } else if store && (op == 0x11 || (op >= 0x13 && op <= 0x15)) {
+            let tail = op == 0x13 || op == 0x15;
+            if op == 0x11 || op == 0x13 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
             else { x64_pop(a,RAX); }
             store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
+            if tail { store_tail_transfer(a,m,m.subtypes[ins.a],incoming); }
             if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
             x64_call(a,dispatch[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
+            if tail { x64_jmp(a,epilogue_lbl); }
         } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
             if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
             else { x64_pop(a, RAX); }
@@ -1004,7 +1011,8 @@ fn x64_compile_func(
             let layout = m.root_maps[a.next_map];
             // The indirect selector or array length was consumed before
             // the call. Segment constructors still have their source offset.
-            let popped: u32 = if op == 0x11 || op == 0x14 || (op >= 0xfb06 && op <= 0xfb0a && op != 0xfb08) { 1 } else { 0 };
+            let popped: u32 = if op == 0x11 || (op >= 0x13 && op <= 0x15) ||
+                (op >= 0xfb06 && op <= 0xfb0a && op != 0xfb08) { 1 } else { 0 };
             if layout.words >= popped {
                 let base = (frame_bytes as u32)+(control_bytes as u32)+8*(layout.words-popped)+(call_padding as u32);
                 let start = a.roots.len;

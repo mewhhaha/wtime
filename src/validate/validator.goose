@@ -1198,7 +1198,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
         st.instruction = ip;
         let ins = m.insns[ip];
         let op = ins.opcode;
-        if st.record_roots && (op == 0x10 || op == 0x11 || op == 0x14 || op == 0xfb00 || op == 0xfb01 ||
+        if st.record_roots && (op == 0x10 || op == 0x11 || (op >= 0x13 && op <= 0x15) || op == 0xfb00 || op == 0xfb01 ||
             (op >= 0xfb06 && op <= 0xfb0a)) {
             record_operands(m,st,ip);
         }
@@ -2388,12 +2388,20 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
     for ty in m.subtypes {
         if ty.comp_kind == wtype::CompositeKind.Array || ty.comp_kind == wtype::CompositeKind.Struct {
             st.record_roots = true;
-            st.root_work = 16777216;
             break;
         }
     }
+    // A module can call a peer with a moving heap without defining
+    // any heap objects itself. Its suspended frames still need maps.
+    for v in m.val_types {
+        if v.kind == wtype::ValKind.Ref { st.record_roots = true; break; }
+    }
+    if st.record_roots { st.root_work = 16777216; }
     let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE);
     if wtype::err_is_ok(err) {
+        // A body containing only direct tail jumps has no suspended
+        // operands, even when the target's signature has references.
+        m.root_maps_complete = st.record_roots;
         m.root_maps.append(st.root_maps);
         m.root_words.append(st.root_words);
         for ip in st.vector_ops { m.insns[ip].aux = 1; }

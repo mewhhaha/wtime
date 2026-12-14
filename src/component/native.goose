@@ -269,7 +269,9 @@ fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
         if m.val_types[j].kind == wtype::ValKind.Ref || m.val_types[j].kind == wtype::ValKind.V128 { return true; }
     }
     for j in ty.start2..ty.start2+ty.len2 {
-        if m.val_types[j].kind == wtype::ValKind.Ref || m.val_types[j].kind == wtype::ValKind.V128 { return true; }
+        let v = m.val_types[j];
+        if v.kind == wtype::ValKind.V128 ||
+            (v.kind == wtype::ValKind.Ref && !waot::store_function_ref(m,v.ref_type.heap)) { return true; }
     }
     return false;
 }
@@ -391,7 +393,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             let direct = requires_native_peer(m,ty);
             if ty.len1 > 64 || ty.len2 > 64 || (!direct &&
                 (!wwasi::native_params(m,ty.start1,ty.len1,sig.params) ||
-                 !wwasi::native_params(m,ty.start2,ty.len2,sig.results))) {
+                 !wwasi::native_params(m,ty.start2,ty.len2,sig.results,true))) {
                 return link_error("unsupported native export signature");
             }
             let err = wrt::reserve_objects(s,1);
@@ -532,7 +534,28 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     }
     for i in func.host_results_len {
         let bits = binary::u64le(finished,offset+512+8*i);
-        s.stack.push(wwasi::native_value(s.host_val_types[func.host_results_start+i].kind,bits));
+        let vt = s.host_val_types[func.host_results_start+i];
+        if vt.kind != wtype::ValKind.Ref {
+            s.stack.push(wwasi::native_value(vt.kind,bits));
+            continue;
+        }
+        // Never expose a native code pointer as a Store handle.
+        if bits == 0 && vt.ref_type.nullable {
+            s.stack.push(wtype::val_default(vt));
+            continue;
+        }
+        var found = false;
+        for peer in inst.native_funcs {
+            if peer.record == bits && bits != 0 {
+                s.stack.push(wtype::val_ref(wrt::store_func_ref(s,peer.handle)));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            s.stack.resize(base,wtype::Value {});
+            return wtype::err_new(wtype::ErrorKind.Host,"unexported native function reference");
+        }
     }
     return wtype::err_ok();
 }

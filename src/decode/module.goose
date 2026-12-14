@@ -234,6 +234,7 @@ root struct Module {
     catches: CatchRec[>..] = [],
     resume_handlers: ResumeHandlerRec[>..] = [],
     local_types: wtype::ValType[>..] = [],
+    root_maps_complete: bool = false,
     root_maps: RootMap[>..] = [],
     root_words: u32[>..] = [],
 

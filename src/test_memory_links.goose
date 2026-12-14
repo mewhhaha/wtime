@@ -113,6 +113,12 @@ fn main() {
             var result: u8[>..] = [];
             result.append("ok");
             for v in s.stack {
+                if v.kind == wtype::ValKind.Ref {
+                    if v.ref_val.kind == wtype::RefKind.Null { result.append(" funcref:null"); }
+                    else if v.ref_val.kind == wtype::RefKind.Func { result.append(" funcref:nonnull"); }
+                    else { exit(12); }
+                    continue;
+                }
                 let kind = if v.kind == wtype::ValKind.I32 { "i32" } else if v.kind == wtype::ValKind.I64 { "i64" }
                     else if v.kind == wtype::ValKind.F32 { "f32" } else { "f64" };
                 format(result," ",kind,":",v.lo);

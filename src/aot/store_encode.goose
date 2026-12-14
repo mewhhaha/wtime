@@ -198,7 +198,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if el.items_len > 0 { ranges += 1; }
         } else { plan.elem_offsets.push(-1); }
     }
-    plan.mapped = plan.gc && m.root_maps.len > 0;
+    plan.mapped = plan.gc && m.root_maps_complete;
     // Callback re-entry can trigger moving GC while the caller is
     // suspended. Only publish such calls with maps for the entire module.
     if plan.gc && !component && !plan.mapped && m.imports.len > 0 &&

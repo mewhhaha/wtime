@@ -60,7 +60,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         } else if op >= 0xfb14 && op <= 0xfb19 {
             let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 && h.kind != wtype::HeapKind.ExactDefined { return false; }
-        } else if op > 5 && (op < 0x0b || op > 0x12) && op != 0x14 && (op < 0x1a || op > 0x1c) &&
+        } else if op > 5 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) { return false; }
@@ -126,7 +126,9 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_test_rr(a,false,RAX,RAX);
         x64_jcc(a,CC_NE,skip);
         store_debit(a,start_debit,fuel_trap);
-        if a.tail_args > 0 { x64_sub_ri(a,true,RSP,a.tail_args); }
+        // Start returns through the initializer's SysV status adapter,
+        // so its incoming area must end below the Store entry frame.
+        x64_sub_ri(a,true,RSP,a.tail_args+16);
         x64_call(a,labels[m.start_func]);
         x64_bind(a,skip);
     }

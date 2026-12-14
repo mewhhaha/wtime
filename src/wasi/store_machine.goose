@@ -48,7 +48,7 @@ fn store_hex(out: u8[>..]&, value: u64) {
     wtype::append_hex_padded(out,value,width);
 }
 
-fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span) -> bool {
+fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span, allow_funcs: bool = false) -> bool {
     if n != sig.end-sig.start { return false; }
     for i in n {
         let kind = m.val_types[at+i].kind;
@@ -57,6 +57,8 @@ fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span) -> b
         if kind == wtype::ValKind.I64 && code == 1 { continue; }
         if kind == wtype::ValKind.F32 && code == 2 { continue; }
         if kind == wtype::ValKind.F64 && code == 3 { continue; }
+        if allow_funcs && code == 1 && kind == wtype::ValKind.Ref &&
+            waot::store_function_ref(m,m.val_types[at+i].ref_type.heap) { continue; }
         return false;
     }
     return true;
@@ -150,7 +152,9 @@ fn native_gc_extra(m: const wdec::Module&) -> i64 {
 }
 
 fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: bool = false) -> FrameBounds {
-    var spill: i64 = 0;
+    // Linked modules use the active caller's StoreState. A tail transfer
+    // in a peer may need a wider signature than any in this module.
+    var spill: i64 = if shared { 64 } else { 0 };
     for ty in m.subtypes {
         if ty.comp_kind == wtype::CompositeKind.Func && ty.len1 > 6 && ty.len1-6 > spill { spill = ty.len1-6; }
     }
