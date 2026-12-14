@@ -17,10 +17,9 @@ let FIBER_STATE: u64 = 56;
 let FIBER_READY: u64 = 1;
 let FIBER_PARKED: u64 = 2;
 
-fn fiber_image(ptr: u64, fs: const wwasi::FiberStore&) -> bool {
-    var bytes: u8[>..] = [];
+fn fiber_bytes(fs: const wwasi::FiberStore&, bytes: u8[>..]&) {
     bytes.resize(64,0);
-    wwasi::put64(bytes,8,fs.generation);
+    wwasi::put64(bytes,8,fs.free_head);
     for handle in fs.handles {
         if handle.key == 0 { continue; }
         if handle.inner >= 0 {
@@ -41,6 +40,11 @@ fn fiber_image(ptr: u64, fs: const wwasi::FiberStore&) -> bool {
     wwasi::put64(bytes,48,bytes.len as u64);
     bytes.append(fs.bound);
     wwasi::put64(bytes,0,bytes.len as u64);
+}
+
+fn fiber_image(ptr: u64, fs: const wwasi::FiberStore&) -> bool {
+    var bytes: u8[>..] = [];
+    fiber_bytes(fs,bytes);
     let next = alloc(bytes.len as u64);
     if next == 0 { return false; }
     copy_out(next,bytes);
@@ -55,10 +59,10 @@ fn empty_fibers<Drive>() -> i64 {
     var offsets: i32[>..] = [];
     var stacks: wwasi::Fiber[>..] = [];
     var handles: wwasi::FiberHandle[>..] = [];
-    var generation: u64 = 0;
+    var free_head: u64 = 0;
     var bound: u8[>..] = [];
     var pool = wwasi::FiberPool {};
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound,pool };
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool };
     return Drive(fs);
 }
 
@@ -100,13 +104,12 @@ fn drop_fibers(image: u64, eng: u64) {
     release(image);
 }
 
-fn with_fibers<Drive>(ptr: u64, eng: u64) -> i64 {
-    let image = load(ptr);
+fn read_fibers<Drive>(image: u64) -> i64 {
     if image == 0 { return empty_fibers(Drive); }
     var data: u8[>..] = [];
     data.resize(load(image) as i64,0);
     copy_in(image,data);
-    var generation = load(image+8);
+    var free_head = load(image+8);
     let handles_at = load(image+16) as i64;
     let types_at = load(image+24) as i64;
     let tags_at = load(image+32) as i64;
@@ -121,9 +124,16 @@ fn with_fibers<Drive>(ptr: u64, eng: u64) -> i64 {
     var bound: u8[>..] = [];
     bound.append(data[bound_at..]);
     var pool = wwasi::FiberPool {};
-    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,generation,bound,pool };
-    let status = Drive(fs);
-    if !fiber_image(ptr,fs) {
+    var fs = wwasi::FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool };
+    return Drive(fs);
+}
+
+fn with_fibers<Drive>(ptr: u64, eng: u64) -> i64 {
+    let image = load(ptr);
+    if image == 0 { return empty_fibers(Drive); }
+    fn persist(fs: wwasi::FiberStore&) -> i64 {
+        let status = Drive(fs);
+        if fiber_image(ptr,fs) { return status; }
         release(image);
         save(ptr,0);
         read_stack_pool(eng,fs.pool);
@@ -131,5 +141,5 @@ fn with_fibers<Drive>(ptr: u64, eng: u64) -> i64 {
         write_stack_pool(eng,fs.pool);
         return 12;
     }
-    return status;
+    return read_fibers(image,persist);
 }

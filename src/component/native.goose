@@ -614,7 +614,7 @@ fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
     return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
-        inst.fiber_handles,inst.fiber_generation,inst.fiber_bound,inst.fiber_pool };
+        inst.fiber_handles,inst.fiber_free_head,inst.fiber_bound,inst.fiber_pool };
 }
 
 // A host import may request a full collection while its caller is parked.

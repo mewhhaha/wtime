@@ -239,7 +239,7 @@ root struct ComponentInstance {
     fiber_offsets: i32[>..] = [],
     fiber_stacks: wwasi::Fiber[>..] = [],
     fiber_handles: wwasi::FiberHandle[>..] = [],
-    fiber_generation: u64 = 0,
+    fiber_free_head: u64 = 0,
     fiber_bound: u8[>..] = [],
     native_ids: u32[>..] = [],
     native_descriptors: u8[>..] = [],

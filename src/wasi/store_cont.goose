@@ -49,6 +49,9 @@ struct Fiber {
 // inner to outer, inclusive. Rebinding always invalidates the old handle.
 struct FiberHandle {
     key: u64 = 0,
+    generation: u32 = 0,
+    next_free: u64 = 0,
+    residual: i64 = -1, // continuation signature after all binds
     func: u64 = 0,
     sig: i64 = -1,
     inner: i64 = -1,
@@ -73,7 +76,7 @@ struct FiberStore {
     offsets: i32[>..]&,
     stacks: Fiber[>..]&,
     handles: FiberHandle[>..]&,
-    generation: u64&,
+    free_head: u64&,
     bound: u8[>..]&,
     pool: FiberPool&,
 }
@@ -194,14 +197,30 @@ fn release_fibers(fs: FiberStore&) {
     }
 }
 
+// StoreSnapshot V3 records the generation and last type even for
+// consumed handles. Reuse slots in LIFO order and retire on overflow.
+fn fiber_vacate(fs: FiberStore&, slot: i64) {
+    let h = fs.handles[slot];
+    fs.handles[slot] = FiberHandle { generation: h.generation,residual: h.residual, .. };
+    if h.generation != 0xffffffff {
+        fs.handles[slot].next_free = fs.free_head;
+        fs.free_head = (slot+1) as u64;
+    }
+}
+
 fn fiber_insert(fs: FiberStore&, value: FiberHandle) -> u64 {
-    var free = fs.handles.len;
-    for item,i in fs.handles { if item.key == 0 { free = i; break; } }
-    fs.generation += 1;
-    let key = (fs.generation<<32)|((free+1) as u64);
-    if free == fs.handles.len { fs.handles.push(value); }
-    else { fs.handles[free] = value; }
-    fs.handles[free].key = key;
+    var slot = fs.handles.len;
+    var generation: u32 = 1;
+    if fs.free_head == 0 { fs.handles.push(value); }
+    else {
+        slot = (fs.free_head as i64)-1;
+        fs.free_head = fs.handles[slot].next_free;
+        generation = fs.handles[slot].generation+1;
+        fs.handles[slot] = value;
+    }
+    let key = ((generation as u64)<<32)|((slot+1) as u64);
+    fs.handles[slot].generation = generation;
+    fs.handles[slot].key = key;
     return key;
 }
 
@@ -210,7 +229,7 @@ fn fiber_insert(fs: FiberStore&, value: FiberHandle) -> u64 {
 // arguments. In the common case the prefix is already at the end.
 fn fiber_consume(fs: FiberStore&, slot: i64) {
     let span = fs.handles[slot].bound;
-    fs.handles[slot] = FiberHandle {};
+    fiber_vacate(fs,slot);
     let n = span.end-span.start;
     if n == 0 { return; }
     if span.end < fs.bound.len {
@@ -409,11 +428,12 @@ fn fiber_request(fs: FiberStore&, f: u8[:], current: i64&) -> u64 {
     let sig = fiber_type(fs,ctx,first);
     if sig < 0 { return 1; }
     if op == 0 {
-        let key = fiber_insert(fs,FiberHandle { func: raw,sig: sig, .. });
+        let key = fiber_insert(fs,FiberHandle { func: raw,sig: sig,residual: sig, .. });
         return fiber_handle(caller,key);
     }
     let slot = (raw&0xffffffff) as i64 - 1;
     if slot < 0 || slot >= fs.handles.len || fs.handles[slot].key != raw { return FIBER_CONSUMED; }
+    if fs.handles[slot].residual < 0 { fs.handles[slot].residual = sig; }
     var h = fs.handles[slot];
     let count = fs.types[sig].args;
     if op == 1 {
@@ -427,6 +447,7 @@ fn fiber_request(fs: FiberStore&, f: u8[:], current: i64&) -> u64 {
         var prefix: u8[>..] = [];
         prefix.append(fs.bound[h.bound.start..h.bound.end]);
         fiber_consume(fs,slot);
+        h.residual = dest;
         h.bound.start = fs.bound.len;
         fs.bound.append(prefix);
         fs.bound.append(payload[16..16+bytes]);
@@ -523,7 +544,7 @@ fn fiber_sweep(fs: FiberStore&, marked: const bool[:]) {
             if id == h.outer { break; }
             id = stack.parent;
         }
-        fs.handles[i] = FiberHandle {};
+        fiber_vacate(fs,i);
     }
     fs.bound.clear();
     fs.bound.append(bound);
