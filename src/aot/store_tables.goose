@@ -7,9 +7,10 @@ import decode.module;
 import aot.x64_asm;
 import aot.x64_tables;
 import aot.store_calls;
+import aot.store_arrays;
 
 // Store ABI 5 tables are shared descriptors. Each slot contains either
-// null or a StoreFuncRef pointer, including for imported host functions.
+// null, a StoreFuncRef pointer or a full-width managed reference.
 fn store_table_desc(a: X64Asm&, idx: u32, dst: u8) {
     x64_mov_rm(a,true,dst,R15,200);
     x64_mov_rm(a,true,dst,dst,(8*idx) as i32);
@@ -20,25 +21,49 @@ fn store_ref(a: X64Asm&, index: u32) {
     x64_mov_rm(a,true,RAX,RAX,(8*index) as i32);
 }
 
-fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan) -> bool {
-    let v,ok = table_ref(m,expr);
-    if !ok { return false; }
-    if v == 0 { x64_xor_rr(a,false,RAX,RAX); }
-    else { store_ref(a,(v-1) as u32); }
+// Evaluate each initializer exactly once. Nested constructors use the
+// same stack representation and allocation rules as function bodies.
+fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
+    plan: const StorePlan&, failed: i64, spectre: bool) -> bool {
+    if expr.len < 2 || expr.len > 4096 { return false; }
+    for j in expr.start..expr.start+expr.len-1 {
+        let ins = m.insns[j];
+        let op = ins.opcode;
+        if op == 0xd0 { x64_xor_rr(a,false,RAX,RAX); }
+        else if op == 0xd2 { store_ref(a,ins.a); }
+        else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
+        else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
+        else if op >= 0xfb06 && op <= 0xfb08 {
+            store_array_new(a,m,ins,plan.slots[ins.a],plan.canon_count,failed,spectre);
+        } else { return false; }
+        x64_push(a,RAX);
+    }
+    x64_pop(a,RAX);
     return true;
 }
 
-fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: bool) -> bool {
+fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: bool,
+    plan: const StorePlan&, failed: i64) -> bool {
     for table,i in m.tables {
         if !table.has_init { continue; }
-        if !store_ref_expr(a,m,table.init) { return false; }
+        if !store_ref_expr(a,m,table.init,plan,failed,spectre) { return false; }
         store_table_desc(a,m.imported_tables+(i as u32),RDX);
         x64_mov_rm(a,true,RDI,RDX,0);
         x64_mov_rm(a,false,RCX,RDX,8);
         a.code.append("\xf3\x48\xab"); // rep stosq
     }
     for el,i in m.elements {
-        if el.mode == wdec::SegmentModeKind.Passive { continue; }
+        if el.mode == wdec::SegmentModeKind.Passive {
+            let at = plan.elem_offsets[i];
+            if at >= 0 {
+                for j in el.items_len {
+                    if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,spectre) { return false; }
+                    x64_mov_rm(a,true,RDI,R15,184);
+                    x64_mov_mr(a,true,RDI,(at+8*j) as i32,RAX);
+                }
+            }
+            continue;
+        }
         store_elem_drop(a,m,i as u32);
         if el.mode == wdec::SegmentModeKind.Declarative { continue; }
         if el.offset_expr.len != 2 { return false; }
@@ -56,7 +81,9 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         x64_mov_ri64(a,RAX,8*offset);
         x64_add_rr(a,true,RDI,RAX);
         for j in el.items_len {
-            if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j]) { return false; }
+            x64_push(a,RDI);
+            if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,spectre) { return false; }
+            x64_pop(a,RDI);
             a.code.append("\x48\xab");
         }
     }
@@ -110,9 +137,13 @@ fn store_table_grow(a: X64Asm&, m: const wdec::Module&, idx: u32) {
 // A passive function segment is immutable, apart from the per-instance
 // dropped flag. Store indices plus one in the image (zero denotes null)
 // and resolve against the instance's function references on table.init.
-fn store_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&) -> bool {
-    if m.elem_exprs.len > 2097152 { return false; }
-    for el in m.elements {
+// Negative offsets encode the complement of an instance-buffer offset.
+fn store_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, plan: const StorePlan&) -> bool {
+    for el,i in m.elements {
+        if plan.elem_offsets[i] >= 0 {
+            offsets.push(-1-plan.elem_offsets[i]);
+            continue;
+        }
         offsets.push(a.rodata.len);
         if el.mode != wdec::SegmentModeKind.Passive { continue; }
         for j in el.items_len {
@@ -173,8 +204,6 @@ fn store_table_init(a: X64Asm&, m: const wdec::Module&, seg: u32, dst: u32,
     let dt,_ = wdec::mod_table_type(m,dst);
     let done = x64_new_label(a);
     let ready = x64_new_label(a);
-    let loop_lbl = x64_new_label(a);
-    let write = x64_new_label(a);
     x64_pop(a,RCX);
     x64_mov_rr(a,false,RCX,RCX);
     x64_pop(a,RSI);
@@ -197,6 +226,17 @@ fn store_table_init(a: X64Asm&, m: const wdec::Module&, seg: u32, dst: u32,
     x64_test_rr(a,true,RCX,RCX);
     x64_jcc(a,CC_E,done);
     if spectre { store_fence(a); }
+    if offset < 0 {
+        x64_mov_rm(a,true,RDX,R15,184);
+        x64_add_ri(a,true,RDX,(-1-offset) as i32);
+        x64_shift_imm(a,true,4,RSI,3);
+        x64_add_rr(a,true,RSI,RDX);
+        a.code.append("\xf3\x48\xa5"); // rep movsq
+        x64_bind(a,done);
+        return;
+    }
+    let loop_lbl = x64_new_label(a);
+    let write = x64_new_label(a);
     x64_lea_rip(a,RDX,2,offset);
     x64_shift_imm(a,true,4,RSI,2);
     x64_add_rr(a,true,RSI,RDX);

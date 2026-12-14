@@ -27,6 +27,8 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if store_value_type(t) == 255 { return false; }
     }
     for t in m.local_types {
+        if t.kind == wtype::ValKind.Ref && t.ref_type.heap.kind == wtype::HeapKind.Defined &&
+            m.subtypes[t.ref_type.heap.idx].comp_kind == wtype::CompositeKind.Array { continue; }
         if store_value_type(t) == 255 { return false; }
     }
     for imp in m.imports {
@@ -51,13 +53,14 @@ fn store_supported(m: const wdec::Module&) -> bool {
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfc00 || op > 0xfc07) && (op < 0xfc0a || op > 0xfc11) &&
-            (op < 0xd0 || op > 0xd2) { return false; }
+            (op < 0xd0 || op > 0xd3) && (op < 0xfb06 || op > 0xfb08) &&
+            (op < 0xfb0b || op > 0xfb0f) { return false; }
     }
     return true;
 }
 
 fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i64, done: i64,
-    start_debit: u64, fuel_trap: i64, spectre: bool, table_trap: i64) -> bool {
+    start_debit: u64, fuel_trap: i64, spectre: bool, table_trap: i64, plan: const StorePlan&) -> bool {
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     x64_mov_rr(a,true,R15,RDI);
@@ -68,7 +71,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init));
         x64_mov_mr(a,true,R14,(i*8) as i32,RAX);
     }
-    if !store_init_tables(a,m,table_trap,spectre) { return false; }
+    let alloc_fail = x64_new_label(a);
+    if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail) { return false; }
     for d in m.data {
         let pos = eval_simple_const_u64(m,d.offset_expr);
         let b = wdec::mod_slice(m,d.bytes);
@@ -96,6 +100,9 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_bind(a,skip);
     }
     x64_xor_rr(a,false,R11,R11);
+    x64_jmp(a,done);
+    x64_bind(a,alloc_fail);
+    x64_mov_ri32(a,R11,12);
     x64_bind(a,done);
     x64_mov_rr(a,false,RAX,R11);
     x64_mov_rr(a,true,RSP,RBX);
@@ -111,7 +118,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata) { return false; }
     let n = a.rodata.len;
     var segments: i64[>..] = [];
-    if !store_segments(a,m,segments) { return false; }
+    if !store_segments(a,m,segments,plan) { return false; }
     let first = x64_new_label(a);
     let end = x64_new_label(a);
     let init = x64_new_label(a);
@@ -133,6 +140,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         }
     }
     let stack = x64_new_label(a);
+    let alloc_fail = x64_new_label(a);
     let init_done = x64_new_label(a);
     let traps = X64Traps { x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a),x64_new_label(a) };
     var labels: i64[>..] = [];
@@ -168,7 +176,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         store_definition(a,m,m.subtypes[id],labels[idx],done);
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {
@@ -180,8 +188,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         x64_bind(a,lbl);
         store_import(a,m,m.subtypes[i],-1,done);
     }
-    let faults: i64[8] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack];
-    let codes: u32[8] = [1,2,3,4,5,6,7,8];
+    let faults: i64[9] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack,alloc_fail];
+    let codes: u32[9] = [1,2,3,4,5,6,7,8,12];
     for lbl,i in faults {
         x64_bind(a,lbl);
         x64_mov_ri32(a,R11,codes[i]);
@@ -211,7 +219,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         store_export(a,m,m.subtypes[id]);
     }
     x64_bind(a,init);
-    if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds) { return false; }
+    if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,plan) { return false; }
     let getter = store_getter(a,plan.ctx_bytes,m.has_start,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);
 }

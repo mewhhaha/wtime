@@ -369,6 +369,18 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "array references in table64": (
+            "(type $arr (array (mut i16))) (table $t i64 2 arrayref) "
+            "(elem $e arrayref (item (array.new $arr (i32.const 77) (i32.const 3))))",
+            "i64.const 0 i32.const 0 i32.const 1 table.init $t $e "
+            "i64.const 1 i32.const 0 i32.const 1 table.init $t $e elem.drop $e "
+            "i64.const 0 table.get $t i64.const 1 table.get $t ref.eq i32.eqz if unreachable end "
+            "i64.const 1 table.get $t array.len i32.const 3 i32.ne if unreachable end"),
+        "packed arrays": (
+            "(type $a (array (mut i8)))",
+            "(local $v (ref null $a)) i32.const 8 array.new_default $a local.set $v "
+            "local.get $v i32.const 7 i32.const 255 array.set $a "
+            "local.get $v i32.const 7 array.get_s $a i32.const -1 i32.ne if unreachable end"),
         "mixed spilled arguments and results": (
             f"(type $many (func (param {types}) (result {types}))) "
             f"(type $grow (func (result {types}))) "

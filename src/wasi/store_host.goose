@@ -66,7 +66,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     error.clear();
     error.append("failed to instantiate core module: ");
     if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || m.tags.len != 0 || m.memories.len > 1 ||
-        meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 ||
+        meta.exceptions || meta.threads || meta.continuations ||
         meta.memory_max.len > 1 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
         return 1;

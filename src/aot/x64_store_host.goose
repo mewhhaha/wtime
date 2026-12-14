@@ -88,6 +88,7 @@ fn store_enter(a: X64Asm&) {
     let callback = x64_new_label(a);
     let grow = x64_new_label(a);
     let table_grow = x64_new_label(a);
+    let collect = x64_new_label(a);
     let park = x64_new_label(a);
 
     x64_mov_rm(a,true,RDI,RSP,16); // address of StoreState
@@ -107,6 +108,8 @@ fn store_enter(a: X64Asm&) {
     x64_mov_mr(a,true,RBX,184,RAX);
     x64_lea_rip(a,RAX,0,table_grow);
     x64_mov_mr(a,true,RBX,176,RAX);
+    x64_lea_rip(a,RAX,0,collect);
+    x64_mov_mr(a,true,RBX,136,RAX);
     x64_lea_rip(a,RAX,0,grow);
     x64_mov_mr(a,true,RBX,144,RAX);
     x64_mov_rm(a,true,RSP,RBX,288);
@@ -119,6 +122,12 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rr(a,false,RAX,RAX);
     x64_mov_rr(a,true,RDI,RBX);
     x64_jmp(a,unwind);
+
+    // A Rust image calls the collection hook when the bump area is
+    // exhausted. The frame owns a fixed heap, so signal allocation failure.
+    x64_bind(a,collect);
+    x64_mov_ri32(a,RAX,12);
+    x64_ret(a);
 
     // table_grow(StoreState*, desc, init, delta). The frame already
     // owns max_len slots. Check remaining capacity before adding delta.

@@ -129,8 +129,11 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wabt
+          # table_init64 needs WABT with table64 support.
+          curl -fsSL https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz -o "$RUNNER_TEMP/wabt.tar.gz"
+          echo "84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  $RUNNER_TEMP/wabt.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/wabt.tar.gz" -C "$RUNNER_TEMP" wabt-1.0.42/bin/{wast2json,wat2wasm}
+          export PATH="$RUNNER_TEMP/wabt-1.0.42/bin:$PATH"
           python3 -B scripts/check_c_api.py .cache/rust-oracle
           python3 -B scripts/check_c_api.py .cache/rust-oracle --core
           python3 -B scripts/check_native_scalars.py --exchange --rust-store .cache/rust-oracle \

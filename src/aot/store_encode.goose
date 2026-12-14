@@ -11,6 +11,9 @@ import decode.module;
 // without a matching runtime layout before publishing any metadata.
 root struct StorePlan {
     ctx_bytes: u64 = 0,
+    gc: bool = false,
+    elem_bytes: i64 = 0,
+    elem_offsets: i64[>..] = [],
     func_types: u32[>..] = [],
     signatures: u32[>..] = [],
     slots: u32[>..] = [],
@@ -26,12 +29,34 @@ fn store_scalar(kind: wtype::ValKind) -> u8 {
     return 255;
 }
 
-// Keep reference types distinct from their raw machine representation.
-// Only untyped function and external references have a table layout here.
+// Heap tags are part of the Store wire format, independent of ValKind.
+fn store_heap_tag(k: wtype::HeapKind) -> u8 {
+    if k == wtype::HeapKind.Func { return 0; }
+    if k == wtype::HeapKind.Extern { return 1; }
+    if k == wtype::HeapKind.Any { return 3; }
+    if k == wtype::HeapKind.Eq { return 4; }
+    if k == wtype::HeapKind.I31 { return 5; }
+    if k == wtype::HeapKind.Array { return 7; }
+    if k == wtype::HeapKind.None { return 8; }
+    return 255;
+}
+
 fn store_value_type(t: wtype::ValType) -> u8 {
-    if t.kind == wtype::ValKind.Ref &&
-        (t.ref_type.heap.kind == wtype::HeapKind.Func || t.ref_type.heap.kind == wtype::HeapKind.Extern) { return 5; }
+    if t.kind == wtype::ValKind.Ref && store_heap_tag(t.ref_type.heap.kind) != 255 { return 5; }
     return store_scalar(t.kind);
+}
+
+fn store_write_value(out: u8[>..]&, v: wtype::ValType, plan: StorePlan&) -> bool {
+    let code = store_value_type(v);
+    if code == 255 { return false; }
+    out.push(code);
+    if code == 5 {
+        let tag = store_heap_tag(v.ref_type.heap.kind);
+        if tag >= 3 { plan.gc = true; }
+        out.push(if v.ref_type.nullable { 1 } else { 0 });
+        out.push(tag);
+    }
+    return true;
 }
 
 fn store_machine_type(code: u8) -> u8 {
@@ -49,11 +74,27 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
         types.push(if group.explicit { 1 } else { 0 });
         binary::write_u32le(types,1);
         let ty = m.subtypes[group.start];
-        if ty.comp_kind != wtype::CompositeKind.Func || ty.has_descriptor || ty.has_describes ||
-            ty.has_super || !ty.final_ { return false; }
-        types.append("\x01\x00\x00"); // final, no supertype, function
+        if ty.has_descriptor || ty.has_describes || ty.has_super || !ty.final_ { return false; }
+        types.append("\x01\x00"); // final, no supertype
         let start = types.len;
         let offset = machine.len;
+        if ty.comp_kind == wtype::CompositeKind.Array {
+            plan.gc = true;
+            types.push(2);
+            let field = m.fields[ty.start1];
+            if field.storage.kind == wtype::StorageKind.I8 { types.push(0); }
+            else if field.storage.kind == wtype::StorageKind.I16 { types.push(1); }
+            else {
+                types.push(2);
+                if !store_write_value(types,field.storage.val_type,plan) { return false; }
+            }
+            types.push(if field.mutable { 1 } else { 0 });
+            spans.push(wtype::Span { start,types.len });
+            layouts.push(wtype::Span { offset,offset });
+            continue;
+        }
+        if ty.comp_kind != wtype::CompositeKind.Func { return false; }
+        types.push(0);
         for side in 2 {
             let at = if side == 0 { ty.start1 } else { ty.start2 };
             let n = if side == 0 { ty.len1 } else { ty.len2 };
@@ -61,14 +102,8 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
             binary::write_u32le(machine,n as u32);
             for j in n {
                 let v = m.val_types[at+j];
-                let t = store_value_type(v);
-                if t == 255 { return false; }
-                types.push(t);
-                if t == 5 {
-                    types.push(if v.ref_type.nullable { 1 } else { 0 });
-                    types.push(if v.ref_type.heap.kind == wtype::HeapKind.Func { 0 } else { 1 });
-                }
-                machine.push(store_machine_type(t));
+                if !store_write_value(types,v,plan) { return false; }
+                machine.push(store_machine_type(store_value_type(v)));
             }
         }
         spans.push(wtype::Span { start,types.len });
@@ -86,6 +121,10 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
             let _ = ids.insert(key,plan.canon_count);
             plan.slots.push(plan.canon_count);
             plan.canon_count += 1;
+        }
+        if layouts[i].start == layouts[i].end {
+            plan.trampolines.push(0xffffffff);
+            continue;
         }
         let layout = machine[layouts[i].start..layouts[i].end];
         let stub = stubs.get(layout);
@@ -121,9 +160,10 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
 
 fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
     if !ty.element.nullable || ty.limits.min > 1048576 { return false; }
-    if ty.element.heap.kind == wtype::HeapKind.Func { out.append("\x01\x00"); }
-    else if ty.element.heap.kind == wtype::HeapKind.Extern { out.append("\x01\x01"); }
-    else { return false; }
+    let tag = store_heap_tag(ty.element.heap.kind);
+    if tag == 255 { return false; }
+    out.push(1);
+    out.push(tag);
     binary::write_u64le(out,ty.limits.min);
     out.push(if ty.limits.has_max { 1 } else { 0 });
     if ty.limits.has_max { binary::write_u64le(out,ty.limits.max); }
@@ -142,13 +182,31 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
+    for table in m.tables {
+        if store_heap_tag(table.ty.element.heap.kind) >= 3 { plan.gc = true; }
+    }
+    if m.elem_exprs.len > 2097152 { return false; }
+    var ranges: u32 = 0;
+    for el in m.elements {
+        if el.mode == wdec::SegmentModeKind.Passive && store_heap_tag(el.ref_type.heap.kind) >= 3 {
+            if store_heap_tag(el.ref_type.heap.kind) == 255 { return false; }
+            plan.gc = true;
+            plan.elem_offsets.push(plan.elem_bytes);
+            plan.elem_bytes += 8*el.items_len;
+            if el.items_len > 0 { ranges += 1; }
+        } else { plan.elem_offsets.push(-1); }
+    }
+    // Imported calls could trigger collection while guest references
+    // are live on our stack. They need precise stack maps first.
+    if plan.gc && m.imports.len > 0 { return false; }
     plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
     binary::write_u32le(out,5);
-    out.append("\x00\x00\x00"); // GC, exceptions, threads
+    out.push(if plan.gc { 1 } else { 0 });
+    out.append("\x00\x00"); // exceptions, threads
     binary::write_u64le(out,plan.ctx_bytes);
-    binary::write_u64le(out,0); // element buffer
+    binary::write_u64le(out,((plan.elem_bytes+4095)& -4096) as u64);
     binary::write_u32le(out,m.imported_funcs);
     binary::write_u32le(out,m.functions.len as u32);
     binary::write_u32le(out,plan.canon_count);
@@ -226,7 +284,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
         out.push(if t.index_type == wtype::IndexType.I64 { 1 } else { 0 });
         if t.element.heap.kind == wtype::HeapKind.Func { out.append("\x01\x00"); }
-        else { out.append("\x00\x01"); } // Extern reference family
+        else if t.element.heap.kind == wtype::HeapKind.Extern { out.append("\x00\x01"); }
+        else { out.append("\x00\x02"); } // traced references
         if !store_table_type(out,t) { return false; }
     }
     for i in 2 { binary::write_u32le(out,0); } // tags, tag layouts
@@ -254,7 +313,14 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             }
         }
     }
-    for i in 2 { binary::write_u32le(out,0); } // tag exports, passive GC ranges
+    binary::write_u32le(out,0); // tag exports
+    binary::write_u32le(out,ranges);
+    for offset,i in plan.elem_offsets {
+        if offset < 0 || m.elements[i].items_len == 0 { continue; }
+        binary::write_u32le(out,i as u32);
+        binary::write_u32le(out,offset as u32);
+        binary::write_u32le(out,m.elements[i].items_len as u32);
+    }
     out.push(if m.elements.len > 0 { 1 } else { 0 });
     if m.elements.len > 0 { binary::write_u32le(out,store_drop_base(m)); }
     for side in 2 {

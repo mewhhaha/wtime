@@ -185,7 +185,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&) -
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
     if m.imported_funcs != m.imports.len || !wwasi::native_tables_supported(m,meta) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
-        meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 {
+        meta.exceptions || meta.threads || meta.continuations {
         return error("unsupported native Store features");
     }
     save(slot+CANON_COUNT,meta.canon_count);

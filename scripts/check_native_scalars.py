@@ -14,7 +14,7 @@ SUITES = (
     "f32", "f64", "f32_cmp", "f64_cmp", "f32_bitwise", "f64_bitwise",
     "float_misc", "float_exprs", "float_literals", "float_memory", "conversions",
     "i32", "i64", "bulk-memory/memory_copy", "bulk-memory/memory_fill",
-    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
+    "memory64/table_init64", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
 )
 KINDS = ("i32", "i64", "f32", "f64")
 
@@ -122,7 +122,7 @@ def serialize(lib, mod):
 
 
 def register_constants(lib, engine, store, inst):
-    # Both locked table scripts register the same five pure () -> i32
+    # The locked table scripts register the same five pure () -> i32
     # exports. The C linker takes host callbacks, so read each value from
     # the original instance and bind it without re-entering the library.
     err = c.c_void_p()
@@ -181,7 +181,7 @@ def growth_commands(commands):
         yield cmd
 
 
-def reference_cases(tmp):
+def reference_cases(tmp, conformance):
     # The reference types share an i64 calling convention. Verify that
     # indirect calls still check the actual Wasm type, even after exchange.
     wasm = tmp / "references.wasm"
@@ -204,6 +204,23 @@ def reference_cases(tmp):
     case("get", "i32", 3, "funcref", error="out of bounds table access")
     case("id-num", "i64", 2**63, "i64", 2**63)
     fixture = wasm.with_suffix(".json")
+    wasm = tmp / "arrays.wasm"
+    subprocess.run([conformance, "encode", ROOT / "tests/fixtures/c-api/arrays.wat", "-o", wasm], check=True)
+    cases.append({"type": "module", "filename": wasm.name, "line": 1})
+    bounds = "out of bounds memory access"
+    for i, expected in enumerate((1, 0xffffffff, 4)):
+        case("pack", "i32", i, "i32", expected)
+    for i in (3, 0xffffffff):
+        case("pack", "i32", i, "i32", error=bounds)
+    for i, expected in enumerate((0xabcd, 0xabcd, 0xffff, 0xabcd)):
+        case("word", "i32", i, "i32", expected)
+    case("wide", "i32", 2, "i64", error=bounds)
+    case("wide", "i32", 0, "i64", 0)
+    case("wide", "i32", 1, "i64", 2**63 + 1)
+    case("box", "i32", 0, "i32", error="indirect call type mismatch")
+    case("box", "i32", 1, "i32", 31)
+    case("distinct", "i32", 0xffffffff, "i32", error="allocation too large")
+    case("distinct", "i32", 0, "i32", 0)
     fixture.write_text(json.dumps({"commands": cases}))
     return fixture
 
@@ -270,7 +287,7 @@ def replay(lib, engine, file, images, *, load):
                     first = first or (cmd["line"], cmd["filename"], reason)
                 counts["modules"] += 1
             elif op == "register":
-                if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init"):
+                if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init", "table_init64"):
                     raise ValueError(cmd)
                 linker = register_constants(lib, engine, store, inst)
             elif op in ("action", "assert_return", "assert_trap", "assert_exhaustion", "assert_c_error"):
@@ -317,18 +334,18 @@ def check(path, cases, fixture, images, *, load=False):
         print(f'{counts["rejected"]}/{counts["invalid"]} invalid binaries rejected, '
               f'{counts["excluded"]} text-only cases excluded')
     # A missing input or a change to the encoder must not reduce coverage.
-    if (counts["actions"], counts["modules"], counts["compile_only"]) != (20276, 262, 2):
+    if (counts["actions"], counts["modules"], counts["compile_only"]) != (21053, 307, 2):
         raise SystemExit("unexpected native test count")
-    if not load and (counts["invalid"], counts["excluded"]) != (405, 97):
+    if not load and (counts["invalid"], counts["excluded"]) != (472, 97):
         raise SystemExit("unexpected validation case count")
     return (not counts["failures"] and counts["passed"] == counts["actions"]
-            and not extra["failures"] and extra["passed"] == extra["actions"] == 17)
+            and not extra["failures"] and extra["passed"] == extra["actions"] == 33)
 
 
 TABLE_SUITES = ("call_indirect", "table_grow", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init")
 
 
-def audit_tables(path, cases, gc_module):
+def audit_tables(path, cases):
     """Count all original valid modules including unsupported C signatures."""
     lib = bindings(path)
     err = c.c_void_p()
@@ -340,8 +357,6 @@ def audit_tables(path, cases, gc_module):
         for file in cases:
             inputs = [(cmd["line"], file.parent / cmd["filename"])
                       for cmd in json.loads(file.read_text())["commands"] if cmd["type"] == "module"]
-            if file.stem == "table_init":
-                inputs.append(("GC array identity", gc_module))
             failures = []
             for line, wasm in inputs:
                 raw = wasm.read_bytes()
@@ -413,7 +428,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit-tables", action="store_true", help="check valid table module creation only")
     parser.add_argument("--conformance", type=Path, default=ROOT / "build/wtime-conformance",
-                        help="encode the GC table module for --audit-tables")
+                        help="encode modules using Wasm GC")
     mode.add_argument("--exchange", action="store_true", help="also load every producer's images on every host")
     args = parser.parse_args()
     if args.rust_store and not args.exchange:
@@ -422,39 +437,48 @@ def main():
     hashes = {f["path"]: f["sha256"] for f in lock["files"]}
     with tempfile.TemporaryDirectory() as tmp:
         cases = []
-        gc_module = Path(tmp) / "array.wasm"
         for suite in (TABLE_SUITES if args.audit_tables else SUITES):
             name = f"spec/test/core/{suite}.wast"
             source = args.cache / name
             if sha256(source.read_bytes()).hexdigest() != hashes[name]:
                 raise SystemExit(f"unlocked spec file {source}")
-            if suite == "bulk-memory/table_init":
-                # WABT cannot encode the final arrayref/array.new_default
-                # module. Verify the complete file hash before splitting.
-                prefix, marker, gc = source.read_bytes().partition(b";; Test that element segments are not re-evaluated")
-                if not marker or gc.count(b"(module") != 1 or gc.count(b"(invoke") != 1:
-                    raise SystemExit("unexpected GC table_init tail")
-                source = Path(tmp) / source.name
-                source.write_bytes(prefix)
-                if args.audit_tables:
-                    wat = gc_module.with_suffix(".wat")
-                    wat.write_bytes(gc[gc.index(b"(module"):gc.index(b"(assert_return")])
-                    subprocess.run([args.conformance, "encode", wat, "-o", gc_module], check=True)
-                else:
-                    print("table_init: 1 GC module and 1 array identity action excluded from native replay")
             out = Path(tmp) / (source.stem + ".json")
-            subprocess.run(["wast2json", source, "-o", out], check=True)
+            if suite in ("bulk-memory/table_init", "memory64/table_init64"):
+                # WABT cannot encode the final arrayref module. Keep the
+                # original assertion and encode the module with Goose.
+                raw = source.read_bytes()
+                start = raw.rindex(b"(module")
+                end = raw.index(b"(assert_return", start)
+                if raw[end:].strip() != b'(assert_return (invoke "run") (i32.const 1))':
+                    raise SystemExit("unexpected GC table_init assertion")
+                prefix = out.with_suffix(".wast")
+                prefix.write_bytes(raw[:start])
+                subprocess.run(["wast2json", prefix, "-o", out], check=True)
+                wat = out.with_suffix(".wat")
+                wat.write_bytes(raw[start:end])
+                wasm = out.with_suffix(".wasm")
+                subprocess.run([args.conformance, "encode", wat, "-o", wasm], check=True)
+                data = json.loads(out.read_text())
+                data["commands"].extend([
+                    {"type": "module", "filename": wasm.name, "line": raw[:start].count(b"\n") + 1},
+                    {"type": "assert_return", "line": raw[:end].count(b"\n") + 1,
+                     "action": {"type": "invoke", "field": "run", "args": []},
+                     "expected": [{"type": "i32", "value": "1"}]},
+                ])
+                out.write_text(json.dumps(data))
+            else:
+                subprocess.run(["wast2json", source, "-o", out], check=True)
             cases.append(out)
         if args.rust_store:
             client = build_store_client(args.rust_store, Path(tmp))
         if not args.audit_tables:
-            fixture = reference_cases(Path(tmp))
+            fixture = reference_cases(Path(tmp), args.conformance)
             print("table_grow: C replay excludes 23/41 actions for reference values, dependent state or table imports")
         failed = False
         for path in args.library:
             print(f"Compiling with {path}")
             if args.audit_tables:
-                if not audit_tables(path, cases, gc_module):
+                if not audit_tables(path, cases):
                     failed = True
                 continue
             images = {} if args.exchange else None

@@ -1,4 +1,7 @@
 import std;
+// Load the native frame layout before the command hosts. With goosew
+// v2026.6-2, loading it after the hosts made --check over 10x slower.
+import wasi.store_machine;
 import aot.serialized;
 import os;
 import types.error;
@@ -14,7 +17,6 @@ import runtime.exec;
 import wasi.preview1;
 import wasi.threads;
 import wasi.store_host;
-import wasi.store_machine;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;

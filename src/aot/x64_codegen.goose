@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_host;
 import aot.store_calls;
 import aot.store_tables;
+import aot.store_arrays;
 import aot.x64_loops;
 import aot.x64_scalar;
 import aot.x64_float;
@@ -294,6 +295,8 @@ fn x64_compile_func(
     interrupt_exit: i64 = -1,
     store_slots: const u32[:] = [],
     segments: const i64[:] = [],
+    canon_count: u32 = 0,
+    alloc_fail: i64 = -1,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -530,6 +533,18 @@ fn x64_compile_func(
             store_table_grow(a,m,ins.a);
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
             return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
+        } else if store && op >= 0xfb06 && op <= 0xfb08 {
+            store_array_new(a,m,ins,store_slots[ins.a],canon_count,alloc_fail,spectre);
+            x64_push(a,RAX);
+        } else if store && op >= 0xfb0b && op <= 0xfb0f {
+            store_array_access(a,m,ins,traps.bad_call,traps.bounds,spectre);
+        } else if store && op == 0xd3 {
+            x64_pop(a,RCX);
+            x64_pop(a,RAX);
+            x64_cmp_rr(a,true,RAX,RCX);
+            x64_setcc(a,CC_E,RAX);
+            x64_movzx_r8(a,RAX,RAX);
+            x64_push(a,RAX);
         } else if op == 0xD0 || op == 0xD2 {
             if store && op == 0xD2 { store_ref(a,ins.a); }
             else { x64_mov_ri64(a, RAX, if op == 0xD0 { 0 } else { (ins.a as u64) + 1 }); }
