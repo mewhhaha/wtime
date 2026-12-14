@@ -87,7 +87,7 @@ fn outline_move(sites: const NativeOutlineSite[:], removed: const i64[:], base: 
 }
 
 // Only typed encoders for stack-neutral operations can contribute bytes.
-// Calls and returns preserve flags. No helper may change or depend on RSP,
+// Calls and returns preserve flags. A helper may not change RSP,
 // contain an interior target or move a collector return address off-site.
 fn outline_body(a: X64Asm&, f: NativeOutlineFunction, pool: OutlinePool&, base: i64, labels: i64,
                 fixes: i64, maps: i64, regions: i64, error: u8[>..]&) -> bool {
@@ -99,6 +99,7 @@ fn outline_body(a: X64Asm&, f: NativeOutlineFunction, pool: OutlinePool&, base: 
         return false;
     }
     let sites = f.sites;
+    var helper = X64Asm {};
     var cursor: i64 = 0;
     var removed: i64[>..] = [];
     removed.push(0);
@@ -116,12 +117,18 @@ fn outline_body(a: X64Asm&, f: NativeOutlineFunction, pool: OutlinePool&, base: 
             format(error,"unproved instruction, frame position or inconsistent group in native outline definition ",f.defined_ordinal);
             return false;
         }
+        helper.code.clear();
+        for ins in a.leaf_instructions[first..cursor] {
+            if ins.stack_disp < 0 { helper.code.append(a.code[ins.start..ins.end]); }
+            else if ins.store { x64_mov_mr(helper,ins.wide,RSP,ins.stack_disp,ins.reg); }
+            else { x64_mov_rm(helper,ins.wide,ins.reg,RSP,ins.stack_disp); }
+        }
         let h = pool.groups[site.group];
         if h.label < 0 {
             let at = pool.bytes.len;
-            pool.bytes.append(a.code[start..end]);
+            pool.bytes.append(helper.code);
             pool.groups[site.group] = OutlineHelper { x64_new_label(a),at,pool.bytes.len,f.defined_ordinal };
-        } else if pool.bytes[h.start..h.end] != a.code[start..end] {
+        } else if pool.bytes[h.start..h.end] != helper.code {
             if h.ordinal != f.defined_ordinal { error.append("conflicting native outline group across functions"); }
             else { format(error,"unproved instruction, frame position or inconsistent group in native outline definition ",f.defined_ordinal); }
             return false;

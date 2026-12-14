@@ -632,6 +632,21 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
                       "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"))
 
 
+def compare_outline_assembler(host, tmp, goosew, bootstrap):
+    names = (
+        "rebases_frame_operands_across_disp8_limit_and_preserves_join_and_root_pc",
+        "valid_digest_cannot_authorize_opaque_bytes_stack_changes_or_partial_instructions",
+    )
+    prefix = "x64::asm::outline::tests::"
+    result = subprocess.run(["cargo", "test", "--locked", "--lib", prefix], cwd=host.parent,
+                            check=True, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, flush=True)
+    passed = set(re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M))
+    assert passed == {prefix + name for name in names}, passed
+    binary = build_test(tmp, "store_outline", goosew, bootstrap)
+    subprocess.run([binary, "--"], check=True, timeout=30)
+
+
 def compare_host_ports(host, tmp, goosew, bootstrap):
     print("Checking original Rust host API cases and the Goose Store ports", flush=True)
     result = subprocess.run(["cargo", "test", "--locked", "--test", "store_suite",
@@ -658,6 +673,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         host = args.rust_store.resolve() / "tools/wtime-aot/host"
         runner = args.runner.resolve(strict=True)
+        compare_outline_assembler(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare_host_ports(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
