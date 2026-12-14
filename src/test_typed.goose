@@ -390,6 +390,27 @@ fn policy_cases() {
         let y,ey = wrt::call_typed(eng,s,run,5 as i32);
         expect(ey);
         check(y == 6,"increment");
+        let overflow,eo = wrt::call_typed(eng,s,run,2147483647 as i32);
+        expect(eo);
+        check(overflow == -2147483648,"increment wraps");
+    }
+    // The Rust reference and decoded policies both charge the final end.
+    for fuel in 3..5 {
+        var cfg = wtype::config_default();
+        cfg.limits.has_fuel = true;
+        cfg.limits.fuel = fuel as u64;
+        var pool = wdec::Module {};
+        var eng = wrt::Engine { pool: pool, .. };
+        expect(wrt::engine_init(eng,cfg));
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let inst = instance(eng,s,"increment");
+        let run,ef = wrt::exported_typed_func<i32,i32>(eng,s,inst,"run");
+        expect(ef);
+        let y,e = wrt::call_typed(eng,s,run,5 as i32);
+        if fuel == 3 {
+            check(e.kind == wtype::ErrorKind.ResourceLimit && e.msg == "fuel exhausted","p016 fuel");
+        } else { expect(e); check(y == 6,"p016 exact fuel"); }
     }
     let budgets: u64[4] = [0,1,20001,20002];
     for budget in budgets {

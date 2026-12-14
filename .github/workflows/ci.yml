@@ -96,6 +96,8 @@ jobs:
           python3 -B scripts/check_typed.py .cache/rust-oracle
           python3 -B scripts/check_core_api.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_calls.py .cache/rust-oracle --wtime-aot "$bootstrap"
+          python3 -B scripts/check_numeric_cases.py .cache/rust-oracle --wtime-aot "$bootstrap"
+          python3 -B scripts/check_workloads.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_tiers.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_runtime_limits.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_continuations.py .cache/rust-oracle --wtime-aot "$bootstrap"

@@ -1,4 +1,4 @@
-// Host-visible outcomes from Rust performance tests p022, p024 and p116 through p119.
+// Host-visible outcomes from Rust performance tests p022, p024, p065 and p116 through p120.
 import std;
 import os;
 import types.error;
@@ -521,7 +521,280 @@ fn captured_handlers(name: const u8[:], sample: i64, external: bool = false) {
     cleanup(s,root);
 }
 
+// p120 switches from a bound continuation to a worker, which resumes
+// the outgoing frame. Its local 7 must survive the round trip.
+fn switching(fuel: i64, depth: i64, limited: bool) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = configure(fuel);
+    cfg.limits.max_call_depth = depth;
+    if limited { cfg.limits.max_continuation_bytes = charge(27); }
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p120/switch");
+    let out = call(eng,s,inst,"run",EMPTY);
+    if fuel >= 0 && fuel < 18 { resource(out,"fuel exhausted"); }
+    else if depth == 2 { resource(out,"continuation frame budget"); }
+    else if limited { resource(out,"continuation byte budget"); }
+    else {
+        assert(value(s,out) == wtype::val_i32(9));
+        check_bytes(s,charge(27));
+    }
+    collect(s,0);
+    check_bytes(s,0);
+    assert(s.gc_bytes == 0);
+}
+
+fn image(s: const wrt::Store&, inst: i64, first: u8) {
+    let mem = tag(s,inst,"memory");
+    var bytes: u8[>..] = [];
+    expect(wrt::store_read_memory(s,mem,0,65536,bytes));
+    assert(bytes.len == 65536 && bytes[0] == first);
+    for b in bytes[1..] { assert(b == 0); }
+}
+
+fn rejected_resumes() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = configure(-1);
+    cfg.limits.max_call_depth = 16;
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    var other = wrt::Store {};
+    wrt::store_init(s,eng);
+    wrt::store_init(other,eng);
+    let name = "bench_wasm/integration_p113/integration_cont_prefix";
+    let inst = load(eng,s,name);
+    let second = load(eng,other,name);
+    let out = call(eng,s,inst,"run",[wtype::val_i32(32)]);
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Suspended && out.results_len == 1);
+    assert(s.last_results[out.results_start] == wtype::val_i32(64));
+    let v = wtype::val_ref(out.continuation);
+    var root = keep(s,v);
+    let inputs: wtype::Value[2] = [v,wtype::val_i32(7)];
+    assert(call(eng,other,second,"resume",inputs).err.kind == wtype::ErrorKind.Host);
+    wrt::store_cancel(s);
+    resource(call(eng,s,inst,"resume",inputs),"execution cancelled");
+    wrt::store_reset_cancellation(s);
+    image(s,inst,0);
+    let resumed = call(eng,s,inst,"resume",inputs);
+    assert(value(s,resumed) == wtype::val_i32(7));
+    image(s,inst,7);
+    image(other,second,0);
+    assert(call(eng,s,inst,"resume",inputs).err.kind == wtype::ErrorKind.Trap);
+    cleanup(s,root);
+    assert(call(eng,s,inst,"resume",inputs).err.kind == wtype::ErrorKind.Host);
+}
+
+// p065 uses identical declarations in a tag provider and consumer.
+// The consumer either accepts subtypes or requires an exact struct.
+fn numeric_instance(eng: wrt::Engine&, s: wrt::Store&, exact: bool) -> i64,wrt::HostHandle {
+    let source = load(eng,s,if exact { "p065/exact_provider" } else { "p065/provider" });
+    let t = tag(s,source,"yield");
+    wrt::store_define_link(s,"provider","yield",wrt::ExternVal {kind: t.kind,addr: t.addr});
+    let inst = load(eng,s,if exact { "p065/exact_capture" } else { "p065/numeric_capture" });
+    return inst,t;
+}
+
+fn numeric_view(s: const wrt::Store&, pc: i64, fuel: u64) {
+    var d = wrt::DiagnosticSnapshot {};
+    assert(wrt::execution_snapshot(s,d) && !d.truncated && d.pending_boundary_charged);
+    assert(d.cursor.source_pc == pc && d.has_fuel && d.remaining_fuel == fuel);
+    let frame = d.frames[d.frames.len-1];
+    assert(frame.local_count == 1 && d.locals[frame.locals_start].lo == 13);
+    assert(d.operand_count >= 1 && d.operands[0].lo == 99);
+}
+
+fn numeric_capture(exact: bool, mode: const u8[:], fuel: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    let index: i64 = if exact { 30 } else { 28 };
+    var cfg = configure(fuel);
+    cfg.limits.max_call_depth = if mode == "depth" { 1 } else { 16 };
+    if mode == "short" { cfg.limits.max_continuation_bytes = charge(index)-1; }
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst,t = numeric_instance(eng,s,exact);
+    fn run(name: const u8[:], values: const wtype::Value[:]) -> wrt::RunOutcome {
+        call(eng,s,inst,name,values)
+    }
+    if fuel == 100 { request(eng,s,inst,"run",5); }
+    let out = run("run",EMPTY);
+    if mode == "short" || (fuel >= 0 && fuel < 6) {
+        resource(out,if mode == "short" { "continuation byte budget" } else { "fuel exhausted" });
+        collect(s,0);
+        check_bytes(s,0);
+        return;
+    }
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Suspended && out.tag == t && out.results_len == 0);
+    if fuel == 100 { numeric_view(s,5,94); }
+    check_bytes(s,charge(index));
+    let v = wtype::val_ref(out.continuation);
+    var root = keep(s,v);
+    collect(s,1);
+    let made = run("make",EMPTY);
+    let obj = value(s,made);
+    let args: wtype::Value[2] = [v,obj];
+    if mode == "depth" {
+        for _ in 2 {
+            resource(run("resume",args),"continuation frame budget");
+            check_bytes(s,charge(index));
+        }
+    } else {
+        if mode == "reject" {
+            let mismatch = run("make_wrong",EMPTY);
+            let wrong = value(s,mismatch);
+            assert(run("resume",[v,wrong]).err.kind == wtype::ErrorKind.Host);
+            check_bytes(s,charge(index));
+            var other = wrt::Store {};
+            wrt::store_init(other,eng);
+            let dst,_ = numeric_instance(eng,other,exact);
+            assert(call(eng,other,dst,"resume",args).err.kind == wtype::ErrorKind.Host);
+            wrt::store_cancel(s);
+            resource(run("resume",args),"execution cancelled");
+            wrt::store_reset_cancellation(s);
+            check_bytes(s,charge(index));
+            wrt::release_published(s,[wrong]);
+        }
+        if fuel == 100 { request(eng,s,inst,"run",6); }
+        let resumed = run("resume",args);
+        if fuel >= 0 && fuel < 11 { resource(resumed,"fuel exhausted"); }
+        else {
+            assert(value(s,resumed) == wtype::val_i32(112));
+            check_bytes(s,charge(index+1));
+            if fuel == 100 { numeric_view(s,6,93); }
+            let got = run("get",[obj]);
+            assert(value(s,got) == wtype::val_i32(77));
+        }
+        assert(run("resume",args).err.kind == wtype::ErrorKind.Trap);
+    }
+    wrt::release_published(s,[obj]);
+    cleanup(s,root);
+}
+
+fn numeric_exception(fuel: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(fuel)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p065/numeric_exception");
+    if fuel >= 0 {
+        let out = call(eng,s,inst,"run",EMPTY);
+        if fuel < 8 { resource(out,"fuel exhausted"); }
+        else { assert(value(s,out) == wtype::val_i32(20)); }
+    } else {
+        request(eng,s,inst,"thrower",3);
+        let thrown = call(eng,s,inst,"thrower",EMPTY);
+        assert(thrown.kind == wrt::OutcomeKind.Exception);
+        let t,e = wrt::store_exception_tag(s,thrown.exception);
+        expect(e);
+        assert(t == tag(s,inst,"e"));
+        var payload: wtype::Value[>..] = [];
+        expect(wrt::store_exception_payload(s,thrown.exception,payload));
+        assert(payload.len == 1 && payload[0] == wtype::val_i32(20));
+        var d = wrt::DiagnosticSnapshot {};
+        assert(wrt::execution_snapshot(s,d) && d.cursor.source_pc == 3);
+        assert(d.operand_count == 1 && d.operands[0].lo == 20);
+        wrt::release_published(s,[wtype::val_ref(thrown.exception)]);
+    }
+    collect(s,0);
+}
+
+fn numeric_barriers() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(-1)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p065/barrier_guards");
+    let names: const u8[:][4] = ["ref_local","vector_local","numeric_gc","numeric_ref"];
+    for name,j in names {
+        if j >= 2 { request(eng,s,inst,name,j-1); }
+        let out = call(eng,s,inst,name,EMPTY);
+        assert(value(s,out) == wtype::val_i32(42));
+        if j >= 2 {
+            var d = wrt::DiagnosticSnapshot {};
+            assert(wrt::execution_snapshot(s,d) && d.cursor.source_pc == j-1);
+            if j == 2 { assert(d.operand_count == 1 && d.operands[0].lo == 13); }
+            else { assert(d.operand_count == 0); }
+        }
+        collect(s,0);
+    }
+}
+
+// The only live reference is in the caller's local while the host
+// collects, grows the instance list and invokes another guest.
+fn numeric_reentry() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = configure(-1);
+    cfg.limits.max_call_depth = 32;
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    var path: u8[>..] = [];
+    format(path,args()[1],"/p041/direct-numeric.wasm");
+    var bytes: u8[>..] = [];
+    assert(read_file(path,bytes));
+    let m,ec = wrt::engine_compile_module(eng,bytes);
+    expect(ec);
+    let inner,ei = wrt::instantiate_module(eng,s,m);
+    expect(ei);
+    let nested,en = wrt::store_export_func(s,inner,"zero_run");
+    expect(en);
+    let types: wtype::ValType[1] = [wtype::vt_i32()];
+    expect(wrt::store_add_host_func(eng,s,"env","host",5,6,types,types));
+    let outer = load(eng,s,"p041/host-gc-reentry");
+    let f,ef = wrt::store_export_func(s,outer,"run");
+    expect(ef);
+    var calls: i64 = 0;
+    let out = wrt::invoke_handle_with_outcome(eng,s,f,EMPTY) { k,id =>
+        assert(k == 5 && id == 6);
+        calls += 1;
+        let arg = s.stack.pop();
+        assert(arg == wtype::val_i32(5));
+        let stats,e = wrt::store_collect(s);
+        expect(e);
+        assert(stats.live == 1 && stats.reclaimed == 0);
+        for _ in 17 {
+            let _,err = wrt::instantiate_module(eng,s,m);
+            expect(err);
+        }
+        let result = wrt::invoke_handle(eng,s,nested,EMPTY);
+        assert(value(s,result) == wtype::val_i32(29));
+        s.stack.push(wtype::val_i32(6));
+        wrt::stack_result(wtype::err_ok())
+    };
+    assert(calls == 1 && value(s,out) == wtype::val_i32(91));
+    let stats,e = wrt::store_collect(s);
+    expect(e);
+    assert(stats.live == 0 && stats.reclaimed == 1);
+}
+
 fn main() {
+    numeric_reentry();
+    for j in 2 {
+        let exact = j == 1;
+        for fuel in 13 { numeric_capture(exact,"plain",fuel); }
+        numeric_capture(exact,"plain",100);
+        numeric_capture(exact,"short",-1);
+        numeric_capture(exact,"depth",-1);
+        numeric_capture(exact,"reject",-1);
+    }
+    for fuel in -1..13 { numeric_exception(fuel); }
+    numeric_barriers();
+    print("p065 continuation locals and operands, exact types and exception payloads passed");
+    for fuel in 20 { switching(fuel,3,false); }
+    switching(-1,2,false);
+    switching(-1,3,true);
+    switching(9,3,true);
+    rejected_resumes();
+    print("p120 switch fuel, frame and byte limits and rejected resumes passed");
     branch_values();
     captured_handlers("branch/captured_try_table_one",15);
     captured_handlers("branch/captured_try_table_four",17);

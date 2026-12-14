@@ -127,6 +127,22 @@ fn main() {
         s.collect().unwrap();
         assert_eq!((s.continuation_bytes(),s.gc_payload_bytes()),(0,0));
     }
+    let bytes = std::fs::read(dir.join("p120/switch.wasm")).unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine).instantiate(&mut store, &engine.compile(&bytes).unwrap()).unwrap();
+    assert_eq!(cross::call(&mut store,inst,"run",&[]).unwrap(), RunOutcome::Returned(vec![Value::I32(9)]));
+    println!("{}", store.continuation_bytes());
+    assert_eq!(store.collect().unwrap().live, 0);
+    assert_eq!(store.continuation_bytes(), 0);
+    for exact in [false,true] {
+        let (mut s, inst, tag) = numeric::loaded_capture(policy,None,usize::MAX,16,exact);
+        let (root,cont,bytes) = numeric::captured(&mut s,inst,tag);
+        let obj = numeric::scalar(&mut s,inst,"make");
+        assert_eq!(numeric::call(&mut s,inst,"resume",&[cont,obj]).unwrap(),
+                   RunOutcome::Returned(vec![Value::I32(112)]));
+        println!("{bytes} {}",s.continuation_bytes());
+        numeric::clean(&mut s,root,&[obj]);
+    }
 }
 """
 
@@ -140,9 +156,12 @@ def measure(root, tmp):
     lib = next(Path(file) for a in artifacts if a["reason"] == "compiler-artifact"
                and a["target"]["name"] == "wtime_runtime" for file in a["filenames"] if file.endswith(".rlib"))
     parts = []
-    for module, case in (("cross", "p118"), ("throwing", "p119")):
+    for module, case in (("cross", "p118"), ("throwing", "p119"), ("numeric", "p065")):
         path = root / f"tests/performance/{case}.rs"
         source = path.read_text().split("#[test]", 1)[0].split("use wtime_runtime::*;", 1)[1]
+        if case == "p065":
+            # The policy list and snapshot API are all-feature only.
+            source = source[source.index("const CAPTURE:"):source.index("fn snapshot(")] + source[source.index("fn clean("):]
         source = source.replace("\nfn ", "\npub fn ").replace("const BYTES:", "pub const BYTES:")
         parts.append(f"#[allow(dead_code)] mod {module} {{use wtime_runtime::*;\n{source}\n}}")
     text = "\n".join(parts) + MEASURE
@@ -154,7 +173,7 @@ def measure(root, tmp):
     subprocess.run(["rustc", "--edition=2024", "-o", binary, source, "-L", f"dependency={lib.parent}/deps",
                     "--extern", f"wtime_runtime={lib}"], cwd=root, check=True)
     numbers = subprocess.check_output([binary, tmp / "boundary.wasm", root / "tests/fixtures/performance"], text=True, timeout=30).split()
-    if len(numbers) != 27 or not all(0 < int(n) < 1 << 32 for n in numbers):
+    if len(numbers) != 32 or not all(0 < int(n) < 1 << 32 for n in numbers):
         raise AssertionError(f"unexpected continuation charges: {numbers}")
     print("Rust continuation charges", *numbers, flush=True)
     return numbers
@@ -169,9 +188,9 @@ def main():
     args = parser.parse_args()
     root = args.reference.resolve() / "crates/wtime-runtime"
     rust = subprocess.run(["cargo", "test", "--locked", "--all-features", "--test", "performance",
-                           "--", "p024::", "p116::", "p117::", "p118::", "p119::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
+                           "--", "p024::", "p065::", "p116::", "p117::", "p118::", "p119::", "p120::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
     print(rust.stdout, end="")
-    if "20 passed; 0 failed; 0 ignored;" not in rust.stdout:
+    if "28 passed; 0 failed; 0 ignored;" not in rust.stdout:
         raise AssertionError("unexpected number of continuation tests")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)

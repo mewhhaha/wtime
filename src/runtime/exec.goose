@@ -1180,7 +1180,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     step_err = et;
                     call_ok = false;
                 } else if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "uninitialized table element");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null indirect call");
                     call_ok = false;
                 } else {
                     callee_addr = rv.idx;
@@ -1193,7 +1193,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else {
                 let rv = s.stack.pop().ref_val;
                 if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function reference");
+                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null call_ref");
                     call_ok = false;
                 } else {
                     callee_addr = rv.idx;

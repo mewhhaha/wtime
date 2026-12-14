@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import build
+from runtime_probe import compile_probe
 from test import build_test
 
 
@@ -73,6 +74,8 @@ fn main() {
     let mut cfg = Config { features: FeatureSet::all_phase3_core(), ..Config::default() };
     if mode == "generated" { cfg.features = FeatureSet::mvp(); }
     cfg.limits.fuel = if a[7] == "-1" { None } else { Some(a[7].parse().unwrap()) };
+    if let Some(n) = mode.strip_prefix("depth") { cfg.limits.max_call_depth = n.parse().unwrap(); }
+    if let Some(n) = mode.strip_prefix("stack") { cfg.limits.max_stack_height = n.parse().unwrap(); }
     let e = Engine::new(cfg).unwrap();
     let mut s = Store::new(&e);
     let mut linker = Linker::new(&e);
@@ -98,6 +101,8 @@ fn main() {
                        Value::F32(0xff812345), Value::F64(0x8000000000000000)]);
     } else if mode == "wide" {
         inputs.extend([Value::I64(17), Value::I64(-91)]);
+    } else if mode == "i64" {
+        inputs.extend(a[8..].iter().map(|n| Value::I64(n.parse().unwrap())));
     } else if a[3] == "store_kinds" {
         inputs.extend([Value::I32(-2), Value::I64(0x01020304800180ff),
                        Value::F32(0x80000000), Value::F64(0xfff8000000012345)]);
@@ -106,7 +111,7 @@ fn main() {
     }
     let i = linker.instantiate(&mut s,&load(&a[1])).unwrap();
     let run = func(&s,i,&a[3]);
-    let target = func(&s,if a[4]=="step" { provider.unwrap() } else { i },&a[4]);
+    let target = func(&s,if mode=="cross" && a[4]=="step" { provider.unwrap() } else { i },&a[4]);
     if mode == "resume" {
         let RunOutcome::Suspended { continuation,.. } = s.invoke(target,&[]).unwrap() else { panic!() };
         s.collect().unwrap();
@@ -124,8 +129,21 @@ fn main() {
         assert_eq!(s.execution_snapshot().unwrap().cursor.source_pc,1);
     }
     if mode == "warm" { s.invoke(run,&inputs).unwrap(); }
+    if mode == "fill" {
+        let External::Memory(m) = i.export(&s,"memory").unwrap() else { panic!() };
+        s.write_memory(m,0,&vec![0x5a;65536]).unwrap();
+    }
     if mode == "cancel" { s.cancellation_token().cancel(); }
-    s.request_materialization_roundtrip_after_visits(target,a[5].parse().unwrap(),a[6].parse().unwrap()).unwrap();
+    if mode == "first" {
+        s.request_materialization_roundtrip(target,a[5].parse().unwrap()).unwrap();
+    } else {
+        s.request_materialization_roundtrip_after_visits(target,a[5].parse().unwrap(),a[6].parse().unwrap()).unwrap();
+    }
+    if mode == "other" {
+        let j = linker.instantiate(&mut s,&load(&a[1])).unwrap();
+        assert_eq!(s.invoke(func(&s,j,"run"),&[]).unwrap(), RunOutcome::Returned(vec![Value::I32(32)]));
+        assert!(s.execution_snapshot().is_none());
+    }
     match s.invoke(run,&inputs) {
         Ok(RunOutcome::Returned(vs)) => for v in vs {
             print!("returned ");
@@ -141,16 +159,21 @@ fn main() {
         Err(err) => println!("error ErrorKind.{:?} {}",err.kind,err.message),
         _ => panic!(),
     }
-    if mode == "prefix" || mode == "cancel" || mode == "small" ||
-       (mode == "generated" && i.export(&s,"memory").is_ok()) {
+    if matches!(mode,"prefix"|"fill"|"small") ||
+       (matches!(mode,"cancel"|"generated") && i.export(&s,"memory").is_ok()) {
         if mode != "generated" {
             let gc = s.collect().unwrap();
             println!("gc {} {}",gc.live,gc.reclaimed);
         }
+        if let Ok(External::Global(g)) = i.export(&s,"state") {
+            let Value::I32(n) = s.get_global(g).unwrap() else { panic!() };
+            println!("state {n}");
+        }
         let External::Memory(m) = i.export(&s,"memory").unwrap() else { panic!() };
         let n = if mode == "small" { 256 } else { 65536 };
+        let initial = if mode == "fill" { 0x5a } else { 0 };
         for (j,b) in s.read_memory(m,0,n).unwrap().iter().enumerate() {
-            if *b != 0 { println!("byte {j} {b}"); }
+            if *b != initial { println!("byte {j} {b}"); }
         }
     }
     println!("counts {} {}",calls.load(Ordering::SeqCst),s.materialization_roundtrips());
@@ -160,28 +183,17 @@ fn main() {
 
 
 def reference(root, tmp):
-    groups = ["p018", "p037", "p038", "p039", "p040", "p041", "p042", "p043", "p115"]
-    targets = [*(f"{group}::" for group in groups), "p060_each_br_table_target_and_function_return",
+    groups = ["p018", "p037", "p038", "p039", "p040", "p041", "p042", "p043", "p047", "p050", "p060", "p064", "p115", "p129"]
+    targets = [*(f"{group}::" for group in groups), "p061_cancel_before_entry",
                "p061_control_edges_and_repeated_visits", "p061_every_source_prefix_and_logical_limits",
-               "p062_mixed_numeric_prefixes_and_vector_fallback", "p064_host_reentry_keeps_state_and_fuel"]
+               "p062_mixed_numeric_prefixes_and_vector_fallback", "p061_whole_function_fallback_and_owner_guards"]
     tests = subprocess.check_output(
         ["cargo", "test", "--locked", "--all-features", "--test", "performance", "--", *targets],
         cwd=root, text=True)
     print(tests, end="")
-    if "56 passed; 0 failed; 0 ignored;" not in tests:
+    if "75 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError("unexpected number of Rust tests")
-    out = subprocess.check_output(
-        ["cargo", "build", "--locked", "--all-features", "--lib", "--message-format=json"],
-        cwd=root, text=True)
-    artifacts = (json.loads(line) for line in out.splitlines())
-    lib = next(Path(name) for a in artifacts if a["reason"] == "compiler-artifact"
-               and a["target"]["name"] == "wtime_runtime" for name in a["filenames"] if name.endswith(".rlib"))
-    source = tmp / "cursor.rs"
-    source.write_text(PROBE)
-    exe = tmp / "reference"
-    subprocess.run(["rustc", "--edition=2024", "-o", exe, source, "-L", f"dependency={lib.parent}/deps",
-                    "--extern", f"wtime_runtime={lib}"], cwd=root, check=True)
-    return exe
+    return compile_probe(root, tmp, PROBE)
 
 
 def cases(root, stress):
@@ -227,6 +239,12 @@ def cases(root, stress):
             yield case("p041/direct-numeric", pc, -17, 42, caller="sum2_run", hook=hook, fuel=8)
     for pc in range(3):
         yield case("p042/invalid-indirect", pc, 0, mode="warm", fuel=5)
+    for slot in (1, 2, 3):
+        for fuel in range(4):
+            yield case("p042/invalid-indirect", 0, slot, fuel=fuel)
+    for name in ("call_null", "tail_null"):
+        for fuel in range(5):
+            yield case("p042/call-ref", 0, 7, caller=name, fuel=fuel)
     for op in ("call_inc", "tail_inc"):
         for pc in range(4):
             yield case("p042/call-ref", pc, 7, caller=op, hook="inc", fuel=-1)
@@ -249,6 +267,79 @@ def cases(root, stress):
         for fuel in range(16):
             yield case("p115/handoff", 6, arg, caller=name, mode="prefix", fuel=fuel)
     yield case("p115/handoff", 0, 8, caller="store_after_prefix", mode="cancel", fuel=0)
+
+    # p129 first and later visits, an unvisited sixth iteration, and
+    # another instance executing the same instructions before the target.
+    branch = "p047/p047_branch_loop"
+    yield case(branch, 8, mode="first", fuel=9)
+    yield case(branch, 8, skip=5, fuel=-1)
+    yield case(branch, 8, mode="other", skip=1, fuel=-1)
+
+    # p047 integer operations and p050 call boundaries. Check both every
+    # fuel cutoff and every captured frame with enough fuel to finish.
+    for name, events, args in [("p047/p047_local_add", 4, (2147483647, 1)),
+                               ("p047/p047_const_local_set", 6, (2147483647,)),
+                               ("p047/p047_effects_prefix", 14, (2147483647,)),
+                               ("p050/stack_calls", 11, (5,))]:
+        mode = "prefix" if events == 14 else "plain"
+        for fuel in range(events+2):
+            yield case(name, 0, *args, mode=mode, fuel=fuel)
+        for pc in range(6 if events == 11 else events):
+            yield case(name, pc, *args, hook="step" if events == 11 else "run", mode=mode, fuel=events)
+    yield case("p047/p047_effects_prefix", 0, 37, mode="cancel", fuel=-1)
+    for name, events, args in [("p047/p047_retained_value_call_peak", 9, (5, 7)),
+                               ("p050/stack_calls", 11, (5,))]:
+        for fuel in (5, 6):
+            yield case(name, 0, *args, mode="stack2", fuel=fuel)
+        yield case(name, 0, *args, mode="stack3", fuel=events)
+    for fuel in (2, 3, 12):
+        yield case("p050/stack_calls", 0, 5, mode="depth1", fuel=fuel)
+
+    # p060-p061 retain live caller operands while the callee reaches
+    # its peak. A fuel error must win at the preceding instruction.
+    for selector in (0, 1, 2, -1):
+        for limit in (3, 4):
+            for fuel in range(13):
+                yield case("p040/br_table_three_paths", 0, selector, mode=f"stack{limit}", fuel=fuel)
+    for limit, fuel in ((3, 8), (3, 9), (4, 18)):
+        yield case("p060/table_caller", 0, 0, mode=f"stack{limit}", fuel=fuel)
+    yield case("p060/multivalue_table", 0, 0, mode="cancel", fuel=-1)
+    yield case("p060/multivalue_caller", 0, 17, fuel=-1)
+    for limit, fuel in ((2, 4), (2, 5), (3, 8)):
+        yield case("accounting/transient_stack", 0, mode=f"stack{limit}", fuel=fuel)
+    yield case(branch, 0, mode="cancel", fuel=-1)
+    yield case(branch, 0, mode="foreign", fuel=-1)
+    yield case("p058/numeric_slots", 0, 21, 4, fuel=-1)
+    yield case("p047/p047_mixed_externref_local", 0, 21, fuel=-1)
+
+    # Capture both operands before a division trap and the original
+    # float bits at the trapping conversion instruction.
+    for name, a, b in (("i32_div_s", -(1 << 31), -1), ("i64_div_s", -(1 << 63), -1),
+                       ("i32_div_u", 7, 0), ("i64_rem_s", 7, 0)):
+        yield case("p061/integer_ops", 2, a, b, mode=name[:3], caller=name, fuel=3)
+    for name in ("minimum_zero", "maximum_zero", "copy_nan_sign", "minimum_nan", "maximum_signaling_nan"):
+        yield case("p039/float-rules", 2, caller=name, fuel=5)
+    for name, events in (("conversion_nan", 2), ("conversion_overflow", 2), ("conversion_success", 3)):
+        for fuel in range(events+2):
+            yield case("p039/traps", 1, caller=name, fuel=fuel)
+
+    # p064 writes its argument before entering the leaf. The caller
+    # resumes four charged instructions later.
+    direct = "p064/direct_call"
+    for arg in (21, 2147483647):
+        for fuel in range(17):
+            yield case(direct, 0, arg, mode="fill", fuel=fuel)
+    for pc in range(11):
+        yield case(direct, pc, 21, mode="prefix", fuel=pc+1 if pc < 8 else pc+5)
+    yield case(direct, 0, 21, mode="cancel", fuel=-1)
+    for fuel in range(10):
+        for slot in (0, 1, 2, 3, -1):
+            yield case("p064/calls", 0, slot, caller="run_indirect", fuel=fuel)
+        yield case("p064/calls", 0, 20, mode="depth1", caller="tail", fuel=fuel)
+        yield case("p064/calls", 0, mode="depth10", caller="run_ref", fuel=fuel)
+    for depth in (1, 2, 4):
+        for n in (0, 1, 3):
+            yield case("p064/calls", 0, n, mode=f"depth{depth}", caller="recursive", fuel=-1)
 
     # p060-p062 stop on the last unit of fuel at each dynamic visit. In
     # loops, a static PC alone would repeatedly observe the first iteration.
@@ -373,7 +464,7 @@ def main():
             if argv[1] in ("trace", "mixed") and "fuel 0\n" not in actual:
                 raise AssertionError(f"unvisited dynamic boundary {argv}")
             captured += "snapshot " in expected
-        if (count, captured) != (701, 619):
+        if (count, captured) != (1072, 953):
             raise AssertionError(f"unexpected cursor coverage {count} cases, {captured} captures")
         print(f"Matched {count} cursor cases with {captured} captures and {count-captured} unvisited boundaries")
         subprocess.run([goose, "--allow-files", "/", "--", root / "tests/fixtures/performance/p064/host_call.wasm",

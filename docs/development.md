@@ -151,6 +151,18 @@ Run `python3 -B scripts/check_tiers.py /path/to/rust-checkout` with the bootstra
 
 Rust seed `0x0400_5eed_cafe_beef` generates 20 modules each for scalar, SIMD, multiple memories, GC descriptors, exceptions and atomics. Each runs once without fuel limits and once with the generated budget of 3 to 47 units. Against `2fe6f48` on Linux x64, Goose matched 240 of 240 outcomes (86 returns, 148 errors and six exceptions). The first run matched 214. Of the differences, 25 were trap messages. The remaining SIMD case first diverged at `f64x2.sub` when Goose discarded a NaN payload later consumed by integer instructions. These results cover one fixed sequence and Goose's default execution path.
 
+### Numeric boundary cases
+
+Run `python3 -B scripts/check_numeric_cases.py /path/to/rust-checkout` for the four p061 and p062 numeric controls. The [adapter](../scripts/check_numeric_cases.py) records inputs and outcomes in a temporary copy of the Rust tests. The [Goose harness](../src/test_numeric_cases.goose) reads bit patterns, including signed zeros and NaN payloads, and compares return bits, error kinds, trap codes and messages. The integer generator contributed 8,448 calls across 66 exports. The float generator contributed 15,966 calls across 70 exports, plus seven conversion examples.
+
+All 24,421 calls match Rust `2fe6f48` on Linux x64. Initially 16 trapping conversions of NaNs disagreed on the message. The eight trapping instructions now report `invalid integer conversion`. The [snapshot checks](#charged-instruction-snapshots) also cover divide and conversion traps with exactly enough fuel to reach the trapping instruction.
+
+### Representative runtime workloads
+
+Run `python3 -B scripts/check_workloads.py /path/to/rust-checkout` for the three p066 tests. The [adapter](../scripts/check_workloads.py) loads Rust's original inputs and checks the bytecode and sizes against the test module. The [Goose harness](../src/test_workloads.goose) compares results, error messages and every byte of the 64 KiB memory for each observation.
+
+The parser hash, image filter and breadth-first search each matched 147 observations on Linux x64. These include five fresh Stores for each of three sizes and the memory after preparation, a rejected argument list and cancellation. The other 129 observations per program stop preparation with 0 through 128 fuel units. Of the 387 fuel prefixes, 340 changed at least one byte from the initial 0x5a fill. This compares the default runtime's behavior. Rust also checks optional register cache and dispatch counters.
+
 ### Charged instruction snapshots
 
 Import `runtime.invoke` and `runtime.cursor`. Call `wrt::request_materialization_roundtrip(eng, store, function, pc)` with a checked function handle and a zero-based instruction index. The variant `request_materialization_roundtrip_after_visits` takes one more argument for the number of matching visits to skip, up to 100,000. A successful request clears the previous view and remains pending across invocations until it fires or another request replaces it.
@@ -159,15 +171,18 @@ The [interpreter](../src/runtime/exec.goose) uses decoded instructions while a r
 
 Pass a caller-owned `wrt::DiagnosticSnapshot` to `wrt::execution_snapshot(store, view)`. It returns false until capture. Read `wrt::materialization_roundtrips(store)` for the cumulative count. The view retains at most 64 frames, operands, globals and prompt depths, and 64 locals and labels per frame. Use each frame's start indices with its counts capped at 64. Memory and table prefixes are concatenated for up to eight of each, with at most 64 bytes or elements per prefix. Reference identities are local to the view. Reading it does not root guest objects.
 
-Run `python3 -B scripts/check_cursors.py /path/to/rust-checkout` after building the tools. Use `--runner /path/to/wtime-conformance` for a separate build directory. The [comparison](../scripts/check_cursors.py) runs 59 original Rust tests in p018, p037 through p043, p045, p060 through p062, p064 and p115 with all features. Its [Goose probe](../src/test_cursors.goose) uses the default engine. Against Rust `2fe6f48` on Linux x64 it matched the following observations.
+Run `python3 -B scripts/check_cursors.py /path/to/rust-checkout` after building the tools. Use `--runner /path/to/wtime-conformance` for a separate build directory. The [comparison](../scripts/check_cursors.py) runs 78 original Rust tests in p018, p037 through p043, p045, p047, p050, p060 through p062, p064, p115 and p129 with all features. Its [Goose probe](../src/test_cursors.goose) uses the default engine. Against Rust `2fe6f48` on Linux x64 it matched the following observations.
 
-- Of 701 cases, 619 captured state and 82 correctly left the request pending. The probes compare results, errors, host calls and every diagnostic field. Cases include suspended and nested calls, reference identity, repeated visits, collection, memory64, one-byte pages, truncation and cancellation. The p043 scalar and p115 prefix cases compare every byte after each tested fuel budget. The 359 dynamic visits from p060 through p062 cover branch tables, repeated loops and mixed numeric slots. Each of those visits has zero fuel left after charging the pending instruction.
+- Of 1,072 cases, 953 captured state and 119 correctly left the request pending. The probes compare results, errors, host calls and every diagnostic field. Cases include suspended and nested calls, reference identity, repeated visits, collection, memory64, one-byte pages, truncation and cancellation. The p043 scalar and p115 prefix cases compare every byte after each tested fuel budget. The 359 dynamic visits from p060 through p062 cover branch tables, repeated loops and mixed numeric slots. Each of those visits has zero fuel left after charging the pending instruction.
 - The original p045 generator with seed 20445 supplied 1,000 modules across six families. All 9,189 fuel probes matched, including full 64 KiB images for the memory family. Each module also matched the Rust snapshot at the selected source instruction.
+- p047 and p050 compare each source position in two integer functions, a function writing memory and a global, and a nested leaf call. The probes check the order of fuel, operand stack and depth failures. The [call harness](../src/test_calls.goose) also replays 263 inputs for each of three wrapping expressions and checks direct, recursive, imported and nested calls.
+- p060 and p061 check fuel and stack limits with live caller operands. p064 covers 125 direct, indirect, reference, recursive and tail call cases. Previously 14 bounds failures and seven null table entries had different messages. The interpreter now reports `table out of bounds` and `null indirect call`. The p042 probes also compare those messages, signature mismatches and `null call_ref` for direct and tail calls at each tested fuel cutoff.
+- p129 checks the first and third visits to the same loop instruction at fuel 9 and 35. A second instance running the same code cannot consume the first instance's request. Skipping five visits leaves the selector pending.
 - The p064 callback reads a snapshot, collects and invokes a guest child. Its write of 99 survives the return to the guest. The nested case checks the child frame, host root group and independent fuel budget.
 - The [Linux worker comparison](../scripts/check_shared_workers.py) checks that the snapshot sees all eight pages immediately after another Store grows shared memory. The original implementation reported one page until the owner synchronized its budget.
 - The [continuation comparison](#continuation-budgets-and-unwinding) checks p118 before suspension and p119 inside the resumed function. It verifies the instance, source position, charged boundary and roundtrip count.
 
-The original Rust tests also inspect optional executor counters and policy-specific fallback decisions. These internal checks run on Rust only. The Goose comparison covers the observable cases described here and does not establish parity for every assertion in those 59 tests.
+The original Rust tests also inspect optional executor counters and policy-specific fallback decisions. These internal checks run on Rust only. The Goose comparison covers the observable cases described here and does not establish parity for every assertion in those 78 tests.
 
 ### Runtime limits and exception types
 
@@ -243,7 +258,7 @@ Use `typed_func<P,R>` for an existing Store handle. The [adapter](../src/runtime
 
 `engine_init_with_policy` accepts the public policies from a default Rust build. Both `Portable` and `Decoded` resolve to `Decoded`. Other requests fail with `DisabledFeature` before allocating the engine ID. The register executor test's stateful addition runs under the Goose default policy. It verifies the result and host call count. Rust's optional execution policies and its compile-time `Send + Sync` guarantee remain separate gaps.
 
-Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust unit tests per configuration (default and all features, five in common), three external consumer tests and six default configuration tests from p016 and p036. The script compares the [eleven Wasm inputs](../tests/fixtures/typed) byte for byte with their Rust sources. `python3 -B scripts/test.py` runs the Goose tests against those files and the existing unhandled suspension fixture. They check the 20,002-instruction fuel boundary and local index 70,000.
+Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust unit tests per configuration (default and all features, five in common), three external consumer tests and six default configuration tests from p016 and p036. Two additional p016 tests use Rust's archived Reference policy. Goose checks the same signed overflow result and fuel threshold of four under Decoded. The script compares the [eleven Wasm inputs](../tests/fixtures/typed) byte for byte with their Rust sources. `python3 -B scripts/test.py` runs the Goose tests against those files and the existing unhandled suspension fixture. They check the 20,002-instruction fuel boundary and local index 70,000.
 
 ### Rust test inventory
 
@@ -275,20 +290,22 @@ The 499 all-feature Rust runtime tests include 218 library unit tests, 218 tests
 
 #### Runtime cases in performance.rs
 
-From `crates/wtime-runtime` at `2fe6f48`, run `cargo test --locked --test performance -- --list` and repeat with `--all-features` before `--`. The two lists have 86 and 218 tests. The default-only case is `p036_public_default_build_does_not_expose_compact_policy`. The comparison scripts run 164 of the 219 distinct names, including all 86 default names. These counts describe the Rust controls selected by each script. They do not imply that Goose implements each optional policy or matches every Rust assertion.
+From `crates/wtime-runtime` at `2fe6f48`, run `cargo test --locked --test performance -- --list` and repeat with `--all-features` before `--`. The two lists have 86 and 218 tests. The default-only case is `p036_public_default_build_does_not_expose_compact_policy`. The comparison scripts run 200 of the 219 distinct names, including all 86 default names. These counts describe the Rust controls selected by each script. They do not imply that Goose implements each optional policy or matches every Rust assertion.
 
 | Comparison | Distinct Rust names | Cases |
 | --- | ---: | --- |
-| [Typed functions](#typed-core-functions) | 6 | p016 and p036 in a default build |
+| [Typed functions](#typed-core-functions) | 8 | p016 and p036 in a default build, plus both p016 Reference cases |
 | [Core API](#store-ownership-and-core-exceptions) | 20 | p017, p020, p022 and p023 |
-| [Continuations](#continuation-budgets-and-unwinding) | 20 | p024 and p116 through p119 |
+| [Continuations](#continuation-budgets-and-unwinding) | 28 | p024, p065 and p116 through p120 |
 | [Memory](#scalar-simd-and-bulk-memory) | 24 | p025 through p028 |
 | [Calls](#core-linking-and-call-frames) | 35 | p029 through p034 with all features, plus p057, p058 and p130 through p132 with default features |
-| [Snapshots](#charged-instruction-snapshots) | 59 | p018, p037 through p043, p045, p115 and five cases in p060 through p064 |
+| [Snapshots](#charged-instruction-snapshots) | 78 | p018, p037 through p043, p045, p047, p050, p060, p064, p115, p129 and five cases in p061 and p062 |
+| [Numeric boundary cases](#numeric-boundary-cases) | 4 | p061 integer and three p062 float cases |
+| [Representative workloads](#representative-runtime-workloads) | 3 | p066 |
 
 The default policy checks compare numeric results, multi-value returns, and the four bytes stored at offset eight by a direct call under the default, Decoded and Portable configurations. All three select Decoded. Explicit Register selection fails with DisabledFeature.
 
-The remaining 55 names are two reference cases in p016, ten in p047 and p050, 23 in p060 through p066, nine in p120, p121 and p129, and eleven in p134, p138 and p144. The full Rust workspace run includes these cases. They still need a Goose comparison or an explanation of the implementation-specific checks.
+The remaining 19 names include five in p063, three in p121 and eleven in p134, p138 and p144. The full Rust workspace run includes these cases. They still need a Goose comparison or an explanation of the implementation-specific checks.
 
 #### Runtime implementation notes
 
@@ -1503,7 +1520,7 @@ The harness exercises repeated capture, rooting, cancellation, reset and collect
 
 Call `wrt::continuation_bytes(store)` for the retained byte charge across live handles. A successful bind transfers the suspended body to the new handle. The old handle still owns its signature until collection. A failed bind preserves the ready handle. Resume checks the frame limit before taking the body. After that transfer, failure to restore local slots or labels consumes the handle. Throwing into a fresh continuation before its first instruction leaves the bound argument capacity charged until collection.
 
-Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after building the tools. For a separate build directory, add `--runner /path/to/wtime-conformance`. The [adapter](../scripts/check_continuations.py) runs 20 Rust tests from p024 and p116 through p119 with all features. It measures 27 retained byte counts separately with the default Rust library. The [Goose harness](../src/test_continuation_api.goose) compares those counts and the observable runtime outcomes. These include collection during reentry, 31 fuel budgets with full 64 KiB memory comparisons, cancellation, stale and foreign references, failure recovery, exception identity and single-use resumption.
+Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after building the tools. For a separate build directory, add `--runner /path/to/wtime-conformance`. The [adapter](../scripts/check_continuations.py) runs 28 Rust tests from p024, p065 and p116 through p120 with all features. It measures 32 retained byte counts separately with the default Rust library. The [Goose harness](../src/test_continuation_api.goose) compares those counts and the observable runtime outcomes. These include collection during reentry, 31 fuel budgets with full 64 KiB memory comparisons, cancellation, stale and foreign references, failure recovery, exception identity and single-use resumption.
 
 | Operation on Linux x64 | Default Rust and Goose byte charge |
 | --- | ---: |
@@ -1512,12 +1529,19 @@ Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after bui
 | p024 capture with one nested handler | 820 |
 | p024 capture with four or five nested handlers | 1,076 |
 | p022 and p024 after resume and collection with the consumed handle rooted | 280 |
+| p065 capture with ordinary or exact references | 596 |
+| p065 after resuming either capture | 280 |
 | p118 capture | 564 |
 | Bind one object, keeping both handles | 936 |
 | Collect the old handle | 656 |
 | Resume the bound handle | 244 |
 | p119 nested capture | 1,264 |
 | Throw into the suspended frames and catch | 280 |
+| p120 after switching to a worker and returning, before collection | 1,048 |
+
+The p065 provider and consumer share a tag whose result is a struct reference. The harness checks a local of 13 and an operand of 99 on both sides of suspension. A wrong type, a foreign Store, cancellation and repeated frame limit failures leave the continuation available. The capture fails at a 595-byte limit. Separate cases check exception payloads, vector and reference locals, and collection with one live object while a host callback creates 17 more instances and calls a second guest.
+
+The p120 switch preserves a local across a worker call. The function returns 9 with 18 or 19 fuel units and exhausts every smaller budget. A depth limit of two rejects the transfer. Capping retained bytes at 1,048 rejects the switch because the temporary charge exceeds the final charge. With only nine fuel units, fuel exhaustion takes precedence. The second fixture checks the entire 64 KiB memory of both Stores after cancellation, foreign resume and successful resume. A consumed handle traps until collection, after which the same reference produces a Host error.
 
 The p024 fixtures also check overlapping branch results, loop parameters, branch table targets and catch order. In each of the six new capture cases a second resume traps. After releasing the root and collecting, both the continuation charge and the live GC payload fall to zero.
 

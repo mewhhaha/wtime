@@ -118,6 +118,17 @@ fn bump(eng: wrt::Engine&, s: wrt::Store&, kind: u32) -> wrt::FuncHandle {
     return wrt::func_handle(s,addr);
 }
 
+fn call_adder(eng: wrt::Engine&, s: wrt::Store&, inst: wrt::InstanceHandle, host: wrt::TypedHost<i32,i32>, delta: i32) {
+    let run,ef = wrt::exported_typed_func<i32,i32>(eng,s,inst,"run");
+    expect(ef);
+    let result,er = wrt::call_typed_with_host<i32,i32>(eng,s,run,5) { k,id =>
+        let e = wrt::reply_typed<i32,i32>(s,host,k,id) { n => wrt::typed_ok<i32>(n+delta) };
+        wrt::stack_result(e)
+    };
+    expect(er);
+    require(result == 5+delta,"typed import");
+}
+
 fn ownership() {
     var p = wdec::Module {};
     var q = wdec::Module {};
@@ -172,14 +183,7 @@ fn ownership() {
     error(dup,wtype::ErrorKind.Link,"duplicate definition");
     require(b.funcs.len == count,"duplicate allocated a host");
     let z = instantiate(typed,eng,b,m);
-    let run,ez = wrt::exported_typed_func<i32,i32>(eng,b,z,"run");
-    expect(ez);
-    let result,er = wrt::call_typed_with_host<i32,i32>(eng,b,run,5) { k,id =>
-        let e = wrt::reply_typed<i32,i32>(b,host,k,id) { n => wrt::typed_ok<i32>(n+1) };
-        wrt::stack_result(e)
-    };
-    expect(er);
-    require(result == 6,"typed import");
+    call_adder(eng,b,z,host,1);
     print("isolated linkers, typed registration and Store ownership");
 }
 
@@ -759,6 +763,77 @@ fn forwarded_payload() {
     collect(s,0);
 }
 
+// p047 and p050 use separate reproducible integer streams. Accumulate
+// in u64, masking after each operation to get WebAssembly i32 wrapping.
+fn wrapping_calls() {
+    var p = wdec::Module {};
+    var eng = wrt::Engine {pool: p,..};
+    init(eng);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let add = load(eng,s,"p047/p047_local_add");
+    let set = load(eng,s,"p047/p047_const_local_set");
+    let leaf = load(eng,s,"p050/stack_calls");
+    let mask: u64 = 0xffffffff;
+    let edges: u64[7] = [0x80000000,0x7fffffff,mask,0,1,7,0x40000000];
+    var left: u64 = 0xf1175a01;
+    var x: u64 = 0x50abcdef;
+    for j in 263 {
+        var a = left;
+        var b = x;
+        if j < edges.len {
+            a = edges[j];
+            b = if j == 5 { 5 } else { a };
+        } else {
+            left = (left ^ (left << 13)) & mask;
+            left = left ^ (left >> 17);
+            left = (left ^ (left << 5)) & mask;
+            x = (x*1664525+1013904223) & mask;
+            a = left;
+            b = x;
+        }
+        let r = (((a << 11) | (a >> 21)) + 0x1234567) & mask;
+        check(eng,s,add,"run",[i(a as! i32),i(r as! i32)],[i((a+r) as! i32)]);
+        check(eng,s,set,"run",[i(a as! i32)],[i((a+0x7fffffff) as! i32)]);
+        check(eng,s,leaf,"run",[i(b as! i32)],[i((b*3+92) as! i32)]);
+    }
+    let mixed = load(eng,s,"p047/p047_mixed_externref_local");
+    check(eng,s,mixed,"run",[i(1)],[i(-2147483648)]);
+    let trapped = call(eng,s,leaf,"division_by_zero",[i(5)]);
+    require(trapped.err.trap_code == wtype::TrapCode.IntegerDivisionByZero,"leaf division trap");
+    check(eng,s,leaf,"nested_call",[i(5)],[i(16)]);
+    let acc = load(eng,s,"p047/accumulator");
+    let dependent = load(eng,s,"p047/dependent");
+    let direct = load(eng,s,"p050/direct_calls");
+    let recursion = load(eng,s,"p050/ordinary_recursion");
+    let counts: i64[6] = [0,1,17,32,1024,10000];
+    for n in counts {
+        var v: u64 = 1;
+        var step: u64 = 1;
+        for _ in n {
+            v = (v*1664525+1013904223) & mask;
+            step = (step*3+1) & mask;
+        }
+        let input: wtype::Value[1] = [i(n as i32)];
+        check(eng,s,acc,"run",input,[i((n*(n-1)/2) as i32)]);
+        check(eng,s,dependent,"run",input,[i(v as! i32)]);
+        check(eng,s,direct,"run",input,[i(step as! i32)]);
+        if n == 17 { check(eng,s,recursion,"run",input,[i(step as! i32)]); }
+    }
+    let consumer = compile(eng,"p050/imported_leaf");
+    var links = wrt::Linker {};
+    wrt::linker_init(links,eng);
+    expect(wrt::linker_define(links,"env","leaf",func(s,leaf,"step")));
+    let guest = instantiate(links,eng,s,consumer);
+    check(eng,s,guest,"run",[i(5)],[i(16)]);
+    var host_links = wrt::Linker {};
+    wrt::linker_init(host_links,eng);
+    let host,eh = wrt::register_typed_host_func<i32,i32>(host_links,eng,s,"env","leaf");
+    expect(eh);
+    let wrapped = instantiate(host_links,eng,s,consumer);
+    call_adder(eng,s,wrapped,host,7);
+}
+
 // p057, p058 and p130-p132 in a default build. Preparation must give
 // the same results and memory effects through both public policies.
 fn default_calls() {
@@ -792,6 +867,8 @@ fn default_calls() {
 }
 
 fn main() {
+    wrapping_calls();
+    print("p047 and p050 integer overflow, loops and leaf calls");
     default_calls();
     print("p057, p058 and p130-p132 default policies, numeric slots and call effects");
     host_references();

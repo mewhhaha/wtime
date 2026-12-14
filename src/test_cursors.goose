@@ -161,6 +161,12 @@ fn main() {
 fn run_case(fuel: i64, observe: bool) {
     let mode = args()[2];
     var cfg = wtype::config_all_phase3();
+    if starts_with(mode,"depth") || starts_with(mode,"stack") {
+        let n,ok = parse_int(mode[5..]);
+        assert(ok);
+        if starts_with(mode,"depth") { cfg.limits.max_call_depth = n; }
+        else { cfg.limits.max_stack_height = n; }
+    }
     if mode == "generated" { cfg.features = wtype::features_mvp(); }
     if fuel >= 0 { cfg.limits.has_fuel = true; cfg.limits.fuel = fuel as u64; }
     var pool = wdec::Module {};
@@ -179,13 +185,15 @@ fn run_case(fuel: i64, observe: bool) {
     }
     let inst = load(eng,s,args()[1]);
     let run = func(s,inst,args()[3]);
-    let hook = func(s,if args()[4] == "step" { callee } else { inst },args()[4]);
+    let hook = func(s,if mode == "cross" && args()[4] == "step" { callee } else { inst },args()[4]);
     var inputs: wtype::Value[>..] = [];
     if mode == "mixed" {
         inputs.append([wtype::val_i32(-21),wtype::val_u64(0x8000000000000000),
                        wtype::val_f32_bits(0xff812345),wtype::val_f64_bits(0x8000000000000000)]);
     } else if mode == "wide" {
         inputs.append([wtype::val_i64(17),wtype::val_i64(-91)]);
+    } else if mode == "i64" {
+        for j in 8..args().len { inputs.push(wtype::val_i64(number(j))); }
     } else if args()[3] == "store_kinds" {
         inputs.append([wtype::val_i32(-2),wtype::val_i64(0x01020304800180ff),
                        wtype::val_f32_bits(0x80000000),wtype::val_f64_bits(0xfff8000000012345)]);
@@ -213,9 +221,31 @@ fn run_case(fuel: i64, observe: bool) {
     }
     if mode == "warm" { expect(wrt::invoke_handle(eng,s,run,inputs).err); }
     if mode == "invalid" { invalid_requests(eng,s,run); }
+    if mode == "foreign" {
+        var other = wrt::Store {};
+        wrt::store_init(other,eng);
+        let _ = load(eng,other,args()[1]);
+        assert(wrt::invoke_handle(eng,other,run,inputs).err.kind == wtype::ErrorKind.Host);
+    }
+    if mode == "fill" {
+        var seed: u8[>..] = [];
+        seed.resize(65536,0x5a);
+        expect(wrt::mem_write_slice(s,0,0,seed));
+    }
     if mode == "cancel" { wrt::store_cancel(s); }
-    if observe {
+    if mode == "first" {
+        expect(wrt::request_materialization_roundtrip(eng,s,hook,number(5)));
+    } else if observe {
         expect(wrt::request_materialization_roundtrip_after_visits(eng,s,hook,number(5),number(6)));
+    }
+    if mode == "other" {
+        let other = load(eng,s,args()[1]);
+        let second = func(s,other,"run");
+        let done = wrt::invoke_handle(eng,s,second,inputs);
+        expect(done.err);
+        assert(done.results_len == 1 && s.last_results[done.results_start] == wtype::val_i32(32));
+        var view = wrt::DiagnosticSnapshot {};
+        assert(!wrt::execution_snapshot(s,view));
     }
     var calls: i64 = 0;
     let out = wrt::invoke_handle_with_outcome(eng,s,run,inputs) { k,id =>
@@ -238,17 +268,25 @@ fn run_case(fuel: i64, observe: bool) {
         }
     }
     if !observe { print("prefix ",fuel); }
-    if mode == "prefix" || mode == "cancel" || mode == "small" || (mode == "generated" && s.mems.len > 0) {
+    if mode == "prefix" || mode == "fill" || mode == "small" ||
+        ((mode == "generated" || mode == "cancel") && s.mems.len > 0) {
         if mode != "generated" {
             let stats,e = wrt::store_collect(s);
             expect(e);
             print("gc ",stats.live," ",stats.reclaimed);
         }
+        let h,lookup = wrt::store_export_handle(s,inst,"state");
+        if wtype::err_is_ok(lookup) && h.kind == wtype::ExternalKind.Global {
+            let state,eg = wrt::store_get_global(s,h);
+            expect(eg);
+            print("state ",wtype::val_as_i32(state));
+        }
         let n: i64 = if mode == "small" { 256 } else { 65536 };
         assert(s.mems[0].byte_len == (n as u64));
+        let initial: u8 = if mode == "fill" { 0x5a } else { 0 };
         for j in n {
             let b = wrt::mem_read_u8(s,0,j as u64);
-            if b != 0 { print("byte ",j," ",b as u32); }
+            if b != initial { print("byte ",j," ",b as u32); }
         }
     }
     if !observe { return; }

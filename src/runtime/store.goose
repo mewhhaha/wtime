@@ -1299,7 +1299,7 @@ fn table_alloc(s: Store&, tt: wtype::TableType, init_val: wtype::RefVal) -> u32,
 fn table_get(s: const Store&, tbl_addr: u32, idx: u64) -> wtype::RefVal, wtype::Error {
     let t = s.tables[tbl_addr];
     if idx >= t.cur_len {
-        return wtype::RefVal {}, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
+        return wtype::RefVal {}, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
     }
     return s.table_slots[t.slots_start + (idx as i64)], wtype::err_ok();
 }
@@ -1307,7 +1307,7 @@ fn table_get(s: const Store&, tbl_addr: u32, idx: u64) -> wtype::RefVal, wtype::
 fn table_set(s: Store&, tbl_addr: u32, idx: u64, v: wtype::RefVal) -> wtype::Error {
     let t = s.tables[tbl_addr];
     if idx >= t.cur_len {
-        return wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table access");
+        return wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
     }
     s.table_slots[t.slots_start + (idx as i64)] = v;
     return wtype::err_ok();

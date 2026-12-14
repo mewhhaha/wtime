@@ -51,6 +51,7 @@ def main():
                            (6, ["--all-features", "--lib", "typed::tests::"]),
                            (3, ["--test", "typed_api"]),
                            (2, ["--test", "performance", "p016_"]),
+                           (2, ["--test", "performance", "--all-features", "p016_reference_"]),
                            (4, ["--test", "performance", "p036_public_"])):
         p = subprocess.run(["cargo", "test", "--locked", *options], cwd=root,
                            stdout=subprocess.PIPE, text=True, check=True)
