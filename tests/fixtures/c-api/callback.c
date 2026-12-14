@@ -24,6 +24,19 @@ static wtime_error_t *convert(void *data, const wtime_val_t *args, size_t np,
     return NULL;
 }
 
+static wtime_error_t *wide(void *data, const wtime_val_t *args, size_t np,
+                           wtime_val_t *results, size_t nr) {
+    assert(!data && np == 18 && nr == np);
+    for (int j = 0; j < 18; j += 2) {
+        assert(args[j].kind == WTIME_I64 && args[j].of.i64 == (1LL << 48) + j);
+        assert(args[j+1].kind == WTIME_F32 && args[j+1].of.f32 == 0.5f - j);
+        assert(results[j].kind == WTIME_I64 && results[j+1].kind == WTIME_F32);
+        results[j].of.i64 = -args[j].of.i64;
+        results[j+1].of.f32 = -args[j+1].of.f32;
+    }
+    return NULL;
+}
+
 static void expect(wtime_error_t *e, const char *msg) {
     assert(e && !strcmp(wtime_error_message(e), msg));
     wtime_error_delete(e);
@@ -49,6 +62,15 @@ int main(int argc, char **argv) {
     assert(!wtime_linker_define_func(l, "test", "convert", params, 2, results, 1, convert, &calls, drop));
     expect(wtime_linker_define_func(l, "test", "convert", params, 2, results, 1, convert, &calls, drop),
            "import of `test::convert` defined twice");
+    uint8_t kinds[18];
+    wtime_val_t inputs[18], outputs[18];
+    for (int j = 0; j < 18; j += 2) {
+        kinds[j] = WTIME_I64;
+        kinds[j+1] = WTIME_F32;
+        inputs[j] = (wtime_val_t){WTIME_I64, {.i64 = (1LL << 48) + j}};
+        inputs[j+1] = (wtime_val_t){WTIME_F32, {.f32 = 0.5f - j}};
+    }
+    assert(!wtime_linker_define_func(l, "test", "wide", kinds, 18, kinds, 18, wide, NULL, NULL));
     wtime_store_t *s = wtime_store_new(eng, &e);
     assert(s && !e);
     wtime_store_t *other = wtime_store_new(eng, &e);
@@ -68,6 +90,11 @@ int main(int argc, char **argv) {
            "host callback result[0] kind mismatch: expected 3, got 0");
     assert(!wtime_instance_call(s, i, "run", p, 2, &v, 1));
     assert(v.kind == WTIME_F64 && v.of.f64 == -99.5);
+    assert(!wtime_instance_call(s, i, "wide", inputs, 18, outputs, 18));
+    for (int k = 0; k < 18; k += 2) {
+        assert(outputs[k].kind == WTIME_I64 && outputs[k].of.i64 == -inputs[k].of.i64);
+        assert(outputs[k+1].kind == WTIME_F32 && outputs[k+1].of.f32 == -inputs[k+1].of.f32);
+    }
     wtime_instance_delete(i);
     assert(!drops);
     wtime_store_delete(s);

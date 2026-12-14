@@ -14,7 +14,7 @@ SUITES = (
     "f32", "f64", "f32_cmp", "f64_cmp", "f32_bitwise", "f64_bitwise",
     "float_misc", "float_exprs", "float_literals", "float_memory", "conversions",
     "i32", "i64", "bulk-memory/memory_copy", "bulk-memory/memory_fill",
-    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init",
+    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect",
 )
 KINDS = ("i32", "i64", "f32", "f64")
 
@@ -86,7 +86,7 @@ def invoke(lib, store, instance, cmd):
         raise ValueError(action)
     params = [Val(KINDS.index(a["type"]), int(a["value"])) for a in action["args"]]
     args = (Val * len(params))(*params)
-    trap = cmd["type"] == "assert_trap"
+    trap = cmd["type"] in ("assert_trap", "assert_exhaustion")
     expected = cmd["expected"]
     results = (Val * len(expected))()
     err = lib.wtime_instance_call(store, instance, action["field"].encode(), args, len(args), results, len(results))
@@ -94,7 +94,10 @@ def invoke(lib, store, instance, cmd):
     if trap:
         # Store ABI 5 uses the same indirect-call trap for a null
         # table entry and for a signature mismatch.
-        wanted = "indirect call type mismatch" if cmd["text"] == "uninitialized element" else cmd["text"]
+        wanted = {
+            "uninitialized element": "indirect call type mismatch",
+            "undefined element": "out of bounds table access",
+        }.get(cmd["text"], cmd["text"])
         if text != wanted:
             return f'expected {wanted!r}, got {text!r}'
     elif text:
@@ -197,7 +200,7 @@ def replay(lib, engine, file, images, *, load):
                 if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init"):
                     raise ValueError(cmd)
                 linker = register_constants(lib, engine, store, inst)
-            elif op in ("action", "assert_return", "assert_trap"):
+            elif op in ("action", "assert_return", "assert_trap", "assert_exhaustion"):
                 counts["actions"] += 1
                 if not inst:
                     counts["blocked"] += 1
@@ -240,9 +243,9 @@ def check(path, cases, images, *, load=False):
         print(f'{counts["rejected"]}/{counts["invalid"]} invalid binaries rejected, '
               f'{counts["excluded"]} text-only cases excluded')
     # A missing input or a change to the encoder must not reduce coverage.
-    if (counts["actions"], counts["modules"]) != (20124, 253):
+    if (counts["actions"], counts["modules"]) != (20258, 256):
         raise SystemExit("unexpected native test count")
-    if not load and (counts["invalid"], counts["excluded"]) != (374, 86):
+    if not load and (counts["invalid"], counts["excluded"]) != (398, 97):
         raise SystemExit("unexpected validation case count")
     return not counts["failures"] and counts["passed"] == counts["actions"]
 

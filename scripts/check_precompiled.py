@@ -360,7 +360,22 @@ def check_generator(tmp, rust, runner, conf):
     """Compile the same Wasm with both CLIs and run each artifact on both hosts."""
     from check_run_limits import encode, execute
 
+    # Spill both classes of register. A second call grows the operand
+    # stack past the saved frame pointer and return address.
+    kinds = ("i32", "f64", "i64", "f32") * 5
+    types = " ".join(kinds)
+    values = " ".join(f"{kind}.const {-7-i}" for i, kind in enumerate(kinds))
+    locals_ = " ".join(f"local.get {i}" for i in range(len(kinds)))
+    checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
+                      for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "mixed spilled arguments and results": (
+            f"(type $many (func (param {types}) (result {types}))) "
+            f"(type $grow (func (result {types}))) "
+            f"(func $id (type $many) {locals_}) (func $make (type $grow) {values}) "
+            "(table 2 funcref) (elem (i32.const 0) $id $make)",
+            f"{values} i32.const 0 call_indirect (type $many) {checks} "
+            f"i32.const 1 call_indirect (type $grow) {checks}"),
         "discard operands on branch": ("", "i32.const 5 block (result i32) i32.const 3 i32.const 7 br 0 end "
                                        "i32.add i32.const 12 i32.ne if unreachable end"),
         "tail calls with argument growth": (
@@ -453,6 +468,7 @@ def check_linked_component(tmp, rust, runner, name):
 
     source = INPUTS / f"{name}.wasm"
     image = tmp / f"{name}.cwasm"
+    entries = {}
     for compiler in (rust, runner):
         raw = execute(compiler, source)
         assert raw == (0, b"", b""), (compiler, raw)
@@ -461,7 +477,22 @@ def check_linked_component(tmp, rust, runner, name):
         for host in ((rust, runner) if compiler == rust else (runner,)):
             actual = execute(host, image, "--allow-precompiled")
             assert actual == raw, (compiler, host, actual)
-    print(f"Preview 2 {name} passed raw and with both native producers")
+        bundle = image.read_bytes()
+        length, count = struct.unpack_from("<QI", bundle, 84)
+        assert count == 2 and bundle[96:96+length] == source.read_bytes()
+        first = 96 + length
+        second = first + 40 + struct.unpack_from("<Q", bundle, first + 32)[0]
+        entries[compiler] = (bundle[first:second], bundle[second:])
+
+    # In a whole-bundle round trip both ends of a call use the same
+    # compiler. Link one fresh image from each producer on the Goose
+    # host to exercise the actual inter-module ABI in both directions.
+    for lib, app in ((rust, runner), (runner, rust)):
+        payload = bundle[84:first] + entries[lib][0] + entries[app][1]
+        image.write_bytes(bundle[:52] + hashlib.sha256(payload).digest() + payload)
+        actual = execute(runner, image, "--allow-precompiled")
+        assert actual == raw, (name, lib, app, actual)
+    print(f"Preview 2 {name} passed raw, with both producers and with mixed native modules")
 
 
 def check_consumer(tmp, rust, runner, consumer):
@@ -501,7 +532,7 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
-            for name in ("float", "shared"):
+            for name in ("float", "shared", "wide"):
                 check_linked_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", name)
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)

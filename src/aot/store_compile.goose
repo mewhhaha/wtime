@@ -21,7 +21,7 @@ import runtime.store;
 
 fn store_supported(m: const wdec::Module&) -> bool {
     for ty in m.subtypes {
-        if ty.len1 > 64 || ty.len2 > 1 { return false; }
+        if ty.len1 > 64 || ty.len2 > 64 { return false; }
     }
     for t in m.val_types {
         if store_scalar(t.kind) == 255 { return false; }
@@ -167,18 +167,18 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         }
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
-        store_definition(a,m.subtypes[id],labels[idx],done);
+        store_definition(a,m,m.subtypes[id],labels[idx],done);
         let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
-        store_import(a,m.subtypes[plan.func_types[i]],i,done);
+        store_import(a,m,m.subtypes[plan.func_types[i]],i,done);
     }
     for lbl,i in dispatch {
         if lbl < 0 { continue; }
         x64_bind(a,lbl);
-        store_import(a,m.subtypes[i],-1,done);
+        store_import(a,m,m.subtypes[i],-1,done);
     }
     let faults: i64[8] = [traps.unreachable,traps.bounds,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack];
     let codes: u32[8] = [1,2,3,4,5,6,7,8];
@@ -206,9 +206,9 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         hosts.push(h);
         exports.push(ex);
         x64_bind(a,h);
-        store_host_tramp(a,m.subtypes[id]);
+        store_host_tramp(a,m,m.subtypes[id]);
         x64_bind(a,ex);
-        store_export(a,m.subtypes[id]);
+        store_export(a,m,m.subtypes[id]);
     }
     x64_bind(a,init);
     if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds) { return false; }

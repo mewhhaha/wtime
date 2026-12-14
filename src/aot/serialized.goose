@@ -282,6 +282,6 @@ fn write_bundle(out: u8[>..]&, component: const u8[:], data: const u8[:], entrie
 // incompatible changes to the native emitter or component runtime.
 fn goose_fingerprint(profile: StoreProfile, out: u8[>..]&, salt: const u8[:] = "") {
     var id: u8[>..] = [];
-    wrt::sha256("wtime-goose-x64-store-v5-1",id);
+    wrt::sha256("wtime-goose-x64-store-v5-2",id);
     store_fingerprint(profile,id,out,salt);
 }

@@ -4,13 +4,99 @@ import std;
 import types.types;
 import decode.module;
 import aot.x64_asm;
-import aot.x64_host;
 
-// Store ABI 5 uses R15 for the callee context, R11d for trap status,
-// RAX for a scalar result, six argument registers and a Store spill
-// pointer. Inside the module we use the normal stack emitter. RBX holds
-// the stack address to restore on a trap, including across nested calls.
+// Store ABI 5 uses R15 for the callee context and R11d for trap status.
+// RBX holds the stack address to restore on a trap in the stack emitter.
 let STORE_ARGS: u8[6] = [RDI,RSI,RDX,RCX,R8,R9];
+let STORE_RETS: u8[7] = [RAX,RDX,RCX,RSI,RDI,R8,R9];
+
+struct StoreSlot {
+    fp: bool = false,
+    wide: bool = false,
+    reg: u8 = 0,
+    spill: i32 = -1,
+}
+
+// Each direction has independent integer and XMM register sequences.
+// Excess values from both sequences share a buffer in declaration order.
+fn store_layout(m: const wdec::Module&, ty: wtype::SubTypeRec, results: bool, slots: StoreSlot[>..]&) -> i32 {
+    let start = if results { ty.start2 } else { ty.start1 };
+    let n = if results { ty.len2 } else { ty.len1 };
+    let limit = if results { STORE_RETS.len } else { STORE_ARGS.len };
+    var gp: i64 = 0;
+    var fp: u8 = 0;
+    var bytes: i32 = 0;
+    for i in n {
+        let kind = m.val_types[start+i].kind;
+        var slot = StoreSlot {
+            fp: kind == wtype::ValKind.F32 || kind == wtype::ValKind.F64,
+            wide: kind == wtype::ValKind.F64 || kind == wtype::ValKind.I64, ..
+        };
+        if slot.fp && fp < 8 {
+            slot.reg = fp;
+            fp += 1;
+        } else if !slot.fp && gp < limit {
+            slot.reg = if results { STORE_RETS[gp] } else { STORE_ARGS[gp] };
+            gp += 1;
+        } else {
+            slot.spill = bytes;
+            bytes += 8;
+        }
+        slots.push(slot);
+    }
+    return (bytes+15)& -16;
+}
+
+// Transfer raw bits between ABI slots and either a flat host buffer or
+// the reversed operand stack. Only R10 is scratch, including on return.
+fn store_pack(a: X64Asm&, slots: const StoreSlot[:], base: u8, offset: i32, reverse: bool, spill: u8) {
+    for s,i in slots {
+        let j = if reverse { slots.len-1-i } else { i };
+        let off = offset+(j*8) as i32;
+        if s.spill >= 0 {
+            x64_mov_rm(a,s.wide,R10,base,off);
+            x64_mov_mr(a,true,spill,s.spill,R10);
+        } else if s.fp {
+            x64_mov_rm(a,s.wide,R10,base,off);
+            x64_movq_xmm_gpr(a,s.reg,R10);
+        } else { x64_mov_rm(a,s.wide,s.reg,base,off); }
+    }
+}
+
+fn store_unpack(a: X64Asm&, slots: const StoreSlot[:], base: u8, offset: i32, reverse: bool, spill: u8, spill_off: i32 = 0) {
+    for s,i in slots {
+        let j = if reverse { slots.len-1-i } else { i };
+        let off = offset+(j*8) as i32;
+        if s.spill >= 0 {
+            x64_mov_rm(a,s.wide,R10,spill,spill_off+s.spill);
+        } else if s.fp {
+            x64_movq_gpr_xmm(a,R10,s.reg);
+            if !s.wide { x64_mov_rr(a,false,R10,R10); }
+        } else if s.wide {
+            x64_mov_mr(a,true,base,off,s.reg);
+            continue;
+        } else { x64_mov_rr(a,false,R10,s.reg); }
+        x64_mov_mr(a,true,base,off,R10);
+    }
+}
+
+// Save and restore StoreState spill pointers for re-entrant calls. The
+// outgoing argument and result areas start at RSP and RSP+args.
+fn store_spills(a: X64Asm&, state: u8, args: i32, results: i32, saved: i32, restore: bool) {
+    for i in 2 {
+        if (i == 0 && args == 0) || (i == 1 && results == 0) { continue; }
+        let field: i32 = if i == 0 { 208 } else { 192 };
+        let off = saved+(8*i) as i32;
+        if restore { x64_mov_rm(a,true,R10,RSP,off); }
+        else {
+            x64_mov_rm(a,true,R10,state,field);
+            x64_mov_mr(a,true,RSP,off,R10);
+            x64_mov_rr(a,true,R10,RSP);
+            if i == 1 { x64_add_ri(a,true,R10,args); }
+        }
+        x64_mov_mr(a,true,state,field,R10);
+    }
+}
 
 fn store_save(a: X64Asm&) {
     x64_push(a,RBX);
@@ -37,81 +123,89 @@ fn store_mem_regs(a: X64Asm&) {
     x64_mov_rm(a,true,R13,R10,8);
 }
 
-fn store_definition(a: X64Asm&, ty: wtype::SubTypeRec, body: i64, done: i64) {
+fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64) {
+    var args: StoreSlot[>..] = [];
+    var rets: StoreSlot[>..] = [];
+    let ab = store_layout(m,ty,false,args);
+    let rb = store_layout(m,ty,true,rets);
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     store_mem_regs(a);
     x64_mov_rr(a,true,R14,R15);
     x64_add_ri(a,true,R14,256);
-    if ty.len1 > 6 {
-        x64_mov_rm(a,true,R10,R15,144);
-        x64_mov_rm(a,true,R10,R10,208);
-    }
-    for i in ty.len1 {
-        if i < 6 { x64_push(a,STORE_ARGS[i]); }
-        else {
-            x64_mov_rm(a,true,RAX,R10,((i-6)*8) as i32);
-            x64_push(a,RAX);
-        }
-    }
+    if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
+    if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
+    if rb > 0 { x64_mov_rm(a,true,RBP,R10,192); }
+    if ty.len1 > 0 { x64_sub_ri(a,true,RSP,(ty.len1*8) as i32); }
+    store_unpack(a,args,RSP,0,true,R11);
     x64_call(a,body);
-    if ty.len2 > 0 { x64_pop(a,RAX); }
+    store_pack(a,rets,RSP,0,true,RBP);
     x64_xor_rr(a,false,R11,R11);
     x64_jmp(a,done);
 }
 
 // Translate the flat export buffers into a call to a Store function.
-fn store_export(a: X64Asm&, ty: wtype::SubTypeRec) {
+fn store_export(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    var args: StoreSlot[>..] = [];
+    var rets: StoreSlot[>..] = [];
+    let ab = store_layout(m,ty,false,args);
+    let rb = store_layout(m,ty,true,rets);
+    let frame = ab+rb+24;
     store_save(a);
     x64_mov_rr(a,true,R15,RDI);
     x64_mov_rr(a,true,R12,RSI);
-    x64_mov_rr(a,true,R10,RDX);
+    x64_mov_rr(a,true,R11,RDX);
     x64_mov_rr(a,true,RBX,RCX);
     x64_mov_rm(a,true,R14,R15,0);
     x64_mov_rm(a,true,RAX,R15,24);
     x64_mov_rm(a,true,R13,RAX,8);
-    if ty.len1 > 6 {
-        x64_mov_rm(a,true,RBP,R15,144);
-        x64_mov_rm(a,true,RAX,RBP,208);
-        x64_push(a,RAX);
-        x64_mov_rr(a,true,RAX,R10);
-        x64_add_ri(a,true,RAX,48);
-        x64_mov_mr(a,true,RBP,208,RAX);
-    } else { x64_sub_ri(a,true,RSP,8); }
-    for i in ty.len1 {
-        if i < 6 { x64_mov_rm(a,true,STORE_ARGS[i],R10,(8*i) as i32); }
-    }
+    x64_sub_ri(a,true,RSP,frame);
+    if ab+rb > 0 { x64_mov_rm(a,true,RBP,R15,144); }
+    store_spills(a,RBP,ab,rb,ab+rb,false);
+    store_pack(a,args,R11,0,false,RSP);
     a.code.append("\x41\xff\xd4"); // call r12
-    if ty.len1 > 6 {
-        x64_pop(a,R10);
-        x64_mov_mr(a,true,RBP,208,R10);
-    } else { x64_add_ri(a,true,RSP,8); }
+    store_spills(a,RBP,ab,rb,ab+rb,true);
     if ty.len2 > 0 {
         let skip = x64_new_label(a);
         x64_test_rr(a,false,R11,R11);
         x64_jcc(a,CC_NE,skip);
-        x64_mov_mr(a,true,RBX,0,RAX);
+        store_unpack(a,rets,RBX,0,false,RSP,ab);
         x64_bind(a,skip);
     }
     x64_mov_rr(a,false,RAX,R11);
+    x64_add_ri(a,true,RSP,frame);
     store_restore(a);
+}
+
+// Wasm preserves XMM8..13. SysV callbacks are free to overwrite them.
+fn store_host_xmm(a: X64Asm&, off: i32, save: bool) {
+    for i in 6 {
+        let reg = (8+i) as u8;
+        a.code.push(0xf3);
+        x64_rex(a,false,reg,0,RSP);
+        a.code.push(0x0f);
+        a.code.push(if save { 0x7f } else { 0x6f });
+        x64_modrm_disp(a,reg,RSP,off+(16*i) as i32);
+    }
 }
 
 // HostFuncCtx starts with the synthetic memory base and host function
 // index. The host callback takes (StoreState*, id, args, results).
-fn store_host_tramp(a: X64Asm&, ty: wtype::SubTypeRec) {
+fn store_host_tramp(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    var args: StoreSlot[>..] = [];
+    var rets: StoreSlot[>..] = [];
+    let ab = store_layout(m,ty,false,args);
+    let rb = store_layout(m,ty,true,rets);
+    let bytes = (ty.len1*8) as i32;
+    let xmm = ((ty.len1+ty.len2)*8) as i32;
+    let frame = ((xmm+15)& -16)+96+8;
     store_save(a);
-    let bytes = ((ty.len1*8+15)& -16) as i32;
-    x64_sub_ri(a,true,RSP,bytes+8);
+    x64_sub_ri(a,true,RSP,frame);
     x64_mov_rm(a,true,RBX,R15,16);
-    if ty.len1 > 6 { x64_mov_rm(a,true,R10,RBX,208); }
-    for i in ty.len1 {
-        if i < 6 { x64_mov_mr(a,true,RSP,(i*8) as i32,STORE_ARGS[i]); }
-        else {
-            x64_mov_rm(a,true,RAX,R10,((i-6)*8) as i32);
-            x64_mov_mr(a,true,RSP,(i*8) as i32,RAX);
-        }
-    }
+    if ab > 0 { x64_mov_rm(a,true,R11,RBX,208); }
+    if rb > 0 { x64_mov_rm(a,true,RBP,RBX,192); }
+    store_unpack(a,args,RSP,0,false,R11);
+    store_host_xmm(a,xmm,true);
     x64_mov_rr(a,true,RDI,RBX);
     x64_mov_rm(a,false,RSI,R15,8);
     x64_mov_rr(a,true,RDX,RSP);
@@ -120,50 +214,51 @@ fn store_host_tramp(a: X64Asm&, ty: wtype::SubTypeRec) {
     x64_mov_rm(a,true,RAX,RBX,184);
     a.code.append("\xff\xd0"); // call rax
     x64_mov_rr(a,false,R11,RAX);
-    if ty.len2 > 0 { x64_mov_rm(a,true,RAX,RSP,bytes); }
-    x64_add_ri(a,true,RSP,bytes+8);
+    store_host_xmm(a,xmm,false);
+    if ty.len2 > 0 {
+        let skip = x64_new_label(a);
+        x64_test_rr(a,false,R11,R11);
+        x64_jcc(a,CC_NE,skip);
+        store_pack(a,rets,RSP,bytes,false,RBP);
+        x64_bind(a,skip);
+    }
+    x64_add_ri(a,true,RSP,frame);
     store_restore(a);
 }
 
-fn store_import(a: X64Asm&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
+fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
+    var args: StoreSlot[>..] = [];
+    var rets: StoreSlot[>..] = [];
+    let ab = store_layout(m,ty,false,args);
+    let rb = store_layout(m,ty,true,rets);
+    let chain = ab+rb;
+    let frame = chain+48;
+    let dest = 16+((ty.len1-ty.len2)*8) as i32;
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
+    // Leave room for return values extending below the old frame.
+    if dest < 0 { x64_sub_ri(a,true,RSP,-dest); }
     a.code.append("\x48\x83\xe4\xf0"); // and rsp,-16
     x64_push(a,R15);
     x64_push(a,R14);
+    x64_sub_ri(a,true,RSP,frame);
+    if index < 0 { x64_mov_mr(a,true,RSP,chain+24,RAX); }
     // Publish the paused Wasm call site for the host. RBP+8 is the
-    // return slot in the caller, RBX is this Store invocation's upper
-    // stack bound. Keep the chain node aligned across the host call.
-    x64_mov_rm(a,true,R10,R15,144);
-    x64_sub_ri(a,true,RSP,32);
-    // Indirect calls supply the checked StoreFuncRef in RAX. Keep it
-    // in the alignment padding while setting up the argument registers.
-    if index < 0 { x64_mov_mr(a,true,RSP,24,RAX); }
-    x64_mov_rm(a,true,RAX,R10,72);
-    x64_mov_mr(a,true,RSP,0,RAX);
-    x64_mov_mr(a,true,RSP,8,RBX);
+    // return slot in the caller, RBX is this invocation's upper bound.
+    x64_mov_rm(a,true,R12,R15,144);
+    x64_mov_rm(a,true,RAX,R12,72);
+    x64_mov_mr(a,true,RSP,chain,RAX);
+    x64_mov_mr(a,true,RSP,chain+8,RBX);
     x64_mov_rr(a,true,RAX,RBP);
     x64_add_ri(a,true,RAX,8);
-    x64_mov_mr(a,true,RSP,16,RAX);
-    x64_mov_mr(a,true,R10,72,RSP);
-    if ty.len1 > 6 {
-        x64_mov_rm(a,true,RAX,R10,208);
-        x64_push(a,RAX);
-        x64_sub_ri(a,true,RSP,8+(((ty.len1-6)*8+15)& -16) as i32);
-        x64_mov_mr(a,true,R10,208,RSP);
-    }
-    for i in ty.len1 {
-        let off = (16+8*(ty.len1-i-1)) as i32;
-        if i < 6 { x64_mov_rm(a,true,STORE_ARGS[i],RBP,off); }
-        else {
-            x64_mov_rm(a,true,RAX,RBP,off);
-            x64_mov_mr(a,true,RSP,((i-6)*8) as i32,RAX);
-        }
-    }
-    if index < 0 {
-        let extra: i32 = if ty.len1 > 6 { 16+(((ty.len1-6)*8+15)& -16) as i32 } else { 0 };
-        x64_mov_rm(a,true,R10,RSP,24+extra);
-    } else {
+    x64_mov_mr(a,true,RSP,chain+16,RAX);
+    x64_mov_rr(a,true,RAX,RSP);
+    x64_add_ri(a,true,RAX,chain);
+    x64_mov_mr(a,true,R12,72,RAX);
+    store_spills(a,R12,ab,rb,chain+32,false);
+    store_pack(a,args,RBP,16,true,RSP);
+    if index < 0 { x64_mov_rm(a,true,R10,RSP,chain+24); }
+    else {
         x64_mov_rm(a,true,R10,R15,160);
         x64_mov_rm(a,true,R10,R10,(8*index) as i32);
     }
@@ -173,25 +268,24 @@ fn store_import(a: X64Asm&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
     x64_mov_rm(a,true,R13,RAX,8);
     x64_mov_rm(a,true,RAX,R10,0);
     a.code.append("\xff\xd0");
-    if ty.len1 > 6 {
-        x64_add_ri(a,true,RSP,8+(((ty.len1-6)*8+15)& -16) as i32);
-        x64_pop(a,R10);
-    }
-    x64_mov_rm(a,true,RDX,RSP,0);
-    x64_add_ri(a,true,RSP,32);
-    x64_pop(a,R14);
-    x64_pop(a,R15);
-    x64_mov_rm(a,true,RCX,R15,144);
-    x64_mov_mr(a,true,RCX,72,RDX);
-    if ty.len1 > 6 {
-        x64_mov_mr(a,true,RCX,208,R10);
-    }
+    x64_mov_rm(a,true,R14,RSP,frame);
+    x64_mov_rm(a,true,R15,RSP,frame+8);
+    x64_mov_rm(a,true,R12,R15,144);
+    x64_mov_rm(a,true,R10,RSP,chain);
+    x64_mov_mr(a,true,R12,72,R10);
+    store_spills(a,R12,ab,rb,chain+32,true);
     x64_test_rr(a,false,R11,R11);
     x64_jcc(a,CC_NE,trap);
-    store_mem_regs(a);
+    // Results replace the arguments and may overwrite both saved words.
+    x64_mov_rm(a,true,R11,RBP,8);
+    x64_mov_rm(a,true,R12,RBP,0);
+    store_unpack(a,rets,RBP,dest,true,RSP,ab);
     x64_mov_rr(a,true,RSP,RBP);
-    x64_pop(a,RBP);
-    host_return(a,ty.len1 as i32,ty.len2 > 0);
+    x64_add_ri(a,true,RSP,dest);
+    x64_mov_rr(a,true,RBP,R12);
+    x64_push(a,R11);
+    store_mem_regs(a);
+    x64_ret(a);
 }
 
 fn store_grow(a: X64Asm&, wide: bool) {
