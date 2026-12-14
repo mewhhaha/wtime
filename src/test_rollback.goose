@@ -191,7 +191,7 @@ fn growth(eng: wrt::Engine&, path: const u8[:]) {
         trap(eng, s, failing);
         var buf: u8[>..] = [];
         let er = wrt::store_read_memory(s, mem, 65536, 8, buf);
-        require(wtype::err_is_ok(er) && buf == "imported" && s.mem_map_count == 1
+        require(wtype::err_is_ok(er) && buf == "imported" && s.mem_pages.len == 1
             && s.mem_chunks.len == 65536 && s.total_mem_bytes == ((18 + i) as u64) * 65536, "sparse pages");
         let v, ev = wrt::store_read_table(s, table, (2 + 2 * i) as u64);
         require(wtype::err_is_ok(ev) && v.ref_val.kind == wtype::RefKind.Null

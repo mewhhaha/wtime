@@ -281,6 +281,24 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |
 | wtime-validate | 99 | 93 tests contribute calls to replay, including projection and function bounds checks. Two subtype tests and the deferred call test run separately. Three compile-fail checks cover the scoped validation API. The Linux x64 CLI uses [native validation workers](#parallel-validation-on-linux-x64). Persistent immutable certificates and parallel validation on other hosts remain open. |
 
+#### Runtime library inventory
+
+From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
+
+The following comparisons select 53 distinct library tests alongside Goose checks. These are counts of Rust controls. Some check private implementation details, so the counts alone do not establish parity.
+
+| Comparison | Distinct Rust library tests |
+| --- | ---: |
+| [Core calls and ownership](#owning-invocation-results) | 14 |
+| [Typed functions](#typed-core-functions) | 7 |
+| [Core API](../scripts/check_core_api.py) | 2 |
+| [Runtime limits](#runtime-limits-and-exception-types) | 3 |
+| [Backtraces](#trap-backtraces) | 3 |
+| [Linear memory](#sparse-linear-memory) and cancellation | 13 |
+| [Shared workers](#cross-store-memory-and-embedding-interactions) | 11 |
+
+The remaining 177 names include 89 in `execution`, 17 in `continuation`, 15 in `gc` and `gc_exec`, eight in `canonical` and 48 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+
 #### Runtime integration targets
 
 The 499 all-feature Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps these 60 Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path.
@@ -551,6 +569,16 @@ On Linux x64, run `python3 -B scripts/check_memory.py /path/to/rust-checkout`. T
 Two imports of one shared memory have separate Store addresses. Previously a 100,000-byte copy from offset zero to one produced 7 instead of 36 at offset two. The interpreter now checks both ranges before writing, chooses direction from the offsets and reads each shared chunk before writing it. Both handles see the expected 128 KiB image in both directions.
 
 The interpreter checks cancellation between 64 KiB chunks. The harness sets `bulk_cancel_after` to 65,536 on a fresh Store to trigger cancellation deterministically after a chunk commits. A fill leaves bytes 65,535 and 65,536 at 42 and 0. A separate Goose check verifies that a reverse copy commits the last chunk first. Both operations complete after resetting cancellation. This checks the state at a chunk boundary. Independent cross-thread cancellation of a running interpreter remains unverified.
+
+### Sparse linear memory
+
+`scripts/check_memory.py` also runs all 12 `linear::tests` controls from Rust and the [Goose storage checks](../src/test_linear.goose). The checks cover untouched 4 GiB memory, end-of-memory empty accesses, cross-page reads and writes, overlapping copies, zero fills, growth failure, partial pages and migration from dense to sparse storage.
+
+- A one-byte write to a one-byte sparse memory previously allocated 65,536 bytes of page data. It now allocates one. Growing a written page by one byte at a time to 65,536 bytes changed its capacity 16 times. The Rust test allows 17. These counts measure logical backing lengths, excluding container capacity and metadata.
+- A zero-valued 32-bit store and a zero-valued 64-bit store on two untouched pages previously allocated 131,072 bytes together. They now allocate zero. Zero stores still clear existing data.
+- The Store packs written pages in allocation order. Extending an earlier partial page may move later pages. The rollback test interleaves imported and private writes, grows a partial page twice and checks all 71 pages of a second imported memory after removing the private one.
+
+The two runtimes choose different times to switch storage layouts. Goose can start memory zero dense up to 1 MiB. Rust can promote a sparse memory up to 64 MiB. The checks compare contents after growth beyond both limits. Rust's page iterator, explicit promotion API and recoverable allocator failures have no direct equivalents here. The native Store comparison also runs 31 custom-page actions, including four traps, on both implementations.
 
 ### Cross-Store memory and embedding interactions
 

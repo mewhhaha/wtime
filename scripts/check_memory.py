@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 import build
-from test import build_linux_test
+from test import build_linux_test, build_test
 
 
 def main():
@@ -23,17 +23,22 @@ def main():
     print(tests.stdout, end="")
     if "29 passed; 0 failed; 0 ignored;" not in tests.stdout:
         raise AssertionError("unexpected number of Rust memory tests")
-    cancel = subprocess.run(
-        ["cargo", "test", "--locked", "--lib", "t046_cancel_during_bulk_after_committed_first_chunk"],
+    library = subprocess.run(
+        ["cargo", "test", "--locked", "--lib", "--", "linear::tests::",
+         "t046_cancel_during_bulk_after_committed_first_chunk"],
         cwd=root, text=True, stdout=subprocess.PIPE, check=True,
     )
-    print(cancel.stdout, end="")
-    if "1 passed; 0 failed; 0 ignored;" not in cancel.stdout:
-        raise AssertionError("missing Rust cancellation test")
+    print(library.stdout, end="")
+    if ("13 passed; 0 failed; 0 ignored;" not in library.stdout
+            or library.stdout.count("test linear::tests::") != 12):
+        raise AssertionError("unexpected Rust linear memory or cancellation test count")
     fixtures = root / "tests/fixtures"
     with tempfile.TemporaryDirectory() as directory:
-        exe = build_linux_test(Path(directory), "memory_api", build.find_goosew(args.goosew),
-                               build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
+        goosew = build.find_goosew(args.goosew)
+        bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
+        linear = build_test(Path(directory), "linear", goosew, bootstrap)
+        subprocess.run([linear, "--"], timeout=30, check=True)
+        exe = build_linux_test(Path(directory), "memory_api", goosew, bootstrap, memory_views=True)
         subprocess.run([exe, "--allow-files", fixtures, "--", fixtures], timeout=90, check=True)
 
 

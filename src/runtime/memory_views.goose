@@ -236,14 +236,14 @@ fn share_memory(s: Store&, views: MemoryViews&, h: HostHandle) -> ShareableMemor
         s.fast_mem0.clear();
         s.mems[h.addr].is_flat0 = false;
     } else {
-        for key,i in s.mem_keys {
-            if s.mem_used[i] == 0 || (key >> 44) != h.addr { continue; }
-            let start = ((key & 0x0FFFFFFFFFFF) << MEM_CHUNK_SHIFT) as i64;
+        for page in s.mem_pages {
+            if page.addr != h.addr { continue; }
+            let start = (page.index << MEM_CHUNK_SHIFT) as i64;
             let left = (mem.byte_len as i64)-start;
             if left <= 0 { continue; }
             let length = if left < MEM_CHUNK_SIZE { left } else { MEM_CHUNK_SIZE };
             for j in length {
-                let b = s.mem_chunks[s.mem_vals[i]+j];
+                let b = s.mem_chunks[page.start+j];
                 if b != 0 { let _ = view_io(4,base,start+j,b); }
             }
         }

@@ -322,6 +322,12 @@ struct FuncInst {
     host_results_len: i64 = 0,
 }
 
+struct SparsePage {
+    addr: u32,
+    index: u64,
+    start: i64,
+}
+
 struct MemInst {
     generation: u64 = 1,
     concurrent: bool = false,
@@ -623,14 +629,12 @@ root struct Store {
     funcs: FuncInst[>..] = [],
     host_val_types: wtype::ValType[>..] = [],
     mems: MemInst[>..] = [],
-    // Paged linear memory chunks (64 KiB each) + open-addressed lookup table
-    // Plus direct flat u32 array for memory 0 when <= 1 MiB
+    // Sparse pages are packed in allocation order. Only the last page
+    // of a memory can be short. Bucket zero is empty, others hold id+1.
     fast_mem0: u32[>..] = [],
     mem_chunks: u8[>..] = [],
-    mem_keys: u64[>..<] = [],
-    mem_vals: i64[>..<] = [],
-    mem_used: u8[>..<] = [],
-    mem_map_count: i64 = 0,
+    mem_pages: SparsePage[>..<] = [],
+    mem_buckets: i64[>..<] = [],
     total_mem_bytes: u64 = 0,
     has_concurrent_memory: bool = false,
 
@@ -819,72 +823,74 @@ fn mem_map_hash(k: u64) -> u64 {
     return x ^ (x >> 33);
 }
 
-fn mem_map_grow(s: Store&) {
-    let old_cap = s.mem_keys.len;
-    let new_cap = if old_cap == 0 { 64 } else { old_cap * 2 };
-    var old_keys: u64[>..] = [];
-    var old_vals: i64[>..] = [];
-    var old_used: u8[>..] = [];
-    for i in 0..old_cap {
-        old_keys.push(s.mem_keys[i]);
-        old_vals.push(s.mem_vals[i]);
-        old_used.push(s.mem_used[i]);
+fn mem_bucket(s: const Store&, addr: u32, index: u64) -> i64 {
+    let mask = s.mem_buckets.len - 1;
+    var b = (mem_map_hash(((addr as u64) << 32) ^ index) as i64) & mask;
+    while s.mem_buckets[b] != 0 {
+        let page = s.mem_pages[s.mem_buckets[b]-1];
+        if page.addr == addr && page.index == index { break; }
+        b = (b+1) & mask;
     }
-    s.mem_keys.resize(new_cap, 0);
-    s.mem_vals.resize(new_cap, 0);
-    s.mem_used.resize(new_cap, 0);
-    for i in 0..new_cap {
-        s.mem_used[i] = 0;
-    }
-    let mask = new_cap - 1;
-    for i in 0..old_cap {
-        if old_used[i] != 0 {
-            var idx = (mem_map_hash(old_keys[i]) as i64) & mask;
-            while s.mem_used[idx] != 0 {
-                idx = (idx + 1) & mask;
-            }
-            s.mem_keys[idx] = old_keys[i];
-            s.mem_vals[idx] = old_vals[i];
-            s.mem_used[idx] = 1;
-        }
+    return b;
+}
+
+fn rebuild_mem_map(s: Store&, capacity: i64) {
+    s.mem_buckets.clear();
+    s.mem_buckets.resize(capacity,0);
+    for page,i in s.mem_pages {
+        let b = mem_bucket(s,page.addr,page.index);
+        s.mem_buckets[b] = i+1;
     }
 }
 
-fn mem_chunk_key(mem_addr: u32, chunk_idx: u64) -> u64 {
-    ((mem_addr as u64) << 44) | (chunk_idx & 0x0FFFFFFFFFFF)
+fn mem_page_end(s: const Store&, id: i64) -> i64 {
+    if id+1 < s.mem_pages.len { return s.mem_pages[id+1].start; }
+    return s.mem_chunks.len;
 }
 
-fn mem_find_chunk(s: const Store&, mem_addr: u32, chunk_idx: u64) -> i64 {
-    if s.mem_map_count == 0 { return -1; }
-    let key = mem_chunk_key(mem_addr, chunk_idx);
-    let mask = s.mem_keys.len - 1;
-    var idx = (mem_map_hash(key) as i64) & mask;
-    while s.mem_used[idx] != 0 {
-        if s.mem_keys[idx] == key { return s.mem_vals[idx]; }
-        idx = (idx + 1) & mask;
-    }
-    return -1;
+fn mem_find_chunk(s: const Store&, addr: u32, index: u64) -> i64 {
+    if s.mem_pages.len == 0 { return -1; }
+    let id = s.mem_buckets[mem_bucket(s,addr,index)]-1;
+    if id < 0 { return -1; }
+    return s.mem_pages[id].start;
 }
 
-fn mem_ensure_chunk(s: Store&, mem_addr: u32, chunk_idx: u64) -> i64 {
-    let existing = mem_find_chunk(s, mem_addr, chunk_idx);
-    if existing >= 0 { return existing; }
-    if s.mem_keys.len == 0 || (s.mem_map_count + 1) * 3 >= s.mem_keys.len * 2 {
-        mem_map_grow(s);
+fn mem_ensure_chunk(s: Store&, addr: u32, index: u64) -> i64 {
+    if (s.mem_pages.len+1)*3 >= s.mem_buckets.len*2 {
+        rebuild_mem_map(s,max(64,s.mem_buckets.len*2));
     }
+    let b = mem_bucket(s,addr,index);
+    let id = s.mem_buckets[b]-1;
+    if id >= 0 { return s.mem_pages[id].start; }
     let off = s.mem_chunks.len;
-    s.mem_chunks.resize(off + MEM_CHUNK_SIZE, 0);
-    let key = mem_chunk_key(mem_addr, chunk_idx);
-    let mask = s.mem_keys.len - 1;
-    var idx = (mem_map_hash(key) as i64) & mask;
-    while s.mem_used[idx] != 0 {
-        idx = (idx + 1) & mask;
-    }
-    s.mem_keys[idx] = key;
-    s.mem_vals[idx] = off;
-    s.mem_used[idx] = 1;
-    s.mem_map_count += 1;
+    let left = s.mems[addr].byte_len - (index << MEM_CHUNK_SHIFT);
+    s.mem_chunks.resize(off + (min(left,MEM_CHUNK_SIZE as u64) as i64),0);
+    s.mem_pages.push(SparsePage {addr,index,off});
+    s.mem_buckets[b] = s.mem_pages.len;
     return off;
+}
+
+// A custom one-byte page size can expose a few more bytes at a time.
+// Double the storage for a written tail up to 64 KiB, leaving unwritten
+// pages sparse. Offsets can move, but the hash table uses stable page IDs.
+fn extend_sparse_tail(s: Store&, addr: u32, length: u64) {
+    let old = s.mems[addr].byte_len;
+    if old == length || (old & 65535) == 0 || s.mem_pages.len == 0 { return; }
+    let index = old >> MEM_CHUNK_SHIFT;
+    let id = s.mem_buckets[mem_bucket(s,addr,index)]-1;
+    if id < 0 { return; }
+    let end = mem_page_end(s,id);
+    let cap = end - s.mem_pages[id].start;
+    let need = min(length - (index << MEM_CHUNK_SHIFT),MEM_CHUNK_SIZE as u64) as i64;
+    if need <= cap { return; }
+    let extra = min(MEM_CHUNK_SIZE,max(need,cap*2)) - cap;
+    let size = s.mem_chunks.len;
+    s.mem_chunks.resize(size+extra,0);
+    if end < size {
+        s.mem_chunks[end+extra..].move_from(s.mem_chunks[end..size]);
+        for j in end..end+extra { s.mem_chunks[j] = 0; }
+        for j in id+1..s.mem_pages.len { s.mem_pages[j].start += extra; }
+    }
 }
 
 // The mapping header is authoritative while other Stores are active.
@@ -1113,7 +1119,8 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     if coff <= 65532 && s.mems[mem_addr].view_base == 0 {
-        let base = mem_ensure_chunk(s, mem_addr, cidx);
+        let base = if v == 0 { mem_find_chunk(s,mem_addr,cidx) } else { mem_ensure_chunk(s,mem_addr,cidx) };
+        if base < 0 { return wtype::err_ok(); }
         let p = base + coff;
         s.mem_chunks[p] = v as! u8;
         s.mem_chunks[p + 1] = (v >> 8) as! u8;
@@ -1268,6 +1275,9 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     if mi.view_base != 0 && (new_bytes > 4294967296 || view_io(1,mi.view_base,new_bytes as i64,0) != 0) {
         return 0,false;
     }
+    if !mi.is_flat0 && mi.view_base == 0 { extend_sparse_tail(s,mem_addr,new_bytes); }
+    // A dense to sparse migration allocates using the new visible length.
+    s.mems[mem_addr].byte_len = new_bytes;
     if mem_addr == 0 && mi.is_flat0 {
         if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
             s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
@@ -1288,7 +1298,6 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
         }
     }
     s.mems[mem_addr].cur_pages = new_pages;
-    s.mems[mem_addr].byte_len = new_bytes;
     s.total_mem_bytes += add_bytes;
     return old_pages, true;
 }

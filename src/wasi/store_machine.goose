@@ -546,6 +546,7 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
         if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
             (shift == 16 && old+delta > s.limits.max_memory_pages) || native_store_memory(mem.base,size as i64) != mem.base { return fail; }
         if s.mems[i].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
+        else { wrt::extend_sparse_tail(s,i as u32,size); }
         s.mems[i].cur_pages = old+delta;
         s.mems[i].byte_len = size;
         s.total_mem_bytes = total;

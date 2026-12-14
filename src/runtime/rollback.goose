@@ -12,7 +12,7 @@ fn checkpoint(s: const Store&) -> InstantiationCheckpoint {
         tags: s.tags.len, instances: s.instances.len, exceptions: s.exn_serial, elems: s.elems.len,
         elem_vals: s.elem_vals.len, datas: s.datas.len, exports: s.inst_exports.len,
         names: s.name_bytes.len, addresses: s.inst_u32s.len, slots: s.table_slots.len,
-        chunks: s.mem_map_count, link_revision: s.link_revision, ..
+        chunks: s.mem_pages.len, link_revision: s.link_revision, ..
     }
 }
 
@@ -24,34 +24,24 @@ fn retire_memories(s: Store&, cp: InstantiationCheckpoint) {
     for i in cp.mems..s.mems.len { s.total_mem_bytes -= s.mems[i].byte_len; }
     s.mems.resize(cp.mems, MemInst {});
     if cp.mems == 0 { s.fast_mem0.clear(); }
-    if s.mem_map_count == cp.chunks { return; }
-    var keys: u64[>..] = [];
-    keys.resize(s.mem_map_count, 0);
-    for i in s.mem_used.len {
-        if s.mem_used[i] != 0 {
-            keys[s.mem_vals[i] >> MEM_CHUNK_SHIFT] = s.mem_keys[i];
-            s.mem_used[i] = 0;
-        }
-    }
-    let mask = s.mem_used.len - 1;
+    if s.mem_pages.len == cp.chunks { return; }
+    var dest: i64 = 0;
     var n: i64 = 0;
-    for i in keys.len {
-        let key = keys[i];
-        if (key >> 44) >= (cp.mems as u64) { continue; }
-        let dest = n * MEM_CHUNK_SIZE;
-        if i != n {
-            let from = i * MEM_CHUNK_SIZE;
-            for k in MEM_CHUNK_SIZE { s.mem_chunks[dest + k] = s.mem_chunks[from + k]; }
+    for i in s.mem_pages.len {
+        let page = s.mem_pages[i];
+        if page.addr >= cp.mems { continue; }
+        let end = mem_page_end(s,i);
+        let size = end - page.start;
+        if page.start != dest {
+            s.mem_chunks[dest..dest+size].move_from(s.mem_chunks[page.start..end]);
+            s.mem_pages[n] = SparsePage {page.addr,page.index,dest};
         }
-        var bucket = (mem_map_hash(key) as i64) & mask;
-        while s.mem_used[bucket] != 0 { bucket = (bucket + 1) & mask; }
-        s.mem_used[bucket] = 1;
-        s.mem_keys[bucket] = key;
-        s.mem_vals[bucket] = dest;
+        dest += size;
         n += 1;
     }
-    s.mem_map_count = n;
-    s.mem_chunks.resize(n * MEM_CHUNK_SIZE, 0);
+    s.mem_pages.resize(n,SparsePage {0,0,0});
+    s.mem_chunks.resize(dest,0);
+    rebuild_mem_map(s,s.mem_buckets.len);
 }
 
 fn retire_tables(s: Store&, cp: InstantiationCheckpoint) {
