@@ -4,7 +4,7 @@ import std;
 import types.types;
 import runtime.store;
 import decode.module;
-import aot.store_encode;
+import aot.store_layout;
 import c_api.errors;
 import c_api.native;
 import c_api.modules;

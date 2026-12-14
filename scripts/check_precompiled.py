@@ -369,6 +369,19 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "mixed struct fields and nested references": (
+            "(type $item (struct (field i8) (field i64) (field (mut i16)) (field f64))) "
+            "(type $pair (struct (field i32) (field (ref $item)) (field arrayref))) "
+            "(type $buffer (array i32))",
+            "(local $v (ref null $pair)) "
+            "i32.const 5 i32.const 255 i64.const -999 i32.const 37 f64.const 7.5 struct.new $item "
+            "i32.const 23 array.new_default $buffer struct.new $pair local.set $v "
+            "local.get $v struct.get $pair 1 struct.get_s $item 0 i32.const -1 i32.ne if unreachable end "
+            "local.get $v struct.get $pair 1 struct.get $item 1 i64.const -999 i64.ne if unreachable end "
+            "local.get $v struct.get $pair 1 i32.const -1 struct.set $item 2 "
+            "local.get $v struct.get $pair 1 struct.get_u $item 2 i32.const 65535 i32.ne if unreachable end "
+            "local.get $v struct.get $pair 1 struct.get $item 3 f64.const 7.5 f64.ne if unreachable end "
+            "local.get $v struct.get $pair 2 array.len i32.const 23 i32.ne if unreachable end"),
         "compressed external references and adjacent array": (
             "(type $a (array (mut externref))) (type $b (array i32)) "
             "(elem $e externref (ref.null extern) (ref.null extern) (ref.null extern))",

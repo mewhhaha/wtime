@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.features;
 import types.types;
+import aot.store_layout;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -22,7 +23,9 @@ import runtime.store;
 
 fn store_supported(m: const wdec::Module&) -> bool {
     for ty in m.subtypes {
-        if ty.len1 > 64 || ty.len2 > 64 { return false; }
+        if ty.comp_kind == wtype::CompositeKind.Struct {
+            if ty.len1 > 4096 { return false; }
+        } else if ty.len1 > 64 || ty.len2 > 64 { return false; }
     }
     for t in m.val_types {
         if store_value_type(t) == 255 { return false; }
@@ -54,7 +57,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfc00 || op > 0xfc11) &&
-            (op < 0xd0 || op > 0xd3) && (op < 0xfb06 || op > 0xfb13) &&
+            (op < 0xd0 || op > 0xd3) && (op < 0xfb00 || op > 0xfb13) &&
             (op < 0xfb1c || op > 0xfb1e) { return false; }
     }
     return true;
@@ -182,7 +185,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         store_definition(a,m,m.subtypes[id],labels[idx],done);
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail);
+        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
         if !wtype::err_is_ok(err) { return false; }
     }
     for i in m.imported_funcs {

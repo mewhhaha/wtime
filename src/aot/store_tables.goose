@@ -7,6 +7,7 @@ import aot.x64_asm;
 import aot.store_segments;
 import aot.store_calls;
 import aot.store_arrays;
+import aot.store_gc;
 
 // Store ABI 5 tables are shared descriptors. Each slot contains either
 // null, a StoreFuncRef pointer or a full-width managed reference.
@@ -32,7 +33,9 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         else if op == 0xd2 { store_ref(a,ins.a); }
         else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
         else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
-        else if op >= 0xfb06 && op <= 0xfb08 {
+        else if op == 0xfb00 || op == 0xfb01 {
+            store_struct_new(a,m,ins,plan.fields,plan.slots[ins.a],plan.canon_count,failed,spectre);
+        } else if op >= 0xfb06 && op <= 0xfb08 {
             store_array_new(a,m,ins,plan.slots[ins.a],plan.canon_count,failed,spectre);
         } else if op == 0xfb1c {
             store_i31(a,op,failed);

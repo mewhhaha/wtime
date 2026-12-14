@@ -2,12 +2,14 @@ namespace waot;
 
 import binary;
 import types.types;
+import aot.store_layout;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_tables;
 import aot.store_encode;
 import aot.store_calls;
 import aot.store_arrays;
+import aot.store_gc;
 
 // A passive function segment is immutable, apart from the per-instance
 // dropped flag. Store indices plus one in the image (zero denotes null)
@@ -77,7 +79,7 @@ fn store_elements(a: X64Asm&, offset: i64, compress: bool) {
             let again = x64_new_label(a);
             x64_bind(a,again);
             x64_mov_rm(a,true,RAX,RSI,0);
-            array_compress(a,RAX);
+            gc_compress(a,RAX);
             a.code.push(0xab); // stosd
             x64_add_ri(a,true,RSI,8);
             x64_sub_ri(a,true,RCX,1);
@@ -113,7 +115,7 @@ fn store_elements(a: X64Asm&, offset: i64, compress: bool) {
 fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     offsets: const i64[:], slot: u32, count: u32, failed: i64, null_trap: i64, bounds: i64, spectre: bool) {
     let storage = m.fields[m.subtypes[ins.a].start1].storage;
-    let width = array_width(storage);
+    let width = gc_width(storage);
     let data = ins.opcode == 0xfb09 || ins.opcode == 0xfb12;
     let init = ins.opcode == 0xfb12 || ins.opcode == 0xfb13;
     let seg = if data { (m.elements.len as u32)+ins.b } else { ins.b };
@@ -135,7 +137,7 @@ fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
     }
     if data {
         store_data_bytes(a,offsets[seg],width);
-    } else { store_elements(a,offsets[seg],array_compressed(storage)); }
+    } else { store_elements(a,offsets[seg],gc_compressed(storage)); }
 }
 
 fn store_data_bytes(a: X64Asm&, offset: i64, width: u8) {

@@ -17,6 +17,7 @@ import aot.store_calls;
 import aot.store_tables;
 import aot.store_segments;
 import aot.store_arrays;
+import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_scalar;
 import aot.x64_float;
@@ -298,6 +299,7 @@ fn x64_compile_func(
     segments: const i64[:] = [],
     canon_count: u32 = 0,
     alloc_fail: i64 = -1,
+    field_offsets: const u32[:] = [],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -538,6 +540,11 @@ fn x64_compile_func(
             store_table_grow(a,m,ins.a);
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
             return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
+        } else if store && (op == 0xfb00 || op == 0xfb01) {
+            store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,spectre);
+            x64_push(a,RAX);
+        } else if store && op >= 0xfb02 && op <= 0xfb05 {
+            store_struct_access(a,m,ins,field_offsets,traps.bad_call,spectre);
         } else if store && op >= 0xfb06 && op <= 0xfb08 {
             store_array_new(a,m,ins,store_slots[ins.a],canon_count,alloc_fail,spectre);
             x64_push(a,RAX);

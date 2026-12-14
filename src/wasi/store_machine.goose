@@ -8,7 +8,7 @@ import decode.module;
 import runtime.store;
 import aot.serialized;
 import aot.store_metadata;
-import aot.store_encode;
+import aot.store_layout;
 import aot.store_elf;
 import wasi.native;
 
@@ -106,11 +106,11 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&)
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
     if meta.gc {
-        // Only isolated array heaps have a native allocation layout so far.
+        // Only isolated struct and array heaps have a native allocation layout so far.
         if m.imports.len > 0 { return false; }
         for ty in m.subtypes {
-            if ty.has_descriptor || ty.has_describes || ty.has_super { return false; }
-            if ty.comp_kind != wtype::CompositeKind.Func && ty.comp_kind != wtype::CompositeKind.Array { return false; }
+            if ty.has_descriptor || ty.has_describes { return false; }
+            if ty.comp_kind != wtype::CompositeKind.Func && !waot::store_object_type(ty.comp_kind) { return false; }
         }
         // The context keeps global reference words live for the entire
         // instance. This heap does not relocate objects.
@@ -129,9 +129,9 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&)
     return true;
 }
 
-// Array allocations are local to the Store frame. Leave room to select
+// Managed allocations are local to the Store frame. Leave room to select
 // an 8 MiB region wholly within one 8 GiB compressed-reference window.
-let ARRAY_HEAP: i64 = 8388608;
+let GC_HEAP_BYTES: i64 = 8388608;
 
 fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameBounds {
     var spill: i64 = 0;
@@ -147,12 +147,12 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
     var limit = tables+8*(m.imported_tables+m.tables.len)+24*m.tables.len;
     for cap in meta.table_caps { limit += 8*(cap as i64); }
     let elements = (limit+15)& -16;
-    let tail = if meta.gc { elements+(meta.elem_bytes as i64)+2*ARRAY_HEAP+16 } else { elements };
+    let tail = if meta.gc { elements+(meta.elem_bytes as i64)+2*GC_HEAP_BYTES+16 } else { elements };
     let floor = tail+16*spill+65536;
     return FrameBounds { canon,refs,funcs,hosts,tables,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
-fn native_arrays(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: FrameBounds,
+fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: FrameBounds,
     f: u8[:], base: u64) {
     // Compressed reference zero is reserved for null. A nonzero
     // pointer is encoded as the low 32 bits of address >> 1.
@@ -160,14 +160,14 @@ fn native_arrays(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: F
     let elements = base+(bounds.elements as u64);
     var start = (elements+meta.elem_bytes+15)&0xfffffffffffffff8;
     if (start&mask) == 0 { start += 8; }
-    if (start&mask)+(ARRAY_HEAP as u64) > mask {
+    if (start&mask)+(GC_HEAP_BYTES as u64) > mask {
         start = (start|mask)+9;
     }
     put64(f,0,start);
-    put64(f,8,start+(ARRAY_HEAP as u64));
+    put64(f,8,start+(GC_HEAP_BYTES as u64));
     put64(f,16,start&0xfffffffe00000000);
-    put64(f,24,ARRAY_HEAP as u64);
-    put64(f,48,ARRAY_HEAP as u64);
+    put64(f,24,GC_HEAP_BYTES as u64);
+    put64(f,48,GC_HEAP_BYTES as u64);
     if meta.elem_bytes > 0 {
         put64(f,CTX+184,elements);
         put64(f,CTX+192,meta.elem_bytes);
@@ -210,7 +210,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     put64(f,CTX+24,base+(MEM_DESC as u64));
     put64(f,CTX+40,base+(floor as u64));
     put64(f,CTX+144,base);
-    if meta.gc { native_arrays(m,meta,bounds,f,base); }
+    if meta.gc { native_gc_heap(m,meta,bounds,f,base); }
     put64(f,CTX+152,base+(canon as u64));
     put64(f,CTX+160,base+(refs as u64));
     put64(f,CTX+168,base+384);

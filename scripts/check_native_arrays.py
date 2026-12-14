@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Linux x64 Store support for the seven locked Core array scripts."""
+"""Measure Linux x64 Store support for locked array, struct and equality scripts."""
 import argparse
 from collections import Counter
 import ctypes as c
@@ -34,6 +34,12 @@ def values(text):
 
 
 def action(line, number, module):
+    if line.startswith("(invoke "):
+        # The equality script initializes its table before the assertions.
+        if line != '(invoke "init")':
+            raise ValueError(line)
+        return {"type": "action", "line": number, "expected": [],
+                "action": {"type": "invoke", "field": "init", "args": []}}
     op, field, args, expected = ACTION.fullmatch(line).groups()
     cmd = {"type": op, "line": number, "action": {"type": "invoke", "field": field, "args": values(args)}}
     if op == "assert_trap":
@@ -45,11 +51,12 @@ def action(line, number, module):
         # Rust ABI 5 reports bounds failures in array operations, including
         # element segment reads, as trap 2. Compare the C-visible text.
         cmd["text"] = {
+            "null structure reference": "indirect call type mismatch",
             "null array reference": "indirect call type mismatch",
             "out of bounds array access": "out of bounds memory access",
             "out of bounds table access": "out of bounds memory access",
         }.get(reason, reason)
-    elif expected in (" (ref.array)", " (ref.eq)"):
+    elif expected in (" (ref.array)", " (ref.eq)", " (ref.struct)"):
         # The C ABI cannot expose a managed reference. This checks only
         # the boundary error. The interpreter checks the returned value.
         cmd.update(type="assert_c_error", expected=[{}],
@@ -64,7 +71,7 @@ def encode(cache, tmp, conf):
     cases = []
     counts = Counter()
     for entry in lock["files"]:
-        if not re.fullmatch(r"spec/test/core/gc/array\w*\.wast", entry["path"]):
+        if not re.fullmatch(r"spec/test/core/gc/(?:array\w*|struct|ref_eq)\.wast", entry["path"]):
             continue
         path = cache / entry["path"]
         raw = path.read_bytes()
@@ -72,9 +79,12 @@ def encode(cache, tmp, conf):
             raise ValueError(f"unlocked spec file {path}")
         src = raw.decode()
         commands = []
-        for match in re.finditer(r"^\((?:module\b.*?^\)|assert_invalid\b.*?^\)|assert_(?:return|trap) [^\n]*)", src, re.M | re.S):
+        for match in re.finditer(r"^\((?:module\b.*?^\)|assert_(?:invalid|malformed)\b.*?^\)|(?:invoke|assert_return|assert_trap) [^\n]*)", src, re.M | re.S):
             part = match.group()
             line = src.count("\n", 0, match.start()) + 1
+            if part.startswith("(assert_malformed"):
+                counts["malformed"] += 1
+                continue
             if part.startswith("(assert_invalid"):
                 counts["invalid"] += 1
                 continue
@@ -92,9 +102,11 @@ def encode(cache, tmp, conf):
         file = tmp / path.with_suffix(".json").name
         file.write_text(json.dumps({"commands": commands}))
         cases.append(file)
-    if len(cases) != 7 or counts != dict(module=24, assert_return=108, assert_c_error=20, assert_trap=83, invalid=18):
+    expected = dict(module=31, action=1, assert_return=205, assert_c_error=21, assert_trap=85,
+                    invalid=28, malformed=1)
+    if len(cases) != 9 or counts != expected:
         raise ValueError(counts)
-    print("211 invocations include 20 C reference return errors. 18 invalid WAT cases excluded.")
+    print("312 invocations include 21 C reference return errors. 28 invalid and 1 malformed WAT cases excluded.")
     return cases
 
 
@@ -110,8 +122,8 @@ def check(path, cases, images, load=False):
             counts.update(replay(lib, engine, file, images, load=load))
     finally:
         lib.wtime_engine_delete(engine)
-    print(f'{path}: {len(images)}/24 compiled, {counts["passed"]}/211 actions, {counts["blocked"]} blocked')
-    return len(images) == 24 and counts["passed"] == 211 and not counts["failures"]
+    print(f'{path}: {len(images)}/31 compiled, {counts["passed"]}/312 actions, {counts["blocked"]} blocked')
+    return len(images) == 31 and counts["passed"] == 312 and not counts["failures"]
 
 
 def main():
@@ -128,7 +140,7 @@ def main():
             images = {}
             print(f"Compiling with {path}")
             passed &= check(path, cases, images)
-            if args.exchange and len(images) == 24:
+            if args.exchange and len(images) == 31:
                 for host in args.library:
                     print(f"Loading {path} images with {host}")
                     passed &= check(host, cases, images, load=True)
