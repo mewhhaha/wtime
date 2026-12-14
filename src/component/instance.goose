@@ -359,6 +359,11 @@ fn compile_component(eng: wrt::Engine&, bytes: const u8[:],
     let c = &pre.component;
     let decoded = read_component(bytes, c, limits);
     if decoded.kind != ComponentErrorKind.None { return decoded; }
+    return compile_decoded_modules(eng,pre);
+}
+
+fn compile_decoded_modules(eng: wrt::Engine&, pre: ComponentPre&) -> ComponentError {
+    let c = &pre.component;
     pre.modules.resize(c.sections.len, -1);
     for i in c.sections.len {
         let sec = c.sections[i];

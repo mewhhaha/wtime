@@ -28,14 +28,18 @@ fn load_trusted_component(eng: wrt::Engine&, raw: const u8[:], limits: wrt::Exec
     var bundle = waot::ComponentBundle {};
     if !waot::inspect_bundle(raw,version,fp,bundle,error) ||
         !wcomp::unpack_component(raw,bundle,plan.component,error) { return false; }
+    plan.native_images.append(bundle.entries);
+    plan.native_bytes.append(raw);
+    finish_native_plan(eng,plan);
+    return true;
+}
+
+fn finish_native_plan(eng: const wrt::Engine&, plan: wcomp::ComponentPre&) {
     plan.engine_id = eng.engine_id;
     plan.modules.resize(plan.component.sections.len,-1);
     var n: i64 = 0;
     for sec, i in plan.component.sections {
         if sec.id == 1 { plan.modules[i] = n; n += 1; }
     }
-    plan.native_images.append(bundle.entries);
-    plan.native_bytes.append(raw);
     plan.compiled = true;
-    return true;
 }

@@ -4,6 +4,7 @@ import collections
 import gzip
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,8 +23,8 @@ EXPECTED = {
 }
 
 
-def execute(tool, path):
-    result = subprocess.run([tool, path], capture_output=True, timeout=15)
+def execute(tool, path, *flags):
+    result = subprocess.run([tool, *flags, path], capture_output=True, timeout=15)
     return [result.returncode, result.stdout.hex(), result.stderr.hex()]
 
 
@@ -54,6 +55,59 @@ def interpreter_trace(name, expected, actual):
     other, _, guest = bytes.fromhex(actual[2]).partition(marker)
     return (message == other and b"func[4] \x60run\x60" in native
             and guest == b"  0: run (func 4, instance 1)\n")
+
+
+def native_trace(runner, path, expected, actual):
+    """Check the real return PC against a separately compiled copy of this guest."""
+    if actual[:2] != expected[:2]:
+        return False
+    marker = b"\nwasm backtrace:\n"
+    message, _, frame = bytes.fromhex(actual[2]).partition(marker)
+    original, _, reference = bytes.fromhex(expected[2]).partition(marker)
+    pattern = rb"    0: module\[2\]\+0x([1-9a-f][0-9a-f]*) - func\[4\] \x60run\x60\+0x\1\n\n"
+    if message != original or not re.fullmatch(pattern, reference) or not re.fullmatch(pattern, frame):
+        return False
+    image = path.with_suffix(".cwasm")
+    subprocess.run([runner, "compile", path, "-o", image], check=True, timeout=30)
+    return execute(runner, image, "--allow-precompiled") == actual
+
+
+def check_selection(tmp, runner, oracle):
+    # Append a second module after the command. Its declaration can change
+    # the compilation outcome before any output from the command is visible.
+    source = ROOT / "tests/fixtures/precompiled/p2.wasm"
+    path = tmp / "selection.wasm"
+    image = tmp / "selection.cwasm"
+    good = [0, b"hello-cwasm-p2\n".hex(), ""]
+
+    def size(n):
+        assert n < 16384
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127), n >> 7])
+
+    def module(section, payload):
+        raw = b"\0asm\x01\0\0\0" + bytes([section]) + size(len(payload)) + payload
+        return b"\x01" + size(len(raw)) + raw
+
+    # A valid, unused 65-argument type exceeds the Goose native signature
+    # limit. Discard earlier images and run once unless a later error wins.
+    wide = module(1, b"\x01\x60\x41" + b"\x7f" * 65 + b"\0")
+    limit = module(5, b"\x41" + b"\0\0" * 65)
+    over = module(5, b"\x42" + b"\0\0" * 66)
+    error = (f"wtime-run: failed to compile \x60{path}\x60: wtime-aot x64 compile failed: "
+             "x64: memory count (66) exceeds cap 65\n")
+    failure = [1, "", error.encode().hex()]
+    for extra, expected in ((limit, good), (wide, good), (wide + over, failure), (over, failure)):
+        path.write_bytes(source.read_bytes() + extra)
+        for tool in (runner, oracle):
+            if tool:
+                result = execute(tool, path)
+                if result != expected:
+                    raise SystemExit(f"{tool} selection: {result!r} != {expected!r}")
+    compiled = subprocess.run([runner, "compile", path, "-o", image],
+                              capture_output=True, timeout=30)
+    if (compiled.returncode, compiled.stdout, compiled.stderr) != (1, b"", error.encode()) or image.exists():
+        raise SystemExit(f"unexpected compile result {compiled!r}")
+    print("Matched the 65-memory boundary, hard failure before output and wide signature command")
 
 
 def check_pipe(runner, path):
@@ -111,7 +165,9 @@ def main():
     parser.add_argument("--oracle", type=Path, help="Run the original Rust wtime-run on the same binaries")
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
     parser.add_argument("--strict-traces", action="store_true", help="Require native backtrace formatting and offsets too")
+    parser.add_argument("--native", action="store_true", help="Require native frames and check them against freshly compiled images")
     args = parser.parse_args()
+    native = args.native or args.runner.with_suffix(".host.elf").is_file()
     if args.capture and not args.oracle:
         parser.error("--capture requires --oracle")
     if args.oracle:
@@ -149,6 +205,8 @@ def main():
         print("Matched 3/3 nonblocking Preview 2 stdin cases")
         if args.capture:
             FIXTURE.write_bytes(gzip.compress(json.dumps(data).encode(), mtime=0))
+        if native:
+            check_selection(tmp, args.runner, args.oracle)
         matched = 0
         traces = []
         for i, (name, binary, expected) in enumerate(commands + extra):
@@ -157,15 +215,24 @@ def main():
             if args.oracle and execute(args.oracle, path) != expected:
                 raise SystemExit(f"{i} {name} Rust reference changed")
             actual = execute(args.runner, path)
-            if actual == expected:
+            if native and name in ("unaligned", "out-of-bounds"):
+                if not native_trace(args.runner, path, expected, actual):
+                    raise SystemExit(f"{name} source and native image disagree: {actual!r}")
+                if actual == expected:
+                    matched += 1
+                else:
+                    traces.append(name)
+            elif actual == expected:
                 matched += 1
-            elif interpreter_trace(name, expected, actual):
+            elif not native and interpreter_trace(name, expected, actual):
                 traces.append(name)
             else:
                 print(i, name, "expected", expected[0], "got", actual[0], bytes.fromhex(actual[1]), bytes.fromhex(actual[2]))
         print(f"Matched {matched}/18 Preview 2 command results byte-for-byte")
         if traces:
-            print("Interpreter and native backtraces differ for " + ", ".join(traces))
+            detail = ("Native return offsets differ between compilers for " if native else
+                      "Interpreter and native backtraces differ for ")
+            print(detail + ", ".join(traces))
         if matched + len(traces) != 18 or (args.strict_traces and traces):
             raise SystemExit(1)
 

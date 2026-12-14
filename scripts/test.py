@@ -1341,8 +1341,9 @@ def main() -> int:
         run([str(async_calls), "--allow-files", str(component_guests), "--",
              *(str(component_guests / f"{name}.wasm") for name in calls)])
         print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
+        native = sys.platform == "linux" and os.uname().machine == "x86_64"
         command = run([sys.executable, "-B", "scripts/check_component_commands.py",
-                       "--runner", str(build_dir / "wtime-run")])
+                       "--runner", str(build_dir / "wtime-run"), *(["--native"] if native else [])])
         print("  [P2] " + command.stdout.strip())
         resources = build_test(tmp, "resources", goosew, bootstrap)
         destructor = tmp / "destructor.wasm"

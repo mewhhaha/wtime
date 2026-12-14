@@ -412,14 +412,24 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
 fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> bool {
+    return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data) == CompileOutcome.Compiled;
+}
+
+// An unsupported lowering is recoverable for an in-memory source
+// command. Validation errors and native resource limits are final.
+enum CompileOutcome { Compiled, Unsupported, Failed }
+
+fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                          elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
+                          inlines: const CrossModuleInline[:], pgo_data: const u8[:]) -> CompileOutcome {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     var cfg = wtype::config_all_phase3();
     cfg.features = store_validation_features(profile);
     let ready = wrt::engine_init(eng,cfg);
-    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return false; }
+    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
     let _, err = wrt::engine_compile_single(eng,raw,true,profile.fuel);
-    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
+    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return CompileOutcome.Failed; }
     // ABI 5 has no exactness bit on function imports. Never weaken the
     // link requirement by serializing such a declaration as a plain import.
     for imp in eng.pool.imports {
@@ -429,15 +439,20 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
             error.append("::");
             store_quoted_name(error,wdec::mod_slice(eng.pool,imp.name_span));
             error.push(')');
-            return false;
+            return CompileOutcome.Failed;
         }
+    }
+    let memories = eng.pool.imported_memories+eng.pool.memories.len;
+    if memories > 65 {
+        format(error,"wtime-aot x64 compile failed: x64: memory count (",memories,") exceeds cap 65");
+        return CompileOutcome.Failed;
     }
     var order: u32[>..] = [];
     if pgo_data.len != 0 {
         var hints = Pgo {};
         if !pgo_prepare(hints,eng.pool,raw,pgo_data) {
             error.append("invalid or mismatched Store PGO profile");
-            return false;
+            return CompileOutcome.Failed;
         }
         if defined_order.len == 0 { pgo_text_order(pgo_data,order); }
     }
@@ -448,11 +463,11 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
         for ordinal in defined_order {
             if (ordinal as i64) >= n {
                 format(error,"layout ordinal ",ordinal," exceeds defined function count ",n);
-                return false;
+                return CompileOutcome.Failed;
             }
             if seen[ordinal] != 0 {
                 format(error,"duplicate layout ordinal ",ordinal);
-                return false;
+                return CompileOutcome.Failed;
             }
             seen[ordinal] = 1;
             order.push(ordinal);
@@ -460,10 +475,13 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
         for i in n { if seen[i] == 0 { order.push(i as u32); } }
     }
     if profile.isa != 0 || !store_emit(session,eng,profile,elf,component,order,inlines,error) {
-        if error.len == 0 { error.append("unsupported x64 Store module"); }
-        return false;
+        if error.len == 0 {
+            error.append("unsupported x64 Store module");
+            return CompileOutcome.Unsupported;
+        }
+        return CompileOutcome.Failed;
     }
-    return true;
+    return CompileOutcome.Compiled;
 }
 
 // Bind the image to the same implementations that were expanded into its

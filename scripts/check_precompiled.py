@@ -261,6 +261,10 @@ def compare_command_bundles(tmp, rust, runner):
                 actual = invoke(runner, fuel)
                 if compiler == rust or not traced:
                     assert actual == oracle, (name, compiler, oracle, actual)
+                if compiler == runner:
+                    raw_flags = ["--fuel", "10000"] if fuel else []
+                    proc = subprocess.run([runner, *raw_flags, source], capture_output=True, timeout=15)
+                    assert (proc.returncode, proc.stdout, proc.stderr) == actual, (name, fuel, proc, actual)
                 if traced:
                     match = frame.search(actual[2])
                     assert match and actual[:2] == oracle[:2] and (

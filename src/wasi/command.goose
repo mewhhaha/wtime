@@ -61,7 +61,6 @@ fn run_preview2_with_context(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:]
 fn run_component_command(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: Preview2&, limits: wrt::ExecutionLimits,
     trusted: bool, spectre: bool, preview: i64 = 0) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
-    var l = wcomp::ComponentLinker {};
     var c = wcomp::Component {};
     let policy = wcomp::ComponentLimits {};
     var host = wcomp::ComponentLinker {};
@@ -75,7 +74,13 @@ fn run_component_command(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ct
         let decoded = wcomp::compile_component(eng,raw,plan,policy);
         if decoded.kind != wcomp::ComponentErrorKind.None { return 1,false,decoded; }
     }
-    ctx.preview3 = if preview == 0 { uses_preview3(c) } else { preview == 3 };
+    return run_planned_command(eng,s,ctx,limits,plan,preview);
+}
+
+fn run_planned_command(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, limits: wrt::ExecutionLimits,
+    plan: wcomp::ComponentPre&, preview: i64) -> i32, bool, wcomp::ComponentError {
+    var l = wcomp::ComponentLinker {};
+    ctx.preview3 = if preview == 0 { uses_preview3(plan.component) } else { preview == 3 };
     let registered = if ctx.preview3 { add_preview3(l, ctx) } else { add_preview2(l, ctx) };
     if registered.kind != wcomp::ComponentErrorKind.None { return 1, false, registered; }
     var bindings = wcomp::ComponentLinker {};
@@ -87,7 +92,7 @@ fn run_component_command(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ct
     let status, linked, result = execute_component_command(eng,s,ctx,l,inst,plan) { event, params, out =>
         host_call(ctx,s,inst,event,params,out)
     };
-    if trusted { wcomp::release_native(inst); }
+    if plan.native_images.len != 0 { wcomp::release_native(inst); }
     return status,linked,result;
 }
 

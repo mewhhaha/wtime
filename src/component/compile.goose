@@ -6,6 +6,8 @@ import runtime.digest;
 import component.binary;
 import component.sections;
 import aot.serialized;
+import aot.store_compile;
+import aot.store_incremental;
 import wasi.native;
 import wasi.store_cache;
 
@@ -35,20 +37,7 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
     if !wtype::err_is_ok(e) { wtype::format_error(error,e); return false; }
     var data: u8[>..] = [];
     var images: waot::ModuleImage[>..] = [];
-    for sec in c.sections {
-        if sec.id != 1 { continue; }
-        let source = raw[sec.span.start..sec.span.end];
-        var elf: u8[>..] = [];
-        if !wwasi::compile_cached(source,profile,elf,error,dir,true) { return false; }
-        if images.len >= waot::MAX_MODULES || data.len+elf.len+32 > waot::MAX_BUNDLE {
-            error.append("component bundle exceeds size limit");
-            return false;
-        }
-        let identity = data.len;
-        wrt::sha256(source,data);
-        images.push(waot::ModuleImage { start: data.len,length: elf.len,identity: identity, .. });
-        data.append(elf);
-    }
+    if compile_component_images(c,profile,data,images,error,dir,true) != waot::CompileOutcome.Compiled { return false; }
     var fingerprint: u8[>..] = [];
     waot::goose_fingerprint(profile,fingerprint);
     if !waot::write_bundle(out,raw,data,images,version,fingerprint) {
@@ -56,4 +45,41 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
         return false;
     }
     return true;
+}
+
+// The command runner consumes images directly. Only a serialized bundle
+// needs source identities next to its ELF entries.
+fn compile_component_images(c: const Component&, profile: waot::StoreProfile,
+    data: u8[>..]&, images: waot::ModuleImage[>..]&, error: u8[>..]&, dir: i64, serialized: bool) -> waot::CompileOutcome {
+    var outcome = waot::CompileOutcome.Compiled;
+    for sec in c.sections {
+        if sec.id != 1 { continue; }
+        let source = c.bytes[sec.span.start..sec.span.end];
+        var elf: u8[>..] = [];
+        if serialized {
+            if !wwasi::compile_cached(source,profile,elf,error,dir,true) { return waot::CompileOutcome.Failed; }
+        } else {
+            var session = waot::StoreSession {};
+            let status = waot::try_store_compile(session,source,profile,elf,error,true,[],[],"");
+            if status == waot::CompileOutcome.Failed { return status; }
+            // A later module may still have a fatal validation or limit
+            // error. Finish checking the component before falling back.
+            if status == waot::CompileOutcome.Unsupported {
+                outcome = status;
+                data.clear();
+                images.clear();
+                error.clear();
+            }
+            if outcome == waot::CompileOutcome.Unsupported { continue; }
+        }
+        if images.len >= waot::MAX_MODULES || data.len+elf.len+32 > waot::MAX_BUNDLE {
+            error.append("component bundle exceeds size limit");
+            return waot::CompileOutcome.Failed;
+        }
+        let identity: i64 = if serialized { data.len } else { -1 };
+        if serialized { wrt::sha256(source,data); }
+        images.push(waot::ModuleImage { start: data.len,length: elf.len,identity: identity, .. });
+        data.append(elf);
+    }
+    return outcome;
 }

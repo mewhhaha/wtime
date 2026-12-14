@@ -3,6 +3,7 @@ import std;
 // v2026.6-2, loading it after the hosts made --check over 10x slower.
 import wasi.store_machine;
 import aot.serialized;
+import aot.store_compile;
 import os;
 import types.error;
 import types.features;
@@ -28,6 +29,9 @@ import component.error;
 import component.wit;
 import component.binary;
 import component.compile;
+import component.instance;
+import component.linker;
+import wasi.store_component;
 import component.compose;
 
 fn main() {
@@ -332,7 +336,7 @@ fn run_command(argv: u8[:][:]) {
     }
     let bundle = trusted && kind == waot::PrecompiledKind.Component;
     if bundle || wcomp::is_component_binary(raw) {
-        let code, linked, err = wwasi::run_component_command(eng,store,raw,ctx,options.limits,bundle,spectre);
+        let code, linked, err = run_component_input(eng,store,raw,ctx,options.limits,bundle,spectre,argv[path]);
         wwasi::close_files(ctx);
         if err.kind != wcomp::ComponentErrorKind.None {
             var msg: u8[>..] = [];
@@ -393,6 +397,51 @@ fn run_command(argv: u8[:][:]) {
         command_error(eng,store,"WASI Preview 1 execution failed",err);
     }
     exit(0);
+}
+
+// Source commands can compile directly into a native plan without a
+// cache or a serialized bundle. Decide before linking or running any start
+// function. Never retry a guest after an observable effect.
+fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: wwasi::Preview2&,
+    limits: wrt::ExecutionLimits, bundle: bool, spectre: bool, path: const u8[:]) -> i32, bool, wcomp::ComponentError {
+    if bundle || wwasi::native_store_cpu() < 0 {
+        return wwasi::run_component_command(eng,s,raw,ctx,limits,bundle,spectre);
+    }
+    s.wasi_clock_origin = clock_ns() as! u64;
+    var c = wcomp::Component {};
+    var host = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: c, host: host, .. };
+    let decoded = wcomp::read_component(raw,c,plan.limits);
+    if decoded.kind != wcomp::ComponentErrorKind.None { return 1,false,decoded; }
+    let profile = waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0, .. };
+    var error: u8[>..] = [];
+    var selected = limits;
+    let result = wcomp::compile_component_images(c,profile,plan.native_bytes,plan.native_images,error,-1,false);
+    if result == waot::CompileOutcome.Failed {
+        write_stderr("wtime-run: failed to compile \x60");
+        write_stderr(path);
+        write_stderr("\x60: ");
+        write_stderr(error);
+        write_stderr("\n");
+        exit(1);
+    }
+    if result == waot::CompileOutcome.Compiled {
+        wwasi::finish_native_plan(eng,plan);
+        if profile.epoch {
+            let word = wwasi::watch_native_store(-1,limits.timeout_ns);
+            if word <= 0 {
+                return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"cannot start native Store deadline watcher");
+            }
+            selected.interrupt_word = word as u64;
+        }
+    } else {
+        // The native compiler may decline a valid core module. All
+        // modules in the component must use the same execution engine.
+        plan.engine_id = eng.engine_id;
+        let fallback = wcomp::compile_decoded_modules(eng,plan);
+        if fallback.kind != wcomp::ComponentErrorKind.None { return 1,false,fallback; }
+    }
+    return wwasi::run_planned_command(eng,s,ctx,selected,plan,0);
 }
 
 fn usage_error(msg: const u8[:]) {
