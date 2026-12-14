@@ -14,6 +14,8 @@ import aot.a64_numbers;
 import aot.elf;
 import aot.guest_dwarf;
 import aot.a64_asm;
+import aot.pgo;
+import aot.a64_pgo;
 import aot.a64_host;
 import aot.a64_tables;
 import aot.a64_segments;
@@ -53,13 +55,16 @@ fn a64_unwind(a: A64Asm&, slot: u32, count: i64) {
     a64_mov_rr(a,true,22,3);
 }
 
-fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool) -> wtype::Error {
+fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&) -> wtype::Error {
     let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
     let shift = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len,-1);
     // Compile defined functions
-    for bi in m.bodies.len {
+    let recording = pgo.path.len != 0;
+    for ordinal in m.bodies.len {
+        let bi = pgo_body(pgo,ordinal);
+        var flow = ProfileFlow {};
         let tidx = m.functions[bi];
         let ft = m.subtypes[tidx];
         let body = m.bodies[bi];
@@ -76,6 +81,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
 
         a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
         let first = a.words.len*4;
+        if recording { a64_count(a,40+bi*8); }
         // Check the validated operand peak once for this frame. Vectors
         // take two slots, with room for host argument expansion.
         a64_sub_rr(a,true,0,22,27);
@@ -122,9 +128,15 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         blk_elses.push(-1);
         blk_loops.push(false);
 
-        for ip in body.insns_start..body.insns_start + body.insns_len {
-            let ins = m.insns[ip];
+        var steps: i64[>..] = [];
+        if recording && !pgo.small { pgo_unroll(m,bi,steps); }
+        let count = if steps.len == 0 { body.insns_len } else { steps.len };
+        for step in count {
+            let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
+            var ins = m.insns[ip];
+            if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
             let op = ins.opcode;
+            if recording { profile_control(pgo,flow,bi,op,ins.a); }
             if op == 0x00 { a64_b(a,a.traps[1]); }
             else if op == 0x01 || (op >= 0xBC && op <= 0xBF) { a64_nop(a); }
             else if op == 0x08 {
@@ -154,7 +166,14 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if op == 4 {
                     els = a64_new_label(a);
                     a64_subs_rr(a,false,31,0,31);
-                    a64_bcond(a,0,els);
+                    if recording {
+                        let yes = a64_new_label(a);
+                        a64_bcond(a,1,yes);
+                        a64_count(a,flow.skipped);
+                        a64_b(a,els);
+                        a64_bind(a,yes);
+                        a64_count(a,flow.taken);
+                    } else { a64_bcond(a,0,els); }
                 }
                 let outer = handlers[handlers.len-1];
                 if op == 0x1F {
@@ -202,10 +221,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_pop_x22(a,0);
                     a64_subs_rr(a,false,31,0,31);
                     a64_bcond(a,0,skip);
+                    if recording { a64_count(a,flow.taken); }
                 }
                 if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
                 a64_b(a,tgt);
                 a64_bind(a,skip);
+                if recording && op == 0x0D { a64_count(a,flow.skipped); }
             } else if op == 0x0E {
                 a64_pop_x22(a,0);
                 a64_mov_rr(a,false,0,0);
@@ -242,7 +263,28 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_leave(a,frame_bytes);
                     a64_b(a,target);
                 } else {
-                    a64_bl(a,target);
+                    var likely: i64 = -1;
+                    if op == 0x11 || op == 0x14 {
+                        let site = pgo.next_site;
+                        pgo.next_site += 1;
+                        if recording { a64_count_target(a,pgo.sites_offset+64*site); }
+                        if site < pgo.preferred.len { likely = pgo.preferred[site]; }
+                        if likely >= 0 {
+                            let tid,ok = wdec::mod_func_type_idx(m,likely as u32);
+                            if !ok || !wval::defined_subtype(m,0,tid,0,ty) { likely = -1; }
+                        }
+                    }
+                    if likely >= 0 {
+                        let miss = a64_new_label(a);
+                        let done = a64_new_label(a);
+                        a64_mov_imm64(a,1,(likely+1) as u64);
+                        a64_cmp(a,0,1,1,miss);
+                        a64_bl(a,func_lbls[likely]);
+                        a64_b(a,done);
+                        a64_bind(a,miss);
+                        a64_bl(a,target);
+                        a64_bind(a,done);
+                    } else { a64_bl(a,target); }
                     if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                 }
             } else if op == 0x1A {
@@ -495,11 +537,13 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
         else { a64_primitive(a,lib,imp,reserve,wide,trap); }
     }
     var ignored = GuestDebug {};
-    return a64_definitions(a,lib,labels,ignored,false);
+    var private_pgo = Pgo {};
+    return a64_definitions(a,lib,labels,ignored,false,private_pgo);
 }
 
-fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], out: u8[>..]&, debug_info: bool = false, small: bool = false) -> wtype::Error {
+fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false) -> wtype::Error {
     var a = A64Asm {};
+    if cdylib { a.profile_base = 72; } // after LIB_DEPTH, before the views
     let total_funcs: i64 = wdec::mod_total_funcs(m);
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs { func_lbls.push(a64_new_label(a)); }
@@ -584,12 +628,12 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     }
 
     var debug = GuestDebug {};
-    let emitted = a64_definitions(a,m,func_lbls,debug,debug_info);
+    let emitted = a64_definitions(a,m,func_lbls,debug,debug_info,pgo);
     if !wtype::err_is_ok(emitted) { return emitted; }
     if cdylib {
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
-        if !a64_library(a,m,func_lbls,landing,roles,sym_names,syms) {
+        if !a64_library(a,m,func_lbls,landing,roles,sym_names,syms,pgo) {
             return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
         }
         let frame = guest_frames(debug,a.rodata);
@@ -610,9 +654,13 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");
     }
+    if pgo.path.len != 0 { a64_profile_init(a,pgo,trap_lbl); }
     if !a64_tables(a,m,trap_lbl,false) || !a64_start(a,m,func_lbls,trap_lbl) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 memory or entry point");
     }
+    if pgo.path.len != 0 { a64_profile_finish(a,pgo,26); }
+    a64_syscall(a,94);
+    a64_brk(a);
     let frame = guest_frames(debug,a.rodata);
     let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,small);
     if !a64_patch(a,ro == ELF_PACKED_RO) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }

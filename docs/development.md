@@ -576,13 +576,22 @@ The [Store call adapters](../src/aot/store_calls.goose) support up to 64 scalar 
 
 The [precompiled comparison](../scripts/check_precompiled.py) checks [floats](../tests/fixtures/precompiled/float.wat), [shared tables](../tests/fixtures/precompiled/shared.wat) and [18 mixed parameters and results](../tests/fixtures/precompiled/wide.wat). The component fixtures use the Rust wat crate’s parse_file output. The comparison runs each component with both compilers, then combines one fresh module from each compiler in a test bundle on the Goose host. Swapping the producers checks both call directions. A separate generated core program uses 20 arguments and results, including a zero-argument call that grows the operand stack. The [C callback](../tests/fixtures/c-api/callback.c) checks 18 values through an indirect call to the host.
 
-### Standalone x64 profiles
+### Native executable and library profiles
 
-Pass `--pgo-gen PATH` to compile an instrumented executable. On normal return it writes a WTPGO2 profile with function entry counts, up to three candidate functions per indirect site, and counts for branches back to loops. Pass `--pgo-use PATH` to compile with a WTPGO1 or WTPGO2 profile. The profile must match the module digest, function count and indirect site count. A frequently called target can get a guarded direct call with a checked dispatcher for misses. When combined with `--pgo-use`, the legacy `--baseline` flag limits specialization to functions with hot entry or edge counts. The cache key distinguishes this combination, the generation path and the supplied profile bytes.
+Use `--backend x64` or `--backend aarch64` with `--pgo-gen PATH`. Executables write a WTPGO2 profile on normal return. Library Protocol instances write it on `wtime_aot_drop`. A profile records function entries, up to three candidate functions per indirect site, and counts for both outcomes of conditional branches. Each instance has its own counters. Dropping another instance with the same path replaces the file.
 
-Run `python3 -B scripts/check_aot_profiles.py --oracle /path/to/rust/wtime-aot`. For both single-leaf and multi-leaf module hashes the script trains each compiler on one indirect target, checks the function and site counters and uses each profile with both compilers. It compares all 56 execution outcomes against expected results, including the other two valid targets and four trap cases per executable. It also checks rejection of truncated and mismatched profiles.
+Use `--pgo-use PATH` to consume WTPGO1 or WTPGO2. The compiler checks the file format before reading the module and then verifies the module digest, function count and indirect site count. It places frequently called functions first while keeping site IDs in module order. A frequent target can get a guarded direct call with a checked dispatcher for misses. On x64 the legacy `--baseline` flag limits specialization to functions with hot entry or edge counts. The cache key includes the generation path and the supplied profile bytes.
 
-The profile layouts interoperate, but the compilers assign edge IDs differently. Goose uses body-local instruction positions for loop branches and currently consumes edge counts at function granularity. It does not yet generate the complete Rust basic-block edge set, perform polymorphic inlining or support profiling shared libraries and AArch64. Standalone x64 supports local function tables with constant element offsets, table reads and writes, and checked indirect calls. Imported tables, bulk table operations and table growth remain open.
+Run [the profile comparison](../scripts/check_aot_profiles.py) on the matching Linux host with `python3 -B scripts/check_aot_profiles.py --backend x64 --oracle /path/to/rust/wtime-aot`. Use `--backend aarch64` on ARM64. For cross testing, also set `QEMU_LD_PREFIX` to a guest sysroot and supply `--qemu` and `--cc` for the guest runner and C compiler. Without a local `wtime-conformance` the script uses `wat2wasm`.
+
+Per backend, the comparison checks these cases against Rust `2fe6f48`.
+
+- Four single-leaf and multi-leaf training profiles and 56 cross-compiler runs cover alternate targets and traps.
+- Eight cached branch profiles cover both directions of `if` and `br_if`. Each compiler runs the opposite path for each profile.
+- Four library profiles and eight cross-compiler runs cover two indirect sites with different target distributions and four- and 200-iteration loops.
+- 84 comparisons check status, stdout and stderr for malformed, incompatible, oversized, missing and nonregular profiles. Both compilers also accept the legacy site layout.
+
+The compared profiles match byte for byte. More complex control flow can produce different block IDs and edge sets because Rust assigns counters after its SSA transformations. Goose expands only a subset of short counted loops and uses edge counts at function granularity. Polymorphic inlining, simultaneous worker updates, and automatic training with `build --train` remain open. Standalone x64 also lacks imported tables, bulk table operations and table growth.
 
 ### Standalone process I/O
 

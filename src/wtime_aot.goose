@@ -90,7 +90,13 @@ fn main() {
     let is_build=options.build;
     var profile_data: u8[>..]=[];
     if options.profile!=0 {
-        waot::read_pgo_file(argv[options.profile],is_build,profile_data);
+        var size: u8[>..]=[];
+        if (launcher || plan) && !env("WTIME_PGO_SIZE",size) && plan {
+            write_stdout("profile ");
+            write_stdout(argv[options.profile]);
+            exit(0);
+        }
+        waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
     }
     waot::check_target(options);
     if is_build { waot::check_time(options,start); }
@@ -113,10 +119,8 @@ fn main() {
     if options.init!=0 { init_export.append(argv[options.init]); }
     var pgo=waot::Pgo {};
     if options.generate!=0 { pgo.path.append(argv[options.generate]); }
+    pgo.small=options.small;
     pgo.mixed=options.baseline && options.profile!=0;
-    if (options.generate!=0 || options.profile!=0) && (backend!="x64" || cdylib) {
-        waot::option_error(is_build,2,"profiling requires standalone x64");
-    }
     var profile: i32=0;
     if backend=="x64" && (is_build || cpu!="native") {
         profile=waot::x64_profile(cpu);
@@ -165,9 +169,9 @@ fn main() {
         if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // Invalidate old entries that could call an arbitrary export or lack numeric host imports.
-        let revision = if backend == "x64" { "/16/" }
-            else if backend == "aarch64" { "/18/" } else if backend=="c" { "/7/" } else { "/8/" };
+        // Native profiles now include both loop edges and guide code placement.
+        let revision = if backend == "x64" { "/17/" }
+            else if backend == "aarch64" { "/19/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
@@ -253,7 +257,10 @@ fn main() {
         }
     }
     if native && !cdylib { waot::check_entry(options,m); }
-    if !waot::pgo_prepare(pgo, m, raw, profile_data) { fail_aot(2, "invalid, oversized or mismatched PGO profile"); }
+    var profile_error: u8[>..] = [];
+    waot::bind_profile(pgo,m,raw,profile_data,profile_error);
+    if profile_error.len > 0 { waot::option_error(is_build,1,profile_error); }
+    if profile_data.len != 0 { waot::pgo_text_order(profile_data,pgo.order); }
     waot::check_time(options,start);
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
@@ -261,7 +268,7 @@ fn main() {
     if backend == "x64" {
         ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small);
     } else if backend == "aarch64" {
-        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, artifact, options.debug, options.small);
+        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, options.debug, options.small);
     } else if backend == "c" {
         var dir: u8[>..]=[];
         if is_build {

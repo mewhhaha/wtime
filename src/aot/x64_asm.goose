@@ -50,6 +50,7 @@ struct X64Leaf {
 }
 
 root struct X64Asm {
+    profile_base: i32 = 920,
     code: u8[>..] = [],
     rodata: u8[>..] = [],
     labels: i64[>..] = [],

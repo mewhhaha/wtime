@@ -63,7 +63,6 @@ struct X64Block {
     end_lbl: i64 = 0,
     arity: i64 = 0,
     is_loop: bool = false,
-    position: i64 = 0,
     outer_handler: i64 = -1,
 }
 
@@ -254,6 +253,7 @@ fn x64_compile_func(
     let store = store_stack_trap >= 0;
     let checked = store || library_stack_trap >= 0;
     let optimize = !checked && !recording && (!pgo.mixed || pgo.hot[body_idx]);
+    var flow = ProfileFlow {};
     if recording { x64_count(a, 40 + body_idx * 8); }
     // The recursive scalar lowering has multiple untracked stack frames.
     if optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
@@ -341,19 +341,25 @@ fn x64_compile_func(
     var skip_until: i64 = 0;
     var last_guard: i64 = -1;
     var fuel_map = wdec::RootMap { -1,0,0,0 };
-    for ip in body.insns_start..body.insns_start + body.insns_len {
+    var steps: i64[>..] = [];
+    if recording && !pgo.small { pgo_unroll(m,body_idx,steps); }
+    let count = if steps.len == 0 { body.insns_len } else { steps.len };
+    for step in count {
+        let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
         if ip < skip_until { continue; }
         if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
             if skip_until > ip { continue; }
         }
         var ins = m.insns[ip];
+        if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
         let fixed = fuel_trap >= 0 && ins.opcode == 0x11 && ip < a.fixed_calls.len && a.fixed_calls[ip] >= 0;
         if fixed {
             ins.opcode = 0x10;
             ins.a = a.fixed_calls[ip] as u32;
         }
         let op = ins.opcode;
+        if recording { profile_control(pgo,flow,body_idx,op,ins.a); }
         var call_padding: i32 = 0;
         var replaced: u32 = 0;
 
@@ -467,14 +473,21 @@ fn x64_compile_func(
                 store_restore_height(a,save_slot,params);
                 if store { store_poll_interrupt(a,interrupt_exit); }
             }
-            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03, position: ip - body.insns_start });
+            blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03 });
         } else if op == 0x04 {
             let el = x64_new_label(a);
             let els = x64_new_label(a);
             x64_pop(a, RAX);
             if checked { store_save_height(a,save_slot,params); }
             x64_test_rr(a, false, RAX, RAX);
-            x64_jcc(a, CC_E, els);
+            if recording {
+                let yes = x64_new_label(a);
+                x64_jcc(a,CC_NE,yes);
+                x64_count(a,flow.skipped);
+                x64_jmp(a,els);
+                x64_bind(a,yes);
+                x64_count(a,flow.taken);
+            } else { x64_jcc(a, CC_E, els); }
             blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: arity, is_loop: false });
         } else if op == 0x05 {
             let bidx = blocks.len - 1;
@@ -493,18 +506,18 @@ fn x64_compile_func(
             }
         } else if op == 0x0C {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
-            if recording && target.is_loop { x64_count_edge(a, pgo, body_idx, ip - body.insns_start, target.position); }
             x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
         } else if op == 0x0D {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
             x64_pop(a, RAX);
             x64_test_rr(a, false, RAX, RAX);
-            if recording && target.is_loop {
+            if recording {
                 let fallthrough = x64_new_label(a);
                 x64_jcc(a, CC_E, fallthrough);
-                x64_count_edge(a, pgo, body_idx, ip - body.insns_start, target.position);
-                x64_jmp(a, target.start_lbl);
+                x64_count(a,flow.taken);
+                x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
                 x64_bind(a, fallthrough);
+                x64_count(a,flow.skipped);
             } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
         } else if op == 0x0E {
             x64_pop(a, RAX);
@@ -591,7 +604,7 @@ fn x64_compile_func(
                 let site = pgo.next_site;
                 pgo.next_site += 1;
                 if recording { x64_count_target(a, pgo.sites_offset + 64 * site); }
-                if optimize && site < pgo.preferred.len { likely = pgo.preferred[site]; }
+                if site < pgo.preferred.len && (!pgo.mixed || pgo.hot[body_idx]) { likely = pgo.preferred[site]; }
             }
             if likely >= 0 {
                 let tid, ok = wdec::mod_func_type_idx(m, likely as u32);
@@ -1587,7 +1600,10 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
     }
     var debug = GuestDebug {};
-    for bi in m.bodies.len {
+    // The standalone argv slot is unused in a Library Protocol context.
+    if cdylib { a.profile_base = 24; }
+    for ordinal in m.bodies.len {
+        let bi = pgo_body(pgo,ordinal);
         let entry = a.code.len;
         let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
             -1,-1,[],spectre,-1,[],segments,0,-1,[],false,stack_trap,debug_info);
@@ -1628,6 +1644,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
 
         x64_init_globals(a,m,vectors);
         x64_init_data(a,m,true,trap_lbl);
+        if pgo.path.len != 0 { x64_profile_init(a,pgo,allocation,true); }
         if library {
             for d,i in m.data {
                 if d.mode != wdec::SegmentModeKind.Passive { store_segment_drop(a,m,(m.elements.len+i) as u32); }
@@ -1663,7 +1680,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             xl_status(a,8);
             syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
         } else {
-            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms);
+            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pgo);
         }
 
         for ex in m.exports {

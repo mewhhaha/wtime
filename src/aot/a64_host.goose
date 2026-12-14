@@ -512,8 +512,6 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     if !entered { return false; }
     if returns_code { a64_pop_x22(a,0); }
     else { a64_mov_imm64(a,0,0); }
-    a64_syscall(a,94);
-    a64_brk(a);
     return true;
 }
 

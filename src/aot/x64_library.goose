@@ -6,6 +6,8 @@ import aot.elf;
 import aot.library;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.pgo;
+import aot.x64_pgo;
 import aot.x64_tables;
 
 // SysV Library Protocol v1. The first 128 bytes of each mapping are the
@@ -316,11 +318,26 @@ fn xl_unmap(a: X64Asm&) {
     x64_syscall(a);
 }
 
-fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64) {
+fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: const Pgo&) {
     let done = x64_new_label(a);
     xl_handle(a,false,done);
+    if pgo.path.len != 0 {
+        x64_push(a,R15);
+        x64_mov_rr(a,true,R15,RDI);
+        x64_profile_finish(a,pgo,true);
+        x64_pop(a,R15);
+    }
+    // Failed constructors also release their mapping, without publishing it.
     x64_bind(a,release);
     x64_mov_rr(a,true,R8,RDI);
+    if pgo.path.len != 0 {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.profile_base);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri32(a,RSI,pgo.image.len as u32);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
     let next = x64_new_label(a);
     x64_mov_rm(a,true,RDI,R8,XL_MEMORY);
     xl_zero(a,RDI,next);
@@ -495,14 +512,14 @@ fn xl_fixed(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const
 }
 
 fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: bool,
-    init: i64, landing: i64, exit: i64, roles: const u8[:], names: u8[>..]&, syms: ElfSym[>..]&) {
+    init: i64, landing: i64, exit: i64, roles: const u8[:], names: u8[>..]&, syms: ElfSym[>..]&, pgo: const Pgo&) {
     let release = x64_new_label(a);
     xl_failure(a,landing,release,exit);
     xl_metadata(a,m,names,syms);
     xl_symbol(a,names,syms,"wtime_aot_new");
     xl_new(a,init);
     xl_symbol(a,names,syms,"wtime_aot_drop");
-    xl_drop(a,m,guards,release);
+    xl_drop(a,m,guards,release,pgo);
     xl_symbol(a,names,syms,"wtime_aot_call_export");
     xl_call(a,m,funcs);
     xl_symbol(a,names,syms,"wtime_aot_call_allocate");

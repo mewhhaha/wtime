@@ -30,32 +30,51 @@ compile() {
     reply=${reply%.}
 }
 input= cache= rt= jobs= toolchain=1.99.0 cpu=native limit=3600
-case "${1-}" in
-    build|-*|'')
-        compile --host-plan "$@"
-        case "$reply" in
-            "plan "*) ;;
-            *) printf '%s' "$reply"; exit 0 ;;
-        esac
-        read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg duration <<EOF
+unset WTIME_PGO_SIZE
+plan=false
+case "${1-}" in build|-*|'') plan=true ;; esac
+for item do
+    if [ "$item" = --pgo-use ]; then plan=true; break; fi
+done
+if "$plan"; then
+    compile --host-plan "$@"
+    # Ask Goose which path the option parser selected (including
+    # repeated flags). Reject special or oversized files before read_file.
+    case "$reply" in
+        "profile "*)
+            profile=${reply#profile }
+            if [ -f "$profile" ]; then
+                WTIME_PGO_SIZE=$(stat -Lc %s -- "$profile")
+            elif [ -e "$profile" ]; then WTIME_PGO_SIZE=nonregular
+            else WTIME_PGO_SIZE=missing
+            fi
+            export WTIME_PGO_SIZE
+            compile --host-plan "$@"
+            ;;
+    esac
+    case "$reply" in
+        "plan "*) ;;
+        *) printf '%s' "$reply"; exit 0 ;;
+    esac
+    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg duration <<EOF
 ${reply#plan }
 EOF
-        i=0
-        for item do
-            i=$((i+1))
-            case "$i" in
-                "$module_arg") input=$item ;;
-                "$cache_arg") cache=$item ;;
-                "$rt_arg") rt=$item ;;
-                "$cpu_arg") cpu=$item ;;
-                "$jobs_arg") jobs=${item#+} ;;
-                "$limit_arg") limit=$item ;;
-                "$toolchain_arg") toolchain=$item ;;
-            esac
-        done
-        ;;
-    *) input=$1 ;;
-esac
+    i=0
+    for item do
+        i=$((i+1))
+        case "$i" in
+            "$module_arg") input=$item ;;
+            "$cache_arg") cache=$item ;;
+            "$rt_arg") rt=$item ;;
+            "$cpu_arg") cpu=$item ;;
+            "$jobs_arg") jobs=${item#+} ;;
+            "$limit_arg") limit=$item ;;
+            "$toolchain_arg") toolchain=$item ;;
+        esac
+    done
+else
+    input=$1
+fi
 # Bound the whole cached build as a group. This includes the external
 # compiler probes, every object and the final link. The child reparses
 # argv itself, and handles TERM via its normal staging cleanup traps.

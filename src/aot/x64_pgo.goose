@@ -1,18 +1,14 @@
 namespace waot;
 
 import std;
-import binary;
 import aot.pgo;
 import aot.x64_asm;
 import aot.x64_host;
 
-let PROFILE_BASE: i32 = 920;
-
 // Keep counters outside guest memory. Initialize from the immutable header
 // and edge metadata once, before running the start section.
-fn x64_profile_init(a: X64Asm&, p: const Pgo&, trap: i64) {
+fn x64_profile_init(a: X64Asm&, p: const Pgo&, trap: i64, pic: bool = false) {
     let image = x64_add_rodata(a, p.image);
-    for i in 4 { a.rodata[image + 24 + i] = ((p.edges >> ((i * 8) as u32)) & 255) as u8; }
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri32(a, RSI, p.image.len as u32);
@@ -23,19 +19,21 @@ fn x64_profile_init(a: X64Asm&, p: const Pgo&, trap: i64) {
     x64_syscall(a);
     x64_cmp_ri(a, true, RAX, -4095);
     x64_jcc(a, CC_AE, trap);
-    x64_mov_mr(a, true, R15, PROFILE_BASE, RAX);
+    x64_mov_mr(a, true, R15, a.profile_base, RAX);
     x64_mov_rr(a, true, RDI, RAX);
-    x64_mov_rodata_addr(a, RSI, image);
+    if pic { x64_lea_rip(a,RSI,2,image); }
+    else { x64_mov_rodata_addr(a,RSI,image); }
     x64_mov_ri32(a, RCX, p.image.len as u32);
     a.code.push(0xf3); a.code.push(0xa4);
 }
 
-fn x64_profile_finish(a: X64Asm&, p: const Pgo&) {
+fn x64_profile_finish(a: X64Asm&, p: const Pgo&, pic: bool = false) {
     let done = x64_new_label(a);
     let path = x64_add_rodata(a, p.path);
     a.rodata.push(0);
     x64_push(a, RDI);
-    x64_mov_rodata_addr(a, RDI, path);
+    if pic { x64_lea_rip(a,RDI,2,path); }
+    else { x64_mov_rodata_addr(a,RDI,path); }
     x64_mov_ri32(a, RSI, 0x241);
     x64_mov_ri32(a, RDX, 420);
     x64_mov_ri32(a, RAX, 2);
@@ -43,7 +41,7 @@ fn x64_profile_finish(a: X64Asm&, p: const Pgo&) {
     x64_cmp_ri(a, true, RAX, 0);
     x64_jcc(a, CC_L, done);
     x64_mov_rr(a, true, RDI, RAX);
-    x64_mov_rm(a, true, RSI, R15, PROFILE_BASE);
+    x64_mov_rm(a, true, RSI, R15, a.profile_base);
     x64_mov_ri32(a, RDX, p.image.len as u32);
     host_write(a);
     x64_mov_ri32(a, RAX, 3);
@@ -53,22 +51,11 @@ fn x64_profile_finish(a: X64Asm&, p: const Pgo&) {
 }
 
 fn x64_count(a: X64Asm&, offset: i64) {
-    x64_mov_rm(a, true, RDX, R15, PROFILE_BASE);
+    if offset < 0 { return; }
+    x64_mov_rm(a, true, RDX, R15, a.profile_base);
     x64_mov_rm(a, true, RCX, RDX, offset as i32);
     x64_add_ri(a, true, RCX, 1);
     x64_mov_mr(a, true, RDX, offset as i32, RCX);
-}
-
-// Record branch weights using body-local instruction positions for source
-// and destination. Treat a loop header as the target of its backedges.
-fn x64_count_edge(a: X64Asm&, p: Pgo&, body: i64, src: i64, dst: i64) {
-    if p.edges >= 65536 || p.image.len + 20 > 16777216 { return; }
-    binary::write_u32le(p.image, body as u32);
-    binary::write_u32le(p.image, src as u32);
-    binary::write_u32le(p.image, dst as u32);
-    x64_count(a, p.image.len);
-    binary::write_u64le(p.image, 0);
-    p.edges += 1;
 }
 
 // RAX holds a checked, non-null function reference encoded as index + 1.

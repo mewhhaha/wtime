@@ -7,6 +7,8 @@ import aot.elf;
 import aot.library;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.pgo;
+import aot.a64_pgo;
 import aot.a64_tables;
 
 fn a64_symbol(a: A64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
@@ -247,11 +249,20 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     return true;
 }
 
-fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64) {
+fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&) {
     let done = a64_new_label(a);
     a64_handle(a,false,done);
+    if pgo.path.len != 0 { a64_profile_finish(a,pgo,0); }
     a64_bind(a,label);
     a64_mov_rr(a,true,9,0);
+    if pgo.path.len != 0 {
+        let empty = a64_new_label(a);
+        a64_ldr64_uoff(a,0,9,a.profile_base);
+        a64_cmp(a,0,31,0,empty);
+        a64_mov_imm64(a,1,pgo.image.len as u64);
+        a64_syscall(a,215);
+        a64_bind(a,empty);
+    }
     let no_memory = a64_new_label(a);
     a64_ldr64_uoff(a,0,9,LIB_MEMORY);
     a64_cmp(a,0,31,0,no_memory);
@@ -284,7 +295,7 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64) {
     a64_ret(a);
 }
 
-fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:]) -> bool {
+fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], pgo: const Pgo&) -> bool {
     let failed = a64_new_label(a);
     a64_enter_api(a,31,3);
     a64_str64_uoff(a,31,28,112);
@@ -298,6 +309,7 @@ fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:]) -> b
     a64_str64_uoff(a,21,26,LIB_LIMIT);
     a64_library_stacks(a);
     if !a64_tables(a,m,a.traps[12],true) || !a64_init_memory(a,m,a.traps[12],true) { return false; }
+    if pgo.path.len != 0 { a64_profile_init(a,pgo,a.traps[12]); }
     if m.has_start {
         a64_bl(a,funcs[m.start_func]);
         a64_cmp(a,15,31,1,a.traps[1]);
@@ -470,16 +482,16 @@ fn a64_fixed_call(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], name:
 }
 
 fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing: i64, roles: const u8[:],
-    names: u8[>..]&, syms: ElfSym[>..]&) -> bool {
+    names: u8[>..]&, syms: ElfSym[>..]&, pgo: const Pgo&) -> bool {
     let release = a64_new_label(a);
     let entry = a64_new_label(a);
     let cleanup = a64_new_label(a);
     a64_library_failure(a,landing,release,cleanup);
     a64_metadata(a,m,names,syms);
     a64_symbol(a,names,syms,"wtime_aot_new");
-    if !a64_library_new(a,m,funcs) { return false; }
+    if !a64_library_new(a,m,funcs,pgo) { return false; }
     a64_symbol(a,names,syms,"wtime_aot_drop");
-    a64_release(a,m,release);
+    a64_release(a,m,release,pgo);
     a64_symbol(a,names,syms,"wtime_aot_call_export");
     a64_call_api(a,m,funcs,entry);
     a64_symbol(a,names,syms,"wtime_aot_call_allocate");
@@ -708,6 +720,8 @@ fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: co
     a64_add_imm(a,true,31,28,0);
     a64_mov_rr(a,true,25,0);
     a64_str64_uoff(a,31,26,LIB_MEMORY);
+    // The worker borrows its parent's profile just like the linear memory.
+    a64_str64_uoff(a,31,26,a.profile_base);
     a64_mov_rr(a,true,0,26);
     a64_bl(a,release);
     a64_mov_rr(a,true,0,25);
