@@ -4,8 +4,10 @@ import types.types;
 import decode.module;
 import aot.elf;
 import aot.library;
+import aot.native_exceptions;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.store_calls;
 import aot.pgo;
 import aot.x64_pgo;
 import aot.x64_tables;
@@ -318,7 +320,7 @@ fn xl_unmap(a: X64Asm&) {
     x64_syscall(a);
 }
 
-fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: const Pgo&) {
+fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: const Pgo&, roles: const u8[:]) {
     let done = x64_new_label(a);
     xl_handle(a,false,done);
     if pgo.path.len != 0 {
@@ -330,6 +332,24 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
     // Failed constructors also release their mapping, without publishing it.
     x64_bind(a,release);
     x64_mov_rr(a,true,R8,RDI);
+    if a.exceptions {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.exception_offset);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri32(a,RSI,NATIVE_EXN_HEADER+NATIVE_EXN_BYTES);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
+    for i in 1..roles.len {
+        if roles[i] != 0 { continue; }
+        let off = xl_view_offset(i as u32);
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,off);
+        xl_zero(a,RDI,empty);
+        x64_mov_rm(a,true,RSI,R8,off+16);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
     if pgo.path.len != 0 {
         let empty = x64_new_label(a);
         x64_mov_rm(a,true,RDI,R8,a.profile_base);
@@ -468,6 +488,7 @@ fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
             x64_push(a,RCX);
         }
         x64_call(a,funcs[ex.index]);
+        store_check_exception(a,a.uncaught);
         if ty.len2 == 1 {
             x64_pop(a,RAX);
             if library_narrow(m.val_types[ty.start2].kind) { x64_mov_rr(a,false,RAX,RAX); }
@@ -503,6 +524,7 @@ fn xl_fixed(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const
     xl_switch(a,active);
     if arg { x64_mov_rr(a,false,RSI,RSI); x64_push(a,RSI); }
     x64_call(a,target);
+    store_check_exception(a,a.uncaught);
     x64_pop(a,RAX);
     xl_success(a,4);
     x64_bind(a,fail);
@@ -519,7 +541,7 @@ fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: b
     xl_symbol(a,names,syms,"wtime_aot_new");
     xl_new(a,init);
     xl_symbol(a,names,syms,"wtime_aot_drop");
-    xl_drop(a,m,guards,release,pgo);
+    xl_drop(a,m,guards,release,pgo,roles);
     xl_symbol(a,names,syms,"wtime_aot_call_export");
     xl_call(a,m,funcs);
     xl_symbol(a,names,syms,"wtime_aot_call_allocate");
@@ -658,7 +680,7 @@ fn xl_bind_view(a: X64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8
             x64_cmp_ri(a,false,RSI,i as i32);
             x64_jcc(a,CC_E,next);
             let off = xl_view_offset(i as u32);
-            xl_disjoint(a,off,off+8,0,fail);
+            xl_disjoint(a,off,off+(if kind == 0 { 16 } else { 8 }),0,fail);
             x64_bind(a,next);
         }
     } else {
@@ -721,7 +743,8 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_rr(a,true,RBP,RDI);
     x64_mov_rr(a,true,RBX,RDX);
     x64_mov_rr(a,false,R14,R9);
-    let length = (XL_STACK_TOP as u64)+table_bytes;
+    let reserve: u64 = if a.exceptions { (NATIVE_EXN_HEADER+NATIVE_EXN_BYTES) as u64 } else { 0 };
+    let length = (XL_STACK_TOP as u64)+table_bytes+reserve;
     x64_mov_ri32(a,RAX,9);
     x64_mov_ri32(a,RDI,0);
     x64_mov_ri64(a,RSI,length);
@@ -742,6 +765,14 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_mr(a,true,R15,TABLE_BASE,RDI);
     x64_mov_ri64(a,RCX,table_bytes/8);
     a.code.append([0xf3,0x48,0xa5]);
+    if a.exceptions {
+        // RDI now points just past the private tables.
+        x64_mov_rm(a,true,RSI,R15,a.exception_offset);
+        x64_mov_mr(a,true,R15,a.exception_offset,RDI);
+        x64_mov_rm(a,true,RCX,RSI,0);
+        x64_add_ri(a,true,RCX,NATIVE_EXN_HEADER as i32);
+        a.code.append([0xf3,0xa4]);
+    }
     x64_mov_ri64(a,RAX,length);
     x64_mov_mr(a,true,R15,XL_WORKER_LEN,RAX);
     x64_mov_ri32(a,RAX,0);
@@ -766,6 +797,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
             x64_push(a,RAX);
         }
         x64_call(a,funcs[entry-1]);
+        store_check_exception(a,a.uncaught);
         x64_pop(a,RAX);
         if !wide { x64_mov_rr(a,false,RAX,RAX); }
         x64_jmp(a,done);

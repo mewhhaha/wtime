@@ -50,6 +50,8 @@ struct X64Leaf {
 }
 
 root struct X64Asm {
+    native_program: bool = false,
+    extra_end: i32 = 16384,
     profile_base: i32 = 920,
     code: u8[>..] = [],
     rodata: u8[>..] = [],
@@ -57,6 +59,9 @@ root struct X64Asm {
     fixups: X64Fixup[>..] = [],
     // Store ABI 5 return addresses and frame-relative root displacements.
     exceptions: bool = false,
+    exception_offset: i32 = 0,
+    uncaught: i64 = -1,
+    exception_full: i64 = -1,
     caller_guards: bool = false,
     optimize_store: bool = true,
     compact_store: bool = false,

@@ -188,7 +188,7 @@ Run `python3 -B scripts/check_x64_library.py "$RUST" --oracle "$RUST_AOT" --aot 
 
 The [x64 adapter](../scripts/check_x64_library.py) extracts the original Wasm builders and six unmodified C drivers from `src/x64/tests_abi_faults.rs` in the reference AOT crate. Both Rust and Goose x64 passed 6/6 locally. The drivers cover the 18 functions, host callbacks that use XMM registers, cross-backend calls, 65,537-byte names and small pthread stacks, guarded libraries and memory64. The adapter also checks the ELF NODELETE flag with and without guards. Each compiler generates its own C and Rust comparison libraries. These are driver replays. They exclude the Rust-specific fault injection and guard-handler instruction assertions. Goose keeps explicit bounds checks and leaves the host signal handler installed.
 
-The [x64 emitter](../src/aot/x64_library.goose) gives each handle its own globals, drop flags, table mapping, memory reservation and checked guest stack. The reservation respects the declared maximum and caller limit. Callbacks switch back to the host stack and MXCSR, with a separate frame for each nested allocator or reset call. A trap restores the suspended state. The original direct integer symbols still use their separate, lazily initialized instance. The [shared admission rules](../src/aot/library.goose) recognize indexed host views by exported name. Private extra memories remain unsupported by this backend.
+The [x64 emitter](../src/aot/x64_library.goose) gives each handle its own globals, drop flags, table mapping, memory reservation and checked guest stack. The reservation respects the declared maximum and caller limit. Callbacks switch back to the host stack and MXCSR, with a separate frame for each nested allocator or reset call. A trap restores the suspended state. The original direct integer symbols still use their separate, lazily initialized instance. The [shared admission rules](../src/aot/library.goose) recognize indexed host views by exported name. Unmarked extra memories have their own reservations and logical lengths.
 
 The same command runs three more original C drivers, from `tests_abi_faults.rs` and `tests_abi_faults/host_rw_driver.c`, for the five additional ABI 8 functions. Both x64 compilers now pass 3/3, up from 0/3 on Goose. The tests cover read-only and writable bindings, exact byte limits, overlap and alias rejection, memory copies in seven directions, SIMD lane access and four pthread workers. The worker snapshots globals, tables and drop flags, shares linear memory and read-only views, disables callbacks and freezes memory capacity. Any writable binding, even an empty one, prevents worker calls and parallel dispatch. The harness compares all 18 invalid host view modules for exit status, stdout and stderr. It also checks one accepted module, the rejection of a writable view by both standalone native backends and, with `--runner`, rejection by both x64 Stores. Build the reference `tools/wtime-component-host/target/debug/wtime-run` first for the latter. These are CLI checks. The original internal Rust incremental admission path remains separate.
 
@@ -224,7 +224,7 @@ cmp arm/wtime-aot.elf arm/rebuilt.elf
 
 For emulation, launch the static compiler with `qemu-aarch64 -L /` in the wrapper. Keep the ARM64 glibc prefix for the dynamic C clients. A sysroot prefix on the static compiler can redirect its root file grant.
 
-Standalone ARM64 now executes start functions, checks memory and table ranges and links the same separately compiled Goose numeric and process helpers as x64. The helpers use private linear memories. Unsupported imports, instructions and layouts produce compilation errors. Remaining gaps include floating-point and vector operations, private extra memories, reference types and the full host surface.
+Standalone ARM64 now executes start functions, checks memory and table ranges and links the same separately compiled Goose numeric and process helpers as x64. The helpers use private linear memories. Unsupported imports, instructions and layouts produce compilation errors. Remaining gaps include floating-point and vector operations, reference types and the full host surface.
 
 The bootstrap lacks chmod. On Linux, `build/wtime-aot` sets modes on private staging files and publishes them with same-directory renames. Use the launcher for executable outputs. Invoking the underlying `.elf` directly bypasses mode setting. The Goose compiler verifies cached artifacts against SHA-256 sidecars, using the Rust merkle256k format above 256 KiB. It uses x64 CPU profiles for cache identity and still emits the common instruction subset. Timing output marks unavailable compiler phases and includes linking in emission. On x64, `--guard-pages` reserves inaccessible space around linear memory and commits pages during growth while retaining explicit bounds checks. On AArch64 only option handling and cache separation have been verified. CPU-specific instruction selection, parallel jobs, time limits, and full host and embedding support remain open.
 
@@ -586,6 +586,28 @@ The [Store call adapters](../src/aot/store_calls.goose) support up to 64 scalar 
 
 The [precompiled comparison](../scripts/check_precompiled.py) checks [floats](../tests/fixtures/precompiled/float.wat), [shared tables](../tests/fixtures/precompiled/shared.wat) and [18 mixed parameters and results](../tests/fixtures/precompiled/wide.wat). The component fixtures use the Rust wat crate’s parse_file output. The comparison runs each component with both compilers, then combines one fresh module from each compiler in a test bundle on the Goose host. Swapping the producers checks both call directions. A separate generated core program uses 20 arguments and results, including a zero-argument call that grows the operand stack. The [C callback](../tests/fixtures/c-api/callback.c) checks 18 values through an indirect call to the host.
 
+### Native tables, memory and exceptions
+
+Run the [native comparison](../scripts/check_native_tables.py) against the original v0.15.0 source and its debug AOT compiler. Set the backend to `aarch64` on ARM64. For cross testing on x64, add `--qemu qemu-aarch64 --cc 'zig cc -target aarch64-linux-gnu'` and set `QEMU_LD_PREFIX` to an ARM64 sysroot.
+
+```sh
+python3 -B scripts/check_native_tables.py "$RUST" --backend x64 --oracle "$RUST_AOT"
+```
+
+The script compiles five unmodified builders from the Rust AOT crate’s `src/x64/tests_oracle/fixtures.rs`. The [C caller](../tests/fixtures/aot/tables.c) repeats each sequence on two fresh instances. It compares returned bits, trap codes, primary memory length and the original memory ranges after calls, including traps. Before this change only wide arithmetic ran on Goose x64, and none of these modules compiled on Goose ARM64.
+
+| Original fixture | Calls per instance | Coverage |
+| --- | ---: | --- |
+| Bulk operations | 11 | Passive data, element drops, memory and table copy, fill, growth and traps |
+| Table64 and function references | 17 | Large indices, typed calls, null references and 100,000 indirect tail calls |
+| Multiple memories | 7 | Three memories, active segments, SIMD lanes, growth and cross-memory traps |
+| Exception handling | 14 | Mixed scalar and vector payloads, nested catches, rethrows, tail calls and ordinary traps |
+| Wide arithmetic | 32 | Carry, borrow and signed and unsigned products on eight inputs |
+
+Both backends match all 81 calls by default and with each of `--guard-pages`, `--spectre-mitigations` and `--opt-size`. x64 also matches with `--baseline`. A separate [standalone program](../tests/fixtures/aot/tables.wat) checks successful growth, initialization and copies across memory32 and memory64, then calls through a grown table. These comparisons test observable execution. They do not measure instruction selection or verify mitigation coverage.
+
+[Native exception references](../src/aot/native_exceptions.goose) use offsets into a per-instance 4 MiB arena. Workers copy the occupied prefix so saved references retain their meaning. The managed Store continues to use its own allocator. The native tests cover locally defined tags and tables. Imported tags and tables, native GC and broader reference operations remain open for standalone artifacts.
+
 ### Native executable and library profiles
 
 Use `--backend x64` or `--backend aarch64` with `--pgo-gen PATH`. Executables write a WTPGO2 profile on normal return. Library Protocol instances write it on `wtime_aot_drop`. A profile records function entries, up to three candidate functions per indirect site, and counts for both outcomes of conditional branches. Each instance has its own counters. Dropping another instance with the same path replaces the file.
@@ -601,7 +623,7 @@ Per backend, the comparison checks these cases against Rust `2fe6f48`.
 - Four library profiles and eight cross-compiler runs cover two indirect sites with different target distributions and four- and 200-iteration loops.
 - 84 comparisons check status, stdout and stderr for malformed, incompatible, oversized, missing and nonregular profiles. Both compilers also accept the legacy site layout.
 
-The compared profiles match byte for byte. More complex control flow can produce different block IDs and edge sets because Rust assigns counters after its SSA transformations. Goose expands only a subset of short counted loops and uses edge counts at function granularity. Polymorphic inlining and simultaneous worker updates remain open. Both native backends reject `--train`. That option belongs to the [Rust source backend](#rust-source-backend-on-linux). Standalone x64 also lacks imported tables, bulk table operations and table growth.
+The compared profiles match byte for byte. More complex control flow can produce different block IDs and edge sets because Rust assigns counters after its SSA transformations. Goose expands only a subset of short counted loops and uses edge counts at function granularity. Polymorphic inlining and simultaneous worker updates remain open. Both native backends reject `--train`. That option belongs to the [Rust source backend](#rust-source-backend-on-linux). Standalone x64 still requires locally defined tables.
 
 ### Standalone process I/O
 

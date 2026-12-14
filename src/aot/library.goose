@@ -103,11 +103,11 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&, source: bool = false) 
         roles[ex.index] = role;
     }
     for i in 1..roles.len {
-        if roles[i] == 0 { return wtype::err_new(wtype::ErrorKind.Link,if source { "more than one memory is not supported" } else { "extra library memory requires a host view" }); }
+        if source && roles[i] == 0 { return wtype::err_new(wtype::ErrorKind.Link,"more than one memory is not supported"); }
     }
     if roles.len <= 1 { return wtype::err_ok(); }
     for d in m.data {
-        if d.mode == wdec::SegmentModeKind.Active && d.mem_idx != 0 {
+        if d.mode == wdec::SegmentModeKind.Active && d.mem_idx != 0 && roles[d.mem_idx] != 0 {
             format(message,if source { "" } else { "x64: " },"active data segment cannot initialize host memory ",d.mem_idx);
             return wtype::err_new(wtype::ErrorKind.Link,message);
         }
@@ -118,7 +118,7 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&, source: bool = false) 
         let store = (op >= 0x36 && op <= 0x3e) || op == 0xfd0b || (op >= 0xfd58 && op <= 0xfd5b);
         if !fixed && !store && op != 0xfc0a && op != 0xfc0b { continue; }
         let index = if store || op == 0xfc08 { ins.b } else { ins.a };
-        if index == 0 { continue; }
+        if index == 0 || roles[index] == 0 { continue; }
         if roles[index] == VIEW_RO {
             format(message,if source { "" } else { "x64: " },"read-only host memory ",index," cannot be mutated");
             return wtype::err_new(wtype::ErrorKind.Link,message);
@@ -129,6 +129,20 @@ fn library_views(m: const wdec::Module&, roles: u8[>..]&, source: bool = false) 
         }
     }
     return wtype::err_ok();
+}
+
+// Additional guest-owned memories reserve their own sparse byte ranges.
+// Host views use the same descriptor slots but retain the host allocation.
+fn extra_capacity(m: const wdec::Module&, index: i64) -> u64, bool {
+    let mem = m.memories[index];
+    let shift = mem.page_size_log2;
+    let wide = mem.index_type == wtype::IndexType.I64;
+    let hard: u64 = if wide { 1 << 44 } else if shift == 0 { 0xffffffff } else { 1 << 32 };
+    if mem.limits.min > (hard>>shift) { return 0,false; }
+    var cap = if wide { 8589934592 as u64 } else { hard };
+    if (mem.limits.min<<shift) > cap { cap = mem.limits.min<<shift; }
+    if mem.limits.has_max && mem.limits.max < (cap>>shift) { cap = mem.limits.max<<shift; }
+    return cap,true;
 }
 
 // A parallel call may target only a defined function in a static table.

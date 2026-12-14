@@ -4,6 +4,8 @@ import std;
 import types.types;
 import decode.module;
 import aot.a64_asm;
+import aot.native_exceptions;
+import aot.library;
 
 // A successful host call returns without a pending Wasm exception.
 fn a64_host_return(a: A64Asm&) {
@@ -20,8 +22,8 @@ fn a64_range(a: A64Asm&, offset: u32, length: u32, fault: i64, bound: u32 = 20) 
 }
 
 // Host view descriptors follow the fixed header in the first 4 KiB.
-fn a64_view_offset(memory: u32) -> u32 {
-    return 80+(memory-1)*24;
+fn a64_view_offset(a: const A64Asm&, memory: u32) -> u32 {
+    return a.extra_base+(memory-1)*24;
 }
 
 fn a64_address(a: A64Asm&, memory: u32, reg: u32, length: u32, trap: i64) {
@@ -29,7 +31,7 @@ fn a64_address(a: A64Asm&, memory: u32, reg: u32, length: u32, trap: i64) {
         a64_range(a,reg,length,trap);
         a64_add_rr(a,true,reg,19,reg);
     } else {
-        let off = a64_view_offset(memory);
+        let off = a64_view_offset(a,memory);
         a64_ldr64_uoff(a,9,26,off+8);
         a64_range(a,reg,length,trap,9);
         a64_ldr64_uoff(a,9,26,off);
@@ -56,7 +58,7 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
     else if lane { a64_add_imm(a,true,22,22,16); }
     else if !vector && op >= 0x36 { a64_pop_x22(a,1); }
     a64_pop_x22(a,0);
-    if !wide || ins.b != 0 { a64_mov_rr(a,false,0,0); }
+    if !wide { a64_mov_rr(a,false,0,0); }
     if offset != 0 {
         a64_mov_imm64(a,2,offset);
         a64_emit(a,0xAB020000); // adds x0,x0,x2
@@ -110,7 +112,13 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
     }
 }
 
-fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8) {
+fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, index: u32) {
+    if index != 0 {
+        a64_mov_rr(a,true,10,20);
+        a64_mov_rr(a,true,11,23);
+        a64_ldr64_uoff(a,20,26,a64_view_offset(a,index)+8);
+        a64_ldr64_uoff(a,23,26,a64_view_offset(a,index)+16);
+    }
     a64_mov_imm64(a,2,shift);
     a64_lsrv(a,true,0,20,2);
     if op == 0x40 {
@@ -128,6 +136,11 @@ fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8) {
         a64_sub_rr(a,wide,0,31,31);
         a64_sub_imm(a,wide,0,0,1);
         a64_bind(a,done);
+    }
+    if index != 0 {
+        if op == 0x40 { a64_str64_uoff(a,20,26,a64_view_offset(a,index)+8); }
+        a64_mov_rr(a,true,20,10);
+        a64_mov_rr(a,true,23,11);
     }
     a64_push_x22(a,0);
 }
@@ -406,12 +419,14 @@ fn a64_map_length(a: A64Asm&, trap: i64) {
 fn a64_constant(m: const wdec::Module&, span: wdec::ExprSpan) -> u64, bool {
     if span.len != 2 { return 0,false; }
     let ins = m.insns[span.start];
+    if ins.opcode == 0xd0 { return 0,true; }
+    if ins.opcode == 0xd2 { return (ins.a as u64)+1,true; }
     if ins.opcode == 0x41 || ins.opcode == 0x43 { return ins.a,true; }
     if ins.opcode == 0x42 || ins.opcode == 0x44 { return ins.u64_val,true; }
     return 0,false;
 }
 
-fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool) -> bool {
+fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool, roles: const u8[:] = []) -> bool {
     for g,i in m.globals {
         let v,ok = a64_constant(m,g.init);
         if !ok { return false; }
@@ -462,17 +477,29 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool)
         a64_str64_uoff(a,20,26,LIB_LENGTH);
         a64_str64_uoff(a,23,26,LIB_CAPACITY);
     }
+    for i in 1..m.memories.len {
+        if library && roles[i] != 0 { continue; }
+        let cap,ok = extra_capacity(m,i);
+        if !ok { a64_b(a,a.traps[9]); continue; }
+        if cap == 0 { continue; }
+        let off = a64_view_offset(a,i as u32);
+        a64_map(a,cap,trap);
+        a64_str64_uoff(a,0,26,off);
+        a64_mov_imm64(a,1,m.memories[i].limits.min<<m.memories[i].page_size_log2);
+        a64_str64_uoff(a,1,26,off+8);
+        a64_mov_imm64(a,2,cap);
+        a64_str64_uoff(a,2,26,off+16);
+    }
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active { continue; }
         let offset,ok = a64_constant(m,d.offset_expr);
         if !ok { return false; }
         let bytes = wdec::mod_slice(m,d.bytes);
-        if offset > initial || (bytes.len as u64) > initial-offset { a64_b(a,a.traps[2]); continue; }
-        if bytes.len == 0 { continue; }
         a64_mov_imm64(a,0,offset);
-        a64_add_rr(a,true,0,19,0);
-        a64_rodata(a,1,bytes);
         a64_mov_imm64(a,2,bytes.len as u64);
+        a64_address(a,d.mem_idx,0,2,a.traps[2]);
+        if bytes.len == 0 { continue; }
+        a64_rodata(a,1,bytes);
         let copy = a64_new_label(a);
         a64_bind(a,copy);
         a64_emit(a,0x38401423); // ldrb w3,[x1],#1
@@ -487,7 +514,7 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     // Keep Linux argv and envp on the original stack. The Wasm operands
     // and globals have separate storage from native call frames.
     a64_get_sp(a,25);
-    a64_map(a,8388608+16777216+32768+(m.data.len as u64)+(m.elements.len as u64),trap);
+    a64_map(a,8388608+16777216+native_state_bytes(m),trap);
     a64_mov_imm64(a,1,8388608);
     a64_add_rr(a,true,27,0,1);
     a64_add_imm(a,true,31,27,0);
@@ -540,14 +567,16 @@ fn a64_copy(a: A64Asm&, fill: bool, overlap: bool) {
     a64_bind(a,done);
 }
 
-fn a64_bulk(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) {
+fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i64) {
     let fill = ins.opcode == 0xfc0b;
     a64_pop_x22(a,2);
     a64_pop_x22(a,1);
     a64_pop_x22(a,0);
-    if !wide || ins.a != 0 { a64_mov_rr(a,false,0,0); }
-    if !wide || ins.b != 0 { a64_mov_rr(a,false,1,1); }
-    if !wide || ins.a != 0 || (!fill && ins.b != 0) { a64_mov_rr(a,false,2,2); }
+    let dst64 = m.memories[ins.a].index_type == wtype::IndexType.I64;
+    let src64 = fill || m.memories[ins.b].index_type == wtype::IndexType.I64;
+    if !dst64 { a64_mov_rr(a,false,0,0); }
+    if !src64 { a64_mov_rr(a,false,1,1); }
+    if !dst64 || !src64 { a64_mov_rr(a,false,2,2); }
     a64_address(a,ins.a,0,2,trap);
     if !fill { a64_address(a,ins.b,1,2,trap); }
     a64_copy(a,fill,true);

@@ -18,9 +18,8 @@ fn a64_tables(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool) -> b
     if library { a64_str64_uoff(a,24,26,LIB_TABLES); }
     for table,i in m.tables {
         let n = table.ty.limits.min;
-        var cap: u64 = 0x100000000;
-        if table.ty.limits.has_max && table.ty.limits.max < cap { cap = table.ty.limits.max; }
-        if n > cap { return false; }
+        let cap = native_table_capacity(m,i);
+        if n > 1048576 { return false; }
         let base = (i as u32)*24;
         if cap > 0 { a64_map(a,cap*8,trap); }
         else { a64_mov_imm64(a,0,0); }

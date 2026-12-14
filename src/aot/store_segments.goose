@@ -40,8 +40,12 @@ fn store_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, plan: 
     return true;
 }
 
+fn segment_base(a: const X64Asm&, m: const wdec::Module&) -> u32 {
+    return store_drop_base(m)+(if a.native_program { 768 } else { 0 });
+}
+
 fn store_segment_drop(a: X64Asm&, m: const wdec::Module&, seg: u32) {
-    x64_mov_ri32(a,RDX,store_drop_base(m)+seg);
+    x64_mov_ri32(a,RDX,segment_base(a,m)+seg);
     x64_mov_ri32(a,RAX,1);
     x64_store_idx8(a,R15,RDX,RAX);
 }
@@ -51,7 +55,7 @@ fn store_segment_drop(a: X64Asm&, m: const wdec::Module&, seg: u32) {
 fn segment_range(a: X64Asm&, m: const wdec::Module&, seg: u32, size: u32, stride: u8,
     trap: i64, spectre: bool) {
     let ready = x64_new_label(a);
-    x64_mov_ri32(a,RDX,store_drop_base(m)+seg);
+    x64_mov_ri32(a,RDX,segment_base(a,m)+seg);
     x64_load_idx8_zx(a,RAX,R15,RDX);
     x64_xor_rr(a,false,RDX,RDX);
     x64_test_rr(a,false,RAX,RAX);
@@ -141,7 +145,8 @@ fn store_array_segment(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instructio
 }
 
 fn store_data_bytes(a: X64Asm&, offset: i64, width: u8) {
-    x64_lea_rip(a,RDX,2,offset);
+    if a.native_program { x64_mov_rodata_addr(a,RDX,offset); }
+    else { x64_lea_rip(a,RDX,2,offset); }
     x64_add_rr(a,true,RSI,RDX);
     if width > 1 {
         x64_mov_ri32(a,R10,width);

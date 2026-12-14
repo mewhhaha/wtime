@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import binary;
 import types.error;
 import types.types;
 import decode.module;
@@ -12,26 +13,27 @@ import aot.table_refs;
 // and function references hold a module index plus one, never a code address.
 let TABLE_BASE: i32 = 120;
 
+// A length array precedes the reserved slot ranges. No pointer in this
+// mapping depends on its address, so worker snapshots can relocate it.
 fn table_offset(m: const wdec::Module&, index: i64) -> u64 {
-    var offset: u64 = 0;
-    for i in index { offset += m.tables[i].ty.limits.min * 8; }
+    var offset = (m.tables.len as u64)*8;
+    for i in index { offset += native_table_capacity(m,i)*8; }
     return offset;
 }
 
 fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Error {
     if m.tables.len == 0 { return wtype::err_ok(); }
-    var size: u64 = 0;
     for table in m.tables {
-        if table.ty.limits.min > (0x7fffffffffffffff - size) / 8 {
+        if table.ty.limits.min > 1048576 {
             return wtype::err_new(wtype::ErrorKind.ResourceLimit, "x64 table allocation too large");
         }
-        size += table.ty.limits.min * 8;
     }
+    let size = table_offset(m,m.tables.len);
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri64(a, RSI, if size == 0 { 1 } else { size });
     x64_mov_ri32(a, RDX, 3);
-    x64_mov_ri32(a, R10, 0x22);
+    x64_mov_ri32(a, R10, 0x4022);
     x64_mov_ri64(a, R8, 0xffffffffffffffff);
     x64_xor_rr(a, false, R9, R9);
     x64_syscall(a);
@@ -40,6 +42,8 @@ fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Erro
     x64_mov_mr(a, true, R15, TABLE_BASE, RAX);
     x64_mov_rr(a, true, RDX, RAX);
     for table, i in m.tables {
+        x64_mov_ri64(a,RAX,table.ty.limits.min);
+        x64_mov_mr(a,true,RDX,(i*8) as i32,RAX);
         if !table.has_init { continue; }
         let value, ok = table_ref(m, table.init);
         if !ok { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 table initializer"); }
@@ -79,7 +83,7 @@ fn x64_table_access(a: X64Asm&, m: const wdec::Module&, idx: u32, store: bool, t
     if store { x64_pop(a, RCX); }
     x64_pop(a, RAX);
     if table.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, RAX, RAX); }
-    x64_mov_ri64(a, RDX, table.limits.min);
+    x64_table_len(a,idx,RDX);
     x64_cmp_rr(a, true, RAX, RDX);
     x64_jcc(a, CC_AE, trap);
     x64_shift_imm(a, true, 4, RAX, 3);
@@ -88,6 +92,73 @@ fn x64_table_access(a: X64Asm&, m: const wdec::Module&, idx: u32, store: bool, t
     x64_mov_rm(a, true, RDX, R15, TABLE_BASE);
     if store { x64_store_idx64(a, RDX, RAX, RCX); }
     else { x64_load_idx64(a, RAX, RDX, RAX); }
+}
+
+fn x64_table_len(a: X64Asm&, idx: u32, dst: u8) {
+    x64_mov_rm(a,true,dst,R15,TABLE_BASE);
+    x64_mov_rm(a,true,dst,dst,(idx*8) as i32);
+}
+
+// RCX is the count, RDI or RSI the slot index. Prove the whole span
+// before either table is modified, including overflow and empty spans.
+fn x64_table_range(a: X64Asm&, m: const wdec::Module&, idx: u32, reg: u8, trap: i64) {
+    if m.tables[idx].ty.index_type == wtype::IndexType.I32 { x64_mov_rr(a,false,reg,reg); }
+    x64_mov_rm(a,true,R8,R15,TABLE_BASE);
+    x64_mov_rm(a,true,R9,R8,(idx*8) as i32);
+    x64_sub_rr(a,true,R9,reg);
+    x64_jcc(a,CC_B,trap);
+    x64_cmp_rr(a,true,RCX,R9);
+    x64_jcc(a,CC_A,trap);
+    x64_mov_ri64(a,R9,table_offset(m,idx));
+    x64_add_rr(a,true,R8,R9);
+    x64_shift_imm(a,true,4,reg,3);
+    x64_add_rr(a,true,reg,R8);
+}
+
+fn x64_table_grow(a: X64Asm&, m: const wdec::Module&, idx: u32) {
+    let wide = m.tables[idx].ty.index_type == wtype::IndexType.I64;
+    let failed = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_pop(a,RCX);
+    if !wide { x64_mov_rr(a,false,RCX,RCX); }
+    x64_pop(a,RAX);
+    x64_mov_rm(a,true,RDX,R15,TABLE_BASE);
+    x64_mov_rm(a,true,R8,RDX,(idx*8) as i32);
+    x64_mov_ri64(a,R9,native_table_capacity(m,idx));
+    x64_sub_rr(a,true,R9,R8);
+    x64_cmp_rr(a,true,RCX,R9);
+    x64_jcc(a,CC_A,failed);
+    x64_push(a,R8);
+    x64_mov_ri64(a,RDI,table_offset(m,idx));
+    x64_add_rr(a,true,RDI,RDX);
+    x64_mov_rr(a,true,R9,R8);
+    x64_shift_imm(a,true,4,R9,3);
+    x64_add_rr(a,true,RDI,R9);
+    x64_add_rr(a,true,R8,RCX);
+    a.code.append("\xf3\x48\xab"); // rep stosq
+    x64_mov_mr(a,true,RDX,(idx*8) as i32,R8);
+    x64_jmp(a,done);
+    x64_bind(a,failed);
+    x64_mov_ri64(a,RAX,if wide { 0xffffffffffffffff } else { 0xffffffff });
+    x64_push(a,RAX);
+    x64_bind(a,done);
+}
+
+fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&) -> bool {
+    for el in m.elements {
+        offsets.push(a.rodata.len);
+        if el.mode != wdec::SegmentModeKind.Passive { continue; }
+        for j in el.items_len {
+            let v,ok = table_ref(m,m.elem_exprs[el.items_start+j]);
+            if !ok { return false; }
+            binary::write_u64le(a.rodata,v);
+        }
+    }
+    for d in m.data {
+        offsets.push(a.rodata.len);
+        if d.mode == wdec::SegmentModeKind.Passive { a.rodata.append(wdec::mod_slice(m,d.bytes)); }
+    }
+    return true;
 }
 
 // A call to a shared signature dispatcher has exactly the callee's stack

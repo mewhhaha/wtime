@@ -65,9 +65,8 @@ fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, el
         a64_emit(a,0xD37DF042);
         a64_add_rr(a,true,0,0,3);
     } else {
-        if m.memories[0].index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
-        a64_range(a,0,2,trap);
-        a64_add_rr(a,true,0,0,19);
+        if m.memories[table].index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
+        a64_address(a,table,0,2,trap);
     }
     a64_add_rr(a,true,1,1,5);
     a64_copy(a,false,false);

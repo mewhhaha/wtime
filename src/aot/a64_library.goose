@@ -6,6 +6,7 @@ import decode.module;
 import aot.elf;
 import aot.library;
 import aot.a64_asm;
+import aot.native_exceptions;
 import aot.a64_host;
 import aot.pgo;
 import aot.a64_pgo;
@@ -177,7 +178,7 @@ fn a64_leave_api(a: A64Asm&) {
 }
 
 fn a64_lib_size(m: const wdec::Module&) -> u64 {
-    return LIB_GLOBALS+32768+(m.data.len as u64)+(m.elements.len as u64);
+    return LIB_GLOBALS+native_state_bytes(m);
 }
 
 fn a64_library_stacks(a: A64Asm&) {
@@ -249,7 +250,7 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     return true;
 }
 
-fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&) {
+fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, roles: const u8[:]) {
     let done = a64_new_label(a);
     a64_handle(a,false,done);
     if pgo.path.len != 0 { a64_profile_finish(a,pgo,0); }
@@ -260,6 +261,16 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&) 
         a64_ldr64_uoff(a,0,9,a.profile_base);
         a64_cmp(a,0,31,0,empty);
         a64_mov_imm64(a,1,pgo.image.len as u64);
+        a64_syscall(a,215);
+        a64_bind(a,empty);
+    }
+    for i in 1..roles.len {
+        if roles[i] != 0 { continue; }
+        let off = a64_view_offset(a,i as u32);
+        let empty = a64_new_label(a);
+        a64_ldr64_uoff(a,0,9,off);
+        a64_cmp(a,0,31,0,empty);
+        a64_ldr64_uoff(a,1,9,off+16);
         a64_syscall(a,215);
         a64_bind(a,empty);
     }
@@ -295,7 +306,7 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&) 
     a64_ret(a);
 }
 
-fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], pgo: const Pgo&) -> bool {
+fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], pgo: const Pgo&, roles: const u8[:]) -> bool {
     let failed = a64_new_label(a);
     a64_enter_api(a,31,3);
     a64_str64_uoff(a,31,28,112);
@@ -308,7 +319,7 @@ fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], pgo:
     a64_str64_uoff(a,20,26,LIB_CALLBACK);
     a64_str64_uoff(a,21,26,LIB_LIMIT);
     a64_library_stacks(a);
-    if !a64_tables(a,m,a.traps[12],true) || !a64_init_memory(a,m,a.traps[12],true) { return false; }
+    if !a64_tables(a,m,a.traps[12],true) || !a64_init_memory(a,m,a.traps[12],true,roles) { return false; }
     if pgo.path.len != 0 { a64_profile_init(a,pgo,a.traps[12]); }
     if m.has_start {
         a64_bl(a,funcs[m.start_func]);
@@ -489,9 +500,9 @@ fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing:
     a64_library_failure(a,landing,release,cleanup);
     a64_metadata(a,m,names,syms);
     a64_symbol(a,names,syms,"wtime_aot_new");
-    if !a64_library_new(a,m,funcs,pgo) { return false; }
+    if !a64_library_new(a,m,funcs,pgo,roles) { return false; }
     a64_symbol(a,names,syms,"wtime_aot_drop");
-    a64_release(a,m,release,pgo);
+    a64_release(a,m,release,pgo,roles);
     a64_symbol(a,names,syms,"wtime_aot_call_export");
     a64_call_api(a,m,funcs,entry);
     a64_symbol(a,names,syms,"wtime_aot_call_allocate");
@@ -533,7 +544,7 @@ fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing:
 fn a64_check_rw(a: A64Asm&, roles: const u8[:], ctx: u32, fail: i64) {
     for role,i in roles {
         if role != VIEW_RW { continue; }
-        a64_ldr64_uoff(a,6,ctx,a64_view_offset(i as u32)+16);
+        a64_ldr64_uoff(a,6,ctx,a64_view_offset(a,i as u32)+16);
         a64_cmp(a,6,31,1,fail);
     }
 }
@@ -562,7 +573,7 @@ fn a64_bind_view(a: A64Asm&, m: const wdec::Module&, roles: const u8[:], role: u
         let next = a64_new_label(a);
         a64_mov_imm64(a,6,i as u64);
         a64_cmp(a,1,6,1,next);
-        a64_mov_imm64(a,5,a64_view_offset(i as u32));
+        a64_mov_imm64(a,5,a64_view_offset(a,i as u32));
         if bind { a64_mov_imm64(a,6,m.memories[i].limits.max<<16); }
         a64_b(a,selected);
         a64_bind(a,next);
@@ -582,8 +593,8 @@ fn a64_bind_view(a: A64Asm&, m: const wdec::Module&, roles: const u8[:], role: u
             let next = a64_new_label(a);
             a64_mov_imm64(a,6,i as u64);
             a64_cmp(a,1,6,0,next);
-            let off = a64_view_offset(i as u32);
-            a64_disjoint(a,off,off+8,fail);
+            let off = a64_view_offset(a,i as u32);
+            a64_disjoint(a,off,if kind == 0 { off+16 } else { off+8 },fail);
             a64_bind(a,next);
         }
     } else {
@@ -652,7 +663,13 @@ fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: co
         a64_mov_imm64(a,2,LIB_GLOBALS);
         a64_add_rr(a,true,0,26,2);
         a64_add_rr(a,true,1,19,2);
-        a64_mov_imm64(a,2,a64_lib_size(m)-LIB_GLOBALS);
+        a64_mov_imm64(a,2,native_globals_bytes(m));
+        if m.tags.len != 0 {
+            a64_add_rr(a,true,3,1,2);
+            a64_ldr64_uoff(a,3,3,0);
+            a64_add_rr(a,true,2,2,3);
+            a64_add_imm(a,true,2,2,NATIVE_EXN_HEADER);
+        }
         a64_copy(a,false,false);
         a64_str64_uoff(a,31,26,LIB_CALLBACK);
         a64_ldr64_uoff(a,12,26,LIB_TABLES);
@@ -719,6 +736,9 @@ fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: co
     a64_bind(a,cleanup);
     a64_add_imm(a,true,31,28,0);
     a64_mov_rr(a,true,25,0);
+    for i in 1..roles.len {
+        if roles[i] == 0 { a64_str64_uoff(a,31,26,a64_view_offset(a,i as u32)); }
+    }
     a64_str64_uoff(a,31,26,LIB_MEMORY);
     // The worker borrows its parent's profile just like the linear memory.
     a64_str64_uoff(a,31,26,a.profile_base);

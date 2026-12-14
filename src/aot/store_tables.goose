@@ -4,6 +4,7 @@ import types.types;
 import aot.store_encode;
 import decode.module;
 import aot.x64_asm;
+import aot.x64_tables;
 import aot.store_segments;
 import aot.store_calls;
 import aot.store_arrays;
@@ -183,7 +184,7 @@ fn store_table_range(a: X64Asm&, table: u32, index: u8, wide: bool, trap: i64) {
     x64_add_rr(a,true,index,R8);
 }
 
-fn store_table_bulk(a: X64Asm&, m: const wdec::Module&, dst: u32, src: u32, fill: bool, trap: i64, spectre: bool) {
+fn store_table_bulk(a: X64Asm&, m: const wdec::Module&, dst: u32, src: u32, fill: bool, trap: i64, spectre: bool, native: bool = false) {
     let dt,_ = wdec::mod_table_type(m,dst);
     let dst64 = dt.index_type == wtype::IndexType.I64;
     var src64 = true;
@@ -195,8 +196,13 @@ fn store_table_bulk(a: X64Asm&, m: const wdec::Module&, dst: u32, src: u32, fill
     if !dst64 || !src64 { x64_mov_rr(a,false,RCX,RCX); }
     x64_pop(a,if fill { RAX } else { RSI });
     x64_pop(a,RDI);
-    store_table_range(a,dst,RDI,dst64,trap);
-    if !fill { store_table_range(a,src,RSI,src64,trap); }
+    if native {
+        x64_table_range(a,m,dst,RDI,trap);
+        if !fill { x64_table_range(a,m,src,RSI,trap); }
+    } else {
+        store_table_range(a,dst,RDI,dst64,trap);
+        if !fill { store_table_range(a,src,RSI,src64,trap); }
+    }
     if spectre { store_fence(a); }
     if fill { a.code.append("\xf3\x48\xab"); } // rep stosq
     else {
@@ -206,14 +212,21 @@ fn store_table_bulk(a: X64Asm&, m: const wdec::Module&, dst: u32, src: u32, fill
 }
 
 fn store_table_init(a: X64Asm&, m: const wdec::Module&, seg: u32, dst: u32,
-    offset: i64, trap: i64, spectre: bool) {
+    offset: i64, trap: i64, spectre: bool, native: bool = false) {
     let dt,_ = wdec::mod_table_type(m,dst);
     x64_pop(a,RCX);
     x64_mov_rr(a,false,RCX,RCX);
     x64_pop(a,RSI);
     x64_mov_rr(a,false,RSI,RSI);
     x64_pop(a,RDI);
-    store_table_range(a,dst,RDI,dt.index_type == wtype::IndexType.I64,trap);
+    if native { x64_table_range(a,m,dst,RDI,trap); }
+    else { store_table_range(a,dst,RDI,dt.index_type == wtype::IndexType.I64,trap); }
     segment_range(a,m,seg,m.elements[seg].items_len as u32,1,trap,spectre);
-    store_elements(a,offset,false);
+    if native {
+        if a.native_program { x64_mov_rodata_addr(a,RDX,offset); }
+        else { x64_lea_rip(a,RDX,2,offset); }
+        x64_shift_imm(a,true,4,RSI,3);
+        x64_add_rr(a,true,RSI,RDX);
+        a.code.append("\xf3\x48\xa5"); // rep movsq
+    } else { store_elements(a,offset,false); }
 }

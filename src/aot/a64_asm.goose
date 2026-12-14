@@ -38,6 +38,7 @@ struct A64Fixup {
 }
 
 root struct A64Asm {
+    extra_base: u32 = 80,
     profile_base: u32 = 976,
     memory_trap: i64 = -1,
     traps: i64[20] = [0; 20],
