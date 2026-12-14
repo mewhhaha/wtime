@@ -20,6 +20,11 @@ fn ordinary(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[
 
 fn compile_startup(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[u32],
                    _: &NativeOutlinePlan, plan: Option<&StartupInputs>) -> Result<(Module, NativeStartupLayout), String> {
+    startup_image(engine,wasm,policy,order,plan,"--startup")
+}
+
+fn startup_image(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, order: &[u32],
+                 plan: Option<&StartupInputs>, mode: &str) -> Result<(Module, NativeStartupLayout), String> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("startup.wasm");
     let dst = dir.join("startup.cwasm");
@@ -43,7 +48,7 @@ fn compile_startup(engine: &Engine, wasm: &[u8], policy: StoreContextRestore, or
     for path in [&dst, &receipt] { if path.exists() { std::fs::remove_file(path).unwrap(); } }
     let out = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
         .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(indices)
-        .arg("--startup").arg(options).arg(&receipt)
+        .arg(mode).arg(options).arg(&receipt)
         .arg(if matches!(policy, StoreContextRestore::Shared) { "shared" } else { "inline" })
         .output().unwrap();
     if !out.status.success() {
@@ -118,5 +123,49 @@ fn startup_loop_and_fallthrough() {
     duplicate[0].hot_blocks = vec![0,0];
     for (fs, reason) in [(bad,"invalid startup"),(missing,"missing definition"),(duplicate,"invalid startup")] {
         assert!(build(Some(&StartupInputs(hash,fs,false))).unwrap_err().contains(reason));
+    }
+}
+
+#[test]
+fn split_debug_frames_span_pages() {
+    // At this size the unwind directory moves the start of .text. Check
+    // both tables of entry points as well as the inherited cold frame.
+    let mut wat = String::from(r#"(module
+        (func (export "pick") (param i32) (result i32)
+          (if (result i32) (local.get 0) (then (call 1)) (else (call 79))))"#);
+    for i in 1..80 { wat.push_str(&format!(r#"(func (export "f{i}") (result i32) i32.const {i})"#)); }
+    wat.push(')');
+    let wasm = wat::parse_str(wat).unwrap();
+    let mut config = Config::new();
+    config.debug_info(true);
+    let engine = Engine::new(&config).unwrap();
+    let build = |plan: Option<&StartupInputs>| startup_image(&engine,&wasm,StoreContextRestore::Shared,
+        &[79,0],plan,"--debug-startup").unwrap();
+    let (base,layout) = build(None);
+    let hint = NativeStartupFunction { defined_ordinal: 0,
+        block_count: layout.functions[0].blocks.len() as u32, hot_blocks: vec![0] };
+    let plan = StartupInputs::new(wtime_aot::sha256::digest(&wasm),vec![hint],true).unwrap();
+    let (packed,map) = build(Some(&plan));
+    let cold = map.functions[0].cold.as_ref().unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap()).join("split.so");
+    std::fs::write(&path,packed.serialize().unwrap()).unwrap();
+    let dump = std::process::Command::new("readelf").arg("--debug-dump=frames")
+        .arg(&path).env("LC_ALL","C").output().unwrap();
+    assert!(dump.status.success() && dump.stderr.is_empty());
+    let frames = String::from_utf8(dump.stdout).unwrap();
+    assert_eq!(frames.matches(" FDE cie=").count(),161);
+    let record = frames.split(&format!("pc={:016x}..",cold.start)).nth(1).unwrap().split("\n\n").next().unwrap();
+    assert!(record.contains("DW_CFA_def_cfa: r6 (rbp) ofs 16"),"{record}");
+    assert!(map.functions[0].entry.start > 4096);
+    for module in [base,packed] {
+        let mut store = Store::new(&engine, ());
+        let inst = wtime_aot_host::Instance::new(&mut store, &module, &[]).unwrap();
+        let pick = inst.get_typed_func::<i32,i32>(&mut store,"pick").unwrap();
+        assert_eq!(pick.call(&mut store,0).unwrap(),79);
+        assert_eq!(pick.call(&mut store,1).unwrap(),1);
+        for i in 1..80 {
+            let f = inst.get_typed_func::<(),i32>(&mut store,&format!("f{i}")).unwrap();
+            assert_eq!(f.call(&mut store,()).unwrap(),i);
+        }
     }
 }

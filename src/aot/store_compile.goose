@@ -255,10 +255,6 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         if startup {
             adjacent = startup.metadata_adjacent;
             a.splitting = startup.functions.len > 0;
-            if a.splitting && profile.debug_info {
-                error.append("split startup layout does not support debug info");
-                return false;
-            }
         }
     }
     var metadata: u8[>..] = [];
@@ -422,6 +418,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
             if !startup_select(a,layout,startup,error) { return false; }
         }
         startup_place(a,layout,first);
+        if a.splitting && profile.debug_info { startup_debug(a,layout,debug,m.imported_funcs); }
     }
     emit_outline_pool(a,pool);
     for i in m.imported_funcs {
@@ -495,9 +492,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     if plan.continuations { flags = flags|16; }
     let offset = if adjacent { a.rodata.len } else { 0 };
     if adjacent { a.rodata.append(metadata); }
-    let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,offset,n,defs,hosts,exports);
+    let getter,tables = store_getter(a,plan.ctx_bytes,flags,first,end,init,offset,n,defs,hosts,exports);
     var text: i64 = 0;
-    if !store_object(a,getter,elf,debug,text) { return false; }
+    if !store_object(a,getter,tables,elf,debug,text) { return false; }
     if layout { startup_file_offsets(layout,text,offset,n); }
     return true;
 }

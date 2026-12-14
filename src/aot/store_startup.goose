@@ -7,6 +7,7 @@ import runtime.digest;
 import aot.x64_asm;
 import aot.store_object;
 import aot.store_outline;
+import aot.store_dwarf;
 
 // Hot block numbers are indices in the original reachable reverse
 // postorder. The input slices are borrowed only during compilation.
@@ -251,4 +252,26 @@ fn startup_file_offsets(layout: NativeStartupLayout&, code: i64, metadata: i64, 
         if f.cold.end != 0 { layout.functions[i].cold = wtype::Span { f.cold.start+code,f.cold.end+code }; }
     }
     for b,i in layout.blocks { layout.blocks[i] = wtype::Span { b.start+code,b.end+code }; }
+}
+
+// The bridge and prologue always remain in the entry fragment. The
+// epilogue is last in whichever fragment contains it. Stop that frame
+// at the epilogue and cover the other fragment to its physical end.
+fn startup_debug(a: const X64Asm&, layout: const NativeStartupLayout&, defs: DebugDefinition[>..]&, imports: u32) {
+    let count = defs.len;
+    for i in count {
+        let f = defs[i];
+        let ranges = layout.functions[f.index-imports];
+        let hot = ranges.entry;
+        let cold = ranges.cold;
+        let delta = hot.start-f.entry;
+        let ep = startup_pc(a.regions,f.epilogue);
+        let push = if f.push < 0 { -1 } else { f.push+delta };
+        defs[i] = DebugDefinition { hot.start,f.save+delta,f.body+delta,push,
+            if ep < hot.end { ep } else { hot.end },hot.end,f.index,f.line };
+        if cold.end == 0 { continue; }
+        let limit = if ep >= cold.start { ep } else { cold.end };
+        let frame = if f.push < 0 { -1 } else { DWARF_INHERIT_RBP };
+        defs.push(DebugDefinition { cold.start,-1,cold.start,frame,limit,cold.end,f.index,f.line });
+    }
 }

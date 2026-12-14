@@ -24,7 +24,15 @@ fn store_dynamic(out: u8[>..]&, tag: u64, value: u64) {
     binary::write_u64le(out,value);
 }
 
-fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinition[:], text_start: i64&) -> bool {
+// These three adjacent arrays end the read-only payload. Their entries
+// are relative to the beginning of each individual array.
+struct StoreEntryTables {
+    defs: i64,
+    hosts: i64,
+    exports: i64,
+}
+
+fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&, debug: const DebugDefinition[:], text_start: i64&) -> bool {
     var frames: u8[>..] = [];
     var lines: u8[>..] = [];
     let data_end = STORE_RO+(a.rodata.len as u64);
@@ -39,6 +47,11 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinit
     for fx in a.fixups {
         if fx.kind == 1 || fx.kind == 3 || ((fx.kind == 0 || fx.kind == 5) && a.labels[fx.label] < 0) { return false; }
     }
+    // The frame directory can move text by several pages. Resolve the
+    // descriptor only after the actual code address is known.
+    store_finish_table(a,tables.defs,tables.hosts,code);
+    store_finish_table(a,tables.hosts,tables.exports,code);
+    store_finish_table(a,tables.exports,a.rodata.len,code);
     x64_patch_fixups_pic(a,code,STORE_RO,0);
     // Keep wt_store_get_desc discoverable both by the dynamic loader
     // and by tools inspecting a serialized image's section directory.
@@ -124,8 +137,8 @@ fn store_relative_table(a: X64Asm&, labels: const i64[:]) -> i64 {
     return at;
 }
 
-fn store_finish_table(a: X64Asm&, at: i64, count: i64) {
-    let code = align_up(STORE_RO+(a.rodata.len as u64),4096);
+fn store_finish_table(a: X64Asm&, at: i64, limit: i64, code: u64) {
+    let count = (limit-at)/4;
     let delta = (code-STORE_RO) as i64;
     for i in count {
         let p = at+i*4;
@@ -191,16 +204,13 @@ fn store_write_maps(a: X64Asm&) {
 }
 
 fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, init: i64,
-    meta_offset: i64, meta_len: i64, defs: const i64[:], hosts: const i64[:], exports: const i64[:]) -> i64 {
+    meta_offset: i64, meta_len: i64, defs: const i64[:], hosts: const i64[:], exports: const i64[:]) -> i64, StoreEntryTables {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
     let maps = a.rodata.len;
     if a.safepoints.len > 0 { store_write_maps(a); }
     let d = store_relative_table(a,defs);
     let h = store_relative_table(a,hosts);
     let e = store_relative_table(a,exports);
-    store_finish_table(a,d,defs.len);
-    store_finish_table(a,h,hosts.len);
-    store_finish_table(a,e,exports.len);
     let entry = x64_new_label(a);
     x64_bind(a,entry);
     let version: u64 = if (flags&16) != 0 { 0x10000005 } else { 5 };
@@ -229,5 +239,5 @@ fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, in
     x64_lea_rip(a,RAX,2,e);
     x64_mov_mr(a,true,RDI,88,RAX);
     x64_ret(a);
-    return entry;
+    return entry,StoreEntryTables { d,h,e };
 }

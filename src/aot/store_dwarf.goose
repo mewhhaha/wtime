@@ -6,6 +6,10 @@ import binary;
 // The definition bridge and the internal Wasm body use different frames.
 // All offsets are relative to the beginning of the native text, in final
 // layout order. A register-only leaf has no frame pointer.
+// A cold fragment has no bridge (save = -1). Its body starts with
+// the caller-visible frame already established by the hot prologue.
+let DWARF_INHERIT_RBP: i64 = -2;
+
 struct DebugDefinition {
     entry: i64,
     save: i64,
@@ -60,6 +64,8 @@ fn dwarf_frame(out: u8[>..]&, first: i64, limit: i64, saved: i64, bridge: bool) 
         }
         dwarf_advance(out,3);
         out.append([0x0d,3]);
+    } else if saved == DWARF_INHERIT_RBP {
+        out.append([0x0c,6,16,0x86,2]); // CFA = RBP + 16, saved RBP at CFA - 16
     } else if saved >= 0 {
         // Each body begins with interrupt and stack checks. The CFA
         // changes after push rbp and again after mov rbp,rsp.
@@ -80,10 +86,10 @@ fn dwarf_x64_cie(out: u8[>..]&) {
 fn dwarf_frames(defs: const DebugDefinition[:], out: u8[>..]&) {
     dwarf_x64_cie(out);
     for f in defs {
-        dwarf_frame(out,f.entry,f.body,f.save,true);
+        if f.save >= 0 { dwarf_frame(out,f.entry,f.body,f.save,true); }
         // Wasm result shuffling can repurpose the saved return slot.
         // Leave those sequences and out-of-line helpers uncovered.
-        dwarf_frame(out,f.body,f.epilogue,f.push,false);
+        if f.epilogue > f.body { dwarf_frame(out,f.body,f.epilogue,f.push,false); }
     }
     binary::write_u32le(out,0);
 }
@@ -118,9 +124,11 @@ fn dwarf_lines(defs: const DebugDefinition[:], text: u64, out: u8[>..]&) {
         out[at-2] = (1+out.len-at) as u8;
         out.push(3);
         dwarf_leb(out,if f.line > 1 { f.line-1 } else { 0 },true);
-        out.append([1,10,2]);
         let ready = if f.push < 0 { f.body } else { f.push+4 };
-        dwarf_leb(out,ready-f.entry);
+        if f.save >= 0 {
+            out.append([1,10,2]);
+            dwarf_leb(out,ready-f.entry);
+        }
         out.append([1,2]);
         dwarf_leb(out,f.end-ready);
         out.append([0,1,1]);

@@ -16,11 +16,11 @@ fn write_span(data: u8[>..]&, span: wtype::Span) {
 }
 
 fn startup_image(raw: const u8[:], order: const u32[:], options: const u8[:], receipt: const u8[:],
-                 shared: bool, out: u8[>..]&, error: u8[>..]&) -> bool {
+                 shared: bool, debug: bool, out: u8[>..]&, error: u8[>..]&) -> bool {
     var data: u8[>..] = [];
     if !read_file(options,data) { exit(2); }
     var layout = waot::NativeStartupLayout {};
-    let profile = waot::StoreProfile {};
+    let profile = waot::StoreProfile { debug_info: debug, .. };
     if data.len == 0 {
         if !waot::store_precompile_startup(raw,profile,out,error,shared,order,layout) { return false; }
     } else {
@@ -172,9 +172,9 @@ fn main() {
         if !write_file(argv[2],image) { exit(2); }
         return;
     }
-    if argv.len == 8 && argv[4] == "--startup" {
+    if argv.len == 8 && (argv[4] == "--startup" || argv[4] == "--debug-startup") {
         var image: u8[>..] = [];
-        if !startup_image(raw,order,argv[5],argv[6],argv[7] == "shared",image,error) { write_stderr(error); exit(1); }
+        if !startup_image(raw,order,argv[5],argv[6],argv[7] == "shared",argv[4] == "--debug-startup",image,error) { write_stderr(error); exit(1); }
         if !write_file(argv[2],image) { exit(2); }
         return;
     }
