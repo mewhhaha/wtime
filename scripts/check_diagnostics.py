@@ -3,6 +3,8 @@
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
+import ctypes
 import hashlib
 import json
 from pathlib import Path
@@ -81,7 +83,57 @@ def observe(cli, flags):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def compare(reference, cli, cache, tmp, native):
+def check_hosts(reference, build, binaries, tmp):
+    from check_native_scalars import bindings, message
+
+    tools = reference / "tools"
+    runners = (tools / "wtime-component-host/target/debug/wtime-run", build / "wtime-run")
+    libraries = (tools / "wtime-c-api/target/debug/libwtime_c_api.so", build / "libwtime_c_api.so")
+    # A syntactically valid function with 50,001 locals exceeds the default
+    # resource limit. This also distinguishes admission from validation.
+    limit = tmp / "locals.wasm"
+    limit.write_bytes(bytes.fromhex("0061736d01000000 010401600000 03020100 0a08010601d186037f0b"))
+    accepted = checked = 0
+    with ExitStack() as stack:
+        engines = []
+        for path in libraries:
+            lib = bindings(path)
+            err = ctypes.c_void_p()
+            engine = lib.wtime_engine_new(None, ctypes.byref(err))
+            if not engine:
+                raise RuntimeError(message(lib, err))
+            stack.callback(lib.wtime_engine_delete, engine)
+            engines.append((lib, engine))
+        for label, wasm in [*binaries, ("local limit", limit)]:
+            raw = wasm.read_bytes()
+            results = []
+            for lib, engine in engines:
+                err = ctypes.c_void_p()
+                module = lib.wtime_module_new(engine, raw, len(raw), ctypes.byref(err))
+                try:
+                    results.append((bool(module), message(lib, err)))
+                finally:
+                    lib.wtime_module_delete(module)
+            success, reason = results[0]
+            if results[0] != results[1] or success == bool(reason):
+                raise AssertionError((label, results))
+            if success:
+                # The Store accepts two result-bearing tag declarations.
+                # They have no command entry point.
+                accepted += 1
+                continue
+            expected, actual = (observe(tool, [wasm]) for tool in runners)
+            # The runner can reject an unrecognized header before invoking
+            # the compiler. Compare each host with its own Rust counterpart.
+            if expected != actual or expected[0] != 1 or not expected[2]:
+                raise AssertionError((label, expected, actual))
+            checked += 1
+    if (accepted, checked) != (2, 3795):
+        raise AssertionError((accepted, checked))
+    print(f"Matched {accepted} C module admissions and {checked} errors in both the C API and wtime-run")
+
+
+def compare(reference, cli, cache, tmp, native, hosts):
     oracle = extractor(reference, tmp)
     files = []
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
@@ -96,6 +148,7 @@ def compare(reference, cli, cache, tmp, native):
     rejections = Counter()
     failures = 0
     native_failures = 0
+    binaries = []
     for row in cases.stdout.splitlines():
         file, offset, kind, encoding = row.split()
         path = files[int(file)].relative_to(cache)
@@ -106,6 +159,8 @@ def compare(reference, cli, cache, tmp, native):
         flags = ["check", wasm]
         if path.parts[0] == "mvp":
             flags = ["--profile", "mvp", *flags]
+        else:
+            binaries.append((f"{path}@{offset}", wasm))
         expected = observe(oracle, flags)
         actual = observe(cli, flags)
         counts[kind, expected[0]] += 1
@@ -131,8 +186,8 @@ def compare(reference, cli, cache, tmp, native):
                                ("malformed", 2): 1381, ("malformed", 0): 8, "text": 1678})
     if len(files) != 370 or counts != expected_counts:
         raise AssertionError((len(files), counts))
-    binaries = counts.total() - counts["text"]
-    print(f"Matched {binaries - failures}/{binaries} binary check results across {len(files)} locked scripts")
+    total = counts.total() - counts["text"]
+    print(f"Matched {total - failures}/{total} binary check results across {len(files)} locked scripts")
     print(f"Rust accepted 11 of these binaries. The parser rejected {counts['text']} malformed text cases before encoding.")
     if native:
         if rejections != Counter({1: 3793, 4: 3}):
@@ -141,6 +196,8 @@ def compare(reference, cli, cache, tmp, native):
         print(f"Matched {total - native_failures}/{total} x64 library rejections, excluding the MVP profile")
     if failures or native_failures:
         raise AssertionError(f"{failures} different CLI and {native_failures} different x64 results")
+    if hosts:
+        check_hosts(reference, hosts, binaries, tmp)
 
 
 def main():
@@ -149,11 +206,12 @@ def main():
     parser.add_argument("--cli", type=Path, default=ROOT / "build/wtime-cli")
     parser.add_argument("--aot", type=Path, default=ROOT / "build/wtime-aot")
     parser.add_argument("--oracle-aot", type=Path, help="Also compare x64 library diagnostics with this Rust compiler")
+    parser.add_argument("--hosts", type=Path, help="Build directory containing the Goose C API and wtime-run")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         native = (args.oracle_aot, args.aot) if args.oracle_aot else None
-        compare(args.reference, args.cli, args.cache.absolute(), Path(work), native)
+        compare(args.reference, args.cli, args.cache.absolute(), Path(work), native, args.hosts)
 
 
 if __name__ == "__main__":

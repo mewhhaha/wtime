@@ -102,18 +102,27 @@ fn module_entry(m: const wdec::Module&) -> ModuleEntry {
 // into its pool so neither the bytes nor decoded instructions need copying.
 // On failure the caller discards the engine with its partially filled pool.
 fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, fuel: bool = false) -> i64, wtype::Error {
+    let mid, err, _ = engine_compile_single_stage(eng, raw, codegen, fuel);
+    return mid, err;
+}
+
+// Hosts distinguish invalid input from an error while interning the types
+// of an already valid module. Preserve that distinction without parsing text.
+enum CompileStage { Decode, Validate, Intern, Ready }
+
+fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fuel: bool) -> i64, wtype::Error, CompileStage {
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
-    if !wtype::err_is_ok(ed) { return -1, ed; }
+    if !wtype::err_is_ok(ed) { return -1, ed, CompileStage.Decode; }
     let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
         else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
-    if !wtype::err_is_ok(ev) { return -1, ev; }
+    if !wtype::err_is_ok(ev) { return -1, ev, CompileStage.Validate; }
     let ec = intern_module_types(eng, eng.pool);
-    if !wtype::err_is_ok(ec) { return -1, ec; }
+    if !wtype::err_is_ok(ec) { return -1, ec, CompileStage.Intern; }
     for bi in eng.pool.bodies.len {
         register_body(eng,eng.pool.bodies[bi]);
     }
     eng.modules.push(module_entry(eng.pool));
-    return 0, wtype::err_ok();
+    return 0, wtype::err_ok(), CompileStage.Ready;
 }
 
 fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> ModuleHandle, wtype::Error {

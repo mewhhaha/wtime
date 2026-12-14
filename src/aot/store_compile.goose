@@ -414,8 +414,17 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
     return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data) == CompileOutcome.Compiled;
 }
 
-fn format_invalid_module(error: u8[>..]&, err: const wtype::Error&) {
-    error.append("wtime-aot x64 compile failed: invalid wasm: ");
+fn format_compile_error(error: u8[>..]&, err: const wtype::Error&, stage: wrt::CompileStage) {
+    error.append("wtime-aot x64 compile failed: ");
+    if stage == wrt::CompileStage.Intern && err.kind == wtype::ErrorKind.Validation {
+        format(error, "x64: ", err.msg);
+        return;
+    }
+    if err.kind == wtype::ErrorKind.DisabledFeature || err.kind == wtype::ErrorKind.ResourceLimit {
+        error.append("x64: ");
+    } else {
+        error.append("invalid wasm: ");
+    }
     wtype::format_error(error,err);
 }
 
@@ -432,10 +441,10 @@ fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StorePro
     cfg.features = store_validation_features(profile);
     let ready = wrt::engine_init(eng,cfg);
     if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
-    let _, err = wrt::engine_compile_single(eng,raw,true,profile.fuel);
+    let _, err, stage = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
     if !wtype::err_is_ok(err) {
         if component { wtype::format_error(error,err); }
-        else { format_invalid_module(error,err); }
+        else { format_compile_error(error,err,stage); }
         return CompileOutcome.Failed;
     }
     return compile_validated_store(session,eng,raw,profile,elf,error,component,defined_order,inlines,pgo_data);

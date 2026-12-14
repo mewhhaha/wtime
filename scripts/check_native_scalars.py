@@ -245,7 +245,7 @@ def reference_cases(tmp, conformance):
     return fixture
 
 
-def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke):
+def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke, diagnostics=None):
     mod = store = inst = linker = None
     err = c.c_void_p()
     counts = Counter()
@@ -268,6 +268,11 @@ def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke
                 bad = lib.wtime_module_new(engine, raw, len(raw), c.byref(err))
                 reason = message(lib, err)
                 lib.wtime_module_delete(bad)
+                if diagnostics is not None:
+                    case = (file.stem, cmd["line"], cmd["filename"])
+                    expected = diagnostics.setdefault(case, reason)
+                    if reason != expected:
+                        raise AssertionError((case, expected, reason))
                 counts["invalid"] += 1
                 if bad or not reason:
                     first = first or (cmd["line"], cmd["filename"], "expected rejection")
@@ -343,7 +348,7 @@ def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke
     return counts
 
 
-def check(path, cases, fixture, images, *, load=False, rust_library=None):
+def check(path, cases, fixture, images, *, load=False, rust_library=None, diagnostics=None):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
@@ -352,7 +357,8 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None):
     counts = Counter()
     try:
         for file in cases:
-            counts.update(replay(lib, engine, file, images, load=load, rust_reference=path.resolve() == rust_library))
+            counts.update(replay(lib, engine, file, images, load=load, rust_reference=path.resolve() == rust_library,
+                                 diagnostics=diagnostics))
         extra = replay(lib, engine, fixture, images, load=load)
     finally:
         lib.wtime_engine_delete(engine)
@@ -509,6 +515,7 @@ def main():
             fixture = reference_cases(Path(tmp), args.conformance)
             print("table_grow: C replay excludes 23/41 actions for reference values, dependent state or table imports")
         failed = False
+        diagnostics = {}
         for path in args.library:
             print(f"Compiling with {path}")
             if args.audit_tables:
@@ -516,7 +523,7 @@ def main():
                     failed = True
                 continue
             images = {} if args.exchange else None
-            if not check(path, cases, fixture, images, rust_library=rust_library):
+            if not check(path, cases, fixture, images, rust_library=rust_library, diagnostics=diagnostics):
                 failed = True
                 if args.exchange:
                     print("Skipping image exchange for this failed producer")
@@ -529,6 +536,10 @@ def main():
                     print(f"Loading {path} images with {host}")
                     if not check(host, cases, fixture, images, load=True, rust_library=rust_library):
                         failed = True
+        if not failed and not args.audit_tables and len(args.library) > 1:
+            if len(diagnostics) != 610:
+                raise AssertionError(f"unexpected diagnostic count {len(diagnostics)}")
+            print(f"Matched {len(diagnostics)} invalid module diagnostics across all C libraries")
         return int(failed)
 
 

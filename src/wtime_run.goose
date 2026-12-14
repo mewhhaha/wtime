@@ -362,10 +362,10 @@ fn run_command(argv: u8[:][:]) {
     var mod_id: i64 = -1;
     if kind == waot::PrecompiledKind.None {
         let native = wwasi::native_store_cpu() >= 0;
-        let mid,ec = wrt::engine_compile_single(eng,raw,native,options.limits.has_fuel);
+        let mid,ec,stage = wrt::engine_compile_single_stage(eng,raw,native,options.limits.has_fuel);
         if !wtype::err_is_ok(ec) {
             var diagnostic: u8[>..] = [];
-            if native { waot::format_invalid_module(diagnostic,ec); }
+            if native { waot::format_compile_error(diagnostic,ec,stage); }
             else { wtype::format_error(diagnostic,ec); }
             command_compile_error(argv[path],diagnostic);
         }

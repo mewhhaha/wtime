@@ -195,7 +195,6 @@ jobs:
           export PATH="$RUNNER_TEMP/wabt-1.0.42/bin:$PATH"
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
-          python3 -B scripts/check_diagnostics.py .cache/rust-oracle --oracle-aot "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_standalone.py --oracle "$reference/target/debug/wtime-aot" \
             --oracle-cli .cache/rust-oracle/target/debug/wtime-cli
           python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --save build/aot-traces
@@ -216,6 +215,8 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
           python3 -B scripts/check_c_api.py .cache/rust-oracle --poll
           python3 -B scripts/check_c_api.py .cache/rust-oracle --core
+          python3 -B scripts/check_diagnostics.py .cache/rust-oracle --hosts build \
+            --oracle-aot "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_store_original.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_native_seeds.py .cache/rust-oracle
