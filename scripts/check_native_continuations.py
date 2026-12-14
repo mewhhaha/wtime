@@ -1,6 +1,7 @@
 """Run locked stack-switching scripts through both compilers on both x64 Stores."""
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import ctypes as c
 from hashlib import sha256
 import json
@@ -12,7 +13,7 @@ import tempfile
 
 from test import build_linux_test
 from check_native_descriptors import encode_script
-from check_native_scalars import KINDS, ROOT, Val, bindings, build_store_client, message, serialize
+from check_native_scalars import KINDS, ROOT, Bytes, Val, bindings, build_store_client, message, serialize
 
 
 def encode(cache, tmp, conf):
@@ -133,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=67, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 17 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=68, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 18 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -274,6 +275,7 @@ def callback_fixtures(root, tmp, conf):
     for keys, name in (
         (("chained",), "cont_bind_chained_with_gc_structs_and_v128"),
         (("callback",), "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw"),
+        (("restore",), "restore_snapshot_rejects_store_with_live_continuations_without_corrupting_state"),
         (("pool",), "pooling_total_stacks_enforced_and_reclaimed_on_abandoned_drop_and_snapshot_guard"),
         (("reclaim",), "discarded_continuations_are_reclaimed_by_top_level_gc_while_reachable_ones_survive"),
         (("relocation",), "gc_relocation_across_suspended_continuation_and_bound_args"),
@@ -408,6 +410,94 @@ def stack_lifetime(client, fixtures, cases):
     print(f"{client}: two 1,000-yield calls left one scrubbed 64 KiB stack and no active stacks")
 
 
+def c_snapshots(libraries, image, *, counter=False):
+    """Exchange original bytes. A failed restore must leave both parked stacks live."""
+    with ExitStack() as cleanup:
+        clients = []
+        for path in libraries:
+            lib = bindings(path)
+            ptr = c.c_void_p
+            for name, result, *args in (
+                ("store_capture_snapshot", ptr, ptr, c.POINTER(ptr)),
+                ("snapshot_to_bytes", ptr, ptr, c.POINTER(Bytes)),
+                ("snapshot_from_bytes", ptr, c.c_char_p, c.c_size_t, c.POINTER(ptr)),
+                ("snapshot_delete", None, ptr),
+                ("store_restore_snapshot", ptr, ptr, ptr),
+            ):
+                fn = getattr(lib, "wtime_" + name)
+                fn.argtypes, fn.restype = args, result
+            err = ptr()
+            engine = lib.wtime_engine_new(None, c.byref(err))
+            assert engine, message(lib, err)
+            cleanup.callback(lib.wtime_engine_delete, engine)
+            mod = lib.wtime_module_deserialize(engine, image, len(image), c.byref(err))
+            assert mod, message(lib, err)
+            cleanup.callback(lib.wtime_module_delete, mod)
+            store = lib.wtime_store_new(engine, c.byref(err))
+            assert store, message(lib, err)
+            cleanup.callback(lib.wtime_store_delete, store)
+            instance = lib.wtime_instance_new(store, mod, c.byref(err))
+            assert instance, message(lib, err)
+            cleanup.callback(lib.wtime_instance_delete, instance)
+            clients.append((lib, store, instance))
+
+        def capture(lib, store):
+            snap = lib.wtime_store_capture_snapshot(store, c.byref(err))
+            assert snap, message(lib, err)
+            cleanup.callback(lib.wtime_snapshot_delete, snap)
+            data = Bytes()
+            status = lib.wtime_snapshot_to_bytes(snap, c.byref(data))
+            assert not status, message(lib, status)
+            raw = c.string_at(data.data, data.len)
+            lib.wtime_bytes_delete(c.byref(data))
+            assert sha256(raw[:-32]).digest() == raw[-32:]
+            if not counter:
+                assert len(raw) == 4065
+            return raw
+
+        def content(raw):
+            # Empty heap. The producer's old-space base can vary between collections.
+            assert raw[25:33] == bytes(8)
+            return raw[:17] + raw[25:-32]
+
+        def call(lib, store, instance, name, want=None, arg=None):
+            value, out = Val(0, arg or 0), Val()
+            status = lib.wtime_instance_call(store, instance, name, c.byref(value), int(arg is not None),
+                                             c.byref(out), int(want is not None))
+            assert not status, message(lib, status)
+            if want is not None:
+                assert (out.kind, out.bits) == (0, want), (name, out.bits, want)
+
+        # The C ABI exposes scalar globals but cannot publish the Rust
+        # test's separate Rooted<EqRef>. Check the counter before and after.
+        if counter:
+            for client in clients:
+                call(*client, b"set_counter", arg=999)
+        wires = [capture(lib, store) for lib, store, _ in clients]
+        assert content(wires[0]) == content(wires[1])
+        for client, peer in zip(clients, reversed(wires)):
+            lib, store, instance = client
+            if counter:
+                call(*client, b"set_counter", arg=10)
+            snap = lib.wtime_snapshot_from_bytes(peer, len(peer), c.byref(err))
+            assert snap, message(lib, err)
+            cleanup.callback(lib.wtime_snapshot_delete, snap)
+            call(*client, b"park_cont" if counter else b"park_two_fibers", 1)
+            suffix = " StoreSnapshot while live suspended stack-switching continuation fibers exist"
+            assert not lib.wtime_store_capture_snapshot(store, c.byref(err))
+            assert message(lib, err) == "cannot capture" + suffix
+            assert message(lib, lib.wtime_store_restore_snapshot(store, snap)) == "cannot restore" + suffix
+            if counter:
+                call(*client, b"get_counter", 10)
+            call(*client, b"resume_cont" if counter else b"finish_parked", 42)
+            status = lib.wtime_store_restore_snapshot(store, snap)
+            assert not status, message(lib, status)
+            if counter:
+                call(*client, b"get_counter", 999)
+            assert content(capture(lib, store)) == content(peer)
+        print("Both C hosts rejected live suspended snapshots and restored each other's idle snapshots")
+
+
 def c_pool(library, image):
     """The stack budget belongs to the Engine, including parked stacks in other Stores."""
     lib = bindings(library)
@@ -535,6 +625,8 @@ if __name__ == "__main__":
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
+            c_snapshots(libraries, fixtures["pool"].with_suffix(".cwasm").read_bytes())
+            c_snapshots(libraries, fixtures["restore"].with_suffix(".cwasm").read_bytes(), counter=True)
             if not other:
                 for key in ("callee", "caller"):
                     image = fixtures[key].with_suffix(".cwasm")

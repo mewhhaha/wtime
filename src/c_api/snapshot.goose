@@ -3,6 +3,11 @@ namespace wcapi;
 import std;
 import binary;
 import runtime.digest;
+import types.types;
+import decode.module;
+import aot.store_metadata;
+import aot.store_elf;
+import c_api.fibers;
 import wasi.store_machine;
 import c_api.errors;
 import c_api.native;
@@ -77,6 +82,40 @@ fn all_zero(buf: const u8[:]) -> bool {
     return true;
 }
 
+// A module that declares continuation types can still have an empty
+// scheduler. In that case the scalar snapshot layout applies as long as
+// neither the context nor the incoming bytes carry reference handles.
+fn snapshot_resources(slot: u64, restore: bool, incoming: const u8[:]) -> u64 {
+    let image = load(slot+FIBERS);
+    let frame = load(slot+FRAME);
+    if image != 0 && load(image+FIBER_STATE) == FIBER_PARKED {
+        let op = if restore { "restore" } else { "capture" };
+        return error(str("cannot ",op," StoreSnapshot while live suspended stack-switching continuation fibers exist"));
+    }
+    if load(slot+EXTRA_MEMORIES) != 0 || load(slot+BINDINGS) != 0 || load(frame+464) != 0 ||
+        load(frame+(wwasi::CTX as u64)+200) != 0 { return error(UNSUPPORTED); }
+    if image == 0 { return if load(frame) != 0 { error(UNSUPPORTED) } else { 0 }; }
+    if load(image+FIBER_STATE) != 0 || (load(frame) != 0 &&
+        load(frame)+(wwasi::GC_HEAP_BYTES as u64) != load(frame+8)) { return error(UNSUPPORTED); }
+    let mod = load(slot+MODULE);
+    var raw: u8[>..] = [];
+    raw.resize(load(mod+RAW_SIZE) as i64,0);
+    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    if !descriptor(mod,raw,m,meta,code) || m.imports.len != 0 { return error(UNSUPPORTED); }
+    for g,i in m.globals {
+        if g.ty.value.kind != wtype::ValKind.Ref { continue; }
+        let off = meta.global_offsets[i] as u64;
+        if off == 0xffffffff { continue; }
+        if off < HEADER || off+8 > meta.ctx_bytes || load(frame+(wwasi::CTX as u64)+off) != 0 { return error(UNSUPPORTED); }
+        if restore && (off-HEADER+8 > (incoming.len as u64) ||
+            binary::u64le(incoming,(off-HEADER) as i64) != 0) { return error(UNSUPPORTED); }
+    }
+    return 0;
+}
+
 export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     if err != 0 { save(err,0); }
     if s == 0 { return fail(err,"null wtime_store_t handle"); }
@@ -93,7 +132,8 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     var memories: u32 = 0;
     var next_type: u32 = 0;
     for slot in slots {
-        if load(slot+FIBERS) != 0 || load(slot+EXTRA_MEMORIES) != 0 || load(slot+BINDINGS) != 0 || load(load(slot+FRAME)) != 0 || load(load(slot+FRAME)+464) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 { return fail(err,UNSUPPORTED); }
+        let unsupported = snapshot_resources(slot,false,[]);
+        if unsupported != 0 { return propagate(err,unsupported); }
         let mod = load(slot+MODULE);
         let ctx = load(mod+DESCRIPTOR+8);
         let count = load(slot+CANON_COUNT) as u32;
@@ -265,7 +305,6 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     }
     // Validate the entire destination layout before mutating any data.
     for slot,i in slots {
-        if load(slot+FIBERS) != 0 || load(slot+EXTRA_MEMORIES) != 0 || load(slot+BINDINGS) != 0 || load(load(slot+FRAME)) != 0 || load(load(slot+FRAME)+464) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 { return error(UNSUPPORTED); }
         let start = index.instances[i];
         let mod = load(slot+MODULE);
         var digest: u8[>..] = [];
@@ -274,6 +313,9 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
         let tail = start+36+4*(count as i64);
         if digest != data[start..start+32] || count != load(slot+CANON_COUNT) ||
             binary::u32le(data,tail) != load(mod+DESCRIPTOR+8) { return error(LAYOUT_MISMATCH); }
+        let n = binary::u32le(data,tail+4) as i64;
+        let unsupported = snapshot_resources(slot,true,data[tail+8..tail+8+n]);
+        if unsupported != 0 { return unsupported; }
         if load(slot+MEMORY) != 0 { memories.push(slot); }
     }
     if memories.len != index.memories.len {

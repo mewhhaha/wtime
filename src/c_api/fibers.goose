@@ -13,10 +13,22 @@ import c_api.handles;
 // A C Store outlives the Goose activation that created it. Keep the
 // scheduler's flat arrays in private, slot-owned storage between calls.
 // These images contain native pointers and never enter a public snapshot.
+let FIBER_STATE: u64 = 56;
+let FIBER_READY: u64 = 1;
+let FIBER_PARKED: u64 = 2;
+
 fn fiber_image(ptr: u64, fs: const wwasi::FiberStore&) -> bool {
     var bytes: u8[>..] = [];
     bytes.resize(64,0);
     wwasi::put64(bytes,8,fs.generation);
+    for handle in fs.handles {
+        if handle.key == 0 { continue; }
+        if handle.inner >= 0 {
+            wwasi::put64(bytes,FIBER_STATE as i64,FIBER_PARKED);
+            break;
+        }
+        wwasi::put64(bytes,FIBER_STATE as i64,FIBER_READY);
+    }
     to_bytes(fs.stacks,bytes);
     wwasi::put64(bytes,16,bytes.len as u64);
     to_bytes(fs.handles,bytes);
