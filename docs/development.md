@@ -208,7 +208,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the nine [p020 and p023 cases](#store-ownership-and-core-exceptions).
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the nine [p020 and p023 cases](#store-ownership-and-core-exceptions) and twelve [p116 through p119 cases](#continuation-budgets-and-unwinding).
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |
@@ -1416,6 +1416,23 @@ For callbacks that forward another invocation, use `invoke_func_with_outcome`. R
 The CLI follows Rust v0.15.0's actual default configuration, which enables all Phase 3 features. Both CLIs still describe stable core as the default in their help text. Specify `--profile stable-core` for that feature set. `scripts/check_cli.py` compares both profiles and the default, including the payload and reference representations on stdout and stderr.
 
 The harness exercises repeated capture, rooting, cancellation, reset and collection over 64 cycles. `store_cancel` is cooperative. It takes effect on entry or between source instructions. The standalone bootstrap does not provide an asynchronous interrupt for a running register loop.
+
+### Continuation budgets and unwinding
+
+Call `wrt::continuation_bytes(store)` for the retained byte charge across live handles. A successful bind transfers the suspended body to the new handle. The old handle still owns its signature until collection. A failed bind preserves the ready handle. Resume checks the frame limit before taking the body. After that transfer, failure to restore local slots or labels consumes the handle. Throwing into a fresh continuation before its first instruction leaves the bound argument capacity charged until collection.
+
+Run `python3 -B scripts/check_continuations.py /path/to/rust-checkout` after building the tools. For a separate build directory, add `--runner /path/to/wtime-conformance`. The [adapter](../scripts/check_continuations.py) runs 12 Rust tests from p116 through p119 with all features. It measures 15 retained byte counts separately with the default Rust library. The [Goose harness](../src/test_continuation_api.goose) compares those counts and the observable runtime outcomes. These include collection during reentry, 31 fuel budgets with full 64 KiB memory comparisons, cancellation, stale and foreign references, failure recovery, exception identity and single-use resumption.
+
+| Operation on Linux x64 | Default Rust and Goose byte charge |
+| --- | ---: |
+| p118 capture | 564 |
+| Bind one object, keeping both handles | 936 |
+| Collect the old handle | 656 |
+| Resume the bound handle | 244 |
+| p119 nested capture | 1,264 |
+| Throw into the suspended frames and catch | 280 |
+
+The original pooled estimate charged 288 bytes for the p118 capture and admitted a bind under a 564-byte limit. Goose now tracks signature, argument buffer and segment charges separately from the shared storage pools. The policy follows the default 64-bit Rust layout, including 144-byte frames. The all-feature Rust build has 184-byte frames. Cross-build byte counts, arbitrary allocation histories and the Rust compact executor's internal cursor and dispatch counters remain outside this comparison.
 
 ## Failed instantiation
 

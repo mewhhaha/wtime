@@ -445,7 +445,18 @@ struct ExnRec {
     vals_len: i64 = 0,
 }
 
+// Logical vector capacities for the 64-bit default Rust embedding ABI.
+// A host invocation owns its stacks even when nested inside another call.
+struct CaptureCaps {
+    frames: i64 = 1,
+    operands: i64 = 0,
+    prompts: i64 = 0,
+}
+
 struct ContRec {
+    header_bytes: i64 = 208,
+    segment_bytes: i64 = 0,
+    bound_capacity: i64 = 0,
     synthetic: bool = false,
     param_owner: i64 = -1,
     param_start: i64 = 0,
@@ -475,6 +486,8 @@ struct ContRec {
 }
 
 struct CallFrame {
+    label_capacity: i64 = 0,
+    paused_caps: CaptureCaps = CaptureCaps {},
     func_addr: u32 = 0,
     mod_id: i64 = 0,
     inst_id: i64 = 0,
@@ -629,6 +642,7 @@ root struct Store {
     exn_free: u32[>..] = [],
     exn_vals: wtype::Value[>..] = [],
     conts: ContRec[>..] = [],
+    retained_continuation_bytes: i64 = 0,
     cont_free: u32[>..] = [],
     cont_vals: wtype::Value[>..] = [],
     cont_frames: CallFrame[>..] = [],

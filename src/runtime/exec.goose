@@ -533,19 +533,72 @@ fn handler_type(eng: const Engine&, s: const Store&, root_idx: i64, depth: i64) 
     return eng.pool.val_types[ft.start2 + ft.len2 - 1].ref_type.heap.idx;
 }
 
-// Include saved segments until the next collection compacts the pools.
-fn continuation_fits(s: const Store&, frames: i64, labels: i64, vals: i64) -> bool {
-    (s.conts.len - s.cont_free.len + 1) * 128 + (s.cont_frames.len + frames) * 112
-        + (s.cont_labels.len + labels) * 48 + (s.cont_vals.len + vals) * 64 <= s.limits.max_continuation_bytes
+// Model the default 64-bit runtime's Vec growth independently of Goose's
+// shared pools. split_off retains exactly the moved elements, whereas an
+// unhandled suspension moves the entire invocation including spare capacity.
+fn retained_capacity(current: i64, needed: i64) -> i64 {
+    if needed <= current { return current; }
+    var next = current*2;
+    if next < 4 { next = 4; }
+    return if needed > next { needed } else { next };
+}
+
+fn continuation_header(arity: i64) -> i64 {
+    // ContinuationState plus a ValType and optional canonical ID per slot.
+    return 208 + arity*(12+24);
+}
+
+fn continuation_fits(s: const Store&, additional: i64) -> bool {
+    return additional <= s.limits.max_continuation_bytes - continuation_bytes(s);
+}
+
+// Reclaim abandoned ranges before growing a pool beyond the byte budget.
+// No GC identities change. Call before taking offsets into these pools.
+fn prepare_continuation_storage(s: Store&, additional: i64) {
+    let pooled = s.cont_vals.len*32 + s.cont_labels.len*64 + s.cont_frames.len*144;
+    if pooled > s.limits.max_continuation_bytes - additional { compact_continuations(s); }
+}
+
+fn captured_bytes(eng: const Engine&, s: const Store&, first: i64, operands: i64,
+    whole: bool, caps: CaptureCaps) -> i64 {
+    let count = s.frames.len - first;
+    var bytes = if whole { caps.frames*144 + caps.operands*32 } else { count*144 + operands*32 };
+    var prompts: i64 = 0;
+    for i in first..s.frames.len {
+        let f = s.frames[i];
+        let sig = eng_subtype(eng,f.mod_id,s.funcs[f.func_addr].type_idx);
+        bytes += 32*f.locals_count + 64*f.label_capacity + 12*(sig.len1+sig.len2);
+        // The delimiter itself stays with the resumer.
+        if i > first && f.is_cont_root {
+            prompts += 1;
+            let handlers = wdec::pool_len(eng.pool.insns[f.resume_ins_ip]);
+            bytes += 32*retained_capacity(0,handlers);
+        }
+    }
+    if whole { return bytes + 48*retained_capacity(caps.prompts,prompts); }
+    return bytes + 48*prompts;
 }
 
 // Save the complete segment above the selected prompt. Keep the payload
 // on the caller's stack. All offsets are relative to the captured root so
 // the segment may be resumed at a different depth and in another instance.
-fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) -> u32, wtype::Error {
+fn capture_segment(eng: const Engine&, s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32,
+    caps: CaptureCaps, unhandled_arity: i64 = -1) -> u32, wtype::Error {
     let base = s.frames[first];
     let end = s.stack.len - payload;
+    var arity = unhandled_arity;
+    if arity < 0 {
+        let sig = eng_subtype(eng,mod_id,eng_subtype(eng,mod_id,ty).cont_func);
+        arity = sig.len1 + sig.len2;
+    }
+    let segment = captured_bytes(eng,s,first,end-base.stack_base,unhandled_arity >= 0,caps);
+    let header = continuation_header(arity);
+    if !continuation_fits(s,header+segment) {
+        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte budget");
+    }
+    prepare_continuation_storage(s,segment);
     let c = ContRec {
+        header_bytes: header, segment_bytes: segment,
         func_addr: base.func_addr, mod_id: mod_id, type_idx: ty, suspended: true,
         saved_frames_start: s.cont_frames.len, saved_frames_len: s.frames.len - first,
         saved_labels_start: s.cont_labels.len, saved_labels_len: s.labels.len - base.labels_base,
@@ -554,9 +607,6 @@ fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) ->
         fuel_active: s.fuel_active, fuel_remaining: s.fuel_remaining,
         ..
     };
-    if !continuation_fits(s, c.saved_frames_len, c.saved_labels_len, c.saved_stack_len + c.saved_locals_len) {
-        return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
-    }
     let idx, err = reserve_continuation(s, c, s.stack[base.stack_base..end], s.locals[base.locals_base..]);
     if !wtype::err_is_ok(err) { return 0, err; }
     for i in first..s.frames.len {
@@ -581,7 +631,7 @@ fn capture_segment(s: Store&, first: i64, payload: i64, mod_id: i64, ty: u32) ->
     return idx, wtype::err_ok();
 }
 
-fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: TagInst, switching: bool) -> u32, wtype::Error {
+fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: TagInst, switching: bool, caps: CaptureCaps) -> u32, wtype::Error {
     let outer = s.funcs[s.frames[first].func_addr];
     let ret = eng_subtype(eng, outer.mod_id, outer.type_idx);
     let params = tag_signature(eng, tag);
@@ -593,7 +643,7 @@ fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: Tag
     };
     let id, err = intern_suspension(eng, tag.mod_id, args, outer.mod_id, eng.pool.val_types[ret.start2..ret.start2 + ret.len2]);
     if !wtype::err_is_ok(err) { return 0, err; }
-    let idx, e = capture_segment(s, first, payload, outer.mod_id, 0);
+    let idx, e = capture_segment(eng,s,first,payload,outer.mod_id,0,caps,n+ret.len2);
     if !wtype::err_is_ok(e) { return 0, e; }
     s.conts[idx].synthetic = true;
     s.conts[idx].param_owner = tag.mod_id;
@@ -746,16 +796,21 @@ fn publish_exception(s: Store&, idx: u32) -> RunOutcome {
 fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i64, throwing: bool, event: RunOutcome&) -> wtype::Error {
     let c = s.conts[idx];
     if throwing && !c.suspended {
-        s.conts[idx].used = true;
+        consume_continuation(s,idx,true);
         return wtype::err_ok();
     }
     let first = s.frames.len;
     let base = s.stack.len - argc;
     let bound = if throwing { 0 } else { c.bound_len };
     let gap = c.saved_stack_len + bound;
-    if first + c.saved_frames_len > s.limits.max_call_depth || s.stack.len + gap > s.limits.max_stack_height {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation exceeds stack limits");
+    let needed = if c.suspended { c.saved_frames_len } else { 1 };
+    if needed > s.limits.max_call_depth - first {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation frame budget");
     }
+    // Rust reserves call frames before taking the one-shot body. Failures
+    // while restoring live locals or labels cannot give the body back.
+    // Check operand height at the next instruction, after fuel and unwind.
+    consume_continuation(s,idx);
     if c.saved_locals_len > local_slot_limit(s.limits) - s.locals.len {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit, "active local slots limit");
     }
@@ -776,7 +831,6 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
     if !c.suspended {
         let fi = s.funcs[c.func_addr];
         if fi.is_host {
-            s.conts[idx].used = true;
             event = call_host(eng, s, fi, base, true) { k, id => H(k, id) };
             return event.err;
         }
@@ -801,7 +855,6 @@ fn install_segment<H>(eng: const Engine&, s: Store&, idx: u32, ip: i64, argc: i6
             s.fuel_remaining = c.fuel_remaining;
         }
     }
-    s.conts[idx].used = true;
     if ip >= 0 { set_prompt(s, first, idx, ip); }
     return wtype::err_ok();
 }
@@ -902,15 +955,24 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
     return run_active_frames(eng, s, start_stack, start_frames, start_locals, start_labels) { k, id => H(k, id) };
 }
 
+fn pause_invocation(s: Store&, first: i64, caps: CaptureCaps) -> RunOutcome {
+    if s.frames.len > first { s.frames[first].paused_caps = caps; }
+    return RunOutcome { kind: OutcomeKind.Paused, .. };
+}
+
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
     var event = RunOutcome {};
+    var caps = CaptureCaps {};
+    if s.frames.len > start_frames { caps = s.frames[start_frames].paused_caps; }
     var remaining = s.quantum;
     while s.frames.len > start_frames {
+        if s.stack.len-start_stack > caps.operands { caps.operands = retained_capacity(caps.operands,s.stack.len-start_stack); }
+        if s.frames.len-start_frames > caps.frames { caps.frames = retained_capacity(caps.frames,s.frames.len-start_frames); }
         if s.quantum > 0 {
             if remaining == 0 {
-                if !s.poll_interrupt { return RunOutcome { kind: OutcomeKind.Paused, .. }; }
+                if !s.poll_interrupt { return pause_invocation(s,start_frames,caps); }
                 let signal = H(HOST_INTERRUPT, 0 as u32);
                 if signal.kind != OutcomeKind.Returned {
                     s.frames.resize(start_frames, CallFrame {});
@@ -1021,6 +1083,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             if lowered { s.frames[fi_idx].ip = eng.ctrl_end[ip]+1; }
             else {
                 // block / loop / try_table
+                s.frames[fi_idx].label_capacity = retained_capacity(s.frames[fi_idx].label_capacity,s.labels.len-s.frames[fi_idx].labels_base);
                 let pn, rn = block_param_result_counts(eng, mod_id, ins);
                 let h = s.stack.len - pn;
                 let end_ip = eng.ctrl_end[ip];
@@ -1036,6 +1099,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             }
         } else if op == 0x04 {
             // if
+            s.frames[fi_idx].label_capacity = retained_capacity(s.frames[fi_idx].label_capacity,s.labels.len-s.frames[fi_idx].labels_base);
             let cond = wtype::val_as_u32(s.stack.pop());
             let pn, rn = block_param_result_counts(eng, mod_id, ins);
             let h = s.stack.len - pn;
@@ -1182,7 +1246,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 if cfi.is_host && s.pause_after_host {
                     s.pause_after_host = false;
                     if event.kind == OutcomeKind.Returned && wtype::err_is_ok(step_err) {
-                        return RunOutcome { kind: OutcomeKind.Paused, .. };
+                        return pause_invocation(s,start_frames,caps);
                     }
                 }
                 // Preserve table lookup and signature checks. Suppress the
@@ -2289,7 +2353,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                             let now = clock_ns();
                             if timeout > 0 && timeout <= 0x7fffffffffffffff - now { deadline = now + timeout; }
                             s.waiters[s.scope] = AtomicWaiter { blocked: true, memory: mem_addr, address: ea, deadline: deadline, .. };
-                            return RunOutcome { kind: OutcomeKind.Paused, .. };
+                            return pause_invocation(s,start_frames,caps);
                         } else if s.epoch_deadline >= 0 && (timeout < 0 || timeout >= s.epoch_deadline-clock_ns()) {
                             let left = s.epoch_deadline-clock_ns();
                             if left > 0 { sleep_ms((left-1)/1000000+1); }
@@ -2363,13 +2427,15 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         } else if op >= 0xE0 && op <= 0xE6 {
             // Stack switching (typed one-shot continuations)
             if op == 0xE0 {
+                let sig = eng_subtype(eng,mod_id,eng_subtype(eng,mod_id,ins.a).cont_func);
+                let header = continuation_header(sig.len1+sig.len2);
                 let fn_ref = s.stack.pop().ref_val;
                 if fn_ref.kind == wtype::RefKind.Null {
                     step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null function reference");
-                } else if !continuation_fits(s, 0, 0, 0) {
-                    step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
+                } else if !continuation_fits(s,header) {
+                    step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte budget");
                 } else {
-                    let c = ContRec { func_addr: fn_ref.idx, mod_id: mod_id, type_idx: ins.a, .. };
+                    let c = ContRec { header_bytes: header, func_addr: fn_ref.idx, mod_id: mod_id, type_idx: ins.a, .. };
                     let empty: wtype::Value[>..] = [];
                     let idx, err = reserve_continuation(s, c, empty, empty);
                     step_err = err;
@@ -2382,10 +2448,17 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let src = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
                     let dst = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.b).cont_func);
                     let n = src.len1 - dst.len1;
-                    var c = s.conts[cref.idx];
-                    if !continuation_fits(s, 0, 0, c.bound_len + n) {
-                        step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte limit");
+                    let header = continuation_header(dst.len1+dst.len2);
+                    // Admission includes the arguments and room to extend
+                    // the transferred buffer. Only the new capacity survives.
+                    let additional = header + 32*(s.conts[cref.idx].bound_capacity + 2*n);
+                    if !continuation_fits(s,additional) {
+                        step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "continuation byte budget");
                     } else {
+                        prepare_continuation_storage(s,additional);
+                        var c = s.conts[cref.idx];
+                        c.header_bytes = header;
+                        c.bound_capacity = retained_capacity(c.bound_capacity,c.bound_len+n);
                         let old = s.gc_objs[c.gc_slot];
                         let previous = c.bound_start;
                         let prior_len = c.bound_len;
@@ -2401,7 +2474,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                             for k in prior_len { s.cont_vals.push(s.cont_vals[previous + k]); }
                             for k in s.stack.len - n..s.stack.len { s.cont_vals.push(s.stack[k]); }
                             s.stack.resize(s.stack.len - n, wtype::Value {});
-                            s.conts[cref.idx].used = true;
+                            consume_continuation(s,cref.idx);
                             s.stack.push(continuation_ref(s, idx, ins.b));
                         }
                     }
@@ -2416,7 +2489,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 if wtype::err_is_ok(step_err) && first < 0 {
                     // A host resume must retry an unhandled switch with the same peer.
                     if switching { s.frames[fi_idx].ip = ip; }
-                    let idx, e = capture_unhandled(eng, s, start_frames, payload, tg, switching);
+                    let idx, e = capture_unhandled(eng, s, start_frames, payload, tg, switching, caps);
                     step_err = e;
                     if wtype::err_is_ok(e) {
                         let start = s.last_results.len;
@@ -2432,7 +2505,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let ft = eng_subtype(eng, mod_id, eng_subtype(eng, mod_id, ins.a).cont_func);
                     let ty = eng.pool.val_types[ft.start1 + ft.len1 - 1].ref_type.heap.idx;
                     let resume_ip = s.frames[first].resume_ins_ip;
-                    let idx, e = capture_segment(s, first, ft.len1 - 1, mod_id, ty);
+                    let idx, e = capture_segment(eng,s,first,ft.len1-1,mod_id,ty,caps);
                     step_err = e;
                     if wtype::err_is_ok(e) {
                         s.stack.push(continuation_ref(s, idx, ty));
@@ -2440,7 +2513,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     }
                 } else if wtype::err_is_ok(step_err) {
                     let ty = handler_type(eng, s, first, depth);
-                    let idx, e = capture_segment(s, first, payload, s.frames[first - 1].mod_id, ty);
+                    let idx, e = capture_segment(eng,s,first,payload,s.frames[first-1].mod_id,ty,caps);
                     step_err = e;
                     if wtype::err_is_ok(e) {
                         s.stack.push(continuation_ref(s, idx, ty));
@@ -2468,6 +2541,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                         exn = rv.idx;
                     }
                     if wtype::err_is_ok(step_err) {
+                        var prompts: i64 = 1;
+                        for j in start_frames..s.frames.len { if s.frames[j].is_cont_root { prompts += 1; } }
+                        caps.prompts = retained_capacity(caps.prompts,prompts);
                         step_err = install_segment(eng, s, cref.idx, ip, n, op != 0xE3, event) { k, id => H(k, id) };
                         if wtype::err_is_ok(step_err) && op != 0xE3 && !unwind_exception(eng, s, exn, start_frames) {
                             return publish_exception(s, exn);

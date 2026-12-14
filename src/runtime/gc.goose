@@ -572,6 +572,26 @@ fn traceable(v: wtype::Value) -> bool {
     v.kind == wtype::ValKind.Ref && v.ref_val.kind != wtype::RefKind.Null && v.ref_val.kind != wtype::RefKind.I31
 }
 
+fn continuation_bytes(s: const Store&) -> i64 { s.retained_continuation_bytes }
+
+fn continuation_storage(c: ContRec) -> i64 {
+    return c.header_bytes + c.segment_bytes + 32*c.bound_capacity;
+}
+
+// A consumed handle is still a valid GC identity. Its signature survives
+// until collection, but bind and resume transfer ownership of the body.
+fn consume_continuation(s: Store&, idx: u32, initial_throw: bool = false) {
+    s.retained_continuation_bytes -= s.conts[idx].segment_bytes;
+    s.conts[idx].segment_bytes = 0;
+    // An exception injected before the first instruction discards the
+    // start function without transferring the bound argument buffer.
+    if !initial_throw {
+        s.retained_continuation_bytes -= 32*s.conts[idx].bound_capacity;
+        s.conts[idx].bound_capacity = 0;
+    }
+    s.conts[idx].used = true;
+}
+
 // Reserve the GC object before consuming a continuation or detaching frames.
 // Only references in the captured values contribute to its payload charge.
 fn reserve_continuation(s: Store&, rec: ContRec, first: const wtype::Value[:],
@@ -594,16 +614,11 @@ fn reserve_continuation(s: Store&, rec: ContRec, first: const wtype::Value[:],
     else { s.conts.push(ContRec {}); }
     c.gen = s.conts[idx].gen;
     s.conts[idx] = c;
+    s.retained_continuation_bytes += continuation_storage(c);
     return idx, wtype::err_ok();
 }
 
 fn sweep_continuations(s: Store&, marked: const u8[:]) {
-    // Binding transfers a prior segment to a newer identity. The saved
-    // ranges are therefore not ordered by slot, so rebuild into fresh buffers.
-    if s.conts.len == 0 { return; }
-    var vals: wtype::Value[>..] = [];
-    var frames: CallFrame[>..] = [];
-    var labels: LabelFrame[>..] = [];
     for i in s.conts.len {
         let c = s.conts[i];
         if !c.alive { continue; }
@@ -615,6 +630,22 @@ fn sweep_continuations(s: Store&, marked: const u8[:]) {
             }
             continue;
         }
+    }
+    compact_continuations(s);
+}
+
+fn compact_continuations(s: Store&) {
+    // Binding transfers a prior segment to a newer identity. The saved
+    // ranges are therefore not ordered by slot, so rebuild into fresh buffers.
+    if s.conts.len == 0 { return; }
+    var vals: wtype::Value[>..] = [];
+    var frames: CallFrame[>..] = [];
+    var labels: LabelFrame[>..] = [];
+    s.retained_continuation_bytes = 0;
+    for i in s.conts.len {
+        let c = s.conts[i];
+        if !c.alive { continue; }
+        s.retained_continuation_bytes += continuation_storage(c);
         if c.used { continue; }
         s.conts[i].bound_start = vals.len;
         vals.append(s.cont_vals[c.bound_start..c.bound_start + c.bound_len]);

@@ -1,0 +1,454 @@
+// Host-visible outcomes from Rust performance/p116.rs through p119.rs.
+import std;
+import os;
+import types.error;
+import types.features;
+import types.types;
+import decode.module;
+import runtime.store;
+import runtime.exec;
+import runtime.invoke;
+import runtime.host;
+import runtime.gc;
+
+let EMPTY: wtype::Value[0] = [];
+
+fn expect(err: wtype::Error) {
+    if !wtype::err_is_ok(err) { print(err.kind," ",err.msg); exit(1); }
+}
+
+fn charge(j: i64) -> i64 {
+    let n,ok = parse_int(args()[2+j]);
+    assert(ok && n > 0);
+    return n;
+}
+
+fn check_bytes(s: const wrt::Store&, expected: i64) {
+    let n = wrt::continuation_bytes(s);
+    if n != expected { print("bytes ",n," expected ",expected); exit(1); }
+}
+
+fn load(eng: wrt::Engine&, s: wrt::Store&, name: const u8[:]) -> i64 {
+    var path: u8[>..] = [];
+    format(path,args()[1],"/",name,".wasm");
+    var bytes: u8[>..] = [];
+    assert(read_file(path,bytes));
+    let m,ec = wrt::engine_compile_module(eng,bytes);
+    expect(ec);
+    let inst,ei = wrt::instantiate_module(eng,s,m);
+    expect(ei);
+    return inst;
+}
+
+fn tag(s: const wrt::Store&, inst: i64, name: const u8[:]) -> wrt::HostHandle {
+    let h,e = wrt::store_export_handle(s,inst,name);
+    expect(e);
+    return h;
+}
+
+fn call(eng: wrt::Engine&, s: wrt::Store&, inst: i64, name: const u8[:], arguments: const wtype::Value[:]) -> wrt::RunOutcome {
+    let f,e = wrt::store_export_func(s,inst,name);
+    expect(e);
+    return wrt::invoke_handle_with_outcome(eng,s,f,arguments) { k,id =>
+        assert(k == 1 && id == 2);
+        wrt::stack_result(wtype::err_new(wtype::ErrorKind.Host,"deliberate host failure"))
+    };
+}
+
+fn value(s: const wrt::Store&, out: wrt::RunOutcome) -> wtype::Value {
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Returned && out.results_len == 1);
+    return s.last_results[out.results_start];
+}
+
+fn collect(s: wrt::Store&, live: i64) {
+    let stats,e = wrt::store_collect(s);
+    expect(e);
+    assert(stats.live == live);
+}
+
+fn keep(s: wrt::Store&, v: wtype::Value) -> wrt::RootToken {
+    let token,e = wrt::root_value(s,v);
+    expect(e);
+    wrt::release_published(s,[v]);
+    return token;
+}
+
+fn cleanup(s: wrt::Store&, token: wrt::RootToken&) {
+    expect(wrt::release_root(s,token));
+    collect(s,0);
+    check_bytes(s,0);
+    assert(s.gc_bytes == 0);
+}
+
+fn resource(out: wrt::RunOutcome, message: const u8[:]) {
+    if out.err.kind != wtype::ErrorKind.ResourceLimit || out.err.msg != message {
+        print("expected ",message,", got ",out.kind," ",out.err.msg);
+        exit(1);
+    }
+}
+
+fn configure(fuel: i64) -> wtype::Config {
+    var cfg = wtype::config_all_phase3();
+    if fuel >= 0 { cfg.limits.has_fuel = true; cfg.limits.fuel = fuel as u64; }
+    return cfg;
+}
+
+fn cross(mode: const u8[:], fuel: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = configure(fuel);
+    if mode == "limited" { cfg.limits.max_continuation_bytes = charge(0); }
+    if mode == "short" { cfg.limits.max_continuation_bytes = charge(0)-1; }
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let provider = load(eng,s,"p118/provider");
+    let yield_tag = tag(s,provider,"yield");
+    wrt::store_define_link(s,"provider","yield",wrt::ExternVal {kind: yield_tag.kind,addr: yield_tag.addr});
+    let none: wtype::ValType[0] = [];
+    expect(wrt::store_add_host_func(eng,s,"env","fail",1,2,none,none));
+    let inst = load(eng,s,"p118/consumer");
+    fn run(name: const u8[:], inputs: const wtype::Value[:]) -> wrt::RunOutcome {
+        call(eng,s,inst,name,inputs)
+    }
+    let out = run("run",EMPTY);
+    if mode == "short" || (fuel >= 0 && fuel < 5) {
+        resource(out,if mode == "short" { "continuation byte budget" } else { "fuel exhausted" });
+        check_bytes(s,0);
+        return;
+    }
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Suspended && out.tag == yield_tag && out.results_len == 0);
+    check_bytes(s,charge(0));
+    let v = wtype::val_ref(out.continuation);
+    var root = keep(s,v);
+    collect(s,1);
+    let made = run("make",EMPTY);
+    let obj = value(s,made);
+    var obj_root = wrt::RootToken {};
+    if mode == "limited" {
+        obj_root = keep(s,obj);
+        let fail = run("host_failure",[v,obj]);
+        assert(fail.err.kind == wtype::ErrorKind.Host && fail.err.msg == "deliberate host failure");
+        check_bytes(s,charge(0));
+        collect(s,2);
+        resource(run("bind",[v,obj]),"continuation byte budget");
+        check_bytes(s,charge(0));
+        collect(s,2);
+        wrt::store_cancel(s);
+        resource(run("bind",[v,obj]),"execution cancelled");
+        check_bytes(s,charge(0));
+        wrt::store_reset_cancellation(s);
+    } else if mode == "bind" {
+        let binding = run("bind",[v,obj]);
+        let bound = value(s,binding);
+        check_bytes(s,charge(1));
+        var token = keep(s,bound);
+        wrt::release_published(s,[obj]);
+        expect(wrt::release_root(s,root));
+        collect(s,2);
+        check_bytes(s,charge(2));
+        let res = run("resume_bound",[bound]);
+        assert(value(s,res) == obj);
+        check_bytes(s,charge(3));
+        let get = run("get",[obj]);
+        assert(value(s,get) == wtype::val_i32(77));
+        assert(run("resume_bound",[bound]).err.kind == wtype::ErrorKind.Trap);
+        wrt::release_published(s,[obj]);
+        cleanup(s,token);
+        return;
+    } else { wrt::release_published(s,[obj]); }
+    let res = run("resume",[v,obj]);
+    if fuel >= 0 && fuel < 7 { resource(res,"fuel exhausted"); }
+    else {
+        assert(value(s,res) == obj);
+        let get = run("get",[obj]);
+        assert(value(s,get) == wtype::val_i32(77));
+    }
+    check_bytes(s,charge(5));
+    assert(run("resume",[v,obj]).err.kind == wtype::ErrorKind.Trap);
+    wrt::release_published(s,[obj]);
+    if mode == "limited" { expect(wrt::release_root(s,obj_root)); }
+    cleanup(s,root);
+}
+
+fn foreign(v: wtype::Value) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(-1)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p119/resume-throw");
+    let out = call(eng,s,inst,"resume_throw",[v,wtype::val_i32(31)]);
+    assert(out.err.kind == wtype::ErrorKind.Host);
+}
+
+fn throwing(mode: const u8[:], fuel: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(fuel)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p119/resume-throw");
+    fn run(name: const u8[:], inputs: const wtype::Value[:]) -> wrt::RunOutcome {
+        call(eng,s,inst,name,inputs)
+    }
+    let caught = mode == "caught";
+    let out = run(if caught { "run_caught" } else { "run_plain" },EMPTY);
+    if fuel >= 0 && fuel < (if caught { 10 } else { 5 }) {
+        resource(out,"fuel exhausted");
+        check_bytes(s,0);
+        return;
+    }
+    expect(out.err);
+    assert(out.kind == wrt::OutcomeKind.Suspended && out.results_len == 0);
+    let v = wtype::val_ref(out.continuation);
+    var root = keep(s,v);
+    collect(s,1);
+    check_bytes(s,charge(if caught { 6 } else { 4 }));
+    if mode == "foreign" { foreign(v); cleanup(s,root); return; }
+    let arg = wtype::val_i32(if caught { 29 } else if mode == "plain" { 23 } else { 31 });
+    if mode == "unhandled" {
+        wrt::store_cancel(s);
+        resource(run("resume_throw",[v,arg]),"execution cancelled");
+        check_bytes(s,charge(4));
+        wrt::store_reset_cancellation(s);
+    }
+    let action = if mode == "plain" { "resume" } else if mode == "local" { "resume_throw_caught_here" } else { "resume_throw" };
+    let res = run(action,[v,arg]);
+    check_bytes(s,charge(if caught { 7 } else { 5 }));
+    if mode == "unhandled" {
+        assert(res.kind == wrt::OutcomeKind.Exception);
+        let actual,et = wrt::store_exception_tag(s,res.exception);
+        expect(et);
+        assert(actual == tag(s,inst,"failure"));
+        var payload: wtype::Value[>..] = [];
+        expect(wrt::store_exception_payload(s,res.exception,payload));
+        assert(payload.len == 1 && payload[0] == arg);
+        wrt::release_published(s,[wtype::val_ref(res.exception)]);
+    } else if fuel >= 0 && fuel < (if caught { 13 } else { 7 }) {
+        resource(res,"fuel exhausted");
+    } else { assert(value(s,res) == arg); }
+    assert(run(action,[v,arg]).err.kind == wtype::ErrorKind.Trap);
+    cleanup(s,root);
+    if mode == "unhandled" {
+        let _,err = wrt::store_exception_tag(s,res.exception);
+        assert(!wtype::err_is_ok(err));
+        assert(run(action,[v,arg]).err.kind == wtype::ErrorKind.Host);
+    } else if mode == "local" {
+        let again = run("run_plain",EMPTY);
+        assert(again.kind == wrt::OutcomeKind.Suspended);
+        var token = keep(s,wtype::val_ref(again.continuation));
+        cleanup(s,token);
+    }
+}
+
+// A frame-budget failure occurs before transfer. A label-budget failure
+// occurs after transfer, so a second attempt sees a consumed continuation.
+fn install_limit(depth: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    var cfg = configure(-1);
+    cfg.limits.max_call_depth = depth;
+    cfg.limits.max_store_memory_bytes = if depth == 2 { 4096 } else { 128 };
+    expect(wrt::engine_init(eng,cfg));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p119/resume-throw");
+    let out = call(eng,s,inst,"run_caught",EMPTY);
+    assert(out.kind == wrt::OutcomeKind.Suspended);
+    let v = wtype::val_ref(out.continuation);
+    var root = keep(s,v);
+    collect(s,1);
+    check_bytes(s,charge(6));
+    let action = if depth == 2 { "resume_throw" } else { "resume_throw_caught_here" };
+    for j in 2 {
+        let failed = call(eng,s,inst,action,[v,wtype::val_i32(29)]);
+        if depth == 2 {
+            resource(failed,"continuation frame budget");
+            check_bytes(s,charge(6));
+        } else {
+            if j == 0 { resource(failed,"active control labels limit"); }
+            else { assert(failed.err.kind == wtype::ErrorKind.Trap); }
+            check_bytes(s,charge(7));
+        }
+    }
+    cleanup(s,root);
+}
+
+fn fresh(inject: bool) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(-1)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    var bytes: u8[>..] = [];
+    assert(read_file(args()[17],bytes));
+    let m,ec = wrt::engine_compile_module(eng,bytes);
+    expect(ec);
+    let inst,ei = wrt::instantiate_module(eng,s,m);
+    expect(ei);
+    let base: i64 = if inject { 12 } else { 8 };
+    let start = call(eng,s,inst,"new",EMPTY);
+    let a = value(s,start);
+    collect(s,1);
+    check_bytes(s,charge(base));
+    let first = call(eng,s,inst,"first",[a]);
+    let b = value(s,first);
+    collect(s,2);
+    check_bytes(s,charge(base+1));
+    if inject {
+        let none: wtype::ValType[0] = [];
+        let t,et = wrt::store_create_tag(s,none,none);
+        expect(et);
+        let ex,ee = wrt::store_create_exception(eng,s,t,EMPTY);
+        expect(ee);
+        let thrown = call(eng,s,inst,"inject",[wtype::val_ref(ex),b]);
+        assert(thrown.kind == wrt::OutcomeKind.Exception && thrown.exception == ex);
+        let _,e = wrt::store_collect(s);
+        expect(e);
+        check_bytes(s,charge(base+2));
+        wrt::release_published(s,[wtype::val_ref(ex),wtype::val_ref(ex)]);
+    } else {
+        let second = call(eng,s,inst,"second",[b]);
+        let ready = value(s,second);
+        collect(s,3);
+        check_bytes(s,charge(base+2));
+        let final = call(eng,s,inst,"resume",[ready]);
+        assert(value(s,final) == wtype::val_i32(-11));
+        collect(s,3);
+        check_bytes(s,charge(base+3));
+        wrt::release_published(s,[ready]);
+    }
+    wrt::release_published(s,[a,b]);
+    collect(s,0);
+    check_bytes(s,0);
+}
+
+// p116 releases the only host publication before the call. The guest
+// locals must keep the reference live even during reentrant invocation.
+fn active_local(mode: const u8[:], fuel: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(fuel)));
+    var s = wrt::Store {};
+    fn setup(store: wrt::Store&) -> i64 {
+        wrt::store_init(store,eng);
+        let none: wtype::ValType[0] = [];
+        expect(wrt::store_add_host_func(eng,store,"env","collect",3,4,none,none));
+        return load(eng,store,"p115/gc-active-local");
+    }
+    let inst = setup(s);
+    var nested: i64 = -1;
+    if mode == "nested" { nested = load(eng,s,"p038/explicit-return"); }
+    let made = call(eng,s,inst,"make",[wtype::val_i32(73)]);
+    let obj = value(s,made);
+    wrt::release_published(s,[obj]);
+    if mode == "cancel" {
+        var other = wrt::Store {};
+        let other_inst = setup(other);
+        let second = call(eng,other,other_inst,"make",[wtype::val_i32(73)]);
+        let other_obj = value(other,second);
+        wrt::release_published(other,[other_obj]);
+        assert(call(eng,other,other_inst,"run",[obj]).err.kind == wtype::ErrorKind.Host);
+        wrt::store_cancel(s);
+        resource(call(eng,s,inst,"run",[obj]),"execution cancelled");
+        wrt::store_reset_cancellation(s);
+        let stats,e = wrt::store_collect(s);
+        expect(e);
+        assert(stats.reclaimed == 1);
+        assert(call(eng,s,inst,"run",[obj]).err.kind == wtype::ErrorKind.Host);
+        collect(other,0);
+        return;
+    }
+    let f,e = wrt::store_export_func(s,inst,"run");
+    expect(e);
+    var calls: i64 = 0;
+    let out = wrt::invoke_handle_with_outcome(eng,s,f,[obj]) { kind,id =>
+        assert(kind == 3 && id == 4);
+        collect(s,1);
+        if nested >= 0 {
+            let number = call(eng,s,nested,"run",EMPTY);
+            assert(value(s,number) == wtype::val_i32(42));
+            collect(s,1);
+        }
+        calls += 1;
+        wrt::RunOutcome {}
+    };
+    if fuel >= 0 && fuel < 10 { resource(out,"fuel exhausted"); }
+    else { assert(value(s,out) == wtype::val_i32(73)); }
+    assert(calls == (if fuel < 0 || fuel >= 7 { 1 } else { 0 }));
+    let stats,ec = wrt::store_collect(s);
+    expect(ec);
+    assert(stats.live == 0 && stats.reclaimed == 1 && s.gc_bytes == 0);
+}
+
+// p117 checks the entire memory image even when execution runs out of
+// fuel immediately after a store or an exception crosses a frame.
+fn exceptions(name: const u8[:], fuel: i64, threshold: i64, expected: i32) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine {pool: pool,..};
+    expect(wrt::engine_init(eng,configure(fuel)));
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let inst = load(eng,s,"p117/eh");
+    let out = call(eng,s,inst,name,[wtype::val_i32(9)]);
+    if fuel < threshold { resource(out,"fuel exhausted"); }
+    else if name == "caught" { assert(value(s,out) == wtype::val_i32(expected)); }
+    else {
+        assert(out.kind == wrt::OutcomeKind.Exception);
+        let actual,e = wrt::store_exception_tag(s,out.exception);
+        expect(e);
+        assert(actual == tag(s,inst,"failure"));
+        var payload: wtype::Value[>..] = [];
+        expect(wrt::store_exception_payload(s,out.exception,payload));
+        assert(payload.len == 1 && payload[0] == wtype::val_i32(expected));
+        wrt::release_published(s,[wtype::val_ref(out.exception)]);
+        let _,ec = wrt::store_collect(s);
+        expect(ec);
+        let _,stale = wrt::store_exception_tag(s,out.exception);
+        assert(!wtype::err_is_ok(stale));
+    }
+    if name == "nested_uncaught" {
+        wrt::store_cancel(s);
+        resource(call(eng,s,inst,name,[wtype::val_i32(9)]),"execution cancelled");
+        wrt::store_reset_cancellation(s);
+        collect(s,0);
+        assert(s.gc_bytes == 0);
+    }
+    let mem,em = wrt::store_export_handle(s,inst,"memory");
+    expect(em);
+    var image: u8[>..] = [];
+    expect(wrt::store_read_memory(s,mem,0,65536,image));
+    assert(image.len == 65536);
+    for b,j in image {
+        if j == 0 && name == "caught" && fuel >= 8 { assert(b == 10); }
+        else { assert(b == 0); }
+    }
+}
+
+fn main() {
+    active_local("plain",-1);
+    active_local("nested",-1);
+    active_local("cancel",-1);
+    for fuel in 3..11 { active_local("plain",fuel); }
+    for fuel in 15 { exceptions("caught",fuel,12,10); }
+    for fuel in 7 { exceptions("uncaught",fuel,4,11); }
+    for fuel in 9 { exceptions("nested_uncaught",fuel,6,12); }
+    print("p116 and p117 active locals and exception transfers passed");
+    for fuel in -1..9 { cross("plain",fuel); }
+    cross("bind",-1);
+    for fuel in -1..10 { throwing("plain",fuel); }
+    for fuel in 18 { throwing("caught",fuel); }
+    for fuel in 5..11 { throwing("unhandled",fuel); }
+    throwing("foreign",-1);
+    throwing("local",8);
+    cross("limited",-1);
+    cross("short",-1);
+    install_limit(2);
+    install_limit(3);
+    fresh(false);
+    fresh(true);
+    print("p118 and p119 continuation cases passed");
+}

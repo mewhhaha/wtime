@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Compare cross-module and throwing continuation behavior and retained bytes."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import build
+from test import build_test
+
+
+# Reuse the Rust tests' loaders, Wasm, invocation helpers and rooting protocol.
+# The optional compact executor changes the size of Frame. Measure charges
+# with the default library used by embedders, separately from the policy tests.
+MEASURE = r"""
+fn main() {
+    use wtime_runtime::*;
+    let policy = ExecutionPolicy::Decoded;
+    let (mut s, i, tag) = cross::load(policy, None, usize::MAX);
+    let (_old, value, bytes) = cross::capture(&mut s, i, tag);
+    let object = cross::scalar_ref(&mut s, i);
+    let RunOutcome::Returned(v) = cross::call(&mut s, i, "bind", &[value,object]).unwrap() else { panic!() };
+    let both = s.continuation_bytes();
+    drop(_old);
+    s.collect().unwrap();
+    let bound = s.continuation_bytes();
+    assert_eq!(cross::call(&mut s, i, "resume_bound", &v).unwrap(), RunOutcome::Returned(vec![object]));
+    let used = s.continuation_bytes();
+    println!("{bytes} {both} {bound} {used}");
+    for cap in [bytes - 1, bytes] {
+        let (mut probe, instance, _) = cross::load(policy, None, cap);
+        let captured = cross::call(&mut probe, instance, "run", &[]);
+        if cap < bytes {
+            assert_eq!(captured.unwrap_err().message, "continuation byte budget");
+            assert_eq!(probe.continuation_bytes(), 0);
+        } else {
+            assert!(matches!(captured, Ok(RunOutcome::Suspended { .. })));
+            assert_eq!(probe.continuation_bytes(), bytes);
+        }
+    }
+    for (depth, bytes, action, message) in [
+        (2, 4096, "resume_throw", "continuation frame budget"),
+        (3, 128, "resume_throw_caught_here", "active control labels limit"),
+    ] {
+        let mut cfg = Config::default();
+        cfg.limits.max_call_depth = depth;
+        cfg.limits.max_store_memory_bytes = bytes;
+        let engine = Engine::new(cfg).unwrap();
+        let m = engine.compile(throwing::BYTES).unwrap();
+        let mut s = Store::new(&engine);
+        let i = Linker::new(&engine).instantiate(&mut s,&m).unwrap();
+        let (_token, value, saved) = throwing::captured(&mut s, i, "run_caught");
+        let mut attempt = || throwing::call(&mut s, i, action, &[value,Value::I32(29)]).unwrap_err();
+        let first = attempt();
+        assert_eq!((first.kind, first.message.as_str()), (ErrorKind::ResourceLimit,message));
+        let retry = attempt();
+        if depth == 2 {
+            assert_eq!(retry.message, message);
+            assert_eq!(s.continuation_bytes(), saved);
+        } else {
+            assert_eq!(retry.kind, ErrorKind::Trap);
+            assert!(s.continuation_bytes() < saved);
+        }
+    }
+    for name in ["run_plain","run_caught"] {
+        let (mut s, i) = throwing::load(policy, None);
+        let (_token, value, saved) = throwing::captured(&mut s, i, name);
+        let action = if name == "run_plain" { "resume" } else { "resume_throw" };
+        assert_eq!(throwing::call(&mut s, i, action, &[value,Value::I32(29)]).unwrap(),
+                   RunOutcome::Returned(vec![Value::I32(29)]));
+        println!("{saved} {}", s.continuation_bytes());
+    }
+    let e = Engine::new(Config::default()).unwrap();
+    let m = e.compile(&std::fs::read(std::env::args_os().nth(1).unwrap()).unwrap()).unwrap();
+    for inject in [false, true] {
+        let mut s = Store::new(&e);
+        let inst = Linker::new(&e).instantiate(&mut s,&m).unwrap();
+        let mut args = vec![];
+        for action in ["new", "first", "second", "resume"] {
+            let result = cross::call(&mut s, inst, action, &args).unwrap();
+            let RunOutcome::Returned(values) = result else { panic!() };
+            args = values;
+            s.collect().unwrap();
+            println!("{}", s.continuation_bytes());
+            if inject && action == "first" {
+                let tag = s.create_tag(FuncType::default()).unwrap();
+                let ex = s.create_exception(tag,&[]).unwrap();
+                let values = [Value::Ref(RefValue::Exn(ex)), args[0]];
+                assert_eq!(cross::call(&mut s, inst, "inject", &values).unwrap(), RunOutcome::Exception(ex));
+                s.collect().unwrap();
+                println!("{}", s.continuation_bytes());
+                break;
+            }
+        }
+        if !inject { assert_eq!(args,[Value::I32(-11)]); }
+    }
+}
+"""
+
+
+def measure(root, tmp):
+    result = subprocess.run(
+        ["cargo", "build", "--locked", "--message-format=json", "--lib"], cwd=root,
+        text=True, stdout=subprocess.PIPE, check=True,
+    )
+    artifacts = (json.loads(line) for line in result.stdout.splitlines())
+    lib = next(Path(file) for a in artifacts if a["reason"] == "compiler-artifact"
+               and a["target"]["name"] == "wtime_runtime" for file in a["filenames"] if file.endswith(".rlib"))
+    parts = []
+    for module, case in (("cross", "p118"), ("throwing", "p119")):
+        path = root / f"tests/performance/{case}.rs"
+        source = path.read_text().split("#[test]", 1)[0].split("use wtime_runtime::*;", 1)[1]
+        source = source.replace("\nfn ", "\npub fn ").replace("const BYTES:", "pub const BYTES:")
+        parts.append(f"#[allow(dead_code)] mod {module} {{use wtime_runtime::*;\n{source}\n}}")
+    text = "\n".join(parts) + MEASURE
+    (tmp / "src").mkdir()
+    (tmp / "fixtures").symlink_to(root / "tests/fixtures", target_is_directory=True)
+    source = tmp / "src/measure.rs"
+    source.write_text(text)
+    binary = tmp / "measure"
+    subprocess.run(["rustc", "--edition=2024", "-o", binary, source, "-L", f"dependency={lib.parent}/deps",
+                    "--extern", f"wtime_runtime={lib}"], cwd=root, check=True)
+    numbers = subprocess.check_output([binary, tmp / "boundary.wasm"], text=True, timeout=30).split()
+    if len(numbers) != 15 or not all(0 < int(n) < 1 << 32 for n in numbers):
+        raise AssertionError(f"unexpected continuation charges: {numbers}")
+    print("Rust continuation charges", *numbers, flush=True)
+    return numbers
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("--goosew")
+    parser.add_argument("--wtime-aot")
+    parser.add_argument("--runner", type=Path, default=Path("build/wtime-conformance"))
+    args = parser.parse_args()
+    root = args.reference.resolve() / "crates/wtime-runtime"
+    rust = subprocess.run(["cargo", "test", "--locked", "--all-features", "--test", "performance",
+                           "--", "p116::", "p117::", "p118::", "p119::"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
+    print(rust.stdout, end="")
+    if "12 passed; 0 failed; 0 ignored;" not in rust.stdout:
+        raise AssertionError("unexpected number of continuation tests")
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        boundary = tmp / "boundary.wasm"
+        subprocess.run([args.runner, "encode", "tests/fixtures/continuations/boundary.wat",
+                        "-o", boundary], check=True)
+        charges = measure(root, tmp)
+        exe = build_test(tmp, "continuation_api", build.find_goosew(args.goosew),
+                         build.find_prev_wtime_aot(args.wtime_aot))
+        subprocess.run([exe, "--allow-files", "/", "--", root / "tests/fixtures/performance", *charges, boundary],
+                       check=True, timeout=60)
+
+
+if __name__ == "__main__":
+    main()
