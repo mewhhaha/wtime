@@ -585,17 +585,21 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     if op == 0 {
         let start = alloc_shared_buffer(reserve);
         if start <= 0 { return start; }
-        let bytes = reserve-4096-n;
-        if bytes > 0 && store_protect(start+4096+n,bytes,0) != 0 {
+        // The guest may use one-byte pages. Only mprotect needs rounding.
+        let committed = (n+4095)&-4096;
+        let bytes = reserve-4096-committed;
+        if bytes > 0 && store_protect(start+4096+committed,bytes,0) != 0 {
             let _ = free_buffer(start,reserve);
             return -12;
         }
+        buffer_set(start+8,n);
         return start+4096;
     }
     if base <= 4096 { return -22; }
     if op == 1 {
         if n > 0 && store_protect(base,n,3) != 0 { return -12; }
         buffer_set(base-4096,buffer_get(base-4096)+1);
+        buffer_set(base-4088,n);
         return 0;
     }
     if op == 2 { return buffer_get(base-4096); }
@@ -619,6 +623,7 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
         return 0;
     }
     if op == 8 { return free_buffer(base-4096,reserve); }
+    if op == 9 { return buffer_get(base-4088); }
     return -22;
 }
 

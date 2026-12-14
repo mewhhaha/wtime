@@ -138,7 +138,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
-| wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Optional instrumentation, additional text diagnostics and embedding interactions remain open. |
+| wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Optional instrumentation, additional text diagnostics and native thread parity remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
@@ -359,6 +359,14 @@ Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated 
 The interpreter uses Store-local slot numbers for raw handles. They expire at collection. Use rooted references across collections. Reclamation compacts live pages and shortens the backing buffer. The process may retain capacity.
 
 For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_host(..., memory_views=True)` with the private Linux linker. Create 64 KiB-page memory32 regions with `create_view_memory` inside `with_view_store`. Only the requested pages alias the shared arena. Serialize accesses, reserve a disjoint destination until `restore_view` and call `close_memory_views` after the Store callback returns. The views own the mappings until that final close. A private buffer detaches on successful growth, including zero-page growth. A shared alias keeps its original extent. The test verifies byte exchanges, cross-page reads, recovery of the original arena and the absence of the mapping operation from the public compiler.
+
+### Cross-Store memory and embedding interactions
+
+On Linux x64, run `python3 -B scripts/check_interactions.py /path/to/rust-checkout`. The [adapter](../scripts/check_interactions.py) runs the seven original `interactions.rs` tests at `2fe6f48`, then records their 11 Wasm modules by instrumenting the Rust encoder in a temporary directory. The [Goose harness](../src/test_interactions.goose) uses these bytes for the corresponding Store assertions. They cover collection with constructor operands and suspended descriptors, exact compact imports through guest and host providers, continuation binding and consumption, prompt selection, exception unwinding, nominal suspension types and shared memory64 with one-byte pages. The host checks empty saved continuation buffers and zero live objects after collection. Rust checks its own continuation byte counter.
+
+Inside `with_view_store`, call `share_memory` on a shared memory export. The first call moves its current contents to a Linux shared mapping. `with_imported_memory` supplies a fresh Store and a Store-local handle for the duration of a callback. The owner and importer must use the same Engine. Access is serialized. After a worker process exits, join it and call `sync_shared_memory` before using the owner again. The owner releases its mappings with `close_memory_views`. The test verifies that a worker reads 12, writes 100 and the guest sees 100. Additional checks cover a flat memory, private memory rejection, cross-engine rejection, growth under the owner's Store budget, a cross-page write and an expired handle.
+
+The mapping supports at most 4 GiB. Rust uses a native thread and allows independent Stores to retain an imported memory beyond the original Store's lifetime. The Goose test uses a joined worker process and a scoped import. Simultaneous access, independently retained handles and larger reservations remain open.
 
 These host ports exercise the interpreter Store. The [native collector](#native-gc-stack-maps-on-linux-x64) has separate tests.
 

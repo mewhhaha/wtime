@@ -173,3 +173,92 @@ fn close_memory_views(views: MemoryViews&) -> wtype::Error {
     views.owner = 0;
     return wtype::err_ok();
 }
+
+// A shared capability is valid within its owner's view scope. Imported
+// Stores run one at a time. Join a worker and synchronize any growth
+// before using the owner again.
+struct ShareableMemory {
+    owner: HostHandle = HostHandle {},
+}
+
+fn share_memory(s: Store&, views: MemoryViews&, h: HostHandle) -> ShareableMemory,wtype::Error {
+    if !views.running || views.owner != s.store_id || !handle_valid(s,h,wtype::ExternalKind.Memory,s.mems.len) {
+        return ShareableMemory {},wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
+    }
+    let mem = s.mems[h.addr];
+    if !mem.ty.shared { return ShareableMemory {},wtype::err_new(wtype::ErrorKind.Host,"memory is not shared"); }
+    if mem.view_base != 0 { return ShareableMemory { h },wtype::err_ok(); }
+    if mem.byte_len > 4294967296 {
+        return ShareableMemory {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"shared view exceeds 4 GiB");
+    }
+    let base = view_io(0,0,mem.byte_len as i64,0);
+    if base <= 0 { return ShareableMemory {},wtype::err_new(wtype::ErrorKind.Host,"Linux view reservation unavailable"); }
+
+    // Migrate the current bytes only once. Sparse memory can have very
+    // few committed chunks even when its logical size reaches 4 GiB.
+    if mem.is_flat0 {
+        for word,i in s.fast_mem0 {
+            if word == 0 { continue; }
+            for j in 4 { let _ = view_io(4,base,i*4+j,(word >> ((8*j) as u32)) & 255); }
+        }
+        s.fast_mem0.clear();
+        s.mems[h.addr].is_flat0 = false;
+    } else {
+        for key,i in s.mem_keys {
+            if s.mem_used[i] == 0 || (key >> 44) != h.addr { continue; }
+            let start = ((key & 0x0FFFFFFFFFFF) << MEM_CHUNK_SHIFT) as i64;
+            let left = (mem.byte_len as i64)-start;
+            if left <= 0 { continue; }
+            let length = if left < MEM_CHUNK_SIZE { left } else { MEM_CHUNK_SIZE };
+            for j in length {
+                let b = s.mem_chunks[s.mem_vals[i]+j];
+                if b != 0 { let _ = view_io(4,base,start+j,b); }
+            }
+        }
+    }
+    views.regions.push(Reservation { h.addr,base });
+    s.mems[h.addr].view_base = base;
+    return ShareableMemory { h },wtype::err_ok();
+}
+
+fn sync_shared_memory(s: Store&, views: const MemoryViews&, memory: ShareableMemory) -> wtype::Error {
+    let h = memory.owner;
+    if !views.running || views.owner != s.store_id || !view_memory(s,h) || !s.mems[h.addr].ty.shared {
+        return wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
+    }
+    let mem = s.mems[h.addr];
+    let length = view_io(9,mem.view_base,0,0);
+    if length < 0 || (length as u64) < mem.byte_len {
+        return wtype::err_new(wtype::ErrorKind.Host,"invalid shared memory length");
+    }
+    if (length as u64) > mem.byte_len {
+        let pages = (length as u64) >> mem.ty.page_size_log2;
+        let _,grew = mem_grow(s,h.addr,pages-mem.cur_pages);
+        if !grew { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"store memory budget exceeded"); }
+    }
+    return wtype::err_ok();
+}
+
+// Construct the importing Store inside the callback scope. It cannot
+// retain a raw mapping after the owner has released its reservations.
+fn with_imported_memory<Run>(eng: const Engine&, s: Store&, views: const MemoryViews&, memory: ShareableMemory) -> wtype::Error {
+    if eng.engine_id != s.engine_id { return wtype::err_new(wtype::ErrorKind.Host,"shared memory engine mismatch"); }
+    let sync = sync_shared_memory(s,views,memory);
+    if !wtype::err_is_ok(sync) { return sync; }
+    let source = s.mems[memory.owner.addr];
+    var other = Store {};
+    store_init(other,eng);
+    // A worker must not grow the region past the owner's remaining budget.
+    let budget = reserve_objects(other,1);
+    if !wtype::err_is_ok(budget) { return budget; }
+    other.limits.max_store_memory_bytes = s.limits.max_store_memory_bytes - (s.total_mem_bytes-source.byte_len);
+    var ty = source.ty;
+    ty.limits.min = source.cur_pages;
+    let addr,err = mem_alloc(other,ty);
+    if !wtype::err_is_ok(err) { return err; }
+    other.fast_mem0.clear();
+    other.mems[addr].is_flat0 = false;
+    other.mems[addr].view_base = source.view_base;
+    Run(other,handle(other,wtype::ExternalKind.Memory,addr));
+    return sync_shared_memory(s,views,memory);
+}
