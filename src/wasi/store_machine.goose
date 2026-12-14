@@ -115,7 +115,6 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
         if !component && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
-            if ty.has_descriptor || ty.has_describes { return false; }
             if ty.comp_kind != wtype::CompositeKind.Func && !waot::store_object_type(ty.comp_kind) { return false; }
         }
         // The context keeps global reference words live for the entire

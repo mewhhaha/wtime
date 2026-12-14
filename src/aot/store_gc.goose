@@ -171,9 +171,16 @@ fn gc_read(m: const wdec::Module&, a: X64Asm&, storage: wtype::StorageType, sign
 // ABI 5 aligns fields in declaration order up to eight bytes.
 // All offsets are computed once when lowering the type section.
 fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
-    offsets: const u32[:], slot: u32, count: u32, failed: i64, spectre: bool) {
+    offsets: const u32[:], slot: u32, count: u32, failed: i64, null_trap: i64, spectre: bool) {
     let ty = m.subtypes[ins.a];
-    var bytes: u32 = 8;
+    if ty.has_descriptor {
+        // Leave the descriptor in the recorded stack slot until after
+        // gc_reserve. The collecting host may rewrite it during allocation.
+        x64_mov_rm(a,true,RAX,RSP,0);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_E,null_trap);
+    }
+    var bytes: u32 = if ty.has_descriptor { 16 } else { 8 };
     if ty.len1 > 0 {
         let last = ty.start1+ty.len1-1;
         bytes = (offsets[last]+gc_width(m,m.fields[last].storage)+7)&0xfffffff8;
@@ -181,14 +188,21 @@ fn store_struct_new(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     x64_mov_ri32(a,RCX,bytes);
     gc_reserve(a,slot,count,failed,spectre);
     x64_mov_rr(a,true,RDI,RDX);
-    if ins.opcode == 0xfb01 {
+    let defaults = ins.opcode == 0xfb01 || ins.opcode == 0xfb21;
+    if defaults {
         if bytes > 8 {
             x64_add_ri(a,true,RDI,8);
             x64_mov_ri32(a,RCX,(bytes-8)>>3);
             x64_xor_rr(a,false,RAX,RAX);
             a.code.append("\xf3\x48\xab"); // rep stosq
         }
-    } else {
+    }
+    if ty.has_descriptor {
+        x64_pop(a,RAX);
+        gc_compress(a,RAX);
+        x64_mov_mr(a,false,RDX,8,RAX);
+    }
+    if !defaults {
         for j in ty.len1 {
             let at = ty.start1+ty.len1-1-j;
             let storage = m.fields[at].storage;
@@ -292,7 +306,15 @@ fn store_match_type(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot
 // Leave the operand in place for casts and for both branch successors.
 // The validator has already checked that the hierarchies agree.
 fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
-    h: wtype::HeapType, nullable: bool, hit: i64, miss: i64, spectre: bool) {
+    h: wtype::HeapType, nullable: bool, hit: i64, miss: i64, spectre: bool, descriptor_trap: i64 = -1) {
+    if descriptor_trap >= 0 {
+        // Even a nullable cast traps on a null descriptor. Keep the
+        // compressed identity in R8 while checking the object's type.
+        x64_pop(a,R8);
+        x64_test_rr(a,true,R8,R8);
+        x64_jcc(a,CC_E,descriptor_trap);
+        x64_shift_imm(a,true,5,R8,1);
+    }
     x64_mov_rm(a,true,RAX,RSP,0);
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,if nullable { hit } else { miss });
@@ -305,7 +327,7 @@ fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
         x64_jmp(a,miss);
         return;
     }
-    let defined = k == wtype::HeapKind.Defined || k == wtype::HeapKind.ExactDefined;
+    let defined = store_indexed(k);
     if defined && m.subtypes[h.idx].comp_kind == wtype::CompositeKind.Func {
         if spectre { store_fence(a); }
         x64_mov_rm(a,false,RDX,RAX,16);
@@ -335,6 +357,12 @@ fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
         if defined {
             x64_shift_imm(a,false,5,RDX,3);
             store_match_type(a,m,h,slots[h.idx],miss,spectre);
+            if descriptor_trap >= 0 {
+                if spectre { store_fence(a); }
+                x64_mov_rm(a,false,RDX,RAX,8);
+                x64_cmp_rr(a,false,RDX,R8);
+                x64_jcc(a,CC_NE,miss);
+            }
         }
     }
     x64_jmp(a,hit);

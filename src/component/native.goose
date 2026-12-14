@@ -109,7 +109,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
 // engine registry before checking a provider from another module.
 fn native_table_type(t: wtype::TableType, ids: const u32[:]) -> wtype::TableType {
     var ty = t;
-    if ty.element.heap.kind == wtype::HeapKind.Defined {
+    if waot::store_indexed(ty.element.heap.kind) {
         ty.element.heap.idx = ids[ty.element.heap.idx];
     }
     return ty;
@@ -144,17 +144,18 @@ fn native_global_matches(eng: const wrt::Engine&, m: const wdec::Module&, ids: c
     if target.value.kind != wtype::ValKind.Ref { return true; }
     var a = source.ty.value.ref_type;
     var b = target.value.ref_type;
-    if b.heap.kind == wtype::HeapKind.ExactDefined { return false; }
     if target.mutable {
-        if b.heap.kind == wtype::HeapKind.Defined { b.heap.idx = ids[b.heap.idx]; }
+        if waot::store_indexed(b.heap.kind) { b.heap.idx = ids[b.heap.idx]; }
         return a == b;
     }
-    if a.heap.kind == wtype::HeapKind.Defined {
-        if b.heap.kind == wtype::HeapKind.Defined {
+    if waot::store_indexed(a.heap.kind) {
+        if waot::store_indexed(b.heap.kind) {
             if a.nullable && !b.nullable { return false; }
+            let exact = b.heap.kind == wtype::HeapKind.ExactDefined;
+            if exact && a.heap.kind != wtype::HeapKind.ExactDefined { return false; }
             let actual = wrt::CanonicalTypeId { eng.engine_id,a.heap.idx };
             let wanted = wrt::CanonicalTypeId { eng.engine_id,ids[b.heap.idx] };
-            let ok,err = wrt::canonical_subtype(eng,actual,wanted,false,waot::MAX_SUBTYPE_DEPTH);
+            let ok,err = wrt::canonical_subtype(eng,actual,wanted,exact,waot::MAX_SUBTYPE_DEPTH);
             return ok && wtype::err_is_ok(err);
         }
         a.heap = wtype::heap_abstract(source.family);
@@ -224,7 +225,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             }
             let length = binary::u32le(inst.native_frames,(offset as i64)+8);
             if t.element.heap.kind != table.ty.element.heap.kind || t.element.nullable != table.ty.element.nullable ||
-                (t.element.heap.kind == wtype::HeapKind.Defined && t.element.heap.idx != table.ty.element.heap.idx) ||
+                (waot::store_indexed(t.element.heap.kind) && t.element.heap.idx != table.ty.element.heap.idx) ||
                 t.index_type != table.ty.index_type ||
                 t.limits.min > length || (t.limits.has_max &&
                 (!table.ty.limits.has_max || table.ty.limits.max > t.limits.max)) {
@@ -358,8 +359,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             if ex.index < m.imported_globals { value.cell = refs[m.imported_funcs+ex.index]; }
             if ty.value.kind == wtype::ValKind.Ref {
                 let h = ty.value.ref_type.heap;
-                if h.kind == wtype::HeapKind.ExactDefined { return link_error("unsupported native global type"); }
-                if h.kind == wtype::HeapKind.Defined {
+                if waot::store_indexed(h.kind) {
                     let k = m.subtypes[h.idx].comp_kind;
                     value.family = if k == wtype::CompositeKind.Array { wtype::HeapKind.Array }
                         else if k == wtype::CompositeKind.Struct { wtype::HeapKind.Struct } else { wtype::HeapKind.Func };

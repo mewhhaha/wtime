@@ -20,6 +20,7 @@ fn store_heap_tag(k: wtype::HeapKind) -> u8 {
     if k == wtype::HeapKind.I31 { return 5; }
     if k == wtype::HeapKind.Struct { return 6; }
     if k == wtype::HeapKind.Defined { return 14; }
+    if k == wtype::HeapKind.ExactDefined { return 15; }
     if k == wtype::HeapKind.Array { return 7; }
     if k == wtype::HeapKind.None { return 8; }
     if k == wtype::HeapKind.NoFunc { return 9; }
@@ -31,8 +32,12 @@ fn store_function_heap(k: wtype::HeapKind) -> bool {
     return k == wtype::HeapKind.Func || k == wtype::HeapKind.NoFunc;
 }
 
+fn store_indexed(k: wtype::HeapKind) -> bool {
+    return k == wtype::HeapKind.Defined || k == wtype::HeapKind.ExactDefined;
+}
+
 fn store_function_ref(m: const wdec::Module&, h: wtype::HeapType) -> bool {
-    if h.kind == wtype::HeapKind.Defined {
+    if store_indexed(h.kind) {
         return h.idx < m.subtypes.len && m.subtypes[h.idx].comp_kind == wtype::CompositeKind.Func;
     }
     return store_function_heap(h.kind);

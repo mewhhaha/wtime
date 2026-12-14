@@ -4,7 +4,18 @@ use std::io::{self, BufRead};
 use wtime_aot_host::{Engine, Instance, Linker, Module, Store, Val};
 
 fn main() {
-    let engine = Engine::default();
+    let collect = std::env::args().nth(1).as_deref() == Some("--gc");
+    let engine = if collect {
+        use wtime_aot_host::{Collector, Config};
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .wasm_custom_descriptors(true)
+            .gc_heap_initial_size(64 * 1024);
+        Engine::new(&cfg).unwrap()
+    } else {
+        Engine::default()
+    };
     let mut store = Store::new(&engine, ());
     let mut linker = Linker::new(&engine);
     let mut instance: Option<Instance> = None;
@@ -41,6 +52,15 @@ fn main() {
                     .instance(&mut store, words.next().unwrap(), instance.unwrap())
                     .unwrap();
             }
+            "get" => {
+                let name = words.next().unwrap();
+                let g = instance.unwrap().get_global(&mut store, name).unwrap();
+                let Val::AnyRef(Some(r)) = g.get(&mut store) else {
+                    panic!("{name}")
+                };
+                assert!(r.as_struct(&store).unwrap().is_some());
+                println!("ok structref:nonnull");
+            }
             "invoke" => {
                 let name = words.next().unwrap();
                 let f = instance.unwrap().get_func(&mut store, name).unwrap();
@@ -49,6 +69,7 @@ fn main() {
                     .map(|arg| {
                         let (kind, bits) = arg.split_once(':').unwrap();
                         match kind {
+                            "anyref" if bits == "null" => Val::AnyRef(None),
                             "v128" => Val::V128(bits.parse().unwrap()),
                             "i32" => Val::I32(bits.parse::<u32>().unwrap() as i32),
                             "i64" => Val::I64(bits.parse::<u64>().unwrap() as i64),
@@ -70,6 +91,13 @@ fn main() {
                             Val::I64(x) => print!(" i64:{}", x as u64),
                             Val::F32(x) => print!(" f32:{x}"),
                             Val::F64(x) => print!(" f64:{x}"),
+                            Val::AnyRef(None) => print!(" anyref:null"),
+                            Val::AnyRef(Some(r)) if r.as_struct(&store).unwrap().is_some() => {
+                                print!(" structref:nonnull")
+                            }
+                            Val::AnyRef(Some(r)) if r.as_array(&store).unwrap().is_some() => {
+                                print!(" arrayref:nonnull")
+                            }
                             Val::FuncRef(None) => print!(" funcref:null"),
                             Val::FuncRef(Some(_)) => print!(" funcref:nonnull"),
                             _ => panic!("unexpected result"),
@@ -80,5 +108,11 @@ fn main() {
             }
             _ => panic!("{line}"),
         }
+    }
+    if collect {
+        assert!(
+            store.gc_count() > 0,
+            "stress call did not trigger a collection"
+        );
     }
 }

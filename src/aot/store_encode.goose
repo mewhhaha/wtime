@@ -35,7 +35,7 @@ fn store_write_value(m: const wdec::Module&, out: u8[>..]&, v: wtype::ValType, p
         if tag >= 3 { plan.gc = true; }
         out.push(if v.ref_type.nullable { 1 } else { 0 });
         out.push(tag);
-        if tag == 14 {
+        if tag == 14 || tag == 15 {
             let idx = v.ref_type.heap.idx;
             binary::write_u32le(out,idx);
         }
@@ -53,9 +53,13 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
         binary::write_u32le(types,group.len as u32);
         for j in group.len {
             let ty = m.subtypes[group.start+j];
-            if ty.has_descriptor || ty.has_describes { return false; }
             if ty.has_super || !ty.final_ { plan.gc = true; }
-            types.push(if ty.final_ { 1 } else { 0 });
+            var flags: u8 = if ty.final_ { 1 } else { 0 };
+            if ty.has_descriptor { flags = flags|2; }
+            if ty.has_describes { flags = flags|4; }
+            types.push(flags);
+            if ty.has_descriptor { binary::write_u32le(types,ty.descriptor); }
+            if ty.has_describes { binary::write_u32le(types,ty.describes); }
             types.push(if ty.has_super { 1 } else { 0 });
             if ty.has_super { binary::write_u32le(types,ty.supertype); }
             let offset = machine.len;
@@ -65,7 +69,9 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
                     types.push(1);
                     binary::write_u32le(types,ty.len1 as u32);
                 } else { types.push(2); }
-                var pos: u32 = 8;
+                // The implicit descriptor occupies the first compressed
+                // reference slot. Only declared fields appear in metadata.
+                var pos: u32 = if ty.has_descriptor { 12 } else { 8 };
                 for at in ty.start1..ty.start1+ty.len1 {
                     let field = m.fields[at];
                     if field.storage.kind == wtype::StorageKind.I8 { types.push(0); }
@@ -149,7 +155,7 @@ fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
     if tag == 255 { return false; }
     out.push(if ty.element.nullable { 1 } else { 0 });
     out.push(tag);
-    if tag == 14 { binary::write_u32le(out,ty.element.heap.idx); }
+    if tag == 14 || tag == 15 { binary::write_u32le(out,ty.element.heap.idx); }
     binary::write_u64le(out,ty.limits.min);
     out.push(if ty.limits.has_max { 1 } else { 0 });
     if ty.limits.has_max { binary::write_u64le(out,ty.limits.max); }
@@ -189,9 +195,12 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     if m.elem_exprs.len > 2097152 { return false; }
     var ranges: u32 = 0;
     for el in m.elements {
-        if el.mode == wdec::SegmentModeKind.Passive && store_heap_tag(el.ref_type.heap.kind) >= 3 {
+        // Typed function segments resolve through the instance's function
+        // directory just like funcref segments. Their slots are not GC roots.
+        if el.mode == wdec::SegmentModeKind.Passive && !store_function_ref(m,el.ref_type.heap) &&
+            store_heap_tag(el.ref_type.heap.kind) >= 3 {
             if store_heap_tag(el.ref_type.heap.kind) == 255 { return false; }
-            if el.ref_type.heap.kind == wtype::HeapKind.Defined &&
+            if store_indexed(el.ref_type.heap.kind) &&
                 !store_object_type(m.subtypes[el.ref_type.heap.idx].comp_kind) { return false; }
             plan.gc = true;
             plan.elem_offsets.push(plan.elem_bytes);

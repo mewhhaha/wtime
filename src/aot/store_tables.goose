@@ -31,7 +31,7 @@ fn store_global_get(a: X64Asm&, m: const wdec::Module&, index: u32) {
 // Evaluate each initializer exactly once. Nested constructors use the
 // same stack representation and allocation rules as function bodies.
 fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
-    plan: const StorePlan&, failed: i64, spectre: bool) -> bool {
+    plan: const StorePlan&, failed: i64, null_trap: i64, spectre: bool) -> bool {
     if expr.len < 2 || expr.len > 4096 { return false; }
     for j in expr.start..expr.start+expr.len-1 {
         let ins = m.insns[j];
@@ -50,8 +50,8 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         } else if op == 0x23 { store_global_get(a,m,ins.a); }
         else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
         else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
-        else if op == 0xfb00 || op == 0xfb01 {
-            store_struct_new(a,m,ins,plan.fields,plan.slots[ins.a],plan.canon_count,failed,spectre);
+        else if op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21 {
+            store_struct_new(a,m,ins,plan.fields,plan.slots[ins.a],plan.canon_count,failed,null_trap,spectre);
         } else if op >= 0xfb06 && op <= 0xfb08 {
             store_array_new(a,m,ins,plan.slots[ins.a],plan.canon_count,failed,spectre);
         } else if op == 0xfb1a || op == 0xfb1b {
@@ -67,10 +67,10 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
 }
 
 fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: bool,
-    plan: const StorePlan&, failed: i64) -> bool {
+    plan: const StorePlan&, failed: i64, null_trap: i64) -> bool {
     for table,i in m.tables {
         if !table.has_init { continue; }
-        if !store_ref_expr(a,m,table.init,plan,failed,spectre) { return false; }
+        if !store_ref_expr(a,m,table.init,plan,failed,null_trap,spectre) { return false; }
         store_table_desc(a,m.imported_tables+(i as u32),RDX);
         x64_mov_rm(a,true,RDI,RDX,0);
         x64_mov_rm(a,false,RCX,RDX,8);
@@ -81,7 +81,7 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
             let at = plan.elem_offsets[i];
             if at >= 0 {
                 for j in el.items_len {
-                    if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,spectre) { return false; }
+                    if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
                     x64_mov_rm(a,true,RDI,R15,184);
                     x64_mov_mr(a,true,RDI,(at+8*j) as i32,RAX);
                 }
@@ -106,7 +106,7 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         x64_add_rr(a,true,RDI,RAX);
         for j in el.items_len {
             x64_push(a,RDI);
-            if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,spectre) { return false; }
+            if !store_ref_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
             x64_pop(a,RDI);
             a.code.append("\x48\xab");
         }

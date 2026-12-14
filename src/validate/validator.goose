@@ -1199,7 +1199,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
         let ins = m.insns[ip];
         let op = ins.opcode;
         if st.record_roots && (op == 0x10 || op == 0x11 || (op >= 0x13 && op <= 0x15) || op == 0xfb00 || op == 0xfb01 ||
-            (op >= 0xfb06 && op <= 0xfb0a)) {
+            op == 0xfb20 || op == 0xfb21 || (op >= 0xfb06 && op <= 0xfb0a)) {
             record_operands(m,st,ip);
         }
 
@@ -2386,7 +2386,10 @@ fn validate_module_sections(
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
     var st = ValState { record_vectors: true, collect_bounds: true, .. };
     for ty in m.subtypes {
-        if ty.comp_kind == wtype::CompositeKind.Array || ty.comp_kind == wtype::CompositeKind.Struct {
+        // Non-final function hierarchies also require the native type
+        // display, including modules that only re-export a subtype.
+        if ty.comp_kind == wtype::CompositeKind.Array || ty.comp_kind == wtype::CompositeKind.Struct ||
+            ty.has_super || !ty.final_ {
             st.record_roots = true;
             break;
         }

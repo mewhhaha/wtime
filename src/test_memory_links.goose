@@ -1,6 +1,12 @@
 // Feed fresh native images to the same core linker used by wtime-run.
 // Commands are tab separated so export names may contain spaces.
 import std;
+import binary;
+import wasi.store_machine;
+import wasi.native;
+import aot.store_metadata;
+import aot.store_layout;
+import aot.store_elf;
 import os;
 import types.error;
 import types.features;
@@ -38,6 +44,59 @@ fn first_line(text: const u8[:]) -> const u8[:] {
 
 fn reject(kind: u32, addr: u32) -> wtype::Error {
     return wtype::err_new(wtype::ErrorKind.Host,"unexpected callback");
+}
+
+// A test-only native peer can inspect a managed result before the next
+// allocation. No raw address is returned to the caller or the interpreter.
+fn show_reference(inst: const wcomp::ComponentInstance&, value: u64, func: bool) {
+    if func {
+        if value == 0 { print("ok funcref:null"); }
+        else { print("ok funcref:nonnull"); }
+        return;
+    }
+    if value == 0 { print("ok anyref:null"); return; }
+    var header: u32[1] = [0];
+    if inst.native_heap == 0 || value < (inst.native_heap as u64) || (value&7) != 0 ||
+        value >= inst.native_cursor || wwasi::native_store_sync(header,value as i64,0) != 0 { exit(13); }
+    if (header[0]&7) == 0 { print("ok structref:nonnull"); }
+    else if (header[0]&7) == 2 { print("ok arrayref:nonnull"); }
+    else { exit(14); }
+}
+
+fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, arg: const u8[:]) {
+    let ex = inst.native_funcs[id];
+    let entry = inst.native_modules[ex.module_id-1];
+    let desc = inst.native_data[entry.start..entry.start+96];
+    let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { exit(15); }
+    let ty = m.subtypes[meta.func_types[ex.func_index]];
+    if ty.len2 != 1 || m.val_types[ty.start2].kind != wtype::ValKind.Ref { exit(16); }
+    if arg == "anyref:null" {
+        if ty.len1 != 1 || m.val_types[ty.start1].kind != wtype::ValKind.Ref ||
+            !m.val_types[ty.start1].ref_type.nullable { exit(17); }
+    } else if arg.len != 0 || ty.len1 != 0 { exit(18); }
+    var trampoline: u64 = 0;
+    for item,i in m.exports {
+        if item.kind == wtype::ExternalKind.Func && item.index == ex.func_index {
+            trampoline = code.exports[meta.export_slots[i]];
+        }
+    }
+    if trampoline == 0 { exit(19); }
+    let at = ex.index*inst.native_stride;
+    let layout = inst.native_layouts[ex.index];
+    let offset = layout.floor-65536;
+    wwasi::put64(inst.native_frames,at+320,layout.base+(offset as u64));
+    wwasi::put64(inst.native_frames,at+328,layout.base+(offset as u64)+512);
+    wwasi::put64(inst.native_frames,at+offset,0);
+    wcomp::activate_native(inst,ex.index);
+    let status = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,
+        trampoline,ex.code,wrt::HOST_COMPONENT,reject);
+    wcomp::activate_native(inst,-1);
+    if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
+    show_reference(inst,binary::u64le(inst.native_frames,at+offset+512),waot::store_function_ref(m,m.val_types[ty.start2].ref_type.heap));
 }
 
 fn main() {
@@ -91,12 +150,23 @@ fn main() {
                     wrt::store_define_link(s,name,wcomp::member_name(inst.bindings,i),wcomp::core_external(b));
                 }
             }
-        } else if op == "invoke" {
+        } else if op == "get" {
+            let pos = wcomp::binding_index(inst.bindings,group,word(line,at),wcomp::CORE_GLOBAL,false);
+            if pos < 0 { exit(20); }
+            let cell = inst.native_globals[inst.bindings.members[pos].index].cell;
+            let offset = (cell-inst.native_layouts[0].base) as i64;
+            show_reference(inst,binary::u64le(inst.native_frames,offset),false);
+        } else if op == "invoke" || op == "inspect" {
             let field = word(line,at);
             let pos = wcomp::binding_index(inst.bindings,group,field,wcomp::CORE_FUNC,false);
             if pos < 0 { write_stderr(field); exit(7); }
             let func = s.funcs[inst.bindings.members[pos].index];
             if number(word(line,at)) != (func.host_results_len as u64) { exit(8); }
+            if op == "inspect" {
+                let arg = if at < line.len { word(line,at) } else { "" };
+                invoke_reference(s,inst,func.host_id,arg);
+                continue;
+            }
             s.stack.clear();
             while at < line.len {
                 let arg = word(line,at);

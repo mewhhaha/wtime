@@ -59,18 +59,18 @@ fn store_supported(m: const wdec::Module&) -> bool {
                 (bt != -64 && bt < -5 && (bt < -22 || bt > -13)) { return false; }
         } else if op >= 0xfb14 && op <= 0xfb19 {
             let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
-            if store_heap_tag(h.kind) == 255 && h.kind != wtype::HeapKind.ExactDefined { return false; }
+            if store_heap_tag(h.kind) == 255 { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) &&
-            (op < 0xfe00 || op > 0xfe4e) { return false; }
+            (op < 0xfb20 || op > 0xfb26) && (op < 0xfe00 || op > 0xfe4e) { return false; }
     }
     return true;
 }
 
 fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i64, done: i64,
-    start_debit: u64, fuel_trap: i64, spectre: bool, table_trap: i64, plan: const StorePlan&) -> bool {
+    start_debit: u64, fuel_trap: i64, spectre: bool, table_trap: i64, null_trap: i64, plan: const StorePlan&) -> bool {
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     x64_mov_rr(a,true,R15,RDI);
@@ -84,11 +84,11 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
             continue;
         }
         if g.ty.value.kind == wtype::ValKind.Ref || m.insns[g.init.start].opcode == 0x23 {
-            if !store_ref_expr(a,m,g.init,plan,alloc_fail,spectre) { return false; }
+            if !store_ref_expr(a,m,g.init,plan,alloc_fail,null_trap,spectre) { return false; }
         } else { x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init)); }
         x64_mov_mr(a,true,R14,((m.imported_globals+i)*8) as i32,RAX);
     }
-    if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail) { return false; }
+    if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail,null_trap) { return false; }
     let multiple = m.imported_memories+m.memories.len > 1;
     for d,i in m.data {
         if d.mode == wdec::SegmentModeKind.Passive { continue; }
@@ -270,12 +270,31 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     }
     a.collect = -1; // constant expressions use a separate initializer stack
     x64_bind(a,init);
-    if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,plan) { return false; }
+    if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,traps.bad_call,plan) { return false; }
     var flags: u32 = if m.has_start { 8 } else { 0 };
     if plan.gc { flags = flags|1; }
     if plan.threads { flags = flags|4; }
     let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);
+}
+
+fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {
+    let hex = "0123456789abcdef";
+    out.push('"');
+    for b in name {
+        if b == '"' || b == '\\' { out.push('\\'); out.push(b); }
+        else if b == 0 { out.append("\\0"); }
+        else if b == 9 { out.append("\\t"); }
+        else if b == 10 { out.append("\\n"); }
+        else if b == 13 { out.append("\\r"); }
+        else if b < 32 || b == 127 {
+            out.append("\\u{");
+            if b >= 16 { out.push(hex[b>>4]); }
+            out.push(hex[b&15]);
+            out.push('}');
+        } else { out.push(b); }
+    }
+    out.push('"');
 }
 
 fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, component: bool = false) -> bool {
@@ -284,6 +303,18 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
     let _, err = wrt::engine_compile_single(eng,raw,true);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
+    // ABI 5 has no exactness bit on function imports. Never weaken the
+    // link requirement by serializing such a declaration as a plain import.
+    for imp in eng.pool.imports {
+        if imp.kind == wdec::ImportKindTag.ExactFunc {
+            error.append("wtime-aot x64 compile failed: x64: only plain function imports are supported (got ");
+            store_quoted_name(error,wdec::mod_slice(eng.pool,imp.module_span));
+            error.append("::");
+            store_quoted_name(error,wdec::mod_slice(eng.pool,imp.name_span));
+            error.push(')');
+            return false;
+        }
+    }
     if profile.isa != 0 || !store_emit(eng,profile,elf,component) {
         error.append("unsupported x64 Store module");
         return false;

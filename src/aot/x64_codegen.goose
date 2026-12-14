@@ -526,8 +526,8 @@ fn x64_compile_func(
             store_table_grow(a,m,ins.a);
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
             return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
-        } else if store && (op == 0xfb00 || op == 0xfb01) {
-            store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,spectre);
+        } else if store && (op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21) {
+            store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,spectre);
             x64_push(a,RAX);
         } else if store && op >= 0xfb02 && op <= 0xfb05 {
             store_struct_access(a,m,ins,field_offsets,traps.bad_call,spectre);
@@ -552,16 +552,27 @@ fn x64_compile_func(
             x64_xor_rr(a,false,RAX,RAX);
             x64_bind(a,done);
             x64_mov_mr(a,true,RSP,0,RAX);
-        } else if store && (op == 0xfb16 || op == 0xfb17) {
+        } else if store && op == 0xfb22 {
+            x64_pop(a,RAX);
+            x64_test_rr(a,true,RAX,RAX);
+            x64_jcc(a,CC_E,traps.bad_call);
+            if spectre { store_fence(a); }
+            x64_mov_rm(a,false,RAX,RAX,8);
+            gc_expand(a,false);
+            x64_push(a,RAX);
+        } else if store && (op == 0xfb16 || op == 0xfb17 || op == 0xfb23 || op == 0xfb24) {
             let hit = x64_new_label(a);
-            store_ref_check(a,m,store_slots,wdec::heap_immediate(ins),op == 0xfb17,hit,traps.bad_call,spectre);
+            store_ref_check(a,m,store_slots,wdec::heap_immediate(ins),op == 0xfb17 || op == 0xfb24,
+                hit,traps.bad_call,spectre,if op >= 0xfb23 { traps.bad_call } else { -1 });
             x64_bind(a,hit);
-        } else if store && (op == 0xfb18 || op == 0xfb19) {
+        } else if store && (op == 0xfb18 || op == 0xfb19 || op == 0xfb25 || op == 0xfb26) {
             let target = blocks[blocks.len-1-(ins.a as i64)];
             let taken = if target.is_loop { target.start_lbl } else { target.end_lbl };
             let next = x64_new_label(a);
+            let success = op == 0xfb18 || op == 0xfb25;
             store_ref_check(a,m,store_slots,wdec::cast_target(ins),(ins.aux&2) != 0,
-                if op == 0xfb18 { taken } else { next },if op == 0xfb18 { next } else { taken },spectre);
+                if success { taken } else { next },if success { next } else { taken },
+                spectre,if op >= 0xfb25 { traps.bad_call } else { -1 });
             x64_bind(a,next);
         } else if store && (op == 0xfb1a || op == 0xfb1b) {
             store_convert_ref(a,op == 0xfb1a,alloc_fail,spectre);

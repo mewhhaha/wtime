@@ -54,10 +54,10 @@ LAYOUT_GAPS = {
 }
 UNSUPPORTED = (
     "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
-    "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
-    "exact_defined_enforced_in_host_global_table_and_imports",
 )
 STORE_CASES = (
+    "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
+    "exact_defined_enforced_in_host_global_table_and_imports",
     "host_and_guest_notifications_share_one_wait_queue",
     "shared_memory_multithreaded_atomics_wait_notify_and_grow",
     "cross_instance_tail_calls_preserve_the_suspended_callers_context",
