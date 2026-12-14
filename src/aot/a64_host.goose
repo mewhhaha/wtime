@@ -29,8 +29,10 @@ fn a64_memory_access(a: A64Asm&, op: u16, wide: bool, offset: u64, trap: i64) {
         0xB9000001,0xF9000001,0xB9000001,0xF9000001,
         0x39000001,0x79000001,0x39000001,0x79000001,0xB9000001
     ];
-    let code = codes[op-0x28];
-    if op >= 0x36 { a64_pop_x22(a,1); }
+    let vector = op == 0xFD00 || op == 0xFD0B;
+    let code: u32 = if vector { 0 } else { codes[op-0x28] };
+    if op == 0xFD0B { a64_emit(a,0x3CC106C0); } // ldr q0,[x22],#16
+    else if !vector && op >= 0x36 { a64_pop_x22(a,1); }
     a64_pop_x22(a,0);
     if !wide { a64_mov_rr(a,false,0,0); }
     if offset != 0 {
@@ -38,11 +40,18 @@ fn a64_memory_access(a: A64Asm&, op: u16, wide: bool, offset: u64, trap: i64) {
         a64_emit(a,0xAB020000); // adds x0,x0,x2
         a64_bcond(a,2,trap);
     }
-    a64_mov_imm64(a,2,(1 as u64)<<(code>>30));
+    a64_mov_imm64(a,2,if vector { 16 } else { (1 as u64)<<(code>>30) });
     a64_range(a,0,2,trap);
     a64_add_rr(a,true,0,19,0);
-    a64_emit(a,code);
-    if op < 0x36 { a64_push_x22(a,0); }
+    if op == 0xFD00 {
+        a64_emit(a,0x3DC00000); // ldr q0,[x0]
+        a64_sub_imm(a,true,22,22,16);
+        a64_emit(a,0x3D8002C0); // str q0,[x22]
+    } else if op == 0xFD0B { a64_emit(a,0x3D800000); } // str q0,[x0]
+    else {
+        a64_emit(a,code);
+        if op < 0x36 { a64_push_x22(a,0); }
+    }
 }
 
 fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8) {
@@ -135,12 +144,12 @@ fn a64_wasi_io(a: A64Asm&, write: bool, wide: bool) {
     a64_host_return(a);
 }
 
-fn a64_write_stdout(a: A64Asm&, trap: i64) {
+fn a64_write_fd(a: A64Asm&, fd: u32, trap: i64) {
     let retry = a64_new_label(a);
     let done = a64_new_label(a);
     a64_bind(a,retry);
     a64_cmp(a,2,31,0,done);
-    a64_mov_imm64(a,0,1);
+    a64_mov_imm64(a,0,fd);
     a64_syscall(a,64);
     a64_emit(a,0xB100101F); // cmn x0,#4
     a64_bcond(a,0,retry);
@@ -178,8 +187,66 @@ fn a64_decimal(a: A64Asm&, signed: bool, trap: i64) {
     }
     a64_bind(a,write);
     a64_sub_rr(a,true,2,6,1);
-    a64_write_stdout(a,trap);
+    a64_write_fd(a,1,trap);
     a64_frame(a,32,false);
+}
+
+let ARM_CLOCK_ORIGIN: u32 = 960;
+let ARM_CLOCK_STEP: u32 = 968;
+
+// Linux clock_gettime, X0 = clock ID on entry and nanoseconds on return.
+fn a64_timestamp(a: A64Asm&) {
+    a64_frame(a,16,true);
+    a64_get_sp(a,1);
+    a64_syscall(a,113);
+    a64_ldr64_uoff(a,0,31,0);
+    a64_ldr64_uoff(a,1,31,8);
+    a64_frame(a,16,false);
+    a64_mov_imm64(a,2,1000000000);
+    a64_mul(a,true,0,0,2);
+    a64_add_rr(a,true,0,0,1);
+}
+
+fn a64_clock(a: A64Asm&, wasi: bool, wall: bool) {
+    let done = a64_new_label(a);
+    let absolute = a64_new_label(a);
+    let ready = a64_new_label(a);
+    if wasi {
+        a64_pop_x22(a,9);
+        a64_pop_x22(a,0);
+        a64_pop_x22(a,10);
+        a64_mov_rr(a,false,10,10);
+    } else { a64_mov_imm64(a,10,if wall { 0 } else { 1 }); }
+    a64_ldr64_uoff(a,11,26,ARM_CLOCK_STEP);
+    a64_mov_imm64(a,0,if wasi { 2 } else { 0 });
+    a64_add_imm(a,true,1,11,1);
+    a64_cmp(a,1,31,0,done);
+    if wasi {
+        a64_mov_imm64(a,0,21);
+        a64_mov_imm64(a,1,8);
+        a64_range(a,9,1,done);
+        a64_mov_imm64(a,0,28);
+        a64_mov_imm64(a,1,1);
+        a64_cmp(a,10,1,8,done);
+    }
+    a64_mov_rr(a,true,0,10);
+    a64_timestamp(a);
+    a64_cmp(a,10,31,0,absolute);
+    a64_ldr64_uoff(a,1,26,ARM_CLOCK_ORIGIN);
+    a64_sub_rr(a,true,0,0,1);
+    a64_bind(a,absolute);
+    a64_cmp(a,11,31,0,ready);
+    a64_udiv(a,true,0,0,11);
+    a64_mul(a,true,0,0,11);
+    a64_bind(a,ready);
+    if wasi {
+        a64_add_rr(a,true,9,19,9);
+        a64_str64_uoff(a,0,9,0);
+        a64_mov_imm64(a,0,0);
+    }
+    a64_bind(a,done);
+    a64_push_x22(a,0);
+    a64_host_return(a);
 }
 
 fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wide: bool, trap: i64) -> bool {
@@ -190,6 +257,11 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
         let kind = m.val_types[ft.start1+i].kind;
         if kind != wtype::ValKind.I32 && kind != wtype::ValKind.I64 { return false; }
     }
+    if group == "env" && ft.len1 == 0 && ft.len2 == 1 && m.val_types[ft.start2].kind == wtype::ValKind.I64 &&
+        (name == "gs_os_clock_ns" || name == "gs_os_time_ns" || name == "bench_clock") {
+        a64_clock(a,false,name == "gs_os_time_ns");
+        return true;
+    }
     if ft.len2 == 1 && m.val_types[ft.start2].kind != wtype::ValKind.I32 { return false; }
     if (group == "wasi_snapshot_preview1" && name == "proc_exit") || (group == "goose" && name == "exit") {
         if ft.len1 != 1 || ft.len2 != 0 { return false; }
@@ -198,13 +270,43 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
         a64_b(a,trap);
         return true;
     }
+    if group == "env" && ft.len2 == 0 && (name == "gs_os_write_stdout" || name == "gs_os_write_stderr") {
+        if ft.len1 == 2 {
+            a64_pop_x22(a,2);
+            a64_pop_x22(a,1);
+        } else if ft.len1 == 1 && m.val_types[ft.start1].kind == wtype::ValKind.I64 {
+            a64_pop_x22(a,1);
+            a64_mov_imm64(a,2,32);
+            a64_lsrv(a,true,2,1,2);
+            a64_mov_rr(a,false,1,1);
+        } else { return false; }
+        a64_range(a,1,2,trap);
+        a64_add_rr(a,true,1,19,1);
+        a64_write_fd(a,if name == "gs_os_write_stdout" { 1 } else { 2 },trap);
+        a64_host_return(a);
+        return true;
+    }
     if group == "goose" && ft.len2 == 0 {
         if (name == "print_i64" || name == "print_u64") && ft.len1 == 1 {
             a64_decimal(a,name == "print_i64",trap);
+        } else if name == "print_bool" && ft.len1 == 1 {
+            let no = a64_new_label(a);
+            let write = a64_new_label(a);
+            a64_pop_x22(a,0);
+            a64_mov_rr(a,false,0,0);
+            a64_cmp(a,0,31,0,no);
+            a64_rodata(a,1,"true");
+            a64_mov_imm64(a,2,4);
+            a64_b(a,write);
+            a64_bind(a,no);
+            a64_rodata(a,1,"false");
+            a64_mov_imm64(a,2,5);
+            a64_bind(a,write);
+            a64_write_fd(a,1,trap);
         } else if name == "newline" && ft.len1 == 0 {
             a64_rodata(a,1,"\n");
             a64_mov_imm64(a,2,1);
-            a64_write_stdout(a,trap);
+            a64_write_fd(a,1,trap);
         } else if name == "write" && ft.len1 == 2 {
             a64_pop_x22(a,2);
             a64_pop_x22(a,1);
@@ -212,10 +314,14 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
             if !wide { a64_mov_rr(a,false,1,1); }
             a64_range(a,1,2,trap);
             a64_add_rr(a,true,1,19,1);
-            a64_write_stdout(a,trap);
+            a64_write_fd(a,1,trap);
         } else if name == "abort" { a64_b(a,trap); }
         else { return false; }
         a64_host_return(a);
+        return true;
+    }
+    if group == "wasi_snapshot_preview1" && name == "clock_time_get" && ft.len1 == 3 && ft.len2 == 1 {
+        a64_clock(a,true,false);
         return true;
     }
     if group == "wasi_snapshot_preview1" && (name == "fd_read" || name == "fd_write") {
@@ -262,7 +368,7 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool)
         let mem = m.memories[0];
         let shift = mem.page_size_log2;
         limit = if mem.index_type == wtype::IndexType.I64 {
-            if library { 1 << 44 } else { 17179869184 }
+            if library { 1 << 44 } else { 1 << 36 }
         } else if shift == 0 { 0xffffffff } else { 4294967296 };
         if mem.limits.has_max && mem.limits.max < (limit>>shift) { limit = mem.limits.max<<shift; }
         if mem.limits.min > (limit>>shift) { return false; }

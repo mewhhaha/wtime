@@ -197,6 +197,13 @@ fn a64_bl(a: A64Asm&, lbl: i64) {
 }
 
 fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
+    // A conditional branch has only 19 displacement bits. Trap landings
+    // near the beginning of a large image can require a full B immediate.
+    if a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144 {
+        a64_emit(a,0x54000040 | ((cond as u32)^1));
+        a64_b(a,lbl);
+        return;
+    }
     a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 2, cond: cond });
     let c32: u32 = cond;
     a64_emit(a, 0x54000000 | c32);

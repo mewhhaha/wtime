@@ -96,7 +96,7 @@ fn a64_number_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         a64_add_imm(a,true,22,22,8);
         a64_mov_rr(a,true,2,0);
         a64_add_imm(a,true,1,26,ARM_DIGITS);
-        a64_write_stdout(a,trap);
+        a64_write_fd(a,1,trap);
     } else {
         let k = m.val_types[ty.start2].kind;
         if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { return false; }

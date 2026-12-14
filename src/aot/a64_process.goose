@@ -44,7 +44,33 @@ fn a64_next_arg(a: A64Asm&, missing: i64) {
     a64_sub_imm(a,true,10,10,1);
 }
 
+fn a64_parse_number(a: A64Asm&, bad: i64) {
+    let digit = a64_new_label(a);
+    let end = a64_new_label(a);
+    a64_mov_imm64(a,0,0);
+    a64_mov_imm64(a,2,10);
+    a64_mov_imm64(a,3,1844674407370955161);
+    a64_emit(a,0x39400181); // ldrb w1,[x12]
+    a64_cmp(a,1,31,0,bad);
+    a64_bind(a,digit);
+    a64_emit(a,0x38401581); // ldrb w1,[x12],#1
+    a64_cmp(a,1,31,0,end);
+    a64_sub_imm(a,false,1,1,48);
+    a64_cmp(a,1,2,2,bad);
+    a64_cmp(a,0,3,8,bad);
+    a64_mul(a,true,0,0,2);
+    a64_emit(a,0xAB010000); // adds x0,x0,x1
+    a64_bcond(a,2,bad);
+    a64_b(a,digit);
+    a64_bind(a,end);
+}
+
 fn a64_options(a: A64Asm&) {
+    a64_mov_imm64(a,0,1);
+    a64_timestamp(a);
+    a64_str64_uoff(a,0,26,ARM_CLOCK_ORIGIN);
+    let deny = a64_new_label(a);
+    let coarse = a64_new_label(a);
     let again = a64_new_label(a);
     let files = a64_new_label(a);
     let env = a64_new_label(a);
@@ -62,8 +88,22 @@ fn a64_options(a: A64Asm&) {
     a64_sub_imm(a,true,10,10,1);
     a64_bind(a,again);
     a64_next_arg(a,finish);
-    a64_option(a,"--",files);
+    a64_option(a,"--",deny);
     a64_b(a,finish);
+    a64_bind(a,deny);
+    a64_option(a,"--no-clock",coarse);
+    a64_mov_imm64(a,0,0xffffffffffffffff);
+    a64_str64_uoff(a,0,26,ARM_CLOCK_STEP);
+    a64_b(a,again);
+    a64_bind(a,coarse);
+    a64_option(a,"--clock-coarsen-ns",files);
+    a64_next_arg(a,bad);
+    a64_parse_number(a,bad);
+    a64_cmp(a,0,31,0,bad);
+    a64_add_imm(a,true,1,0,1);
+    a64_cmp(a,1,31,0,bad);
+    a64_str64_uoff(a,0,26,ARM_CLOCK_STEP);
+    a64_b(a,again);
     a64_bind(a,files);
     a64_option(a,"--allow-files",env);
     a64_next_arg(a,bad);
@@ -95,24 +135,7 @@ fn a64_options(a: A64Asm&) {
     a64_bind(a,output);
     a64_option(a,"--output-limit",rest);
     a64_next_arg(a,bad);
-    let digit = a64_new_label(a);
-    let end = a64_new_label(a);
-    a64_mov_imm64(a,0,0);
-    a64_mov_imm64(a,2,10);
-    a64_mov_imm64(a,3,1844674407370955161);
-    a64_emit(a,0x39400181); // ldrb w1,[x12]
-    a64_cmp(a,1,31,0,bad);
-    a64_bind(a,digit);
-    a64_emit(a,0x38401581); // ldrb w1,[x12],#1
-    a64_cmp(a,1,31,0,end);
-    a64_sub_imm(a,false,1,1,48);
-    a64_cmp(a,1,2,2,bad);
-    a64_cmp(a,0,3,8,bad);
-    a64_mul(a,true,0,0,2);
-    a64_emit(a,0xAB010000); // adds x0,x0,x1
-    a64_bcond(a,2,bad);
-    a64_b(a,digit);
-    a64_bind(a,end);
+    a64_parse_number(a,bad);
     a64_str64_uoff(a,0,26,ARM_OUTPUT);
     a64_b(a,again);
     a64_bind(a,bad);

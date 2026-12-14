@@ -296,6 +296,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
             } else if op == 0xFC0A || op == 0xFC0B {
                 a64_bulk(a,op == 0xFC0B,wide,a.traps[2]);
+            } else if op == 0xFD00 || op == 0xFD0B {
+                a64_memory_access(a,op,wide,ins.u64_val,a.traps[2]);
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);
                 a64_push_x22(a,0);
@@ -376,6 +378,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 else if k == 8 { cond = 10; } else { cond = 2; }
                 a64_cset(a, 0, cond);
                 a64_push_x22(a, 0);
+            } else if op == 0x67 || op == 0x68 || op == 0x79 || op == 0x7A {
+                let sf: u32 = if op >= 0x79 { 0x80000000 } else { 0 };
+                a64_pop_x22(a,0);
+                if op == 0x68 || op == 0x7A { a64_emit(a,sf|0x5AC00000); } // rbit
+                a64_emit(a,sf|0x5AC01000); // clz
+                a64_push_x22(a,0);
             } else if (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) {
                 let w64 = op >= 0x7C;
                 let k = if w64 { op - 0x7C } else { op - 0x6A };
@@ -540,12 +548,10 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
 
     // Standalone Linux AArch64 _start
     a64_bind(a, entry_lbl);
-    if labels.len > 0 || num_labels.len > 0 {
-        a64_map(a,8192,trap_lbl);
-        a64_mov_rr(a,true,26,0);
-        a64_get_sp(a,25);
-        a64_options(a);
-    }
+    a64_map(a,8192,trap_lbl);
+    a64_mov_rr(a,true,26,0);
+    a64_get_sp(a,25);
+    a64_options(a);
     if (labels.len > 0 && !a64_private_init(a,lib,32,ARM_GLOBALS,trap_lbl)) ||
         (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");

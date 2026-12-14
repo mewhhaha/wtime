@@ -11,7 +11,21 @@ import tempfile
 
 
 def replay_arm(source):
-    """Run the ARM binaries already compiled by two x64 integration tests."""
+    """Replay the clock policy and two cross-compiled cases on ARM64."""
+    start = source.index("fn standalone_x64_clock_policy()")
+    end = source.index("#[test]", start)
+    clock = source[start:end]
+    if clock.count('["--backend", "x64"]') != 1 or clock.count("Command::new(&exe)") != 2:
+        raise RuntimeError("Unexpected clock policy test")
+    clock = clock.replace('["--backend", "x64"]', '["--backend", "aarch64"]')
+    clock = clock.replace('Command::new(&exe)', 'Command::new(env!("WTIME_QEMU")).arg(&exe)')
+    # Rust's ARM64 emitter accepts --timing-json but does not publish
+    # the file. Preserve the clock checks and report this difference.
+    if clock.count("assert!(timing.is_file());") != 1:
+        raise RuntimeError("Unexpected timing sidecar assertion")
+    clock = clock.replace("assert!(timing.is_file());",
+                          'eprintln!("ARM64 timing JSON present = {}", timing.is_file());')
+    source = source[:start] + clock + source[end:]
     replacements = (
         ('Command::new(&exe_x64)', 'Command::new(env!("WTIME_QEMU")).arg(&exe_a64)', 3),
         ('let mut child = Command::new(&binary)', 'let mut child = Command::new(env!("WTIME_QEMU")).arg(&binary_a64)', 1),
@@ -30,7 +44,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime checkout at 2fe6f48")
     parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
-    parser.add_argument("--qemu", help="also replay the two cross-compiled standalone cases with qemu-aarch64")
+    parser.add_argument("--qemu", help="also replay three standalone cases with qemu-aarch64")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("x64_cli.rs requires Linux x86-64")
@@ -70,11 +84,12 @@ def main() -> int:
                 cwd=root, check=True,
             )
             result = subprocess.run(
-                [replay, "--test-threads=1", "standalone_goose_os_search", "standalone_x64_goose_remove"],
+                [replay, "--test-threads=1", "--nocapture", "standalone_goose_os_search", "standalone_x64_goose_remove",
+                 "standalone_x64_clock_policy"],
                 cwd=root, timeout=120, stdout=subprocess.PIPE,
             )
             print(result.stdout.decode(), flush=True)
-            if result.returncode or b"2 passed; 0 failed; 0 ignored" not in result.stdout:
+            if result.returncode or b"3 passed; 0 failed; 0 ignored" not in result.stdout:
                 return 1
         return 0
 
