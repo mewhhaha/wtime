@@ -357,11 +357,19 @@ The [control planner](../src/runtime/compact_control.goose) records parameter an
 
 The P040 comparison uses an integer-only predicate. Both Rust and Goose accepted 627 plans containing 131 block records and declined four plans. The comparison includes every recorded position and arity, the work and byte charges, exact and one-short limits, and 11 changes to a multi-value loop plan that must fail verification. The two-parameter, two-result loop consumed four units of signature work. With only three units remaining the predicate was never called. These checks cover planning and verification. The default interpreter still uses its Decoded control path.
 
+#### Compact call bindings
+
+The [direct call planner](../src/runtime/compact_calls.goose) builds the function signature directory in import and definition order. It charges every import and definition, all parameter and result types, and the temporary directory alongside the retained bindings. After linking, each numeric binding records the target generation and both canonical signatures. Imported functions can have a subtype of the expected signature. Reference signatures leave an empty slot. Resolution checks the current Store, instance, source, handle, signature and host status.
+
+The [indirect call cache](../src/runtime/compact_indirect.goose) accepts up to 256 sites, with two targets per site. It checks the current handle before every lookup. Misses go to the canonical subtype registry. Only successful queries can replace a target. Callers supply the function selected by the current table or reference. These are optional library operations. Default execution does not allocate or dispatch through the plans.
+
+Run `python3 -B scripts/check_bindings.py /path/to/rust-checkout`. The [adapter](../scripts/check_bindings.py) runs the six P041 and P042 library tests and observes 160 original modules and two generated modules at the site limit and one above. Both implementations matched on 650 signatures, 279 sites and 55 binding slots in 12 instances. Probing each site in the linked cases with every function forward and backward yielded 154 hits, 98 accepted misses, 168 rejections and 70 evictions. The [Goose checks](../src/test_bindings.goose) also exercise corrupt metadata, stale handles and two links of a single consumer to different guest exports. The adapter supplies host functions for function imports. The failing start and the consumer that imports a table contribute module metadata only.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 175 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 181 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -374,6 +382,7 @@ The following comparisons select 175 distinct library tests alongside Goose chec
 | [Compact instruction storage](#compact-instruction-storage) | 13 |
 | [Compact source maps](#compact-source-maps) | 3 |
 | [Compact block signatures](#compact-block-signatures) | 3 |
+| [Compact call bindings](#compact-call-bindings) | 6 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -386,7 +395,7 @@ The following comparisons select 175 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 55 names include 54 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 49 names include 48 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
