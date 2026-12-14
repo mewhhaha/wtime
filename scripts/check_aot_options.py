@@ -75,6 +75,62 @@ def compare(oracle, goose, tmp):
         raise AssertionError(f"{failures} different results")
 
 
+def validation_errors(oracle, goose, tmp):
+    # Exercise decode, validation and admission errors independently of the
+    # standalone x64 corpus. No guest code should be generated in these cases.
+    prefix = bytes.fromhex("0061736d01000000 010401600000 03020100")
+    modules = (b"", prefix + bytes.fromhex("0a050103001a0b"),  # drop on an empty stack
+               prefix + bytes.fromhex("0a08010601d186037f0b"))  # 50,001 locals
+    count = 0
+    for i, raw in enumerate(modules):
+        source = f"invalid-{i}.wasm"
+        (tmp / source).write_bytes(raw)
+        for backend in ("x64", "aarch64", "c", "rust"):
+            for base in ([source, "-o", "invalid-out"], ["build", source, "--cache", "invalid-cache"]):
+                flags = [*base, "--backend", backend, "--cdylib"]
+                expected = run(oracle, flags, tmp)
+                actual = run(goose, flags, tmp)
+                if not expected[0] or not expected[2] or actual != expected or (tmp / "invalid-out").exists():
+                    raise AssertionError((flags, expected, actual))
+                count += 1
+    print(f"Matched {count} direct and cached module errors across four backends", flush=True)
+
+
+def native_admission(oracle, goose, tmp):
+    # Keep alternate encodings that the text encoders normalize differently.
+    cases = {
+        "result-tag": "0105016000017f 0d03010000",
+        "imported-tag": "0105016000017f 0206010000040000",
+        "forward-descriptor": "0109024d015f004c005f00",
+        "continuation-result": "01050160000168",
+        "continuation-null": "010401600000 03020100 0a07010500d0681a0b",
+        "imported-memory": "020801016d0167020001",
+        "suspend": "010401600000 03020100 0d03010000 0a06010400e2000b",
+        "continuation-global": "0606016800d0680b",
+        "element-ref-func": "04050170010202 090c010441000b02d2000bd2000b",
+    }
+    count = 0
+    for name, sections in cases.items():
+        source = name + ".wasm"
+        (tmp / source).write_bytes(bytes.fromhex("0061736d01000000 " + sections))
+        for backend in ("x64", "aarch64"):
+            for library in (False, True):
+                for cached in (False, True):
+                    results = []
+                    for i, compiler in enumerate((oracle, goose)):
+                        flags = (["build", source, "--cache", f"admission-cache-{i}"] if cached
+                                 else [source, "-o", "invalid-out"])
+                        flags.extend(["--backend", backend])
+                        if library:
+                            flags.append("--cdylib")
+                        results.append(run(compiler, flags, tmp))
+                    status = 1 if name == "element-ref-func" else 4
+                    if results[0] != results[1] or results[0][0] != status or (tmp / "invalid-out").exists():
+                        raise AssertionError((flags, results))
+                    count += 1
+    print(f"Matched {count} native executable and library admission diagnostics", flush=True)
+
+
 def callbacks(oracle, goose, tmp):
     forms = ["(param i64)", "(param f64)", "(param externref i64)", "(param i32 i32)",
              "(param externref externref i64)", "(result i32 i64)", "(param v128)", "(result v128)"]
@@ -343,6 +399,8 @@ def main():
         numeric_imports(args.oracle.resolve(), args.aot.resolve(), tmp, args.qemu)
         if args.native_only:
             return
+        validation_errors(args.oracle.resolve(), args.aot.resolve(), tmp)
+        native_admission(args.oracle.resolve(), args.aot.resolve(), tmp)
         callbacks(args.oracle.resolve(), args.aot.resolve(), tmp)
         source = tmp / "sample.wat"
         source.write_text("""(module

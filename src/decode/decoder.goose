@@ -1108,7 +1108,7 @@ fn decode_with_body_filter(
                         let vt, ev = decode_val_type(s);
                         if !wtype::err_is_ok(ev) { return ev; }
                         if vt.kind != wtype::ValKind.Ref {
-                            return r_err(s, "element type must be reference type");
+                            return r_err(s, "invalid element type");
                         }
                         el.ref_type = vt.ref_type;
                     }

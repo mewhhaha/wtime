@@ -320,6 +320,9 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
         let st = m.subtypes[i];
         let g = m.type_groups[st.group_idx];
         let max_valid_idx = g.start + g.len;
+        if (st.has_descriptor && st.descriptor >= m.subtypes.len) || (st.has_describes && st.describes >= m.subtypes.len) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "descriptor type index out of bounds");
+        }
         if (!st.final_ || st.has_super) && !features.gc && !features.function_references {
             return disabled_feature();
         }
@@ -329,18 +332,18 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
             }
             let sup = m.subtypes[st.supertype];
             if sup.has_descriptor != st.has_descriptor || sup.has_describes != st.has_describes {
-                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor relation missing from subtype");
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor subtype square missing edge");
             }
             if sup.final_ {
                 return wtype::err_new(wtype::ErrorKind.Validation, "cannot extend final type");
             }
             if st.comp_kind != sup.comp_kind {
-                return wtype::err_new(wtype::ErrorKind.Validation, "subtype composite kind mismatch");
+                return wtype::err_new(wtype::ErrorKind.Validation, "supertype kind mismatch");
             }
             match st.comp_kind {
                 Func => {
                     if st.len1 != sup.len1 || st.len2 != sup.len2 {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "function subtype arity mismatch");
+                        return wtype::err_new(wtype::ErrorKind.Validation, "function subtype arity");
                     }
                     // Contravariant params, covariant results
                     for p in 0..st.len1 {
@@ -378,31 +381,31 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
             if !features.custom_descriptors {
                 return disabled_feature();
             }
-            if (st.descriptor as i64) >= max_valid_idx {
-                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor type index out of bounds");
-            }
             let d = m.subtypes[st.descriptor];
-            if st.comp_kind != wtype::CompositeKind.Struct || d.comp_kind != wtype::CompositeKind.Struct || st.final_ != d.final_ {
-                return wtype::err_new(wtype::ErrorKind.Validation, "descriptors require structs of matching finality");
-            }
-            if st.has_super && (!d.has_super || d.supertype != m.subtypes[st.supertype].descriptor) {
-                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor supertype mismatch");
-            }
             if !d.has_describes || (d.describes as i64) != i {
                 return wtype::err_new(wtype::ErrorKind.Validation, "descriptor reciprocity mismatch");
+            }
+            if st.comp_kind != wtype::CompositeKind.Struct || d.comp_kind != wtype::CompositeKind.Struct {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor must connect struct types");
+            }
+            if st.final_ != d.final_ {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor finality mismatch");
+            }
+            if st.has_super && (!d.has_super || d.supertype != m.subtypes[st.supertype].descriptor) {
+                return wtype::err_new(wtype::ErrorKind.Validation, "descriptor subtype square mismatch");
             }
         }
         if st.has_describes {
             if !features.custom_descriptors {
                 return disabled_feature();
             }
-            if st.describes >= i { return wtype::err_new(wtype::ErrorKind.Validation, "described type must precede descriptor"); }
+            if st.describes >= i { return wtype::err_new(wtype::ErrorKind.Validation, "describes must refer to preceding type"); }
             let target = m.subtypes[st.describes];
             if !target.has_descriptor || target.descriptor != i {
-                return wtype::err_new(wtype::ErrorKind.Validation, "missing reciprocal descriptor");
+                return wtype::err_new(wtype::ErrorKind.Validation, "describes reciprocity mismatch");
             }
             if st.has_super && (!target.has_super || target.supertype != m.subtypes[st.supertype].describes) {
-                return wtype::err_new(wtype::ErrorKind.Validation, "described supertype mismatch");
+                return wtype::err_new(wtype::ErrorKind.Validation, "describes subtype square mismatch");
             }
         }
         match st.comp_kind {
@@ -413,7 +416,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                 for p in 0..st.len1 {
                     let vt = m.val_types[st.start1 + p];
                     if !valid_group_value(m, vt, max_valid_idx) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "invalid parameter value type");
+                        return wtype::err_new(wtype::ErrorKind.Validation, "type reference beyond recursion group");
                     }
                     let err = validate_value_type(m, features, vt);
                     if !wtype::err_is_ok(err) { return err; }
@@ -421,7 +424,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                 for r in 0..st.len2 {
                     let vt = m.val_types[st.start2 + r];
                     if !valid_group_value(m, vt, max_valid_idx) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "invalid result value type");
+                        return wtype::err_new(wtype::ErrorKind.Validation, "type reference beyond recursion group");
                     }
                     let err = validate_value_type(m, features, vt);
                     if !wtype::err_is_ok(err) { return err; }
@@ -434,7 +437,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                 for f in 0..st.len1 {
                     let ft = m.fields[st.start1 + f];
                     if ft.storage.kind == wtype::StorageKind.Val && !valid_group_value(m, ft.storage.val_type, max_valid_idx) {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "invalid struct field type");
+                        return wtype::err_new(wtype::ErrorKind.Validation, "type reference beyond recursion group");
                     }
                     let err = validate_value_type(m, features, wtype::storage_unpacked(ft.storage));
                     if !wtype::err_is_ok(err) { return err; }
@@ -446,7 +449,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                 }
                 let ft = m.fields[st.start1];
                 if ft.storage.kind == wtype::StorageKind.Val && !valid_group_value(m, ft.storage.val_type, max_valid_idx) {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid array element type");
+                    return wtype::err_new(wtype::ErrorKind.Validation, "type reference beyond recursion group");
                 }
                 let err = validate_value_type(m, features, wtype::storage_unpacked(ft.storage));
                 if !wtype::err_is_ok(err) { return err; }
@@ -456,7 +459,7 @@ fn validate_types(m: const wdec::Module&, features: const wtype::FeatureSet&, ma
                     return disabled_feature();
                 }
                 if (st.cont_func as i64) >= max_valid_idx || m.subtypes[st.cont_func].comp_kind != wtype::CompositeKind.Func {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "continuation must reference function type");
+                    return wtype::err_new(wtype::ErrorKind.Validation, "expected function type");
                 }
             },
         }

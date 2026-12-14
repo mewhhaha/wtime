@@ -104,6 +104,12 @@ The end-to-end suite also builds [a decoder test program](../src/test_decoder.go
 
 ### Decoder and validator replay
 
+Run `RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_diagnostics.py /path/to/rust-checkout` after fetching all four suites. The [diagnostic comparison](../scripts/check_diagnostics.py) uses the pinned Rust `wast` library and the original MVP parser and normalization code to extract invalid and malformed cases from all 370 locked scripts. It runs both public CLIs on each binary with the same profile and compares the exit status and both output streams verbatim. It includes the 11 inputs accepted by the reference under current compatibility rules. Another 1,678 malformed text cases fail before encoding and remain part of the script suites.
+
+After the first 24-script comparison, 329 of 5,447 binary CLI observations still differed from Rust. All 5,447 now match. The changes distinguish an empty operand stack from a typed pop below a block boundary and report failures in the same order for array copies, continuation handlers and descriptor casts.
+
+Add `--oracle-aot "$RUST_AOT"` to replay the same binaries through x64 library compilation. The compiler always uses the current feature profile, so this run omits MVP. Both compilers now reject all 3,796 cases without writing a library. Of these, 3,793 return status 1 and three return status 4. The three exercise forward descriptor references and the two result-bearing tag cases in `exceptions/tag.wast`. A Store can host suspended computations. Standalone executables and ABI 8 libraries reject modules that require that support.
+
 The [frontend comparison](../scripts/check_frontend.py) replays 1,042 calls from 111 Rust v0.15.0 tests. Each record specifies the original module, feature set, limits and result including diagnostic text and byte offset. There are 545 decoder and 497 validator calls. The harness also sends each validator input to the streaming entrypoint. Custom budgets use full validation, and streaming failures retry a full decode to preserve error order. The decoder tests inspect returned fields including instruction offsets, custom section data, branch hints, descriptors, imports and element types.
 
 The fixture is part of the end-to-end suite. Regenerate it with `python3 -B scripts/check_frontend.py --capture` in a checkout with the Rust commit and Cargo available. This runs the original decoder and validator packages with temporary instrumentation in a disposable checkout. Normal replay requires neither Rust nor network access.
@@ -526,7 +532,15 @@ Run `python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime
 
 The regression tests also cover both paths of a conditional with a result, and a branch table with targets at different heights. The constant test checks all 64 bits before returning a boolean.
 
+Run `python3 -B scripts/check_standalone.py --oracle "$RUST_AOT" --oracle-cli "$RUST_CLI"` with WABT 1.0.42 and the locked core scripts. The [standalone comparison](../scripts/check_standalone.py) appends a Wasm driver to each qualifying module from 24 scalar and control scripts. It preserves the original function indices, checks integer and floating-point results in the guest, and runs each trap in a separate process. The six cases with external reference arguments use distinct i31 tokens converted to extern references.
+
+Both compilers passed 14,090 return checks, 34 setup actions and 95 traps. Before correction, 32 NaN conversion traps had the wrong diagnostic. Both `check` and direct x64 compilation also match the Rust diagnostics on all 664 invalid modules. The x64 compiler previously omitted the backend prefix in all 664 cases and 99 had an additional validator difference. The standalone comparison excludes 140 malformed text assertions and two exhaustion assertions. The locked interpreter suites cover those cases.
+
 #### AOT options and entry points
+
+The [option comparison](../scripts/check_aot_options.py) checks 24 direct and cached library build failures across x64, AArch64, C and Rust. It covers empty input, an empty-stack `drop` and a function declaring 50,001 locals. The last case exercises x64 admission status 4.
+
+Another 72 checks cover nine encodings on both native architectures, each as an executable and a library in both direct and cached builds. They include a result-bearing tag, an imported tag, an imported memory, a descriptor outside its recursion group, four uses of continuations and an explicit element expression with an invalid function index.
 
 The direct command defaults to a Rust guest project. The cached `build` command defaults to compiling that project with Cargo. Pass `--backend x64` or `--backend aarch64` to emit native Linux code directly. A standalone module runs its start section first and then its exported `_start`, if present. The export takes no arguments and returns either nothing or an i32 exit status. Modules without either entry point can still be libraries.
 

@@ -354,6 +354,65 @@ fn signature_type(out: u8[>..]&, ty: wtype::ValType) {
     out.append(" })");
 }
 
+fn continuation_heap(k: wtype::HeapKind) -> bool {
+    return k == wtype::HeapKind.Cont || k == wtype::HeapKind.NoCont;
+}
+
+fn continuation_value(v: wtype::ValType) -> bool {
+    return v.kind == wtype::ValKind.Ref && continuation_heap(v.ref_type.heap.kind);
+}
+
+// Only the Store compiler supplies the continuation runtime. A declaration
+// alone can require it, even when no function contains a suspend instruction.
+fn needs_continuation_host(m: const wdec::Module&) -> bool {
+    for tag in m.tags { if m.subtypes[tag.function].len2 != 0 { return true; } }
+    for ty in m.subtypes { if ty.comp_kind == wtype::CompositeKind.Cont { return true; } }
+    for vt in m.val_types { if continuation_value(vt) { return true; } }
+    for vt in m.local_types { if continuation_value(vt) { return true; } }
+    for field in m.fields {
+        if field.storage.kind == wtype::StorageKind.Val && continuation_value(field.storage.val_type) { return true; }
+    }
+    for g in m.globals { if continuation_value(g.ty.value) { return true; } }
+    for t in m.tables { if continuation_heap(t.ty.element.heap.kind) { return true; } }
+    for el in m.elements { if continuation_heap(el.ref_type.heap.kind) { return true; } }
+    for ins in m.insns {
+        if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 { return true; }
+        if continuation_heap(ins.heap_kind) || continuation_heap(ins.cast_kind) { return true; }
+        if (ins.opcode >= 2 && ins.opcode <= 4) || ins.opcode == 0x1f {
+            let block_type = ins.u64_val as! i64;
+            if block_type == -24 || block_type == -11 { return true; }
+        }
+    }
+    return false;
+}
+
+// Rust shares the x64 admission pass (including its error prefix) with AArch64.
+fn check_native_module(o: const Options&, m: const wdec::Module&) {
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Func { continue; }
+        var msg: u8[>..] = [];
+        msg.append("x64: only plain function imports are supported (got ");
+        option_quote(msg, wdec::mod_slice(m, imp.module_span));
+        msg.append("::");
+        option_quote(msg, wdec::mod_slice(m, imp.name_span));
+        msg.push(')');
+        option_error(o.build, 4, msg);
+    }
+    // Native type IDs can reference the current group or its predecessors.
+    // The validator has already checked reciprocity across the module.
+    for ty in m.subtypes {
+        if ty.has_descriptor {
+            let group = m.type_groups[ty.group_idx];
+            if ty.descriptor >= group.start + group.len {
+                option_error(o.build, 4, "x64: type reference outside recursion group");
+            }
+        }
+    }
+    if needs_continuation_host(m) {
+        option_error(o.build, 4, "x64: stack-switching requires StoreCdylib host runtime");
+    }
+}
+
 fn check_callbacks(o: const Options&, m: const wdec::Module&) {
     let native=o.backend=="x64" || o.backend=="aarch64";
     for imp in m.imports {

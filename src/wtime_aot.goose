@@ -29,6 +29,25 @@ fn fail_aot(code: i32, msg: const u8[:]) {
     exit(code);
 }
 
+fn fail_validation(backend: const u8[:], build: bool, err: const wtype::Error&) {
+    var msg: u8[>..] = [];
+    var code: i32 = 1;
+    if backend == "x64" {
+        if err.kind == wtype::ErrorKind.DisabledFeature || err.kind == wtype::ErrorKind.ResourceLimit {
+            code = 4;
+            msg.append("x64: ");
+        } else {
+            msg.append("invalid wasm: ");
+        }
+    } else if backend == "aarch64" {
+        msg.append("aarch64: validation failed: ");
+    } else {
+        msg.append("invalid module: ");
+    }
+    wtype::format_error(msg, err);
+    waot::option_error(build, code, msg);
+}
+
 // The previous compiler exposes whole-file reads only. The Linux launcher
 // supplies stat information before that read and resolves input symlinks.
 fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, raw: u8[>..]&) {
@@ -215,11 +234,7 @@ fn main() {
     let lims = wtype::limits_default();
     var m = wdec::Module {};
     let ed = wdec::decode_module(raw, feats, lims, m);
-    if !wtype::err_is_ok(ed) {
-        var msg: u8[>..] = [];
-        wtype::format_error(msg, ed);
-        fail_aot(1, msg);
-    }
+    if !wtype::err_is_ok(ed) { fail_validation(backend, is_build, ed); }
     // A Goose library needs its initializer before the first exported call.
     // Install it before validation so the normal Wasm start signature rule applies.
     if init_export.len > 0 {
@@ -234,13 +249,10 @@ fn main() {
         if !m.has_start { fail_aot(1, "initializer function not found"); }
     }
     let ev = wval::validate_for_codegen(m, feats, lims, false, backend == "x64");
-    if !wtype::err_is_ok(ev) {
-        var msg: u8[>..] = [];
-        wtype::format_error(msg, ev);
-        fail_aot(1, msg);
-    }
+    if !wtype::err_is_ok(ev) { fail_validation(backend, is_build, ev); }
 
     let admitting = clock_ns();
+    if native { waot::check_native_module(options, m); }
     if cdylib { waot::check_callbacks(options,m); }
     if native {
         for ex in m.exports {
