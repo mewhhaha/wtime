@@ -1,0 +1,60 @@
+// Test-only receiver for locally produced artifacts in private directories.
+// Rust accepts only its own producer for whole bundles. Ask the matching
+// Goose reader to validate the bundle and export its component and modules.
+// Rust imports each module through the public core ABI, then builds its own
+// bundle with the compiler disabled. Never transplant a producer fingerprint.
+fn runtime_only() -> Engine {
+    let mut cfg = Config::new();
+    cfg.enable_compiler(false);
+    Engine::new(&cfg).unwrap()
+}
+
+fn goose_compile(tmp: &TempDir, bytes: &[u8]) -> PathBuf {
+    let source = tmp.write_new("input.wasm", bytes);
+    let output = tmp.path().join("output.cwasm");
+    let status = Command::new(env!("CARGO_BIN_EXE_wtime-run"))
+        .arg("compile").arg(source).arg("-o").arg(&output).status().unwrap();
+    assert!(status.success());
+    output
+}
+
+fn goose_module(engine: &Engine, bytes: &[u8]) -> wtime_aot_host::Result<Module> {
+    let tmp = TempDir::new("core");
+    let data = fs::read(goose_compile(&tmp, bytes)).unwrap();
+    // SAFETY: this is our own fresh, trusted local compiler output.
+    unsafe { Module::deserialize(engine, data) }
+}
+
+fn record<'a>(input: &mut &'a [u8]) -> &'a [u8] {
+    let n = usize::try_from(u64::from_le_bytes(input[..8].try_into().unwrap())).unwrap();
+    let (data, rest) = input[8..].split_at(n);
+    *input = rest;
+    data
+}
+
+fn receive(engine: &Engine, path: &Path) -> wtime_aot_host::Result<PrecompiledBundle> {
+    let output = Command::new(env!("GOOSE_READER"))
+        .arg("--allow-files").arg(path.parent().unwrap()).arg("--")
+        .arg("--allow-precompiled").arg(path).arg("--extract").output().unwrap();
+    assert!(output.status.success(), "Goose reader: {}", String::from_utf8_lossy(&output.stderr));
+    let mut input = output.stdout.as_slice();
+    let component = record(&mut input);
+    let mut modules = Vec::new();
+    while !input.is_empty() {
+        let bytes = record(&mut input);
+        // SAFETY: trusted test files only, validated above by their own reader.
+        let module = unsafe { Module::deserialize(engine, bytes) }?;
+        assert_eq!(module.serialize()?, bytes);
+        modules.push(module);
+    }
+    let entries: Vec<_> = modules.iter().map(|m| (m.source_wasm_sha256().unwrap(), m)).collect();
+    let local = PrecompiledBundle::serialize(engine, component, &entries)?;
+    // SAFETY: our own bundle of the freshly produced test modules.
+    unsafe { PrecompiledBundle::deserialize(engine, local) }
+}
+
+fn goose_component(engine: &Engine, bytes: &[u8]) -> wtime_aot_host::Result<NativeComponent> {
+    let tmp = TempDir::new("source");
+    let path = goose_compile(&tmp, bytes);
+    NativeComponent::from_precompiled_bundle(engine, receive(engine, &path)?)
+}

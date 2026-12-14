@@ -4,9 +4,11 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 from test import ROOT, build_linux_test, build_test
 
@@ -118,7 +120,16 @@ def check(tmp, debug, elf):
     second = first + 40 + struct.unpack_from("<Q", bundle, first + 32)[0]
     change(bundle[:first] + bundle[second:] + bundle[first:second],
            "precompiled component bundle core module SHA-256 mismatch against embedded Wasm binary")
-    print("14 format, configuration, integrity, entry framing and source identity checks passed")
+    change(bundle[:92] + struct.pack("<I", 1) + bundle[96:second],
+           "precompiled component bundle has fewer core modules than component binary")
+    change(bundle[:92] + struct.pack("<I", 3) + bundle[96:] + bundle[first:second],
+           "precompiled component bundle contains extra unused core modules")
+    for pos, error in ((24, "configuration fingerprint mismatch with Engine"),
+                       (-17, "SHA-256 integrity check failed")):
+        flipped = bytearray(bundle)
+        flipped[pos] ^= 1
+        inspect(flipped, error="precompiled component bundle " + error)
+    print("18 format, configuration, integrity, entry framing and source identity checks passed")
 
 
 def compare_cli(tmp, rust, runner, conf, *, goose=False):
@@ -693,7 +704,57 @@ def check_consumer(tmp, rust, runner, consumer):
             result = subprocess.run([consumer, "--allow-files", tmp, "--", "--allow-precompiled", image],
                                     capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (0, b"ok\n", b""), result
-    print("Separate Goose consumer called fma and combine in fresh Stores with both compilers")
+    print("Both producers passed engine, profile, limit, reserialization and fresh Store checks")
+
+
+def check_bundle_builds(tmp, rust, bin_dir, consumer, goosew, bootstrap):
+    """Check independent builds and a deliberate producer compatibility boundary."""
+    import build
+
+    # A relocation or an unrelated entrypoint edit must not split the
+    # producer and the standalone consumer. A compiler edit must split them.
+    checkout = tmp / "relocated"
+    shutil.copytree(ROOT / "src", checkout / "src")
+    current = build.bundle_build_id()
+    with patch.object(build, "ROOT", checkout):
+        (checkout / "src/wtime_run.goose").write_text("// different embedding")
+        assert build.bundle_build_id() == current
+        with (checkout / "src/aot/store_compile.goose").open("a") as f:
+            f.write("\n// changed compiler revision\n")
+        assert build.bundle_build_id() != current
+
+    # Build a second producer and consumer. Do not edit any native bytes.
+    source = tmp / "source.wasm"
+    shutil.copyfile(INPUTS / "multi.wasm", source)
+    private = tmp / "private"
+    private.mkdir()
+    with patch.dict(os.environ, WTIME_AOT_BUILD_SALT="test-application-v1"):
+        wasm = private / "producer.wasm"
+        producer = private / "producer.elf"
+        build.build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages",
+                                  "262144", "-O1", "-o", str(wasm)], "wtime_run.goose", linux=False)
+        subprocess.run([bootstrap, wasm, "--backend", "x64", "-o", producer], check=True, timeout=180)
+        producer.chmod(0o700)
+        salted = build_linux_test(private, "bundle_consumer", goosew, bootstrap)
+    runs = ([rust], [bin_dir / "wtime-run"], [bin_dir / "wtime-run.elf", "--allow-files", tmp, "--"],
+            [producer, "--allow-files", tmp, "--"])
+    artifacts = []
+    for i, cmd in enumerate(runs):
+        image = tmp / f"producer-{i}.cwasm"
+        subprocess.run([*cmd, "compile", source, "-o", image], check=True, timeout=30)
+        artifacts.append(image.read_bytes())
+        for reader in (consumer, salted):
+            result = subprocess.run([reader, "--allow-files", tmp, "--", "--allow-precompiled", image],
+                                    capture_output=True, timeout=30)
+            if (i == 3) == (reader == salted):
+                assert (result.returncode, result.stdout, result.stderr) == (0, b"ok\n", b""), result
+            else:
+                assert result.returncode == 1 and b"fingerprint mismatch" in result.stderr, result
+    _, linux, direct, isolated = artifacts
+    assert linux == direct
+    assert isolated[20:52] != direct[20:52]
+    assert isolated[:20] == direct[:20] and isolated[52:] == direct[52:]
+    print("4 producers x 2 consumers matched build compatibility, including a separate application salt")
 
 
 if __name__ == "__main__":
@@ -719,5 +780,8 @@ if __name__ == "__main__":
             check_incompatible_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
+            check_bundle_builds(tmp, debug / "wtime-run", args.bin_dir, consumer, args.goosew, args.wtime_aot)
+            from check_bundle_interop import check as check_interop
+            check_interop(debug.parent.parent, args.bin_dir / "wtime-run", consumer, tmp)
             from check_run_original import original_tests
             original_tests(debug.parent.parent, args.bin_dir / "wtime-run", ["v070_integration"], tmp)

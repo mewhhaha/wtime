@@ -7,11 +7,12 @@ import aot.serialized;
 import aot.store_compile;
 import aot.store_elf;
 import wasi.native;
+import wasi.build_id;
 
 // The local disk cache uses a build salt in addition to the portable
 // component fingerprint. Never derive either identity from a cache file.
 fn cache_identity(profile: waot::StoreProfile, src: const u8[:], fp: u8[>..]&, key: u8[>..]&, component: bool) {
-    waot::goose_fingerprint(profile,fp,CACHE_BUILD_ID);
+    waot::store_fingerprint(profile,BUNDLE_BUILD_ID,fp,CACHE_BUILD_ID);
     var b: u8[>..] = [];
     b.append("WTIME-AOT-ARTIFACT-KEY-V1\x00");
     b.append(fp);

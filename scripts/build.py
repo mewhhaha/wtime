@@ -154,7 +154,29 @@ def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, 
     return True
 
 
+def bundle_build_id() -> bytes:
+    """Identify the compiler and component runtime independently of the executable."""
+    h = hashlib.sha256()
+
+    def field(name: str, data: bytes) -> None:
+        for item in (name.encode(), data):
+            h.update(len(item).to_bytes(8, "little"))
+            h.update(item)
+
+    field("wtime-goose-x64-store-v5", b"")
+    field("WTIME_AOT_BUILD_SALT", os.fsencode(os.getenv("WTIME_AOT_BUILD_SALT", "")))
+    # Hosts built from the same implementation must interoperate regardless
+    # of entrypoint, optimization level, checkout path or local cache salt.
+    for directory in ("aot", "component", "decode", "runtime", "types", "validate", "wasi"):
+        for path in sorted((ROOT / "src" / directory).rglob("*.goose")):
+            field(path.relative_to(ROOT).as_posix(), path.read_bytes())
+    return h.digest()
+
+
 def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False) -> None:
+    if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
+        build_host(goosew, flags, Path(src).name, linux=False)
+        return
     if src not in ("src/wtime_aot.goose", "src/c_api_link.goose"):
         run([goosew, src, *flags])
         return
@@ -181,6 +203,11 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
 def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose",
                      *, memory_views: bool = False) -> None:
     """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
+    build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views)
+
+
+def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
+               memory_views: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         for directory in (ROOT / "src").iterdir():
@@ -193,9 +220,14 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
         for source in (ROOT / "src/wasi").glob("*.goose"):
-            selected = source.parent / "linux" / source.name
+            selected = source.parent / "linux" / source.name if linux else source
             dest = stage / "wasi" / source.name
-            if source.name == "native.goose":
+            if source.name == "build_id.goose":
+                identity = "".join(f"\\x{b:02x}" for b in bundle_build_id())
+                salted = "true" if os.getenv("WTIME_AOT_BUILD_SALT") else "false"
+                dest.write_text(f'namespace wwasi;\nlet BUNDLE_BUILD_ID: const u8[:] = "{identity}";\n'
+                                f'let SALTED_BUILD: bool = {salted};\n')
+            elif linux and source.name == "native.goose":
                 # Bind disk entries to the actual compiler sources, host and
                 # build configuration. Exclude ephemeral output and cache paths.
                 salt = hashlib.sha256()

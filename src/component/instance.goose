@@ -341,6 +341,7 @@ root struct ComponentPre {
     modules: i64[>..] = [],
     native_images: waot::ModuleImage[>..] = [],
     native_bytes: u8[>..] = [],
+    bundle_version: u8[>..] = [],
     limits: ComponentLimits = ComponentLimits {},
     engine_id: u64 = 0,
     core_instances: i64 = 0,

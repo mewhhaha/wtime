@@ -9,6 +9,7 @@ import aot.serialized;
 import aot.store_compile;
 import aot.store_incremental;
 import wasi.native;
+import wasi.build_id;
 import wasi.store_cache;
 
 fn compile_artifact(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&,
@@ -39,7 +40,7 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
     var images: waot::ModuleImage[>..] = [];
     if compile_component_images(c,profile,data,images,error,dir,true) != waot::CompileOutcome.Compiled { return false; }
     var fingerprint: u8[>..] = [];
-    waot::goose_fingerprint(profile,fingerprint);
+    waot::store_fingerprint(profile,wwasi::BUNDLE_BUILD_ID,fingerprint);
     if !waot::write_bundle(out,raw,data,images,version,fingerprint) {
         error.append("component bundle exceeds size limit");
         return false;

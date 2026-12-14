@@ -394,11 +394,3 @@ fn write_bundle(out: u8[>..]&, component: const u8[:], data: const u8[:], entrie
     out[52..84].move_from(digest);
     return true;
 }
-
-// Separate the Goose producer from Rust builds. Bump this identity for
-// incompatible changes to the native emitter or component runtime.
-fn goose_fingerprint(profile: StoreProfile, out: u8[>..]&, salt: const u8[:] = "") {
-    var id: u8[>..] = [];
-    wrt::sha256("wtime-goose-x64-store-v5-2",id);
-    store_fingerprint(profile,id,out,salt);
-}
