@@ -244,7 +244,14 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                         pos += 3;
                     } else {
                         if nx != 'u' || pos + 2 >= src.len || src[pos + 2] != '{' {
-                            format(err, "invalid string escape at line ", line); return false, err;
+                            var reason: u8[>..] = [];
+                            reason.append("invalid string escape '");
+                            var end = pos+2;
+                            while end < src.len && (src[end]&0xc0) == 0x80 { end += 1; }
+                            reason.append(src[pos+1..end]);
+                            reason.push(0x27);
+                            let _ = text_error(src,pos+1,reason,err);
+                            return false,err;
                         }
                         pos += 3;
                         var cp: i64 = 0;
@@ -272,7 +279,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                 }
             }
             if !closed {
-                format(err, "unterminated string literal at line ", line);
+                let _ = text_error(src,src.len,"unexpected end-of-file",err);
                 return false, err;
             }
             if quoted_id && (doc.text.len == tstart + 1 || !wdec::is_valid_utf8(doc.text[tstart..])) {
@@ -286,7 +293,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                 }
             }
             let nid = doc.nodes.len;
-            doc.nodes.push(SNode { kind: if quoted_id { SNodeKind.Atom } else { SNodeKind.Str }, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: token_start, .. });
+            doc.nodes.push(SNode { kind: if quoted_id { SNodeKind.Atom } else { SNodeKind.Str }, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: token_start, close_offset: pos, .. });
             if open_lists.len == 0 {
                 doc.roots.push(nid);
             } else {

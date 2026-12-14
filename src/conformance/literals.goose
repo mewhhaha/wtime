@@ -79,6 +79,22 @@ fn literal_digit(b: u8, hex: bool) -> i64 {
     return v;
 }
 
+// Classify a rejected literal independently of the destination width.
+// A valid integer token can overflow u64 before the last digit.
+fn integer_token(s: const u8[:]) -> bool {
+    var i: i64 = if s.len > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 };
+    let hex = i+2 <= s.len && s[i..i+2] == "0x";
+    if hex { i += 2; }
+    var digit = false;
+    while i < s.len {
+        if s[i] == '_' && digit { digit = false; }
+        else if literal_digit(s[i],hex) >= 0 { digit = true; }
+        else { return false; }
+        i += 1;
+    }
+    return digit;
+}
+
 fn parse_wat_int(s: const u8[:], width: i64) -> i64, bool {
     if s.len == 0 { return 0, false; }
     let negative = s[0] == '-';

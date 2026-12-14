@@ -41,6 +41,10 @@ def inputs(root):
     yield "(module)"
     yield from originals
     yield from compact
+    # Compare the *encoder* outcome. Some malformed binaries (including
+    # duplicate starts) must be emitted for the decoder to reject later.
+    cases = Path(__file__).resolve().parents[1] / "tests/fixtures/conformance/encoder-cases.txt"
+    yield from cases.read_text().splitlines()
     # Deliberately put fields out of section order. Empty anchors still have a position.
     sections = "type import func table memory tag global export start elem code data".split()
     fields = [f'(@custom "{key}" ({side} {key}) "a" "\\ff\\00")'
