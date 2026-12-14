@@ -302,6 +302,47 @@ fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
 }
 
 fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64, group: i64) -> ComponentError {
+    fn prepare(raw: const u8[:], m: wdec::Module&, meta: const waot::StoreMeta&) -> ComponentError {
+        return ComponentError {};
+    }
+    fn initialize(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
+        index: i64, pos: i64, bounds: wwasi::FrameBounds) -> ComponentError {
+        let f = inst.native_frames[pos..pos+inst.native_stride];
+        if s.budget.has_fuel {
+            if s.budget.fuel == 0 { return component_error(ComponentErrorKind.Runtime,"out of fuel"); }
+            if !m.has_start { s.budget.fuel -= 1; }
+            let fuel = s.budget.fuel;
+            wwasi::put64(f,232,if fuel > 0x7fffffffffffffff { 0x7fffffffffffffff } else { fuel });
+        }
+        // Native init applies data and element segments and runs the core
+        // start function once. It may call a previously linked module.
+        let previous = inst.native_active;
+        if inst.native_heap != 0 && inst.native_cursor == 0 { inst.native_cursor = binary::u64le(f,0); }
+        activate_native(inst,index);
+        inst.native_busy[index] = true;
+        fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
+        var trace = native_trace(inst);
+        if inst.native_heap != 0 || inst.native_continuations {
+            wwasi::trace_register(trace,m,meta,code,inst.native_ids[inst.native_modules[id].types..inst.native_modules[id].types+m.subtypes.len],pos,bounds.tables,bounds.elements);
+        }
+        let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
+        let finished = inst.native_frames[pos..pos+inst.native_stride];
+        inst.native_busy[index] = false;
+        activate_native(inst,previous);
+        if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
+        if result != 0 {
+            if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None { return inst.error; }
+            return component_error(ComponentErrorKind.Runtime,wwasi::native_trap(result));
+        }
+        return ComponentError {};
+    }
+    return bind_native_with(eng,s,inst,id,group,prepare,initialize);
+}
+
+// Prepared instances use the same import checks, fresh mappings and
+// export bindings as new ones. Only their initial state comes from the host.
+fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    id: i64, group: i64) -> ComponentError {
     if id < 0 || id >= inst.native_modules.len || inst.native_layouts.len >= inst.native_busy.len {
         return link_error("unknown native module");
     }
@@ -318,6 +359,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         meta.memory_max.len > 65 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
+    let prepared = Prepare(raw,m,meta);
+    if prepared.kind != ComponentErrorKind.None { return prepared; }
     // A failed link publishes no frame. A trapping initializer keeps
     // its frame alive because its table entries may already be visible.
     let index = inst.native_layouts.len;
@@ -342,7 +385,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     }
     // All frames in the same component use the first frame's wait queue.
     wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-(pos as u64)+440);
-    inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs });
+    inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs,false });
     for ptr,i in tables { wwasi::put64(f,bounds.tables+8*i,ptr); }
     // Separate declarations with identical signatures have distinct
     // identities. Imported aliases retain the original Store tag ID.
@@ -356,32 +399,9 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
-    if s.budget.has_fuel {
-        if s.budget.fuel == 0 { return component_error(ComponentErrorKind.Runtime,"out of fuel"); }
-        if !m.has_start { s.budget.fuel -= 1; }
-        let fuel = s.budget.fuel;
-        wwasi::put64(f,232,if fuel > 0x7fffffffffffffff { 0x7fffffffffffffff } else { fuel });
-    }
-    // Native init applies data and element segments and runs the core
-    // start function once. It may call a previously linked module.
-    let previous = inst.native_active;
-    if inst.native_heap != 0 && inst.native_cursor == 0 { inst.native_cursor = binary::u64le(f,0); }
-    activate_native(inst,index);
-    inst.native_busy[index] = true;
-    fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
-    var trace = native_trace(inst);
-    if inst.native_heap != 0 || inst.native_continuations {
-        wwasi::trace_register(trace,m,meta,code,inst.native_ids[entry.types..entry.types+m.subtypes.len],pos,bounds.tables,bounds.elements);
-    }
-    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
+    let initialized = Initialize(m,meta,code,index,pos,bounds);
+    if initialized.kind != ComponentErrorKind.None { return initialized; }
     let finished = inst.native_frames[pos..pos+inst.native_stride];
-    inst.native_busy[index] = false;
-    activate_native(inst,previous);
-    if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
-    if result != 0 {
-        if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None { return inst.error; }
-        return component_error(ComponentErrorKind.Runtime,wwasi::native_trap(result));
-    }
     for ex, i in m.exports {
         let name = wdec::mod_slice(m,ex.name);
         if ex.kind == wtype::ExternalKind.Memory {
@@ -455,6 +475,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
             bind_member(inst.bindings,group,name,CORE_FUNC,handle);
         } else { return link_error("unsupported native component export"); }
     }
+    inst.native_layouts[index].ready = true;
     return ComponentError {};
 }
 

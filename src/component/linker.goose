@@ -214,6 +214,7 @@ struct NativeFrame {
     floor: i64,
     hosts: i64,
     imports: u32,
+    ready: bool,
 }
 
 struct NativeExport {

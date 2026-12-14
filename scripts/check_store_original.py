@@ -419,6 +419,7 @@ if __name__ == "__main__":
         runner = args.runner.resolve(strict=True)
         compare_host_ports(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
+        compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "stack_switching", (), embedding=compiler)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,

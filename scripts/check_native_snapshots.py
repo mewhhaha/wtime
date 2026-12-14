@@ -1,4 +1,4 @@
-"""C Store snapshot comparisons shared by the native continuation driver."""
+"""Native Store snapshot comparisons shared by the native continuation driver."""
 from contextlib import ExitStack
 import ctypes as c
 from hashlib import sha256
@@ -10,7 +10,11 @@ from check_native_scalars import Bytes, Val, bindings, message
 
 
 def store_fixtures(root, tmp, conf, fixtures):
-    source = (root / "tools/wtime-aot/host/tests/store_suite.rs").read_text()
+    tests = root / "tools/wtime-aot/host/tests"
+    guest, = re.findall(r'r#"(.*?)"#', (tests / "prepared_snapshot.rs").read_text(), re.S)
+    fixtures["prepared"] = tmp / "prepared.wat"
+    fixtures["prepared"].write_text(guest)
+    source = (tests / "store_suite.rs").read_text()
     for key, name, init in (
         ("closure", "store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state", "init_state"),
         ("portable", "store_snapshot_portable_bytes_roundtrip_across_engines_with_shifted_canon_ids", "seed"),
@@ -31,6 +35,17 @@ def store_fixtures(root, tmp, conf, fixtures):
         assert wat.count(original) == 1
         src.write_text(wat.replace(original, f'(func (export "{init}") (drop (call $init))) (func $init (result eqref)'))
         fixtures[key] = src
+
+
+def prepared_snapshots(client, fixtures):
+    guest = fixtures["prepared"].with_suffix(".cwasm")
+    grown = fixtures["prepared-growth"].with_suffix(".cwasm")
+    result = subprocess.run([client, "--allow-files", guest.parent, "--", "--allow-precompiled", guest, grown],
+                            check=True, text=True, stdout=subprocess.PIPE)
+    first = "restored 20 -> 21 result 41"
+    second = "restored 30 -> 31 result 51"
+    assert result.stdout.splitlines() == [first, second, "data dropped", first, "data dropped", second], result.stdout
+    print("prepared snapshots passed callback rebinding, image and Store checks, growth, globals and data.drop")
 
 
 def c_snapshots(libraries, image, case, decoy=None):

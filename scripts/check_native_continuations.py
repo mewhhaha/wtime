@@ -12,7 +12,7 @@ import tempfile
 
 from test import build_linux_test
 from check_native_descriptors import encode_script
-from check_native_snapshots import c_snapshots, store_fixtures
+from check_native_snapshots import c_snapshots, prepared_snapshots, store_fixtures
 from check_native_scalars import KINDS, ROOT, Val, bindings, build_store_client, message, serialize
 
 
@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=81, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 33 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=83, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 35 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -314,6 +314,7 @@ def callback_fixtures(root, tmp, conf):
                   (func $setup (param $ext externref)""")
             fixtures[key] = tmp / f"{key}.wat"
             fixtures[key].write_text(wat)
+    fixtures["prepared-growth"] = ROOT / "tests/fixtures/precompiled/prepared-growth.wat"
     store_fixtures(root, tmp, conf, fixtures)
     binaries = {}
     for key, source in fixtures.items():
@@ -556,6 +557,7 @@ if __name__ == "__main__":
         tmp = Path(work)
         rust = build_store_client(args.rust_store, tmp, "simd")
         goose = build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot)
+        prepared = build_linux_test(tmp, "prepared", args.goosew, args.wtime_aot)
         cases = encode(args.cache, tmp, args.conformance)
         cases.update(original_examples(args.rust_store, tmp, args.conformance))
         fixtures = callback_fixtures(args.rust_store, tmp, args.conformance)
@@ -567,6 +569,7 @@ if __name__ == "__main__":
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
+            prepared_snapshots(prepared, fixtures)
             for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph",
                          "closure", "portable", "host-start", "mixed", "private", "segment"):
                 c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case, tmp / "decoy.wasm")
