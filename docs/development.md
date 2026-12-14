@@ -236,7 +236,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 #### Runtime integration targets
 
-The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions) and twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding).
+The 499 Rust runtime tests include 218 library unit tests, 218 tests in `tests/performance.rs`, three documentation tests and the 60 tests below. The table maps Rust cases to Goose checks. It counts a Rust case once even if two Rust policies exercise the same Goose path. These checks do not establish parity for the other 439 tests. Many cases in `performance.rs` check observable behavior, including the [charged instruction snapshots](#charged-instruction-snapshots), twenty [p017, p020, p022 and p023 integration cases](#store-ownership-and-core-exceptions), twenty [p024 and p116 through p119 cases](#continuation-budgets-and-unwinding) and twenty-four [integer and memory cases](#scalar-simd-and-bulk-memory).
 
 | Rust target | Cases | Goose verification |
 | --- | ---: | --- |
@@ -466,6 +466,19 @@ Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated 
 The interpreter uses Store-local slot numbers for raw handles. They expire at collection. Use rooted references across collections. Reclamation compacts live pages and shortens the backing buffer. The process may retain capacity.
 
 For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_host(..., memory_views=True)` with the private Linux linker. Create 64 KiB-page memory32 regions with `create_view_memory` inside `with_view_store`. Only the requested pages alias the shared arena. Serialize accesses, reserve a disjoint destination until `restore_view` and call `close_memory_views` after the Store callback returns. The views own the mappings until that final close. A private buffer detaches on successful growth, including zero-page growth. A shared alias keeps its original extent. The test verifies byte exchanges, cross-page reads, recovery of the original arena and the absence of the mapping operation from the public compiler.
+
+### Scalar, SIMD and bulk memory
+
+On Linux x64, run `python3 -B scripts/check_memory.py /path/to/rust-checkout`. The [adapter](../scripts/check_memory.py) runs 24 all-feature Rust tests from p025 through p028, plus the default library's t046 cancellation test. The [Goose harness](../src/test_memory_api.goose) reads the same Wasm fixtures and checks the observable results on the default engine. Rust's reference executor and internal operation counters are exercised only on the Rust side.
+
+- Integer checks cover wrapping arithmetic, bitwise operations, shifts, comparisons and unary operations at both widths. The full 64 KiB image changes at fuel budgets 5, 10 and 15. The call returns 42 at budget 17.
+- Scalar reads cover signed and unsigned extension, unaligned addresses, NaN payloads, independent host copies, shared imports, custom pages and 64-bit address overflow.
+- SIMD checks compare all 16 bytes of each result and the full page after loads and traps. The inputs include signed extension, splats, zero extension, nonzero lane indices and a shared import.
+- Bulk checks compare source and destination images, including overlapping copies, a three-chunk copy of 131,089 bytes, a 1 MiB fill, zero-length operations and failed range checks. Two objects copied to another table remain live after clearing the source and are reclaimed after clearing the destination.
+
+Two imports of one shared memory have separate Store addresses. Previously a 100,000-byte copy from offset zero to one produced 7 instead of 36 at offset two. The interpreter now checks both ranges before writing, chooses direction from the offsets and reads each shared chunk before writing it. Both handles see the expected 128 KiB image in both directions.
+
+The interpreter checks cancellation between 64 KiB chunks. The harness sets `bulk_cancel_after` to 65,536 on a fresh Store to trigger cancellation deterministically after a chunk commits. A fill leaves bytes 65,535 and 65,536 at 42 and 0. A separate Goose check verifies that a reverse copy commits the last chunk first. Both operations complete after resetting cancellation. This checks the state at a chunk boundary. Independent cross-thread cancellation of a running interpreter remains unverified.
 
 ### Cross-Store memory and embedding interactions
 

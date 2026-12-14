@@ -703,6 +703,8 @@ root struct Store {
     fast_ret_dst: i64[>..] = [],
 
     cancelled: bool = false,
+    // Optional one-shot cancellation at a committed bulk operation boundary.
+    bulk_cancel_after: u64 = 0,
 
     budget: ExecutionLimits = ExecutionLimits {},
     budget_active: bool = false,
@@ -1123,6 +1125,67 @@ fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtyp
     }
     for i in data.len {
         mem_write_u8(s, mem_addr, ea + (i as u64), data[i]);
+    }
+    return wtype::err_ok();
+}
+
+let BULK_CHUNK: u64 = 65536;
+
+fn bulk_committed(s: Store&, done: u64) {
+    if s.bulk_cancel_after > 0 && done >= s.bulk_cancel_after {
+        s.bulk_cancel_after = 0;
+        store_cancel(s);
+    }
+}
+
+fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wtype::Error {
+    if !mem_check_range(s,dest,dst,n) || !mem_check_range(s,source,src,n) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
+    }
+    // Distinct handles can import the same backing memory. Copy from the
+    // far end whenever dst > src, even across different index spaces.
+    let shared = s.mems[dest].ty.shared || s.mems[source].ty.shared;
+    var scratch: u8[>..] = [];
+    var done: u64 = 0;
+    while done < n {
+        if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
+        let count = min(n - done,BULK_CHUNK);
+        let start = if dst > src { n - done - count } else { done };
+        if shared {
+            // Complete the read of this chunk before publishing any writes.
+            scratch.clear();
+            let read = mem_read_slice(s,source,src + start,count,scratch);
+            if !wtype::err_is_ok(read) { return read; }
+            let write = mem_write_slice(s,dest,dst + start,scratch);
+            if !wtype::err_is_ok(write) { return write; }
+        } else {
+            var j: u64 = 0;
+            while j < count {
+                let i = if dst > src { n - done - j - 1 } else { done + j };
+                let b = mem_read_u8(s,source,src + i);
+                mem_write_u8(s,dest,dst + i,b);
+                j += 1;
+            }
+        }
+        done += count;
+        bulk_committed(s,done);
+    }
+    return wtype::err_ok();
+}
+
+fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
+    if !mem_check_range(s,dest,dst,n) {
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
+    }
+    var done: u64 = 0;
+    while done < n {
+        if s.cancelled { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
+        let end = done + min(n - done,BULK_CHUNK);
+        while done < end {
+            mem_write_u8(s,dest,dst + done,byte);
+            done += 1;
+        }
+        bulk_committed(s,done);
     }
     return wtype::err_ok();
 }

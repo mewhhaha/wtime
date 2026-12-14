@@ -1669,23 +1669,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
                 let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
                 let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                if !mem_check_range(s, src_m, src, n) || !mem_check_range(s, dst_m, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-                } else if dst <= src || dst_m != src_m {
-                    var i: u64 = 0;
-                    while i < n {
-                        let b = mem_read_u8(s, src_m, src + i);
-                        mem_write_u8(s, dst_m, dst + i, b);
-                        i += 1;
-                    }
-                } else {
-                    var i = n;
-                    while i > 0 {
-                        i -= 1;
-                        let b = mem_read_u8(s, src_m, src + i);
-                        mem_write_u8(s, dst_m, dst + i, b);
-                    }
-                }
+                step_err = mem_copy(s,dst_m,dst,src_m,src,n);
             } else if sub == 11 {
                 // memory.fill
                 let maddr = store_inst_mem(s, inst_id, ins.a);
@@ -1695,15 +1679,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let dst_v = s.stack.pop();
                 let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
                 let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                if !mem_check_range(s, maddr, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-                } else {
-                    var i: u64 = 0;
-                    while i < n {
-                        mem_write_u8(s, maddr, dst + i, val_b);
-                        i += 1;
-                    }
-                }
+                step_err = mem_fill(s,maddr,dst,val_b,n);
             } else if sub == 12 {
                 // table.init
                 let eaddr = store_inst_elem(s, inst_id, ins.a);
