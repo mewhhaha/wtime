@@ -530,8 +530,15 @@ def check_generator(tmp, rust, runner, conf):
                                 "i32.const 24 i32.load8_u i32.const 66 i32.ne if unreachable end"),
     }
     image = tmp / "compiled.cwasm"
+    cases["large custom section"] = ("", "i32.const 0 if unreachable end")
     for name, (prefix, body) in cases.items():
         src = encode(conf, tmp, prefix, body)
+        if name == "large custom section":
+            # Match the input pressure of Scriptw without the external files.
+            # A 40 MiB custom section with an empty name and zero padding.
+            with src.open("ab") as out:
+                out.write(b"\x00\x80\x80\x80\x14")
+                out.truncate(out.tell() + (40 << 20))
         for compiler in (rust, runner):
             image.unlink(missing_ok=True)
             subprocess.run([compiler, "compile", src, f"--output={image}"], check=True, timeout=30)

@@ -1229,18 +1229,17 @@ fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
     }
 }
 
-fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64) {
+fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64, runner: bool = false) {
     var init_pages: u64 = 0;
     let shift: u8 = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
     var max_pages: u64 = (67108864 as u64)>>shift;
     if m.memories.len > 0 {
         init_pages = m.memories[0].limits.min;
-        // The Goose compiler partitions memory64 into regions across its
-        // declared virtual address range. Reserve up to the bootstrap's
-        // 16 GiB build limit, committing pages on demand for guarded builds.
+        // goosew partitions memory64 into fixed regions. Only the private
+        // runner linker needs the wider address range for large Store images.
         if m.memories[0].limits.has_max {
             max_pages = m.memories[0].limits.max;
-            let cap = (17179869184 as u64)>>shift;
+            let cap = (if runner { 549755813888 as u64 } else { 17179869184 as u64 })>>shift;
             if max_pages > cap { max_pages = cap; }
         }
         if init_pages > ((0xffffffffffffffff as u64)-131072)>>shift {
@@ -1258,7 +1257,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
     x64_mov_ri32(a, RDX, if guards { 0 } else { 3 });
-    x64_mov_ri32(a, R10, 0x22);
+    x64_mov_ri32(a, R10, if runner { 0x4022 } else { 0x22 }); // MAP_NORESERVE for sparse host regions
     x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
     x64_xor_rr(a, false, R9, R9);
     x64_syscall(a);
@@ -1437,8 +1436,13 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     let library_init = if cdylib { x64_new_label(a) } else { -1 };
     // Bind import stubs
     var imp_f_idx: i64 = 0;
+    var runner = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+            // Only the private Linux support library can resolve this import.
+            if guards && i < wrappers.len && wrappers[i] >= 0 && wdec::mod_slice(m, imp.name_span) == "wt_store_enter" {
+                runner = true;
+            }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
                 stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
@@ -1616,7 +1620,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
 
-    x64_init_memory(a, m, guards, trap_lbl);
+    x64_init_memory(a, m, guards, trap_lbl, runner);
 
     // Initialize globals
     x64_init_globals(a,m,vectors);

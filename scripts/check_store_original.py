@@ -16,13 +16,19 @@ fn compile_image(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Res
 
 fn compile_profile(engine: &Engine, wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool)
     -> wtime_aot_host::Result<Module> {
+    let bytes = compile_bytes(wasm, fuel, omit_version);
+    // The test directory is private and the compiler is the local build.
+    unsafe { Module::deserialize(engine, &bytes) }
+}
+
+fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<u8> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("test.wasm");
     let dst = dir.join("test.cwasm");
     std::fs::write(&src, wasm).unwrap();
     if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
     let status = if omit_version {
-        std::process::Command::new(std::env::var_os("GOOSE_UNVERSIONED").unwrap())
+        std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
             .arg("--allow-files").arg(&dir).arg("--").arg(&src).arg(&dst).status().unwrap()
     } else {
         let mut cmd = std::process::Command::new(std::env::var_os("GOOSE_RUN").unwrap());
@@ -31,9 +37,30 @@ fn compile_profile(engine: &Engine, wasm: impl AsRef<[u8]>, fuel: bool, omit_ver
         cmd.arg(&src).arg("-o").arg(&dst).status().unwrap()
     };
     assert!(status.success());
-    // The test directory is private and the compiler is the local build.
+    std::fs::read(dst).unwrap()
+}
+"""
+
+LAYOUT_ADAPTER = r"""
+fn compile_layout(engine: &Engine, wasm: &[u8], order: &[u32]) -> Result<Module, String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("ordered.wasm");
+    let dst = dir.join("ordered.cwasm");
+    let layout = dir.join("order");
+    std::fs::write(&src, wasm).unwrap();
+    std::fs::write(&layout, order.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+    let out = std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
+        .arg("--allow-files").arg(&dir).arg("--").arg(src).arg(&dst).arg(layout).output().unwrap();
+    if !out.status.success() {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!dst.exists());
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.starts_with("layout ordinal ") || msg.starts_with("duplicate layout ordinal "), "{msg}");
+        return Err(msg);
+    }
     let bytes = std::fs::read(dst).unwrap();
-    unsafe { Module::deserialize(engine, &bytes) }
+    Ok(unsafe { Module::deserialize(engine, &bytes) }.unwrap())
 }
 """
 
@@ -45,7 +72,8 @@ fn nested_roots() {
     cfg.collector(Collector::Copying).wasm_gc(true).gc_heap_initial_size(64 * 1024);
     let engine = Engine::new(&cfg).unwrap();
     let wasm = wat::parse_file(std::env::var_os("ROOT_TEST").unwrap()).unwrap();
-    for module in [Module::new(&engine, &wasm).unwrap(), compile_image(&engine, &wasm).unwrap()] {
+    for module in [Module::new(&engine, &wasm).unwrap(), compile_image(&engine, &wasm).unwrap(),
+                   compile_layout(&engine, &wasm, &[4, 3, 2, 1, 0]).unwrap()] {
         let mut store = Store::new(&engine, ());
         let inst = Instance::new(&mut store, &module, &[]).unwrap();
         let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
@@ -59,6 +87,7 @@ fn nested_roots() {
 
 SPILL = "integer_spill_operands_match_wrapping_reference"
 OUTLINE = "outlined_fixed_allocations_keep_roots_and_unwind_on_oom"
+SCRIPTW = "real_scriptw_r_and_p_load_into_shared_engine"
 # Emit the failures in CI. Only the exact known failure in each of these
 # tests may pass the optional baseline check.
 LAYOUT_GAPS = {
@@ -66,6 +95,8 @@ LAYOUT_GAPS = {
     OUTLINE: "assertion `left == right` failed: cold=true prefix=4",
 }
 STORE_CASES = (
+    "precompile_layout_preserves_function_identity_and_calls",
+    "precompiled_module_deserializes_across_opt_levels_and_reports_image_range",
     "cross_module_exceptions_wasm_and_host_thrown",
     "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
     "custom_descriptors_gc_relocation_snapshot_and_feature_gate",
@@ -100,6 +131,21 @@ STORE_CASES = (
     "edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore",
     *LAYOUT_GAPS,
 )
+
+
+def scriptw_pair(source):
+    # The upstream test silently returns if its machine-local paths are
+    # absent. Read both modules unconditionally when the caller opts in.
+    start = source.index(f"fn {SCRIPTW}()")
+    paths = source.index("    let p_path =", start)
+    skip = source.index("    if !p_path.exists()", paths)
+    engine = source.index("    let engine =", skip)
+    end = source.index("\n}", engine) + 2
+    body = ('    let dir = std::path::PathBuf::from(std::env::var_os("SCRIPTW_DIR").unwrap());\n'
+            + source[paths:skip] + source[engine:end])
+    assert body.count("Module::new(") == 2 and body.count("assert!(") == 4
+    return "".join(f"\n#[test]\nfn {SCRIPTW}_{label}() {{\n" + body.replace("Module::new(", ctor)
+                   for label, ctor in (("rust", "Module::new("), ("goose", "compile_image(")))
 
 
 def spill_values(source):
@@ -184,7 +230,7 @@ def stack_profiles(source):
     return source
 
 
-def compare(host, runner, tmp, suite, cases, allow_known=False, unversioned=None):
+def compare(host, runner, tmp, suite, cases, allow_known=False, embedding=None, scriptw_dir=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
                             check=True, stdout=subprocess.PIPE)
@@ -208,6 +254,23 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, unversioned=None
     adapted = tmp / f"{suite}.rs"
     extra = ROOT_CHECK + tail_pairs(source) if suite == "store_suite" else ""
     if extra:
+        if scriptw_dir:
+            extra += scriptw_pair(source)
+        extra += LAYOUT_ADAPTER
+        start = source.index("fn precompile_layout_preserves_function_identity_and_calls()")
+        end = source.index("\n}", start)
+        ordered = "Module::new_with_store_context_restore_and_layout(&engine, &wasm, policy, order)"
+        stock = "Module::new_with_store_context_restore(&engine, &wasm, policy)"
+        body = source[start:end]
+        assert body.count(ordered) == body.count(stock) == 1
+        source = (source[:start] + body.replace(ordered, "compile_layout(&engine, &wasm, order)")
+                  .replace(stock, "compile_image(&engine, &wasm)").replace("|policy,", "|_policy,") + source[end:])
+        # Goose has one automatic compilation policy. Supply the original
+        # file bytes directly to both compiler-disabled load paths.
+        precompile = 'compile_engine.precompile_module(&wasm).expect("precompile")'
+        assert source.count(precompile) == 1
+        source = source.replace(precompile, 'compile_bytes(&wasm, false, false)').replace(
+            "let compile_engine = Engine::new(&compile_cfg)", "let _compile_engine = Engine::new(&compile_cfg)")
         source += spill_values(source) + outline_values(source)
         # This test uses a specialized Rust constructor in both iterations.
         # Goose has a single context restore policy. Preserve the assertions
@@ -227,8 +290,8 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, unversioned=None
     subprocess.run(cmd, check=True, cwd=host)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
     env = dict(os.environ, IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
-    if unversioned:
-        env["GOOSE_UNVERSIONED"] = str(unversioned)
+    if embedding:
+        env["GOOSE_EMBED"] = str(embedding)
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
         selected = cases if exe == original else [
@@ -237,6 +300,17 @@ def compare(host, runner, tmp, suite, cases, allow_known=False, unversioned=None
         subprocess.run([exe, "--test-threads=1", "--exact", *selected],
                        cwd=host, env=env, check=True, timeout=120)
     if extra:
+        if scriptw_dir:
+            env["SCRIPTW_DIR"] = str(scriptw_dir.resolve(strict=True))
+            for label in ("rust", "goose"):
+                case = f"{SCRIPTW}_{label}"
+                result = subprocess.run([binary, "--exact", case], cwd=host, env=env,
+                                        stdout=subprocess.PIPE, text=True, timeout=300)
+                print(result.stdout, flush=True)
+                result.check_returncode()
+                assert "1 passed" in result.stdout, case
+        else:
+            print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
         subprocess.run([binary, "--test-threads=1", "--exact", "nested_roots",
                         "goose_caller_rust_callee", "goose_caller_goose_callee"],
@@ -251,6 +325,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_store", type=Path)
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
+    parser.add_argument("--scriptw-dir", type=Path, help="directory with smoke.wasm and smoke.wasm.runtime.wasm")
     parser.add_argument("--goosew", default=os.environ.get("GOOSEW", "goosew"))
     parser.add_argument("--wtime-aot", default=os.environ.get("WTIME_AOT_BIN", "wtime-aot"))
     parser.add_argument("--allow-known", action="store_true",
@@ -261,5 +336,6 @@ if __name__ == "__main__":
         runner = args.runner.resolve(strict=True)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
-        compare(host, runner, Path(work).resolve(), "stack_switching", (), unversioned=compiler)
-        compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES, args.allow_known)
+        compare(host, runner, Path(work).resolve(), "stack_switching", (), embedding=compiler)
+        compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES, args.allow_known,
+                embedding=compiler, scriptw_dir=args.scriptw_dir)

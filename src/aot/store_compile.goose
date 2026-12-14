@@ -147,7 +147,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     return true;
 }
 
-fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool) -> bool {
+fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
+              order: const u32[:]) -> bool {
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
@@ -210,10 +211,27 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
         }
     }
     x64_bind(a,first);
-    for id,i in m.functions {
+    // Text order may differ from the module's definition order. Calls,
+    // exports and the ABI descriptor always use the original indices.
+    defs.resize(m.functions.len,-1);
+    for pos in m.functions.len {
+        let i = if order.len == 0 { pos } else { order[pos] as i64 };
+        let id = m.functions[i];
+        if order.len != 0 && plan.mapped {
+            // The validator indexes roots by instruction, independently of
+            // generated code order. Seek to this body's first safepoint.
+            var lo: i64 = 0;
+            var hi = m.root_maps.len;
+            while lo < hi {
+                let mid = (lo+hi)/2;
+                if m.root_maps[mid].instruction < m.bodies[i].insns_start { lo = mid+1; }
+                else { hi = mid; }
+            }
+            a.next_map = lo;
+        }
         let lbl = x64_new_label(a);
         x64_bind(a,lbl);
-        defs.push(lbl);
+        defs[i] = lbl;
         let idx = m.imported_funcs+(i as u32);
         if fuel && wrt::inline_leaf(eng,0,idx) >= 0 {
             // Direct leaf calls were already charged in the caller's block.
@@ -310,7 +328,11 @@ fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {
     out.push('"');
 }
 
-fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, component: bool = false) -> bool {
+// A layout prefix names zero-based defined functions, excluding imports.
+// Unlisted functions follow in declaration order. An empty prefix keeps
+// the default order without allocating a permutation.
+fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&,
+                 component: bool = false, defined_order: const u32[:] = []) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
@@ -328,7 +350,26 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
             return false;
         }
     }
-    if profile.isa != 0 || !store_emit(eng,profile,elf,component) {
+    var order: u32[>..] = [];
+    if defined_order.len != 0 {
+        let n = eng.pool.functions.len;
+        var seen: u8[>..] = [];
+        seen.resize(n,0);
+        for ordinal in defined_order {
+            if (ordinal as i64) >= n {
+                format(error,"layout ordinal ",ordinal," exceeds defined function count ",n);
+                return false;
+            }
+            if seen[ordinal] != 0 {
+                format(error,"duplicate layout ordinal ",ordinal);
+                return false;
+            }
+            seen[ordinal] = 1;
+            order.push(ordinal);
+        }
+        for i in n { if seen[i] == 0 { order.push(i as u32); } }
+    }
+    if profile.isa != 0 || !store_emit(eng,profile,elf,component,order) {
         error.append("unsupported x64 Store module");
         return false;
     }

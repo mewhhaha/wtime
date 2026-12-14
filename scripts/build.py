@@ -353,8 +353,11 @@ def main() -> int:
         # readiness or descriptor imports, so Linux uses second-stage hosts.
         if name in native_hosts:
             host_wasm = out_dir / f"{name}.host.wasm"
+            # Compiling a large Store image can require hundreds of MiB
+            # for decoded instructions in a single goosew region.
+            host_pages = 8388608 if name == "wtime-run" else 262144
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                             "--wasm-max-pages", "262144", "--cache-dir", str(cache_dir),
+                             "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                              args.opt, "-o", str(host_wasm)], Path(src).name)
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)

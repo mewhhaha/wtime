@@ -203,13 +203,26 @@ By default the comparison exits unsuccessfully with the two failures below. CI p
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
-| `store_suite.rs` | 34/34 | 32/34 | 18 |
+| `store_suite.rs` | 36/36 | 34/36 | 16 |
+
+Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. Goose uses one context restoration policy in both iterations. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses its automatic policy in place of Rust’s `SpeedAndSize` setting.
+
+Of the 16 remaining tests, 12 exercise host APIs without compiling a module. Three require incremental compilation, profile input or cross-module inlining. The last requires external Scriptw files. Add `--scriptw-dir DIR` to the comparison to run it separately with both compilers. It loads the runtime and program into one Rust Engine and checks the exports without instantiating or executing the guests. Both producers passed with these inputs. CI reports a skip when no directory is supplied.
+
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `smoke.wasm` | 56,594 | `33b9cc4f70e7794eea05e65cf6610aa541cbe94b9fb1ca461188629bd1e77e7c` |
+| `smoke.wasm.runtime.wasm` | 38,415,949 | `f0511474acdc801daaada4d8b1c3466fbd56043473eb1324e130d27b88aae617` |
+
+The previous Linux x64 runner divided a 16 GiB reservation among 540 Goose regions plus the stack. One region could not hold even the raw runtime input. The private `wtime-run` host now reserves 512 GiB of sparse virtual address space. Linux commits memory as the program touches pages. A process address space limit below that reservation can prevent startup. Guest memory limits and the public AOT compiler are unchanged. The [precompiled comparison](../scripts/check_precompiled.py) also runs a generated guest with a 40 MiB custom section on both compilers and both hosts.
 
 Both array tests originally failed to compile for Goose. They check every element of i8, i16, i32, i64 and v128 arrays. Construction and fill cover lengths 0 through 35. Copy covers lengths 0 through 65 with overlapping ranges and distinct arrays. The [linked vector fixture](../tests/fixtures/precompiled/gc-vector.wat) also checks alignment, initialization and mutation of vector fields across two modules.
 
 The [validator](../src/validate/validator.goose) records traced reference slots before calls and allocations. The [emitter](../src/aot/store_object.goose) publishes compact V3 stack maps in the Store descriptor. A moving collector can update live locals and suspended operands, including across a change in tail-call argument width. The [nested test](../tests/fixtures/c-api/gc-roots.wat) forces collection with 20,000 allocations in a 64 KiB initial heap. Both compilers return 40,044. The original large-frame test checks 2,300 roots through minor and major collections. The [write barrier](../src/aot/store_gc.goose) marks the card containing an old object’s header on reference writes, including bulk writes. Before this change the generational and snapshot tests read 8,186 and 10,921 where they expected 333 and 9,001. Both now pass.
 
 The original register relocation test now passes, including nested calls, a callback that re-enters Wasm and a catch after moving collection. Another test checks exceptions thrown by the host and guest, including an uncaught payload containing a live struct. This test uses Rust’s specialized constructor with two context restoration policies. The comparison uses the one Goose policy in both iterations and retains all original assertions.
+
+Reversing all five definitions in the nested test initially failed because compilation still consumed root maps in source order. The emitter now looks up each reordered function’s first map by instruction index. The test passes in both orders.
 
 Two cases fail code layout assertions. The integer spill test produces 4,326 and 4,964 text bytes for i32 and i64. Its limits are strictly below 1,586 and 1,603 bytes. The fixed allocation test expects six calls to a specific helper for four cold sites and finds none. The comparison runs additional copies without the layout checks so both integer widths and the allocation, exhaustion and recovery paths execute. Both copies pass. Neither counts as a pass of the original test.
 
