@@ -36,6 +36,8 @@ fn store_heap_tag(k: wtype::HeapKind) -> u8 {
     if k == wtype::HeapKind.Any { return 3; }
     if k == wtype::HeapKind.Eq { return 4; }
     if k == wtype::HeapKind.I31 { return 5; }
+    if k == wtype::HeapKind.Struct { return 6; }
+    if k == wtype::HeapKind.Defined { return 14; }
     if k == wtype::HeapKind.Array { return 7; }
     if k == wtype::HeapKind.None { return 8; }
     return 255;
@@ -46,7 +48,7 @@ fn store_value_type(t: wtype::ValType) -> u8 {
     return store_scalar(t.kind);
 }
 
-fn store_write_value(out: u8[>..]&, v: wtype::ValType, plan: StorePlan&) -> bool {
+fn store_write_value(m: const wdec::Module&, out: u8[>..]&, v: wtype::ValType, plan: StorePlan&) -> bool {
     let code = store_value_type(v);
     if code == 255 { return false; }
     out.push(code);
@@ -55,6 +57,11 @@ fn store_write_value(out: u8[>..]&, v: wtype::ValType, plan: StorePlan&) -> bool
         if tag >= 3 { plan.gc = true; }
         out.push(if v.ref_type.nullable { 1 } else { 0 });
         out.push(tag);
+        if tag == 14 {
+            let idx = v.ref_type.heap.idx;
+            if m.subtypes[idx].comp_kind != wtype::CompositeKind.Array { return false; }
+            binary::write_u32le(out,idx);
+        }
     }
     return true;
 }
@@ -65,63 +72,53 @@ fn store_machine_type(code: u8) -> u8 {
 }
 
 fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: u8[>..]&) -> bool {
-    var spans: wtype::Span[>..] = [];
     var machine: u8[>..] = [];
     var layouts: wtype::Span[>..] = [];
     binary::write_u32le(types,m.type_groups.len as u32);
     for group in m.type_groups {
-        if group.len != 1 { return false; }
         types.push(if group.explicit { 1 } else { 0 });
-        binary::write_u32le(types,1);
-        let ty = m.subtypes[group.start];
-        if ty.has_descriptor || ty.has_describes || ty.has_super || !ty.final_ { return false; }
-        types.append("\x01\x00"); // final, no supertype
-        let start = types.len;
-        let offset = machine.len;
-        if ty.comp_kind == wtype::CompositeKind.Array {
-            plan.gc = true;
-            types.push(2);
-            let field = m.fields[ty.start1];
-            if field.storage.kind == wtype::StorageKind.I8 { types.push(0); }
-            else if field.storage.kind == wtype::StorageKind.I16 { types.push(1); }
-            else {
+        binary::write_u32le(types,group.len as u32);
+        for j in group.len {
+            let ty = m.subtypes[group.start+j];
+            if ty.has_descriptor || ty.has_describes || ty.has_super || !ty.final_ { return false; }
+            types.append("\x01\x00"); // final, no supertype
+            let offset = machine.len;
+            if ty.comp_kind == wtype::CompositeKind.Array {
+                plan.gc = true;
                 types.push(2);
-                if !store_write_value(types,field.storage.val_type,plan) { return false; }
+                let field = m.fields[ty.start1];
+                if field.storage.kind == wtype::StorageKind.I8 { types.push(0); }
+                else if field.storage.kind == wtype::StorageKind.I16 { types.push(1); }
+                else {
+                    types.push(2);
+                    if !store_write_value(m,types,field.storage.val_type,plan) { return false; }
+                }
+                types.push(if field.mutable { 1 } else { 0 });
+                layouts.push(wtype::Span { offset,offset });
+                continue;
             }
-            types.push(if field.mutable { 1 } else { 0 });
-            spans.push(wtype::Span { start,types.len });
-            layouts.push(wtype::Span { offset,offset });
-            continue;
-        }
-        if ty.comp_kind != wtype::CompositeKind.Func { return false; }
-        types.push(0);
-        for side in 2 {
-            let at = if side == 0 { ty.start1 } else { ty.start2 };
-            let n = if side == 0 { ty.len1 } else { ty.len2 };
-            binary::write_u32le(types,n as u32);
-            binary::write_u32le(machine,n as u32);
-            for j in n {
-                let v = m.val_types[at+j];
-                if !store_write_value(types,v,plan) { return false; }
-                machine.push(store_machine_type(store_value_type(v)));
+            if ty.comp_kind != wtype::CompositeKind.Func { return false; }
+            types.push(0);
+            for side in 2 {
+                let at = if side == 0 { ty.start1 } else { ty.start2 };
+                let n = if side == 0 { ty.len1 } else { ty.len2 };
+                binary::write_u32le(types,n as u32);
+                binary::write_u32le(machine,n as u32);
+                for j in n {
+                    let v = m.val_types[at+j];
+                    if !store_write_value(m,types,v,plan) { return false; }
+                    machine.push(store_machine_type(store_value_type(v)));
+                }
             }
+            layouts.push(wtype::Span { offset,machine.len });
         }
-        spans.push(wtype::Span { start,types.len });
-        layouts.push(wtype::Span { offset,machine.len });
     }
     // A funcref, an externref and an i64 can share a trampoline, but
     // substituting one for another must still trap at call_indirect.
-    var ids = dictionary<u8[:],u32> {};
+    // Keep the engine's canonical IDs separate from trampoline numbers.
+    // Concrete type indices in the wire format are module-relative.
     var stubs = dictionary<u8[:],u32> {};
-    for span, i in spans {
-        let key = types[span.start..span.end];
-        let slot = ids.get(key);
-        if slot { plan.slots.push(slot); }
-        else {
-            let _ = ids.insert(key,plan.canon_count);
-            plan.slots.push(plan.canon_count);
-            plan.canon_count += 1;
-        }
+    for i in layouts.len {
         if layouts[i].start == layouts[i].end {
             plan.trampolines.push(0xffffffff);
             continue;
@@ -161,7 +158,7 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
 fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
     if !ty.element.nullable || ty.limits.min > 1048576 { return false; }
     let tag = store_heap_tag(ty.element.heap.kind);
-    if tag == 255 { return false; }
+    if tag == 255 || tag == 14 { return false; }
     out.push(1);
     out.push(tag);
     binary::write_u64le(out,ty.limits.min);
@@ -182,6 +179,9 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
+    for g in m.globals {
+        if g.ty.value.kind == wtype::ValKind.Ref { plan.gc = true; }
+    }
     for table in m.tables {
         if store_heap_tag(table.ty.element.heap.kind) >= 3 { plan.gc = true; }
     }
@@ -190,6 +190,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     for el in m.elements {
         if el.mode == wdec::SegmentModeKind.Passive && store_heap_tag(el.ref_type.heap.kind) >= 3 {
             if store_heap_tag(el.ref_type.heap.kind) == 255 { return false; }
+            if el.ref_type.heap.kind == wtype::HeapKind.Defined &&
+                m.subtypes[el.ref_type.heap.idx].comp_kind != wtype::CompositeKind.Array { return false; }
             plan.gc = true;
             plan.elem_offsets.push(plan.elem_bytes);
             plan.elem_bytes += 8*el.items_len;
@@ -199,7 +201,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     // Imported calls could trigger collection while guest references
     // are live on our stack. They need precise stack maps first.
     if plan.gc && m.imports.len > 0 { return false; }
-    plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+4095)&0xfffffffffffff000;
+    plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+(m.data.len as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
     binary::write_u32le(out,5);
@@ -259,13 +261,12 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     binary::write_u32le(out,0); // imported tags
     binary::write_u32le(out,m.globals.len as u32);
     for g, i in m.globals {
-        let t = store_scalar(g.ty.value.kind);
-        if t == 255 { return false; }
         binary::write_u32le(out,i as u32);
-        out.push(t);
+        if !store_write_value(m,out,g.ty.value,plan) { return false; }
         out.push(if g.ty.mutable { 1 } else { 0 });
         binary::write_u32le(out,256+8*(i as u32));
-        out.push(0);
+        let traced = g.ty.value.kind == wtype::ValKind.Ref && g.ty.value.ref_type.heap.kind != wtype::HeapKind.Func;
+        out.push(if traced { 1 } else { 0 });
     }
     binary::write_u32le(out,m.memories.len as u32);
     for mt in m.memories {
@@ -307,7 +308,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
                 binary::write_u32le(out,plan.trampolines[plan.func_types[ex.index]]);
             } else if k == wtype::ExternalKind.Global {
                 let ty = m.globals[ex.index].ty;
-                out.push(store_scalar(ty.value.kind));
+                if !store_write_value(m,out,ty.value,plan) { return false; }
                 out.push(if ty.mutable { 1 } else { 0 });
                 binary::write_u32le(out,256+8*ex.index);
             }

@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_host;
 import aot.store_calls;
 import aot.store_tables;
+import aot.store_segments;
 import aot.store_arrays;
 import aot.x64_loops;
 import aot.x64_scalar;
@@ -525,8 +526,12 @@ fn x64_compile_func(
             x64_push(a, RAX);
         } else if store && op == 0xFC0C {
             store_table_init(a,m,ins.a,ins.b,segments[ins.a],traps.table_bounds,spectre);
+        } else if store && op == 0xFC08 {
+            store_memory_init(a,m,ins.a,segments,mem0_is64,traps.bounds,spectre);
+        } else if store && op == 0xFC09 {
+            store_segment_drop(a,m,(m.elements.len as u32)+ins.a);
         } else if store && op == 0xFC0D {
-            store_elem_drop(a,m,ins.a);
+            store_segment_drop(a,m,ins.a);
         } else if store && (op == 0xFC0E || op == 0xFC11) {
             store_table_bulk(a,m,ins.a,ins.b,op == 0xFC11,traps.table_bounds,spectre);
         } else if store && op == 0xFC0F {
@@ -538,6 +543,12 @@ fn x64_compile_func(
             x64_push(a,RAX);
         } else if store && op >= 0xfb0b && op <= 0xfb0f {
             store_array_access(a,m,ins,traps.bad_call,traps.bounds,spectre);
+        } else if store && (op == 0xfb10 || op == 0xfb11) {
+            store_array_bulk(a,m,ins,traps.bad_call,traps.bounds,spectre);
+        } else if store && (op == 0xfb09 || op == 0xfb0a || op == 0xfb12 || op == 0xfb13) {
+            store_array_segment(a,m,ins,segments,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,traps.bounds,spectre);
+        } else if store && op >= 0xfb1c && op <= 0xfb1e {
+            store_i31(a,op,traps.bad_call);
         } else if store && op == 0xd3 {
             x64_pop(a,RCX);
             x64_pop(a,RAX);

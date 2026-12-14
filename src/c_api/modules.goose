@@ -60,6 +60,14 @@ export fn wtime_module_delete(mod: u64) {
     release(mod);
 }
 
+// All Wasm references occupy one machine word. The C boundary still
+// rejects reference arguments and checks for traps before returning an
+// unsupported-result error for reference results.
+fn c_value_type(t: wtype::ValType) -> u8 {
+    if t.kind == wtype::ValKind.Ref { return 5; }
+    return waot::store_scalar(t.kind);
+}
+
 // Store the name, Wasm signature and entry addresses together. This
 // directory stays valid when the caller drops the module before a Store.
 fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
@@ -82,11 +90,11 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
             let sig = meta.export_sigs[slot];
             if sig.params.end-sig.params.start != count || sig.results.end-sig.results.start != results { return false; }
             for j in count {
-                let v = waot::store_value_type(m.val_types[ty.start1+j]);
+                let v = c_value_type(m.val_types[ty.start1+j]);
                 if v == 255 || waot::store_machine_type(v) != m.bytes[sig.params.start+j] { return false; }
             }
             for j in results {
-                let v = waot::store_value_type(m.val_types[ty.start2+j]);
+                let v = c_value_type(m.val_types[ty.start2+j]);
                 if v == 255 || waot::store_machine_type(v) != m.bytes[sig.results.start+j] { return false; }
             }
             stub = code.exports[slot];
@@ -101,8 +109,8 @@ fn export_directory(m: const wdec::Module&, meta: const waot::StoreMeta&,
         binary::write_u64le(out,count as u64);
         binary::write_u64le(out,results as u64);
         out.append(name);
-        for j in count { out.push(waot::store_value_type(m.val_types[ty.start1+j])); }
-        for j in results { out.push(waot::store_value_type(m.val_types[ty.start2+j])); }
+        for j in count { out.push(c_value_type(m.val_types[ty.start1+j])); }
+        for j in results { out.push(c_value_type(m.val_types[ty.start2+j])); }
         out.resize(next,0);
     }
     binary::write_u64le(out,0);

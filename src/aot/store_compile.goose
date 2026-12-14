@@ -12,6 +12,7 @@ import aot.x64_codegen;
 import aot.pgo;
 import aot.store_calls;
 import aot.store_tables;
+import aot.store_segments;
 import aot.store_encode;
 import aot.store_object;
 import aot.serialized;
@@ -27,8 +28,6 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if store_value_type(t) == 255 { return false; }
     }
     for t in m.local_types {
-        if t.kind == wtype::ValKind.Ref && t.ref_type.heap.kind == wtype::HeapKind.Defined &&
-            m.subtypes[t.ref_type.heap.idx].comp_kind == wtype::CompositeKind.Array { continue; }
         if store_value_type(t) == 255 { return false; }
     }
     for imp in m.imports {
@@ -38,10 +37,12 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
     }
     for g in m.globals {
+        if g.ty.value.kind == wtype::ValKind.Ref { continue; }
         if g.init.len != 2 || (m.insns[g.init.start].opcode < 0x41 || m.insns[g.init.start].opcode > 0x44) { return false; }
     }
     for d in m.data {
-        if d.mode != wdec::SegmentModeKind.Active || d.offset_expr.len != 2 { return false; }
+        if d.mode == wdec::SegmentModeKind.Passive { continue; }
+        if d.offset_expr.len != 2 { return false; }
         let op = m.insns[d.offset_expr.start].opcode;
         if op != 0x41 && op != 0x42 { return false; }
     }
@@ -52,9 +53,9 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if ins.imm_kind != wdec::IMM_BLOCK || (bt != -64 && (bt < -4 || bt > -1)) { return false; }
         } else if op > 5 && (op < 0x0b || op > 0x12) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
-            (op < 0xfc00 || op > 0xfc07) && (op < 0xfc0a || op > 0xfc11) &&
-            (op < 0xd0 || op > 0xd3) && (op < 0xfb06 || op > 0xfb08) &&
-            (op < 0xfb0b || op > 0xfb0f) { return false; }
+            (op < 0xfc00 || op > 0xfc11) &&
+            (op < 0xd0 || op > 0xd3) && (op < 0xfb06 || op > 0xfb13) &&
+            (op < 0xfb1c || op > 0xfb1e) { return false; }
     }
     return true;
 }
@@ -67,13 +68,17 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     store_mem_regs(a);
     x64_mov_rr(a,true,R14,R15);
     x64_add_ri(a,true,R14,256);
+    let alloc_fail = x64_new_label(a);
     for g,i in m.globals {
-        x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init));
+        if g.ty.value.kind == wtype::ValKind.Ref {
+            if !store_ref_expr(a,m,g.init,plan,alloc_fail,spectre) { return false; }
+        } else { x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init)); }
         x64_mov_mr(a,true,R14,(i*8) as i32,RAX);
     }
-    let alloc_fail = x64_new_label(a);
     if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail) { return false; }
-    for d in m.data {
+    for d,i in m.data {
+        if d.mode == wdec::SegmentModeKind.Passive { continue; }
+        store_segment_drop(a,m,(m.elements.len+i) as u32);
         let pos = eval_simple_const_u64(m,d.offset_expr);
         let b = wdec::mod_slice(m,d.bytes);
         let n = b.len as u64;
@@ -114,7 +119,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
-    var plan = StorePlan {};
+    var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
+    plan.slots.append(eng.canonical_ids);
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata) { return false; }
     let n = a.rodata.len;
     var segments: i64[>..] = [];

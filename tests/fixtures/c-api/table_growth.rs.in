@@ -1,12 +1,18 @@
-// Test-only client of the original Rust Store. The public C API has
-// neither external reference values nor an imported table definition.
+// Test-only client of the original Rust Store. The C interface lacks
+// external reference values, table imports and a memory reservation cap.
 use std::collections::HashMap;
 use std::io::{self, BufRead};
-use wtime_aot_host::{Engine, ExternRef, Instance, Linker, Module, Store, Val};
+use wtime_aot_host::{Engine, ExternRef, Instance, Linker, Module, Store, StoreLimitsBuilder, Val};
 
 fn main() {
+    let suite = std::env::args().nth(1).unwrap();
+    let expected_count = match suite.as_str() {
+        "table_grow" => 41,
+        "memory_init64" => 154,
+        _ => panic!("unexpected script {suite}"),
+    };
     let engine = Engine::default();
-    let mut store = Store::new(&engine, ());
+    let mut store = Store::new(&engine, StoreLimitsBuilder::new().build());
     let mut linker = Linker::new(&engine);
     let mut instance: Option<Instance> = None;
     let mut refs = HashMap::new();
@@ -16,6 +22,11 @@ fn main() {
         let mut words = line.split_whitespace();
         match words.next().unwrap() {
             "module" => {
+                if suite == "memory_init64" {
+                    let limits = StoreLimitsBuilder::new().memory_size(1usize << 32).build();
+                    store = Store::new(&engine, limits);
+                    store.limiter(|limits| limits);
+                }
                 let bytes = std::fs::read(words.next().unwrap()).unwrap();
                 // Only fresh outputs from the two local compilers are passed here.
                 let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
@@ -38,6 +49,7 @@ fn main() {
                     let (kind, value) = arg.split_once(':').unwrap();
                     args.push(match (kind, value) {
                         ("i32", n) => Val::I32(n.parse::<u32>().unwrap() as i32),
+                        ("i64", n) => Val::I64(n.parse::<u64>().unwrap() as i64),
                         ("externref", "null") => Val::ExternRef(None),
                         ("externref", n) => {
                             let id = n.parse::<u32>().unwrap();
@@ -56,6 +68,7 @@ fn main() {
                     Ok(()) => match out.as_slice() {
                         [] => "void".to_string(),
                         [Val::I32(n)] => format!("i32:{}", *n as u32),
+                        [Val::I64(n)] => format!("i64:{}", *n as u64),
                         [Val::FuncRef(None)] => "funcref:null".to_string(),
                         [Val::ExternRef(None)] => "externref:null".to_string(),
                         [Val::ExternRef(Some(r))] => {
@@ -76,6 +89,6 @@ fn main() {
             _ => panic!("{line}"),
         }
     }
-    assert_eq!(count, 41);
-    println!("Rust Store passed {count}/41 table_grow actions with all eight modules");
+    assert_eq!(count, expected_count);
+    println!("Rust Store passed {count}/{expected_count} {suite} actions");
 }

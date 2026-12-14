@@ -369,6 +369,20 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
+        "compressed external references and adjacent array": (
+            "(type $a (array (mut externref))) (type $b (array i32)) "
+            "(elem $e externref (ref.null extern) (ref.null extern) (ref.null extern))",
+            "(local $v (ref null $a)) (local $w (ref null $b)) "
+            "i32.const 3 array.new_default $a local.set $v "
+            "i32.const 9 array.new_default $b local.set $w "
+            "local.get $v i32.const 0 i32.const 0 i32.const 3 array.init_elem $a $e "
+            "local.get $v i32.const 2 array.get $a ref.is_null i32.eqz if unreachable end "
+            "local.get $w array.len i32.const 9 i32.ne if unreachable end"),
+        "signed i31 fill": (
+            "(type $a (array (mut i31ref)))",
+            "(local $v (ref null $a)) i32.const 2 array.new_default $a local.set $v "
+            "local.get $v i32.const 0 i32.const -9 ref.i31 i32.const 2 array.fill $a "
+            "local.get $v i32.const 1 array.get $a i31.get_s i32.const -9 i32.ne if unreachable end"),
         "array references in table64": (
             "(type $arr (array (mut i16))) (table $t i64 2 arrayref) "
             "(elem $e arrayref (item (array.new $arr (i32.const 77) (i32.const 3))))",

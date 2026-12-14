@@ -14,7 +14,8 @@ SUITES = (
     "f32", "f64", "f32_cmp", "f64_cmp", "f32_bitwise", "f64_bitwise",
     "float_misc", "float_exprs", "float_literals", "float_memory", "conversions",
     "i32", "i64", "bulk-memory/memory_copy", "bulk-memory/memory_fill",
-    "memory64/table_init64", "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
+    "bulk-memory/memory_init", "memory64/memory_init64", "memory64/table_init64",
+    "table_size", "bulk-memory/table_copy", "bulk-memory/table_init", "call_indirect", "table_grow",
 )
 KINDS = ("i32", "i64", "f32", "f64")
 
@@ -225,7 +226,7 @@ def reference_cases(tmp, conformance):
     return fixture
 
 
-def replay(lib, engine, file, images, *, load):
+def replay(lib, engine, file, images, *, load, rust_reference=False):
     mod = store = inst = linker = None
     err = c.c_void_p()
     counts = Counter()
@@ -283,8 +284,16 @@ def replay(lib, engine, file, images, *, load):
                         inst = lib.wtime_instance_new(store, mod, c.byref(err))
                 if not inst:
                     reason = message(lib, err)
-                    failures[reason] += 1
-                    first = first or (cmd["line"], cmd["filename"], reason)
+                    # The Rust v0.15.0 C API has no memory cap setting.
+                    # Keep these modules in the exchange and count the
+                    # default-host failure separately. The client below
+                    # must replay the entire file with a capped Store.
+                    if (rust_reference and file.stem == "memory_init64" and mod and store
+                            and reason == "failed to reserve virtual address space for linear memory"):
+                        counts["reservation_errors"] += 1
+                    else:
+                        failures[reason] += 1
+                        first = first or (cmd["line"], cmd["filename"], reason)
                 counts["modules"] += 1
             elif op == "register":
                 if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init", "table_init64"):
@@ -315,7 +324,7 @@ def replay(lib, engine, file, images, *, load):
     return counts
 
 
-def check(path, cases, fixture, images, *, load=False):
+def check(path, cases, fixture, images, *, load=False, rust_library=None):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
@@ -324,7 +333,7 @@ def check(path, cases, fixture, images, *, load=False):
     counts = Counter()
     try:
         for file in cases:
-            counts.update(replay(lib, engine, file, images, load=load))
+            counts.update(replay(lib, engine, file, images, load=load, rust_reference=path.resolve() == rust_library))
         extra = replay(lib, engine, fixture, images, load=load)
     finally:
         lib.wtime_engine_delete(engine)
@@ -334,11 +343,16 @@ def check(path, cases, fixture, images, *, load=False):
         print(f'{counts["rejected"]}/{counts["invalid"]} invalid binaries rejected, '
               f'{counts["excluded"]} text-only cases excluded')
     # A missing input or a change to the encoder must not reduce coverage.
-    if (counts["actions"], counts["modules"], counts["compile_only"]) != (21053, 307, 2):
+    if (counts["actions"], counts["modules"], counts["compile_only"]) != (21361, 365, 2):
         raise SystemExit("unexpected native test count")
-    if not load and (counts["invalid"], counts["excluded"]) != (472, 97):
+    if not load and (counts["invalid"], counts["excluded"]) != (606, 97):
         raise SystemExit("unexpected validation case count")
-    return (not counts["failures"] and counts["passed"] == counts["actions"]
+    reservations = counts["reservation_errors"]
+    if reservations:
+        print(f"Rust C host failed to reserve unbounded memory64 in {reservations} modules. "
+              "See the separate 4 GiB Rust Store replay.")
+    return (not counts["failures"] and (reservations, counts["blocked"]) in ((0, 0), (21, 22))
+            and counts["passed"] + counts["blocked"] == counts["actions"]
             and not extra["failures"] and extra["passed"] == extra["actions"] == 33)
 
 
@@ -387,7 +401,7 @@ def build_store_client(root, tmp):
     return exe
 
 
-def check_growth(exe, file, images):
+def check_store(exe, file, images):
     # The input comes from the same hash-locked script as the C comparison.
     # Run the entire sequence, including both registrations and every trap.
     def value(v):
@@ -405,7 +419,7 @@ def check_growth(exe, file, images):
         elif op == "register":
             assert cmd["name"] == current
             lines.append(f'register {cmd["as"]}')
-        elif op in ("assert_trap", "assert_return"):
+        elif op in ("action", "assert_trap", "assert_return"):
             action = cmd["action"]
             assert action["type"] == "invoke" and action.get("module") == current
             assert len(cmd["expected"]) <= 1
@@ -417,13 +431,13 @@ def check_growth(exe, file, images):
                                    *map(value, action["args"])]))
         elif op != "assert_invalid":
             raise ValueError(cmd)
-    subprocess.run([exe], cwd=file.parent, input="\n".join(lines), text=True, timeout=30, check=True)
+    subprocess.run([exe, file.stem], cwd=file.parent, input="\n".join(lines), text=True, timeout=30, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, action="append", required=True)
-    parser.add_argument("--rust-store", type=Path, help="run all table_grow actions with the Rust checkout's Store")
+    parser.add_argument("--rust-store", type=Path, help="run table_grow and memory_init64 with the Rust checkout's Store")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit-tables", action="store_true", help="check valid table module creation only")
@@ -469,7 +483,9 @@ def main():
             else:
                 subprocess.run(["wast2json", source, "-o", out], check=True)
             cases.append(out)
+        rust_library = None
         if args.rust_store:
+            rust_library = (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so").resolve()
             client = build_store_client(args.rust_store, Path(tmp))
         if not args.audit_tables:
             fixture = reference_cases(Path(tmp), args.conformance)
@@ -482,17 +498,18 @@ def main():
                     failed = True
                 continue
             images = {} if args.exchange else None
-            if not check(path, cases, fixture, images):
+            if not check(path, cases, fixture, images, rust_library=rust_library):
                 failed = True
                 if args.exchange:
                     print("Skipping image exchange for this failed producer")
                 continue
             if args.rust_store:
-                check_growth(client, Path(tmp) / "table_grow.json", images)
+                for name in ("table_grow", "memory_init64"):
+                    check_store(client, Path(tmp) / (name + ".json"), images)
             if args.exchange:
                 for host in args.library:
                     print(f"Loading {path} images with {host}")
-                    if not check(host, cases, fixture, images, load=True):
+                    if not check(host, cases, fixture, images, load=True, rust_library=rust_library):
                         failed = True
         return int(failed)
 

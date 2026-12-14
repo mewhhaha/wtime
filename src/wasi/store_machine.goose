@@ -112,7 +112,11 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&)
             if ty.has_descriptor || ty.has_describes || ty.has_super { return false; }
             if ty.comp_kind != wtype::CompositeKind.Func && ty.comp_kind != wtype::CompositeKind.Array { return false; }
         }
-        for g in m.globals { if g.ty.value.kind == wtype::ValKind.Ref { return false; } }
+        // The context keeps global reference words live for the entire
+        // instance. This heap does not relocate objects.
+        for g,i in m.globals {
+            if (meta.global_offsets[i] as u64)+8 > meta.ctx_bytes { return false; }
+        }
     }
     var total: u64 = 0;
     for t,i in m.tables {
