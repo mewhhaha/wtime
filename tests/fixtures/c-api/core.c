@@ -54,6 +54,13 @@ int main(int argc, char **argv) {
     assert(j && !e);
     wtime_module_delete(m);
 
+    wtime_val_t result;
+    assert(!wtime_instance_call(s, i, "extend", NULL, 0, &result, 1) && result.of.i32 == 1);
+    assert(!wtime_instance_call(s, i, "indirect", NULL, 0, &result, 1) && result.of.i32 == 42);
+    expect(wtime_instance_call(other, j, "indirect", NULL, 0, &result, 1), "out of bounds table access");
+    assert(!wtime_instance_call(other, j, "extend", NULL, 0, &result, 1) && result.of.i32 == 1);
+    assert(!wtime_instance_call(other, j, "indirect", NULL, 0, &result, 1) && result.of.i32 == 42);
+
     uint8_t value = 42;
     assert(!wtime_instance_memory_write(s, i, NULL, 16, &value, 1));
     assert(!wtime_instance_memory_read(other, j, NULL, 16, &value, 1) && value == 0);
@@ -61,7 +68,6 @@ int main(int argc, char **argv) {
     wtime_store_delete(other);
     assert(!wtime_instance_memory_read(s, i, "memory", 16, &value, 1) && value == 42);
     expect(wtime_instance_memory_read(s, i, NULL, 65536, &value, 1), "out of bounds memory access");
-    wtime_val_t result;
     assert(!wtime_instance_call(s, i, "grow", NULL, 0, &result, 1) && result.of.i32 == 1);
     assert(!wtime_instance_memory_read(s, i, NULL, 65536, &value, 1) && value == 0);
     assert(!wtime_instance_call(s, i, "grow", NULL, 0, &result, 1) && result.of.i32 == -1);

@@ -178,6 +178,15 @@ def compare_cli(tmp, rust, runner, conf, *, goose=False):
                     expected=(0, b"", b"") if fuel == threshold else None)
     print(f"{len(CASES)} native fuel thresholds matched on both sides, including full backtraces")
 
+    table = ("(type $ty (func (param i32) (result i32))) "
+             "(func $double (type $ty) local.get 0 i32.const 2 i32.mul) (func $bad) "
+             "(table 3 5 funcref) (elem (i32.const 1) $double $bad)")
+    # The same image must report exactly the same trap, including its PC.
+    for index in (0, 2, 3):  # null, wrong function type, past the end
+        compile_image(encode(conf, tmp, table, f"i32.const 7 i32.const {index} call_indirect (type $ty) drop"))
+        compare(trusted, image)
+    compile_image(encode(conf, tmp, "(table 1 funcref) (elem (i32.const 2) func)", ""))
+    compare(trusted, image, expected=(1, b"", b"wtime-run: failed to instantiate core module: out of bounds table access\n"))
     cases = [
         ('(memory (export "memory") 1 4)',
          'i32.const 2 memory.grow i32.const 1 i32.ne if unreachable end '
@@ -371,6 +380,23 @@ def check_generator(tmp, rust, runner, conf):
         "unsigned conversions": (
             "", "i64.const -1 f64.convert_i64_u i64.trunc_sat_f64_u i64.const -1 i64.ne if unreachable end "
             "f64.const 0x1.0000000000001p63 i64.trunc_f64_u i64.const 0x8000000000000800 i64.ne if unreachable end"),
+        "table calls and growth": (
+            "(type $ty (func (param i32) (result i32))) "
+            "(func $double (type $ty) local.get 0 i32.const 2 i32.mul) "
+            "(table 3 5 funcref) (elem (i32.const 1) $double)",
+            "i32.const 0 table.get 0 ref.is_null i32.eqz if unreachable end "
+            "i32.const 0 i32.const 1 table.get 0 table.set 0 "
+            "i32.const 9 i32.const 0 call_indirect (type $ty) i32.const 18 i32.ne if unreachable end "
+            "ref.func $double i32.const 2 table.grow 0 i32.const 3 i32.ne if unreachable end "
+            "ref.null func i32.const 1 table.grow 0 i32.const -1 i32.ne if unreachable end "
+            "table.size 0 i32.const 5 i32.ne if unreachable end "
+            "i32.const 7 i32.const 4 call_indirect (type $ty) i32.const 14 i32.ne if unreachable end"),
+        "indirect spilled arguments": (
+            "(type $ty (func (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32))) "
+            "(func $pick (type $ty) local.get 1 local.get 7 i32.add) "
+            "(table 1 funcref) (elem (i32.const 0) $pick)",
+            "i32.const 1 i32.const 2 i32.const 3 i32.const 4 i32.const 5 i32.const 6 i32.const 7 i32.const 8 "
+            "i32.const 0 call_indirect (type $ty) i32.const 10 i32.ne if unreachable end"),
         "overlapping memory": (
             '(memory 1) (data (i32.const 0) "ABCDE")',
             "i32.const 1 i32.const 0 i32.const 4 memory.copy "
@@ -401,12 +427,12 @@ def check_generator(tmp, rust, runner, conf):
     print("Both invalid input and recompilation of native code preserved the destination")
 
 
-def check_float_component(tmp, rust, runner):
-    """The command passes f32 and f64 through a second core instance."""
+def check_linked_component(tmp, rust, runner, name):
+    """Exercise direct float calls and shared tables across native instances."""
     from check_run_limits import execute
 
-    source = INPUTS / "float.wasm"
-    image = tmp / "float.cwasm"
+    source = INPUTS / f"{name}.wasm"
+    image = tmp / f"{name}.cwasm"
     for compiler in (rust, runner):
         raw = execute(compiler, source)
         assert raw == (0, b"", b""), (compiler, raw)
@@ -415,7 +441,7 @@ def check_float_component(tmp, rust, runner):
         for host in ((rust, runner) if compiler == rust else (runner,)):
             actual = execute(host, image, "--allow-precompiled")
             assert actual == raw, (compiler, host, actual)
-    print("Preview 2 float imports and exports passed raw and with both native producers")
+    print(f"Preview 2 {name} passed raw and with both native producers")
 
 
 def check_consumer(tmp, rust, runner, consumer):
@@ -455,7 +481,8 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
-            check_float_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
+            for name in ("float", "shared"):
+                check_linked_component(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", name)
             consumer = build_linux_test(tmp, "bundle_consumer", args.goosew, args.wtime_aot)
             check_consumer(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", consumer)
             from check_run_original import original_tests

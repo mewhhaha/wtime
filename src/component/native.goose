@@ -5,6 +5,7 @@ import binary;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.canonical;
 import decode.module;
 import aot.serialized;
 import aot.store_metadata;
@@ -25,6 +26,8 @@ fn release_native(inst: ComponentInstance&) {
     // The byte buffers belong to this single-use ComponentInstance.
     // Keep them alive until the last reference to the instance expires.
     inst.native_busy.clear();
+    inst.native_tables.clear();
+    inst.native_layouts.clear();
     for entry in inst.native_modules {
         let _ = wwasi::native_store_release(entry.base,entry.length);
     }
@@ -55,7 +58,8 @@ fn native_modules(inst: ComponentInstance&, bytes: const u8[:], images: const wa
         var m = wdec::Module {};
         var meta = waot::StoreMeta {};
         var code = waot::StoreCode {};
-        if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) || meta.ctx_bytes > 67108864 {
+        if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) || meta.ctx_bytes > 67108864 ||
+            !wwasi::native_tables_supported(m,meta) {
             return link_error("invalid native Store descriptor");
         }
         let size = wwasi::native_bounds(m,meta).size;
@@ -75,7 +79,7 @@ fn native_modules(inst: ComponentInstance&, bytes: const u8[:], images: const wa
 fn native_component_memory(inst: ComponentInstance&, s: wrt::Store&, m: const wdec::Module&) -> ComponentError {
     if m.memories.len == 0 {
         for imp in m.imports {
-            if imp.kind == wdec::ImportKindTag.Func { continue; }
+            if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.Table { continue; }
             if imp.kind != wdec::ImportKindTag.Memory { return link_error("unsupported native core import"); }
             let mem, found = wrt::store_lookup_link(s,wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span));
             if !found || mem.kind != wtype::ExternalKind.Memory || mem.addr != 0 || inst.native_memory == 0 {
@@ -106,6 +110,48 @@ fn native_component_memory(inst: ComponentInstance&, s: wrt::Store&, m: const wd
     return ComponentError {};
 }
 
+// Local canonical slots are private to each image. Translate both the
+// caller's map and the function records to the engine's type identities
+// before publishing any pointers through active element segments.
+fn native_table_links(eng: wrt::Engine&, s: const wrt::Store&, inst: ComponentInstance&,
+    m: const wdec::Module&, meta: const waot::StoreMeta&, pos: i64, bounds: wwasi::FrameBounds) -> ComponentError {
+    let f = inst.native_frames[pos..pos+inst.native_stride];
+    var key: u8[>..] = [];
+    for t in m.val_types {
+        if t.kind == wtype::ValKind.Ref { return link_error("unsupported native table signature"); }
+    }
+    for t in m.subtypes {
+        if t.has_super || t.has_descriptor || t.has_describes || t.comp_kind != wtype::CompositeKind.Func {
+            return link_error("unsupported native table type");
+        }
+    }
+    for g in m.type_groups {
+        let first,err = wrt::intern_group(eng,m,0,g,key);
+        if !wtype::err_is_ok(err) { return runtime_error(err); }
+        for i in g.len { wwasi::put32(f,bounds.canon+4*meta.canon[g.start+i],first+(i as u32)); }
+    }
+    for ty,i in meta.func_types {
+        wwasi::put32(f,bounds.funcs+24*i+16,binary::u32le(f,bounds.canon+4*meta.canon[ty]));
+    }
+    var next = bounds.tables;
+    for imp in m.imports {
+        if imp.kind != wdec::ImportKindTag.Table { continue; }
+        let ext,ok = wrt::store_lookup_link(s,wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span));
+        if !ok || ext.kind != wtype::ExternalKind.Table || ext.addr >= inst.native_tables.len {
+            return link_error("missing native table import");
+        }
+        let table = inst.native_tables[ext.addr];
+        let t = imp.table_type;
+        if t.element.heap.kind != wtype::HeapKind.Func || !t.element.nullable || t.index_type != table.ty.index_type ||
+            t.limits.min > table.ty.limits.min || (t.limits.has_max &&
+            (!table.ty.limits.has_max || table.ty.limits.max > t.limits.max)) { return link_error("incompatible native table import"); }
+        wwasi::put64(f,next,table.ptr);
+        next += 8;
+        inst.native_shared_tables = true;
+    }
+    return ComponentError {};
+}
+
 fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64, group: i64) -> ComponentError {
     if id < 0 || id >= inst.native_modules.len || inst.native_count >= inst.native_busy.len {
         return link_error("unknown native module");
@@ -119,7 +165,7 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
     if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) {
         return link_error("invalid native Store descriptor");
     }
-    if m.imported_funcs+m.imported_memories != m.imports.len || m.tables.len != 0 || m.tags.len != 0 ||
+    if m.imported_funcs+m.imported_memories+m.imported_tables != m.imports.len || m.tags.len != 0 ||
         meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 ||
         meta.memory_max.len > 1 || m.has_start || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
@@ -136,6 +182,12 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
     let f = inst.native_frames[pos..pos+inst.native_stride];
     var message: u8[>..] = [];
     if !wwasi::native_layout(m,meta,code,s,memory,f,message) { return link_error(message); }
+    let bounds = wwasi::native_bounds(m,meta);
+    inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs,memory != 0 });
+    if m.tables.len+m.imported_tables > 0 {
+        let linked = native_table_links(eng,s,inst,m,meta,pos,bounds);
+        if linked.kind != ComponentErrorKind.None { return linked; }
+    }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
     if s.budget.has_fuel {
         if s.budget.fuel == 0 { return component_error(ComponentErrorKind.Runtime,"out of fuel"); }
@@ -152,6 +204,12 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
         let name = wdec::mod_slice(m,ex.name);
         if ex.kind == wtype::ExternalKind.Memory {
             bind_member(inst.bindings,group,name,CORE_MEMORY,0);
+        } else if ex.kind == wtype::ExternalKind.Table {
+            let ty,ok = wdec::mod_table_type(m,ex.index);
+            if !ok { return link_error("invalid native table export"); }
+            let ptr = binary::u64le(f,bounds.tables+8*ex.index);
+            bind_member(inst.bindings,group,name,CORE_TABLE,inst.native_tables.len);
+            inst.native_tables.push(NativeTable { ptr,ty });
         } else if ex.kind == wtype::ExternalKind.Func && ex.index >= m.imported_funcs {
             let ty = m.subtypes[meta.func_types[ex.index]];
             let slot = meta.export_slots[i];
@@ -204,15 +262,68 @@ fn attach_callback_trace(inst: ComponentInstance&, ex: NativeExport, pc: u64) {
     if inst.error.message.len+trace.len <= 256 { inst.error.message.append(trace); }
 }
 
+// An indirect call can enter a different module without passing through
+// the component dispatcher. Its host calls must park the currently running
+// stack. Keep module globals local and rebind the shared invocation state
+// on entry and after a nested call returns.
+fn activate_native(inst: ComponentInstance&, index: i64) {
+    inst.native_active = index;
+    if index < 0 { return; }
+    let active = inst.native_layouts[index];
+    let desc = active.base+(wwasi::MEM_DESC as u64);
+    for layout,i in inst.native_layouts {
+        let at = i*inst.native_stride;
+        let f = inst.native_frames[at..at+inst.native_stride];
+        wwasi::put64(f,wwasi::CTX+144,active.base);
+        wwasi::put64(f,wwasi::CTX+40,active.base+(active.floor as u64));
+        if layout.memory {
+            wwasi::put64(f,wwasi::CTX+24,desc);
+            wwasi::put64(f,384,desc);
+        }
+        for j in layout.imports { wwasi::put64(f,layout.hosts+32*j+16,active.base); }
+    }
+}
+
 fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype::Error {
     if id >= inst.native_funcs.len { return wtype::err_new(wtype::ErrorKind.Host,"foreign native export"); }
     let ex = inst.native_funcs[id];
-    if inst.native_busy[ex.index] { return wtype::err_new(wtype::ErrorKind.Host,"cannot enter component instance"); }
+    let nested = inst.native_busy[ex.index];
     let at = ex.index*inst.native_stride;
     let f = inst.native_frames[at..at+inst.native_stride];
-    let frame = binary::u64le(f,wwasi::CTX+144);
-    let args = binary::u64le(f,wwasi::CTX+40)-65536;
-    let offset = (args-frame) as i64;
+    let layout = inst.native_layouts[ex.index];
+    // A canonical lowering can call the guest's realloc while that same
+    // instance waits for its import. Preserve the parked stack switch and
+    // put nested argument/result buffers below its saved registers.
+    var parked: u8[104] = [0;104];
+    var offset = layout.floor-65536;
+    if nested {
+        let sp = binary::u64le(f,256);
+        if sp < layout.base+(layout.floor as u64)+65536 || sp > binary::u64le(f,288) {
+            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted");
+        }
+        offset = (((sp-layout.base) as i64)-1024)& -16;
+        for i in parked.len { parked[i] = f[248+i]; }
+    }
+    let args = layout.base+(offset as u64);
+    let memory = if inst.native_shared_tables { inst.native_memory } else { ex.memory };
+    if memory != 0 {
+        // A module without a memory can still call a function whose
+        // defining module owns one. Keep its growth limit and page flags
+        // in the active frame alongside the current committed byte count.
+        if !layout.memory {
+            for other,i in inst.native_layouts {
+                if !other.memory { continue; }
+                let src = i*inst.native_stride+wwasi::MEM_DESC;
+                for j in 32 { f[wwasi::MEM_DESC+j] = inst.native_frames[src+j]; }
+                break;
+            }
+        }
+        wwasi::put64(f,wwasi::MEM_DESC+8,s.mems[0].byte_len);
+        if wwasi::native_store_sync(s.fast_mem0,memory,1) != 0 {
+            return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed");
+        }
+    }
+    if nested { wwasi::put64(f,288,args); }
     let func = s.funcs[ex.handle];
     let base = s.stack.len-func.host_params_len;
     for i in func.host_params_len { wwasi::put64(f,offset+8*i,s.stack[base+i].lo); }
@@ -223,25 +334,26 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         let n = s.budget.fuel;
         wwasi::put64(f,232,if n > 0x7fffffffffffffff { 0x7fffffffffffffff } else { n });
     }
-    if ex.memory != 0 {
-        wwasi::put64(f,wwasi::MEM_DESC+8,s.mems[0].byte_len);
-        if wwasi::native_store_sync(s.fast_mem0,ex.memory,1) != 0 {
-            return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed");
-        }
-    }
+    let previous = inst.native_active;
+    if inst.native_shared_tables { activate_native(inst,ex.index); }
     inst.native_busy[ex.index] = true;
-    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,ex.memory,ex.trampoline,ex.code,wrt::HOST_COMPONENT,H);
+    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,memory,ex.trampoline,ex.code,wrt::HOST_COMPONENT,H);
     let finished = inst.native_frames[at..at+inst.native_stride];
-    inst.native_busy[ex.index] = false;
+    let pc = binary::u64le(finished,344);
+    if nested {
+        for i in parked.len { finished[248+i] = parked[i]; }
+    }
+    inst.native_busy[ex.index] = nested;
+    if inst.native_shared_tables { activate_native(inst,previous); }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
-    if ex.memory != 0 && wwasi::native_store_sync(s.fast_mem0,ex.memory,0) != 0 {
+    if memory != 0 && wwasi::native_store_sync(s.fast_mem0,memory,0) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed");
     }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
     }
     if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None {
-        attach_callback_trace(inst,ex,binary::u64le(finished,344));
+        attach_callback_trace(inst,ex,pc);
         return wtype::err_new(wtype::ErrorKind.Host,inst.error.message);
     }
     if result != 0 {

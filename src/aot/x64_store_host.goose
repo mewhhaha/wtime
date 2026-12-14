@@ -87,6 +87,7 @@ fn store_enter(a: X64Asm&) {
     let unwind = x64_new_label(a);
     let callback = x64_new_label(a);
     let grow = x64_new_label(a);
+    let table_grow = x64_new_label(a);
     let park = x64_new_label(a);
 
     x64_mov_rm(a,true,RDI,RSP,16); // address of StoreState
@@ -104,6 +105,8 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rr(a,true,RBX,RDI);
     x64_lea_rip(a,RAX,0,callback);
     x64_mov_mr(a,true,RBX,184,RAX);
+    x64_lea_rip(a,RAX,0,table_grow);
+    x64_mov_mr(a,true,RBX,176,RAX);
     x64_lea_rip(a,RAX,0,grow);
     x64_mov_mr(a,true,RBX,144,RAX);
     x64_mov_rm(a,true,RSP,RBX,288);
@@ -116,6 +119,30 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rr(a,false,RAX,RAX);
     x64_mov_rr(a,true,RDI,RBX);
     x64_jmp(a,unwind);
+
+    // table_grow(StoreState*, desc, init, delta). The frame already
+    // owns max_len slots. Check remaining capacity before adding delta.
+    x64_bind(a,table_grow);
+    let full = x64_new_label(a);
+    x64_mov_rm(a,false,R8,RSI,8);
+    x64_mov_rm(a,false,R9,RSI,12);
+    x64_sub_rr(a,true,R9,R8);
+    x64_cmp_rr(a,true,RCX,R9);
+    x64_jcc(a,CC_A,full);
+    x64_mov_rr(a,true,R9,R8);
+    x64_add_rr(a,true,R9,RCX);
+    x64_mov_mr(a,false,RSI,8,R9);
+    x64_mov_rm(a,true,RDI,RSI,0);
+    x64_mov_rr(a,true,RAX,R8);
+    x64_shift_imm(a,true,4,RAX,3);
+    x64_add_rr(a,true,RDI,RAX);
+    x64_mov_rr(a,true,RAX,RDX);
+    a.code.append("\xf3\x48\xab");
+    x64_mov_rr(a,true,RAX,R8);
+    x64_ret(a);
+    x64_bind(a,full);
+    x64_mov_ri64(a,RAX,0xffffffffffffffff);
+    x64_ret(a);
 
     x64_bind(a,callback);
     x64_mov_ri64(a,RAX,0xffffffffffffffff);

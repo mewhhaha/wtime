@@ -192,6 +192,19 @@ struct NativeModule {
     elf: waot::StoreElf,
 }
 
+struct NativeTable {
+    ptr: u64,
+    ty: wtype::TableType,
+}
+
+struct NativeFrame {
+    base: u64,
+    floor: i64,
+    hosts: i64,
+    imports: u32,
+    memory: bool,
+}
+
 struct NativeExport {
     index: i64,
     module_id: i64,
@@ -210,6 +223,10 @@ root struct ComponentInstance {
     native_data: u8[>..] = [],
     native_frames: u8[>..] = [],
     native_busy: bool[>..] = [],
+    native_layouts: NativeFrame[>..] = [],
+    native_tables: NativeTable[>..] = [],
+    native_active: i64 = -1,
+    native_shared_tables: bool = false,
     native_memory: i64 = 0,
     native_stride: i64 = 0,
     native_count: i64 = 0,

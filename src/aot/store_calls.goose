@@ -136,6 +136,9 @@ fn store_import(a: X64Asm&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
     // stack bound. Keep the chain node aligned across the host call.
     x64_mov_rm(a,true,R10,R15,144);
     x64_sub_ri(a,true,RSP,32);
+    // Indirect calls supply the checked StoreFuncRef in RAX. Keep it
+    // in the alignment padding while setting up the argument registers.
+    if index < 0 { x64_mov_mr(a,true,RSP,24,RAX); }
     x64_mov_rm(a,true,RAX,R10,72);
     x64_mov_mr(a,true,RSP,0,RAX);
     x64_mov_mr(a,true,RSP,8,RBX);
@@ -157,8 +160,13 @@ fn store_import(a: X64Asm&, ty: wtype::SubTypeRec, index: i64, trap: i64) {
             x64_mov_mr(a,true,RSP,((i-6)*8) as i32,RAX);
         }
     }
-    x64_mov_rm(a,true,R10,R15,160);
-    x64_mov_rm(a,true,R10,R10,(8*index) as i32);
+    if index < 0 {
+        let extra: i32 = if ty.len1 > 6 { 16+(((ty.len1-6)*8+15)& -16) as i32 } else { 0 };
+        x64_mov_rm(a,true,R10,RSP,24+extra);
+    } else {
+        x64_mov_rm(a,true,R10,R15,160);
+        x64_mov_rm(a,true,R10,R10,(8*index) as i32);
+    }
     x64_mov_rm(a,true,R15,R10,8);
     x64_mov_rm(a,true,R14,R15,0);
     x64_mov_rm(a,true,RAX,R15,24);

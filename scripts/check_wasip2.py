@@ -1,4 +1,4 @@
-"""Compile Rust wasip2 guests and compare their raw component execution."""
+"""Compile Rust wasip2 guests and compare raw, cached and precompiled execution."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -72,14 +72,14 @@ fn main() {
 """
 
 
-def check_input(runner, guest):
+def check_input(runner, guest, flags=()):
     # A regular file can satisfy a full 64 KiB read. Check the exact bytes
     # and chunk sizes, including the final partial read.
     contents = bytes(range(256)) * 300
     with tempfile.TemporaryFile() as f:
         f.write(contents)
         f.seek(0)
-        run = subprocess.run([runner, guest], stdin=f, capture_output=True, timeout=30)
+        run = subprocess.run([runner, *flags, guest], stdin=f, capture_output=True, timeout=30)
         if (run.returncode, run.stdout, run.stderr) != (0, contents, b"tty=false\nread=65536\nread=11264\n"):
             raise SystemExit(f"{runner} file input: {run.returncode}, {len(run.stdout)} bytes, {run.stderr!r}")
 
@@ -100,7 +100,7 @@ def check_input(runner, guest):
     for terminal in (False, True):
         read_fd, write_fd = reversed(pty.openpty()) if terminal else os.pipe()
         try:
-            with subprocess.Popen([runner, guest], stdin=read_fd, stdout=subprocess.PIPE,
+            with subprocess.Popen([runner, *flags, guest], stdin=read_fd, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, bufsize=0) as proc:
                 try:
                     expect(proc.stderr, b"tty=true\n" if terminal else b"tty=false\n")
@@ -133,9 +133,9 @@ def compile_guest(reference, tmp, name, source):
     return wasm
 
 
-def check_files(runner, stdlib, eco):
+def check_files(runner, stdlib, eco, flags=()):
     def execute(argv, data, stdout, stderr, status=0):
-        proc = subprocess.run([runner, *argv], input=data, capture_output=True, timeout=180)
+        proc = subprocess.run([runner, *flags, *argv], input=data, capture_output=True, timeout=180)
         if (proc.returncode, proc.stdout, proc.stderr) != (status, stdout, stderr):
             raise SystemExit(f"{runner} {argv}: got {proc.returncode} {proc.stdout[-256:]!r} {proc.stderr!r}")
 
@@ -171,9 +171,9 @@ def check_files(runner, stdlib, eco):
                     b"" if code == 1 else line, line if code == 1 else b"", code)
 
 
-def check_network(runner, guest):
+def check_network(runner, guest, options=()):
     def run(flags, args, expected):
-        result = subprocess.run([runner, *flags, guest, "--", *args], capture_output=True, timeout=30)
+        result = subprocess.run([runner, *options, *flags, guest, "--", *args], capture_output=True, timeout=30)
         if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
             raise SystemExit(f"{runner} {flags} {args}: got {result.returncode} "
                              f"{result.stdout!r} {result.stderr!r}")
@@ -246,17 +246,38 @@ def main():
              "café x=y\n".encode(), b'args=["", "two words", "--", "hello"]\n'),
             ([poll], b"ready=[1, 2]\n", b""),
         ]
-        for runner in filter(None, [args.oracle, args.runner]):
-            check_network(runner, net)
-            print(f"{runner}: 4 network executions matched", flush=True)
-            check_files(runner, stdlib, eco)
-            print(f"{runner}: 2 filesystem and 3 exit executions matched", flush=True)
+        def exercise(runner, options=(), images=None):
+            def resolve(arg):
+                return images.get(arg, arg) if images else arg
+
+            check_network(runner, resolve(net), options)
+            check_files(runner, resolve(stdlib), resolve(eco), options)
             for argv, stdout, stderr in cases:
-                run = subprocess.run([runner, *argv], timeout=20, capture_output=True)
+                run = subprocess.run([runner, *options, *map(resolve, argv)], timeout=30, capture_output=True)
                 if (run.returncode, run.stdout, run.stderr) != (0, stdout, stderr):
                     raise SystemExit(f"{runner} {argv}: got {run.returncode} {run.stdout!r} {run.stderr!r}")
-            check_input(runner, inputs)
-            print(f"{runner}: {len(cases)} command and 3 input executions matched")
+            check_input(runner, resolve(inputs), options)
+            print(f"{runner} {options} matched 4 network, 5 filesystem/exit, {len(cases)} command and 3 input executions",
+                  flush=True)
+
+        for runner in filter(None, [args.oracle, args.runner]):
+            exercise(runner)
+        for compiler in filter(None, [args.oracle, args.runner]):
+            print(f"Compiling Preview 2 components with {compiler}", flush=True)
+            images = {}
+            for guest in (hello, cli, poll, inputs, random_guest, net, stdlib, eco):
+                image = guest.with_suffix(".cwasm")
+                image.unlink(missing_ok=True)
+                subprocess.run([compiler, "compile", guest, "-o", image], check=True, timeout=60)
+                images[guest] = image
+            # Only execute images built in this temporary directory. Rust
+            # checks its own compiler build ID on component bundles.
+            exercise(args.runner, ("--allow-precompiled",), images)
+
+        cache = tmp / "cache"
+        exercise(args.runner, ("--cache-dir", cache))
+        if not any(path.is_file() for path in cache.rglob("*")):
+            raise SystemExit("component execution did not populate the cache")
 
 
 if __name__ == "__main__":

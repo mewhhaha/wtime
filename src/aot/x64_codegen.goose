@@ -14,6 +14,7 @@ import aot.elf;
 import aot.x64_asm;
 import aot.x64_host;
 import aot.store_calls;
+import aot.store_tables;
 import aot.x64_loops;
 import aot.x64_scalar;
 import aot.x64_float;
@@ -291,6 +292,7 @@ fn x64_compile_func(
     costs: const u64[:] = [],
     spectre: bool = false,
     interrupt_exit: i64 = -1,
+    store_slots: const u32[:] = [],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -473,6 +475,12 @@ fn x64_compile_func(
         } else if op == 0x10 || op == 0x12 {
             x64_call(a, func_lbls[ins.a]);
             if op == 0x12 { x64_jmp(a, epilogue_lbl); }
+        } else if store && op == 0x11 {
+            store_table_access(a,m,ins.b,false,traps.table_bounds,spectre);
+            store_check_ref(a,store_slots[ins.a],traps.bad_call,spectre);
+            if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
+            if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
+            x64_call(a,dispatch[ins.a]);
         } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
             if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
             else { x64_pop(a, RAX); }
@@ -502,15 +510,22 @@ fn x64_compile_func(
             } else { x64_call(a, dispatch[ins.a]); }
             if op == 0x13 || op == 0x15 { x64_jmp(a, epilogue_lbl); }
         } else if op == 0x25 || op == 0x26 {
-            x64_table_access(a, m, ins.a, op == 0x26, traps.table_bounds);
+            if store { store_table_access(a,m,ins.a,op == 0x26,traps.table_bounds,spectre); }
+            else { x64_table_access(a, m, ins.a, op == 0x26, traps.table_bounds); }
             if op == 0x25 { x64_push(a, RAX); }
         } else if op == 0xFC10 {
-            x64_mov_ri64(a, RAX, m.tables[ins.a].ty.limits.min);
+            if store {
+                store_table_desc(a,ins.a,RDX);
+                x64_mov_rm(a,false,RAX,RDX,8);
+            } else { x64_mov_ri64(a, RAX, m.tables[ins.a].ty.limits.min); }
             x64_push(a, RAX);
+        } else if store && op == 0xFC0F {
+            store_table_grow(a,m,ins.a);
         } else if op == 0xFC0C || op == 0xFC0E || op == 0xFC0F || op == 0xFC11 {
             return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 bulk table operation");
         } else if op == 0xD0 || op == 0xD2 {
-            x64_mov_ri64(a, RAX, if op == 0xD0 { 0 } else { (ins.a as u64) + 1 });
+            if store && op == 0xD2 { store_ref(a,ins.a); }
+            else { x64_mov_ri64(a, RAX, if op == 0xD0 { 0 } else { (ins.a as u64) + 1 }); }
             x64_push(a, RAX);
         } else if op == 0xD1 {
             x64_pop(a, RAX);

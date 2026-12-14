@@ -22,6 +22,7 @@ root struct StoreMeta {
     threads: bool = false,
     continuations: bool = false,
     elem_bytes: u64 = 0,
+    table_caps: u32[>..] = [],
     canon_count: u32 = 0,
     canon: u32[>..] = [],
     func_types: u32[>..] = [],
@@ -245,9 +246,16 @@ fn meta_definitions(d: MetaReader&, m: wdec::Module&, meta: StoreMeta&) -> bool 
     }
     for i in meta_count(d,27) {
         if meta_u32(d) != m.imported_tables+i { return false; }
-        let _, ok = binary::read_bytes(d.r,11); // native table capacity and reference family
-        if !ok { return false; }
-        m.tables.push(wdec::TableDefRec { ty: meta_table(d), .. });
+        let initial = meta_u32(d);
+        let capacity = meta_u32(d);
+        let wide = meta_byte(d) != 0;
+        let funcs = meta_byte(d) != 0;
+        let family = meta_byte(d);
+        let ty = meta_table(d);
+        if ty.limits.min != initial || capacity < initial || (ty.limits.has_max && capacity > ty.limits.max) ||
+            wide != (ty.index_type == wtype::IndexType.I64) || funcs != (family == 0) { return false; }
+        meta.table_caps.push(capacity);
+        m.tables.push(wdec::TableDefRec { ty: ty, .. });
     }
     for i in meta_count(d,8) {
         if meta_u32(d) != m.imported_tags+i { return false; }

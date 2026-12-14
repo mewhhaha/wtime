@@ -10,9 +10,8 @@ import c_api.modules;
 import c_api.handles;
 import c_api.instances;
 
-// StoreSnapshot V3. The native scalar Store has no managed references,
-// tables, elements or imported resources. Reject snapshots requiring
-// those relocations before copying any state into a destination.
+// StoreSnapshot V3. Reject snapshots requiring relocation of references,
+// tables, elements or imported resources before copying any state into a destination.
 let SNAP_LIMIT: i64 = 268435456;
 let HEADER: u64 = 256;
 let EOF_TEXT = "StoreSnapshot unexpected EOF";
@@ -94,7 +93,7 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     var memories: u32 = 0;
     var next_type: u32 = 0;
     for slot in slots {
-        if load(slot+BINDINGS) != 0 { return fail(err,UNSUPPORTED); }
+        if load(slot+BINDINGS) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 { return fail(err,UNSUPPORTED); }
         let mod = load(slot+MODULE);
         let ctx = load(mod+DESCRIPTOR+8);
         let count = load(slot+CANON_COUNT) as u32;
@@ -263,7 +262,7 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     }
     // Validate the entire destination layout before mutating any data.
     for slot,i in slots {
-        if load(slot+BINDINGS) != 0 { return error(UNSUPPORTED); }
+        if load(slot+BINDINGS) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 { return error(UNSUPPORTED); }
         let start = index.instances[i];
         let mod = load(slot+MODULE);
         var digest: u8[>..] = [];

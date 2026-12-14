@@ -84,9 +84,19 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
     return true;
 }
 
+fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
+    if !ty.element.nullable || ty.element.heap.kind != wtype::HeapKind.Func || ty.limits.min > 1048576 { return false; }
+    out.append("\x01\x00"); // nullable funcref
+    binary::write_u64le(out,ty.limits.min);
+    out.push(if ty.limits.has_max { 1 } else { 0 });
+    if ty.limits.has_max { binary::write_u64le(out,ty.limits.max); }
+    out.push(if ty.index_type == wtype::IndexType.I64 { 1 } else { 0 });
+    return true;
+}
+
 fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&) -> bool {
-    if m.imported_funcs+m.imported_memories != m.imports.len || m.imported_memories+m.memories.len > 1 ||
-        m.tables.len > 0 || m.tags.len > 0 || m.elements.len > 0 { return false; }
+    if m.imported_funcs+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 1 ||
+        m.tags.len > 0 { return false; }
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
     if !store_types(m,plan,types,sigs) { return false; }
@@ -115,26 +125,35 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     // the records by kind in the ABI's storage order.
     binary::write_u32le(out,m.imports.len as u32);
     var funcs: u32 = 0;
+    var tables: u32 = 0;
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func {
             out.push(0);
             binary::write_u32le(out,funcs);
             funcs += 1;
+        } else if imp.kind == wdec::ImportKindTag.Table {
+            out.push(1);
+            binary::write_u32le(out,tables);
+            tables += 1;
         } else {
             out.push(2);
             binary::write_u32le(out,0);
         }
     }
-    for group in 2 {
-        binary::write_u32le(out,if group == 0 { m.imported_funcs } else { m.imported_memories });
+    let counts: u32[3] = [funcs,m.imported_memories,tables];
+    let groups: wdec::ImportKindTag[3] = [wdec::ImportKindTag.Func,wdec::ImportKindTag.Memory,wdec::ImportKindTag.Table];
+    for kind,group in groups {
+        binary::write_u32le(out,counts[group]);
         for imp in m.imports {
-            if (imp.kind == wdec::ImportKindTag.Func) != (group == 0) { continue; }
+            if imp.kind != kind { continue; }
             store_name(out,wdec::mod_slice(m,imp.module_span));
             store_name(out,wdec::mod_slice(m,imp.name_span));
             if group == 0 { binary::write_u32le(out,imp.type_idx); }
-            else if !store_memory_type(out,imp.mem_type) { return false; }
+            else if group == 1 {
+                if !store_memory_type(out,imp.mem_type) { return false; }
+            } else if !store_table_type(out,imp.table_type) { return false; }
         }
-        binary::write_u32le(out,0); // globals after functions, tables after memories
+        if group == 0 { binary::write_u32le(out,0); } // imported globals
     }
     binary::write_u32le(out,0); // imported tags
     binary::write_u32le(out,m.globals.len as u32);
@@ -152,9 +171,23 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,0);
         if !store_memory_type(out,mt) { return false; }
     }
-    for i in 3 { binary::write_u32le(out,0); } // tables, tags, tag layouts
+    binary::write_u32le(out,m.tables.len as u32);
+    var total: u64 = 0;
+    for table,i in m.tables {
+        let t = table.ty;
+        total += t.limits.min;
+        if total > 2097152 || t.limits.min > 1048576 { return false; }
+        let max: u64 = if t.limits.has_max && t.limits.max < 131072 { t.limits.max } else { 131072 };
+        binary::write_u32le(out,tables+(i as u32));
+        binary::write_u32le(out,t.limits.min as u32);
+        binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
+        out.push(if t.index_type == wtype::IndexType.I64 { 1 } else { 0 });
+        out.append("\x01\x00"); // function table, Func reference family
+        if !store_table_type(out,t) { return false; }
+    }
+    for i in 2 { binary::write_u32le(out,0); } // tags, tag layouts
 
-    let kinds: wtype::ExternalKind[3] = [wtype::ExternalKind.Func,wtype::ExternalKind.Global,wtype::ExternalKind.Memory];
+    let kinds: wtype::ExternalKind[4] = [wtype::ExternalKind.Func,wtype::ExternalKind.Global,wtype::ExternalKind.Memory,wtype::ExternalKind.Table];
     var names: wtype::Span[>..] = [];
     var order: u32[>..] = [];
     for k in kinds {
@@ -177,7 +210,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             }
         }
     }
-    for i in 3 { binary::write_u32le(out,0); } // table and tag exports, passive elements
+    for i in 2 { binary::write_u32le(out,0); } // tag exports, passive elements
     out.push(0); // no dropped-element bitmap
     for side in 2 {
         binary::write_u32le(out,plan.signatures.len as u32);

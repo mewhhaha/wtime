@@ -1,6 +1,12 @@
 (module
+  (type $binary (func (param i32 i32) (result i32)))
+  (table 1 2 funcref)
+  (elem (i32.const 0) $add)
+  (func (export "extend") (result i32) (table.grow (ref.func $add) (i32.const 1)))
+  (func (export "indirect") (result i32)
+    (call_indirect (type $binary) (i32.const 8) (i32.const 34) (i32.const 1)))
   (memory (export "memory") 1 2)
-  (func (export "add") (param i32 i32) (result i32)
+  (func $add (export "add") (param i32 i32) (result i32)
     (i32.add (local.get 0) (local.get 1)))
   (func (export "mix") (param i32 i64 f32 f64) (result f64)
     (f64.add (f64.add (f64.convert_i32_s (local.get 0))

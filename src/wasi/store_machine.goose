@@ -92,9 +92,23 @@ struct FrameBounds {
     refs: i64,
     funcs: i64,
     hosts: i64,
+    tables: i64,
     tail: i64,
     floor: i64,
     size: i64,
+}
+
+// Keep each descriptor and its reserved slots at a stable address for
+// the lifetime of the Store, including when another module imports it.
+fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&) -> bool {
+    if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
+    var total: u64 = 0;
+    for t,i in m.tables {
+        if t.ty.element.heap.kind != wtype::HeapKind.Func || !t.ty.element.nullable { return false; }
+        total += meta.table_caps[i];
+        if total > 10000000 { return false; }
+    }
+    return true;
 }
 
 fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameBounds {
@@ -106,9 +120,12 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&) -> FrameB
     let refs = (canon+4*(meta.canon_count as i64)+7)& -8;
     let funcs = refs+8*meta.func_types.len;
     let hosts = funcs+24*meta.func_types.len;
-    let tail = (hosts+32*m.imports.len+15)& -16;
+    let tables = hosts+32*m.imports.len;
+    var limit = tables+8*(m.imported_tables+m.tables.len)+24*m.tables.len;
+    for cap in meta.table_caps { limit += 8*(cap as i64); }
+    let tail = (limit+15)& -16;
     let floor = tail+16*spill+65536;
-    return FrameBounds { canon,refs,funcs,hosts,tail,floor,floor+STACK_BYTES+16 };
+    return FrameBounds { canon,refs,funcs,hosts,tables,tail,floor,floor+STACK_BYTES+16 };
 }
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
@@ -145,6 +162,20 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     put64(f,CTX+160,base+(refs as u64));
     put64(f,CTX+168,base+384);
     put64(f,CTX+216,base+392);
+    let count = m.imported_tables+m.tables.len;
+    if count > 0 {
+        put64(f,CTX+200,base+(bounds.tables as u64));
+        var at = bounds.tables+8*count;
+        for table,i in m.tables {
+            let cap = meta.table_caps[i];
+            put64(f,bounds.tables+8*(m.imported_tables+i),base+(at as u64));
+            put64(f,at,base+((at+24) as u64));
+            put32(f,at+8,table.ty.limits.min as u32);
+            put32(f,at+12,cap);
+            put64(f,at+16,cap);
+            at += 24+8*(cap as i64);
+        }
+    }
     if bounds.tail+65536 < bounds.floor { put64(f,216,base+(tail as u64)); }
     if memory != 0 {
         put64(f,MEM_DESC,memory as u64);
