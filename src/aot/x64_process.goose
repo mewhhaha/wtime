@@ -15,7 +15,7 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
+    return name == "wt_view" || name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
         name == "wt_store_heap" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_store_sync_page" || name == "wt_pool" || name == "wt_parallelism" ||
         name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
@@ -148,6 +148,13 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a); }
     else if name == "store_get_desc" { store_describe(a); }
+    else if name == "store_remap" { process_syscall(a,25,5,0); }
+    else if name == "store_exchange_byte" {
+        x64_mov_rm(a,true,RDI,RSP,16);
+        x64_mov_rm(a,true,RAX,RSP,8);
+        a.code.append([0x86,0x07,0x0f,0xb6,0xc0]); // xchg [rdi],al / movzx eax,al
+        host_return(a,2,true);
+    }
     else if name == "store_protect" { process_syscall(a,10,3,0); }
     else if name == "store_address" {
         x64_mov_rm(a,true,RAX,R15,SAVED_BASE);
@@ -216,11 +223,12 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_openat2" { process_syscall(a, 437, 4, 6); }
     else if name == "sys_unlinkat" { process_syscall(a, 263, 3, 2); }
     else if name == "sys_renameat" { process_syscall(a, 264, 4, 10); }
-    else if name == "alloc_buffer" {
+    else if name == "alloc_buffer" || name == "alloc_shared_buffer" {
         x64_xor_rr(a, false, RDI, RDI);
         x64_mov_rm(a, true, RSI, RSP, 8);
         x64_mov_ri32(a, RDX, 3);
-        x64_mov_ri32(a, R10, 0x4022); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        // The private runner needs a shareable reservation only for views.
+        x64_mov_ri32(a, R10, if name == "alloc_shared_buffer" { 0x4021 } else { 0x4022 });
         x64_mov_ri64(a, R8, 0xffffffffffffffff);
         x64_xor_rr(a, false, R9, R9);
         x64_mov_ri32(a, RAX, 9);

@@ -565,3 +565,52 @@ export fn wt_cache_entry(dir: i64, ptr: i64, len: i64, src: i64, size: i64) -> i
     if check < 0 { let _ = sys_close(fd); return check; }
     return fd;
 }
+
+// Only the trusted embedding linker can resolve these operations. The
+// preceding page belongs to the reservation and holds its growth epoch.
+extern fn alloc_shared_buffer(size: i64) -> i64;
+extern fn store_remap(src: i64, old: i64, len: i64, flags: i64, dst: i64) -> i64;
+extern fn store_exchange_byte(addr: i64, value: i64) -> i64;
+
+export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
+    let reserve: i64 = 4294967296+4096;
+    if n < 0 || n > 4294967296 { return -22; }
+    if op == 0 {
+        let start = alloc_shared_buffer(reserve);
+        if start <= 0 { return start; }
+        let bytes = reserve-4096-n;
+        if bytes > 0 && store_protect(start+4096+n,bytes,0) != 0 {
+            let _ = free_buffer(start,reserve);
+            return -12;
+        }
+        return start+4096;
+    }
+    if base <= 4096 { return -22; }
+    if op == 1 {
+        if n > 0 && store_protect(base,n,3) != 0 { return -12; }
+        buffer_set(base-4096,buffer_get(base-4096)+1);
+        return 0;
+    }
+    if op == 2 { return buffer_get(base-4096); }
+    if op == 3 { return buffer_byte(base+n); }
+    if op == 4 { buffer_put(base+n,arg as! u8); return 0; }
+    if op == 5 { return store_exchange_byte(base+n,arg); }
+    if op == 6 {
+        // Linux mremap with old_size zero duplicates a shared mapping.
+        // Keep the destination's original pages until the alias closes.
+        let saved = store_remap(arg,0,n,1,0);
+        if saved <= 0 { return saved; }
+        let alias = store_remap(base,0,n,3,arg);
+        if alias != arg {
+            if store_remap(saved,n,n,3,arg) != arg { host_fail(); }
+            return -12;
+        }
+        return saved;
+    }
+    if op == 7 {
+        if store_remap(base,n,n,3,arg) != arg { return -12; }
+        return 0;
+    }
+    if op == 8 { return free_buffer(base-4096,reserve); }
+    return -22;
+}

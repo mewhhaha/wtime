@@ -10,6 +10,7 @@ import validate.subtype;
 import validate.validator;
 
 import runtime.engine;
+import runtime.view_io;
 import runtime.canonical;
 
 fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:] {
@@ -289,6 +290,7 @@ struct FuncInst {
 }
 
 struct MemInst {
+    view_base: i64 = 0,
     ty: wtype::MemoryType = wtype::MemoryType {},
     cur_pages: u64 = 0,
     byte_len: u64 = 0,
@@ -804,6 +806,9 @@ fn mem_effective_addr(base: u64, offset: u64, is_mem64: bool) -> u64, bool {
 }
 
 fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
+    if s.mems[mem_addr].view_base != 0 {
+        return view_io(3,s.mems[mem_addr].view_base,ea as i64,0) as! u8;
+    }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let w = s.fast_mem0[(ea >> 2) as i64];
         return ((w >> (((ea & 3) * 8) as u32)) & 0xFF) as! u8;
@@ -816,6 +821,10 @@ fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
 }
 
 fn mem_write_u8(s: Store&, mem_addr: u32, ea: u64, val: u8) {
+    if s.mems[mem_addr].view_base != 0 {
+        let _ = view_io(4,s.mems[mem_addr].view_base,ea as i64,val);
+        return;
+    }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let wi = (ea >> 2) as i64;
         let sh = ((ea & 3) * 8) as u32;
@@ -868,7 +877,7 @@ fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
     }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
-    if coff <= 65532 {
+    if coff <= 65532 && s.mems[mem_addr].view_base == 0 {
         let base = mem_find_chunk(s, mem_addr, cidx);
         if base < 0 { return 0, wtype::err_ok(); }
         let p = base + coff;
@@ -935,7 +944,7 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
     }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
-    if coff <= 65532 {
+    if coff <= 65532 && s.mems[mem_addr].view_base == 0 {
         let base = mem_ensure_chunk(s, mem_addr, cidx);
         let p = base + coff;
         s.mem_chunks[p] = v as! u8;
@@ -1006,7 +1015,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }
-    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len, is_flat0: flat0 });
+    s.mems.push(MemInst { ty: mt, cur_pages: mt.limits.min, byte_len: byte_len, is_flat0: flat0, .. });
     s.total_mem_bytes += byte_len;
     return addr, wtype::err_ok();
 }
@@ -1026,6 +1035,9 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     let new_bytes = mi.byte_len + add_bytes;
     if new_bytes > s.limits.max_memory_bytes { return 0, false; }
     if s.total_mem_bytes + add_bytes > s.limits.max_store_memory_bytes { return 0, false; }
+    if mi.view_base != 0 && (new_bytes > 4294967296 || view_io(1,mi.view_base,new_bytes as i64,0) != 0) {
+        return 0,false;
+    }
     if mem_addr == 0 && mi.is_flat0 {
         if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
             s.fast_mem0.resize((new_bytes >> 2) as i64, 0);

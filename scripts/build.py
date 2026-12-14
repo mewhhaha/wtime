@@ -178,12 +178,18 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
         run([goosew, str(entry), *flags])
 
 
-def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose") -> None:
+def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose",
+                     *, memory_views: bool = False) -> None:
     """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         for directory in (ROOT / "src").iterdir():
-            if directory.is_dir() and directory.name != "wasi":
+            if memory_views and directory.name == "runtime":
+                (stage / "runtime").mkdir()
+                for source in directory.glob("*.goose"):
+                    selected = directory / "linux" / source.name
+                    (stage / "runtime" / source.name).symlink_to(selected if selected.exists() else source)
+            elif directory.is_dir() and directory.name != "wasi":
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
         for source in (ROOT / "src/wasi").glob("*.goose"):
@@ -195,6 +201,8 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
                 salt = hashlib.sha256()
                 salt.update(tool_digest(goosew).encode())
                 salt.update(entrypoint.encode())
+                if memory_views:
+                    salt.update(b"memory-views")
                 for flag in flags:
                     if flag.startswith("-O"):
                         salt.update(flag.encode())

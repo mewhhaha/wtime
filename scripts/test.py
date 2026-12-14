@@ -41,13 +41,13 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
-def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
+def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *, memory_views: bool = False) -> Path:
     import build
 
     wasm = tmp / f"{name}.wasm"
     elf = wasm.with_suffix(".elf")
     build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], f"test_{name}.goose")
+                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], f"test_{name}.goose", memory_views=memory_views)
     cache = tmp / "cache"
     cache.mkdir(exist_ok=True)
     build.link_linux_host(goosew, bootstrap, build.tool_digest(bootstrap), cache, "-O2", wasm, elf)
@@ -1265,6 +1265,17 @@ def main() -> int:
             raise AssertionError(f"Unexpected Preview 2 output ({len(written.stdout)} bytes): {written.stderr}")
         print("  [PASS] Preview 2 stream permits, zero-fill limits and 70,000-byte output")
         if sys.platform == "linux" and os.uname().machine == "x86_64":
+            views = build_linux_test(tmp, "memory_views", goosew, bootstrap, memory_views=True)
+            run([str(views), "--"])
+            # The public compiler emits an unresolved import stub. Only the
+            # private host linker can reserve and remap the view pages.
+            public = tmp / "public-views.elf"
+            run([str(build_dir / "wtime-aot"), str(views.with_suffix(".wasm")),
+                 "--backend", "x64", "-o", str(public)])
+            public.chmod(public.stat().st_mode | stat.S_IXUSR)
+            refused = run([str(public), "--"], expect=1)
+            assert "memory views: reserve" in refused.stdout
+            print("  [PASS] Linux shared and private memory aliases, growth, restoration and linkage")
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview3_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)

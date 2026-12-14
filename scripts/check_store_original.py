@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from test import build_test
+from test import build_linux_test, build_test
 
 # Change module construction alone. Leave the host's copying collector,
 # RootScope and element-by-element reads, writes and checks intact.
@@ -157,6 +157,8 @@ HOST_PORTS = (
     "gc_semispace_stays_bounded_under_garbage_and_shrinks_after_burst",
     "warm_semispace_reuse_zero_initializes_large_arrays",
     "reclaim_inactive_gc_space_preserves_live_objects_and_subsequent_gcs",
+    "shared_page_views_alias_only_the_reserved_pages_and_restore_the_arena",
+    "private_views_alias_the_store_and_detach_only_on_successful_growth",
 )
 STORE_CASES = (
     SPILL,
@@ -399,6 +401,8 @@ def compare_host_ports(host, tmp, goosew, bootstrap):
         assert f"test {name} ... ok" in result.stdout, name
     binary = build_test(tmp, "hosts", goosew, bootstrap)
     subprocess.run([binary, "--"], check=True, timeout=30)
+    views = build_linux_test(tmp, "memory_views", goosew, bootstrap, memory_views=True)
+    subprocess.run([views, "--"], check=True, timeout=30)
     print(f"Passed {len(HOST_PORTS)} Goose host API ports", flush=True)
 
 
