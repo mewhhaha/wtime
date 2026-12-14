@@ -138,6 +138,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
     var exports: i64[>..] = [];
     for i in plan.func_types.len { labels.push(x64_new_label(a)); }
     var start_debit: u64 = 0;
+    var dispatch: i64[>..] = [];
+    var pgo = Pgo {};
     x64_bind(a,first);
     for id,i in m.functions {
         let lbl = x64_new_label(a);
@@ -160,11 +162,9 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> 
             if m.has_start && m.start_func == idx { start_debit = costs[start]; }
             costs[start] = 0;
         }
+        // Keep each entry and body contiguous so the definition table
+        // also identifies the owner of a return PC inside the body.
         store_definition(a,m.subtypes[id],labels[idx],done);
-    }
-    var dispatch: i64[>..] = [];
-    var pgo = Pgo {};
-    for i in m.functions.len {
         let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,stack,fuel_trap,costs,profile.spectre,done);
         if !wtype::err_is_ok(err) { return false; }
     }

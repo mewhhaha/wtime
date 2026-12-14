@@ -206,6 +206,54 @@ def compare_cli(tmp, rust, runner, conf, *, goose=False):
     print(f"{comparisons} CLI comparisons passed in total, including growth, start, callbacks, traps and linking")
 
 
+def compare_command_bundles(tmp, rust, runner):
+    """Keep the original diagnostic for the same image, including its return PC."""
+    import gzip
+    import json
+    from check_component_commands import FIXTURE, REVISION
+
+    data = json.loads(gzip.decompress(FIXTURE.read_bytes()))
+    rows = data["commands"] + data["variations"]
+    assert data["revision"] == REVISION and len(rows) == 18
+    source, image = tmp / "command.wasm", tmp / "command.cwasm"
+    # Both errors originate in the first defined function. Its function
+    # and module offsets agree but change when fuel checks are emitted.
+    frame = re.compile(rb"\nwasm backtrace:\n    0: module\[2\]\+0x([1-9a-f][0-9a-f]*) - func\[4\] `run`\+0x\1\n\n\Z")
+
+    def invoke(tool, fuel):
+        flags = ["--fuel", "10000"] if fuel else []
+        proc = subprocess.run([tool, "--allow-precompiled", *flags, image],
+                              capture_output=True, timeout=15)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    for name, raw, expected in rows:
+        source.write_bytes(bytes.fromhex(raw))
+        traced = name in ("unaligned", "out-of-bounds")
+        previous = {}
+        for fuel in ([False, True] if traced else [False]):
+            for compiler in (rust, runner):
+                image.unlink(missing_ok=True)
+                flags = ["--fuel"] if fuel else []
+                subprocess.run([compiler, "compile", *flags, source, "-o", image],
+                               check=True, timeout=30)
+                if compiler == rust:
+                    oracle = invoke(rust, fuel)
+                    if not fuel:
+                        assert oracle == (expected[0], bytes.fromhex(expected[1]), bytes.fromhex(expected[2])), name
+                actual = invoke(runner, fuel)
+                if compiler == rust or not traced:
+                    assert actual == oracle, (name, compiler, oracle, actual)
+                if traced:
+                    match = frame.search(actual[2])
+                    assert match and actual[:2] == oracle[:2] and (
+                        actual[2][:match.start()] == oracle[2].split(b"\nwasm backtrace:")[0]
+                    ), (name, compiler, oracle, actual)
+                    assert previous.get(compiler) != match[1], (name, compiler, actual)
+                    previous[compiler] = match[1]
+    print("18 original Preview 2 commands and 2 fuel variants matched exactly on Rust images")
+    print("Goose images matched with compiler-specific return PCs for both callback failures")
+
+
 def compare_components(tmp, rust, runner):
     import socket
     from check_http import server_process, shutdown_log
@@ -376,6 +424,7 @@ if __name__ == "__main__":
         if args.bin_dir:
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
+            compare_command_bundles(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")

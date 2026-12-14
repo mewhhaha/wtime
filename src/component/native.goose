@@ -171,6 +171,39 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
     return ComponentError {};
 }
 
+// Resolve a callback at the actual call site, which may be inside an
+// unexported helper. Keep the adapter's error category and message.
+fn attach_callback_trace(inst: ComponentInstance&, ex: NativeExport, pc: u64) {
+    let entry = inst.native_modules[ex.module_id-1];
+    let desc = inst.native_data[entry.start..entry.start+96];
+    if pc < binary::u64le(desc,16) || pc >= binary::u64le(desc,24) { return; }
+    let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { return; }
+    var index: i64 = -1;
+    for addr,i in code.defs {
+        if addr <= pc && (index < 0 || addr > code.defs[index]) { index = i; }
+    }
+    if index < 0 { return; }
+    let func = m.imported_funcs+(index as u32);
+    var trace: u8[>..] = [];
+    format(trace,"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");
+    wwasi::store_hex(trace,pc-code.first);
+    format(trace," - func[",func,"]");
+    for item in m.exports {
+        if item.kind == wtype::ExternalKind.Func && item.index == func {
+            format(trace," \x60",wdec::mod_slice(m,item.name),"\x60");
+            break;
+        }
+    }
+    trace.append("+0x");
+    wwasi::store_hex(trace,pc-code.defs[index]);
+    trace.push('\n');
+    if inst.error.message.len+trace.len <= 256 { inst.error.message.append(trace); }
+}
+
 fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype::Error {
     if id >= inst.native_funcs.len { return wtype::err_new(wtype::ErrorKind.Host,"foreign native export"); }
     let ex = inst.native_funcs[id];
@@ -206,6 +239,10 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
+    }
+    if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None {
+        attach_callback_trace(inst,ex,binary::u64le(finished,344));
+        return wtype::err_new(wtype::ErrorKind.Host,inst.error.message);
     }
     if result != 0 {
         var msg: u8[>..] = [];

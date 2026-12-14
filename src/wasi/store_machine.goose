@@ -23,7 +23,8 @@ fn watch_native_store(fd: i64, timeout: i64) -> i64 {
 
 // The frame is allocated once, before any address is published. The
 // runner's memory64 mapping never moves. No Store callbacks can resize it.
-// 0..248 StoreState, 248..344 stack switch, 352..384 StoreMemDesc,
+// 0..248 StoreState, 248..344 stack switch, 344..352 failed callback PC,
+// 352..384 StoreMemDesc,
 // 384..392 memory descriptor pointer, 392..396 interrupt word,
 // 400..432 zero memory descriptor for the synthetic host contexts.
 let CTX: i64 = 512;
@@ -234,14 +235,34 @@ fn native_grow(f: u8[:], s: wrt::Store&, memory: i64) -> u64 {
     return old;
 }
 
+// Read the current ABI 5 GcStackChainNode while the guest is parked.
+// The host trampoline restores the previous chain as soon as we resume.
+fn paused_guest_pc(f: const u8[:]) -> u64 {
+    let base = binary::u64le(f,CTX+144);
+    let floor = binary::u64le(f,CTX+40);
+    let top = binary::u64le(f,288);
+    let node = binary::u64le(f,72);
+    if floor < base || node < floor || node >= top || top-node < 24 || top-base > (f.len as u64) { return 0; }
+    let at = (node-base) as i64;
+    let stop = binary::u64le(f,at+8);
+    let slot = binary::u64le(f,at+16);
+    if slot < floor || slot >= stop || stop > top || stop-slot < 8 { return 0; }
+    return binary::u64le(f,(slot-base) as i64);
+}
+
 fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memory: i64, entry: u64, func: u64, kind: u32) -> i64 {
     put64(frames[begin..end],296,entry);
     put64(frames[begin..end],312,func);
+    put64(frames[begin..end],344,0);
     var result = native_store_enter(frames[begin..end],0);
     while result == -1 || result == -2 {
         if result == -2 { put64(frames[begin..end],336,native_grow(frames[begin..end],s,memory)); }
         else if native_callback(frames,begin,end,s,memory,kind,H) { put64(frames[begin..end],336,0); }
-        else { put64(frames[begin..end],336,0x7fff0001); }
+        else {
+            let f = frames[begin..end];
+            put64(f,344,paused_guest_pc(f));
+            put64(f,336,0x7fff0001);
+        }
         result = native_store_enter(frames[begin..end],1);
     }
     return result;
