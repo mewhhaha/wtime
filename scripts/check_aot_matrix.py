@@ -11,13 +11,6 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# Only these named discrepancies are permitted in the x64 CI regression
-# check. The default comparison requires every sequence to match.
-X64_GAPS = {
-    "x64_wasm_gc_all_opcodes", "x64_wasm_gc_cheney_4kib_stress",
-    "custom_descriptors_4kib", "x64_gc_licm_4kib", "x64_gc_v080_opts",
-    "loop_gc_sroa_and_call_ref_devirt", "midend_gc_pea_and_sinking",
-}
 
 
 def capture(source, trace, work):
@@ -38,6 +31,14 @@ def capture(source, trace, work):
         raise RuntimeError("Rust AOT oracle entry changed")
     hook = (ROOT / "tests/fixtures/aot/capture.rs.in").read_text()
     helpers.write_text(code.replace(needle, hook + "\n" + needle))
+    gc = helpers.with_name("gc.rs")
+    needle = '    let root_sa = crate::build::create_fresh_test_root("wtime-aot-x64-gc-standalone");'
+    code = gc.read_text()
+    if code.count(needle) != 1:
+        raise RuntimeError("Rust standalone GC test changed")
+    hook = ('    let path = std::path::PathBuf::from(std::env::var_os("WTIME_TRACE_DIR").unwrap());\n'
+            '    fs::write(path.join("standalone.wasm"), &wasm_sa).unwrap();\n')
+    gc.write_text(code.replace(needle, hook + needle))
     env = dict(os.environ, WTIME_TRACE_DIR=str(trace), WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
                CARGO_TARGET_DIR=str(work / "target"))
     subprocess.run(["cargo", "test", "--locked", "--lib", "x64::tests_oracle::"],
@@ -79,6 +80,10 @@ def replay(case, aot, flags, driver, runner, out):
         return f"compiler {proc.returncode} {proc.stderr.decode(errors='replace').strip()[:200]}"
     lines = (case / "expected").read_text().splitlines()
     script = (case / "input").read_bytes()
+    return check_driver(runner, driver, image, script, lines)
+
+
+def check_driver(runner, driver, image, script, lines):
     proc = subprocess.run([*runner, driver, image], input=script, capture_output=True, timeout=30)
     if proc.returncode:
         return f"driver {proc.returncode} {proc.stderr.decode(errors='replace')[:200]}"
@@ -94,6 +99,23 @@ def replay(case, aot, flags, driver, runner, out):
     return ""
 
 
+def gc_pressure(case, driver, runner, work):
+    # Reuse the image and the exact recursive graph checks from the Rust
+    # fixture. One handle must survive more than 256 MiB of cumulative
+    # allocations, a live set over 4 MiB, a rejected allocation and reuse.
+    commands = (case / "input").read_bytes().splitlines(keepends=True)
+    results = (case / "expected").read_text().splitlines()
+    if len(commands) != 3 or len(results) != 3 or any(
+            not line.startswith(b"call stress_ring ") for line in commands[:2]):
+        raise RuntimeError("Rust GC stress sequence changed")
+    live = 100_000
+    total = live * (live - 1) // 2 & 0xffffffff
+    extra = f"call stress_growth {live:016x}\ncall stress_growth 000000007fffffff\n".encode()
+    script = b"".join(commands[:2]) * 2000 + extra + b"".join(commands)
+    lines = results[:2] * 2000 + [f"Exact {total:016x} 0", "Trap 12 0"] + results
+    return check_driver(runner, driver, work / "guest.so", script, lines)
+
+
 def compare(args, trace, work):
     driver = work / "driver"
     subprocess.run([*shlex.split(args.cc), "-O1", "-o", driver, trace / "driver.c", "-ldl", "-lm"],
@@ -103,7 +125,8 @@ def compare(args, trace, work):
     flags = ["--backend", args.backend]
     if args.flag:
         flags.append("--" + args.flag)
-    gaps = set()
+    runner = [args.qemu] if args.qemu else []
+    pressure = False
     for case in sorted(trace.glob("[0-9]*")):
         name = (case / "name").read_text()
         test = (case / "test").read_text()
@@ -113,12 +136,17 @@ def compare(args, trace, work):
         count = (case / "input").read_bytes().count(b"call ")
         calls += count
         try:
-            error = replay(case, args.aot, flags, driver, [args.qemu] if args.qemu else [], work)
+            error = replay(case, args.aot, flags, driver, runner, work)
+            if not error and args.backend == "x64" and name == "x64_wasm_gc_cheney_4kib_stress":
+                failure = gc_pressure(case, driver, runner, work)
+                if failure:
+                    raise SystemExit(f"extended GC pressure failed: {failure}")
+                pressure = True
+                print("x64 GC pressure passed 4,005 additional calls on one instance")
         except subprocess.TimeoutExpired as e:
             error = str(e)
         if error:
             failed += 1
-            gaps.add(name)
             failures[test] += 1
             print(f"FAIL {case.name} {name} {error}", flush=True)
         else:
@@ -130,11 +158,17 @@ def compare(args, trace, work):
           f"{len(tests)-len(failures)}/{len(tests)} test groups with all captured sequences passing")
     if not args.filter and (passed + failed, calls, len(tests)) != (62, 1508, 52):
         raise SystemExit("unexpected Rust v0.15.0 sequence, call or group count")
-    if args.check_progress:
-        if gaps != X64_GAPS or failed != len(X64_GAPS):
-            raise SystemExit(f"x64 coverage changed, check these sequences: {sorted(gaps ^ X64_GAPS)}")
-        print(f"Coverage unchanged. {failed} known discrepancies remain.")
-        return 0
+    if args.backend == "x64" and not args.filter and not failed:
+        if not pressure:
+            raise SystemExit("missing Rust GC stress trace")
+        guest = trace / "standalone.wasm"
+        if not guest.is_file():
+            raise SystemExit("missing standalone GC fixture, recapture with --reference")
+        executable = work / "stress"
+        subprocess.run([args.aot, guest, *flags, "-o", executable], check=True, timeout=60)
+        executable.chmod(0o700)
+        subprocess.run([*runner, executable], check=True, timeout=30)
+        print("x64 standalone GC executable matched the Rust interpreter result")
     return int(bool(failed) or not passed)
 
 
@@ -147,15 +181,11 @@ def main():
     parser.add_argument("--qemu")
     parser.add_argument("--filter")
     parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--check-progress", action="store_true",
-                        help="require exactly the documented x64 gaps in CI")
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--trace", type=Path, help="existing trace directory")
     sources.add_argument("--reference", type=Path, help="Rust v0.15.0 source checkout on Linux x64")
     parser.add_argument("--save", type=Path, help="new directory for reusable reference traces")
     args = parser.parse_args()
-    if args.check_progress and (args.filter or args.backend != "x64"):
-        parser.error("--check-progress requires the full x64 comparison")
     if args.save and not args.reference:
         parser.error("--save requires --reference")
     with tempfile.TemporaryDirectory() as tmp:

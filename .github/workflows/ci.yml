@@ -155,7 +155,7 @@ jobs:
           export PATH="$RUNNER_TEMP/wabt-1.0.42/bin:$PATH"
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
-          python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --check-progress
+          python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \

@@ -601,9 +601,14 @@ All 54 original Rust tests in `x64::tests_oracle` passed. **52** use the shared 
 | --- | ---: | ---: | ---: |
 | Rust v0.15.0 | 62/62 | 1,508 | 52/52 |
 | Goose `1592fd5` | 53/62 | 1,390 | 43/52 |
-| Goose with native atomics and relaxed SIMD min/max | 55/62 | 1,405 | 45/52 |
+| Goose `10d2482` with native atomics and relaxed SIMD min/max | 55/62 | 1,405 | 45/52 |
+| Goose with native GC | 62/62 | 1,508 | 52/52 |
 
-The same seven x64 discrepancies occurred by default and with each of `--flag baseline`, `--flag opt-size`, `--flag guard-pages` and `--flag spectre-mitigations`. Two GC modules fail at passive element initialization. Five compile but return incorrect values on descriptor, allocation or field operations. The native Library Protocol emitter lacks the managed Store’s GC implementation. CI uses `--check-progress` to print the failures and require exactly the documented set while the default command requires full agreement.
+The default x64 build and each of `--flag baseline`, `--flag opt-size`, `--flag guard-pages` and `--flag spectre-mitigations` passed the full replay. CI requires every sequence to match. Recapture older traces with `--reference` to include Rust's standalone GC guest, which checks its result against the interpreter. The x64 replay also runs 4,005 additional calls on one instance of the cyclic graph fixture. These exceed 256 MiB in cumulative allocations, grow the live set past 4 MiB, check allocation trap 12 with an untouched output buffer, then verify three more results on the same instance. Both producers passed these additional checks.
+
+The [native x64 collector](../src/aot/native_gc.goose) uses two demand-paged spaces. The initial collection threshold is 4 MiB and the live heap limit is 256 MiB. The emitter reuses Store field layouts, constructor code and the validator's typed stack maps. It traces locals and operands, globals, tables, undropped element segments and exception payloads. A trap restores the suspended caller's root chain. The host must respect the reference representation and lifetime of the instance. Pure workers are unavailable on GC modules.
+
+The CLI replay uses the production heap defaults. In a separate local build, setting `NATIVE_HEAP_INIT` to 4096 passed the matrix and standalone guest. Also setting `NATIVE_HEAP_MAX` to 8192 produced the expected trap 12 for `stress_growth(500)` between two successful `stress_ring(20)` calls. Initializers and modules that exceed the validator's stack map budget use checked allocation up to the hard limit without collection. The native exception arena retains all payloads for the life of the instance.
 
 For an exploratory ARM64 comparison, reuse the traces with `--backend aarch64` and an ARM64 C compiler and runner as described below. Under QEMU, Goose passed 35/62 sequences. Rust ARM64 passed 50/62 against the same x64 interpreter traces. Rust ARM64 rejects ten GC or threading modules for the library target and differs on two SIMD memory ranges. This cross-check does not replace the target’s own native tests.
 

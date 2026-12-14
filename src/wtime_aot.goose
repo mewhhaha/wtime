@@ -169,8 +169,8 @@ fn main() {
         if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
         var key: u8[>..] = [];
         var tag: u8[>..] = [];
-        // x64 now emits native atomics and deterministic relaxed SIMD min/max.
-        let revision = if backend == "x64" { "/19/" }
+        // Native x64 now owns a moving heap for GC instructions.
+        let revision = if backend == "x64" { "/20/" }
             else if backend == "aarch64" { "/20/" } else if backend=="c" { "/7/" } else { "/8/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
@@ -233,7 +233,7 @@ fn main() {
         }
         if !m.has_start { fail_aot(1, "initializer function not found"); }
     }
-    let ev = wval::validate_for_codegen(m, feats, lims);
+    let ev = wval::validate_for_codegen(m, feats, lims, false, backend == "x64");
     if !wtype::err_is_ok(ev) {
         var msg: u8[>..] = [];
         wtype::format_error(msg, ev);

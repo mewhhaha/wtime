@@ -37,6 +37,7 @@ root struct ValState {
     record_vectors: bool = false,
     vector_ops: i64[>..] = [],
     record_roots: bool = false,
+    native_boxes: bool = false,
     fuel_points: bool = false,
     root_work: i64 = 0,
     root_maps: wdec::RootMap[>..] = [],
@@ -1201,7 +1202,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
         let op = ins.opcode;
         if st.record_roots && (op == 0x10 || op == 0x11 || (op >= 0x13 && op <= 0x15) || op == 0xfb00 || op == 0xfb01 ||
             op == 0xfb20 || op == 0xfb21 || (op >= 0xfb06 && op <= 0xfb0a) || (op >= 0xe0 && op <= 0xe6) ||
-            (st.fuel_points && op == 3)) {
+            (st.native_boxes && op == 0xfb1a) || (st.fuel_points && op == 3)) {
             record_operands(m,st,ip);
         }
 
@@ -2386,8 +2387,8 @@ fn validate_module_sections(
 // drop and untyped select have no immediate carrying the operand's
 // width. Preserve that information for the native stack emitter.
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
-    fuel: bool = false) -> wtype::Error {
-    var st = ValState { record_vectors: true, collect_bounds: true, fuel_points: fuel, record_roots: fuel, .. };
+    fuel: bool = false, native_boxes: bool = false) -> wtype::Error {
+    var st = ValState { record_vectors: true, collect_bounds: true, native_boxes: native_boxes, fuel_points: fuel, record_roots: fuel, .. };
     for ty in m.subtypes {
         // Non-final function hierarchies also require the native type
         // display, including modules that only re-export a subtype.

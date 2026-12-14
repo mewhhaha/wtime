@@ -26,7 +26,7 @@ fn store_ref(a: X64Asm&, index: u32) {
 // the value itself. Both initializers and function bodies use this ABI.
 fn store_global_get(a: X64Asm&, m: const wdec::Module&, index: u32) {
     x64_mov_rm(a,true,RAX,R14,(8*index) as i32);
-    if index < m.imported_globals { x64_mov_rm(a,true,RAX,RAX,0); }
+    if !a.native_gc && index < m.imported_globals { x64_mov_rm(a,true,RAX,RAX,0); }
 }
 
 // Evaluate each initializer exactly once. Nested constructors use the
@@ -38,7 +38,10 @@ fn store_const_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         let ins = m.insns[j];
         let op = ins.opcode;
         if op == 0xd0 { x64_xor_rr(a,false,RAX,RAX); }
-        else if op == 0xd2 { store_ref(a,ins.a); }
+        else if op == 0xd2 {
+            if a.native_gc { x64_mov_ri32(a,RAX,ins.a+1); }
+            else { store_ref(a,ins.a); }
+        }
         else if op == 0xfd0c {
             x64_mov_ri64(a,RAX,ins.u64_val2);
             x64_push(a,RAX);
@@ -81,9 +84,14 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
     for table,i in m.tables {
         if !table.has_init { continue; }
         if !store_const_expr(a,m,table.init,plan,failed,null_trap,spectre) { return false; }
-        store_table_desc(a,m.imported_tables+(i as u32),RDX);
-        x64_mov_rm(a,true,RDI,RDX,0);
-        x64_mov_rm(a,false,RCX,RDX,8);
+        if a.native_gc {
+            x64_table_base(a,m,i);
+            x64_mov_ri64(a,RCX,table.ty.limits.min);
+        } else {
+            store_table_desc(a,m.imported_tables+(i as u32),RDX);
+            x64_mov_rm(a,true,RDI,RDX,0);
+            x64_mov_rm(a,false,RCX,RDX,8);
+        }
         a.code.append("\xf3\x48\xab"); // rep stosq
     }
     for el,i in m.elements {
@@ -92,7 +100,7 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
             if at >= 0 {
                 for j in el.items_len {
                     if !store_const_expr(a,m,m.elem_exprs[el.items_start+j],plan,failed,null_trap,spectre) { return false; }
-                    x64_mov_rm(a,true,RDI,R15,184);
+                    x64_mov_rm(a,true,RDI,R15,a.gc_elements);
                     x64_mov_mr(a,true,RDI,(at+8*j) as i32,RAX);
                 }
             }
@@ -103,8 +111,11 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         if !store_const_expr(a,m,el.offset_expr,plan,failed,null_trap,spectre) { return false; }
         let table,_ = wdec::mod_table_type(m,el.table_idx);
         if table.index_type == wtype::IndexType.I32 { x64_mov_rr(a,false,RAX,RAX); }
-        store_table_desc(a,el.table_idx,RDX);
-        x64_mov_rm(a,false,RCX,RDX,8);
+        if a.native_gc { x64_mov_ri64(a,RCX,table.limits.min); }
+        else {
+            store_table_desc(a,el.table_idx,RDX);
+            x64_mov_rm(a,false,RCX,RDX,8);
+        }
         // Check the start even for an empty segment. Subtract it before
         // checking the length so a large table64 offset cannot wrap.
         x64_cmp_rr(a,true,RAX,RCX);
@@ -113,7 +124,8 @@ fn store_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64, spectre: boo
         x64_cmp_ri(a,true,RCX,el.items_len as i32);
         x64_jcc(a,CC_B,trap);
         if spectre { store_fence(a); }
-        x64_mov_rm(a,true,RDI,RDX,0);
+        if a.native_gc { x64_table_base(a,m,el.table_idx); }
+        else { x64_mov_rm(a,true,RDI,RDX,0); }
         x64_shift_imm(a,true,4,RAX,3);
         x64_add_rr(a,true,RDI,RAX);
         for j in el.items_len {
@@ -222,7 +234,7 @@ fn store_table_init(a: X64Asm&, m: const wdec::Module&, seg: u32, dst: u32,
     if native { x64_table_range(a,m,dst,RDI,trap); }
     else { store_table_range(a,dst,RDI,dt.index_type == wtype::IndexType.I64,trap); }
     segment_range(a,m,seg,m.elements[seg].items_len as u32,1,trap,spectre);
-    if native {
+    if native && offset >= 0 {
         if a.native_program { x64_mov_rodata_addr(a,RDX,offset); }
         else { x64_lea_rip(a,RDX,2,offset); }
         x64_shift_imm(a,true,4,RSI,3);

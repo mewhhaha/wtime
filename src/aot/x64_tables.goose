@@ -21,6 +21,12 @@ fn table_offset(m: const wdec::Module&, index: i64) -> u64 {
     return offset;
 }
 
+fn x64_table_base(a: X64Asm&, m: const wdec::Module&, index: i64) {
+    x64_mov_rm(a,true,RDI,R15,TABLE_BASE);
+    x64_mov_ri64(a,RDX,table_offset(m,index));
+    x64_add_rr(a,true,RDI,RDX);
+}
+
 fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Error {
     if m.tables.len == 0 { return wtype::err_ok(); }
     for table in m.tables {
@@ -44,7 +50,7 @@ fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Erro
     for table, i in m.tables {
         x64_mov_ri64(a,RAX,table.ty.limits.min);
         x64_mov_mr(a,true,RDX,(i*8) as i32,RAX);
-        if !table.has_init { continue; }
+        if a.native_gc || !table.has_init { continue; }
         let value, ok = table_ref(m, table.init);
         if !ok { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 table initializer"); }
         if value == 0 { continue; }
@@ -54,6 +60,7 @@ fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Erro
         x64_mov_ri64(a, RCX, table.ty.limits.min);
         a.code.push(0xf3); a.code.push(0x48); a.code.push(0xab); // rep stosq
     }
+    if a.native_gc { return wtype::err_ok(); }
     for el in m.elements {
         if el.mode != wdec::SegmentModeKind.Active { continue; }
         let ins = m.insns[el.offset_expr.start];
@@ -144,8 +151,9 @@ fn x64_table_grow(a: X64Asm&, m: const wdec::Module&, idx: u32) {
     x64_bind(a,done);
 }
 
-fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&) -> bool {
-    for el in m.elements {
+fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, elements: const i64[:]) -> bool {
+    for el,i in m.elements {
+        if a.native_gc && elements[i] >= 0 { offsets.push(-1-elements[i]); continue; }
         offsets.push(a.rodata.len);
         if el.mode != wdec::SegmentModeKind.Passive { continue; }
         for j in el.items_len {

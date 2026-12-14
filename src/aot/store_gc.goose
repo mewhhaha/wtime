@@ -5,6 +5,7 @@ import types.error;
 import types.features;
 import decode.reader;
 import decode.module;
+import validate.subtype;
 import aot.x64_asm;
 import aot.store_calls;
 import aot.store_layout;
@@ -13,8 +14,9 @@ import aot.store_layout;
 // dirty. Mark the object itself even for a write far into a large array.
 // RDI still points to the header. Clobbers R9, R10 and R11 only.
 fn gc_mark_card(a: X64Asm&) {
+    if a.native_gc { return; } // Only the generational Store needs cards.
     let done = x64_new_label(a);
-    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R11,R15,a.gc_state);
     x64_mov_rm(a,true,R10,R11,40); // nursery base, zero for fixed heaps
     x64_cmp_rr(a,true,RDI,R10);
     x64_jcc(a,CC_AE,done);
@@ -55,7 +57,7 @@ fn gc_expand(a: X64Asm&, external: bool) {
     }
     x64_jmp(a,done);
     x64_bind(a,heap);
-    x64_mov_rm(a,true,R10,R15,144);
+    x64_mov_rm(a,true,R10,R15,a.gc_state);
     x64_mov_rm(a,true,R10,R10,16);
     x64_add_rr(a,true,RAX,RAX);
     x64_add_rr(a,true,RAX,R10);
@@ -112,13 +114,26 @@ fn store_collect_stub(a: X64Asm&, bridge: i64) {
 // Reserve RCX aligned bytes. Structs keep the upper header word
 // zero while arrays overwrite it with their length.
 fn gc_allocate(a: X64Asm&, failed: i64, spectre: bool, mapped: bool = false) {
-    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R11,R15,a.gc_state);
     x64_mov_rm(a,true,RDX,R11,0);
     x64_add_rr(a,true,RCX,RDX);
     x64_jcc(a,CC_B,failed);
     x64_mov_rm(a,true,R10,R11,8);
     x64_cmp_rr(a,true,RCX,R10);
-    if mapped && a.collect >= 0 {
+    if mapped && a.native_collect >= 0 {
+        let fits = x64_new_label(a);
+        x64_jcc(a,CC_BE,fits);
+        x64_sub_rr(a,true,RCX,RDX);
+        x64_call(a,a.native_collect);
+        x64_mov_rm(a,true,R11,R15,a.gc_state);
+        x64_mov_rm(a,true,RDX,R11,0);
+        x64_add_rr(a,true,RCX,RDX);
+        x64_jcc(a,CC_B,failed);
+        x64_mov_rm(a,true,R10,R11,8);
+        x64_cmp_rr(a,true,RCX,R10);
+        x64_jcc(a,CC_A,failed);
+        x64_bind(a,fits);
+    } else if mapped && a.collect >= 0 {
         let fits = x64_new_label(a);
         x64_jcc(a,CC_BE,fits);
         x64_mov_rm(a,true,R10,R11,64);
@@ -129,7 +144,7 @@ fn gc_allocate(a: X64Asm&, failed: i64, spectre: bool, mapped: bool = false) {
         a.collect_return = a.code.len;
         x64_test_rr(a,false,RAX,RAX);
         x64_jcc(a,CC_NE,failed);
-        x64_mov_rm(a,true,R11,R15,144);
+        x64_mov_rm(a,true,R11,R15,a.gc_state);
         x64_mov_rm(a,true,RDX,R11,0);
         x64_add_rr(a,true,RCX,RDX);
         x64_jcc(a,CC_B,failed);
@@ -148,8 +163,11 @@ fn gc_reserve(a: X64Asm&, slot: u32, count: u32, failed: i64, spectre: bool) {
 }
 
 fn gc_header(a: X64Asm&, slot: u32, count: u32) {
-    x64_mov_rm(a,true,R10,R15,152);
-    x64_mov_rm(a,false,RAX,R10,(4*(count+slot)) as i32);
+    if a.native_gc { x64_mov_ri32(a,RAX,slot); }
+    else {
+        x64_mov_rm(a,true,R10,R15,152);
+        x64_mov_rm(a,false,RAX,R10,(4*(count+slot)) as i32);
+    }
     x64_mov_mr(a,true,RDX,0,RAX);
 }
 
@@ -279,7 +297,7 @@ fn store_convert_ref(a: X64Asm&, internalize: bool, failed: i64, spectre: bool) 
         x64_test_rr(a,false,RAX,RCX);
         x64_jcc(a,CC_E,done);
         x64_mov_ri32(a,RCX,16);
-        gc_allocate(a,failed,spectre);
+        gc_allocate(a,failed,spectre,a.native_gc);
         x64_mov_ri32(a,RCX,4);
         x64_mov_mr(a,true,RDX,0,RCX);
         x64_mov_mr(a,true,RDX,8,RAX);
@@ -301,15 +319,43 @@ fn store_convert_ref(a: X64Asm&, internalize: bool, failed: i64, spectre: bool) 
     x64_bind(a,done);
 }
 
+// Within one native module, references to functions are one-based
+// indices and object headers carry local type indices. Compare only
+// against the closed set accepted by the validator for this cast.
+fn native_type_check(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType,
+    function: bool, hit: i64, miss: i64) {
+    let count: i64 = if function { wdec::mod_total_funcs(m) as i64 } else { m.subtypes.len };
+    for i in count {
+        var index = i as u32;
+        if function {
+            let ty,_ = wdec::mod_func_type_idx(m,index);
+            index = ty;
+        }
+        let matches = if h.kind == wtype::HeapKind.ExactDefined { wval::equivalent_type(m,0,index,0,h.idx) }
+            else { wval::defined_subtype(m,0,index,0,h.idx) };
+        if !matches { continue; }
+        if function { x64_cmp_ri(a,true,RAX,(i+1) as i32); }
+        else { x64_cmp_ri(a,false,RDX,i as i32); }
+        x64_jcc(a,CC_E,hit);
+    }
+    x64_jmp(a,miss);
+}
+
 // RDX holds the actual Store-global canonical ID. Compare the ancestor
 // at the target's depth with the target's ID in the instance's type map.
 // This also handles equivalent declarations in separate recursion groups.
 fn store_match_type(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot: u32,
     miss: i64, spectre: bool) {
+    if a.native_gc {
+        let accepted = x64_new_label(a);
+        native_type_check(a,m,h,false,accepted,miss);
+        x64_bind(a,accepted);
+        return;
+    }
     let ty = m.subtypes[h.idx];
     if !ty.final_ && h.kind != wtype::HeapKind.ExactDefined {
         let depth = store_type_depth(m.subtypes,h.idx);
-        x64_mov_rm(a,true,R10,R15,144);
+        x64_mov_rm(a,true,R10,R15,a.gc_state);
         x64_mov_rm(a,true,R10,R10,112);
         x64_shift_imm(a,true,4,RDX,6);
         x64_add_rr(a,true,R10,RDX);
@@ -356,6 +402,7 @@ fn store_ref_check(a: X64Asm&, m: const wdec::Module&, slots: const u32[:],
     }
     let defined = store_indexed(k);
     if defined && m.subtypes[h.idx].comp_kind == wtype::CompositeKind.Func {
+        if a.native_gc { native_type_check(a,m,h,true,hit,miss); return; }
         if spectre { store_fence(a); }
         x64_mov_rm(a,false,RDX,RAX,16);
         store_match_type(a,m,h,slots[h.idx],miss,spectre);
@@ -448,7 +495,7 @@ fn fixed_constructor(a: X64Asm&, m: const wdec::Module&, id: i64, offsets: const
     let ty = m.subtypes[id];
     let bytes = struct_bytes(m,ty,offsets);
     let fits = x64_new_label(a);
-    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R11,R15,a.gc_state);
     a.code.append("\x4d\x03\x13"); // add r10,[r11]
     x64_jcc(a,CC_B,failed);
     a.code.append("\x4d\x3b\x53\x08"); // cmp r10,[r11+8]
@@ -459,7 +506,7 @@ fn fixed_constructor(a: X64Asm&, m: const wdec::Module&, id: i64, offsets: const
     x64_call(a,a.collect_nested);
     x64_test_rr(a,false,RAX,RAX);
     x64_jcc(a,CC_NE,failed);
-    x64_mov_rm(a,true,R11,R15,144);
+    x64_mov_rm(a,true,R11,R15,a.gc_state);
     x64_mov_rm(a,true,R10,R11,0);
     x64_add_rr(a,true,R10,RCX);
     x64_jcc(a,CC_B,failed);

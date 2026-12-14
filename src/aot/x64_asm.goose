@@ -51,6 +51,12 @@ struct X64Leaf {
 
 root struct X64Asm {
     native_program: bool = false,
+    // Standalone instances use private heap state and local type indices.
+    native_gc: bool = false,
+    native_collect: i64 = -1,
+    gc_state: i32 = 144,
+    gc_elements: i32 = 184,
+    gc_reserve_bytes: u64 = 0,
     extra_end: i32 = 16384,
     profile_base: i32 = 920,
     code: u8[>..] = [],

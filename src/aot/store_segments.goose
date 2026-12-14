@@ -75,7 +75,7 @@ fn store_elements(a: X64Asm&, offset: i64, compress: bool) {
     x64_test_rr(a,true,RCX,RCX);
     x64_jcc(a,CC_E,done);
     if offset < 0 {
-        x64_mov_rm(a,true,RDX,R15,184);
+        x64_mov_rm(a,true,RDX,R15,a.gc_elements);
         x64_add_ri(a,true,RDX,(-1-offset) as i32);
         x64_shift_imm(a,true,4,RSI,3);
         x64_add_rr(a,true,RSI,RDX);

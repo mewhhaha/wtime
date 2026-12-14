@@ -194,7 +194,7 @@ fn xl_grow(a: X64Asm&, m: const wdec::Module&, guards: bool) {
 fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
     x64_push(a,RBP); x64_push(a,RBX);
     x64_push(a,R12); x64_push(a,R13); x64_push(a,R14); x64_push(a,R15);
-    x64_sub_ri(a,true,RSP,40);
+    x64_sub_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
     a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
     x64_mov_ri32(a,RAX,0x1f80);
     x64_mov_mr(a,false,RSP,4,RAX);
@@ -207,13 +207,19 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
 
 fn xl_leave(a: X64Asm&) {
     a.code.append([0x0f,0xae,0x14,0x24]); // ldmxcsr [rsp]
-    x64_add_ri(a,true,RSP,40);
+    x64_add_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
     x64_pop(a,R15); x64_pop(a,R14); x64_pop(a,R13); x64_pop(a,R12);
     x64_pop(a,RBX); x64_pop(a,RBP);
     x64_ret(a);
 }
 
 fn xl_switch(a: X64Asm&, active: bool) {
+    if a.native_gc {
+        // A trap abandons all intervening frames, including inside a
+        // nested active call. Resume the suspended caller's root chain.
+        x64_mov_rm(a,true,RAX,R15,a.gc_state+16);
+        x64_mov_mr(a,true,RSP,40,RAX);
+    }
     x64_mov_rm(a,true,RAX,R15,XL_HOST_SP);
     x64_mov_mr(a,true,RSP,24,RAX);
     x64_mov_mr(a,true,R15,XL_HOST_SP,RSP);
@@ -237,6 +243,10 @@ fn xl_resume(a: X64Asm&) {
     x64_mov_rr(a,true,RAX,R8);
     xl_leave(a);
     x64_bind(a,normal);
+    if a.native_gc {
+        x64_mov_rm(a,true,RDX,RSP,40);
+        x64_mov_mr(a,true,R15,a.gc_state+16,RDX);
+    }
     let save = x64_new_label(a);
     x64_mov_mr(a,true,R15,XL_LENGTH,R13);
     x64_mov_rm(a,true,RDX,RSP,24);
@@ -332,6 +342,14 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
     // Failed constructors also release their mapping, without publishing it.
     x64_bind(a,release);
     x64_mov_rr(a,true,R8,RDI);
+    if a.native_gc {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.gc_state);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri64(a,RSI,a.gc_reserve_bytes);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
     if a.exceptions {
         let empty = x64_new_label(a);
         x64_mov_rm(a,true,RDI,R8,a.exception_offset);
@@ -711,7 +729,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     xl_zero(a,RDX,fail);
     xl_check_rw(a,roles,RDI,fail);
     var slots: u32[>..] = [];
-    let size = library_workers(m,slots);
+    let size: u64 = if a.native_gc { 0 } else { library_workers(m,slots) };
     if size < 4294967296 {
         x64_mov_ri32(a,RAX,size as u32);
         x64_cmp_rr(a,false,RSI,RAX);
