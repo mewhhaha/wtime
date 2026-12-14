@@ -578,12 +578,19 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
         let requires_message = directive == "assert_trap" || directive == "assert_exhaustion" ||
             directive == "assert_invalid" || directive == "assert_malformed" || directive == "assert_unlinkable" ||
             directive == "assert_suspension" || custom;
+        // Legacy NaN directives are recognized by spelling in any script.
+        // Only historical segment and feature rules depend on the suite path.
+        let canonical_nan = directive == "assert_return_canonical_nan";
+        let nan_assertion = canonical_nan || directive == "assert_return_arithmetic_nan";
         var action = root;
-        if requires_message || exceptional || directive == "assert_return" {
+        if requires_message || exceptional || nan_assertion || directive == "assert_return" {
             action = first_arg;
             if action < 0 || doc.nodes[action].kind != SNodeKind.List {
                 return syntax_at(token_offset(doc, root, action), "expected `(`");
             }
+        }
+        if nan_assertion && doc.nodes[action].next_sibling >= 0 {
+            return syntax_at(doc.nodes[doc.nodes[action].next_sibling].source_offset, "expected `)`");
         }
         if requires_message || directive == "register" {
             let msg = if directive == "register" { first_arg } else { doc.nodes[action].next_sibling };
@@ -707,12 +714,8 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 report.push('\n');
                 res.failed += 1;
             }
-        } else if snode_head_atom(doc, root, "assert_return")
-            || (legacy && (snode_head_atom(doc, root, "assert_return_canonical_nan")
-                || snode_head_atom(doc, root, "assert_return_arithmetic_nan"))) {
-            let act = doc.nodes[doc.nodes[root].first_child].next_sibling;
-            if act < 0 { return syntax_at(doc.nodes[root].close_offset, "expected `(`"); }
-            let out = execute(act);
+        } else if directive == "assert_return" || nan_assertion {
+            let out = execute(action);
             if source.syntax_error { return parse_failure(action_error); }
             if out.kind == wrt::OutcomeKind.Paused { park_worker(sc, s, root); continue; }
             if out.kind != wrt::OutcomeKind.Returned {
@@ -722,12 +725,11 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 res.failed += 1;
                 continue;
             }
-            var exp_n = doc.nodes[act].next_sibling;
+            var exp_n = doc.nodes[action].next_sibling;
             var ri: i64 = 0;
             var all_ok = true;
-            if !snode_head_atom(doc, root, "assert_return") {
-                all_ok = exp_n < 0 && out.results_len == 1
-                    && nan_matches(s.last_results[out.results_start], snode_head_atom(doc, root, "assert_return_canonical_nan"));
+            if nan_assertion {
+                all_ok = out.results_len == 1 && nan_matches(s.last_results[out.results_start], canonical_nan);
                 ri = 1;
             }
             while exp_n >= 0 {
@@ -742,8 +744,14 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 res.passed += 1;
             } else {
                 format(report, "byte ", offset, ": ");
-                if snode_head_atom(doc, root, "assert_return") && snode_child_count(doc, root) - 2 != out.results_len {
+                let arity = if nan_assertion { 1 } else { snode_child_count(doc, root) - 2 };
+                if arity != out.results_len {
                     report.append("result arity mismatch");
+                } else if nan_assertion {
+                    let pattern = if canonical_nan { "CanonicalNan" } else { "ArithmeticNan" };
+                    report.append("result mismatch: ");
+                    describe_result(report, s.last_results[out.results_start]);
+                    format(report, " versus Either([F32(", pattern, "), F64(", pattern, ")])");
                 } else {
                     report.append("result mismatch");
                     if exp_n >= 0 && ri < out.results_len {

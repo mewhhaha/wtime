@@ -169,10 +169,7 @@ def main():
         if args.rust_source:
             originals = original_scripts(args.rust_source)
             for i, (name, profile, source) in enumerate(originals):
-                # The CLI identifies legacy syntax by an mvp path component.
-                parent = root / "mvp" if name == "t012_legacy_nan" else root
-                parent.mkdir(exist_ok=True)
-                path = parent / f"{name}-{i}.wast"
+                path = root / f"{name}-{i}.wast"
                 path.write_text(source)
                 check(suite(path, profile))
             print(len(originals), "inputs from 19 Rust script tests matched the oracle")
