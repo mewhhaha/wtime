@@ -10,6 +10,13 @@ from check_run_original import dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
 CASE = "c99_smoke_program_compiles_links_and_executes_core_wasip1_and_wasip2"
+HTTP_CASE = "c_api_http_server_serves_live_requests_and_shuts_down_cleanly"
+UNIT_CASES = (
+    "defensive_null_and_invalid_input_checks",
+    "rejects_impossible_c_lengths_without_ub_or_abort",
+    "wasi_stdio_streams_and_fuel_configure_independently",
+    "linker_error_pooling_and_http_null_and_error_guards",
+)
 LIBRARY = "libwtime_c_api.so"
 
 
@@ -21,6 +28,72 @@ def inventory(header, source):
     if len(api) != 77 or len(used) != 71 or not used <= api:
         raise RuntimeError(f"Unexpected v0.15.0 inventory: {len(api)} declarations, {len(used)} calls")
     return api, used
+
+
+def extern_bindings(tmp, implementation, names):
+    # The live HTTP test directly imports functions from the Rust rlib.
+    # Compile a declarations-only crate so the unchanged test resolves
+    # every such call from the shared library under test instead.
+    functions = []
+    for name in sorted(names):
+        signature = re.search(r'pub (?:unsafe )?extern "C" (fn ' + name + r'\([^{}]*?)\s*\{', implementation)
+        if not signature:
+            raise RuntimeError(f"No public C signature for {name}")
+        functions.append("pub " + signature[1] + ";")
+    declarations = "\n".join(functions)
+    types = implementation[implementation.index("pub type wtime_host_callback_t"):
+                           implementation.index("struct HostUserData")]
+    types += implementation[implementation.index("pub const WTIME_I32"):
+                            implementation.index("// ---", implementation.index("pub struct wtime_wasi_result_t"))]
+    opaque = re.findall(r"pub struct (wtime_\w+_t) \{", implementation[:implementation.index("struct HostUserData")])
+    bindings = tmp / "bindings.rs"
+    bindings.write_text(
+        "#![allow(non_camel_case_types)]\nuse std::ffi::{c_char, c_void};\n"
+        + "".join(f"#[repr(C)] pub struct {name} {{ _private: [u8; 0] }}\n" for name in opaque)
+        + types
+        + '#[link(name="wtime_c_api")] unsafe extern "C" {\n' + declarations + "\n}\n"
+    )
+    output = tmp / "libbindings.rlib"
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "wtime_c_api", "--crate-type",
+                    "rlib", bindings, "-o", output], check=True)
+    return output
+
+
+def unit_client(tmp, implementation):
+    # Private Rust struct fields have no ABI. Keep the public operations in
+    # their original order. Test observable stream results in command.c.
+    unit = implementation[implementation.index("mod tests {"):]
+    unit, omitted = re.subn(r"^ +assert_eq!\(\(\*cfg\)\..*?;\n", "", unit, flags=re.M)
+    if unit.count("#[test]") != len(UNIT_CASES) or omitted != 25:
+        raise RuntimeError("Unexpected C library unit tests")
+    print(f"Four unit tests adapted for the shared ABI, {omitted} private field assertions excluded")
+    # Rust Vec storage cannot be handed to a foreign allocator. Obtain the
+    # same five bytes from the library under test via its own WASI output.
+    code = r"""
+mod abi_tests {
+    use wtime_c_api::*;
+    use std::{ffi::{c_char, c_void, CStr, CString}, ptr, sync::atomic::Ordering};
+    static EMPTY_CSTR: &[u8] = b"\0";
+    unsafe fn vec_to_wtime_bytes(bytes: Vec<u8>) -> wtime_bytes_t {
+        let wasm = super::build_wasi_p1_hello_wasm(std::str::from_utf8(&bytes).unwrap(), 0);
+        let mut err = ptr::null_mut();
+        unsafe {
+            let engine = wtime_engine_new(ptr::null(), &mut err);
+            assert!(err.is_null() && !engine.is_null());
+            let module = wtime_module_new(engine, wasm.as_ptr(), wasm.len(), &mut err);
+            assert!(err.is_null() && !module.is_null());
+            let mut out: wtime_wasi_result_t = std::mem::zeroed();
+            assert!(wtime_run_wasi_p1(engine, module, ptr::null(), &mut out).is_null());
+            wtime_module_delete(module);
+            wtime_engine_delete(engine);
+            assert_eq!(out.stdout_bytes.len, bytes.len());
+            assert_eq!(std::slice::from_raw_parts(out.stdout_bytes.data, bytes.len()), bytes);
+            wtime_bytes_delete(&mut out.stderr_bytes);
+            out.stdout_bytes
+        }
+    }
+"""
+    (tmp / "abi_tests.rs").write_text(code + unit + "\n}\n")
 
 
 def check(tmp, executable, label, library, api, used):
@@ -38,12 +111,15 @@ def check(tmp, executable, label, library, api, used):
     runner = deps / "client"
     runner.hardlink_to(executable)
     env = dict(os.environ, WTIME_REQUIRE_C_API_TESTS="1", LD_LIBRARY_PATH=str(deps))
-    result = subprocess.run([runner, "--exact", CASE], env=env, cwd=tmp,
-                            capture_output=True, timeout=180, text=True)
-    passed = result.returncode == 0 and "1 passed" in result.stdout
-    print(f"{label} C99 client {'passed' if passed else 'failed'}")
-    if not passed:
-        print(result.stdout, result.stderr)
+    passed = True
+    for case in (CASE, HTTP_CASE, *(f"abi_tests::tests::{name}" for name in UNIT_CASES)):
+        result = subprocess.run([runner, "--exact", case], env=env, cwd=tmp,
+                                capture_output=True, timeout=180, text=True)
+        ok = result.returncode == 0 and "1 passed" in result.stdout
+        print(f"{label} {case} {'passed' if ok else 'failed'}", flush=True)
+        if not ok:
+            passed = False
+            print(result.stdout, result.stderr)
     return passed and api <= names
 
 
@@ -138,15 +214,22 @@ def compare(tmp, checkout, candidate, core):
         compare_core(tmp, source, {"Rust": rust, "Goose": candidate})
         return
     executable = tmp / "c_smoke"
-    command = ["rustc", "--edition", "2024", "--test", source, "-o", executable,
+    implementation = (host / "src/lib.rs").read_text()
+    unit_client(tmp, implementation)
+    combined = tmp / "combined.rs"
+    combined.write_text(source.read_text() + '\ninclude!("abi_tests.rs");\n')
+    command = ["rustc", "--edition", "2024", "--test", combined, "-o", executable,
                "-L", f"dependency={libs['wtime_component_host'].parent}"]
+    libs["wtime_c_api"] = extern_bindings(tmp, implementation, api)
+    command.extend(["-L", f"native={rust.parent}"])
     for lib in ("wtime_c_api", "wtime_component_host"):
         command.extend(["--extern", f"{lib}={libs[lib]}"])
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(tmp), CARGO_PKG_VERSION="0.15.0")
     subprocess.run(command, cwd=host, env=env, check=True, timeout=180)
-    # The other test in c_smoke.rs calls the Rust rlib directly, so it
-    # cannot test a substitute shared object.
-    print("Selected C99 client only. Filtered the Rust-only HTTP test.")
+    # Verify the test executable imports the server entrypoint dynamically.
+    symbols = subprocess.check_output(["nm", "-D", "--undefined-only", executable], text=True)
+    if " U wtime_http_server_start" not in symbols:
+        raise RuntimeError("The live request test did not link the public ABI dynamically")
     if not check(tmp, executable, "Rust", rust, api, used):
         raise RuntimeError("Rust C99 reference failed")
     if not check(tmp, executable, "Goose", candidate, api, used):

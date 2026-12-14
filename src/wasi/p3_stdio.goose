@@ -28,7 +28,7 @@ fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
     let ch = inst.channels[index];
     if ch.host_reads {
         let bytes = inst.channel_bytes[ch.first..ch.first+ch.length];
-        if ch.host == P3_OUTPUT { write_stdout(bytes); } else { write_stderr(bytes); }
+        command_output(ctx,ch.host == P3_OUTPUT,bytes);
         wcomp::consume_bytes(inst, index, ch.length);
         if ch.writer == 0 { return finish_stdio(ctx, inst, index); }
         return wcomp::ComponentError {};

@@ -121,7 +121,7 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
     }
     if m.imported_funcs+m.imported_memories != m.imports.len || m.tables.len != 0 || m.tags.len != 0 ||
         meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 ||
-        meta.memory_max.len > 1 || m.has_start || s.epoch_deadline >= 0 {
+        meta.memory_max.len > 1 || m.has_start || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
     if m.memories.len == 1 && m.memories[0].limits.min > meta.memory_max[0] {
@@ -136,6 +136,7 @@ fn bind_native(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: 
     let f = inst.native_frames[pos..pos+inst.native_stride];
     var message: u8[>..] = [];
     if !wwasi::native_layout(m,meta,code,s,memory,f,message) { return link_error(message); }
+    if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
     if s.budget.has_fuel {
         if s.budget.fuel == 0 { return component_error(ComponentErrorKind.Runtime,"out of fuel"); }
         s.budget.fuel -= 1;
@@ -202,6 +203,9 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
     if ex.memory != 0 && wwasi::native_store_sync(s.fast_mem0,ex.memory,0) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native memory sync failed");
+    }
+    if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
     }
     if result != 0 {
         var msg: u8[>..] = [];

@@ -283,6 +283,10 @@ struct CliStreams {
 }
 
 root struct Preview2 {
+    stdout_mode: u64 = 2,
+    stderr_mode: u64 = 2,
+    stdout: u8[>..] = [],
+    stderr: u8[>..] = [],
     preview3: bool = false,
     cli: CliStreams = CliStreams {},
     epoch_deadline: i64 = -1,
@@ -395,4 +399,15 @@ fn p2_string(inst: wcomp::ComponentInstance&, value: const u8[:]) {
     let start = inst.bytes.len;
     inst.bytes.append(value);
     inst.children.push(wcomp::ComponentVal { ty: wcomp::STRING, bits: start as u64, length: value.len, .. });
+}
+
+// Modes match the core WASI host. A CLI inherits both streams. An
+// embedding can capture or discard each stream independently.
+fn command_output(ctx: Preview2&, stdout: bool, bytes: const u8[:]) {
+    let mode = if stdout { ctx.stdout_mode } else { ctx.stderr_mode };
+    if mode == 0 {
+        if stdout { ctx.stdout.append(bytes); } else { ctx.stderr.append(bytes); }
+    } else if mode == 2 {
+        if stdout { write_stdout(bytes); } else { write_stderr(bytes); }
+    }
 }

@@ -146,3 +146,53 @@ fn store_describe(a: X64Asm&) {
     x64_pop(a,RBP);
     host_return(a,2,false);
 }
+
+// Called only inside a single-use native HTTP request process. A
+// watcher shares its interrupt word and sleeps until the request
+// deadline or the listener half-closes the control socket. exit_group
+// reclaims both the watcher and its mapping when the request finishes.
+fn store_watch(a: X64Asm&) {
+    let parent = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let no_timer = x64_new_label(a);
+    x64_mov_rm(a,true,R9,RSP,32); // page base, word at offset zero
+    x64_mov_rm(a,false,RAX,RSP,24);
+    x64_mov_mr(a,false,R9,8,RAX);
+    x64_mov_ri32(a,RAX,0x2000); // POLLRDHUP, ignore normal HTTP/2 data
+    x64_mov_mr(a,false,R9,12,RAX);
+    x64_mov_rm(a,true,RAX,RSP,16);
+    x64_mov_mr(a,true,R9,16,RAX);
+    x64_mov_rm(a,true,RAX,RSP,8);
+    x64_mov_mr(a,true,R9,24,RAX);
+    x64_mov_rr(a,true,RSI,R9);
+    x64_add_ri(a,true,RSI,65536);
+    x64_mov_ri32(a,RDI,0x50f00); // share VM, files and thread group
+    x64_mov_ri32(a,RAX,56);
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,parent);
+    x64_mov_rr(a,true,RDI,R9);
+    x64_add_ri(a,true,RDI,8);
+    x64_mov_ri32(a,RSI,1);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_rm(a,true,RAX,R9,16);
+    x64_cmp_ri(a,true,RAX,-1);
+    x64_jcc(a,CC_E,no_timer);
+    x64_mov_rr(a,true,RDX,R9);
+    x64_add_ri(a,true,RDX,16);
+    x64_bind(a,no_timer);
+    x64_xor_rr(a,false,R10,R10);
+    x64_mov_ri32(a,R8,8);
+    x64_bind(a,wait);
+    x64_mov_ri32(a,RAX,271); // ppoll updates the remaining timeout
+    x64_syscall(a);
+    x64_cmp_ri(a,true,RAX,-4);
+    x64_jcc(a,CC_E,wait);
+    x64_mov_ri32(a,RAX,0x7fff0002);
+    x64_mov_mr(a,false,R9,0,RAX);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_mov_ri32(a,RAX,60);
+    x64_syscall(a);
+    x64_bind(a,parent);
+    host_return(a,4,true);
+}

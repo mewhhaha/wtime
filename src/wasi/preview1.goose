@@ -338,12 +338,13 @@ fn dispatch_preview1(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Err
             buf.clear();
             let er = wrt::mem_read_slice(s, maddr, ptr, ln, buf);
             if !wtype::err_is_ok(er) { return er; }
-            if s.host_capture_stdio {
+            let mode = if fd == 1 { s.wasi_stdout_mode } else { s.wasi_stderr_mode };
+            if s.host_capture_stdio && mode == 0 {
                 let limit = if fd == 1 { s.wasi_stdout_limit } else { s.wasi_stderr_limit };
                 let used = if fd == 1 { s.host_stdout.len } else { s.host_stderr.len };
                 if limit >= 0 && buf.len > limit - used { return errno(s, ERRNO_NOSPC); }
                 if fd == 1 { s.host_stdout.append(buf); } else { s.host_stderr.append(buf); }
-            } else {
+            } else if !s.host_capture_stdio || mode == 2 {
                 if fd == 1 { write_stdout(buf); } else { write_stderr(buf); }
             }
             total += ln;

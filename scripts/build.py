@@ -159,10 +159,10 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
-        for library in (("numbers",) if src == "src/c_api_link.goose" else ("numbers", "process")):
+        for library in ("numbers", "process"):
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
-            if runner and library == "process":
+            if (runner or src == "src/c_api_link.goose") and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
             run([goosew, str(source), "--library", "--target", "wasm-direct",

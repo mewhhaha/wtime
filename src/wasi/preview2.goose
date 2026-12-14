@@ -238,7 +238,7 @@ fn p2_emit(ctx: Preview2&, entry: Output&, socket: u64, blocking: bool, bytes: c
     if socket != 0 { return tcp_write(ctx, socket, bytes, blocking, false); }
     if entry.file.fd >= 0 { return write_file_stream(entry.file, bytes); }
     let stream = entry.stream;
-    if stream == P2_STDOUT { write_stdout(bytes); } else { write_stderr(bytes); }
+    command_output(ctx,stream == P2_STDOUT,bytes);
     return 0;
 }
 

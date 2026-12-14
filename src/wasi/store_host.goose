@@ -15,11 +15,12 @@ import wasi.preview1_files;
 import wasi.store_machine;
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memory: i64, limits: wrt::ExecutionLimits, error: u8[>..]&) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, memory: i64, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     var frame: u8[>..] = [];
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
     frame.resize(native_bounds(m,meta).size,0);
     if !native_layout(m,meta,code,s,memory,frame,error) { return 1; }
+    if interrupt != 0 { put64(frame,CTX+216,interrupt); }
     if limits.has_fuel {
         if limits.fuel == 0 { error.append("out of fuel"); return 1; }
         var fuel = limits.fuel;
@@ -61,7 +62,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
 }
 
 fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     error.clear();
     error.append("failed to instantiate core module: ");
     if m.imported_funcs != m.imports.len || m.tables.len != 0 || m.tags.len != 0 || m.memories.len > 1 ||
@@ -88,7 +89,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
         memory = native_store_memory(0,size);
         if memory <= 0 { error.append("failed to reserve native linear memory"); return 1; }
     }
-    let status = native_start(m,meta,code,files,s,memory,limits,error);
+    let status = native_start(m,meta,code,files,s,memory,limits,error,interrupt);
     if memory != 0 { let _ = native_store_release(memory,4328521728); }
     return status;
 }

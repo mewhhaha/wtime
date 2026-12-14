@@ -511,6 +511,9 @@ let MEM_CHUNK_SHIFT: u32 = 16;
 let MEM_CHUNK_SIZE: i64 = 65536;
 
 struct ExecutionLimits {
+    // Optional stable native interrupt word supplied by an embedding
+    // using Engine epochs independently of the CLI wall clock.
+    interrupt_word: u64 = 0,
     has_fuel: bool = false,
     fuel: u64 = 0,
     timeout_ns: i64 = -1,
@@ -647,6 +650,10 @@ root struct Store {
     host_stdout: u8[>..] = [],
     host_stderr: u8[>..] = [],
     host_capture_stdio: bool = false,
+    // Per-stream overrides for embedders using host_capture_stdio.
+    // 0 captures, 1 discards and 2 inherits the process descriptor.
+    wasi_stdout_mode: u64 = 0,
+    wasi_stderr_mode: u64 = 0,
     wasi_stdout_limit: i64 = -1,
     wasi_stderr_limit: i64 = -1,
     // Goose host runtime buffers

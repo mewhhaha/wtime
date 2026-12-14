@@ -1091,7 +1091,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
 }
 
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","") { asm, module, imp, trap => -1 as i64 }
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","") { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 // The build-only embedding linker supplies its own import resolver.
@@ -1134,7 +1134,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         }
     }
 
-    if !cdylib {
+    if !cdylib || embedding {
         for imp in m.imports {
             if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
                 var os = SupportCode {};
@@ -1144,11 +1144,12 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             }
         }
     }
+    let library_init = if cdylib { x64_new_label(a) } else { -1 };
     // Bind import stubs
     var imp_f_idx: i64 = 0;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            var stub_lbl = Bind(a,m,imp,trap_lbl);
+            var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
                 stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
             }
@@ -1176,7 +1177,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     if cdylib {
         // Emit PIC lazy-init helper: loads persistent R15/R14/R12/R13 from RW .bss segment,
         // mmap'ing linear memory 0, initializing globals & active data segments once on first call.
-        let init_lbl = x64_new_label(a);
+        let init_lbl = library_init;
         let init_ready_lbl = x64_new_label(a);
         x64_bind(a, init_lbl);
         if !embedding { x64_lea_rip(a, R15, 3, 0); } // persistent 16 KiB RW state
@@ -1261,6 +1262,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
 
         for ex in m.exports {
             if ex.kind == wtype::ExternalKind.Func {
+                if embedding && wdec::mod_slice(m,ex.name) == "wt_c_listener" { continue; }
                 let fn_off = a.code.len as u64;
                 let tidx, _ = wdec::mod_func_type_idx(m, ex.index);
                 let ft = m.subtypes[tidx];

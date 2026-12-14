@@ -4,6 +4,7 @@ import std;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.x64_tables;
 import aot.x64_process;
 import aot.x64_store_host;
 import c_api.layout;
@@ -48,12 +49,25 @@ fn epoch_entry(a: X64Asm&) {
 
 // Imports for the private C API linker. Native memory belongs to the
 // embedder or an owned allocation. Slices always refer to Goose memory.
-fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i64) -> i64 {
+fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i64, init: i64, functions: const i64[:]) -> i64 {
     let name = wdec::mod_slice(m,imp.name_span);
     if wdec::mod_slice(m,imp.module_span) != "env" || !starts_with(name,"wt_c_") { return -1; }
     let lbl = x64_new_label(a);
     x64_bind(a,lbl);
     let st = m.subtypes[imp.type_idx];
+    if name == "wt_c_spawn" {
+        for ex in m.exports {
+            if wdec::mod_slice(m,ex.name) == "wt_c_listener" {
+                listener_thread(a,m,init,functions[ex.index]);
+                return lbl;
+            }
+        }
+        exit(1);
+    }
+    if name == "wt_c_wait" { process_syscall(a,202,4,0); return lbl; }
+    if name == "wt_c_read_signal" { process_syscall(a,0,3,0); return lbl; }
+    if name == "wt_c_signal_mask" { process_syscall(a,14,4,0); return lbl; }
+    if name == "wt_c_open_dir" { process_syscall(a,257,4,0); return lbl; }
     if name == "wt_c_map" { process_syscall(a,9,6,0); return lbl; }
     if name == "wt_c_protect" { process_syscall(a,10,3,0); return lbl; }
     if name == "wt_c_advise" { process_syscall(a,28,3,0); return lbl; }
@@ -147,4 +161,52 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
     }
     host_return(a,st.len1 as i32,st.len2 == 1);
     return lbl;
+}
+
+// Linux thread entry for the nonblocking HTTP server. The child has a
+// separate machine stack, globals, table and Goose linear memory. It
+// calls only Goose and direct native operations, never the C library.
+fn listener_thread(a: X64Asm&, m: const wdec::Module&, init: i64, run: i64) {
+    let parent = x64_new_label(a);
+    x64_mov_rm(a,true,RDX,RSP,24); // parent_tid and child_tid
+    x64_mov_rr(a,true,R10,RDX);
+    x64_mov_rm(a,true,RAX,RSP,16);
+    x64_mov_rm(a,true,RSI,RSP,8);
+    x64_sub_ri(a,true,RSI,24);
+    x64_mov_mr(a,true,RSI,0,RAX);
+    x64_mov_mr(a,true,RSI,8,RDX);
+    x64_mov_mr(a,true,RSI,16,RDX);
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |
+    // PARENT_SETTID | CHILD_CLEARTID. Thread exit wakes the join futex.
+    x64_mov_ri32(a,RDI,0x350f00);
+    x64_mov_ri32(a,RAX,56);
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,parent);
+    x64_pop(a,R15);
+    x64_call(a,init);
+    x64_call(a,run);
+    x64_pop(a,RAX);
+    x64_pop(a,RDI);
+    x64_mov_mr(a,false,RDI,8,RAX);
+    if m.tables.len > 0 {
+        var size: u64 = 0;
+        for table in m.tables { size += table.ty.limits.min*8; }
+        x64_mov_rm(a,true,RDI,R15,TABLE_BASE);
+        x64_mov_ri64(a,RSI,if size == 0 { 1 } else { size });
+        x64_mov_ri32(a,RAX,11);
+        x64_syscall(a);
+    }
+    x64_mov_rm(a,true,RDI,R15,32);
+    x64_sub_ri(a,true,RDI,65536);
+    x64_mov_rm(a,true,RSI,R15,8);
+    x64_shift_imm(a,true,4,RSI,16);
+    x64_add_ri(a,true,RSI,131072);
+    x64_mov_ri32(a,RAX,11);
+    x64_syscall(a);
+    x64_mov_ri32(a,RAX,60);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_syscall(a);
+    x64_bind(a,parent);
+    host_return(a,3,true);
 }

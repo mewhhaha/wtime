@@ -13,6 +13,7 @@ import aot.pgo;
 import aot.x64_asm;
 import c_api.x64;
 
+let PROCESS = embed_file("process.wasm");
 let NUMBERS = embed_file("numbers.wasm");
 
 fn check(err: wtype::Error) {
@@ -46,7 +47,7 @@ fn main() {
     var out: u8[>..] = [];
     var tick = waot::X64Asm {};
     waot::epoch_entry(tick);
-    check(waot::compile_x64_with_linker(m,true,true,NUMBERS,"",pgo,out,
+    check(waot::compile_x64_with_linker(m,true,true,NUMBERS,PROCESS,pgo,out,
         "wtime_engine_increment_epoch",tick.code,waot::c_binding));
     if !write_file_atomic(argv[2],out) { exit(1); }
 }

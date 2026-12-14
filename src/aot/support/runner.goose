@@ -273,7 +273,10 @@ export fn wt_recv(fd: i64, ptr: i64, size: i64, src: i64, len: i64) -> i64 {
 // the accepted socket and a private copy of the interpreter. A single
 // seqpacket carries completion and any pipelined input back to the listener.
 extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, pair: u8[8]&) -> i64;
-extern fn sys_fork() -> i64;
+// Use fork semantics without delivering SIGCHLD to the embedding
+// application or letting a host waitpid(-1) reap request workers.
+extern fn sys_clone(flags: i64, stack: i64, parent_tid: i64, child_tid: i64, tls: i64) -> i64;
+let WAIT_CLONE: i64 = 0x80000000;
 // A nonblocking semaphore is shared by every listener after fork.
 // Reads claim exactly one request slot. Writes release it after reaping.
 extern fn sys_eventfd2(count: i64, flags: i64) -> i64;
@@ -310,9 +313,8 @@ extern fn sys_sigprocmask(how: i64, mask: u64[1]&, old: i64, size: i64) -> i64;
 extern fn sys_signalfd(fd: i64, mask: u64[1]&, size: i64, flags: i64) -> i64;
 extern fn sys_kill(pid: i64, signo: i64) -> i64;
 
-// Used only by the serve command, which exits as soon as its listener
-// returns. The listener polls this descriptor once and leaves both signals
-// blocked through teardown. Forked handlers inherit the blocked mask.
+// The serve command exits after teardown. The C embedding also drains
+// the descriptor and restores the previous mask before returning.
 export fn wt_shutdown_fd() -> i64 {
     var mask: u64[1] = [0x4002]; // SIGINT and SIGTERM
     let fd = sys_signalfd(-1,mask,8,0x80800);
@@ -328,13 +330,13 @@ export fn wt_cancel_worker(pid: i64) -> i64 {
     if pid <= 0 { return -22; }
     var status: i32[1] = [0];
     loop {
-        let rc = sys_wait4(pid,status,1,0);
+        let rc = sys_wait4(pid,status,WAIT_CLONE|1,0);
         if rc == -4 { continue; }
         if rc != 0 { return rc; }
         let killed = sys_kill(pid,9);
         if killed < 0 && killed != -3 { return killed; }
         loop {
-            let joined = sys_wait4(pid,status,0,0);
+            let joined = sys_wait4(pid,status,WAIT_CLONE,0);
             if joined != -4 { return joined; }
         }
     }
@@ -344,11 +346,24 @@ export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
     if pid > 0 {
         var status: i32[1] = [0];
         loop {
-            let rc = sys_wait4(pid,status,0,0);
+            let rc = sys_wait4(pid,status,WAIT_CLONE,0);
             if rc == -4 { continue; }
             if rc < 0 { return rc; }
             return status[0] as i64;
         }
+    }
+    // A worker with pid -1 starts the deadline watcher. Its two
+    // input words are the control socket and timeout in nanoseconds.
+    if pid == -1 && size == 16 {
+        var config: u8[16] = [0;16];
+        guest_copy(ptr,config);
+        var control: i64 = 0;
+        var timeout: i64 = 0;
+        for i in 8 {
+            control |= (config[i] as i64) << (8*i);
+            timeout |= (config[8+i] as i64) << (8*i);
+        }
+        return watch_request(control,timeout);
     }
     if size != 4 || pid != 0 { return -22; }
     guest_check(ptr,4);
@@ -358,7 +373,7 @@ export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
     let left = (pair[0] as i64) | ((pair[1] as i64)<<8) | ((pair[2] as i64)<<16) | ((pair[3] as i64)<<24);
     let right = (pair[4] as i64) | ((pair[5] as i64)<<8) | ((pair[6] as i64)<<16) | ((pair[7] as i64)<<24);
     let owner = sys_getpid();
-    let child = sys_fork();
+    let child = sys_clone(0,0,0,0,0);
     if child == 0 {
         let _ = sys_close(left);
         // PR_SET_PDEATHSIG. Check for listener exit between fork and prctl.
@@ -435,4 +450,15 @@ export fn wt_store_sync(ptr: i64, words: i64, addr: i64, write: i64) -> i64 {
     if write == 0 { store_copy(store_address(ptr),addr,words*4); }
     else { store_copy(addr,store_address(ptr),words*4); }
     return 0;
+}
+
+extern fn store_watch(base: i64, control: i64, seconds: i64, nanos: i64) -> i64;
+
+fn watch_request(control: i64, timeout: i64) -> i64 {
+    let base = alloc_buffer(65536);
+    if base <= 0 { return base; }
+    let seconds = if timeout < 0 { -1 } else { timeout/1000000000 };
+    let result = store_watch(base,control,seconds,timeout%1000000000);
+    if result < 0 { let _ = free_buffer(base,65536); return result; }
+    return base;
 }

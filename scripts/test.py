@@ -1048,6 +1048,41 @@ def test_wtime_goose(build_dir: Path, tmp: Path, goosew: str) -> None:
     print("  [PASS] wtime-goose (Goose->Wasm running inside Goose wtime interpreter)")
 
 
+def check_http_library(client: Path, library: Path) -> None:
+    import socket
+    import time
+
+    guest = ROOT / "tests/fixtures/precompiled/p3.wasm"
+    loop = ROOT / "tests/fixtures/wasi/http-hang.wasm"
+    subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'include'}",
+                    ROOT / "tests/fixtures/c-api/http.c", library, "-o", client], check=True)
+    subprocess.run([client, guest, loop], check=True, timeout=30)
+    # A blocking server must consume SIGTERM and return control to the caller.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        addr = sock.getsockname()
+    with subprocess.Popen([client, "blocking", guest, f"{addr[0]}:{addr[1]}"]) as proc:
+        try:
+            until = time.monotonic() + 10
+            while True:
+                try:
+                    conn = socket.create_connection(addr, timeout=10)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= until or proc.poll() is not None:
+                        raise
+                    time.sleep(0.02)
+            with conn, conn.makefile("rb") as stream:
+                conn.sendall(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                data = stream.read()
+                assert data.startswith(b"HTTP/1.1 200 OK\r\n") and data.endswith(b"hello-p3"), data
+            proc.terminate()
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> None:
     conf = str(build_dir / "wtime-conformance")
     bindgen = str(build_dir / "wtime-bindgen")
@@ -1069,7 +1104,8 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
          str(c_api_so), "-o", str(client)])
     actual = run([str(client)])
     assert actual.stdout == (fixture / "lifecycle.txt").read_text() and not actual.stderr, actual
-    for name, guest in (("core", "core"), ("snapshot", "state"), ("callback", "callback")):
+    for name, guest in (("core", "core"), ("snapshot", "state"), ("callback", "callback"),
+                        ("command", "command")):
         module = tmp / f"{guest}.wasm"
         run([conf, "encode", str(fixture / f"{guest}.wat"), "-o", str(module)])
         client = tmp / name
@@ -1077,6 +1113,7 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
              str(fixture / f"{name}.c"), str(c_api_so), "-o", str(client)])
         # The core guest loops until the other thread advances the Engine epoch.
         subprocess.run([client, module], check=True, timeout=30)
+    check_http_library(tmp / "c-http", c_api_so)
     clib = ctypes.CDLL(str(c_api_so))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32
     clib.wtime_abi_version.restype = ctypes.c_int32

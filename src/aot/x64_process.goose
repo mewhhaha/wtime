@@ -143,6 +143,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "store_cpu_mask" { store_cpu(a); }
+    else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a); }
     else if name == "store_get_desc" { store_describe(a); }
     else if name == "store_protect" { process_syscall(a,10,3,0); }
@@ -167,7 +168,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_pwrite" { process_syscall(a, 18, 4, 2); }
     else if name == "sys_dup" { process_syscall(a, 32, 1, 0); }
     else if name == "sys_socketpair" { process_syscall(a, 53, 4, 8); }
-    else if name == "sys_fork" { process_syscall(a, 57, 0, 0); }
+    else if name == "sys_clone" { process_syscall(a, 56, 5, 0); }
     else if name == "sys_eventfd2" { process_syscall(a, 290, 2, 0); }
     else if name == "sys_affinity" { process_syscall(a, 204, 3, 4); }
     else if name == "sys_getpid" { process_syscall(a, 39, 0, 0); }

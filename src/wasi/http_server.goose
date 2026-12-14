@@ -53,6 +53,8 @@ root struct HttpTemplate {
 }
 
 fn copy_http_environment(store: wrt::Store&, env: const wrt::Store&) {
+    store.wasi_stdin.append(env.wasi_stdin);
+    store.wasi_inherit_stdin = env.wasi_inherit_stdin;
     store.wasi_env.append(env.wasi_env);
     store.wasi_env_starts.append(env.wasi_env_starts);
     store.host_args_bytes.append(env.host_args_bytes);
@@ -73,6 +75,15 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&,
     if ctx.interrupt_fd >= 0 {
         store.quantum = 4096;
         store.poll_interrupt = true;
+    }
+    if plan.native_images.len != 0 && (limits.timeout_ns >= 0 || ctx.interrupt_fd >= 0) {
+        // The private worker API takes a pair of signed 64-bit values.
+        var watch: u8[>..] = [];
+        binary::write_i64le(watch,ctx.interrupt_fd);
+        binary::write_i64le(watch,limits.timeout_ns);
+        let word = native_request_worker(-1,watch);
+        if word <= 0 { return wcomp::canon_error("cannot start request deadline watcher"); }
+        store.budget.interrupt_word = word as u64;
     }
     ctx.epoch_deadline = store.epoch_deadline;
     let linked = wcomp::instantiate_prepared(eng,store,plan,inst) { event, params, out =>
@@ -172,6 +183,8 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
 }
 
 fn http_configure(ctx: Preview2&, config: const Preview2&) {
+    ctx.stdout_mode = config.stdout_mode;
+    ctx.stderr_mode = config.stderr_mode;
     ctx.max_http_headers = config.max_http_headers;
     ctx.max_http_header_bytes = config.max_http_header_bytes;
     ctx.max_http_body_bytes = config.max_http_body_bytes;
