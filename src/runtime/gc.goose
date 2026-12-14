@@ -103,7 +103,9 @@ fn release_published(s: Store&, values: const wtype::Value[:]) {
 // Goose callers explicitly clone and release root registrations.
 fn root_value(s: Store&, value: wtype::Value, object_only: bool = false) -> RootToken, wtype::Error {
     if object_only || value.kind == wtype::ValKind.Ref {
-        let valid = if object_only { gc_check(s, value.ref_val) } else { validate_reference(s, value.ref_val) };
+        let valid = if object_only && value.ref_val.kind != wtype::RefKind.Cont {
+            gc_check(s, value.ref_val)
+        } else { validate_reference(s, value.ref_val) };
         if !wtype::err_is_ok(valid) { return RootToken {}, valid; }
     }
     if !object_only && s.roots.len >= s.limits.max_gc_mark_work {

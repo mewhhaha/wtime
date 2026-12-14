@@ -98,7 +98,9 @@ fn store_read_table(s: const Store&, table: HostHandle, index: u64) -> wtype::Va
 fn store_write_table(eng: const Engine&, s: Store&, table: HostHandle, index: u64, v: wtype::Value) -> wtype::Error {
     if s.engine_id != eng.engine_id || !handle_valid(s, table, wtype::ExternalKind.Table, s.tables.len) { return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle"); }
     let t = s.tables[table.addr];
-    if !value_matches(eng, s, t.mod_id, v, wtype::vt_ref(t.ty.element)) {
+    let valid = validate_value(s,v);
+    if !wtype::err_is_ok(valid) { return valid; }
+    if !validated_value_matches(eng, s, t.mod_id, v, wtype::vt_ref(t.ty.element)) {
         return wtype::err_new(wtype::ErrorKind.Host, "table value type mismatch");
     }
     return table_set(s, table.addr, index, v.ref_val);
@@ -114,7 +116,9 @@ fn store_create_global(eng: const Engine&, s: Store&, ty: wtype::GlobalType, v: 
     }
     let budget = reserve_objects(s, 1);
     if !wtype::err_is_ok(budget) { return HostHandle {}, budget; }
-    if !value_matches(eng, s, -1, v, ty.value) { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "global type mismatch"); }
+    let valid = validate_value(s,v);
+    if !wtype::err_is_ok(valid) { return HostHandle {},valid; }
+    if !validated_value_matches(eng, s, -1, v, ty.value) { return HostHandle {}, wtype::err_new(wtype::ErrorKind.Host, "global type mismatch"); }
     let addr = s.globals.len as u32;
     s.globals.push(GlobalInst { generation: s.slot_generation, mod_id: -1, ty: ty, val: v });
     return handle(s, wtype::ExternalKind.Global, addr), wtype::err_ok();
@@ -126,9 +130,11 @@ fn store_get_global(s: const Store&, h: HostHandle) -> wtype::Value, wtype::Erro
 }
 
 fn store_set_global(eng: const Engine&, s: Store&, h: HostHandle, v: wtype::Value) -> wtype::Error {
+    let valid = validate_value(s,v);
+    if !wtype::err_is_ok(valid) { return valid; }
     if s.engine_id != eng.engine_id || !handle_valid(s, h, wtype::ExternalKind.Global, s.globals.len) { return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle"); }
     let g = s.globals[h.addr];
-    if !g.ty.mutable || !value_matches(eng, s, g.mod_id, v, g.ty.value) {
+    if !g.ty.mutable || !validated_value_matches(eng, s, g.mod_id, v, g.ty.value) {
         return wtype::err_new(wtype::ErrorKind.Host, "global type or mutability mismatch");
     }
     s.globals[h.addr].val = v;
@@ -190,10 +196,10 @@ fn store_create_module_tag(eng: const Engine&, s: Store&, mod_id: i64, type_idx:
 }
 
 fn store_create_exception(eng: const Engine&, s: Store&, tag: HostHandle, payload: const wtype::Value[:]) -> wtype::RefVal, wtype::Error {
-    if eng.engine_id != s.engine_id || !handle_valid(s, tag, wtype::ExternalKind.Tag, s.tags.len) {
+    if eng.engine_id != s.engine_id {
         return wtype::RefVal {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
     }
-    let idx, e = allocate_exception(eng, s, tag.addr, payload);
+    let idx, e = allocate_tag_exception(eng, s, tag, payload);
     if !wtype::err_is_ok(e) { return wtype::RefVal {}, e; }
     let v = exception_value(s, idx);
     publish_value(s, v);

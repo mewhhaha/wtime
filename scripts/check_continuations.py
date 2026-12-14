@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compare cross-module and throwing continuation behavior and retained bytes."""
 import argparse
+import difflib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 
 import build
+from runtime_probe import compile_probe
 from test import build_test
 
 
@@ -148,13 +150,7 @@ fn main() {
 
 
 def measure(root, tmp):
-    result = subprocess.run(
-        ["cargo", "build", "--locked", "--message-format=json", "--lib"], cwd=root,
-        text=True, stdout=subprocess.PIPE, check=True,
-    )
-    artifacts = (json.loads(line) for line in result.stdout.splitlines())
-    lib = next(Path(file) for a in artifacts if a["reason"] == "compiler-artifact"
-               and a["target"]["name"] == "wtime_runtime" for file in a["filenames"] if file.endswith(".rlib"))
+    (tmp / "api").mkdir()
     parts = []
     for module, case in (("cross", "p118"), ("throwing", "p119"), ("numeric", "p065")):
         path = root / f"tests/performance/{case}.rs"
@@ -165,18 +161,125 @@ def measure(root, tmp):
         source = source.replace("\nfn ", "\npub fn ").replace("const BYTES:", "pub const BYTES:")
         parts.append(f"#[allow(dead_code)] mod {module} {{use wtime_runtime::*;\n{source}\n}}")
     text = "\n".join(parts) + MEASURE
-    (tmp / "src").mkdir()
-    (tmp / "fixtures").symlink_to(root / "tests/fixtures", target_is_directory=True)
-    source = tmp / "src/measure.rs"
-    source.write_text(text)
-    binary = tmp / "measure"
-    subprocess.run(["rustc", "--edition=2024", "-o", binary, source, "-L", f"dependency={lib.parent}/deps",
-                    "--extern", f"wtime_runtime={lib}"], cwd=root, check=True)
+    binary = compile_probe(root, tmp / "api", text, all_features=False)
     numbers = subprocess.check_output([binary, tmp / "boundary.wasm", root / "tests/fixtures/performance"], text=True, timeout=30).split()
     if len(numbers) != 32 or not all(0 < int(n) < 1 << 32 for n in numbers):
         raise AssertionError(f"unexpected continuation charges: {numbers}")
     print("Rust continuation charges", *numbers, flush=True)
     return numbers
+
+
+# Keep the public API probe separate from the private Rust state scan in p079.
+ROOTS = r"""
+use wtime_runtime::*;
+
+fn rejected(s: &Store, r: GcRef) {
+    let v = Value::Ref(RefValue::Gc(r));
+    let err = s.root(r).err().unwrap();
+    assert_eq!(err.kind, ErrorKind::Host);
+    for other in [s.reference_matches(v,HeapType::Cont).unwrap_err(), s.extern_identity(v).unwrap_err(),
+                  s.root_value(v).err().unwrap()] {
+        assert_eq!((&other.kind,&other.message),(&err.kind,&err.message));
+    }
+    println!("{}",err.message);
+}
+
+fn snapshot(s: &mut Store, phase: &str) {
+    let stats = s.collect().unwrap();
+    println!("{phase} {} {} {} {}", stats.live, stats.reclaimed, s.continuation_bytes(), s.gc_payload_bytes());
+}
+
+fn main() {
+    let dir = std::path::PathBuf::from(std::env::args_os().nth(1).unwrap());
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    let foreign = Store::new(&engine);
+    let [large, small] = [32,0].map(|n| {
+        let bytes = std::fs::read(dir.join(format!("depth_{n}.wasm"))).unwrap();
+        Linker::new(&engine).instantiate(&mut store, &engine.compile(&bytes).unwrap()).unwrap()
+    });
+    let mut previous = None;
+    for inst in [large,small,large,small] {
+        let External::Func(run) = inst.export(&store,"run").unwrap() else { panic!() };
+        let External::Func(resume) = inst.export(&store,"resume").unwrap() else { panic!() };
+        let RunOutcome::Suspended { continuation, payload, tag } = store.invoke(run,&[]).unwrap() else { panic!() };
+        assert_eq!(payload,[Value::I32(7)]);
+        snapshot(&mut store,"published");
+        rejected(&foreign,continuation);
+        if let Some(old) = previous {
+            rejected(&store,old);
+            let bad = Value::Ref(RefValue::Gc(old));
+            let ty = FuncType::new(vec![],vec![ValType::I32]);
+            let result = store.create_host_func_with_outcome(ty.clone(),move |_,_|
+                Ok(RunOutcome::Returned(vec![bad]))).unwrap();
+            let suspend = store.create_host_func_with_outcome(ty,move |_,_|
+                Ok(RunOutcome::Suspended { continuation, payload: vec![bad], tag })).unwrap();
+            let exception = store.create_tag(FuncType::new(vec![ValType::I32],vec![])).unwrap();
+            let global_ty = GlobalType { value: ValType::I32, mutable: true };
+            let global = store.create_global(global_ty,Value::I32(1)).unwrap();
+            let table = store.create_table(TableType { element: RefType::new(true,HeapType::Any),
+                limits: Limits::new(1,Some(1)), index_type: IndexType::I32 }).unwrap();
+            // Stale identities take precedence even over a type or arity error.
+            for err in [store.invoke(resume,&[bad]).unwrap_err(),store.invoke(resume,&[bad,bad]).unwrap_err(),
+                        store.invoke(result,&[]).unwrap_err(),store.invoke(suspend,&[]).unwrap_err(),
+                        store.create_exception(exception,&[bad]).unwrap_err(),
+                        store.create_global(global_ty,bad).unwrap_err(),store.set_global(global,bad).unwrap_err(),
+                        store.write_table(table,0,bad).unwrap_err()] {
+                assert_eq!(err.kind,ErrorKind::Host);
+                println!("rejected {}",err.message);
+            }
+        }
+        let root = store.root(continuation).unwrap();
+        let other = root.clone();
+        let v = Value::Ref(RefValue::Gc(continuation));
+        store.release_published(&payload);
+        store.release_published(&[v]);
+        drop(root);
+        snapshot(&mut store,"cloned");
+        assert_eq!(other.reference(),continuation);
+        let RunOutcome::Returned(values) = store.invoke(resume,&[v]).unwrap() else { panic!() };
+        let [Value::I32(n)] = values[..] else { panic!() };
+        println!("returned {n}");
+        snapshot(&mut store,"consumed");
+        assert!(store.reference_matches(v,HeapType::Cont).unwrap());
+        assert!(!store.reference_matches(v,HeapType::Any).unwrap());
+        assert!(store.extern_identity(v).unwrap().is_none());
+        drop(other);
+        snapshot(&mut store,"released");
+        rejected(&store,continuation);
+        previous = Some(continuation);
+    }
+}
+"""
+
+
+def library(root, tmp, boundary, goosew, bootstrap):
+    original = (root / "src/continuation.rs").read_text()
+    for name in ("generator", "nested", "throw", "gc", "switch", "unhandled"):
+        data = original.split(f"const {name.upper()}: &[u8] = &[", 1)[1].split("];", 1)[0]
+        if bytes(int(n, 0) for n in data.split(",") if n.strip()) != Path(
+                f"tests/fixtures/continuations/{name}.wasm").read_bytes():
+            raise AssertionError(f"Rust continuation fixture changed: {name}")
+    controls = subprocess.run(
+        ["cargo", "test", "--locked", "--lib", "continuation::", "--", "--nocapture", "--test-threads=1"],
+        cwd=root, text=True, capture_output=True, check=True)
+    if "18 passed; 0 failed; 0 ignored;" not in controls.stdout:
+        raise AssertionError(controls.stdout)
+    metric, = [json.loads(line.split(" ", 1)[1]) for line in controls.stderr.splitlines()
+               if line.startswith("P079_METRIC ")]
+    directory = root / "tests/fixtures/performance/bench_wasm/continuations"
+    probe = compile_probe(root, tmp, ROOTS, all_features=False)
+    reference = subprocess.check_output([probe, directory], text=True, timeout=30)
+    charges = [int(line.split()[3]) for line in reference.splitlines() if line.startswith("cloned ")]
+    if not metric["physical_scan_matches"] or metric["capture_bytes"] != charges:
+        raise AssertionError((metric, charges))
+    exe = build_test(tmp, "continuations", goosew, bootstrap)
+    goose = subprocess.run([exe, "--allow-files", "/", "--", boundary, directory],
+                           text=True, stdout=subprocess.PIPE, timeout=60)
+    if goose.returncode or goose.stdout != reference:
+        raise AssertionError("".join(difflib.unified_diff(
+            reference.splitlines(True), goose.stdout.splitlines(True), "Rust", "Goose")))
+    print(f"18 Rust continuation library tests, 6 byte fixtures and 4 root lifecycles matched ({charges})")
 
 
 def main():
@@ -197,9 +300,11 @@ def main():
         boundary = tmp / "boundary.wasm"
         subprocess.run([args.runner, "encode", "tests/fixtures/continuations/boundary.wat",
                         "-o", boundary], check=True)
+        goosew = build.find_goosew(args.goosew)
+        bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
+        library(root, tmp, boundary, goosew, bootstrap)
         charges = measure(root, tmp)
-        exe = build_test(tmp, "continuation_api", build.find_goosew(args.goosew),
-                         build.find_prev_wtime_aot(args.wtime_aot))
+        exe = build_test(tmp, "continuation_api", goosew, bootstrap)
         subprocess.run([exe, "--allow-files", "/", "--", root / "tests/fixtures/performance", *charges, boundary],
                        check=True, timeout=60)
 

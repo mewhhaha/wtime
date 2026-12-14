@@ -295,7 +295,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 71 distinct library tests alongside Goose checks. Four of the 22 GC controls also run in the core calls group. The table counts those four only once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 88 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -307,8 +307,9 @@ The following comparisons select 71 distinct library tests alongside Goose check
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
 | [Shared workers](#cross-store-memory-and-embedding-interactions) | 11 |
 | [Reference reflection and collection](#reference-reflection-and-collection) | 18 |
+| [Continuations](#continuation-budgets-and-unwinding) | 17 |
 
-The remaining 159 names include 89 in `execution`, 17 in `continuation`, eight in `canonical` and 45 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 142 names include 89 in `execution`, eight in `canonical` and 45 elsewhere. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
@@ -1549,7 +1550,7 @@ A second module adds five imports missing from the original guest. Both hosts pa
 
 Call `wrt::store_collect` to trace the Store. Live guest objects keep their slot and generation while the collector compacts their payloads. Reachable descriptor links, exception payloads, active frames, host callback arguments, saved continuations, element segments, tables and globals participate. A failed mark leaves the heap intact. The collector reuses retired slots with a new generation.
 
-Returned references remain published until the caller passes the values to `wrt::release_published`. To keep a separate registration, call `wrt::root_value` for a value or `wrt::gc_root` for a struct or array. Clone registrations with `wrt::clone_root` and explicitly call `wrt::release_root` for each registration. Copying a Goose token does not increment its registration count. This differs from Rust's automatic release on drop. The collector also visits the live ranges of parked worker stacks. Restoring or cancelling a worker clears its parked range.
+Returned references remain published until the caller passes the values to `wrt::release_published`. To keep a separate registration, call `wrt::root_value` for a value or `wrt::gc_root` for a struct, array or continuation. Clone registrations with `wrt::clone_root` and explicitly call `wrt::release_root` for each registration. Copying a Goose token does not increment its registration count. This differs from Rust's automatic release on drop. The collector also visits the live ranges of parked worker stacks. Restoring or cancelling a worker clears its parked range.
 
 Use `create_extern_ref` to publish an identity or `create_owned_extern_ref` to attach an opaque host resource key. Both return Store-bound values. For owned resources, `store_collect_with_release` calls the host release callback once per unreachable resource after a successful sweep. Plain `store_collect` queues releases until `drain_external_releases`. Call `close_externals` at teardown to release the remaining resources. A host must supply its own resource storage and release callback. Rust owns a type-erased value and runs its destructor automatically.
 
@@ -1570,6 +1571,10 @@ The CLI follows Rust v0.15.0's actual default configuration, which enables all P
 The harness exercises repeated capture, rooting, cancellation, reset and collection over 64 cycles. `store_cancel` is cooperative. It takes effect on entry or between source instructions. The standalone bootstrap does not provide an asynchronous interrupt for a running register loop.
 
 ### Continuation budgets and unwinding
+
+The [continuation comparison](../scripts/check_continuations.py) runs 18 default Rust library tests, verifies the six binary fixtures against the Rust source and runs the Goose continuation harness. For p079 it compares both APIs on four alternating captures at depths 32 and 0. On Linux x64 the retained charges were 11,088 and 1,040 bytes respectively. Both returned 1,537 and 1,009. After resume, a cloned object root kept the consumed identity alive with a 280-byte signature and an 80-byte GC object. Releasing the last clone and collecting reduced both charges to zero. Rust also checks its physical allocation capacities internally. These comparisons verify Goose's public accounting.
+
+The same probe checks foreign references, then retries a reclaimed handle after slot reuse. Rust and Goose report `stale GC reference` for guest calls with correct or incorrect arity, host results, suspension payloads, exception creation, global creation and mutation, and table writes. A consumed but rooted continuation still matches the abstract `cont` heap type. Trying to resume it again traps.
 
 Call `wrt::continuation_bytes(store)` for the retained byte charge across live handles. A successful bind transfers the suspended body to the new handle. The old handle still owns its signature until collection. A failed bind preserves the ready handle. Resume checks the frame limit before taking the body. After that transfer, failure to restore local slots or labels consumes the handle. Throwing into a fresh continuation before its first instruction leaves the bound argument capacity charged until collection.
 

@@ -445,15 +445,25 @@ fn tag_matches(eng: const Engine&, s: const Store&, tag: TagInst, mod_id: i64, t
 }
 
 fn allocate_exception(eng: const Engine&, s: Store&, tag_addr: u32, payload: const wtype::Value[:], source_mod: i64 = -1) -> u32, wtype::Error {
+    return allocate_tag_exception(eng,s,handle(s,wtype::ExternalKind.Tag,tag_addr),payload,source_mod);
+}
+
+fn allocate_tag_exception(eng: const Engine&, s: Store&, tag: HostHandle, payload: const wtype::Value[:], source_mod: i64 = -1) -> u32, wtype::Error {
     let budget = reserve_objects(s, 1);
     if !wtype::err_is_ok(budget) { return 0, budget; }
+    let valid = validate_values(s,payload);
+    if !wtype::err_is_ok(valid) { return 0,valid; }
+    if !handle_valid(s,tag,wtype::ExternalKind.Tag,s.tags.len) {
+        return 0,wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
+    }
+    let tag_addr = tag.addr;
     let tg = s.tags[tag_addr];
     let ty = tag_signature(eng, tg);
     if ty.len2 != 0 { return 0, wtype::err_new(wtype::ErrorKind.Host, "exception tag must have no results"); }
     if ty.len1 != payload.len { return 0, wtype::err_new(wtype::ErrorKind.Host, "exception payload type mismatch"); }
     for j in ty.len1 {
         let expected = if tg.mod_id < 0 { s.host_val_types[ty.start1 + j] } else { eng.pool.val_types[ty.start1 + j] };
-        if !value_matches(eng, s, tg.mod_id, payload[j], expected, source_mod) {
+        if !validated_value_matches(eng, s, tg.mod_id, payload[j], expected, source_mod) {
             return 0, wtype::err_new(wtype::ErrorKind.Host, "exception payload type mismatch");
         }
     }
@@ -656,6 +666,10 @@ fn capture_unhandled(eng: Engine&, s: Store&, first: i64, payload: i64, tag: Tag
 // Host callbacks consume their arguments on the Store stack. Validate both
 // boundaries, including calls through guest code and resumed continuations.
 fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType, source_mod: i64 = -1) -> bool {
+    return validate_value(s,v).kind == wtype::ErrorKind.None && validated_value_matches(eng,s,mod_id,v,ty,source_mod);
+}
+
+fn validated_value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Value, ty: wtype::ValType, source_mod: i64 = -1) -> bool {
     if v.kind != ty.kind { return false; }
     if v.kind != wtype::ValKind.Ref { return true; }
     let r = v.ref_val;
@@ -665,14 +679,30 @@ fn value_matches(eng: const Engine&, s: const Store&, mod_id: i64, v: wtype::Val
         let owner = if source_mod < 0 { mod_id } else { source_mod };
         return null_matches(eng, owner, r.heap, mod_id, ty.ref_type);
     }
-    if validate_reference(s, r).kind != wtype::ErrorKind.None { return false; }
     return ref_matches_heap_runtime(eng, s, mod_id, r, ty.ref_type.nullable, ty.ref_type.heap);
 }
 
-fn check_host_values(eng: const Engine&, s: const Store&, mod_id: i64, base: i64, start: i64, len: i64) -> wtype::Error {
-    if base < 0 || s.stack.len - base != len { return wtype::err_new(wtype::ErrorKind.Host, "function value count mismatch"); }
+fn check_host_values(eng: const Engine&, s: const Store&, mod_id: i64, base: i64, start: i64, len: i64, direct_result: bool = false) -> wtype::Error {
+    if base < 0 || base > s.stack.len { return wtype::err_new(wtype::ErrorKind.Host, "function value count mismatch"); }
+    return check_host_slice(eng,s,mod_id,s.stack[base..],start,len,direct_result);
+}
+
+fn check_host_slice(eng: const Engine&, s: const Store&, mod_id: i64, values: const wtype::Value[:],
+    start: i64, len: i64, direct_result: bool) -> wtype::Error {
+    // Direct host results validate all handles first. Guest calls check
+    // the arity first and validate each handle with its parameter type.
+    if direct_result {
+        let valid = validate_values(s,values);
+        if !wtype::err_is_ok(valid) { return valid; }
+    }
+    if values.len != len { return wtype::err_new(wtype::ErrorKind.Host, "function value count mismatch"); }
     for i in len {
-        if !value_matches(eng, s, mod_id, s.stack[base + i], s.host_val_types[start + i]) {
+        let v = values[i];
+        if !direct_result && v.kind == wtype::ValKind.Ref {
+            let valid = validate_reference(s,v.ref_val);
+            if !wtype::err_is_ok(valid) { return valid; }
+        }
+        if !validated_value_matches(eng, s, mod_id, v, s.host_val_types[start + i]) {
             return wtype::err_new(wtype::ErrorKind.Host, "function value type mismatch");
         }
     }
@@ -745,7 +775,10 @@ fn forward_suspension(eng: const Engine&, s: Store&, fi: FuncInst, out: RunOutco
     }
     for i in ty.len1 {
         let expected = signature_value(eng, s, tg.mod_id, ty.start1 + i);
-        if !value_matches(eng, s, tg.mod_id, s.last_results[out.results_start + i], expected) {
+        let v = s.last_results[out.results_start + i];
+        let valid = validate_value(s,v);
+        if !wtype::err_is_ok(valid) { return stack_result(valid); }
+        if !validated_value_matches(eng, s, tg.mod_id, v, expected) {
             return host_error("suspension payload type");
         }
     }
@@ -798,7 +831,7 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
     s.active_root_groups -= 1;
     s.active_roots.resize(saved, wtype::Value {});
     if out.kind == OutcomeKind.Returned && out.results_start == -1 {
-        return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len));
+        return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len, allow_suspend));
     }
     s.stack.resize(base, wtype::Value {});
     if out.kind == OutcomeKind.Suspended {
@@ -810,12 +843,14 @@ fn call_host<H>(eng: const Engine&, s: Store&, fi: FuncInst, base: i64, allow_su
         return out;
     }
     if out.kind == OutcomeKind.Error && !wtype::err_is_ok(out.err) { return out; }
-    if out.kind != OutcomeKind.Returned || out.results_start < 0 || out.results_len != fi.host_results_len
+    if out.kind != OutcomeKind.Returned || out.results_start < 0 || out.results_len < 0
         || out.results_start > s.last_results.len - out.results_len {
         return host_error("invalid host outcome");
     }
-    for i in out.results_len { s.stack.push(s.last_results[out.results_start + i]); }
-    return stack_result(check_host_values(eng, s, fi.mod_id, base, fi.host_results_start, fi.host_results_len));
+    let results = s.last_results[out.results_start..out.results_start + out.results_len];
+    let valid = check_host_slice(eng,s,fi.mod_id,results,fi.host_results_start,fi.host_results_len,allow_suspend);
+    if wtype::err_is_ok(valid) { s.stack.append(results); }
+    return stack_result(valid);
 }
 
 fn publish_exception(s: Store&, idx: u32) -> RunOutcome {
@@ -960,6 +995,8 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
 
     let status = invocation_check(eng,s,func_addr);
     if status.kind == OutcomeKind.Error { return status; }
+    let valid = validate_values(s,args);
+    if !wtype::err_is_ok(valid) { return stack_result(valid); }
     let fi0 = s.funcs[func_addr];
     if !fi0.is_host {
         let st0 = eng_subtype(eng, fi0.mod_id, fi0.type_idx);
@@ -967,7 +1004,7 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
             return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
         }
         for i in 0..args.len {
-            if !value_matches(eng, s, fi0.mod_id, args[i], eng.pool.val_types[st0.start1 + i]) {
+            if !validated_value_matches(eng, s, fi0.mod_id, args[i], eng.pool.val_types[st0.start1 + i]) {
                 return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.Host, "argument type mismatch"), .. };
             }
         }

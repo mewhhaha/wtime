@@ -620,11 +620,34 @@ fn continuation_valid(s: const Store&, r: wtype::RefVal) -> bool {
 
 fn validate_reference(s: const Store&, r: wtype::RefVal) -> wtype::Error {
     if gc_ref(r) { return gc_check(s, r); }
+    // Continuations have GC identity even after resume. Their handles
+    // index the continuation registry, not the struct/array arena.
+    if r.kind == wtype::RefKind.Cont {
+        if r.owner != s.store_id { return wtype::err_new(wtype::ErrorKind.Host, "foreign GC reference"); }
+        if r.idx >= s.conts.len { return wtype::err_new(wtype::ErrorKind.Host, "invalid GC reference"); }
+        if !continuation_valid(s,r) { return wtype::err_new(wtype::ErrorKind.Host, "stale GC reference"); }
+        return wtype::err_ok();
+    }
     if (r.kind == wtype::RefKind.Extern && !external_valid(s, r))
         || (r.kind == wtype::RefKind.Exn && !exception_valid(s, r))
-        || (r.kind == wtype::RefKind.Cont && !continuation_valid(s, r))
         || (r.kind == wtype::RefKind.Func && (r.owner != s.store_id || r.idx >= s.funcs.len || r.gen != s.funcs[r.idx].generation)) {
         return wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+    }
+    return wtype::err_ok();
+}
+
+// Invocation and exception creation validate every supplied handle before
+// checking the signature. A wrong arity must not hide a stale reference.
+fn validate_value(s: const Store&, v: wtype::Value) -> wtype::Error {
+    if v.kind == wtype::ValKind.Ref { return validate_reference(s,v.ref_val); }
+    return wtype::err_ok();
+}
+
+fn validate_values(s: const Store&, values: const wtype::Value[:]) -> wtype::Error {
+    for v in values {
+        if v.kind != wtype::ValKind.Ref { continue; }
+        let valid = validate_reference(s,v.ref_val);
+        if !wtype::err_is_ok(valid) { return valid; }
     }
     return wtype::err_ok();
 }
