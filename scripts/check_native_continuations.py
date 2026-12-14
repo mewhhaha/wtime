@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=78, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 30 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=80, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 32 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -273,6 +273,9 @@ def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
     fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested", "tables")}
     fixtures["host-start"] = ROOT / "tests/fixtures/c-api/continuation-callback.wat"
+    fixtures["mixed"] = ROOT / "tests/fixtures/c-api/snapshot-memories.wat"
+    fixtures["private"] = tmp / "private.wat"
+    fixtures["private"].write_text(fixtures["mixed"].read_text().replace("1 4 shared", "1 4"))
     fixtures["graph"] = ROOT / "tests/fixtures/c-api/snapshot-graph.wat"
     fixtures["functions"] = ROOT / "tests/fixtures/c-api/core.wat"
     for keys, name in (
@@ -558,7 +561,7 @@ if __name__ == "__main__":
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
             for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed", "managed", "graph",
-                         "closure", "portable", "host-start"):
+                         "closure", "portable", "host-start", "mixed", "private"):
                 c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case, tmp / "decoy.wasm")
             if not other:
                 for key in ("callee", "caller"):

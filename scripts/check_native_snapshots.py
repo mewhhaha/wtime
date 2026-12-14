@@ -126,6 +126,31 @@ def c_snapshots(libraries, image, case, decoy=None):
             cleanup.callback(lib.wtime_snapshot_delete, snap)
             return message(lib, lib.wtime_store_restore_snapshot(store, snap))
 
+        if case in ("mixed", "private"):
+            empty = [capture(*client[:2]) for client in clients]
+            assert content(empty[0]) == content(empty[1])
+            call(*clients[0], b"grow_and_write", arg=10)
+            grown = capture(*clients[0][:2])
+            assert restore(clients[1], grown) is None
+            peer = capture(*clients[1][:2])
+            assert content(grown) == content(peer)
+            for client, before, after in zip(clients, reversed(empty), (peer, grown)):
+                call(*client, b"read", 42, 9)
+                problem = restore(client, before)
+                if case == "mixed":
+                    assert problem == ("StoreSnapshot shared memory is smaller than destination SharedMemory "
+                                       "(shared memory cannot shrink)")
+                    assert content(capture(*client[:2])) == content(after)
+                    call(*client, b"read", 42, 9)
+                else:
+                    # The old pages remain accessible but were cleared.
+                    assert problem is None, problem
+                    call(*client, b"read", 9, 9)
+                assert restore(client, after) is None
+                call(*client, b"read", 42, 9)
+            print(f"{case}: both hosts matched growth, sparse pages and restore over larger memories")
+            return
+
         if case == "host-start":
             for client in clients:
                 call(*client, b"bind")
