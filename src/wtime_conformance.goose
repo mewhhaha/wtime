@@ -24,9 +24,9 @@ fn main() {
         let ok, err = wconf::encode_wat_text(src, wasm);
         if !ok {
             var msg: u8[>..] = [];
-            format(msg, "wtime-conformance: ", err, "\n");
+            format(msg, err, "\n");
             write_stderr(msg);
-            exit(2);
+            exit(1);
         }
         if !write_file(argv[4], wasm) {
             write_stderr("wtime-conformance: failed to write output Wasm\n");

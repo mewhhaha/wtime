@@ -17,6 +17,8 @@ struct SNode {
     next_sibling: i64 = -1,
     line: i64 = 1,
     source_offset: i64 = 0,
+    close_offset: i64 = -1,
+    debug_name: i64 = -1,
 }
 
 root struct SExprDoc {
@@ -70,6 +72,41 @@ fn hex_nibble(b: u8) -> i64 {
     return -1;
 }
 
+// Render a source diagnostic using one-based Unicode scalar columns.
+fn text_error(src: const u8[:], offset: i64, reason: const u8[:], err: u8[>..]&) -> bool {
+    err.append(reason);
+    if offset < 0 || offset > src.len { return false; }
+    var line: i64 = 1;
+    var start: i64 = 0;
+    var column: i64 = 1;
+    for i in offset {
+        if src[i] == '\n' { line += 1; start = i+1; column = 1; }
+        else if (src[i]&0xc0) != 0x80 { column += 1; }
+    }
+    var end = offset;
+    while end < src.len && src[end] != '\n' { end += 1; }
+    if end > start && src[end-1] == '\r' { end -= 1; }
+    format(err,"\n     --> <anon>:",line,":",column,"\n      |\n");
+    if line < 10000 { err.push(' '); }
+    if line < 1000 { err.push(' '); }
+    if line < 100 { err.push(' '); }
+    if line < 10 { err.push(' '); }
+    format(err,line," | ",src[start..end],"\n      | ");
+    for i in 1..column { err.push(' '); }
+    err.push('^');
+    return false;
+}
+
+fn token_offset(doc: const SExprDoc&, parent: i64, child: i64) -> i64 {
+    return if child < 0 { doc.nodes[parent].close_offset } else { doc.nodes[child].source_offset };
+}
+
+fn annotation_is(src: const u8[:], name: const u8[:]) -> bool {
+    if src.len <= name.len || src[..name.len] != name { return false; }
+    let next = src[name.len];
+    return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '(' || next == ')';
+}
+
 fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
     var err: u8[>..] = [];
     if !wdec::is_valid_utf8(src) { err.append("malformed UTF-8"); return false, err; }
@@ -112,9 +149,12 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             }
             continue;
         }
-        // Annotations may occur between any two tokens. Their payload is
-        // balanced and lexed (including strings/comments), but has no AST.
-        let annotation = b == '(' && pos + 1 < src.len && src[pos + 1] == '@';
+        // Skip unknown annotations as balanced token streams. Keep custom
+        // fields in order and attach names outside the positional children.
+        let annot_start = b == '(' && pos + 1 < src.len && src[pos + 1] == '@';
+        let name_attr = annot_start && open_lists.len > 0 && annotation_is(src[pos..],"(@name");
+        let custom = annot_start && annotation_is(src[pos..],"(@custom");
+        let annotation = annot_start && !name_attr && !custom;
         if annotation_depth > 0 && (b == '(' || b == ')') {
             annotation_depth += if b == '(' { 1 } else { -1 };
             pos += 1;
@@ -126,8 +166,18 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         }
         if b == '(' && !annotation {
             let nid = doc.nodes.len;
-            doc.nodes.push(SNode { kind: SNodeKind.List, line: line, .. });
-            if open_lists.len == 0 {
+            doc.nodes.push(SNode { kind: SNodeKind.List, line: line, source_offset: pos, .. });
+            if name_attr {
+                var owner = open_lists[open_lists.len-1];
+                // A flat label annotation belongs to the instruction,
+                // even though it has no enclosing list of its own.
+                var head = last_child[last_child.len-1];
+                if head >= 0 && starts_with(snode_text(doc,head),"$") { head -= 1; }
+                if head >= 0 && (snode_is_atom(doc,head,"block") || snode_is_atom(doc,head,"loop")
+                    || snode_is_atom(doc,head,"if") || snode_is_atom(doc,head,"try_table")) { owner = head; }
+                if doc.nodes[owner].debug_name >= 0 { let _ = text_error(src,pos+1,"expected valid module field",err); return false, err; }
+                doc.nodes[owner].debug_name = nid;
+            } else if open_lists.len == 0 {
                 doc.roots.push(nid);
             } else {
                 let top = open_lists.len - 1;
@@ -143,8 +193,23 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         }
         if b == ')' {
             if open_lists.len == 0 {
-                format(err, "unexpected ')' at line ", line);
+                let _ = text_error(src,pos,if doc.roots.len > 0 { "extra tokens remaining after parse" } else { "expected `(`" },err);
                 return false, err;
+            }
+            let closing = open_lists[open_lists.len-1];
+            doc.nodes[closing].close_offset = pos;
+            if snode_head_atom(doc,closing,"@name") {
+                let value = snode_child(doc,closing,1);
+                if value < 0 || doc.nodes[value].kind != SNodeKind.Str {
+                    let _ = text_error(src,token_offset(doc,closing,value),"expected a string",err); return false, err;
+                }
+                let extra = doc.nodes[value].next_sibling;
+                if !wdec::is_valid_utf8(snode_text(doc,value)) {
+                    let _ = text_error(src,token_offset(doc,closing,extra),"malformed UTF-8 encoding",err); return false, err;
+                }
+                if extra >= 0 {
+                    let _ = text_error(src,doc.nodes[extra].source_offset,"expected `)`",err); return false, err;
+                }
             }
             let _ = open_lists.pop();
             let _ = last_child.pop();
@@ -153,6 +218,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         }
         let quoted_id = (b == '$' || annotation) && pos + 1 < src.len && src[pos + 1] == '"';
         if b == '"' || quoted_id {
+            let token_start = pos;
             let tstart = doc.text.len;
             if quoted_id { doc.text.push(src[pos]); pos += 1; }
             pos += 1;
@@ -220,7 +286,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
                 }
             }
             let nid = doc.nodes.len;
-            doc.nodes.push(SNode { kind: if quoted_id { SNodeKind.Atom } else { SNodeKind.Str }, text_start: tstart, text_len: doc.text.len - tstart, line: line, .. });
+            doc.nodes.push(SNode { kind: if quoted_id { SNodeKind.Atom } else { SNodeKind.Str }, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: token_start, .. });
             if open_lists.len == 0 {
                 doc.roots.push(nid);
             } else {
@@ -239,6 +305,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             pos += 1; continue;
         }
         // Atom
+        let atom_start = pos;
         let tstart = doc.text.len;
         while pos < src.len {
             let c = src[pos];
@@ -253,11 +320,11 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
             err.append("empty identifier"); return false, err;
         }
         if annotation_depth > 0 { doc.text.resize(tstart, 0); continue; }
-        if (pos < src.len && src[pos] == '"') || b == '@' {
+        if (pos < src.len && src[pos] == '"') || (b == '@' && (atom_start == 0 || src[atom_start - 1] != '(')) {
             err.append("unexpected token"); return false, err;
         }
         let nid = doc.nodes.len;
-        doc.nodes.push(SNode { kind: SNodeKind.Atom, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: pos - (doc.text.len - tstart), .. });
+        doc.nodes.push(SNode { kind: SNodeKind.Atom, text_start: tstart, text_len: doc.text.len - tstart, line: line, source_offset: atom_start, .. });
         if open_lists.len == 0 {
             doc.roots.push(nid);
         } else {
@@ -270,7 +337,7 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
     }
 
     if open_lists.len != 0 || annotation_depth != 0 {
-        format(err, "unclosed '(' at end of file");
+        let _ = text_error(src,src.len,"expected `)`",err);
         return false, err;
     }
     return true, err;

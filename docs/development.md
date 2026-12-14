@@ -81,6 +81,12 @@ The [comparison](../scripts/check_reports.py) checks stdout, stderr, status, JSO
 
 The four locked suite reports matched the default Rust release on all compared fields, including compatibility notes and worker counts. Five assertion failures matched on messages and byte offsets. Other error paths, including text parsing and filesystem diagnostics, still differ. The default Rust release accepts decoded and portable modes. Its optional compact, reference and register policies are unavailable. Goose uses metered source execution for both accepted modes. Instrumented builds remain a separate check.
 
+### WAT annotations and diagnostics
+
+Run `python3 -B scripts/check_wat.py /path/to/rust-checkout` on a checkout of `2fe6f48`. The [adapter](../scripts/check_wat.py) runs the original three `annotations.rs` tests twice, first with Rust and then with Goose. Rust compiles the emitted Wasm and invokes the exported function. A second comparison checks 24 encoded modules byte for byte and 22 rejections, including stdout, stderr, status and output file creation. It includes the empty module from t012, the compact imports from all three t089 tests and all three t159 inputs.
+
+The encoder preserves custom sections before or after a section, including absent sections, and emits names for module entities, locals, labels, fields and parameters. An explicit custom section called `name` suppresses the generated section. Unknown balanced annotations are ignored. The diagnostic checks include malformed annotations, missing compact import descriptors, extra tokens and Unicode source columns. Other text syntax, diagnostics and filesystem errors still need comparison.
+
 ## Reference tests and CLI comparisons
 
 Use the release tools from a separate checkout of Rust v0.15.0 (`2fe6f48`). Build them with `cargo build --locked --release -p wtime-cli -p wtime-conformance`. After building the Goose tools, run the following in the Goose checkout.
@@ -132,7 +138,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
-| wtime-conformance | 54 | All locked scripts and default suite reports pass. Optional instrumentation, text diagnostics and embedding interactions remain open. |
+| wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Optional instrumentation, additional text diagnostics and embedding interactions remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
 | wtime-runtime | 499 | All 28 feature profile cases pass. Scripts cover guest behavior. See the host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The parallel map test remains open. |
