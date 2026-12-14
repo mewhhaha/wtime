@@ -93,6 +93,7 @@ jobs:
           python3 -B scripts/check_shared_workers.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_parallel.py .cache/rust-oracle --wtime-aot "$bootstrap"
           python3 -B scripts/check_typed.py .cache/rust-oracle
+          python3 -B scripts/check_core_api.py .cache/rust-oracle --wtime-aot "$bootstrap"
 
       - name: Compare direct guest imports and CLI behavior against Rust v0.15.0
         run: |

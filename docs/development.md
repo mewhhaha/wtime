@@ -145,6 +145,14 @@ python3 -B tools/checks/differential.py --target build/wtime-probe --output buil
 
 The [profile harness](../src/test_profiles.goose) ports the 28 cases in Rust’s `feature_profiles.rs`. It checks individual proposal switches, dependencies, syntax-only uses, callback results under five feature configurations and typed indirect calls. CI runs these tests, both response digests and the 100 expected execution vectors without requiring a Rust toolchain.
 
+### Store ownership and core exceptions
+
+Import `runtime.invoke` to call core functions from an embedder. Use `store_export_func` to get a `FuncHandle`, then pass it to `invoke_handle` or `invoke_handle_with_outcome`. The latter accepts the same callback dispatcher as `invoke_func_with_outcome`. Both check the Store identity, slot and generation before dispatch. Use `store_export_handle` for other exports such as memories and tags.
+
+The [core API harness](../src/test_core_api.goose) creates two Stores that both export `add` at slot zero. Reusing the bare address in the other Store returned 3 for inputs 1 and 2. Passing the first Store's handle to the second now returns a Host error. A second check retains an export from a failing start callback. A new function at the same slot gets a different generation, so only its new handle succeeds. Instance indices and the bare addresses used by `store_instance_export` and `invoke_func` are still local to one Store. Keep the original Store with those indices.
+
+Run `python3 -B scripts/check_core_api.py /path/to/rust-checkout` for the ten core, five exception and one caught-reference tests in a default Rust build. The [adapter](../scripts/check_core_api.py) runs each Rust test target and passes the same fixture directory to Goose. Coverage includes unaligned accesses, growth before atomic access, every fuel budget from 0 to 24 for the fused instruction pairs, exception identity and payloads, and a guest catching a host exception. The caught reference survives collection before any other runtime operation, returns 91 on read and is reclaimed after explicit release. The optional Rust reference executor variant is excluded.
+
 ### Typed core functions
 
 Import `runtime.typed` to check a core function's parameter and result types at lookup. For example, an export that adds two signed integers can be called as follows.

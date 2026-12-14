@@ -7,6 +7,7 @@ import types.types;
 import runtime.engine;
 import runtime.store;
 import runtime.exec;
+import runtime.invoke;
 
 // A scalar occupies a single slot. Nested pairs flatten left to right,
 // independent of grouping. Unit represents a zero-argument/result list.
@@ -15,8 +16,7 @@ struct Pair<A,B> { a: A, b: B }
 struct V128 { lo: u64, hi: u64 }
 
 struct TypedFunc<P,R> {
-    func: HostHandle = HostHandle {},
-    generation: u64 = 0,
+    func: FuncHandle = FuncHandle {},
 }
 
 struct TypedValues {
@@ -120,9 +120,9 @@ fn typed_check(params: const wtype::ValType[:], results: const wtype::ValType[:]
     return wtype::err_new(wtype::ErrorKind.Host,msg);
 }
 
-fn typed_func<P,R>(eng: const Engine&, s: const Store&, h: HostHandle) -> TypedFunc<P,R>,wtype::Error {
+fn typed_func<P,R>(eng: const Engine&, s: const Store&, h: FuncHandle) -> TypedFunc<P,R>,wtype::Error {
     let empty = TypedFunc<P,R> {};
-    if eng.engine_id != s.engine_id || !handle_valid(s,h,wtype::ExternalKind.Func,s.funcs.len) {
+    if eng.engine_id != s.engine_id || !func_handle_valid(s,h) {
         return empty,wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle");
     }
     var params: wtype::ValType[..8] = [];
@@ -141,26 +141,17 @@ fn typed_func<P,R>(eng: const Engine&, s: const Store&, h: HostHandle) -> TypedF
             eng.pool.val_types[t.start2..t.start2+t.len2]);
     }
     if !wtype::err_is_ok(err) { return empty,err; }
-    return TypedFunc<P,R> { h,f.generation },err;
+    return TypedFunc<P,R> { h },err;
 }
 
 fn exported_typed_func<P,R>(eng: const Engine&, s: const Store&, inst: i64, name: const u8[:]) -> TypedFunc<P,R>,wtype::Error {
-    if inst < 0 || inst >= s.instances.len {
-        return TypedFunc<P,R> {},wtype::err_new(wtype::ErrorKind.Host,"invalid instance");
-    }
-    let v,found = store_instance_export(s,inst,name);
-    if !found { return TypedFunc<P,R> {},wtype::err_new(wtype::ErrorKind.Link,"unknown export"); }
-    if v.kind != wtype::ExternalKind.Func {
-        var msg: u8[>..] = [];
-        format(msg,"export `",name,"` is not a function");
-        return TypedFunc<P,R> {},wtype::err_new(wtype::ErrorKind.Link,msg);
-    }
-    return typed_func<P,R>(eng,s,handle(s,v.kind,v.addr));
+    let v,e = store_export_func(s,inst,name);
+    if !wtype::err_is_ok(e) { return TypedFunc<P,R> {},e; }
+    return typed_func<P,R>(eng,s,v);
 }
 
 fn typed_live<P,R>(s: const Store&, f: TypedFunc<P,R>) -> bool {
-    return handle_valid(s,f.func,wtype::ExternalKind.Func,s.funcs.len)
-        && s.funcs[f.func.addr].generation == f.generation;
+    return func_handle_valid(s,f.func);
 }
 
 fn typed_return<R>(s: const Store&, out: RunOutcome) -> R,wtype::Error {
@@ -178,18 +169,16 @@ fn typed_return<R>(s: const Store&, out: RunOutcome) -> R,wtype::Error {
 }
 
 fn call_typed_with_host<P,R,H>(eng: Engine&, s: Store&, f: TypedFunc<P,R>, params: P) -> R,wtype::Error {
-    if !typed_live(s,f) { return default<R>(),wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle"); }
     let values = typed_values(params);
     if values.failed { return default<R>(),wtype::err_new(wtype::ErrorKind.Host,"typed function arity exceeds eight"); }
-    let out = invoke_func_with_outcome(eng,s,f.func.addr,values.slots,H);
+    let out = invoke_handle_with_outcome(eng,s,f.func,values.slots,H);
     return typed_return<R>(s,out);
 }
 
 fn call_typed<P,R>(eng: Engine&, s: Store&, f: TypedFunc<P,R>, params: P) -> R,wtype::Error {
-    if !typed_live(s,f) { return default<R>(),wtype::err_new(wtype::ErrorKind.Host,"foreign or stale handle"); }
     let values = typed_values(params);
     if values.failed { return default<R>(),wtype::err_new(wtype::ErrorKind.Host,"typed function arity exceeds eight"); }
-    let out = invoke_func(eng,s,f.func.addr,values.slots);
+    let out = invoke_handle(eng,s,f.func,values.slots);
     return typed_return<R>(s,out);
 }
 
@@ -234,7 +223,7 @@ fn wrap_host_func<P,R>(eng: Engine&, s: Store&, session: u64 = 0) -> TypedHost<P
     let id = s.funcs.len as u32;
     let addr,e = store_create_host_func(eng,s,TYPED_HOST,id,params,results);
     if !wtype::err_is_ok(e) { return TypedHost<P,R> {},e; }
-    let f = TypedFunc<P,R> { handle(s,wtype::ExternalKind.Func,addr),s.funcs[addr].generation };
+    let f = TypedFunc<P,R> { func_handle(s,addr) };
     return TypedHost<P,R> { f,session },e;
 }
 

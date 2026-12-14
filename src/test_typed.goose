@@ -69,7 +69,7 @@ fn signatures() {
     let _,call = wrt::call_typed(eng,other,f,Mixed {1,2});
     check(foreign.kind == wtype::ErrorKind.Host && call.kind == foreign.kind,"foreign store");
     var stale = f;
-    stale.generation += 1;
+    stale.func.generation += 1;
     let _,expired = wrt::call_typed(eng,s,stale,Mixed {1,2});
     check(expired.kind == wtype::ErrorKind.Host,"stale function");
 }
