@@ -15,6 +15,21 @@ import aot.elf;
 //   X29 = frame pointer (locals at [X29 + 16 + 8*i])
 //   X30 = link register
 
+// Library Protocol v1. The first page in the mapping belongs to the
+// handle. Guest frames descend from X27 and operands descend from X21.
+// Neither stack aliases the host stack or linear memory.
+let LIB_MEMORY: u32 = 0;
+let LIB_LENGTH: u32 = 8;
+let LIB_CAPACITY: u32 = 16;
+let LIB_TABLES: u32 = 24;
+let LIB_USER: u32 = 32;
+let LIB_CALLBACK: u32 = 40;
+let LIB_STATE: u32 = 48; // 0 idle, 1 guest, 2 host callback
+let LIB_LIMIT: u32 = 56;
+let LIB_DEPTH: u32 = 64;
+let LIB_GUEST_TOP: u64 = 4096+8388608;
+let LIB_GLOBALS: u64 = LIB_GUEST_TOP+16777216;
+
 struct A64Fixup {
     word_idx: i64 = 0,
     label: i64 = 0,
@@ -23,6 +38,7 @@ struct A64Fixup {
 }
 
 root struct A64Asm {
+    traps: i64[20] = [0; 20],
     words: u32[>..] = [],
     rodata: u8[>..] = [],
     ro_refs: i64[>..] = [],

@@ -165,7 +165,7 @@ fn main() {
         var tag: u8[>..] = [];
         // Revision 8 fixes x64 floating point and overlapping memory.copy.
         let revision = if backend == "x64" { "/9/" }
-            else if backend == "aarch64" { "/10/" } else { "/6/" };
+            else if backend == "aarch64" { "/11/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");

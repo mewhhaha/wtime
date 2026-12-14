@@ -132,7 +132,7 @@ fn a64_private_init(a: A64Asm&, lib: const wdec::Module&, slot: u32, globals: u3
     if lib.globals.len > 384 || (lib.tables.len > 1 || (lib.tables.len == 1 && lib.tables[0].ty.limits.min > 0)) || lib.has_start { return false; }
     a64_mov_imm64(a,21,globals);
     a64_add_rr(a,true,21,26,21);
-    if !a64_init_memory(a,lib,trap) { return false; }
+    if !a64_init_memory(a,lib,trap,false) { return false; }
     a64_context(a,slot,true);
     return true;
 }
@@ -186,7 +186,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         a64_context(a,0,false);
         a64_ldr64_uoff(a,30,31,0);
         a64_frame(a,16,false);
-        a64_ret(a);
+        a64_host_return(a);
         return true;
     }
     return false;
@@ -383,5 +383,5 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_process_syscall(a,78,6);
     } else { a64_b(a,trap); return; }
     if ty.len2 == 1 { a64_push_x22(a,0); }
-    a64_ret(a);
+    a64_host_return(a);
 }

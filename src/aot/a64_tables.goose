@@ -10,11 +10,12 @@ import aot.table_refs;
 
 // X24 points to the table descriptors. Each stores the base, length
 // and maximum. Entries cannot be used directly as branch targets.
-fn a64_tables(a: A64Asm&, m: const wdec::Module&, trap: i64) -> bool {
+fn a64_tables(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool) -> bool {
     if m.tables.len == 0 { return true; }
     if m.tables.len > 1365 { return false; }
     a64_map(a,(m.tables.len as u64)*24,trap);
     a64_mov_rr(a,true,24,0);
+    if library { a64_str64_uoff(a,24,26,LIB_TABLES); }
     for table,i in m.tables {
         let n = table.ty.limits.min;
         var cap: u64 = 0x100000000;
@@ -44,7 +45,7 @@ fn a64_tables(a: A64Asm&, m: const wdec::Module&, trap: i64) -> bool {
         let offset,ok = a64_constant(m,el.offset_expr);
         if !ok { return false; }
         let n = m.tables[el.table_idx].ty.limits.min;
-        if offset > n || (el.items_len as u64) > n-offset { a64_b(a,trap); continue; }
+        if offset > n || (el.items_len as u64) > n-offset { a64_b(a,a.traps[3]); continue; }
         a64_ldr64_uoff(a,0,24,el.table_idx*24);
         a64_mov_imm64(a,1,offset*8);
         a64_add_rr(a,true,0,0,1);

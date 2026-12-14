@@ -5,6 +5,12 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 
+// A successful host call returns without a pending Wasm exception.
+fn a64_host_return(a: A64Asm&) {
+    a64_mov_imm64(a,15,0);
+    a64_ret(a);
+}
+
 // X19 is the guest base, X20 its current length and X23 its reservation.
 // Validate the whole range before adding the base. X17 is scratch.
 fn a64_range(a: A64Asm&, offset: u32, length: u32, fault: i64) {
@@ -126,7 +132,7 @@ fn a64_wasi_io(a: A64Asm&, write: bool, wide: bool) {
     a64_mov_imm64(a,0,21);
     a64_bind(a,end);
     a64_push_x22(a,0);
-    a64_ret(a);
+    a64_host_return(a);
 }
 
 fn a64_write_stdout(a: A64Asm&, trap: i64) {
@@ -209,7 +215,7 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
             a64_write_stdout(a,trap);
         } else if name == "abort" { a64_b(a,trap); }
         else { return false; }
-        a64_ret(a);
+        a64_host_return(a);
         return true;
     }
     if group == "wasi_snapshot_preview1" && (name == "fd_read" || name == "fd_write") {
@@ -223,6 +229,10 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
 fn a64_map(a: A64Asm&, bytes: u64, trap: i64) {
     a64_mov_imm64(a,0,0);
     a64_mov_imm64(a,1,bytes);
+    a64_map_length(a,trap);
+}
+
+fn a64_map_length(a: A64Asm&, trap: i64) {
     a64_mov_imm64(a,2,3);
     a64_mov_imm64(a,3,0x4022); // private, anonymous, no reserve
     a64_mov_imm64(a,4,0xffffffffffffffff);
@@ -239,7 +249,7 @@ fn a64_constant(m: const wdec::Module&, span: wdec::ExprSpan) -> u64, bool {
     return 0,false;
 }
 
-fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64) -> bool {
+fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool) -> bool {
     for g,i in m.globals {
         let v,ok = a64_constant(m,g.init);
         if !ok { return false; }
@@ -251,22 +261,51 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64) -> bool {
     if m.memories.len != 0 {
         let mem = m.memories[0];
         let shift = mem.page_size_log2;
-        limit = if mem.index_type == wtype::IndexType.I64 { 17179869184 } else { 4294967296 };
+        limit = if mem.index_type == wtype::IndexType.I64 {
+            if library { 1 << 44 } else { 17179869184 }
+        } else if shift == 0 { 0xffffffff } else { 4294967296 };
         if mem.limits.has_max && mem.limits.max < (limit>>shift) { limit = mem.limits.max<<shift; }
         if mem.limits.min > (limit>>shift) { return false; }
         initial = mem.limits.min<<shift;
     }
-    if limit > 0 { a64_map(a,limit,trap); }
+    a64_mov_imm64(a,23,limit);
+    if library && m.memories.len > 0 {
+        let shift = m.memories[0].page_size_log2;
+        let done = a64_new_label(a);
+        a64_ldr64_uoff(a,1,26,LIB_LIMIT);
+        if m.memories[0].index_type == wtype::IndexType.I64 {
+            let configured = a64_new_label(a);
+            a64_cmp(a,1,31,1,configured);
+            a64_mov_imm64(a,1,(if initial > 8589934592 { initial } else { 8589934592 })>>shift);
+            a64_bind(a,configured);
+        } else { a64_cmp(a,1,31,0,done); }
+        a64_mov_imm64(a,2,initial>>shift);
+        a64_cmp(a,1,2,3,a.traps[11]);
+        a64_mov_imm64(a,2,limit>>shift);
+        a64_cmp(a,1,2,2,done);
+        a64_mov_imm64(a,2,shift);
+        a64_lslv(a,true,23,1,2);
+        a64_bind(a,done);
+    }
+    if limit > 0 {
+        a64_mov_imm64(a,0,0);
+        a64_mov_rr(a,true,1,23);
+        a64_map_length(a,trap);
+    }
     else { a64_mov_imm64(a,0,0); }
     a64_mov_rr(a,true,19,0);
     a64_mov_imm64(a,20,initial);
-    a64_mov_imm64(a,23,limit);
+    if library {
+        a64_str64_uoff(a,19,26,LIB_MEMORY);
+        a64_str64_uoff(a,20,26,LIB_LENGTH);
+        a64_str64_uoff(a,23,26,LIB_CAPACITY);
+    }
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active { continue; }
         let offset,ok = a64_constant(m,d.offset_expr);
         if !ok { return false; }
         let bytes = wdec::mod_slice(m,d.bytes);
-        if offset > initial || (bytes.len as u64) > initial-offset { a64_b(a,trap); continue; }
+        if offset > initial || (bytes.len as u64) > initial-offset { a64_b(a,a.traps[2]); continue; }
         if bytes.len == 0 { continue; }
         a64_mov_imm64(a,0,offset);
         a64_add_rr(a,true,0,19,0);
@@ -286,13 +325,15 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     // Keep Linux argv and envp on the original stack. The Wasm operands
     // and globals have separate storage from native call frames.
     a64_get_sp(a,25);
-    a64_map(a,16777216+32768,trap);
-    a64_mov_rr(a,true,27,0);
+    a64_map(a,8388608+16777216+32768+(m.data.len as u64)+(m.elements.len as u64),trap);
+    a64_mov_imm64(a,1,8388608);
+    a64_add_rr(a,true,27,0,1);
+    a64_add_imm(a,true,31,27,0);
     a64_mov_imm64(a,1,16777216);
-    a64_add_rr(a,true,21,0,1);
+    a64_add_rr(a,true,21,27,1);
     a64_mov_rr(a,true,22,21);
-    if !a64_init_memory(a,m,trap) { return false; }
-    if m.has_start { a64_bl(a,funcs[m.start_func]); }
+    if !a64_init_memory(a,m,trap,false) { return false; }
+    if m.has_start { a64_bl(a,funcs[m.start_func]); a64_cmp(a,15,31,1,trap); }
     var entered = m.has_start;
     var returns_code = false;
     for ex in m.exports {
@@ -302,6 +343,7 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
         if ty.len1 != 0 || ty.len2 > 1 || (ty.len2 == 1 && m.val_types[ty.start2].kind != wtype::ValKind.I32) { return false; }
         entered = true;
         a64_bl(a,funcs[ex.index]);
+        a64_cmp(a,15,31,1,trap);
         returns_code = ty.len2 == 1;
         break;
     }

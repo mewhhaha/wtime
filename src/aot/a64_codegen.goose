@@ -15,6 +15,8 @@ import aot.elf;
 import aot.a64_asm;
 import aot.a64_host;
 import aot.a64_tables;
+import aot.a64_segments;
+import aot.a64_library;
 
 fn a64_leave(a: A64Asm&, bytes: u32) {
     a64_ldr64_uoff(a,29,31,0);
@@ -75,7 +77,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         // take two slots, with room for host argument expansion.
         a64_sub_rr(a,true,0,22,27);
         a64_mov_imm64(a,1,(body.stack_peak as u64)*16 + 96);
-        a64_cmp(a,0,1,3,trap_lbl);
+        a64_cmp(a,0,1,3,a.traps[8]);
+        a64_get_sp(a,0);
+        a64_sub_rr(a,true,0,27,0);
+        a64_mov_imm64(a,1,8388608-(frame_bytes as u64)-128);
+        a64_cmp(a,0,1,8,a.traps[8]);
         // Save X29, X30 and allocate locals on SP
         a64_frame(a,frame_bytes,true);
         a64_str64_uoff(a, 29, 31, 0);
@@ -95,6 +101,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             p += 8;
         }
         a64_str64_uoff(a,22,29,base);
+        // X15 carries a pending exception (tag index plus one) up the
+        // internal call chain. Its payload stays on the operand stack.
+        let escape = a64_new_label(a);
+        var handlers: i64[>..<] = [];
+        handlers.push(escape);
         var arities: i64[>..<] = [];
         arities.push(a64_slots(m,ft.start2,ft.len2));
         let epi_lbl = a64_new_label(a);
@@ -112,12 +123,15 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             let op = ins.opcode;
             if op == 0x00 { a64_b(a, trap_lbl); }
             else if op == 0x01 || (op >= 0xBC && op <= 0xBF) { a64_nop(a); }
-            else if op >= 0x02 && op <= 0x04 {
+            else if op == 0x08 {
+                a64_mov_imm64(a,15,(ins.a as u64)+1);
+                a64_b(a,handlers[handlers.len-1]);
+            } else if (op >= 0x02 && op <= 0x04) || op == 0x1F {
                 if op == 0x04 { a64_pop_x22(a,0); }
                 let bt = ins.u64_val as! i64;
                 var args: i64 = 0;
                 var results: i64 = 0;
-                if ins.imm_kind == wdec::IMM_BLOCK_TYPE || bt < 0 {
+                if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1F && ins.aux == 1) || bt < 0 {
                     if bt != -64 { results = if bt == -5 { 2 } else { 1 }; }
                 } else {
                     let ty = m.subtypes[bt];
@@ -138,6 +152,28 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_subs_rr(a,false,31,0,31);
                     a64_bcond(a,0,els);
                 }
+                let outer = handlers[handlers.len-1];
+                if op == 0x1F {
+                    let landing = a64_new_label(a);
+                    handlers.push(landing);
+                    a64_b(a,sl);
+                    a64_bind(a,landing);
+                    for c in m.catches[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                        if c.kind == 1 || c.kind == 3 {
+                            return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 exception reference");
+                        }
+                        let miss = a64_new_label(a);
+                        if c.has_tag {
+                            a64_mov_imm64(a,1,(c.tag as u64)+1);
+                            a64_cmp(a,15,1,1,miss);
+                        }
+                        let tid = blk_ends.len-1-(c.label as i64);
+                        if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                        a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                        a64_bind(a,miss);
+                    }
+                    a64_b(a,outer);
+                } else { handlers.push(outer); }
                 a64_bind(a,sl);
                 blk_starts.push(sl); blk_ends.push(el); blk_elses.push(els); blk_loops.push(op == 3);
             } else if op == 0x05 {
@@ -146,6 +182,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_bind(a, blk_elses[idx]);
                 blk_elses[idx] = -1;
             } else if op == 0x0B {
+                let _ = handlers.pop();
                 let _ = arities.pop();
                 let _ = blk_starts.pop();
                 let el = blk_ends.pop();
@@ -165,6 +202,22 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
                 a64_b(a,tgt);
                 a64_bind(a,skip);
+            } else if op == 0x0E {
+                a64_pop_x22(a,0);
+                a64_mov_rr(a,false,0,0);
+                let n = wdec::pool_len(ins);
+                for k in n+1 {
+                    let skip = a64_new_label(a);
+                    if k < n {
+                        a64_mov_imm64(a,1,k as u64);
+                        a64_cmp(a,0,1,1,skip);
+                    }
+                    let depth = if k < n { m.u32_pool[ins.pool_start+k] } else { ins.b };
+                    let tid = blk_ends.len-1-(depth as i64);
+                    if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                    a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                    a64_bind(a,skip);
+                }
             } else if op == 0x0F { a64_b(a,epi_lbl); }
             else if op >= 0x10 && op <= 0x15 {
                 var target: i64 = -1;
@@ -174,7 +227,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     let index,_ = wdec::mod_func_type_idx(m,ins.a);
                     ty = index;
                 } else {
-                    if op == 0x11 || op == 0x13 { a64_table_access(a,m,ins.b,false,trap_lbl); }
+                    if op == 0x11 || op == 0x13 { a64_table_access(a,m,ins.b,false,a.traps[3]); }
                     else { a64_pop_x22(a,0); }
                     if dispatch[ty] < 0 { dispatch[ty] = a64_new_label(a); }
                     target = dispatch[ty];
@@ -184,7 +237,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_unwind(a,base,a64_slots(m,callee.start1,callee.len1));
                     a64_leave(a,frame_bytes);
                     a64_b(a,target);
-                } else { a64_bl(a,target); }
+                } else {
+                    a64_bl(a,target);
+                    if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                }
             } else if op == 0x1A {
                 a64_add_imm(a,true,22,22,if ins.aux == 1 { 16 } else { 8 });
             } else if op == 0x1B || op == 0x1C {
@@ -221,22 +277,44 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_pop_x22(a,0);
                 a64_str64_uoff(a,0,21,ins.a*8);
             } else if op == 0x25 || op == 0x26 {
-                a64_table_access(a,m,ins.a,op == 0x26,trap_lbl);
+                a64_table_access(a,m,ins.a,op == 0x26,a.traps[3]);
                 if op == 0x25 { a64_push_x22(a,0); }
             } else if op == 0xD0 || op == 0xD2 {
                 a64_mov_imm64(a,0,if op == 0xD0 { 0 } else { (ins.a as u64)+1 });
                 a64_push_x22(a,0);
             } else if op >= 0x28 && op <= 0x3E {
-                a64_memory_access(a,op,wide,ins.u64_val,trap_lbl);
+                a64_memory_access(a,op,wide,ins.u64_val,a.traps[2]);
             } else if op == 0x3F || op == 0x40 {
                 a64_memory_pages(a,op,wide,shift);
+            } else if op == 0xFC08 || op == 0xFC0C {
+                if !a64_init_segment(a,m,ins.a,ins.b,op == 0xFC0C,a.traps[if op == 0xFC0C { 3 } else { 2 }]) {
+                    return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 element initializer");
+                }
+            } else if op == 0xFC09 || op == 0xFC0D {
+                a64_segment(a,m,ins.a,op == 0xFC0D,true);
+            } else if op >= 0xFC0E && op <= 0xFC11 {
+                a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
             } else if op == 0xFC0A || op == 0xFC0B {
-                a64_bulk(a,op == 0xFC0B,wide,trap_lbl);
+                a64_bulk(a,op == 0xFC0B,wide,a.traps[2]);
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);
                 a64_push_x22(a,0);
                 a64_mov_imm64(a,0,ins.u64_val);
                 a64_push_x22(a,0);
+            } else if op == 0xFD11 {
+                a64_pop_x22(a,0);
+                a64_emit(a,0x4E040C00); // dup v0.4s,w0
+                a64_sub_imm(a,true,22,22,16);
+                a64_emit(a,0x3D8002C0); // str q0,[x22]
+            } else if op == 0xFDAE {
+                a64_emit(a,0x3CC106C0); // ldr q0,[x22],#16
+                a64_emit(a,0x3DC002C1); // ldr q1,[x22]
+                a64_emit(a,0x4EA18400); // add v0.4s,v0.4s,v1.4s
+                a64_emit(a,0x3D8002C0);
+            } else if op == 0xFD1B {
+                a64_emit(a,0xB94002C0 | (ins.a<<10)); // ldr w0,[x22,#4*lane]
+                a64_add_imm(a,true,22,22,8);
+                a64_str64_uoff(a,0,22,0);
             } else if op == 0xFD12 {
                 a64_ldr64_uoff(a,0,22,0);
                 a64_push_x22(a,0);
@@ -308,13 +386,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 else if k == 2 { a64_mul(a, w64, 0, 0, 1); }
                 else if k <= 6 {
                     a64_subs_rr(a,w64,31,1,31);
-                    a64_bcond(a,0,trap_lbl);
+                    a64_bcond(a,0,a.traps[5]);
                     if k == 3 {
                         let safe = a64_new_label(a);
                         a64_mov_imm64(a,2,if w64 { 0x8000000000000000 } else { 0x80000000 });
                         a64_cmp(a,0,2,1,safe);
                         a64_add_imm(a,w64,2,1,1);
-                        a64_cmp(a,2,31,0,trap_lbl);
+                        a64_cmp(a,2,31,0,a.traps[6]);
                         a64_bind(a,safe);
                     }
                     if k == 3 || k == 5 { a64_sdiv(a,w64,2,0,1); }
@@ -340,11 +418,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
 
         a64_bind(a, epi_lbl);
         a64_unwind(a,base,a64_slots(m,ft.start2,ft.len2));
+        a64_mov_imm64(a,15,0);
+        a64_bind(a,escape);
         a64_leave(a,frame_bytes);
         a64_ret(a);
     }
 
-    a64_dispatch(a,m,func_lbls,dispatch,trap_lbl);
+    a64_dispatch(a,m,func_lbls,dispatch,a.traps[4]);
     return wtype::err_ok();
 }
 
@@ -388,12 +468,23 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     let trap_lbl = a64_new_label(a);
     let entry_lbl = a64_new_label(a);
 
-    // Trap stub: exit_group(3) (AArch64 syscall 94)
-    a64_bind(a, trap_lbl);
-    a64_mov_imm64(a, 0, 3);
-    a64_mov_imm64(a, 8, 94);
-    a64_svc0(a);
-    a64_brk(a);
+    let landing = a64_new_label(a);
+    for i in a.traps.len {
+        if cdylib {
+            let code = a64_new_label(a);
+            a.traps[i] = code;
+            a64_bind(a,code);
+            a64_mov_imm64(a,16,i as u64);
+            a64_b(a,landing);
+        } else { a.traps[i] = trap_lbl; }
+    }
+    a64_bind(a,trap_lbl);
+    if cdylib { a64_b(a,a.traps[1]); }
+    else {
+        a64_mov_imm64(a,0,3);
+        a64_syscall(a,94);
+        a64_brk(a);
+    }
 
     if m.imported_funcs != (m.imports.len as u32) || m.memories.len > 1 || m.globals.len > 4096 {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 instance layout");
@@ -417,11 +508,17 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     }
     for imp,i in m.imports {
         a64_bind(a,func_lbls[i]);
+        if cdylib {
+            if !a64_callback(a,m,imp,i as u32,a.traps[19]) {
+                return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 callback signature");
+            }
+            continue;
+        }
         if num_labels.len > 0 && number_import(wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span)) &&
             a64_number_call(a,m,imp,num,num_labels,trap_lbl) { continue; }
         if labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" &&
             a64_process_call(a,m,imp,lib,labels,trap_lbl) { continue; }
-        if cdylib || !a64_host_import(a,m,imp,wide,trap_lbl) {
+        if !a64_host_import(a,m,imp,wide,trap_lbl) {
             return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 host import");
         }
     }
@@ -431,21 +528,8 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     if cdylib {
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
-        let abi_off = (a.words.len * 4) as u64;
-        a64_mov_imm64(a, 0, 8);
-        a64_ret(a);
-        let ns0 = sym_names.len;
-        sym_names.append("wtime_aot_abi_version");
-        syms.push(ElfSym { name_start: ns0, name_len: 21, code_off: abi_off, size: ((a.words.len * 4) as u64) - abi_off });
-        for ex in m.exports {
-            if ex.kind == wtype::ExternalKind.Func {
-                let foff = (a.words.len * 4) as u64;
-                a64_b(a, func_lbls[ex.index]);
-                let nm = wdec::mod_slice(m, ex.name);
-                let nstart = sym_names.len;
-                sym_names.append(nm);
-                syms.push(ElfSym { name_start: nstart, name_len: nm.len, code_off: foff, size: 4 });
-            }
+        if !a64_library(a,m,func_lbls,landing,sym_names,syms) {
+            return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
         }
         if !a64_patch(a) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
         var code_bytes: u8[>..] = [];
@@ -466,7 +550,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");
     }
-    if !a64_tables(a,m,trap_lbl) || !a64_start(a,m,func_lbls,trap_lbl) {
+    if !a64_tables(a,m,trap_lbl,false) || !a64_start(a,m,func_lbls,trap_lbl) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 memory or entry point");
     }
     if !a64_patch(a) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }

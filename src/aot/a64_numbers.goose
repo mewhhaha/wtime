@@ -38,7 +38,7 @@ fn a64_number_primitive(a: A64Asm&, name: const u8[:], trap: i64) {
         a64_frame(a,16,false);
         a64_push_x22(a,1);
     } else { a64_b(a,trap); return; }
-    a64_ret(a);
+    a64_host_return(a);
 }
 
 fn a64_float_convert(a: A64Asm&, narrow: bool) {
@@ -139,6 +139,6 @@ fn a64_number_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         a64_bind(a,copied);
         a64_push_x22(a,5);
     }
-    a64_ret(a);
+    a64_host_return(a);
     return true;
 }

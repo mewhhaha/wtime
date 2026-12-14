@@ -26,6 +26,21 @@ def adapt(source, qemu):
     return body
 
 
+def library_probe(tmp, env, compiler, qemu):
+    """Link the same C client directly to each producer's shared object."""
+    fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/aot"
+    wasm = tmp / "library.wasm"
+    subprocess.run(["wat2wasm", fixtures / "library.wat", "-o", wasm], env=env, check=True)
+    subprocess.run([compiler, wasm, "--backend", "aarch64", "--cdylib", "-o", tmp / "libcase.so"],
+                   env=env, check=True, timeout=60)
+    driver = tmp / "client"
+    subprocess.run(["cc", fixtures / "library.c", f"-L{tmp}", "-lcase", f"-Wl,-rpath,{tmp}", "-o", driver],
+                   env=env, check=True, timeout=120)
+    command = [qemu, driver] if qemu else [driver]
+    subprocess.run(command, env=env, check=True, timeout=60)
+    print("All 18 core Library Protocol functions passed the linked C probe", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -61,6 +76,8 @@ def main():
             print(result.stdout.decode(), flush=True)
             if result.returncode or f"{expected} passed; 0 failed; 0 ignored".encode() not in result.stdout:
                 return 1
+            if args.suite != "standalone":
+                library_probe(tmp, env, compiler.resolve(), args.qemu)
     return 0
 
 
