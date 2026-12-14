@@ -4,6 +4,7 @@ import std;
 import runtime.store;
 import aot.store_elf;
 import wasi.store_machine;
+import wasi.store_cont;
 import types.types;
 import component.error;
 import component.resource;
@@ -231,6 +232,13 @@ root struct ComponentInstance {
     native_funcs: NativeExport[>..] = [],
     native_data: u8[>..] = [],
     native_frames: u8[>..] = [],
+    fiber_types: wwasi::FiberType[>..] = [],
+    fiber_tags: wwasi::FiberTag[>..] = [],
+    fiber_offsets: i32[>..] = [],
+    fiber_stacks: wwasi::Fiber[>..] = [],
+    fiber_handles: wwasi::FiberHandle[>..] = [],
+    fiber_generation: u64 = 0,
+    fiber_bound: u8[>..] = [],
     native_ids: u32[>..] = [],
     native_descriptors: u8[>..] = [],
     native_overflow: i64 = 0,

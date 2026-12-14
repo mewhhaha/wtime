@@ -11,6 +11,7 @@ import aot.store_metadata;
 import aot.store_layout;
 import aot.store_elf;
 import wasi.native;
+import wasi.store_cont;
 
 // A command and an HTTP handler each run in a single-use process.
 // Its deadline watcher shares one native interrupt word across all
@@ -29,15 +30,10 @@ fn watch_native_store(fd: i64, timeout: i64) -> i64 {
 // 384..392 memory descriptor pointer, 392..396 interrupt word,
 // 400..432 zero memory descriptor for the synthetic host contexts,
 // 432..440 wait queue pointer, 440..464 lock, head and tail,
-// 464..488 exception slab head, next record and allocation limit.
-let CTX: i64 = 512;
+// 464..488 exception slab head, next record and allocation limit,
+// 488..504 continuation payload address and word count.
 let MEM_DESC: i64 = 352;
-let STACK_BYTES: i64 = 4194304;
 let STORE_MIRROR_MAX: u64 = 268435456;
-
-fn put64(frame: u8[:], at: i64, v: u64) {
-    for k in 8 { frame[at+k] = (v >> (8*k)) as! u8; }
-}
 
 fn put32(frame: u8[:], at: i64, v: u32) {
     for k in 4 { frame[at+k] = (v >> (8*k)) as! u8; }
@@ -108,23 +104,29 @@ struct FrameBounds {
 
 // Keep each descriptor and its reserved slots at a stable address for
 // the lifetime of the Store, including when another module imports it.
-fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false, component: bool = false) -> bool {
+fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false, shared: bool = false, wasi: bool = false) -> bool {
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
-    if !component && m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
+    if !shared && m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
     if meta.gc {
-        // Standalone frames do not share their heap with a callback.
-        if !component && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
+        // WASI callbacks only take scalars. Native component peers share
+        // their heap, while separate C API instances do not.
+        if !shared && !wasi && m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
-            if ty.comp_kind != wtype::CompositeKind.Func && !waot::store_object_type(ty.comp_kind) { return false; }
+            if ty.comp_kind != wtype::CompositeKind.Func && ty.comp_kind != wtype::CompositeKind.Cont && !waot::store_object_type(ty.comp_kind) { return false; }
         }
         // The context keeps global reference words live for the entire
         // instance. This heap does not relocate objects.
-        for g,i in m.globals {
-            // The Rust compiler uses -1 when it folds a constant
-            // global into the code and omits its context slot.
-            if !g.ty.mutable && meta.global_offsets[m.imported_globals+i] == 0xffffffff { continue; }
+        for i in m.globals.len {
+            // Rust can fold constants and place private mutable globals
+            // outside the exposed context layout.
+            if meta.global_offsets[m.imported_globals+i] == 0xffffffff {
+                for ex in m.exports {
+                    if ex.kind == wtype::ExternalKind.Global && ex.index == m.imported_globals+i { return false; }
+                }
+                continue;
+            }
             if (meta.global_offsets[m.imported_globals+i] as u64)+8 > meta.ctx_bytes { return false; }
         }
     }
@@ -132,7 +134,7 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
     for t,i in m.tables {
         let kind = t.ty.element.heap.kind;
         let tag = waot::store_heap_tag(kind);
-        if tag == 255 || (tag >= 3 && !meta.gc) { return false; }
+        if tag == 255 || (tag >= 3 && !meta.gc && !waot::store_cont_ref(m,t.ty.element.heap)) { return false; }
         total += meta.table_caps[i];
         if total > 10000000 { return false; }
     }
@@ -210,7 +212,8 @@ fn native_gc_descriptors(m: const wdec::Module&, ids: const u32[:], f: u8[:],
         let kind: u32 = if ty.comp_kind == wtype::CompositeKind.Array { 2 } else { 0 };
         let at = 64*(ids[i] as i64);
         let depth = waot::store_type_depth(m.subtypes,i);
-        f[at] = if ty.comp_kind == wtype::CompositeKind.Struct { 1 } else { kind as u8 };
+        f[at] = if ty.comp_kind == wtype::CompositeKind.Struct { 1 }
+            else if ty.comp_kind == wtype::CompositeKind.Cont { 3 } else { kind as u8 };
         f[at+2] = if ty.final_ { 1 } else { 0 };
         put32(f,at+8,depth as u32);
         for j in waot::DISPLAY_LEN { put32(f,at+16+4*j,0xffffffff); }
@@ -486,13 +489,24 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let peer = expected_kind == wrt::HOST_COMPONENT && func.host_kind == wrt::HOST_NATIVE;
     if !func.is_host || (!peer && func.host_kind != expected_kind) { return false; }
     let base = binary::u64le(f,CTX+144);
-    let args = (binary::u64le(f,272)-base) as! i64;
-    let results = (binary::u64le(f,280)-base) as! i64;
-    if !binary::range_ok(f,args,8*func.host_params_len) || !binary::range_ok(f,results,8*func.host_results_len) { return false; }
+    let floor = binary::u64le(f,CTX+40);
+    let ceiling = binary::u64le(f,288);
+    let child = floor < base || floor-base >= (f.len as u64);
+    let input = binary::u64le(f,272);
+    let output = binary::u64le(f,280);
+    var buffer: u8[512] = [0;512];
+    let args = (input-base) as! i64;
+    let results = (output-base) as! i64;
+    if child {
+        if input < floor || input > ceiling || output < floor || output > ceiling ||
+            ceiling-input < (8*func.host_params_len) as u64 || ceiling-output < (8*func.host_results_len) as u64 { return false; }
+        if func.host_params_len > 64 || func.host_results_len > 64 { return false; }
+        if func.host_params_len > 0 && native_store_sync_page(buffer[..8*func.host_params_len],input as i64,0) != 0 { return false; }
+    } else if !binary::range_ok(f,args,8*func.host_params_len) || !binary::range_ok(f,results,8*func.host_results_len) { return false; }
     if !sync_memories(s,memories,0) { return false; }
     let top = s.stack.len;
     for i in func.host_params_len {
-        let bits = binary::u64le(f,args+8*i);
+        let bits = if child { binary::u64le(buffer,8*i) } else { binary::u64le(f,args+8*i) };
         s.stack.push(native_value(s.host_val_types[func.host_params_start+i].kind,bits));
     }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(f,232); }
@@ -500,7 +514,13 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let current = frames[begin..end];
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
     if !wtype::err_is_ok(err) || s.stack.len != top+func.host_results_len { return false; }
-    for v, i in s.stack[top..] { put64(current,results+8*i,v.lo); }
+    if child {
+        for v,i in s.stack[top..] { put64(buffer,8*i,v.lo); }
+        if func.host_results_len > 0 && native_store_sync_page(buffer[..8*func.host_results_len],output as i64,1) != 0 { return false; }
+        put64(current,CTX+40,floor);
+    } else {
+        for v,i in s.stack[top..] { put64(current,results+8*i,v.lo); }
+    }
     s.stack.resize(top,wtype::Value {});
     return sync_memories(s,memories,1);
 }
@@ -549,13 +569,40 @@ fn paused_guest_pc(f: const u8[:]) -> u64 {
     return binary::u64le(f,(slot-base) as i64);
 }
 
-fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32) -> i64 {
+fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32) -> i64 {
     if !sync_memories(s,memories,1) { return 0x7fff0005; }
     put64(frames[begin..end],296,entry);
     put64(frames[begin..end],312,func);
     put64(frames[begin..end],344,0);
     var result = native_store_enter(frames[begin..end],0);
-    while result == -1 || result == -2 {
+    var root: i64 = -1;
+    var current: i64 = -1;
+    while result < 0 || current != root {
+        if result == -3 || result >= 0 {
+            // Re-entry can grow the instance's arenas. Borrow only for
+            // this transition, never across a host callback.
+            var fibers = GetFibers();
+            var response: u64 = 0;
+            if result == -3 {
+                var parked = fiber_park(frames[begin..end]);
+                if current < 0 {
+                    root = fiber_slot(fibers,parked);
+                    current = root;
+                } else {
+                    parked.parent = fibers.stacks[current].parent;
+                    parked.results = fibers.stacks[current].results;
+                    fibers.stacks[current] = parked;
+                }
+                response = fiber_request(fibers,frames[begin..end],current);
+            } else {
+                response = fiber_finish(fibers,current,result);
+            }
+            let next = fibers.stacks[current];
+            fiber_restore(frames,begin,end-begin,next,response);
+            result = native_store_enter(frames[begin..end],if next.saved == 0 { 0 } else { 1 });
+            continue;
+        }
+        if result != -1 && result != -2 { break; }
         if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
         else if native_callback(frames,begin,end,s,memories,kind,H) { put64(frames[begin..end],336,0); }
         else {
@@ -565,6 +612,7 @@ fn native_call<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memori
         }
         result = native_store_enter(frames[begin..end],1);
     }
+    if root >= 0 { var fibers = GetFibers(); fibers.stacks[root] = Fiber {}; }
     if !sync_memories(s,memories,0) { return 0x7fff0005; }
     return result;
 }
@@ -583,6 +631,9 @@ fn release_exceptions(f: u8[:]) {
 }
 
 fn native_trap(status: i64) -> const u8[:] {
+    if status == (FIBER_NULL as i64) { return "null reference"; }
+    if status == (FIBER_CONSUMED as i64) { return "continuation already consumed"; }
+    if status == (FIBER_UNHANDLED as i64) { return "unhandled exception"; }
     if status == 255 { return "uncaught wasm exception"; }
     if status == 0x7fff0005 { return "native memory sync failed"; }
     if status == 0x7fff0002 { return "execution interrupted"; }

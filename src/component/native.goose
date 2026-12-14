@@ -14,6 +14,7 @@ import aot.serialized;
 import aot.store_metadata;
 import aot.store_elf;
 import wasi.store_machine;
+import wasi.store_cont;
 import wasi.native;
 import component.linker;
 import component.error;
@@ -34,6 +35,8 @@ fn release_native(inst: ComponentInstance&) {
     for i in inst.native_layouts.len {
         wwasi::release_exceptions(inst.native_frames[i*inst.native_stride..]);
     }
+    var fibers = native_fibers(inst);
+    wwasi::release_fibers(fibers);
     inst.native_tags.clear();
     inst.native_layouts.clear();
     for entry in inst.native_modules {
@@ -303,7 +306,6 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         return link_error("invalid native Store descriptor");
     }
     if m.imported_funcs+m.imported_memories+m.imported_tables+m.imported_globals+m.imported_tags != m.imports.len ||
-        meta.continuations ||
         meta.memory_max.len > 65 || (s.epoch_deadline >= 0 && s.budget.interrupt_word == 0) {
         return link_error("unsupported native component features");
     }
@@ -340,6 +342,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         inst.native_tags.push(inst.native_ids[entry.types+t.function]);
     }
     for tag,i in tags { wwasi::put32(f,bounds.tags+4*i,tag); }
+    var fibers = native_fibers(inst);
+    if !wwasi::fiber_link(fibers,m,meta,code,binary::u64le(f,304)) { return link_error("invalid continuation signature"); }
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
@@ -355,7 +359,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     if inst.native_heap != 0 && inst.native_cursor == 0 { inst.native_cursor = binary::u64le(f,0); }
     activate_native(inst,index);
     inst.native_busy[index] = true;
-    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,H);
+    fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
+    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,get_fibers,H);
     let finished = inst.native_frames[pos..pos+inst.native_stride];
     inst.native_busy[index] = false;
     activate_native(inst,previous);
@@ -382,7 +387,8 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
                 if waot::store_indexed(h.kind) {
                     let k = m.subtypes[h.idx].comp_kind;
                     value.family = if k == wtype::CompositeKind.Array { wtype::HeapKind.Array }
-                        else if k == wtype::CompositeKind.Struct { wtype::HeapKind.Struct } else { wtype::HeapKind.Func };
+                        else if k == wtype::CompositeKind.Struct { wtype::HeapKind.Struct }
+                        else if k == wtype::CompositeKind.Cont { wtype::HeapKind.Cont } else { wtype::HeapKind.Func };
                     value.ty.value.ref_type.heap.idx = inst.native_ids[entry.types+h.idx];
                 }
             }
@@ -533,7 +539,8 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     let previous = inst.native_active;
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,ex.index); }
     inst.native_busy[ex.index] = true;
-    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,H);
+    fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
+    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,get_fibers,H);
     let finished = inst.native_frames[at..at+inst.native_stride];
     let pc = binary::u64le(finished,344);
     if nested {
@@ -582,4 +589,9 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         }
     }
     return wtype::err_ok();
+}
+
+fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
+    return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
+        inst.fiber_handles,inst.fiber_generation,inst.fiber_bound };
 }

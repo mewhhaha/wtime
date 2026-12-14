@@ -13,13 +13,15 @@ import wasi.native;
 import wasi.preview1;
 import wasi.preview1_files;
 import wasi.store_machine;
+import wasi.store_cont;
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
     let bounds = native_bounds(m,meta);
     frame.resize(bounds.size,0);
     if !native_layout(m,meta,code,s,0,frame,error) { return 1; }
+    if !fiber_link(fibers,m,meta,code,binary::u64le(frame,304)) { error.append("invalid continuation signature"); return 1; }
     var indices: u32[>..] = [];
     let invalid = map_memories(m,meta,s,frame,0,bounds,memories,indices);
     if invalid.len != 0 { error.append(invalid); return 1; }
@@ -35,7 +37,8 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         if !m.has_start { fuel -= 1; }
         put64(frame,232,if fuel > 0x7fffffffffffffff { 0x7fffffffffffffff } else { fuel });
     }
-    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
+    fn get_fibers() -> FiberStore { return fibers; }
+    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
     if init != 0 { error.append(native_trap(init)); return 1; }
     error.clear();
@@ -54,7 +57,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             return 1;
         }
         let func = code.defs[ex.index-m.imported_funcs];
-        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI) { k,id => wasi_dispatch_files(files,s,k,id) };
+        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
         if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
         if status == 0 { error.clear(); return 0; }
         error.append(native_trap(status));
@@ -73,14 +76,23 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
     error.clear();
     error.append("failed to instantiate core module: ");
-    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta) || meta.continuations ||
+    if m.imported_funcs != m.imports.len || !native_tables_supported(m,meta,false,false,true) ||
         meta.memory_max.len > 65 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
         return 1;
     }
     var memories: NativeMemory[>..] = [];
     var frame: u8[>..] = [];
-    let status = native_start(m,meta,code,files,s,memories,frame,limits,error,interrupt);
+    var types: FiberType[>..] = [];
+    var tags: FiberTag[>..] = [];
+    var offsets: i32[>..] = [];
+    var stacks: Fiber[>..] = [];
+    var handles: FiberHandle[>..] = [];
+    var generation: u64 = 0;
+    var bound: u8[>..] = [];
+    var fibers = FiberStore { types,tags,offsets,stacks,handles,generation,bound };
+    let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt);
+    release_fibers(fibers);
     if frame.len >= CTX { release_exceptions(frame); }
     release_memories(memories);
     return status;

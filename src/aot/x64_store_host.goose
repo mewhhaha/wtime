@@ -142,6 +142,7 @@ fn store_enter(a: X64Asm&) {
     let collect = x64_new_label(a);
     let exn = x64_new_label(a);
     let park = x64_new_label(a);
+    let cont = x64_new_label(a);
     let wait = x64_new_label(a);
     let notify = x64_new_label(a);
 
@@ -172,7 +173,13 @@ fn store_enter(a: X64Asm&) {
     x64_mov_mr(a,true,RBX,152,RAX);
     x64_lea_rip(a,RAX,0,notify);
     x64_mov_mr(a,true,RBX,160,RAX);
+    x64_lea_rip(a,RAX,0,cont);
+    x64_mov_mr(a,true,RBX,240,RAX);
     x64_mov_rm(a,true,RSP,RBX,288);
+    // A continuation can finish in a different invocation. Its current
+    // StoreState is in the top stack slot, refreshed by the scheduler.
+    x64_push(a,RBX);
+    x64_push(a,RBX);
     x64_mov_rm(a,true,RAX,RBX,296);
     x64_mov_rm(a,true,RDI,RBX,304);
     x64_mov_rm(a,true,RSI,RBX,312);
@@ -180,7 +187,7 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rm(a,true,RCX,RBX,328);
     a.code.append([0xff,0xd0]); // SysV init(ctx) or export(ctx, code, args, results)
     x64_mov_rr(a,false,RAX,RAX);
-    x64_mov_rr(a,true,RDI,RBX);
+    x64_mov_rm(a,true,RDI,RSP,8);
     x64_jmp(a,unwind);
 
     x64_bind(a,exn);
@@ -220,6 +227,11 @@ fn store_enter(a: X64Asm&) {
     x64_mov_ri64(a,RAX,0xffffffffffffffff);
     x64_ret(a);
 
+    x64_bind(a,cont);
+    x64_mov_mr(a,true,RDI,488,R8);
+    x64_mov_mr(a,true,RDI,496,R9);
+    x64_mov_ri64(a,RAX,0xfffffffffffffffd);
+    x64_jmp(a,park);
     x64_bind(a,callback);
     x64_mov_ri64(a,RAX,0xffffffffffffffff);
     x64_jmp(a,park);

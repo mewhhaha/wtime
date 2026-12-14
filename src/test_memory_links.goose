@@ -74,7 +74,12 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { exit(15); }
     let ty = m.subtypes[meta.func_types[ex.func_index]];
     if ty.len2 != 1 || m.val_types[ty.start2].kind != wtype::ValKind.Ref { exit(16); }
-    if arg == "anyref:null" {
+    var external: u64 = 0;
+    if arg.len > 10 && arg[..10] == "externref:" {
+        if ty.len1 != 1 || m.val_types[ty.start1].ref_type.heap.kind != wtype::HeapKind.Extern ||
+            m.val_types[ty.start2].ref_type.heap.kind != wtype::HeapKind.Extern { exit(17); }
+        external = number(arg[10..])+1;
+    } else if arg == "anyref:null" {
         if ty.len1 != 1 || m.val_types[ty.start1].kind != wtype::ValKind.Ref ||
             !m.val_types[ty.start1].ref_type.nullable { exit(17); }
     } else if arg.len != 0 || ty.len1 != 0 { exit(18); }
@@ -90,13 +95,20 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     let offset = layout.floor-65536;
     wwasi::put64(inst.native_frames,at+320,layout.base+(offset as u64));
     wwasi::put64(inst.native_frames,at+328,layout.base+(offset as u64)+512);
-    wwasi::put64(inst.native_frames,at+offset,0);
+    wwasi::put64(inst.native_frames,at+offset,external);
     wcomp::activate_native(inst,ex.index);
+    fn get_fibers() -> wwasi::FiberStore { return wcomp::native_fibers(inst); }
     let status = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,
-        trampoline,ex.code,wrt::HOST_COMPONENT,reject);
+        trampoline,ex.code,wrt::HOST_COMPONENT,get_fibers,reject);
     wcomp::activate_native(inst,-1);
     if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
-    show_reference(inst,binary::u64le(inst.native_frames,at+offset+512),waot::store_function_ref(m,m.val_types[ty.start2].ref_type.heap));
+    let value = binary::u64le(inst.native_frames,at+offset+512);
+    if external != 0 {
+        if value == 0 { print("ok externref:null"); }
+        else { print("ok externref:",value-1); }
+        return;
+    }
+    show_reference(inst,value,waot::store_function_ref(m,m.val_types[ty.start2].ref_type.heap));
 }
 
 fn main() {
