@@ -292,7 +292,9 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     x64_call(a,body);
     // Arguments have been copied to traced locals in the body. Walk
     // past the original copies and the six saved registers to the caller.
-    if a.collect >= 0 { store_safepoint(a,a.code.len,(48+incoming) as u32,a.roots.len); }
+    // The five traced callee-saved registers can still hold roots of a
+    // register-allocated caller. Mark this bridge for the V3 pushed mask.
+    if a.collect >= 0 { store_safepoint(a,a.code.len,((48+incoming) as u32)|0x80000000,a.roots.len); }
     store_check_exception(a,done);
     store_pack(a,rets,RSP,0,true,RBP);
     x64_xor_rr(a,false,R11,R11);
@@ -426,17 +428,30 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
     x64_sub_ri(a,true,RSP,frame);
     if index < 0 { x64_mov_mr(a,true,RSP,chain+24,RAX); }
     // Publish the paused Wasm call site for the host. RBP+8 is the
-    // return slot in the caller, RBX is this invocation's upper bound.
+    // return slot in the caller. Save its actual segment boundary, since
+    // an imported function may itself call a different native instance.
     x64_mov_rm(a,true,R12,R15,144);
     x64_mov_rm(a,true,RAX,R12,72);
     x64_mov_mr(a,true,RSP,chain,RAX);
-    x64_mov_mr(a,true,RSP,chain+8,RBX);
+    if a.collect >= 0 {
+        x64_mov_rm(a,true,RAX,R12,64);
+        x64_mov_mr(a,true,RSP,chain+8,RAX);
+    } else {
+        // Unmapped functions still publish the call site for backtraces.
+        x64_mov_mr(a,true,RSP,chain+8,RBX);
+    }
     x64_mov_rr(a,true,RAX,RBP);
     x64_add_ri(a,true,RAX,8);
     x64_mov_mr(a,true,RSP,chain+16,RAX);
     x64_mov_rr(a,true,RAX,RSP);
     x64_add_ri(a,true,RAX,chain);
     x64_mov_mr(a,true,R12,72,RAX);
+    // The import bridge realigns the stack. Stop before its return PC
+    // and resume at the outer mapped PC through the chain above.
+    if a.collect >= 0 {
+        x64_lea_disp(a,RAX,RSP,-8);
+        x64_mov_mr(a,true,R12,64,RAX);
+    }
     store_spills(a,R12,ab,rb,chain+32,false);
     store_pack(a,args,RBP,16+padding,true,RSP);
     if index < 0 { x64_mov_rm(a,true,R10,RSP,chain+24); }
@@ -455,6 +470,10 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
         x64_add_ri(a,true,R10,frame);
         x64_call(a,shared);
     } else { store_restore_context(a,RSP,frame); }
+    if a.collect >= 0 {
+        x64_mov_rm(a,true,R10,RSP,chain+8);
+        x64_mov_mr(a,true,R12,64,R10);
+    }
     x64_mov_rm(a,true,R10,RSP,chain);
     x64_mov_mr(a,true,R12,72,R10);
     store_spills(a,R12,ab,rb,chain+32,true);

@@ -601,6 +601,7 @@ root struct Store {
     weak_free: u32[>..] = [],
     gc_order: u32[>..] = [],
     gc_bytes: i64 = 0,
+    gc_trigger: i64 = 0, // zero leaves collection under embedder control
     gc_promoted: i64 = 0,
     gc_major_count: u64 = 0,
     gc_minor_count: u64 = 0,

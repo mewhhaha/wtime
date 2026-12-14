@@ -563,7 +563,7 @@ def check_generator(tmp, rust, runner, conf):
 # exhaustion separately so a guest failing to run cannot look like a win.
 LINKED_FUEL = {
     "float": 19, "shared": 23, "wide": 22, "vector": 22, "memories": 9, "gc": 27, "gc-call": 19,
-    "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9, "gc-vector": 13,
+    "gc-table": 28, "gc-global": 14, "gc-start": 26, "gc-grow": 9, "gc-vector": 13, "gc-moving": 2426,
 }
 
 
@@ -575,7 +575,8 @@ def check_linked_component(tmp, rust, runner, name):
     image = tmp / f"{name}.cwasm"
     entries = {}
     for compiler in (rust, runner):
-        raw = execute(compiler, source)
+        # The raw heap stress command visits 38.4 million array elements.
+        raw = execute(compiler, source, timeout=60 if name == "gc-moving" else 5)
         assert raw == (0, b"", b""), (compiler, raw)
         image.unlink(missing_ok=True)
         subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)

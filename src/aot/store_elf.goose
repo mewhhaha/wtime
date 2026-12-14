@@ -81,6 +81,8 @@ fn store_elf(data: const u8[:], layout: StoreElf&) -> bool {
 root struct StoreCode {
     init: u64 = 0,
     first: u64 = 0,
+    last: u64 = 0,
+    maps: u8[>..] = [],
     defs: u64[>..] = [],
     hosts: u64[>..] = [],
     exports: u64[>..] = [],
@@ -111,6 +113,39 @@ fn store_descriptor(data: const u8[:], layout: StoreElf, base: u64, desc: const 
     let hi = base+(layout.end as u64);
     if code.first < lo || last < code.first || last > hi || code.init < lo || code.init >= hi || start < base ||
         !binary::range_ok(data[..layout.ro_end],(start-base) as! i64,n) { return false; }
+    code.last = last;
+    let maps = binary::u64le(desc,32);
+    if maps != 0 {
+        let ro = data[..layout.ro_end];
+        let at = (maps-base) as! i64;
+        if maps < base || !binary::range_ok(ro,at,16) { return false; }
+        let count = binary::u32le(ro,at) as i64;
+        let encoding = binary::u32le(ro,at+4);
+        let entries = binary::u32le(ro,at+8) as i64;
+        let roots = binary::u32le(ro,at+12) as i64;
+        let wide = encoding == 0 || encoding == 3;
+        let stride: i64 = if wide { 16 } else { 12 };
+        if encoding > 4 || entries < 16 || roots < entries+stride*count || roots > ro.len-at { return false; }
+        var size = roots;
+        if wide {
+            // Wide maps have no explicit byte length. An entry can reuse
+            // another frame's slot list, so check the entire directory.
+            for i in count {
+                let entry = at+entries+16*i;
+                let first = binary::u32le(ro,entry+8) as i64;
+                var n = binary::u32le(ro,entry+12) as i64;
+                if encoding == 3 { n &= 0x3fffff; }
+                let end = roots+4*(first+n);
+                if end > size { size = end; }
+            }
+        } else {
+            if !binary::range_ok(ro,at+roots,4) { return false; }
+            size += 4+(binary::u32le(ro,at+roots) as i64);
+            if encoding == 4 && (entries != 28 || binary::u32le(ro,at+16) != size) { return false; }
+        }
+        if !binary::range_ok(ro,at,size) { return false; }
+        code.maps.append(ro[at..at+size]);
+    }
     let off = (start-base) as i64;
     return decode_store_metadata(data[off..off+n],m,meta) && meta.ctx_bytes == binary::u64le(desc,8) &&
         store_table(data,layout,base,binary::u64le(desc,72),m.functions.len,code.defs) &&

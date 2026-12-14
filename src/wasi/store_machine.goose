@@ -12,6 +12,7 @@ import aot.store_layout;
 import aot.store_elf;
 import wasi.native;
 import wasi.store_cont;
+import wasi.store_collect;
 
 // A command and an HTTP handler each run in a single-use process.
 // Its deadline watcher shares one native interrupt word across all
@@ -116,8 +117,8 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.comp_kind != wtype::CompositeKind.Func && ty.comp_kind != wtype::CompositeKind.Cont && !waot::store_object_type(ty.comp_kind) { return false; }
         }
-        // The context keeps global reference words live for the entire
-        // instance. This heap does not relocate objects.
+        // Global reference slots must remain within the context so the
+        // collector can update them after moving reachable objects.
         for i in m.globals.len {
             // Rust can fold constants and place private mutable globals
             // outside the exposed context layout.
@@ -569,7 +570,7 @@ fn paused_guest_pc(f: const u8[:]) -> u64 {
     return binary::u64le(f,(slot-base) as i64);
 }
 
-fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32) -> i64 {
+fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&) -> i64 {
     if !sync_memories(s,memories,1) { return 0x7fff0005; }
     put64(frames[begin..end],296,entry);
     put64(frames[begin..end],312,func);
@@ -586,8 +587,17 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
             result = native_store_enter(frames[begin..end],resume);
             continue;
         }
-        if result != -1 && result != -2 { break; }
-        if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
+        if result == -4 {
+            var fibers = GetFibers();
+            var status: u64 = 12;
+            // Suspended fibers can own roots outside the frame arena.
+            if root < 0 && fibers.handles.len == 0 {
+                status = collect_native(trace,frames[..],begin,GC_HEAP_BYTES);
+            }
+            put64(frames[begin..end],336,status);
+        }
+        else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
+        else if result != -1 { break; }
         else if native_callback(frames,begin,end,s,memories,kind,H) { put64(frames[begin..end],336,0); }
         else {
             let f = frames[begin..end];

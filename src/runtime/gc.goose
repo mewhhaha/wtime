@@ -52,6 +52,23 @@ fn gc_check_payload(s: const Store&, count: i64, array: bool) -> wtype::Error {
     return wtype::err_ok();
 }
 
+// Command execution can ask for automatic collection. Check the budget
+// while constructor operands (including descriptors) are still roots.
+// Constant expressions have a private stack and use the explicit policy.
+fn guest_payload(s: Store&, count: i64, array: bool) -> wtype::Error {
+    if s.gc_trigger > 0 && s.gc_order.len > 0 && count <= (s.limits.max_gc_bytes-GC_HEADER)/GC_FIELD {
+        let bytes = GC_HEADER+count*GC_FIELD;
+        if bytes > s.gc_trigger-s.gc_bytes || bytes > s.limits.max_gc_bytes-s.gc_bytes ||
+            (s.gc_order.len as u64) >= s.limits.max_table_elements {
+            let _,err = store_collect(s);
+            if !wtype::err_is_ok(err) { return err; }
+            let growth = if s.gc_bytes > 8388608 { s.gc_bytes } else { 8388608 };
+            s.gc_trigger = if growth > s.limits.max_gc_bytes-s.gc_bytes { s.limits.max_gc_bytes } else { s.gc_bytes+growth };
+        }
+    }
+    return gc_check_payload(s,count,array);
+}
+
 fn gc_allocate(s: Store&, mod_id: i64, type_idx: u32, array: bool, fields: const wtype::Value[:],
     has_desc: bool, desc: wtype::RefVal) -> wtype::RefVal, wtype::Error {
     let budget = gc_check_payload(s, fields.len, array);

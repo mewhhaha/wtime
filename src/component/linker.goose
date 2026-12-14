@@ -5,6 +5,7 @@ import runtime.store;
 import aot.store_elf;
 import wasi.store_machine;
 import wasi.store_cont;
+import wasi.store_collect;
 import types.types;
 import component.error;
 import component.resource;
@@ -243,6 +244,12 @@ root struct ComponentInstance {
     native_descriptors: u8[>..] = [],
     native_overflow: i64 = 0,
     native_heap: i64 = 0,
+    gc_layouts: wwasi::HeapLayout[>..] = [],
+    gc_tags: wwasi::HeapLayout[>..] = [],
+    gc_fields: u32[>..] = [],
+    gc_roots: wwasi::RootRange[>..] = [],
+    gc_images: wwasi::TraceImage[>..] = [],
+    gc_maps: u8[>..] = [],
     native_cursor: u64 = 0,
     native_busy: bool[>..] = [],
     native_layouts: NativeFrame[>..] = [],

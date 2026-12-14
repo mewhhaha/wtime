@@ -187,6 +187,7 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
     var cost: u64 = 0;
     var last_expr: i64 = -1;
     var known_global: i64 = -1;
+    var nonnull_global: i64 = -1;
     var receiver: i64 = -1;
     var field_write: i64 = -1;
     var linear_end: i64 = -1;
@@ -196,18 +197,28 @@ recursive fn block_cost(eng: const Engine&, mid: i64, start: i64, end: i64) -> u
         let next = eng.pool.insns[ip+1].opcode;
         if (op >= 0x10 && op <= 0x15) || op == 0x03 {
             known_global = -1;
+            nonnull_global = -1;
             field_write = -1;
         }
         if op == 0x01 || op == 0x02 || op == 0x20 || op == 0x1a {
             // nop, block, local.get and drop emit no instruction.
         } else if op == 0x24 {
             known_global = eng.pool.insns[ip].a;
+            if known_global == nonnull_global { nonnull_global = -1; }
+            if ip > start {
+                let value = eng.pool.insns[ip-1].opcode;
+                if value == 0xfb00 || value == 0xfb01 || (value >= 0xfb06 && value <= 0xfb0a) ||
+                    value == 0xfb20 || value == 0xfb21 || value == 0xd4 { nonnull_global = known_global; }
+            }
             cost += 1;
         } else if op == 0x23 {
             // A second read in the same straight-line region can use
             // the last loaded or assigned value, including object refs.
             if eng.pool.insns[ip].a != known_global { cost += 1; }
             known_global = eng.pool.insns[ip].a;
+        } else if op == 0xd4 && ip > start && eng.pool.insns[ip-1].opcode == 0x23 &&
+            eng.pool.insns[ip-1].a == nonnull_global {
+            // A just-constructed reference cannot fail ref.as_non_null.
         } else if op == 0xfb05 {
             receiver = field_receiver(eng,start,ip);
             field_write = ip;

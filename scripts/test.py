@@ -46,8 +46,11 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *, memor
 
     wasm = tmp / f"{name}.wasm"
     elf = wasm.with_suffix(".elf")
+    # The linker can hold many independent 4 MiB stacks plus the GC
+    # directories. Reserve more virtual space per Goose allocation region.
+    pages = "1048576" if name == "memory_links" else "262144"
     build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                           "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], f"test_{name}.goose", memory_views=memory_views)
+                           "--wasm-max-pages", pages, "-O2", "-o", str(wasm)], f"test_{name}.goose", memory_views=memory_views)
     cache = tmp / "cache"
     cache.mkdir(exist_ok=True)
     build.link_linux_host(goosew, bootstrap, build.tool_digest(bootstrap), cache, "-O2", wasm, elf)
@@ -1147,6 +1150,16 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     subprocess.run([tmp / "pool", tmp / "pool.wasm", tmp / "start-trap.wasm",
                     inputs / "p1.wasm", inputs / "p2.wasm"], check=True, timeout=30)
     print("  [PASS] C pool limits, initialization failures, clean memory reuse and WASI admission")
+    from check_native_arrays import check_collections
+    check_collections(tmp, conf, [c_api_so])
+    runner = build_dir / "wtime-run"
+    component = inputs / "gc-moving.wasm"
+    bundle = tmp / "gc-moving.cwasm"
+    run([runner, "compile", "--fuel", component, "-o", bundle])
+    run([runner, "--allow-precompiled", "--fuel", "2426", bundle])
+    short = run([runner, "--allow-precompiled", "--fuel", "2425", bundle], expect=1)
+    assert "out of fuel" in short.stderr, short
+    print("  [PASS] native GC across linked modules at both fuel boundaries")
     check_http_library(tmp / "c-http", c_api_so)
     clib = ctypes.CDLL(str(c_api_so))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32

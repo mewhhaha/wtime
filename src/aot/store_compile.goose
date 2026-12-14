@@ -135,7 +135,21 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         // Start returns through the initializer's SysV status adapter,
         // so its incoming area must end below the Store entry frame.
         x64_sub_ri(a,true,RSP,a.tail_args+16);
+        // The start body has ordinary Wasm maps. Bound its stack walk
+        // above the call, excluding the initializer's private scratch.
+        if plan.mapped {
+            x64_mov_rm(a,true,R10,R15,144);
+            x64_mov_rm(a,true,RAX,R10,64);
+            x64_mov_mr(a,true,RBX,-8,RAX);
+            x64_lea_disp(a,RAX,RSP,-8);
+            x64_mov_mr(a,true,R10,64,RAX);
+        }
         x64_call(a,labels[m.start_func]);
+        if plan.mapped {
+            x64_mov_rm(a,true,R10,R15,144);
+            x64_mov_rm(a,true,RAX,RBX,-8);
+            x64_mov_mr(a,true,R10,64,RAX);
+        }
         store_check_exception(a,done);
         x64_bind(a,skip);
     }

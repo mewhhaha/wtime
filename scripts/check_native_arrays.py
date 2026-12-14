@@ -148,6 +148,48 @@ def check(path, cases, images, load=False):
     return len(images) == 31 and counts["passed"] == 312 and not counts["failures"]
 
 
+def check_collections(tmp, conf, libraries):
+    """Run on a fresh instance, then reuse it after collection and a trap."""
+    commands = []
+
+    def invoke(field, args=(), expected=(), trap=False):
+        commands.append({"line": len(commands)+1, "type": "assert_trap" if trap else "assert_return",
+                         "action": {"type": "invoke", "field": field, "args": args},
+                         "text": "allocation too large", "expected": expected})
+
+    for name in ("gc-roots", "gc-moving"):
+        wasm = tmp / f"{name}.wasm"
+        subprocess.run([conf, "encode", ROOT / "tests/fixtures/c-api" / f"{name}.wat", "-o", wasm], check=True)
+        commands.append({"type": "module", "filename": wasm.name, "line": len(commands)+1})
+        if name == "gc-roots":
+            for n in (1200000, 20000):
+                invoke("run", [{"type": "i32", "value": str(n)}], [{"type": "i32", "value": str(2*n+44)}])
+        else:
+            invoke("_start")
+            invoke("oversized", trap=True)
+            invoke("_start")
+    file = tmp / "moving.json"
+    file.write_text(json.dumps({"commands": commands}))
+
+    def exercise(path, images, load):
+        lib = bindings(path)
+        err = c.c_void_p()
+        engine = lib.wtime_engine_new(None, c.byref(err))
+        assert engine, message(lib, err)
+        try:
+            counts = replay(lib, engine, file, images, load=load)
+            assert counts["passed"] == 5 and not counts["failures"], (path, counts)
+        finally:
+            lib.wtime_engine_delete(engine)
+
+    for compiler in libraries:
+        images = {}
+        exercise(compiler, images, False)
+        for host in libraries:
+            exercise(host, images, True)
+    print("Moving GC passed for nested roots, saved exception payloads and reuse after allocation failure")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
@@ -158,6 +200,8 @@ def main():
     passed = True
     with tempfile.TemporaryDirectory() as tmp:
         cases = encode(args.cache, Path(tmp), args.conformance)
+        if args.exchange:
+            check_collections(Path(tmp), args.conformance, args.library)
         for path in args.library:
             images = {}
             print(f"Compiling with {path}")

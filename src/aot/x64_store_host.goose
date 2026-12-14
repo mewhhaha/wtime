@@ -122,6 +122,10 @@ fn store_exn_alloc(a: X64Asm&) {
     x64_mov_mr(a,false,RAX,0,RSI);
     x64_add_rr(a,true,RDX,RAX);
     x64_mov_mr(a,true,RDI,472,RDX);
+    // Keep an extent in each slab. A partially filled page can outlive
+    // the active allocation cursor when the next tag needs more space.
+    x64_mov_rm(a,true,RCX,RDI,464);
+    x64_mov_mr(a,true,RCX,8,RDX);
     x64_ret(a);
     x64_bind(a,fail);
     x64_xor_rr(a,false,RAX,RAX);
@@ -197,11 +201,11 @@ fn store_enter(a: X64Asm&) {
     x64_bind(a,notify);
     store_notify(a);
 
-    // A Rust image calls the collection hook when the bump area is
-    // exhausted. The frame owns a fixed heap, so signal allocation failure.
+    // Park at the allocating instruction. RSI carries the request size
+    // and RDX points at the mapped return PC above the stub's saved GPRs.
     x64_bind(a,collect);
-    x64_mov_ri32(a,RAX,12);
-    x64_ret(a);
+    x64_mov_ri64(a,RAX,0xfffffffffffffffc);
+    x64_jmp(a,park);
 
     // table_grow(StoreState*, desc, init, delta). The frame already
     // owns max_len slots. Check remaining capacity before adding delta.

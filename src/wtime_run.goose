@@ -141,7 +141,7 @@ fn run_command(argv: u8[:][:]) {
     var options = wwasi::HttpServerConfig {};
     var address: u8[..520] = "127.0.0.1:8080";
     var path: i64 = if cmd == "run" || serve { 2 } else { 1 };
-    var store = wrt::Store {};
+    var store = wrt::Store { gc_trigger: 8388608, .. };
     var ctx = wwasi::Preview2 { detect_terminals: true, .. };
     while path < argv.len {
         let arg = argv[path];

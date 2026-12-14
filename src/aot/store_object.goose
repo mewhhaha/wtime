@@ -125,15 +125,17 @@ fn store_write_maps(a: X64Asm&) {
     var stream: u8[>..] = [];
     let n = a.safepoints.len/16;
     for i in n {
-        let frame = binary::u32le(a.safepoints,i*16+4);
+        let encoded = binary::u32le(a.safepoints,i*16+4);
+        let frame = encoded&0x7fffffff;
+        let pushed: u16 = if (encoded>>31) != 0 { 0xf800 } else { 0 };
         let start = binary::u32le(a.safepoints,i*16+8);
         let count = binary::u32le(a.safepoints,i*16+12);
         binary::write_u32le(entries,binary::u32le(a.safepoints,i*16));
         binary::write_u32le(entries,stream.len as u32);
         if frame%16 == 8 && frame/16 < 2047 {
-            binary::write_u16le(entries,(frame/16) as u16);
+            binary::write_u16le(entries,pushed|((frame/16) as u16));
         } else {
-            binary::write_u16le(entries,2047);
+            binary::write_u16le(entries,pushed|2047);
             binary::write_u32le(frames,i as u32);
             binary::write_u32le(frames,frame);
         }

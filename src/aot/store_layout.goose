@@ -99,6 +99,13 @@ fn gc_width(m: const wdec::Module&, s: wtype::StorageType) -> u8 {
     return 4;
 }
 
+// ABI 5 packs 16-byte vectors on 8-byte boundaries. Keep the emitter
+// and the native heap walker on the same field alignment rule.
+fn gc_field_offset(pos: u32, width: u32) -> u32 {
+    let mask = if width == 16 { 7 } else { width-1 };
+    return (pos+mask)&(0xffffffff-mask);
+}
+
 fn gc_compressed(m: const wdec::Module&, s: wtype::StorageType) -> bool {
     return s.kind == wtype::StorageKind.Val && s.val_type.kind == wtype::ValKind.Ref && gc_width(m,s) == 4;
 }

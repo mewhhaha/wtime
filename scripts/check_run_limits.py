@@ -71,8 +71,8 @@ def encode(conf, tmp, prefix, body):
     return wasm
 
 
-def execute(runner, path, *flags):
-    p = subprocess.run([runner, *flags, path], capture_output=True, timeout=5)
+def execute(runner, path, *flags, timeout=5):
+    p = subprocess.run([runner, *flags, path], capture_output=True, timeout=timeout)
     return p.returncode, p.stdout, p.stderr
 
 

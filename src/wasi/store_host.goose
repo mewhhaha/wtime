@@ -14,6 +14,7 @@ import wasi.preview1;
 import wasi.preview1_files;
 import wasi.store_machine;
 import wasi.store_cont;
+import wasi.store_collect;
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0) -> i32 {
@@ -37,8 +38,16 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         if !m.has_start { fuel -= 1; }
         put64(frame,232,if fuel > 0x7fffffffffffffff { 0x7fffffffffffffff } else { fuel });
     }
+    var layouts: HeapLayout[>..] = [];
+    var tags: HeapLayout[>..] = [];
+    var fields: u32[>..] = [];
+    var roots: RootRange[>..] = [];
+    var images: TraceImage[>..] = [];
+    var maps: u8[>..] = [];
+    var trace = NativeTrace { layouts,tags,fields,roots,images,maps };
+    if meta.gc { trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements); }
     fn get_fibers() -> FiberStore { return fibers; }
-    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
+    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
     if init != 0 { error.append(native_trap(init)); return 1; }
     error.clear();
@@ -57,7 +66,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             return 1;
         }
         let func = code.defs[ex.index-m.imported_funcs];
-        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
+        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI,trace,get_fibers) { k,id => wasi_dispatch_files(files,s,k,id) };
         if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
         if status == 0 { error.clear(); return 0; }
         error.append(native_trap(status));

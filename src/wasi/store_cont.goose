@@ -306,6 +306,7 @@ fn fiber_throw(fs: const FiberStore&, f: u8[:], tag: u64, data: const u8[:]) -> 
     for i in ty.words { put64(record,fs.offsets[ty.offsets+i],binary::u64le(data,i*8)); }
     if native_store_sync_page(record,ptr as i64,1) != 0 { return 1; }
     put64(f,472,ptr+(ty.bytes as u64));
+    let _ = native_store_sync_page(f[472..480],(binary::u64le(f,464)+8) as i64,1);
     put64(f,128,ptr);
     return 255;
 }

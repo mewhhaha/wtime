@@ -84,9 +84,7 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
                     }
                     types.push(if field.mutable { 1 } else { 0 });
                     let width = gc_width(m,field.storage) as u32;
-                    // ABI 5 packs 16-byte vectors on 8-byte boundaries.
-                    let mask = if width == 16 { 7 } else { width-1 };
-                    pos = (pos+mask)&(0xffffffff-mask);
+                    pos = gc_field_offset(pos,width);
                     plan.fields[at] = pos;
                     pos += width;
                 }

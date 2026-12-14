@@ -15,6 +15,7 @@ import wasi.store_machine;
 import c_api.native;
 import c_api.fibers;
 import wasi.store_cont;
+import wasi.store_collect;
 import c_api.errors;
 import c_api.handles;
 import c_api.layout;
@@ -176,10 +177,46 @@ fn grow(frame: u64, slot: u64) -> u64 {
     return pages;
 }
 
+// A C instance owns its frame outside Goose memory. Recreate the tracing
+// directory only on a slow allocation, and mirror the context and stack.
+// The heap itself stays in the external frame and is compacted in place.
+fn collect_guest(slot: u64, f: u64) -> u64 {
+    if load(slot+FIBERS) != 0 { return 12; }
+    let mod = load(slot+MODULE);
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    var raw: u8[>..] = [];
+    raw.resize(load(mod+RAW_SIZE) as i64,0);
+    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
+    if !descriptor(mod,raw,m,meta,code) || !meta.gc { return 12; }
+    let bounds = wwasi::native_bounds(m,meta);
+    var layouts: wwasi::HeapLayout[>..] = [];
+    var tags: wwasi::HeapLayout[>..] = [];
+    var fields: u32[>..] = [];
+    var roots: wwasi::RootRange[>..] = [];
+    var images: wwasi::TraceImage[>..] = [];
+    var maps: u8[>..] = [];
+    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps };
+    wwasi::trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements);
+    let prefix = bounds.elements+(meta.elem_bytes as i64);
+    var mirror: u8[>..] = [];
+    mirror.resize(bounds.size,0);
+    copy_in(f,mirror[..prefix]);
+    copy_in(f+(bounds.tail as u64),mirror[bounds.tail..]);
+    let status = wwasi::collect_native(trace,mirror,0,wwasi::GC_HEAP_BYTES);
+    if status == 0 {
+        copy_out(f,mirror[..prefix]);
+        copy_out(f+(bounds.tail as u64),mirror[bounds.tail..]);
+    }
+    return status;
+}
+
 fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
     var status = enter(f,resume);
-    while status == -2 || status == -1 {
-        if status == -2 { save(f+336,grow(f,slot)); }
+    while status == -4 || status == -2 || status == -1 {
+        if status == -4 { save(f+336,collect_guest(slot,f)); }
+        else if status == -2 { save(f+336,grow(f,slot)); }
         else {
             host_error = call_host(f,load(slot+BINDINGS));
             save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });

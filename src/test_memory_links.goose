@@ -98,8 +98,9 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     wwasi::put64(inst.native_frames,at+offset,external);
     wcomp::activate_native(inst,ex.index);
     fn get_fibers() -> wwasi::FiberStore { return wcomp::native_fibers(inst); }
+    var trace = wcomp::native_trace(inst);
     let status = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,
-        trampoline,ex.code,wrt::HOST_COMPONENT,get_fibers,reject);
+        trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,reject);
     wcomp::activate_native(inst,-1);
     if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
     let value = binary::u64le(inst.native_frames,at+offset+512);

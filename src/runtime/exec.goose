@@ -1733,12 +1733,13 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 var has_desc = false;
                 var desc_ref = wtype::RefVal {};
                 if sub == 32 || sub == 33 {
-                    desc_ref = s.stack.pop().ref_val;
+                    desc_ref = s.stack[s.stack.len-1].ref_val;
                     if desc_ref.kind == wtype::RefKind.Null {
                         step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
                     } else { has_desc = true; }
                 }
-                if wtype::err_is_ok(step_err) { step_err = gc_check_payload(s, sr.len1, false); }
+                if wtype::err_is_ok(step_err) { step_err = guest_payload(s, sr.len1, false); }
+                if has_desc { let _ = s.stack.pop(); }
                 if wtype::err_is_ok(step_err) {
                     var fvals: wtype::Value[>..] = [];
                     if sub == 0 || sub == 32 {
@@ -1785,7 +1786,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else if sub == 6 || sub == 7 || sub == 8 {
                 let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
                 let n: i64 = if sub == 8 { ins.b as i64 } else { wtype::val_as_u32(s.stack.pop()) as i64 };
-                step_err = gc_check_payload(s, n, true);
+                step_err = guest_payload(s, n, true);
                 if wtype::err_is_ok(step_err) {
                     var evals: wtype::Value[>..] = [];
                     if sub == 8 {
@@ -1823,7 +1824,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     }
                 }
                 // Source bounds take precedence over a new object's allocation budget.
-                let budget = if init { wtype::err_ok() } else { gc_check_payload(s, n, true) };
+                let budget = if init { wtype::err_ok() } else { guest_payload(s, n, true) };
                 var evals: wtype::Value[>..] = [];
                 if wtype::err_is_ok(step_err) && (sub == 9 || sub == 18) {
                     let daddr = store_inst_data(s, inst_id, ins.b);

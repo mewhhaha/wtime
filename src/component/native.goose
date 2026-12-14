@@ -15,6 +15,7 @@ import aot.store_metadata;
 import aot.store_elf;
 import wasi.store_machine;
 import wasi.store_cont;
+import wasi.store_collect;
 import wasi.native;
 import component.linker;
 import component.error;
@@ -39,6 +40,11 @@ fn release_native(inst: ComponentInstance&) {
     wwasi::release_fibers(fibers);
     inst.native_tags.clear();
     inst.native_layouts.clear();
+    inst.gc_layouts.clear();
+    inst.gc_fields.clear();
+    inst.gc_tags.clear();
+    inst.gc_roots.clear();
+    inst.gc_images.clear();
     for entry in inst.native_modules {
         let _ = wwasi::native_store_release(entry.base,entry.length);
     }
@@ -360,7 +366,11 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
     activate_native(inst,index);
     inst.native_busy[index] = true;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
-    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,get_fibers,H);
+    var trace = native_trace(inst);
+    if inst.native_heap != 0 {
+        wwasi::trace_register(trace,m,meta,code,inst.native_ids[entry.types..entry.types+m.subtypes.len],pos,bounds.tables,bounds.elements);
+    }
+    let result = wwasi::native_call(inst.native_frames,pos,pos+inst.native_stride,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
     let finished = inst.native_frames[pos..pos+inst.native_stride];
     inst.native_busy[index] = false;
     activate_native(inst,previous);
@@ -540,7 +550,8 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,ex.index); }
     inst.native_busy[ex.index] = true;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
-    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,get_fibers,H);
+    var trace = native_trace(inst);
+    let result = wwasi::native_call(inst.native_frames,at,at+inst.native_stride,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,H);
     let finished = inst.native_frames[at..at+inst.native_stride];
     let pc = binary::u64le(finished,344);
     if nested {
@@ -589,6 +600,10 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         }
     }
     return wtype::err_ok();
+}
+
+fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
+    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps };
 }
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
