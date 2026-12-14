@@ -111,13 +111,13 @@ struct ElfSym {
 }
 
 // Emit a Linux ELF64 shared library (ET_DYN) exporting dynamic symbols for wtime-aot cdylib ABI 8
-fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64) -> u64, u64, u64 {
+fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64, nodelete: bool = false) -> u64, u64, u64 {
     let phnum: u64 = if ro_len > 0 { 6 } else { 5 };
     let hdr_end: u64 = align_up(64 + phnum * 56, 8);
     let dynsym_len: u64 = ((syms_len + 1) as u64) * 24;
     let hash_len: u64 = ((3 + syms_len + 1) as u64) * 4;
     let dynstr_len: u64 = (1 + sym_names_len + syms_len) as u64;
-    let dynamic_len: u64 = 96;
+    let dynamic_len: u64 = if nodelete { 112 } else { 96 };
     let dynsym_off: u64 = hdr_end;
     let hash_off: u64 = align_up(dynsym_off + dynsym_len, 8);
     let dynstr_off: u64 = align_up(hash_off + hash_len, 8);
@@ -159,6 +159,7 @@ fn emit_cdylib_elf64(
     sym_names: const u8[:],
     syms: const ElfSym[:],
     out: u8[>..]&,
+    nodelete: bool = false,
 ) {
     // Layout:
     // 0x0000: ELF64 header (64) + PHDRs -> .dynsym, .dynstr, .hash, .dynamic (PF_R | PF_W)
@@ -167,7 +168,7 @@ fn emit_cdylib_elf64(
     // bss_off:  .data/.bss (PF_R | PF_W, 4 KiB file-backed zero page + 12 KiB BSS = 16 KiB)
     let code_len: u64 = code.len as u64;
     let ro_len: u64 = rodata.len as u64;
-    let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len);
+    let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len,nodelete);
 
     // Build .dynstr
     var dynstr: u8[>..] = [];
@@ -211,13 +212,17 @@ fn emit_cdylib_elf64(
     let dynstr_off: u64 = align_up(hash_off + (hash_sec.len as u64), 8);
     let dynamic_off: u64 = align_up(dynstr_off + (dynstr.len as u64), 8);
 
-    // Build .dynamic (6 entries * 16 bytes = 96 bytes)
+    // Build .dynamic with an optional DT_FLAGS_1 for guarded libraries.
     var dynamic: u8[>..] = [];
     binary::write_u64le(dynamic, 4); binary::write_u64le(dynamic, hash_off);   // DT_HASH
     binary::write_u64le(dynamic, 5); binary::write_u64le(dynamic, dynstr_off); // DT_STRTAB
     binary::write_u64le(dynamic, 6); binary::write_u64le(dynamic, dynsym_off); // DT_SYMTAB
     binary::write_u64le(dynamic, 10); binary::write_u64le(dynamic, dynstr.len as u64); // DT_STRSZ
     binary::write_u64le(dynamic, 11); binary::write_u64le(dynamic, 24); // DT_SYMENT
+    if nodelete {
+        binary::write_u64le(dynamic,0x6ffffffb);
+        binary::write_u64le(dynamic,8); // DF_1_NODELETE
+    }
     binary::write_u64le(dynamic, 0); binary::write_u64le(dynamic, 0);   // DT_NULL
     let meta_end: u64 = dynamic_off + (dynamic.len as u64);
 

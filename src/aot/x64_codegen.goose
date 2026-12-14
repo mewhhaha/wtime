@@ -15,6 +15,8 @@ import aot.elf;
 import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
+import aot.x64_library;
+import aot.store_encode;
 import aot.store_calls;
 import aot.store_integer;
 import aot.store_cont;
@@ -230,6 +232,7 @@ fn x64_compile_func(
     alloc_fail: i64 = -1,
     field_offsets: const u32[:] = [],
     inline_body: bool = false,
+    library_stack_trap: i64 = -1,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -245,7 +248,8 @@ fn x64_compile_func(
     a.frame_push = -1;
     let recording = pgo.path.len != 0;
     let store = store_stack_trap >= 0;
-    let optimize = !store && !recording && (!pgo.mixed || pgo.hot[body_idx]);
+    let checked = store || library_stack_trap >= 0;
+    let optimize = !checked && !recording && (!pgo.mixed || pgo.hot[body_idx]);
     if recording { x64_count(a, 40 + body_idx * 8); }
     if optimize && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
 
@@ -269,14 +273,14 @@ fn x64_compile_func(
     // at most two words. Use the validator's peaks even for long, flat
     // bodies and calls returning multiple vectors in one instruction.
     let control_bytes = 8*(body.maximum_nesting as i64);
-    if store {
-        store_poll_interrupt(a,interrupt_exit);
+    if checked {
+        if store { store_poll_interrupt(a,interrupt_exit); }
         let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4096;
         x64_lea_disp(a,RAX,RSP,-(needed as i32));
-        x64_mov_rm(a,true,RDX,R15,40);
+        x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
         x64_cmp_rr(a,true,RAX,RDX);
-        x64_jcc(a,CC_B,store_stack_trap);
-        if a.optimize_store && fuel_trap < 0 && !inline_body {
+        x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap });
+        if store && a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
             if store_integer_leaf(a,m,body_idx,incoming) {
                 a.frame_end = a.code.len;
@@ -311,7 +315,7 @@ fn x64_compile_func(
         }
     }
 
-    if store { x64_sub_ri(a,true,RSP,control_bytes as i32); }
+    if checked { x64_sub_ri(a,true,RSP,control_bytes as i32); }
     let epilogue_lbl = x64_new_label(a);
     let unwind = if a.exceptions { x64_new_label(a) } else { -1 };
     var handler = unwind;
@@ -388,7 +392,7 @@ fn x64_compile_func(
         let save_slot = -frame_bytes - (blocks.len * 8) as i32;
         var arity: i64 = 0;
         var params: i64 = 0;
-        if store && ((op >= 2 && op <= 4) || op == 0x1f) {
+        if checked && ((op >= 2 && op <= 4) || op == 0x1f) {
             let bt = ins.u64_val as! i64;
             if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1f && ins.aux == 1) || bt < 0 {
                 if bt != -64 { arity = if bt == -5 { 2 } else { 1 }; }
@@ -447,18 +451,18 @@ fn x64_compile_func(
         } else if op == 0x02 || op == 0x03 {
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
-            if store { store_save_height(a,save_slot,params); }
+            if checked { store_save_height(a,save_slot,params); }
             x64_bind(a, sl);
-            if store && op == 0x03 {
+            if checked && op == 0x03 {
                 store_restore_height(a,save_slot,params);
-                store_poll_interrupt(a,interrupt_exit);
+                if store { store_poll_interrupt(a,interrupt_exit); }
             }
             blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: op == 0x03, position: ip - body.insns_start });
         } else if op == 0x04 {
             let el = x64_new_label(a);
             let els = x64_new_label(a);
             x64_pop(a, RAX);
-            if store { store_save_height(a,save_slot,params); }
+            if checked { store_save_height(a,save_slot,params); }
             x64_test_rr(a, false, RAX, RAX);
             x64_jcc(a, CC_E, els);
             blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: arity, is_loop: false });
@@ -475,7 +479,7 @@ fn x64_compile_func(
             }
             if blocks.len > 0 {
                 x64_bind(a, blk.end_lbl);
-                if store { store_restore_height(a,save_slot+8,blk.arity); }
+                if checked { store_restore_height(a,save_slot+8,blk.arity); }
             }
         } else if op == 0x0C {
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
@@ -630,11 +634,11 @@ fn x64_compile_func(
             x64_push(a, RAX);
         } else if store && op == 0xFC0C {
             store_table_init(a,m,ins.a,ins.b,segments[ins.a],traps.table_bounds,spectre);
-        } else if store && op == 0xFC08 {
+        } else if checked && op == 0xFC08 {
             store_memory_init(a,m,ins.a,segments,memory64,traps.bounds,spectre);
-        } else if store && op == 0xFC09 {
+        } else if checked && op == 0xFC09 {
             store_segment_drop(a,m,(m.elements.len as u32)+ins.a);
-        } else if store && op == 0xFC0D {
+        } else if checked && op == 0xFC0D {
             store_segment_drop(a,m,ins.a);
         } else if store && (op == 0xFC0E || op == 0xFC11) {
             store_table_bulk(a,m,ins.a,ins.b,op == 0xFC11,traps.table_bounds,spectre);
@@ -1254,14 +1258,6 @@ fn x64_init_globals(a: X64Asm&, m: const wdec::Module&, offsets: const u32[:]) {
     }
 }
 
-fn x64_mprotect_rw(a: X64Asm&, failure: i64) {
-    x64_mov_ri32(a, RAX, 10); // SYS_mprotect(RDI, RSI, PROT_READ | PROT_WRITE)
-    x64_mov_ri32(a, RDX, 3);
-    x64_syscall(a);
-    x64_test_rr(a, true, RAX, RAX);
-    x64_jcc(a, CC_NE, failure);
-}
-
 fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active || d.mem_idx != 0 { continue; }
@@ -1284,33 +1280,45 @@ fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
     }
 }
 
-fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64, private_host: bool) {
-    var init_pages: u64 = 0;
+fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64, private_host: bool,
+    limit_trap: i64 = -1, too_large: i64 = -1) {
+    let library = limit_trap >= 0;
     let shift: u8 = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
-    var max_pages: u64 = (67108864 as u64)>>shift;
-    if m.memories.len > 0 {
-        init_pages = m.memories[0].limits.min;
-        // goosew partitions memory64 into fixed regions. Private hosts
-        // need larger regions for Store images and native component frames.
-        if m.memories[0].limits.has_max {
-            max_pages = m.memories[0].limits.max;
-            let cap = (if private_host { 549755813888 as u64 } else { 17179869184 as u64 })>>shift;
-            if max_pages > cap { max_pages = cap; }
-        }
-        if init_pages > ((0xffffffffffffffff as u64)-131072)>>shift {
-            x64_jmp(a,trap_lbl);
+    let init_pages: u64 = if m.memories.len == 0 { 0 } else { m.memories[0].limits.min };
+    if library {
+        if m.memories.len == 0 || (!guards && m.memories[0].limits.has_max && m.memories[0].limits.max == 0) {
+            x64_mov_ri32(a,R12,0);
+            x64_mov_ri32(a,R13,0);
             return;
         }
-        if init_pages > max_pages { max_pages = init_pages; }
+        xl_reservation(a,m,guards,limit_trap,too_large);
+    } else {
+        var max_pages: u64 = (67108864 as u64)>>shift;
+        if m.memories.len > 0 {
+            // goosew partitions memory64 into fixed regions. Private hosts
+            // need larger regions for Store images and native component frames.
+            if m.memories[0].limits.has_max {
+                max_pages = m.memories[0].limits.max;
+                let cap = (if private_host { 549755813888 as u64 } else { 17179869184 as u64 })>>shift;
+                if max_pages > cap { max_pages = cap; }
+            }
+            if init_pages > ((0xffffffffffffffff as u64)-131072)>>shift {
+                x64_jmp(a,trap_lbl);
+                return;
+            }
+            if init_pages > max_pages { max_pages = init_pages; }
+        }
+        let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) << shift;
+        x64_mov_ri64(a, RAX, max_pages);
+        x64_mov_mr(a, true, R15, 8, RAX);
+        x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
     }
-    let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) << shift;
-    x64_mov_ri64(a, RAX, init_pages); x64_mov_mr(a, true, R15, 0, RAX);
-    x64_mov_ri64(a, RAX, max_pages); x64_mov_mr(a, true, R15, 8, RAX);
+    x64_mov_ri64(a, RAX, init_pages);
+    x64_mov_mr(a, true, R15, 0, RAX);
     // With guards, reserve PROT_NONE on both sides and past the current
     // end. Keep the explicit Wasm bounds checks for precise guest traps.
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
-    x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
     x64_mov_ri32(a, RDX, if guards { 0 } else { 3 });
     x64_mov_ri32(a, R10, if private_host { 0x4022 } else { 0x22 }); // MAP_NORESERVE for sparse host regions
     x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
@@ -1319,6 +1327,12 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_cmp_ri(a, true, RAX, -4095);
     x64_jcc(a, CC_AE, trap_lbl);
     x64_mov_rr(a, true, R12, RAX);
+    if library {
+        // Record the whole mapping before mprotect or initialization can fail.
+        x64_mov_mr(a,true,R15,XL_RESERVED,RSI);
+        x64_lea_disp(a,RDX,R12,if guards { 65536 } else { 0 });
+        x64_mov_mr(a,true,R15,XL_MEMORY,RDX);
+    }
     x64_mov_ri64(a, R13, init_pages << shift);
     if guards {
         x64_add_ri(a, true, R12, 65536);
@@ -1442,6 +1456,10 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:]) -> wtype::Error {
     let embedding = direct_code.len > 0;
+    let library = cdylib && !embedding;
+    if library && (m.imported_funcs != m.imports.len || m.memories.len > 1) {
+        return wtype::err_new(wtype::ErrorKind.Link,"x64 library requires function imports and at most one memory");
+    }
     var a = X64Asm {};
 
     // Allocate labels for all functions (imports + defined)
@@ -1453,17 +1471,23 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
 
     let entry_lbl = x64_new_label(a);
     let exit_lbl = host_exit(a, !cdylib);
-    let trap_lbl = x64_emit_trap_stub(a, exit_lbl, "Trap: out of bounds\n");
+    let landing = if library { x64_new_label(a) } else { -1 };
+    let stack_trap = if library { xl_trap(a,landing,8) } else { -1 };
+    let host_trap = if library { xl_trap(a,landing,19) } else { -1 };
+    let too_large = if library { xl_trap(a,landing,9) } else { -1 };
+    let limit_trap = if library { xl_trap(a,landing,11) } else { -1 };
+    let trap_lbl = if library { xl_trap(a,landing,2) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: out of bounds\n") };
     let traps = X64Traps {
         bounds: trap_lbl,
-        overflow: x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n"),
-        divide: x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n"),
-        table_bounds: x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n"),
-        bad_call: x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n"),
-        unreachable: x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n"),
-        invalid_conversion: x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n"),
+        overflow: if library { xl_trap(a,landing,6) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n") },
+        divide: if library { xl_trap(a,landing,5) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n") },
+        table_bounds: if library { xl_trap(a,landing,3) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n") },
+        bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n") },
+        unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n") },
+        invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid conversion to integer\n") },
         unaligned: -1,
     };
+    let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
     let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
@@ -1471,7 +1495,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     var numbers = SupportCode {};
     var wrappers: i64[>..] = [];
     for imp in m.imports {
-        if number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
+        if !library && number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
             let e = x64_link_support(a, support, traps, exit_lbl, numbers, false, m, func_lbls, wrappers);
             if !wtype::err_is_ok(e) { return e; }
             break;
@@ -1494,6 +1518,14 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     var runner = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+            if library {
+                x64_bind(a,func_lbls[imp_f_idx]);
+                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap) {
+                    return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 library callback signature");
+                }
+                imp_f_idx += 1;
+                continue;
+            }
             // Only the private Linux support library can resolve this import.
             if guards && i < wrappers.len && wrappers[i] >= 0 && wdec::mod_slice(m, imp.name_span) == "wt_store_enter" {
                 runner = true;
@@ -1512,14 +1544,25 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     var dispatch: i64[>..] = [];
     var vectors: u32[>..] = [];
     let base: u32 = if cdylib { 128 } else { 1024 };
-    let context_bytes = x64_global_layout(m,base,base+8*(m.imported_globals+(m.globals.len as u32)),vectors);
+    var segments: i64[>..] = [];
+    var scalar_end = base+8*(m.imported_globals+(m.globals.len as u32));
+    if library {
+        segments.resize(m.elements.len,0);
+        for d in m.data {
+            segments.push(a.rodata.len);
+            if d.mode == wdec::SegmentModeKind.Passive { a.rodata.append(wdec::mod_slice(m,d.bytes)); }
+        }
+        scalar_end = store_drop_base(m)+(segments.len as u32);
+    }
+    let context_bytes = x64_global_layout(m,base,scalar_end,vectors);
     if cdylib && context_bytes > 16384 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
     for i in m.imported_globals {
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
     }
     // Compile all defined functions
     for bi in m.bodies.len {
-        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors);
+        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
+            -1,-1,[],false,-1,[],segments,0,-1,[],false,stack_trap);
         if !wtype::err_is_ok(e) { return e; }
     }
 
@@ -1531,12 +1574,11 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     }
 
     if cdylib {
-        // Emit PIC lazy-init helper: loads persistent R15/R14/R12/R13 from RW .bss segment,
-        // mmap'ing linear memory 0, initializing globals & active data segments once on first call.
+        // The constructor passes a fresh R15 context. Direct exports use
+        // their persistent context and initialize it lazily on first call.
         let init_lbl = library_init;
         let init_ready_lbl = x64_new_label(a);
         x64_bind(a, init_lbl);
-        if !embedding { x64_lea_rip(a, R15, 3, 0); } // persistent 16 KiB RW state
         x64_mov_rr(a, true, R14, R15);
         x64_add_ri(a, true, R14, 128); // globals base
         x64_mov_rm(a, true, RAX, R15, 48); // initialized flag
@@ -1548,12 +1590,17 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_push(a, R8); x64_push(a, R9);
         let te = x64_init_tables(a, m, traps.table_bounds);
         if !wtype::err_is_ok(te) { return te; }
-        x64_init_memory(a, m, guards, trap_lbl, embedding);
+        x64_init_memory(a, m, guards, allocation, embedding, limit_trap, too_large);
         x64_mov_mr(a, true, R15, 32, R12);
         x64_mov_mr(a, true, R15, 40, R13);
 
         x64_init_globals(a,m,vectors);
         x64_init_data(a,m,true,trap_lbl);
+        if library {
+            for d,i in m.data {
+                if d.mode != wdec::SegmentModeKind.Passive { store_segment_drop(a,m,(m.elements.len+i) as u32); }
+            }
+        }
         x64_mov_ri32(a, RAX, 1);
         x64_mov_mr(a, true, R15, 48, RAX);
         if m.has_start {
@@ -1569,9 +1616,8 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_mov_rm(a, true, R13, R15, 40);
         x64_ret(a);
 
-        // Emit wtime-aot cdylib ABI 8 exports:
-        //   wtime_aot_abi_version() -> 8
-        //   plus a scalar integer wrapper for each exported function
+        // Public ABI 8 exposes Library Protocol v1. The private linker
+        // uses a separate version marker and direct integer wrappers.
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
 
@@ -1581,13 +1627,12 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             syms.push(ElfSym { 0,direct_name.len,a.code.len as u64,direct_code.len as u64 });
             sym_names.append(direct_name);
             a.code.append(direct_code);
+            xl_symbol(a,sym_names,syms,"wtime_aot_abi_version");
+            xl_status(a,8);
+            syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
+        } else {
+            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,sym_names,syms);
         }
-        let abi_off = a.code.len as u64;
-        x64_mov_ri32(a, RAX, 8);
-        x64_ret(a);
-        let ns0 = sym_names.len;
-        sym_names.append("wtime_aot_abi_version");
-        syms.push(ElfSym { name_start: ns0, name_len: 21, code_off: abi_off, size: (a.code.len as u64) - abi_off });
 
         for ex in m.exports {
             if ex.kind == wtype::ExternalKind.Func {
@@ -1595,10 +1640,21 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                 let fn_off = a.code.len as u64;
                 let tidx, _ = wdec::mod_func_type_idx(m, ex.index);
                 let ft = m.subtypes[tidx];
+                if library {
+                    // Legacy direct calls lack an import callback and a way to
+                    // carry multi-value or vector results. Keep only scalar names.
+                    let name = wdec::mod_slice(m,ex.name);
+                    if name.len == 0 || (name.len >= 10 && name[..10] == "wtime_aot_") ||
+                        ft.len2 > 1 || x64_value_slots(m,ft.start1,ft.len1) != ft.len1 ||
+                        x64_value_slots(m,ft.start2,ft.len2) != ft.len2 { continue; }
+                    var nul = false;
+                    for c in name { if c == 0 { nul = true; break; } }
+                    if nul { continue; }
+                }
                 // Save callee-saved regs R12..R15
                 x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+                x64_lea_rip(a,R15,3,0);
                 if embedding {
-                    x64_lea_rip(a,R15,3,0);
                     // Serialize callers, permitting same-thread reentry
                     // from a C callback (notably wtime_error_new).
                     let retry = x64_new_label(a);
@@ -1655,9 +1711,9 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             }
         }
 
-        let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len);
+        let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards);
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
-        emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out);
+        emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards);
         return wtype::err_ok();
     }
 

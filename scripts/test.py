@@ -811,7 +811,7 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     run([aot, str(add_wasm), "--backend", "x64", "--cdylib", "-o", str(add_so)])
     lib = ctypes.CDLL(str(add_so))
     lib.wtime_aot_abi_version.restype = ctypes.c_uint32
-    assert lib.wtime_aot_abi_version() == 8
+    assert lib.wtime_aot_abi_version() == 1  # Library Protocol v1 under ABI 8
     lib.add.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.add.restype = ctypes.c_int32
     assert lib.add(20, 22) == 42
@@ -837,7 +837,7 @@ int main(void) {
        lazy initialization and after the library is ready. */
     return wide(1,2,3,4,5,6,7,8,9,10) != 385 ||
            wide(10,9,8,7,6,5,4,3,2,1) != 220 ||
-           wtime_aot_abi_version() != 8 || add(20, 22) != 42 ||
+           wtime_aot_abi_version() != 1 || add(20, 22) != 42 ||
            bump(5) != 15 || bump(27) != 42 || read_hi() != 0x6948;
 }
 """, encoding="utf-8")

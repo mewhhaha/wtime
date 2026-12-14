@@ -26,12 +26,12 @@ def adapt(source, qemu):
     return body
 
 
-def library_probe(tmp, env, compiler, qemu):
+def library_probe(tmp, env, compiler, qemu, backend="aarch64"):
     """Link the same C client directly to each producer's shared object."""
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/aot"
     wasm = tmp / "library.wasm"
     subprocess.run(["wat2wasm", fixtures / "library.wat", "-o", wasm], env=env, check=True)
-    subprocess.run([compiler, wasm, "--backend", "aarch64", "--cdylib", "-o", tmp / "libcase.so"],
+    subprocess.run([compiler, wasm, "--backend", backend, "--cdylib", "-o", tmp / "libcase.so"],
                    env=env, check=True, timeout=60)
     driver = tmp / "client"
     subprocess.run(["cc", fixtures / "library.c", f"-L{tmp}", "-lcase", f"-Wl,-rpath,{tmp}", "-o", driver],

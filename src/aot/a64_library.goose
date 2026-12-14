@@ -4,6 +4,7 @@ import std;
 import types.types;
 import decode.module;
 import aot.elf;
+import aot.library;
 import aot.a64_asm;
 import aot.a64_host;
 import aot.a64_tables;
@@ -54,31 +55,7 @@ fn a64_metadata(a: A64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSy
     a64_status(a,1);
     a64_symbol(a,names,syms,"wtime_aot_trap_message");
     a64_emit(a,0x53001C00); // uxtb w0,w0
-    let messages: const u8[:][22] = [
-        "Trap: unreachable",
-        "Trap: out of bounds",
-        "Trap: table out of bounds",
-        "Trap: indirect call type mismatch",
-        "Trap: integer divide by zero",
-        "Trap: integer overflow",
-        "Trap: invalid integer conversion",
-        "ResourceLimit: call depth exhausted",
-        "ResourceLimit: memory too large",
-        "ResourceLimit: memory allocation overflow",
-        "ResourceLimit: memory limit",
-        "ResourceLimit: memory allocation failed",
-        "module does not export _start",
-        "Host: function value count mismatch",
-        "'_start' is not a function",
-        "Host: argument type mismatch",
-        "host import result does not fit its declared type",
-        "callback produced results when it shouldn't",
-        "Host: host failure",
-        "program exit",
-        "Host: generator raised StopIteration",
-        "Unsupported CPU ISA",
-    ];
-    for msg,i in messages {
+    for msg,i in LIBRARY_TRAPS {
         let next = a64_new_label(a);
         a64_mov_imm64(a,5,(i+1) as u64);
         a64_cmp(a,0,5,1,next);
@@ -117,10 +94,6 @@ fn a64_handle(a: A64Asm&, active: bool, fail: i64) {
     a64_cmp(a,6,7,1,fail);
 }
 
-fn a64_narrow(k: wtype::ValKind) -> bool {
-    return k == wtype::ValKind.I32 || k == wtype::ValKind.F32;
-}
-
 fn a64_global_api(a: A64Asm&, m: const wdec::Module&, active: bool, set: bool) {
     let bad = a64_new_label(a);
     a64_handle(a,active,bad);
@@ -134,7 +107,7 @@ fn a64_global_api(a: A64Asm&, m: const wdec::Module&, active: bool, set: bool) {
         a64_match_name(a,wdec::mod_slice(m,ex.name),miss);
         let k = ty.value.kind;
         if set {
-            if a64_narrow(k) { a64_mov_rr(a,false,3,3); }
+            if library_narrow(k) { a64_mov_rr(a,false,3,3); }
             a64_str64_uoff(a,3,5,ex.index*8);
         } else {
             a64_ldr64_uoff(a,6,5,ex.index*8);
@@ -229,7 +202,7 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
         let k = m.val_types[ft.start1+ft.len1-1].kind;
         if k == wtype::ValKind.V128 { return false; }
         a64_pop_x22(a,if ft.len1 == 1 && k == wtype::ValKind.Ref { 3 } else { 4 });
-        if a64_narrow(k) { a64_mov_rr(a,false,4,4); }
+        if library_narrow(k) { a64_mov_rr(a,false,4,4); }
         if ft.len1 == 2 {
             if m.val_types[ft.start1].kind != wtype::ValKind.Ref { return false; }
             a64_pop_x22(a,3);
@@ -262,7 +235,7 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     if ft.len2 != 0 {
         let k = m.val_types[ft.start2].kind;
         if k == wtype::ValKind.V128 { return false; }
-        if a64_narrow(k) { a64_mov_rr(a,false,1,1); }
+        if library_narrow(k) { a64_mov_rr(a,false,1,1); }
         a64_push_x22(a,1);
     }
     a64_mov_imm64(a,15,0);
@@ -399,14 +372,14 @@ fn a64_call_api(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], entry: 
         a64_ldr64_uoff(a,24,26,LIB_TABLES);
         a64_library_stacks(a);
         if ty.len1 == 1 {
-            if a64_narrow(m.val_types[ty.start1].kind) { a64_mov_rr(a,false,3,3); }
+            if library_narrow(m.val_types[ty.start1].kind) { a64_mov_rr(a,false,3,3); }
             a64_push_x22(a,3);
         }
         a64_bl(a,funcs[ex.index]);
         a64_cmp(a,15,31,1,a.traps[1]);
         if ty.len2 == 1 {
             a64_pop_x22(a,0);
-            if a64_narrow(m.val_types[ty.start2].kind) { a64_mov_rr(a,false,0,0); }
+            if library_narrow(m.val_types[ty.start2].kind) { a64_mov_rr(a,false,0,0); }
         } else { a64_mov_imm64(a,0,0); }
         a64_b(a,done);
         a64_bind(a,miss);
@@ -438,16 +411,7 @@ fn a64_resume_callback(a: A64Asm&) {
 // below the suspended frames, including a separate operand stack cursor.
 fn a64_fixed_call(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const u8[:], active: bool) {
     let arg = name != "wtime:finish_invocation";
-    var target: i64 = -1;
-    for ex in m.exports {
-        if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != name { continue; }
-        let idx,_ = wdec::mod_func_type_idx(m,ex.index);
-        let ty = m.subtypes[idx];
-        if ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.I32 &&
-            ty.len1 == (if arg { 1 } else { 0 }) && (!arg || m.val_types[ty.start1].kind == wtype::ValKind.I32) {
-            target = funcs[ex.index];
-        }
-    }
+    let target = library_fixed_target(m,funcs,name,arg);
     if target < 0 { a64_status(a,3); return; }
     let fail = a64_new_label(a);
     let deep = a64_new_label(a);

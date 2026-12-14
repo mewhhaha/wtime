@@ -553,3 +553,11 @@ fn x64_memmove(a: X64Asm&) {
     a.code.append("\xf3\xa4");
     x64_bind(a,done);
 }
+
+fn x64_mprotect_rw(a: X64Asm&, failure: i64) {
+    x64_mov_ri32(a, RAX, 10); // SYS_mprotect(RDI, RSI, PROT_READ | PROT_WRITE)
+    x64_mov_ri32(a, RDX, 3);
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, failure);
+}
