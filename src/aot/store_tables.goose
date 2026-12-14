@@ -21,6 +21,13 @@ fn store_ref(a: X64Asm&, index: u32) {
     x64_mov_rm(a,true,RAX,RAX,(8*index) as i32);
 }
 
+// Imported global slots point to the owner’s cell. Defined slots hold
+// the value itself. Both initializers and function bodies use this ABI.
+fn store_global_get(a: X64Asm&, m: const wdec::Module&, index: u32) {
+    x64_mov_rm(a,true,RAX,R14,(8*index) as i32);
+    if index < m.imported_globals { x64_mov_rm(a,true,RAX,RAX,0); }
+}
+
 // Evaluate each initializer exactly once. Nested constructors use the
 // same stack representation and allocation rules as function bodies.
 fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
@@ -31,6 +38,7 @@ fn store_ref_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         let op = ins.opcode;
         if op == 0xd0 { x64_xor_rr(a,false,RAX,RAX); }
         else if op == 0xd2 { store_ref(a,ins.a); }
+        else if op == 0x23 { store_global_get(a,m,ins.a); }
         else if op == 0x41 || op == 0x43 { x64_mov_ri32(a,RAX,ins.a); }
         else if op == 0x42 || op == 0x44 { x64_mov_ri64(a,RAX,ins.u64_val); }
         else if op == 0xfb00 || op == 0xfb01 {

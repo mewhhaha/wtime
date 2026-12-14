@@ -140,7 +140,7 @@ fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
 }
 
 fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
-    if !ty.element.nullable || ty.limits.min > 1048576 { return false; }
+    if ty.limits.min > 1048576 { return false; }
     let tag = store_heap_tag(ty.element.heap.kind);
     if tag == 255 { return false; }
     out.push(if ty.element.nullable { 1 } else { 0 });
@@ -155,11 +155,12 @@ fn store_table_type(out: u8[>..]&, ty: wtype::TableType) -> bool {
 
 // ABI 5 stores one drop flag per segment after the defined globals.
 fn store_drop_base(m: const wdec::Module&) -> u32 {
-    return 256+8*(m.globals.len as u32);
+    return 256+8*(m.imported_globals+(m.globals.len as u32));
 }
 
 fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&) -> bool {
-    if m.imported_funcs+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 1 ||
+    if m.imported_globals > 0 && !store_global_imports_only(m) { return false; }
+    if m.imported_funcs+m.imported_globals+m.imported_memories+m.imported_tables != m.imports.len || m.imported_memories+m.memories.len > 1 ||
         m.tags.len > 0 { return false; }
     var types: u8[>..] = [];
     var sigs: u8[>..] = [];
@@ -188,7 +189,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     }
     // Imported calls could trigger collection while guest references
     // are live on our stack. They need precise stack maps first.
-    if plan.gc && m.imports.len > 0 && !store_declarations_only(m) { return false; }
+    if plan.gc && m.imports.len > 0 && !store_declarations_only(m) && !store_global_imports_only(m) { return false; }
     plan.ctx_bytes = ((store_drop_base(m) as u64)+(m.elements.len as u64)+(m.data.len as u64)+4095)&0xfffffffffffff000;
     if plan.ctx_bytes > 67108864 { return false; }
     out.append("WTST0001");
@@ -216,6 +217,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     // the records by kind in the ABI's storage order.
     binary::write_u32le(out,m.imports.len as u32);
     var funcs: u32 = 0;
+    var globals: u32 = 0;
     var tables: u32 = 0;
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func {
@@ -226,33 +228,44 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             out.push(1);
             binary::write_u32le(out,tables);
             tables += 1;
+        } else if imp.kind == wdec::ImportKindTag.Global {
+            out.push(3);
+            binary::write_u32le(out,globals);
+            globals += 1;
         } else {
             out.push(2);
             binary::write_u32le(out,0);
         }
     }
-    let counts: u32[3] = [funcs,m.imported_memories,tables];
-    let groups: wdec::ImportKindTag[3] = [wdec::ImportKindTag.Func,wdec::ImportKindTag.Memory,wdec::ImportKindTag.Table];
+    let counts: u32[4] = [funcs,globals,m.imported_memories,tables];
+    let groups: wdec::ImportKindTag[4] = [wdec::ImportKindTag.Func,wdec::ImportKindTag.Global,
+        wdec::ImportKindTag.Memory,wdec::ImportKindTag.Table];
     for kind,group in groups {
         binary::write_u32le(out,counts[group]);
+        var index: u32 = 0;
         for imp in m.imports {
             if imp.kind != kind { continue; }
             store_name(out,wdec::mod_slice(m,imp.module_span));
             store_name(out,wdec::mod_slice(m,imp.name_span));
             if group == 0 { binary::write_u32le(out,imp.type_idx); }
             else if group == 1 {
+                if !store_write_value(m,out,imp.global_type.value,plan) { return false; }
+                out.push(if imp.global_type.mutable { 1 } else { 0 });
+                binary::write_u32le(out,256+8*index);
+                index += 1;
+            } else if group == 2 {
                 if !store_memory_type(out,imp.mem_type) { return false; }
             } else if !store_table_type(out,imp.table_type) { return false; }
         }
-        if group == 0 { binary::write_u32le(out,0); } // imported globals
     }
     binary::write_u32le(out,0); // imported tags
     binary::write_u32le(out,m.globals.len as u32);
     for g, i in m.globals {
-        binary::write_u32le(out,i as u32);
+        let idx = globals+(i as u32);
+        binary::write_u32le(out,idx);
         if !store_write_value(m,out,g.ty.value,plan) { return false; }
         out.push(if g.ty.mutable { 1 } else { 0 });
-        binary::write_u32le(out,256+8*(i as u32));
+        binary::write_u32le(out,256+8*idx);
         let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap);
         out.push(if traced { 1 } else { 0 });
     }
@@ -295,7 +308,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if k == wtype::ExternalKind.Func {
                 binary::write_u32le(out,plan.trampolines[plan.func_types[ex.index]]);
             } else if k == wtype::ExternalKind.Global {
-                let ty = m.globals[ex.index].ty;
+                let ty,ok = wdec::mod_global_type(m,ex.index);
+                if !ok { return false; }
                 if !store_write_value(m,out,ty.value,plan) { return false; }
                 out.push(if ty.mutable { 1 } else { 0 });
                 binary::write_u32le(out,256+8*ex.index);

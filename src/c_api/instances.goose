@@ -180,11 +180,11 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     return 0;
 }
 
-// Both instances belong to one Store, which owns the function records
+// Both instances belong to one Store, which owns the records and cells
 // until teardown. Resolve against the provider's actual exported types,
 // never the local type numbers or erased machine signatures.
-fn link_declarations(m: const wdec::Module&, provider: u64, group: const u8[:], refs: u64[>..]&) -> u64 {
-    if !waot::store_declarations_only(m) { return error("unsupported direct Store links"); }
+fn link_provider(m: const wdec::Module&, provider: u64, group: const u8[:], refs: u64[>..]&) -> u64 {
+    if !waot::store_declarations_only(m) && !waot::store_global_imports_only(m) { return error("unsupported direct Store links"); }
     let slot = load(provider+8);
     let mod = load(slot+MODULE);
     var source = wdec::Module {};
@@ -202,13 +202,27 @@ fn link_declarations(m: const wdec::Module&, provider: u64, group: const u8[:], 
     if !wtype::err_is_ok(from) { return error("invalid native Store provider types"); }
     let to = wrt::intern_module_types(eng,m);
     if !wtype::err_is_ok(to) { return error("invalid native Store types"); }
-    let table = load(load(slot+FRAME)+(wwasi::CTX as u64)+160);
+    let ctx = load(slot+FRAME)+(wwasi::CTX as u64);
+    let table = load(ctx+160);
     for imp in m.imports {
         if wdec::mod_slice(m,imp.module_span) != group { return error("unknown import group"); }
         let name = wdec::mod_slice(m,imp.name_span);
         var found = false;
         for ex in source.exports {
             if wdec::mod_slice(source,ex.name) != name { continue; }
+            if imp.kind == wdec::ImportKindTag.Global {
+                if ex.kind != wtype::ExternalKind.Global { return error("incompatible import type"); }
+                let ty,valid = wdec::mod_global_type(source,ex.index);
+                if !valid || ty.mutable != imp.global_type.mutable || ty.value.kind != imp.global_type.value.kind {
+                    return error("incompatible import type");
+                }
+                let off = meta.global_offsets[ex.index] as u64;
+                if off < 240 || off+8 > meta.ctx_bytes { return error("invalid native Store global"); }
+                // Follow re-exports to the original cell so writes stay visible.
+                refs.push(if ex.index < source.imported_globals { load(ctx+off) } else { ctx+off });
+                found = true;
+                break;
+            }
             if ex.kind != wtype::ExternalKind.Func { return error("incompatible import type"); }
             let actual = wrt::CanonicalTypeId { eng.engine_id,eng.canonical_ids[meta.func_types[ex.index]] };
             let wanted = wrt::CanonicalTypeId { eng.engine_id,eng.canonical_ids[source.subtypes.len+imp.type_idx] };
@@ -218,7 +232,7 @@ fn link_declarations(m: const wdec::Module&, provider: u64, group: const u8[:], 
             found = true;
             break;
         }
-        if !found { return error("unknown function import"); }
+        if !found { return error("unknown import"); }
     }
     return 0;
 }
@@ -233,7 +247,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
-    if m.imported_funcs != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
+    if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0) || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
         meta.exceptions || meta.threads || meta.continuations {
         return error("unsupported native Store features");
     }
@@ -241,7 +255,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     var state = wrt::Store {};
     var refs: u64[>..] = [];
     if provider != 0 {
-        let invalid = link_declarations(m,provider,group,refs);
+        let invalid = link_provider(m,provider,group,refs);
         if invalid != 0 { return invalid; }
     } else if m.imports.len > 0 {
         let bindings = alloc(8+8*(m.imports.len as u64));

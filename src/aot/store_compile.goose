@@ -41,7 +41,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
         if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs { return false; }
     }
     for g in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref { continue; }
+        if g.ty.value.kind == wtype::ValKind.Ref || (g.init.len == 2 && m.insns[g.init.start].opcode == 0x23) { continue; }
         if g.init.len != 2 || (m.insns[g.init.start].opcode < 0x41 || m.insns[g.init.start].opcode > 0x44) { return false; }
     }
     for d in m.data {
@@ -79,10 +79,10 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     x64_add_ri(a,true,R14,256);
     let alloc_fail = x64_new_label(a);
     for g,i in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref {
+        if g.ty.value.kind == wtype::ValKind.Ref || m.insns[g.init.start].opcode == 0x23 {
             if !store_ref_expr(a,m,g.init,plan,alloc_fail,spectre) { return false; }
         } else { x64_mov_ri64(a,RAX,eval_simple_const_u64(m,g.init)); }
-        x64_mov_mr(a,true,R14,(i*8) as i32,RAX);
+        x64_mov_mr(a,true,R14,((m.imported_globals+i)*8) as i32,RAX);
     }
     if !store_init_tables(a,m,table_trap,spectre,plan,alloc_fail) { return false; }
     for d,i in m.data {

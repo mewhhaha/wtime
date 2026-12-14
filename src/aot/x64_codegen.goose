@@ -673,13 +673,16 @@ fn x64_compile_func(
                 if op == 0x21 { x64_add_ri(a, true, RSP, if vector { 16 } else { 8 }); }
             }
         } else if op == 0x23 {
-            let disp = ((ins.a as i64) * 8) as! i32;
-            x64_mov_rm(a, true, RAX, R14, disp);
+            if store { store_global_get(a,m,ins.a); }
+            else { x64_mov_rm(a,true,RAX,R14,((ins.a as i64)*8) as! i32); }
             x64_push(a, RAX);
         } else if op == 0x24 {
             let disp = ((ins.a as i64) * 8) as! i32;
             x64_pop(a, RAX);
-            x64_mov_mr(a, true, R14, disp, RAX);
+            if store && ins.a < m.imported_globals {
+                x64_mov_rm(a,true,RDX,R14,disp);
+                x64_mov_mr(a,true,RDX,0,RAX);
+            } else { x64_mov_mr(a,true,R14,disp,RAX); }
         } else if op >= 0x28 && op <= 0x35 {
             x64_pop(a, RAX);
             var w: u64 = 4;

@@ -91,3 +91,13 @@ fn store_declarations_only(m: const wdec::Module&) -> bool {
         m.exports.len == 0 && !m.has_start && m.globals.len == 0 && m.tables.len == 0 &&
         m.tags.len == 0 && m.memories.len == 0 && m.elements.len == 0 && m.data.len == 0;
 }
+
+// Scalar globals can be shared across isolated heaps. Their addresses
+// remain stable and neither their reads nor writes invoke guest code.
+fn store_global_imports_only(m: const wdec::Module&) -> bool {
+    if m.imported_globals == 0 || m.imported_globals != m.imports.len { return false; }
+    for imp in m.imports {
+        if store_scalar(imp.global_type.value.kind) == 255 { return false; }
+    }
+    return true;
+}

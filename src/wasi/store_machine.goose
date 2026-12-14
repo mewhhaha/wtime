@@ -105,9 +105,10 @@ struct FrameBounds {
 fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&, linked: bool = false) -> bool {
     if m.tables.len != meta.table_caps.len || m.tables.len+m.imported_tables > 100 { return false; }
     if meta.elem_bytes > 16777216 || (meta.elem_bytes != 0 && !meta.gc) { return false; }
+    if m.imported_globals > 0 && (!linked || !waot::store_global_imports_only(m)) { return false; }
     if meta.gc {
         // Only isolated struct and array heaps have a native allocation layout so far.
-        if m.imports.len > 0 && (!linked || !waot::store_declarations_only(m)) { return false; }
+        if m.imports.len > m.imported_globals && (!linked || !waot::store_declarations_only(m)) { return false; }
         for ty,i in m.subtypes {
             if waot::store_type_depth(m.subtypes,i) < 0 { return false; }
             if ty.has_descriptor || ty.has_describes { return false; }
@@ -118,15 +119,15 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
         for g,i in m.globals {
             // The Rust compiler uses -1 when it folds a constant
             // global into the code and omits its context slot.
-            if !g.ty.mutable && meta.global_offsets[i] == 0xffffffff { continue; }
-            if (meta.global_offsets[i] as u64)+8 > meta.ctx_bytes { return false; }
+            if !g.ty.mutable && meta.global_offsets[m.imported_globals+i] == 0xffffffff { continue; }
+            if (meta.global_offsets[m.imported_globals+i] as u64)+8 > meta.ctx_bytes { return false; }
         }
     }
     var total: u64 = 0;
     for t,i in m.tables {
         let kind = t.ty.element.heap.kind;
         let tag = waot::store_heap_tag(kind);
-        if !t.ty.element.nullable || tag == 255 || (tag >= 3 && !meta.gc) { return false; }
+        if tag == 255 || (tag >= 3 && !meta.gc) { return false; }
         total += meta.table_caps[i];
         if total > 10000000 { return false; }
     }
@@ -220,7 +221,8 @@ fn native_gc_heap(m: const wdec::Module&, meta: const waot::StoreMeta&, bounds: 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
     linked: const u64[:] = []) -> bool {
-    if linked.len > 0 && (linked.len != m.imported_funcs || !waot::store_declarations_only(m)) {
+    if (linked.len > 0 || m.imported_globals > 0) && (linked.len != m.imports.len ||
+        (!waot::store_declarations_only(m) && !waot::store_global_imports_only(m))) {
         error.append("unsupported direct Store links");
         return false;
     }
@@ -257,6 +259,14 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     put64(f,CTX+160,base+(refs as u64));
     put64(f,CTX+168,base+384);
     put64(f,CTX+216,base+392);
+    for i in m.imported_globals {
+        let off = meta.global_offsets[i] as i64;
+        if off < 240 || off+8 > (meta.ctx_bytes as i64) || linked[i] == 0 {
+            error.append("invalid native Store global slot");
+            return false;
+        }
+        put64(f,CTX+off,linked[i]);
+    }
     let count = m.imported_tables+m.tables.len;
     if count > 0 {
         put64(f,CTX+200,base+(bounds.tables as u64));

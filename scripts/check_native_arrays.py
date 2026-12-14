@@ -15,7 +15,7 @@ from check_native_scalars import ROOT, bindings, message, replay
 
 # These hash-locked scripts use a single-line invocation syntax. Restrict
 # the parser to that subset and require an exact command count.
-CONST = r"\((i32|f32)\.const (-?(?:0x[\da-f]+|\d+))\)"
+CONST = r"\((i32|f32)\.const (-?(?:0x[\da-f_]+|\d+))\)"
 ACTION = re.compile(r'\((assert_return|assert_trap) \(invoke "([^"]+)"((?: \([^()]*\))*)\)(.*)\)$')
 
 
@@ -43,12 +43,12 @@ def values(text):
 
 def action(line, number, module, native_refs):
     if line.startswith("(invoke "):
-        m = re.fullmatch(r'\(invoke "(init|test-sub|test-canon)"( \(ref.extern 0\))?\)', line)
+        m = re.fullmatch(r'\(invoke "([^"]+)"((?: \([^()]*\))*)\)', line)
         if not m:
             raise ValueError(line)
         return {"type": "action", "line": number, "expected": [],
                 "action": {"type": "invoke", "field": m[1],
-                           "args": [{"type": "externref", "value": "0"}] if m[2] else []}}
+                           "args": values(m[2])}}
     op, field, args, expected = ACTION.fullmatch(line).groups()
     cmd = {"type": op, "line": number, "action": {"type": "invoke", "field": field, "args": values(args)}}
     if op == "assert_trap":
@@ -61,6 +61,7 @@ def action(line, number, module, native_refs):
         # element segment reads, as trap 2. Compare the C-visible text.
         cmd["text"] = {
             "uninitialized element": "indirect call type mismatch",
+            "null i31 reference": "indirect call type mismatch",
             "null reference": "indirect call type mismatch",
             "cast failure": "indirect call type mismatch",
             "null structure reference": "indirect call type mismatch",
