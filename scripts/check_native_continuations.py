@@ -134,8 +134,8 @@ def compile_images(libpath, scripts, fixtures):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(module=71, assert_invalid=65)
-    print(f"{libpath}: 47 locked modules, one provider and 21 supplemental modules compiled, 65 invalid binaries rejected")
+    assert counts == Counter(module=73, assert_invalid=65)
+    print(f"{libpath}: 47 locked modules, one provider and 25 supplemental modules compiled, 65 invalid binaries rejected")
 
 
 def values(text):
@@ -271,7 +271,8 @@ def c_calls(library, cases):
 
 def callback_fixtures(root, tmp, conf):
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
-    fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested")}
+    fixtures = {key: ROOT / f"tests/fixtures/c-api/continuation-{key}.wat" for key in ("lifetime", "bound", "nested", "tables")}
+    fixtures["functions"] = ROOT / "tests/fixtures/c-api/core.wat"
     for keys, name in (
         (("chained",), "cont_bind_chained_with_gc_structs_and_v128"),
         (("callback",), "cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw"),
@@ -480,7 +481,23 @@ def c_snapshots(libraries, image, case):
             cleanup.callback(lib.wtime_snapshot_delete, snap)
             return message(lib, lib.wtime_store_restore_snapshot(store, snap))
 
-        if case in ("bound", "nested"):
+        if case == "functions":
+            initial = [capture(*client[:2]) for client in clients]
+            for client in clients:
+                call(*client, b"extend", 1)
+                call(*client, b"indirect", 42)
+            grown = [capture(*client[:2]) for client in clients]
+            assert content(initial[0]) == content(initial[1])
+            assert content(grown[0]) == content(grown[1])
+            for client, before, after in zip(clients, reversed(initial), reversed(grown)):
+                assert restore(client, before) is None
+                assert content(capture(*client[:2])) == content(before)
+                assert restore(client, after) is None
+                call(*client, b"indirect", 42)
+            print("Both hosts exchanged a grown function table and restored its original length")
+            return
+
+        if case in ("bound", "nested", "tables"):
             for client in clients:
                 call(*client, b"bind", arg=10)
             bound = [capture(lib, store) for lib, store, _ in clients]
@@ -676,7 +693,7 @@ if __name__ == "__main__":
             replay(goose, cases)
             forced_collections(goose, fixtures, other)
             stack_lifetime(goose, fixtures, cases)
-            for case in ("pool", "restore", "bound", "nested", "typed"):
+            for case in ("pool", "restore", "bound", "nested", "tables", "functions", "typed"):
                 c_snapshots(libraries, fixtures[case].with_suffix(".cwasm").read_bytes(), case)
             if not other:
                 for key in ("callee", "caller"):

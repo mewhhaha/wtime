@@ -9,6 +9,7 @@ import aot.store_metadata;
 import aot.store_elf;
 import c_api.fibers;
 import c_api.cont_snapshot;
+import c_api.table_snapshot;
 import wasi.store_cont;
 import wasi.store_machine;
 import c_api.errors;
@@ -92,8 +93,8 @@ fn snapshot_resources(slot: u64, restore: bool) -> u64 {
         return error(str("cannot ",op," StoreSnapshot while live suspended stack-switching continuation fibers exist"));
     }
     if load(slot+EXTRA_MEMORIES) != 0 || load(slot+BINDINGS) != 0 || load(frame+464) != 0 ||
-        load(frame+(wwasi::CTX as u64)+200) != 0 { return error(UNSUPPORTED); }
-    if image == 0 { return if load(frame) != 0 { error(UNSUPPORTED) } else { 0 }; }
+        load(frame+(wwasi::CTX as u64)+184) != 0 { return error(UNSUPPORTED); }
+    if image == 0 && load(frame+(wwasi::CTX as u64)+200) == 0 { return if load(frame) != 0 { error(UNSUPPORTED) } else { 0 }; }
     if load(frame) != 0 && load(frame)+(wwasi::GC_HEAP_BYTES as u64) != load(frame+8) { return error(UNSUPPORTED); }
     return 0;
 }
@@ -106,15 +107,18 @@ fn snapshot_module(slot: u64, m: wdec::Module&, meta: waot::StoreMeta&, code: wa
     return descriptor(mod,raw,m,meta,code) && m.imports.len == 0;
 }
 
-fn capture_scheduler(slot: u64, owner: u32, type_base: u32, tail: u8[>..]&) -> u64 {
+fn capture_references(slot: u64, owner: u32, type_base: u32, tables: u8[>..]&, tail: u8[>..]&) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
     if !snapshot_module(slot,m,meta,code) { return error(UNSUPPORTED); }
     let ctx = load(slot+FRAME)+(wwasi::CTX as u64);
     var problem: u64 = 0;
+    var roots: u64[>..] = [];
+    let table_error = capture_tables(m,meta,ctx,owner,roots,tables);
+    if table_error.len != 0 { return error(table_error); }
     fn capture(fs: wwasi::FiberStore&) -> i64 {
-        let msg = capture_continuations(fs,m,meta,ctx,owner,type_base,tail);
+        let msg = capture_continuations(fs,m,meta,ctx,owner,type_base,roots,tail);
         if msg.len != 0 { problem = error(msg); }
         return 0;
     }
@@ -138,13 +142,15 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     var memories: u32 = 0;
     var next_type: u32 = 0;
     var cont: u8[>..] = [];
+    var tables: u8[>..] = [];
+    binary::write_u32le(tables,0);
     var schedulers: i64 = 0;
     for slot,i in slots {
         let unsupported = snapshot_resources(slot,false);
         if unsupported != 0 { return propagate(err,unsupported); }
-        if load(slot+FIBERS) != 0 {
-            schedulers += 1;
-            let e = capture_scheduler(slot,i as u32,next_type,cont);
+        if load(slot+FIBERS) != 0 { schedulers += 1; }
+        if load(slot+FIBERS) != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 {
+            let e = capture_references(slot,i as u32,next_type,tables,cont);
             if e != 0 { return propagate(err,e); }
         }
         let mod = load(slot+MODULE);
@@ -194,15 +200,17 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
         }
         wwasi::put32(out,at,count);
     }
-    // Empty shared memories, tables, standalone globals, host types,
+    // Empty shared memories, standalone globals, host types,
     // weak references, ephemerons, extern arena and roots.
-    if out.len > SNAP_LIMIT-100-cont.len { return fail(err,"snapshot exceeds embedding buffer limit"); }
-    if cont.len == 0 { out.resize(out.len+68,0); }
+    if out.len > SNAP_LIMIT-96-cont.len-tables.len { return fail(err,"snapshot exceeds embedding buffer limit"); }
+    binary::write_u32le(out,0);
+    out.append(tables);
+    if cont.len == 0 { out.resize(out.len+60,0); }
     else {
         // C instances own independent arenas. A nonempty wire arena must
         // have a single owner until cross-instance continuations can link.
         if schedulers != 1 { return fail(err,UNSUPPORTED); }
-        out.resize(out.len+60,0);
+        out.resize(out.len+52,0);
         out.append(cont);
     }
     var digest: u8[>..] = [];
@@ -235,6 +243,7 @@ export fn wtime_snapshot_to_bytes(handle: u64, out: u64) -> u64 {
 root struct SnapshotIndex {
     instances: i64[>..] = [],
     memories: i64[>..] = [],
+    tables: TableWire[>..] = [],
     continuations: ContSlot[>..] = [],
     free: u32[>..] = [],
 }
@@ -295,8 +304,12 @@ fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
         }
     }
     if end-at < 68 { return error(EOF_TEXT); }
-    if !all_zero(data[at..at+60]) { return error(UNSUPPORTED); }
-    let invalid = index_continuations(data[..end],at+60,index.continuations,index.free);
+    if binary::u32le(data,at) != 0 { return error(UNSUPPORTED); }
+    let next, msg = index_tables(data[..end],at+4,index.tables);
+    if msg.len != 0 { return error(msg); }
+    if end-next < 60 { return error(EOF_TEXT); }
+    if !all_zero(data[next..next+52]) { return error(UNSUPPORTED); }
+    let invalid = index_continuations(data[..end],next+52,index.continuations,index.free);
     if invalid.len != 0 { return error(invalid); }
     return 0;
 }
@@ -314,8 +327,8 @@ export fn wtime_snapshot_from_bytes(ptr: u64, n: u64, err: u64) -> u64 {
 
 // Resolve every function against the destination instance. Only publish
 // the private scheduler image once all modules and memories are checked.
-fn prepare_scheduler(slot: u64, owner: u32, data: const u8[:], index: const SnapshotIndex&,
-    incoming: const u8[:], bytes: u8[>..]&) -> u64 {
+fn prepare_references(slot: u64, owner: u32, data: const u8[:], index: const SnapshotIndex&,
+    incoming: const u8[:], tables: TableRestore&, bytes: u8[>..]&) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -324,9 +337,15 @@ fn prepare_scheduler(slot: u64, owner: u32, data: const u8[:], index: const Snap
     var problem: u64 = 0;
     fn prepare(fs: wwasi::FiberStore&) -> i64 {
         if !wwasi::fiber_link(fs,m,meta,code,ctx) { return 1; }
-        let msg = restore_continuations(fs,m,meta,ctx,owner,data,index.instances[owner]+36,incoming,index.continuations,index.free);
+        if load(slot+FIBERS) != 0 {
+            let msg = restore_continuations(fs,m,meta,ctx,owner,data,index.instances[owner]+36,index.continuations,index.free);
+            if msg.len != 0 { problem = error(msg); return 0; }
+            fiber_bytes(fs,bytes);
+        }
+        let invalid = check_reference_globals(fs,m,meta,incoming);
+        if invalid.len != 0 { problem = error(invalid); return 0; }
+        let msg = prepare_tables(fs,m,meta,ctx,owner,data,index.tables,tables);
         if msg.len != 0 { problem = error(msg); }
-        else { fiber_bytes(fs,bytes); }
         return 0;
     }
     if empty_fibers(prepare) != 0 { return error(UNSUPPORTED); }
@@ -347,6 +366,7 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     if slots.len != index.instances.len {
         return error(str("StoreSnapshot instance count mismatch: expected ",index.instances.len,", got ",slots.len));
     }
+    var tables = TableRestore {};
     var scheduler: u64 = 0;
     var staged: u8[>..] = [];
     // Validate the entire destination layout before mutating any data.
@@ -362,17 +382,18 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
         let unsupported = snapshot_resources(slot,true);
         if unsupported != 0 { return unsupported; }
         let image = load(slot+FIBERS);
-        if image != 0 {
+        if image != 0 || load(load(slot+FRAME)+(wwasi::CTX as u64)+200) != 0 {
             let n = binary::u32le(data,tail+4) as i64;
-            let replace = index.continuations.len != 0 || load(image+FIBER_STATE) != 0;
+            let replace = image != 0 && (index.continuations.len != 0 || load(image+FIBER_STATE) != 0);
             if replace && scheduler != 0 { return error(UNSUPPORTED); }
             var bytes: u8[>..] = [];
-            let failure = prepare_scheduler(slot,i as u32,data,index,data[tail+8..tail+8+n],bytes);
+            let failure = prepare_references(slot,i as u32,data,index,data[tail+8..tail+8+n],tables,bytes);
             if failure != 0 { return failure; }
             if replace { scheduler = slot+FIBERS; staged.append(bytes); }
         }
         if load(slot+MEMORY) != 0 { memories.push(slot); }
     }
+    if tables.targets.len != index.tables.len { return error(TABLE_COUNT); }
     if scheduler == 0 && index.continuations.len != 0 { return error(LAYOUT_MISMATCH); }
     if memories.len != index.memories.len {
         return error("StoreSnapshot resource count does not match destination Store");
@@ -402,6 +423,7 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
         release(load(scheduler));
         save(scheduler,ptr);
     }
+    publish_tables(tables);
     for slot,i in slots {
         let start = index.instances[i];
         let tail = start+44+4*(load(slot+CANON_COUNT) as i64);

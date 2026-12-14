@@ -1,0 +1,27 @@
+(module
+  (type $step (func (param i32) (result i32)))
+  (type $inner (cont $step))
+  (type $work (func (param i32 i32) (result i32)))
+  (type $outer (cont $work))
+  (table $starts 1 4 (ref null $inner))
+  (table $funcs 1 4 funcref)
+  (func $sum (type $work) (i32.add (local.get 0) (local.get 1)))
+  (func $inc (type $step) (i32.add (local.get 0) (i32.const 23)))
+  (elem declare func $sum $inc)
+  (func (export "bind") (param i32)
+    ;; No global holds either reference. Binding twice grows both tables.
+    (drop (table.grow $starts
+      (cont.bind $outer $inner (local.get 0) (cont.new $outer (ref.func $sum)))
+      (i32.const 1)))
+    (drop (table.grow $funcs (ref.func $inc) (i32.const 1)))
+    (if (i32.gt_u (table.size $funcs) (i32.const 2))
+      (then
+        (table.set $funcs (i32.const 0) (ref.func $inc))
+        (table.set $funcs (i32.const 1) (ref.null func)))))
+  (func (export "finish") (param i32) (result i32)
+    (if (i32.ne (table.size $starts) (i32.const 2)) (then unreachable))
+    (if (i32.ne (table.size $funcs) (i32.const 2)) (then unreachable))
+    (if (i32.eqz (ref.is_null (table.get $funcs (i32.const 0)))) (then unreachable))
+    (call_indirect $funcs (type $step)
+      (resume $inner (local.get 0) (table.get $starts (i32.const 1)))
+      (i32.const 1))))

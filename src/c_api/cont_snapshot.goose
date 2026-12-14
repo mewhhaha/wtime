@@ -107,11 +107,14 @@ fn mark_bound(fs: const wwasi::FiberStore&, key: u64, seen: bool[:], work: i64[>
 }
 
 fn capture_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&,
-    ctx: u64, owner: u32, type_base: u32, out: u8[>..]&) -> const u8[:] {
+    ctx: u64, owner: u32, type_base: u32, roots: const u64[:], out: u8[>..]&) -> const u8[:] {
     var seen: bool[>..] = [];
     seen.resize(fs.handles.len,false);
     var work: i64[>..] = [];
-    var present = false;
+    for key in roots {
+        if !mark_bound(fs,key,seen,work) { return CONT_LAYOUT; }
+    }
+    var present = roots.len != 0;
     for g,i in m.globals {
         if g.ty.value.kind != wtype::ValKind.Ref { continue; }
         let off = meta.global_offsets[i] as u64;
@@ -284,7 +287,7 @@ fn restore_start(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const wao
 }
 
 fn restore_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&,
-    ctx: u64, owner: u32, data: const u8[:], types: i64, incoming: const u8[:],
+    ctx: u64, owner: u32, data: const u8[:], types: i64,
     slots: const ContSlot[:], free: const u32[:]) -> const u8[:] {
     // All handles must be present before checking references between
     // bound arguments, including references to later arena slots.
@@ -305,6 +308,11 @@ fn restore_continuations(fs: wwasi::FiberStore&, m: const wdec::Module&, meta: c
         let err = restore_start(fs,m,meta,ctx,owner,data,slot,i);
         if err.len != 0 { return err; }
     }
+    return "";
+}
+
+fn check_reference_globals(fs: const wwasi::FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&,
+    incoming: const u8[:]) -> const u8[:] {
     for g,i in m.globals {
         if g.ty.value.kind != wtype::ValKind.Ref { continue; }
         let off = meta.global_offsets[i] as i64;
