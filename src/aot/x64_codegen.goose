@@ -241,6 +241,7 @@ fn x64_compile_func(
 
     let fn_lbl = if inline_body { x64_new_label(a) } else { func_lbls[(m.imported_funcs as i64) + body_idx] };
     x64_bind(a, fn_lbl);
+    a.frame_push = -1;
     let recording = pgo.path.len != 0;
     let store = store_stack_trap >= 0;
     let optimize = !store && !recording && (!pgo.mixed || pgo.hot[body_idx]);
@@ -277,12 +278,14 @@ fn x64_compile_func(
         if a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
             if store_integer_leaf(a,m,body_idx,incoming) {
+                a.frame_end = a.code.len;
                 host_return(a,incoming/8,true);
                 return wtype::err_ok();
             }
             a.code.resize(start,0);
         }
     }
+    a.frame_push = a.code.len;
     // Prologue: save RBP, set RBP = RSP, allocate local slots
     x64_push(a, RBP);
     x64_mov_rr(a, true, RBP, RSP);
@@ -1167,6 +1170,7 @@ fn x64_compile_func(
         if memory != 0 { store_mem_regs(a); }
     }
 
+    a.frame_end = a.code.len;
     x64_bind(a, epilogue_lbl);
     if result_slots <= 1 {
         if result_slots == 1 { x64_pop(a, RAX); }

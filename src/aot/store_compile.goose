@@ -20,6 +20,7 @@ import aot.store_tables;
 import aot.store_segments;
 import aot.store_encode;
 import aot.store_object;
+import aot.store_dwarf;
 import aot.serialized;
 import runtime.digest;
 import runtime.budget;
@@ -169,6 +170,8 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     let fuel = profile.fuel;
     let m = eng.pool;
     var a = X64Asm {};
+    var debug: DebugDefinition[>..] = [];
+    a.debug_info = profile.debug_info;
     a.optimize_store = get_opt_level(profile) != OptLevel.None;
     a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
@@ -290,12 +293,19 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
         }
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
+        let save = a.code.len;
         store_definition(a,m,m.subtypes[id],labels[idx],done);
-        if session.enabled && session_reuse(session,a,m,i,labels[idx],costs) { continue; }
-        let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
-        let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
-        if !wtype::err_is_ok(err) { return false; }
-        if session.enabled { session_save(session,a,base); }
+        let body = a.code.len;
+        if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
+            let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
+            let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
+            if !wtype::err_is_ok(err) { return false; }
+            if session.enabled { session_save(session,a,base); }
+        }
+        if profile.debug_info {
+            debug.push(DebugDefinition { a.labels[lbl],save,body,a.frame_push,a.frame_end,
+                a.code.len,idx,m.bodies[i].body_span.start as i64 });
+        }
     }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
@@ -367,7 +377,7 @@ fn store_emit(session: StoreSession&, eng: const wrt::Engine&, profile: StorePro
     if plan.threads { flags = flags|4; }
     if plan.continuations { flags = flags|16; }
     let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
-    return store_object(a,getter,elf);
+    return store_object(a,getter,elf,debug);
 }
 
 fn store_quoted_name(out: u8[>..]&, name: const u8[:]) {

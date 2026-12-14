@@ -16,6 +16,21 @@ fn main() {
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(2); }
+    if (argv.len == 4 || argv.len == 5) && argv[3] == "--debug-info" {
+        profile.debug_info = true;
+        var image: u8[>..] = [];
+        if argv.len == 5 {
+            var session = waot::StoreSession {};
+            var previous: u8[>..] = [];
+            if !read_file(argv[4],previous) ||
+                !waot::store_precompile_resident(session,previous,profile,image,error) { exit(2); }
+            image.clear();
+            if !waot::store_precompile_resident(session,raw,profile,image,error) { write_stderr(error); exit(1); }
+            print(session.reused);
+        } else if !waot::store_precompile(raw,profile,image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
+    }
     if argv.len == 5 && (argv[3] == "--opt-level" || argv[3] == "--cranelift-opt-level") {
         var level = waot::OptLevel.Speed;
         if argv[4] == "ShortRun" { level = waot::OptLevel.ShortRun; }

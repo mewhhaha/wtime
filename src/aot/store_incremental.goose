@@ -62,8 +62,9 @@ struct BodyStart {
     roots: i64,
 }
 
-// Each record includes a body key, four counts, text, external fixups,
-// return-PC maps and root displacements. Validate before mutating a.
+// A record holds a body key, four counts, optional frame offsets, text,
+// external fixups, return-PC maps and root displacements. Check the
+// complete record before committing a hit to the assembler.
 fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
                  label: i64, costs: const u64[:]) -> bool {
     let b = m.bodies[i];
@@ -84,7 +85,8 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     let nf = binary::u32le(data,p+36) as i64;
     let nm = binary::u32le(data,p+40) as i64;
     let nr = binary::u32le(data,p+44) as i64;
-    let fixes = p+48+n;
+    let text = p+48+(if a.debug_info { 8 } else { 0 });
+    let fixes = text+n;
     let maps = fixes+12*nf;
     let roots = maps+16*nm;
     let end = roots+4*nr;
@@ -103,8 +105,17 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
         if binary::u32le(data,q) > n || (binary::u32le(data,q+8) as i64)+binary::u32le(data,q+12) > nr { return false; }
     }
     let base = a.code.len;
+    if a.debug_info {
+        let saved = binary::u32le(data,p+48);
+        let end_pc = binary::u32le(data,p+52);
+        if end_pc > n || end_pc == 0 || (saved != 0xffffffff && (saved as i64)+4 > end_pc) {
+            return false;
+        }
+        a.frame_push = if saved == 0xffffffff { -1 } else { base+saved };
+        a.frame_end = base+end_pc;
+    }
     x64_bind(a,label);
-    a.code.append(data[p+48..fixes]);
+    a.code.append(data[text..fixes]);
     for j in nf {
         let q = fixes+12*j;
         a.fixups.push(X64Fixup { base+binary::u32le(data,q),binary::u32le(data,q+4) as i64,binary::u32le(data,q+8) as u8 });
@@ -131,6 +142,10 @@ fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
     binary::write_u32le(s.next,count);
     binary::write_u32le(s.next,((a.safepoints.len-b.maps)/16) as u32);
     binary::write_u32le(s.next,(a.roots.len-b.roots) as u32);
+    if a.debug_info {
+        binary::write_u32le(s.next,if a.frame_push < 0 { 0xffffffff } else { (a.frame_push-b.code) as u32 });
+        binary::write_u32le(s.next,(a.frame_end-b.code) as u32);
+    }
     let start = s.next.len;
     s.next.append(a.code[b.code..]);
     for fx in a.fixups[b.fixes..] {

@@ -4,6 +4,7 @@ import std;
 import binary;
 import aot.elf;
 import aot.x64_asm;
+import aot.store_dwarf;
 
 // ELF headers and a single dynamic symbol precede the Store's read-only
 // data. Virtual addresses are file offsets. There are no relocations.
@@ -23,8 +24,13 @@ fn store_dynamic(out: u8[>..]&, tag: u64, value: u64) {
     binary::write_u64le(out,value);
 }
 
-fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
-    let ro_end = STORE_RO+(a.rodata.len as u64);
+fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&, debug: const DebugDefinition[:]) -> bool {
+    var frames: u8[>..] = [];
+    var lines: u8[>..] = [];
+    let data_end = STORE_RO+(a.rodata.len as u64);
+    let frame_addr = align_up(data_end,8);
+    if a.debug_info { dwarf_frames(debug,frames); }
+    let ro_end = if a.debug_info { frame_addr+(frames.len as u64) } else { data_end };
     let code = align_up(ro_end,4096);
     let size = a.code.len as u64;
     let rw = align_up(code+size,4096);
@@ -47,11 +53,18 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
     elf_section(sections,".dynstr",3,2,names,name.len as u64,1,0,0,0);
     elf_section(sections,".hash",5,2,hash,20,4,2,0,4);
     elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16);
-    elf_section(sections,".rodata",1,2,STORE_RO,ro_end-STORE_RO,16,0,0,0);
+    elf_section(sections,".rodata",1,2,STORE_RO,data_end-STORE_RO,16,0,0,0);
+    if a.debug_info {
+        dwarf_relocate(frames,frame_addr,code);
+        dwarf_lines(debug,code,lines);
+        elf_section(sections,".eh_frame",1,2,frame_addr,frames.len as u64,8,0,0,0);
+        elf_section(sections,".debug_line",1,0,rw+96,lines.len as u64,1,0,0,0);
+    }
+    let strings = rw+96+(lines.len as u64);
     let shstr = ".shstrtab";
     let length = (sections.names.len+shstr.len+1) as u64;
-    elf_section(sections,shstr,3,0,rw+96,length,1,0,0,0);
-    let shoff = align_up(rw+96+length,8);
+    elf_section(sections,shstr,3,0,strings,length,1,0,0,0);
+    let shoff = align_up(strings+length,8);
     let shnum = (sections.headers.len/64) as u16;
     out.append("\x7fELF\x02\x01\x01");
     push_zeros(out,9);
@@ -84,6 +97,10 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
     out.append(name);
     out.resize(STORE_RO as i64,0);
     out.append(a.rodata);
+    if a.debug_info {
+        out.resize(frame_addr as i64,0);
+        out.append(frames);
+    }
     out.resize(code as i64,0);
     out.append(a.code);
     out.resize(rw as i64,0);
@@ -93,6 +110,7 @@ fn store_object(a: X64Asm&, entry: i64, out: u8[>..]&) -> bool {
     store_dynamic(out,10,name.len as u64);
     store_dynamic(out,11,24);
     store_dynamic(out,0,0);
+    out.append(lines);
     out.append(sections.names);
     out.resize(shoff as i64,0);
     out.append(sections.headers);

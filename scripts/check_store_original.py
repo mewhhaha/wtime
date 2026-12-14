@@ -366,6 +366,7 @@ def store_options(source):
 
 
 RUNTIME_CASES = (
+    "debug_info_emits_eh_frame_and_debug_line_and_executes",
     "native_backedge_fuel_traps_preserves_remainder_refuels_and_resumes",
     "profiler_jitdump_emits_valid_hardened_jitd_and_rejects_symlink_and_fifo",
     "custom_page_sizes_pagesize_1_grow_oob_feature_gate_and_snapshot",
@@ -412,7 +413,9 @@ def runtime_profiles(source):
         end = source.index("\n}", start)
         body = source[start:end]
         assert "Module::new(" in body
-        if "consume_fuel(true)" in body:
+        if "debug_info(true)" in body:
+            source = source[:start] + body.replace("Module::new(", "debug_module(") + source[end:]
+        elif "consume_fuel(true)" in body:
             source = source[:start] + body.replace("Module::new(", "metered(") + source[end:]
     disabled = "Module::new(&disabled_engine, &bytes)"
     assert source.count(disabled) == 1
@@ -506,6 +509,7 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None):
     if suite == "wave2_runtime":
         source = runtime_profiles(source)
         bridge = FEATURE_ADAPTER + LAYOUT_ADAPTER + RUNTIME_ADAPTER
+        bridge += (Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/store_debug.rs.in").read_text()
     if suite in ("join_allocation", "short_trap_guards"):
         ctor = "Module::new_with_store_context_restore("
         assert source.count(ctor) == 1
@@ -531,7 +535,10 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         env["GOOSE_BUILD_ID"] = hashlib.sha256(embedding.read_bytes()).hexdigest()
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
-        subprocess.run([exe, "--test-threads=1", "--exact", *cases],
+        selection = cases
+        if suite == "wave2_runtime" and label == "Goose":
+            selection = (*cases, "dwarf_readelf_and_incremental")
+        subprocess.run([exe, "--test-threads=1", "--exact", *selection],
                        cwd=host, env=env, check=True, timeout=120)
     if extra:
         if scriptw_dir:

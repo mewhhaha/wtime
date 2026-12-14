@@ -208,7 +208,7 @@ CI requires all selected tests to pass with both producers. The original host lo
 | `fast_compile.rs` | 9/9 | 9/9 | 0 |
 | `join_allocation.rs` | 1/1 | 1/1 | 0 |
 | `short_trap_guards.rs` | 1/1 | 1/1 | 0 |
-| `wave2_runtime.rs` | 22/22 | 22/22 | 4 |
+| `wave2_runtime.rs` | 23/23 | 23/23 | 3 |
 | `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
 | `store_suite.rs` | 39/39 | 39/39 | 13 |
 
@@ -218,7 +218,11 @@ Two [supplemental tests](../tests/fixtures/precompiled/store_features.rs.in) exe
 
 The [shared context bridge](../src/aot/store_calls.goose) can return trap status to a direct call site. A short conditional branch can use the preceding long branch to the same trap exit in that function. The original short-guard test checks this machine code, 36 host failures, 36 divide-by-zero traps and a final successful call. The join test collects twice per callback and checks swapped live references after normal and exceptional cross-instance returns.
 
-The runtime cases cover fuel, async calls, moving roots, incremental collection, stack limits, one-byte pages, pooling and the original host’s profiler and conditional memory protection tests. The resident compiler test checks actual Goose reuse counts and compares a fresh image with one built after a function edit. The remaining cases cover debug information and three host-only tests for large objects, old-generation reuse and protection-key exhaustion. Rust supplies the host services for these comparisons. The [prepared restore check](#restoring-a-prepared-native-instance) also runs on the Goose host.
+The runtime cases cover fuel, async calls, moving roots, incremental collection, stack limits, one-byte pages, pooling and the original host’s profiler and conditional memory protection tests. The resident compiler test checks actual Goose reuse counts and compares a fresh image with one built after a function edit. The three remaining cases exercise only the Rust host and cover large objects, old-generation reuse and protection-key exhaustion. Rust supplies the host services for these comparisons. The [prepared restore check](#restoring-a-prepared-native-instance) also runs on the Goose host.
+
+Set `StoreProfile.debug_info` to emit [x64 Store debug records](../src/aot/store_dwarf.goose). The loader checks this setting against the Engine. The read-only segment contains PC-relative `.eh_frame` records for entry bridges and Wasm bodies. The non-allocated DWARF v4 `.debug_line` maps native entries and prologue ends to `module.wasm`. The line is the byte offset of the Wasm body, the column is the function index plus one and the discriminator is the function index. Frame coverage ends before the body’s return sequence, which can move the return PC. It does not cover import adapters, out-of-line helpers or every stack transition in a tail call. Standalone and public cdylib images still need separate debug support.
+
+The original debug test loads the image on Rust, rejects it under the default profile and gets 37 from the exported function. The [supplemental check](../tests/fixtures/precompiled/store_debug.rs.in) uses GNU `readelf` to decode eight frame descriptions and the line program for four functions. Changing the first body’s size reuses three bodies, including their frame offsets. The resulting image matches a fresh build byte for byte. The default profile omits both sections.
 
 Two tests use specialized compiler entrypoints. The [Goose Store compiler](../src/aot/store_compile.goose) accepts a prefix of zero-based definition ordinals. The layout test checks duplicate and out-of-range errors, byte-identical default output, physical ordering, logical indices and calls through an import. The layout, tail-call and exception tests all exercise both inline and shared context restoration in Goose. The image range test loads Goose output from memory and a file with the Rust compiler disabled and calls the file-backed function. The Goose producer uses the original `SpeedAndSize` setting for this test.
 

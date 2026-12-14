@@ -63,6 +63,7 @@ struct StoreProfile {
     isa: u32 = 0,
     features: StoreFeatures = StoreFeatures {},
     level: OptLevel = OptLevel.Speed,
+    debug_info: bool = false,
 }
 
 fn normalize_level(level: OptLevel) -> OptLevel {
@@ -118,7 +119,7 @@ fn store_feature_flags(bytes: u8[>..]&, f: StoreFeatures, bundle: bool) {
     bytes.append([f.multi_memory as u8,f.tail_call as u8,f.branch_hinting as u8,
         f.simd128 as u8,f.relaxed_simd as u8,f.memory64 as u8]);
     if bundle {
-        bytes.append([f.custom_page_sizes as u8,f.custom_descriptors as u8,f.stack_switching as u8,0]); // debug info
+        bytes.append([f.custom_page_sizes as u8,f.custom_descriptors as u8,f.stack_switching as u8]);
     }
 }
 
@@ -151,6 +152,7 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
     if restricted { version_tag(bytes,"validated-feature-policy-v1"); }
     bytes.push(if profile.fuel { 1 } else { 0 });
     if profile.fuel { version_tag(bytes,"store-fuel-v2"); }
+    if profile.debug_info { version_tag(bytes,"debug-info-v1"); }
     if !f.custom_page_sizes { version_tag(bytes,"no-custom-page-sizes-v1"); }
     if !f.custom_descriptors { version_tag(bytes,"no-custom-descriptors-v1"); }
     if !f.stack_switching { version_tag(bytes,"no-stack-switching-v1"); }
@@ -197,6 +199,7 @@ fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&
     binary::write_u32le(b,profile.isa);
     b.append([store_level_byte(profile),0,0,3]); // level, backtracking, no inlining, copying collector
     store_feature_flags(b,effective_features(profile.features),true);
+    b.push(profile.debug_info as u8);
     b.push(if profile.spectre { 1 } else { 0 });
     b.push(if profile.fuel { 1 } else { 0 });
     b.push(if profile.epoch { 1 } else { 0 });
