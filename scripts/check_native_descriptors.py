@@ -49,7 +49,7 @@ def encode_script(path, data, tmp, conf, counts):
             file = wat.with_suffix(".wasm")
             p = subprocess.run([conf, "encode", wat, "-o", file], capture_output=True, text=True)
             if p.returncode:
-                assert p.returncode == 2 and op in ("assert_invalid", "assert_malformed"), (wat.name, p.stderr)
+                assert p.returncode == 1 and p.stderr and op in ("assert_invalid", "assert_malformed"), (wat.name, p.stderr)
                 counts["text"] += 1
                 continue
         script.append((line, op, form, file))

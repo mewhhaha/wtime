@@ -77,6 +77,7 @@ def inputs(root):
         '(module (func (local $a)))',
         '(module (func (local $x i32) (local $x i32)))',
         '(module (comment))',
+        '(module quote "(memory 0 (pagesize 3))")',
         '(module (func)) (module)',
         '(module\n  (func)\n',
         '(module\n  (import "m" (item "abc")\n ))',

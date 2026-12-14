@@ -2750,6 +2750,13 @@ fn encode_wat_text(src: const u8[:], out: u8[>..]&) -> bool, u8[>..] {
         }
         return false,reason;
     }
+    // A quoted module belongs to a WAST assertion, outside the WAT grammar.
+    var field = snode_child(doc,root,1);
+    if field >= 0 && starts_with(snode_text(doc,field),"$") { field = doc.nodes[field].next_sibling; }
+    if field >= 0 && snode_is_atom(doc,field,"quote") {
+        let _ = text_error(src,doc.nodes[field].source_offset,"expected `(`",reason);
+        return false,reason;
+    }
     // Only unnamed parameters, locals and fields can group multiple types.
     for i in doc.nodes.len {
         if !snode_head_atom(doc,i,"param") && !snode_head_atom(doc,i,"local") && !snode_head_atom(doc,i,"field") { continue; }
