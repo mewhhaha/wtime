@@ -21,6 +21,8 @@ fn check_core_module(c: const Component&, v: CompState&, span: wtype::Span) {
     if !wtype::err_is_ok(decoded) { v.err = decoded; return; }
     let valid = wval::validate_module(m, features, limits);
     if !wtype::err_is_ok(valid) { v.err = valid; return; }
+    v.module_resources.push(ModuleResources { m.memories.len,m.tables.len,
+        wdec::mod_total_memories(m),wdec::mod_total_tables(m) });
     let group = new_group(v);
     for exp in m.exports {
         let name = CompName { span: wtype::Span { start: span.start+exp.name.start, end: span.start+exp.name.end }, .. };
@@ -108,6 +110,10 @@ recursive fn check_sections(c: const Component&, v: CompState&, first: i64, end:
 
 fn validate_component(c: const Component&, limits: ComponentLimits = ComponentLimits {}) -> wtype::Error {
     var v = CompState {};
+    return validate_with_state(c,limits,v);
+}
+
+fn validate_with_state(c: const Component&, limits: ComponentLimits, v: CompState&) -> wtype::Error {
     v.infos.push(StaticInfo {});
     check_sections(c, v, 0, c.sections.len, limits);
     return v.err;

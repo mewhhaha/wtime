@@ -392,7 +392,13 @@ fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: Compon
         if kind == 2 {
             instances += 1;
             let id = lookup(scope, CORE_MODULE, it.index);
-            if id >= 0 && id < eng.modules.len {
+            if pre.native_images.len != 0 {
+                // Native module IDs are local to the plan, independent of
+                // any interpreter modules registered on the same engine.
+                if id < 0 || id >= pre.component.module_resources.len { return link_error("unknown native module"); }
+                memories += pre.component.module_resources[id].memories;
+                tables += pre.component.module_resources[id].tables;
+            } else if id >= 0 && id < eng.modules.len {
                 memories += eng.modules[id].memories_len;
                 tables += eng.modules[id].tables_len;
             }

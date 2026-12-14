@@ -13,17 +13,17 @@ import wasi.build_id;
 import wasi.store_cache;
 
 fn compile_artifact(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&,
-    cache: const u8[:] = "", embedding: bool = false) -> bool {
+    cache: const u8[:] = "", embedding: bool = false, pooling: bool = false) -> bool {
     let dir = wwasi::cache_open(cache,embedding,error);
     if dir == -2 { return false; }
-    let ok = compile_images(raw,profile,out,error,dir);
+    let ok = compile_images(raw,profile,out,error,dir,pooling);
     if dir >= 0 { let _ = wwasi::native_ctl(dir,0,0); }
     return ok;
 }
 
 // A bundle owns the validated component and an image of each nested
 // module, in section order. Never publish a partially compiled bundle.
-fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&, dir: i64) -> bool {
+fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&, dir: i64, pooling: bool = false) -> bool {
     var version: u8[>..] = [];
     waot::store_version(profile,version);
     if !is_component_binary(raw) {
@@ -36,6 +36,10 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
     var c = Component {};
     let e = decode_and_validate(raw,c);
     if !wtype::err_is_ok(e) { wtype::format_error(error,e); return false; }
+    if pooling {
+        let message = pool_module_error(c);
+        if message.len != 0 { error.append(message); return false; }
+    }
     var data: u8[>..] = [];
     var images: waot::ModuleImage[>..] = [];
     if compile_component_images(c,profile,data,images,error,dir,true) != waot::CompileOutcome.Compiled { return false; }

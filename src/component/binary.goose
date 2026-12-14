@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.types;
 import component.validation;
+import component.scope;
 import component.reader;
 import component.sections;
 
@@ -147,6 +148,7 @@ fn clear_component(c: Component&) {
     c.items.clear();
     c.fields.clear();
     c.core_modules.clear();
+    c.module_resources.clear();
     c.section_count = 0;
     c.import_count = 0;
     c.export_count = 0;
@@ -169,5 +171,8 @@ fn decode_component(bytes: const u8[:], c: Component&, limits: ComponentLimits =
 fn decode_and_validate(bytes: const u8[:], c: Component&, limits: ComponentLimits = ComponentLimits {}) -> wtype::Error {
     let err = decode_component(bytes, c, limits);
     if !wtype::err_is_ok(err) { return err; }
-    return validate_component(c, limits);
+    var v = CompState {};
+    let validated = validate_with_state(c,limits,v);
+    if wtype::err_is_ok(validated) { c.module_resources.append(v.module_resources); }
+    return validated;
 }

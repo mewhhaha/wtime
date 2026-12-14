@@ -292,7 +292,7 @@ fn run_command(argv: u8[:][:]) {
         var error: u8[>..] = [];
         let profile = waot::StoreProfile { spectre: spectre,fuel: options.limits.has_fuel,
             epoch: options.limits.timeout_ns >= 0, .. };
-        if !wcomp::compile_artifact(raw,profile,generated,error,cache) {
+        if !wcomp::compile_artifact(raw,profile,generated,error,cache,false,options.pooling_max_instances > 0) {
             command_compile_error(argv[path],error);
         }
         raw.clear();

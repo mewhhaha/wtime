@@ -41,6 +41,7 @@ struct NamedEntry {
 // Each scope has a separate index space per sort. A shape is a group
 // of named exports, shared by every instance of the same declaration.
 root struct CompState {
+    module_resources: ModuleResources[>..] = [],
     retain_all: bool = false,
     spaces: IndexSpace[>..] = [],
     slots: i64[>..] = [],

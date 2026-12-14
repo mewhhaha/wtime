@@ -49,7 +49,18 @@ struct CompItem {
     next: i64 = 0,
 }
 
+// Source modules in depth-first order, just like native bundle entries.
+// Counts including imports are checked per declaration. Only definitions
+// consume shared pool capacity when a module is instantiated.
+struct ModuleResources {
+    memories: i64,
+    tables: i64,
+    total_memories: u32,
+    total_tables: u32,
+}
+
 root struct Component {
+    module_resources: ModuleResources[>..] = [],
     bytes: u8[>..] = [],
     sections: CompSection[>..] = [],
     items: CompItem[>..] = [],
@@ -333,4 +344,12 @@ fn c_canon(r: CompReader&, c: Component&, it: CompItem&) {
         }
         if tag == 0 { it.aux = c_index(r); }
     }
+}
+
+fn pool_module_error(c: const Component&) -> const u8[:] {
+    for module in c.module_resources {
+        if module.total_memories > 4 { return "pool max_memories_per_module exceeded"; }
+        if module.total_tables > 4 { return "pool max_tables_per_module exceeded"; }
+    }
+    return "";
 }

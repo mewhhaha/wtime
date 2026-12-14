@@ -354,6 +354,63 @@ def compare_components(tmp, rust, runner):
     print("Native Preview 3 serving matched for HTTP/1.1, pooled multiplexed HTTP/2, trailers, access logs and shutdown")
 
 
+def check_pool_resources(tmp, rust, runner):
+    """Compare HTTP admission and module limits, including imports and repeated instances."""
+    from check_http import GUESTS, framing_request, server_process
+
+    raw = (GUESTS / "http-framing.wasm").read_bytes()
+    source = tmp / "pool.wasm"
+    image = tmp / "pool.cwasm"
+
+    def serve(tool, guest, flags, limit, reject):
+        options = ("--pooling-max-instances", str(limit), *flags)
+        if reject:
+            result = subprocess.run([tool, "serve", "--addr", "127.0.0.1:0", "--no-http2", *options, guest],
+                                    capture_output=True, timeout=15)
+            assert result.returncode == 1 and not result.stdout, result
+            return result.stderr
+        with server_process(tool, guest, flags=options) as (addr, proc):
+            return framing_request(addr, b"/ok")
+
+    def options(mode, name):
+        if mode == "cached":
+            return ("--cache-dir", tmp / f"pool-cache-{name}")
+        return ("--spectre",) if mode == "spectre" else ()
+
+    for kind, section, entry in (("memories", 5, b"\0\1"), ("tables", 4, b"\x70\0\1")):
+        # The original component instantiates two modules and one memory.
+        for defined, imported, instances, limit in (
+            (4, False, 1, 3), (5, False, 1, 3), (4, True, 0, 4), (4, False, 0, 2),
+            (3, False, 2, 4), (3, False, 2, 6 + (kind == "memories")),
+        ):
+            core = b"\0asm\1\0\0\0"
+            if imported:
+                field = b"\1\1a\1b" + bytes([section - 3]) + entry
+                core += bytes([2, len(field)]) + field
+            core += bytes([section, defined * len(entry) + 1, defined]) + entry * defined
+            source.write_bytes(raw + bytes([1, len(core)]) + core + b"\2\4\1\0\2\0" * instances)
+            reject = defined + imported > 4
+            for compiler in (rust, runner):
+                image.unlink(missing_ok=True)
+                subprocess.run([compiler, "compile", source, "-o", image], check=True, timeout=30)
+                flags = ("--allow-precompiled",)
+                if compiler == rust:
+                    expected = serve(rust, image, flags, limit, reject)
+                    if reject:
+                        assert expected.endswith(f"pool max_{kind}_per_module exceeded\n".encode()), expected
+                    elif defined * instances + (kind == "memories") > limit:
+                        assert expected.endswith(f"maximum concurrent {kind} limit of {limit} reached".encode()), expected
+                    else:
+                        assert expected.startswith(b"HTTP/1.1 200 OK") and expected.endswith(b"\r\n\r\nok"), expected
+                actual = serve(runner, image, flags, limit, reject)
+                assert actual == expected, (compiler, kind, defined, imported, instances, actual, expected)
+            for mode in ("raw", "spectre", "cached"):
+                reference = serve(rust, source, options(mode, "rust"), limit, reject)
+                actual = serve(runner, source, options(mode, "goose"), limit, reject)
+                assert actual == reference, (mode, kind, defined, imported, instances, actual, reference)
+    print("60 HTTP memory and table pool comparisons passed across raw, Spectre, cache and both bundle producers")
+
+
 def check_epoch(tmp, rust, runner, conf):
     from check_run_limits import encode, execute
 
@@ -773,6 +830,7 @@ if __name__ == "__main__":
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_command_bundles(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
+            check_pool_resources(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             check_epoch(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             check_generator(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             for name in LINKED_FUEL:

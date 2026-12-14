@@ -845,17 +845,14 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
         return 1;
     }
     if options.pooling_max_instances > 0 {
-        // Per-module limits include imports, while the shared pool counts
-        // only the backing storage allocated by each provider.
-        for module in eng.modules {
-            let memory = module.memories_len+module.imported_memories > 4;
-            if memory || module.tables_len+module.imported_tables > 4 {
-                if bind { format(msg,"wtime-run: failed to compile `",path,"`: "); }
-                else { msg.append("wtime-run: HTTP server failed: "); }
-                format(msg,"pool max_",if memory { "memories" } else { "tables" },"_per_module exceeded\n");
-                write_stderr(msg);
-                return 1;
-            }
+        let problem = wcomp::pool_module_error(component);
+        if problem.len != 0 {
+            if !bind { msg.append("wtime-run: HTTP server failed: "); }
+            else if options.trusted_bundle { format(msg,"wtime-run: failed to deserialize precompiled component `",path,"`: "); }
+            else { format(msg,"wtime-run: failed to compile `",path,"`: "); }
+            format(msg,problem,"\n");
+            write_stderr(msg);
+            return 1;
         }
     }
     if !bind { return run_http_server(existing,eng,plan,config,env,options,observe,Make,H); }
