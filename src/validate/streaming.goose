@@ -4,6 +4,7 @@ import std;
 import types.error;
 import types.features;
 import types.types;
+import types.parallel;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -1369,6 +1370,54 @@ fn sv_validate_body(
     return SV_FALLBACK;
 }
 
+// A zero result delegates to the ordinary decoder. Otherwise the high
+// word is the local count, the low word counts instructions (including
+// end), and the top bit records a data-count instruction. These fields
+// fit the default limits. Fold them in body order on the caller.
+fn sv_body_result(bytes: const u8[:], m: wdec::Module&, features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, bi: i64, ctx: FastValCtx&) -> u64 {
+    var locals: i64 = 0;
+    var insns: i64 = 0;
+    let prev = m.saw_data_count_op;
+    m.saw_data_count_op = false;
+    let status = sv_validate_body(bytes,m,features,limits,bi,ctx,locals,insns);
+    let used_data = m.saw_data_count_op;
+    m.saw_data_count_op = prev;
+    if status != SV_OK { return 0; }
+    var result = ((locals as u64) << 32) | (insns as u64);
+    if used_data { result |= (1 as u64)<<63; }
+    return result;
+}
+
+// Each worker decodes the same immutable section directory. The caller
+// already validated all sections before publishing the borrowed bytes.
+fn validation_worker(work: wtype::OrderedWork, bytes: const u8[:], tag: i64) -> bool {
+    let profile = tag & 3;
+    var features = wtype::features_stable_core();
+    if profile == 1 { features = wtype::features_mvp(); }
+    else if profile == 2 { features = wtype::features_all_phase3_core(); }
+    else if profile != 0 { return false; }
+    var limits = wtype::limits_default();
+    if (tag&4) != 0 { limits.max_type_work = tag >> 3; }
+    var m = wdec::Module {};
+    let e = wdec::decode_module_opt(bytes,features,limits,m,true);
+    if !wtype::err_is_ok(e) || m.bodies.len != work.count { return false; }
+    if (tag&4) != 0 { return validate_decoded_worker(work,bytes,features,limits,m); }
+    var ctx = FastValCtx {};
+    sv_init_tables(m,ctx);
+    ctx.vstack.resize(512,0);
+    return wtype::map_lane(work) { bi => sv_body_result(bytes,m,features,limits,bi,ctx) };
+}
+
+fn sv_parallel(bytes: const u8[:], m: wdec::Module&, features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, ctx: FastValCtx&, results: u64[>..]&) -> bool {
+    let threads,profile = body_plan(m,bytes.len,features,limits);
+    if threads < 2 { return false; }
+    return wtype::map_ordered(bytes,profile,m.bodies.len,threads,results) { bi =>
+        sv_body_result(bytes,m,features,limits,bi,ctx)
+    };
+}
+
 // Metadata-only validation. Export names are spans into bytes. This path
 // deliberately leaves the module without an owned byte copy or executable
 // instruction stream. Use decode_module for instantiation or branch hints.
@@ -1386,7 +1435,7 @@ fn validate_module_streaming(
         || limits.max_stack_height != defaults.max_stack_height {
         let full = wdec::decode_module(bytes, features, limits, m);
         if !wtype::err_is_ok(full) { return full; }
-        return validate_module(m, features, limits);
+        return validate_decoded_input(m, features, limits);
     }
     let result = validate_streamed(bytes, features, limits, m);
     if wtype::err_is_ok(result) { return result; }
@@ -1411,6 +1460,8 @@ fn validate_streamed(bytes: const u8[:], features: const wtype::FeatureSet&,
     sv_init_tables(m, ctx);
     ctx.vstack.resize(if limits.max_stack_height < 512 { limits.max_stack_height } else { 512 }, 0);
 
+    var results: u64[>..] = [];
+    let parallel = sv_parallel(bytes,m,features,limits,ctx,results);
     var total_locals: i64 = 0;
     var total_insns = m.budget.instructions;
     var params: i64 = 0;
@@ -1418,7 +1469,19 @@ fn validate_streamed(bytes: const u8[:], features: const wtype::FeatureSet&,
         let n = m.subtypes[m.functions[bi]].len1;
         params += n;
         let before = total_locals;
-        let res = sv_validate_body(bytes, m, features, limits, bi, ctx, total_locals, total_insns);
+        var res = SV_FALLBACK;
+        if !parallel {
+            res = sv_validate_body(bytes,m,features,limits,bi,ctx,total_locals,total_insns);
+        } else if results[bi] != 0 {
+            let item = results[bi];
+            total_locals += ((item >> 32) & 0x7fffffff) as i64;
+            total_insns += (item & 0xffffffff) as i64;
+            if total_insns > limits.max_instructions {
+                return wtype::err_new(wtype::ErrorKind.ResourceLimit,"instruction limit exceeded");
+            }
+            if (item >> 63) != 0 { m.saw_data_count_op = true; }
+            res = SV_OK;
+        }
         // Preserve the full decoder's diagnostic and error category on
         // failure, including when a later instruction is malformed.
         if res != SV_OK {

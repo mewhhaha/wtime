@@ -863,3 +863,59 @@ export fn wt_view_wait(base: i64, offset: u64, width: u64, expected: u64, timeou
     buffer_set(lock,0);
     return result;
 }
+
+// Ordered maps borrow an immutable input from the calling instance until
+// all workers have joined. Only the private linker exposes these imports.
+// The queue is followed by one 64-bit result per input position.
+const MAP_HEADER: i64 = 40;
+
+export fn wt_map_open(src: i64, size: i64, count: i64, batch: i64) -> i64 {
+    if count < 1 || count > 0x7fffffff || batch < 1 || batch > 64 || size < 0 { return -22; }
+    guest_check(src,size);
+    let queue = alloc_buffer(MAP_HEADER+count*8);
+    if queue <= 0 { return queue; }
+    buffer_set(queue+8,batch);
+    buffer_set(queue+16,count);
+    buffer_set(queue+24,store_address(src));
+    buffer_set(queue+32,size);
+    return queue;
+}
+
+export fn wt_map_input(dst: i64, size: i64, queue: i64) -> i64 {
+    let n = buffer_get(queue+32);
+    if size == 0 { return n; }
+    if size != n { return -22; }
+    guest_check(dst,n);
+    store_copy(store_address(dst),buffer_get(queue+24),n);
+    return n;
+}
+
+// Publish a completed batch and claim the next range. The ranges do
+// not overlap, so only advancing the cursor requires an atomic update.
+export fn wt_map_next(src: i64, len: i64, queue: i64, start: i64) -> i64 {
+    let batch = buffer_get(queue+8);
+    let count = buffer_get(queue+16);
+    if start >= 0 {
+        if start >= count || len != batch { return -2; }
+        let n = if count-start < batch { count-start } else { batch };
+        guest_check(src,n*8);
+        store_copy(queue+MAP_HEADER+start*8,store_address(src),n*8);
+    }
+    var cursor = buffer_get(queue);
+    while cursor < count {
+        let seen = buffer_cas(queue,cursor as u64,(cursor+batch) as u64) as i64;
+        if seen == cursor { return cursor; }
+        cursor = seen;
+    }
+    return -1;
+}
+
+export fn wt_map_close(dst: i64, len: i64, queue: i64) -> i64 {
+    let count = buffer_get(queue+16);
+    if len == count {
+        guest_check(dst,len*8);
+        store_copy(store_address(dst),queue+MAP_HEADER,len*8);
+    }
+    let rc = free_buffer(queue,MAP_HEADER+count*8);
+    return if len == count { rc } else { -22 };
+}

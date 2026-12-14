@@ -85,7 +85,7 @@ fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, 
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
     if !wtype::err_is_ok(ed) { return -1, ed; }
     let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
-        else { wval::validate_module(eng.pool, eng.config.features, eng.config.limits) };
+        else { wval::validate_decoded_input(eng.pool, eng.config.features, eng.config.limits) };
     if !wtype::err_is_ok(ev) { return -1, ev; }
     let ec = intern_module_types(eng, eng.pool);
     if !wtype::err_is_ok(ec) { return -1, ec; }
@@ -103,7 +103,7 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     var m = wdec::Module {};
     let e_dec = wdec::decode_module(raw, eng.config.features, eng.config.limits, m);
     if !wtype::err_is_ok(e_dec) { return -1, e_dec; }
-    let e_val = wval::validate_module(m, eng.config.features, eng.config.limits);
+    let e_val = wval::validate_decoded_input(m, eng.config.features, eng.config.limits);
     if !wtype::err_is_ok(e_val) { return -1, e_val; }
 
     let ec = intern_module_types(eng, m);

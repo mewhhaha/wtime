@@ -4,6 +4,8 @@ import std;
 import types.error;
 import types.features;
 import types.types;
+import types.parallel;
+import types.parallel_io;
 import decode.module;
 import decode.decoder;
 import validate.subtype;
@@ -2431,8 +2433,86 @@ fn validate_module(m: const wdec::Module&, features: const wtype::FeatureSet&, l
     return validate_active(m, features, limits, st, wdec::NO_BODY_CACHE);
 }
 
+// The worker must reconstruct exactly the caller's validation policy.
+// Fuel is an execution limit. Custom decoding limits and nonstandard
+// feature combinations stay on the caller.
+fn body_plan(m: const wdec::Module&, size: i64, features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&) -> i64,i64 {
+    if m.bodies.len < 2 || limits.compile_threads == 1 || (limits.compile_threads == 0 && size < 524288) {
+        return 1,0;
+    }
+    var active: i64 = 0;
+    for b in m.bodies { active += b.body_span.end-b.body_span.start; }
+    if limits.compile_threads == 0 && active < 524288 { return 1,0; }
+    let available = wtype::map_available();
+    if available < 1 { return 1,0; }
+    let threads = wtype::body_threads(limits,active,available);
+    if threads < 2 { return 1,0; }
+    let defaults = wtype::limits_default();
+    var policy = limits;
+    policy.compile_threads = 0;
+    policy.has_fuel = false;
+    policy.fuel = 0;
+    policy.max_type_work = defaults.max_type_work;
+    if policy != defaults || limits.max_type_work < 0 || limits.max_type_work > 0xffffff { return 1,0; }
+    if features == wtype::features_stable_core() { return threads,0; }
+    if features == wtype::features_mvp() { return threads,1; }
+    if features == wtype::features_all_phase3_core() { return threads,2; }
+    return 1,0;
+}
+
+// A successful body fits 24 bits of charged type work and two 20-bit
+// bounds. Successful nesting is always at least one. Zero requests
+// replay with the exact prefix budget and original instruction offsets.
+fn body_result(m: const wdec::Module&, features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, bi: i64, st: ValState&) -> u64 {
+    let before = st.type_work_left;
+    if before < 0 { return 0; }
+    let err = validate_function_body(m,features,limits,bi,st);
+    if !wtype::err_is_ok(err) { return 0; }
+    let work = before-st.type_work_left;
+    return ((work as u64)<<40) | ((st.current.maximum_nesting as u64)<<20) | (st.current.stack_peak as u64);
+}
+
+// Workers decode only their assigned bodies. The parent holds the
+// complete validated section directory and owns the executable code.
+fn validate_decoded_worker(work: wtype::OrderedWork, bytes: const u8[:], features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, m: wdec::Module&) -> bool {
+    var st = ValState { collect_bounds: true, .. };
+    let e = validate_module_sections(m,features,bytes,st,limits);
+    if !wtype::err_is_ok(e) { return false; }
+    var locals: i64 = 0;
+    fn visit(bi: i64) -> u64 {
+        let ed = wdec::decode_single_body_into(bytes,features,limits,m,bi,locals);
+        if !wtype::err_is_ok(ed) { return 0; }
+        return body_result(m,features,limits,bi,st);
+    }
+    return wtype::map_lane(work,visit);
+}
+
+fn map_validated_bodies(m: const wdec::Module&, features: const wtype::FeatureSet&,
+    limits: const wtype::ResourceLimits&, st: ValState&, out: u64[>..]&) -> bool {
+    let threads,profile = body_plan(m,m.bytes.len,features,limits);
+    if threads < 2 { return false; }
+    let tag = (limits.max_type_work<<3) | 4 | profile;
+    let before = st.type_work_left;
+    let ok = wtype::map_ordered(m.bytes,tag,m.bodies.len,threads,out) { bi =>
+        body_result(m,features,limits,bi,st)
+    };
+    st.type_work_left = before;
+    return ok;
+}
+
+// Only use this immediately after decoding the same input. A caller
+// passing a mutable decoded module to validate_module may have edited
+// instructions since decoding, so that API checks the supplied records.
+fn validate_decoded_input(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&) -> wtype::Error {
+    var st = ValState {};
+    return validate_active(m,features,limits,st,wdec::NO_BODY_CACHE,true);
+}
+
 fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
-                    st: ValState&, cache: const wdec::CachedBodyMetrics[:]) -> wtype::Error {
+                    st: ValState&, cache: const wdec::CachedBodyMetrics[:], fresh: bool = false) -> wtype::Error {
     let es = validate_module_sections(m, features, m.bytes, st, limits);
     if !wtype::err_is_ok(es) { return es; }
 
@@ -2447,8 +2527,21 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
         if total > limits.max_total_locals { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "too many module locals"); }
     }
 
+    var results: u64[>..] = [];
+    let parallel = fresh && map_validated_bodies(m,features,limits,st,results);
     for bi in m.bodies.len {
         if bi < cache.len && cache[bi].hit { continue; }
+        if parallel && results[bi] != 0 {
+            let item = results[bi];
+            let work = (item >> 40) as i64;
+            if work <= st.type_work_left {
+                st.type_work_left -= work;
+                if st.collect_bounds {
+                    st.bounds.push(FunctionBounds { (item & 0xfffff) as i64,((item>>20) & 0xfffff) as i64 });
+                }
+                continue;
+            }
+        }
         let eb = validate_function_body(m, features, limits, bi, st);
         if !wtype::err_is_ok(eb) { return eb; }
         if st.collect_bounds { st.bounds.push(st.current); }
@@ -2466,7 +2559,7 @@ fn with_validated_module<Visit>(bytes: const u8[:], cfg: wtype::Config) -> wtype
     let ed = wdec::decode_module(bytes, cfg.features, cfg.limits, m);
     if !wtype::err_is_ok(ed) { return ed; }
     var st = ValState { collect_bounds: true, .. };
-    let ev = validate_active(m, cfg.features, cfg.limits, st, wdec::NO_BODY_CACHE);
+    let ev = validate_active(m, cfg.features, cfg.limits, st, wdec::NO_BODY_CACHE,true);
     if !wtype::err_is_ok(ev) { return ev; }
     let decoded: const wdec::Module& = m;
     let policy: const wtype::Config& = cfg;

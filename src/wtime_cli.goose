@@ -3,6 +3,7 @@ import os;
 import wasi.cli_io;
 import conformance.literals;
 import types.error;
+import types.parallel;
 import types.features;
 import types.types;
 import decode.module;
@@ -117,6 +118,7 @@ fn print_result(out: u8[>..]&, s: const wrt::Store&, v: wtype::Value, debug: boo
 }
 
 fn main() {
+    if wtype::dispatch_ordered_worker(wval::validation_worker) { return; }
     let argv = args();
     if argv.len <= 1 {
         cli_output(HELP_TEXT);
@@ -246,7 +248,7 @@ fn main() {
         if cmd == "hints" {
             let ed = wdec::decode_module(raw, cfg.features, cfg.limits, m);
             if !wtype::err_is_ok(ed) { fail_wtime(ed); }
-            let ev = wval::validate_module(m, cfg.features, cfg.limits);
+            let ev = wval::validate_decoded_input(m, cfg.features, cfg.limits);
             if !wtype::err_is_ok(ev) { fail_wtime(ev); }
         } else {
             let ev = wval::validate_module_streaming(raw, cfg.features, cfg.limits, m);

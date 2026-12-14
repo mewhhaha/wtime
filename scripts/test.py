@@ -41,7 +41,8 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     return elf
 
 
-def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *, memory_views: bool = False) -> Path:
+def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *,
+                     memory_views: bool = False, parallel: bool = False) -> Path:
     import build
 
     wasm = tmp / f"{name}.wasm"
@@ -50,7 +51,8 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *, memor
     # directories. Reserve more virtual space per Goose allocation region.
     pages = "1048576" if name == "memory_links" else "262144"
     build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                           "--wasm-max-pages", pages, "-O2", "-o", str(wasm)], f"test_{name}.goose", memory_views=memory_views)
+                           "--wasm-max-pages", pages, "-O2", "-o", str(wasm)], f"test_{name}.goose",
+                           memory_views=memory_views, parallel=parallel)
     cache = tmp / "cache"
     cache.mkdir(exist_ok=True)
     build.link_linux_host(goosew, bootstrap, build.tool_digest(bootstrap), cache, "-O2", wasm, elf)

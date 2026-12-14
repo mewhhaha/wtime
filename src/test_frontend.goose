@@ -3,6 +3,7 @@
 import std;
 import os;
 import types.error;
+import types.parallel;
 import types.features;
 import decode.decoder;
 import decode.module;
@@ -134,6 +135,7 @@ fn check(bytes: const u8[:], cfg: const wtype::Config&, stage: const u8[:], name
 }
 
 fn main() {
+    if wtype::dispatch_ordered_worker(wval::validation_worker) { return; }
     let argv = args();
     var bytes: u8[>..] = [];
     if argv.len < 5 || !read_file(argv[2], bytes) { exit(2); }

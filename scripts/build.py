@@ -208,21 +208,22 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
 
 
 def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose",
-                     *, memory_views: bool = False) -> None:
+                     *, memory_views: bool = False, parallel: bool = False) -> None:
     """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
-    build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views)
+    build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel)
 
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
-               memory_views: bool = False) -> None:
+               memory_views: bool = False, parallel: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
+        # Only hosts that dispatch map workers from main may start them.
         for directory in (ROOT / "src").iterdir():
-            if memory_views and directory.name == "runtime":
-                (stage / "runtime").mkdir()
+            if (memory_views and directory.name == "runtime") or (parallel and directory.name == "types"):
+                (stage / directory.name).mkdir()
                 for source in directory.glob("*.goose"):
                     selected = directory / "linux" / source.name
-                    (stage / "runtime" / source.name).symlink_to(selected if selected.exists() else source)
+                    (stage / directory.name / source.name).symlink_to(selected if selected.exists() else source)
             elif directory.is_dir() and directory.name != "wasi":
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
@@ -242,6 +243,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
                 salt.update(entrypoint.encode())
                 if memory_views:
                     salt.update(b"memory-views")
+                if parallel:
+                    salt.update(b"ordered-map")
                 for flag in flags:
                     if flag.startswith("-O"):
                         salt.update(flag.encode())
@@ -361,7 +364,7 @@ def main() -> int:
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
-                    build_linux_host(goosew, ["--check"], Path(src).name)
+                    build_linux_host(goosew, ["--check"], Path(src).name, parallel=name == "wtime-cli")
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
@@ -408,12 +411,13 @@ def main() -> int:
         # readiness or descriptor imports, so Linux uses second-stage hosts.
         if name in native_hosts:
             host_wasm = out_dir / f"{name}.host.wasm"
-            # Compiling a large Store image can require hundreds of MiB
-            # for decoded instructions in a single goosew region.
-            host_pages = 8388608 if name == "wtime-run" else 262144
+            # goosew partitions this sparse address space into fixed regions.
+            # Leave room for 10M decoded CLI instructions in one region and
+            # for the larger Store images used by the runner.
+            host_pages = {"wtime-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                              "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
-                             args.opt, "-o", str(host_wasm)], Path(src).name)
+                             args.opt, "-o", str(host_wasm)], Path(src).name, parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
         write_launcher(out_dir / name, elf_path.name)

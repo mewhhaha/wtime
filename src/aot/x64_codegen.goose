@@ -1893,7 +1893,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     a.uncaught = traps.unreachable;
     // Bind import stubs
     var imp_f_idx: i64 = 0;
-    var runner = false;
+    var sparse_host = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
@@ -1905,8 +1905,9 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                 continue;
             }
             // Only the private Linux support library can resolve this import.
-            if guards && i < wrappers.len && wrappers[i] >= 0 && wdec::mod_slice(m, imp.name_span) == "wt_store_enter" {
-                runner = true;
+            if guards && i < wrappers.len && wrappers[i] >= 0 {
+                let name = wdec::mod_slice(m, imp.name_span);
+                if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
@@ -2139,7 +2140,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
 
-    x64_init_memory(a, m, guards, trap_lbl, runner);
+    x64_init_memory(a, m, guards, trap_lbl, sparse_host);
     x64_init_extra(a,m,roles,trap_lbl);
     x64_init_drop_flags(a,m);
 
