@@ -341,7 +341,7 @@ Default and optional plan charges matched Rust on all 160 runtime fixtures and f
 
 The maximum request is 100,000 work units and 1 MiB. A declined request leaves an empty result. Charges use Rust’s 64-bit layout. They describe the admission rule and can differ from actual Goose heap capacity. Goose keeps the source in the engine pool and does not implement Rust’s reference count or fallible vector reservation API. The decoder represents a 16-byte vector with two fixed words, so Rust’s synthetic 17-byte operand has no direct counterpart.
 
-Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The [adapter](../scripts/check_compact.py) runs 13 P036 and three P037 library tests and adds a test-only observer in a temporary Rust workspace. The [Goose harness](../src/test_compact.goose) matched the decisions on all 633 bodies from 166 modules at `2fe6f48`. The accepted bodies contained 4,646 records and 325 separate operands. Both implementations declined the long metadata fixture and the generated 40,000-target branch table. A 10,000-target table fit.
+Run `python3 -B scripts/check_compact.py /path/to/rust-checkout`. The [adapter](../scripts/check_compact.py) runs 13 P036, three P037 and three P040 library tests and adds test-only observers in a temporary Rust workspace. The [Goose harness](../src/test_compact.goose) matched the decisions on all 633 bodies from 166 modules at `2fe6f48`. The accepted bodies contained 4,646 records and 325 separate operands. Both implementations declined the long metadata fixture and the generated 40,000-target branch table. A 10,000-target table fit.
 
 For every accepted body the comparison covers the opcode, form, index, payload, side count, type index, work and retained charge. The harness checks the exact budget, one less work unit and one less byte. It checks selected compound values against the Rust test assertions, changes every side record in turn and requires verification to reject it. It also checks that the original interpreter still returns 7 for the long body and the pair 7 and 9 for the multi-value branch after a declined request.
 
@@ -351,11 +351,17 @@ The [map builder](../src/runtime/compact_map.goose) records the source position 
 
 The same [compact comparison](../scripts/check_compact.py) includes the three tiny generated P037 modules. Of 631 bodies with compact records, Rust and Goose both declined 48 maps as unsupported and constructed 583 maps with 14,315 edges. The comparison checks each ordered successor list and the work and byte charges, including one less than the required peak. The verifier reconstructs each map and includes scratch storage and comparison work in its limits. Both implementations verified 582 maps. The 10,000-target table fits the construction budget but its verification exceeds the aggregate work limit. A caller that requires verified metadata must decline that map too.
 
+#### Compact block signatures
+
+The [control planner](../src/runtime/compact_control.goose) records parameter and result counts and the positions of the matching `end` and optional `else` for blocks, loops and conditionals. Its caller supplies a predicate for allowed types. For a type index, the planner charges all parameters and results before visiting any of them. A failed request publishes no blocks. The verifier checks the module, body and engine and reconstructs the plan within the remaining work and byte budgets.
+
+The P040 comparison uses an integer-only predicate. Both Rust and Goose accepted 627 plans containing 131 block records and declined four plans. The comparison includes every recorded position and arity, the work and byte charges, exact and one-short limits, and 11 changes to a multi-value loop plan that must fail verification. The two-parameter, two-result loop consumed four units of signature work. With only three units remaining the predicate was never called. These checks cover planning and verification. The default interpreter still uses its Decoded control path.
+
 #### Runtime library inventory
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 172 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 175 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -367,6 +373,7 @@ The following comparisons select 172 distinct library tests alongside Goose chec
 | [Optional function plans and instruction effects](#optional-function-plans-and-instruction-effects) | 10 |
 | [Compact instruction storage](#compact-instruction-storage) | 13 |
 | [Compact source maps](#compact-source-maps) | 3 |
+| [Compact block signatures](#compact-block-signatures) | 3 |
 | [Runtime limits](#runtime-limits-and-exception-types) | 3 |
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
@@ -379,7 +386,7 @@ The following comparisons select 172 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 58 names include 57 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 55 names include 54 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 

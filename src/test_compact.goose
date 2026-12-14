@@ -8,6 +8,7 @@ import runtime.store;
 import runtime.plan;
 import runtime.compact;
 import runtime.compact_map;
+import runtime.compact_control;
 import runtime.exec;
 
 fn expect(e: wtype::Error) {
@@ -246,6 +247,71 @@ fn check_map(eng: wrt::Engine&, m: wrt::ModuleHandle, c: wrt::CompactFunction&, 
     }
 }
 
+fn integer(ty: wtype::ValType) -> bool {
+    return ty.kind == wtype::ValKind.I32 || ty.kind == wtype::ValKind.I64;
+}
+
+fn check_controls(eng: wrt::Engine&, m: wrt::ModuleHandle, c: wrt::CompactFunction&, path: const u8[:], line: u8[>..]&) {
+    let large: i64 = 0x7fffffffffffffff;
+    var plan = wrt::CompactControls {};
+    let result = wrt::prepare_compact_controls(eng,m,c,plan,large,large,integer);
+    line.append(" |");
+    if result != wrt::CompactStatus.Ready {
+        assert(plan.blocks.len == 0 && plan.engine == 0 && result == wrt::CompactStatus.Unsupported);
+        line.append(" Unsupported");
+        return;
+    }
+    let valid = wrt::verify_compact_controls(eng,m,c,plan,large,large,integer);
+    format(line," ",plan.work," ",plan.retained_bytes," ",if valid { 1 } else { 0 });
+    for b,pc in plan.blocks {
+        if b.present { format(line," ",pc,".",b.params,".",b.results,".",b.end,".",b.other); }
+    }
+    let work = plan.work;
+    let bytes = plan.retained_bytes;
+    assert(!wrt::verify_compact_controls(eng,m,c,plan,work-1,large,integer));
+    assert(!wrt::verify_compact_controls(eng,m,c,plan,large,bytes,integer));
+    assert(wrt::prepare_compact_controls(eng,m,c,plan,work-1,large,integer) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_controls(eng,m,c,plan,large,bytes-1,integer) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_controls(eng,m,c,plan,work,bytes,integer) == wrt::CompactStatus.Ready);
+    if !ends_with(path,"/p040/multivalue_loop.wasm") || c.body != 0 { return; }
+    assert(plan.blocks.len == 16 && valid);
+    assert(plan.blocks[2] == wrt::CompactBlock {true,2,2,14,0xffffffff});
+    assert(plan.blocks[3] == wrt::CompactBlock {true,2,2,13,0xffffffff});
+    for damage in 11 {
+        if damage == 0 { plan.blocks[2].params = 1; }
+        if damage == 1 { plan.blocks[2].results = 1; }
+        if damage == 2 { plan.blocks[2].end = 13; }
+        if damage == 3 { plan.blocks[2].other = 4; }
+        if damage == 4 { plan.blocks[2].present = false; }
+        if damage == 5 { plan.blocks[4] = plan.blocks[2]; }
+        if damage == 6 { plan.work += 1; }
+        if damage == 7 { plan.retained_bytes += 1; }
+        if damage == 8 { plan.engine += 1; }
+        if damage == 9 { plan.body += 1; }
+        if damage == 10 { plan.source.index += 1; }
+        assert(!wrt::verify_compact_controls(eng,m,c,plan,large,large,integer));
+        assert(wrt::prepare_compact_controls(eng,m,c,plan,work,bytes,integer) == wrt::CompactStatus.Ready);
+    }
+    let b = eng.pool.bodies[eng.modules[m.index].bodies_start];
+    let ins = eng.pool.insns[b.insns_start+2];
+    var remaining: i64 = 3;
+    var visits: i64 = 0;
+    let limited,_,_ = wrt::compact_arities(eng,m.index,ins,remaining) { ty =>
+        visits += 1;
+        integer(ty)
+    };
+    assert(limited == wrt::CompactStatus.Budget && visits == 0);
+    remaining = 4;
+    let exact,p,r = wrt::compact_arities(eng,m.index,ins,remaining,integer);
+    assert(exact == wrt::CompactStatus.Ready && remaining == 0 && p == 2 && r == 2);
+    remaining = 4;
+    let declined,_,_ = wrt::compact_arities(eng,m.index,ins,remaining) { ty =>
+        let _ = ty;
+        false
+    };
+    assert(declined == wrt::CompactStatus.Unsupported);
+}
+
 fn main() {
     wide();
     var pool = wdec::Module {};
@@ -281,6 +347,7 @@ fn main() {
                 format(line," ",op.opcode,".",op.form,".",op.aux,".",op.payload);
             }
             check_map(eng,m,c,argv[i],line);
+            check_controls(eng,m,c,argv[i],line);
             print(line);
             operands(argv[i],c);
             if ends_with(argv[i],"/p025/memory64_boundary.wasm") && body == 1 { corrupt(eng,m,c,input); }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay P036 and P037 and compare compact storage, budgets and source maps."""
+"""Replay P036, P037 and P040 and compare compact storage, budgets and source maps."""
 import argparse
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ from test import build_test
 
 
 # Append one observer to the private Rust test module in a temporary
-# workspace. The sixteen original tests run unmodified alongside it.
+# workspace. The nineteen original tests run unmodified alongside it.
 CAPTURE = r"""
 #[test]
 fn p036_capture() {
@@ -40,6 +40,7 @@ fn p036_capture() {
                         write!(output," {}.{}.{}.{}",op.opcode,op.form,op.aux,op.payload).unwrap();
                     }
                     source_map::capture(&mut output,&c,&module);
+                    lower_control::capture(&mut output,&c,&module);
                     writeln!(output).unwrap();
                 }
             }
@@ -60,6 +61,27 @@ pub(super) fn capture(out: &mut impl std::io::Write, c: &CompactFunction, m: &Mo
                 write!(out," /").unwrap();
                 for target in map.targets(pc).unwrap() {
                     write!(out,"{target}.").unwrap();
+                }
+            }
+        }
+    }
+}
+"""
+
+
+CONTROL_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, c: &CompactFunction, m: &Module) {
+    fn integer(value: &ValType) -> bool { matches!(value, ValType::I32 | ValType::I64) }
+    write!(out," |").unwrap();
+    match ControlPlans::prepare(c,m,integer,usize::MAX,usize::MAX) {
+        Err(e) => write!(out," {e:?}").unwrap(),
+        Ok(plans) => {
+            write!(out," {} {} {}", plans.work,plans.retained_bytes,
+                   plans.verify(c,m,integer,MAX_WORK,MAX_BYTES) as u8).unwrap();
+            for (pc,block) in plans.blocks.iter().enumerate() {
+                if let Some(b) = block {
+                    write!(out," {}.{}.{}.{}.{}",pc,b.params,b.results,b.end,b.other).unwrap();
                 }
             }
         }
@@ -94,6 +116,8 @@ def collect(root, tmp):
         f.write(CAPTURE.replace("// tiny modules", tiny))
     with (crate / "src/execution/compact/source_map.rs").open("a") as f:
         f.write(MAP_OBSERVER)
+    with (crate / "src/execution/compact/lower_control.rs").open("a") as f:
+        f.write(CONTROL_OBSERVER)
     fixtures = root / "crates/wtime-runtime/tests/fixtures"
     paths = sorted((fixtures / "performance").rglob("*.wasm"))
     paths.append(fixtures / "feature_profiles/reference_types.wasm")
@@ -103,9 +127,10 @@ def collect(root, tmp):
     env = dict(os.environ, WTIME_CASES=str(tmp), CARGO_TARGET_DIR=str(work / "target"))
     tests = subprocess.check_output(["cargo", "test", "--locked", "--lib", "--all-features",
                                      "--", "execution::compact::ir::tests::p036_",
-                                     "execution::compact::ir::source_map::tests::p037_"],
+                                     "execution::compact::ir::source_map::tests::p037_",
+                                     "execution::compact::ir::lower_control::p040_private"],
                                     text=True, cwd=crate, env=env)
-    if "17 passed; 0 failed; 0 ignored;" not in tests:
+    if "20 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError(tests)
     return paths
 
@@ -130,6 +155,7 @@ def main():
         if len(rust) != 633 or len(goose) != len(rust) or len(paths) != 166:
             raise AssertionError(f"expected 166 modules and 633 bodies, got {len(paths)}, {len(rust)}, {len(goose)}")
         ops = sides = declines = maps = verified = edges = unsupported = 0
+        controls = blocks = refused = 0
         for i, (r, g) in enumerate(zip(rust, goose, strict=True)):
             if r != g:
                 raise AssertionError(f"body record {i} differs, Rust {r[:240]} and Goose {g[:240]}")
@@ -140,17 +166,25 @@ def main():
             n = int(fields[4])
             ops += n
             sides += int(fields[5])
-            rest = fields[6+n:]
+            split = fields.index("|")
+            plan = fields[split+1:]
+            if plan == ["Unsupported"]:
+                refused += 1
+            else:
+                controls += 1
+                blocks += len(plan)-3
+            rest = fields[6+n:split]
             if rest == ["Unsupported"]:
                 unsupported += 1
             else:
                 maps += 1
                 verified += int(rest[2])
                 edges += sum(targets.count(".") for targets in rest[3:])
-        print(f"16 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
+        print(f"19 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
               f"{sides} side operands and {declines} budget declines")
         print(f"{maps} maps matched with {edges} edges, {verified} within verification budget, "
               f"{unsupported} unsupported")
+        print(f"{controls} control plans matched with {blocks} blocks, {refused} unsupported")
 
 
 if __name__ == "__main__":
