@@ -17,6 +17,7 @@ import aot.a64_host;
 import aot.a64_tables;
 import aot.a64_segments;
 import aot.a64_library;
+import aot.library;
 
 fn a64_leave(a: A64Asm&, bytes: u32) {
     a64_ldr64_uoff(a,29,31,0);
@@ -283,7 +284,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_mov_imm64(a,0,if op == 0xD0 { 0 } else { (ins.a as u64)+1 });
                 a64_push_x22(a,0);
             } else if op >= 0x28 && op <= 0x3E {
-                a64_memory_access(a,op,wide,ins.u64_val,a.traps[2]);
+                a64_memory_access(a,ins,wide,a.traps[2]);
+            } else if op == 0x3F && ins.a != 0 {
+                a64_ldr64_uoff(a,0,26,a64_view_offset(ins.a)+8);
+                a64_mov_imm64(a,1,16);
+                a64_lsrv(a,true,0,0,1);
+                a64_push_x22(a,0);
             } else if op == 0x3F || op == 0x40 {
                 a64_memory_pages(a,op,wide,shift);
             } else if op == 0xFC08 || op == 0xFC0C {
@@ -295,9 +301,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             } else if op >= 0xFC0E && op <= 0xFC11 {
                 a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
             } else if op == 0xFC0A || op == 0xFC0B {
-                a64_bulk(a,op == 0xFC0B,wide,a.traps[2]);
-            } else if op == 0xFD00 || op == 0xFD0B {
-                a64_memory_access(a,op,wide,ins.u64_val,a.traps[2]);
+                a64_bulk(a,ins,wide,a.traps[2]);
+            } else if op == 0xFD00 || op == 0xFD0B || (op >= 0xfd54 && op <= 0xfd5b) {
+                a64_memory_access(a,ins,wide,a.traps[2]);
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);
                 a64_push_x22(a,0);
@@ -313,6 +319,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_emit(a,0x3DC002C1); // ldr q1,[x22]
                 a64_emit(a,0x4EA18400); // add v0.4s,v0.4s,v1.4s
                 a64_emit(a,0x3D8002C0);
+            } else if op == 0xFD15 || op == 0xFD16 || op == 0xFD18 || op == 0xFD19 {
+                let code: u32 = if op == 0xFD15 || op == 0xFD18 { 0x39C002C0 } else { 0x394002C0 };
+                a64_emit(a,code | (ins.a<<10) | (if op >= 0xFD18 { 0x40000000 } else { 0 }));
+                a64_add_imm(a,true,22,22,8);
+                a64_str64_uoff(a,0,22,0);
             } else if op == 0xFD1B {
                 a64_emit(a,0xB94002C0 | (ins.a<<10)); // ldr w0,[x22,#4*lane]
                 a64_add_imm(a,true,22,22,8);
@@ -494,8 +505,13 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         a64_brk(a);
     }
 
-    if m.imported_funcs != (m.imports.len as u32) || m.memories.len > 1 || m.globals.len > 4096 {
+    if m.imported_funcs != (m.imports.len as u32) || m.memories.len > (if cdylib { 65 } else { 1 }) || m.globals.len > 4096 {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 instance layout");
+    }
+    var roles: u8[>..] = [];
+    if cdylib {
+        let views = library_views(m,roles);
+        if !wtype::err_is_ok(views) { return views; }
     }
     let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
     var lib = wdec::Module {};
@@ -517,7 +533,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     for imp,i in m.imports {
         a64_bind(a,func_lbls[i]);
         if cdylib {
-            if !a64_callback(a,m,imp,i as u32,a.traps[19]) {
+            if !a64_callback(a,m,imp,i as u32,a.traps[19],roles) {
                 return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 callback signature");
             }
             continue;
@@ -536,7 +552,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     if cdylib {
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
-        if !a64_library(a,m,func_lbls,landing,sym_names,syms) {
+        if !a64_library(a,m,func_lbls,landing,roles,sym_names,syms) {
             return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
         }
         if !a64_patch(a) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }

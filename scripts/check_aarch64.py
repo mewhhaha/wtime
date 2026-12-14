@@ -7,6 +7,28 @@ import shlex
 import subprocess
 import tempfile
 
+from aot_library import compare_rejection, library_probe, view_cases
+
+
+def check_views(reference, tmp, env, compilers, qemu):
+    rejected = view_cases(reference, tmp, arm=True, env=env)
+    if len(rejected) != 18:
+        raise RuntimeError("Unexpected original host view fixture count")
+    for index, reason in rejected:
+        compare_rejection(compilers, [tmp / f"bad-{index}.wasm", "--backend", "aarch64",
+                          "--cdylib", "-o", tmp / "bad.so"], reason, 4)
+    for compiler in compilers:
+        for case in ("ro", "rw", "worker"):
+            for flags in ([], ["--spectre-mitigations"]):
+                lib = tmp / f"{case}.so"
+                subprocess.run([compiler, tmp / f"{case}.wasm", "--backend", "aarch64", "--cdylib",
+                                *flags, "-o", lib], check=True, timeout=90)
+                command = [tmp / case, lib, "aarch64"]
+                if qemu:
+                    command.insert(0, qemu)
+                subprocess.run(command, env=env, check=True, timeout=60)
+        print(f"{compiler} passed 18 admission and 6 view and worker checks on ARM64", flush=True)
+
 
 def adapt(source, qemu):
     if source.count("#[test]") != 2:
@@ -24,21 +46,6 @@ def adapt(source, qemu):
             raise RuntimeError(f"Unexpected execution count for {exe}")
         body = body.replace(call, f'Command::new(env!("WTIME_QEMU")).arg(&{exe})')
     return body
-
-
-def library_probe(tmp, env, compiler, qemu, backend="aarch64"):
-    """Link the same C client directly to each producer's shared object."""
-    fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/aot"
-    wasm = tmp / "library.wasm"
-    subprocess.run(["wat2wasm", fixtures / "library.wat", "-o", wasm], env=env, check=True)
-    subprocess.run([compiler, wasm, "--backend", backend, "--cdylib", "-o", tmp / "libcase.so"],
-                   env=env, check=True, timeout=60)
-    driver = tmp / "client"
-    subprocess.run(["cc", fixtures / "library.c", f"-L{tmp}", "-lcase", f"-Wl,-rpath,{tmp}", "-o", driver],
-                   env=env, check=True, timeout=120)
-    command = [qemu, driver] if qemu else [driver]
-    subprocess.run(command, env=env, check=True, timeout=60)
-    print("All 18 core Library Protocol functions passed the linked C probe", flush=True)
 
 
 def main():
@@ -78,6 +85,8 @@ def main():
                 return 1
             if args.suite != "standalone":
                 library_probe(tmp, env, compiler.resolve(), args.qemu)
+        if args.suite != "standalone":
+            check_views(args.reference, tmp, env, [args.oracle.resolve(), args.aot.resolve()], args.qemu)
     return 0
 
 

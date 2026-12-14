@@ -166,7 +166,7 @@ fn main() {
         var tag: u8[>..] = [];
         // Native revisions include host view support and the ActiveCall layout.
         let revision = if backend == "x64" { "/14/" }
-            else if backend == "aarch64" { "/15/" } else { "/6/" };
+            else if backend == "aarch64" { "/16/" } else { "/6/" };
         format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
             "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
         format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");

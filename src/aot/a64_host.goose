@@ -13,13 +13,33 @@ fn a64_host_return(a: A64Asm&) {
 
 // X19 is the guest base, X20 its current length and X23 its reservation.
 // Validate the whole range before adding the base. X17 is scratch.
-fn a64_range(a: A64Asm&, offset: u32, length: u32, fault: i64) {
-    a64_cmp(a,offset,20,8,fault); // hi
-    a64_sub_rr(a,true,17,20,offset);
+fn a64_range(a: A64Asm&, offset: u32, length: u32, fault: i64, bound: u32 = 20) {
+    a64_cmp(a,offset,bound,8,fault); // hi
+    a64_sub_rr(a,true,17,bound,offset);
     a64_cmp(a,length,17,8,fault);
 }
 
-fn a64_memory_access(a: A64Asm&, op: u16, wide: bool, offset: u64, trap: i64) {
+// Host view descriptors follow the fixed header in the first 4 KiB.
+fn a64_view_offset(memory: u32) -> u32 {
+    return 80+(memory-1)*24;
+}
+
+fn a64_address(a: A64Asm&, memory: u32, reg: u32, length: u32, trap: i64) {
+    if memory == 0 {
+        a64_range(a,reg,length,trap);
+        a64_add_rr(a,true,reg,19,reg);
+    } else {
+        let off = a64_view_offset(memory);
+        a64_ldr64_uoff(a,9,26,off+8);
+        a64_range(a,reg,length,trap,9);
+        a64_ldr64_uoff(a,9,26,off);
+        a64_add_rr(a,true,reg,9,reg);
+    }
+}
+
+fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) {
+    let op = ins.opcode;
+    let offset = ins.u64_val;
     // All accesses use [X0]. For a load the destination is W0/X0, for
     // a store the source is W1/X1. Signed narrow loads extend exactly once.
     let codes: u32[23] = [
@@ -30,20 +50,41 @@ fn a64_memory_access(a: A64Asm&, op: u16, wide: bool, offset: u64, trap: i64) {
         0x39000001,0x79000001,0x39000001,0x79000001,0xB9000001
     ];
     let vector = op == 0xFD00 || op == 0xFD0B;
-    let code: u32 = if vector { 0 } else { codes[op-0x28] };
+    let lane = op >= 0xfd54 && op <= 0xfd5b;
+    let code: u32 = if vector || lane { 0 } else { codes[op-0x28] };
     if op == 0xFD0B { a64_emit(a,0x3CC106C0); } // ldr q0,[x22],#16
+    else if lane { a64_add_imm(a,true,22,22,16); }
     else if !vector && op >= 0x36 { a64_pop_x22(a,1); }
     a64_pop_x22(a,0);
-    if !wide { a64_mov_rr(a,false,0,0); }
+    if !wide || ins.b != 0 { a64_mov_rr(a,false,0,0); }
     if offset != 0 {
         a64_mov_imm64(a,2,offset);
         a64_emit(a,0xAB020000); // adds x0,x0,x2
         a64_bcond(a,2,trap);
     }
-    a64_mov_imm64(a,2,if vector { 16 } else { (1 as u64)<<(code>>30) });
-    a64_range(a,0,2,trap);
-    a64_add_rr(a,true,0,19,0);
-    if op == 0xFD00 {
+    let log_size: u32 = if lane { op&3 } else { code>>30 };
+    a64_mov_imm64(a,2,if vector { 16 } else { (1 as u64)<<log_size });
+    a64_address(a,ins.b,0,2,trap);
+    if lane {
+        // The vector starts 24 bytes below the current operand cursor.
+        // A load replaces the address with the new high half, so move
+        // the overlapping words in descending address order.
+        let load = 0x39400000 | (log_size<<30);
+        let store = 0x39000000 | (log_size<<30);
+        a64_sub_imm(a,true,3,22,24);
+        let lane_bits = (ins.aux as u32)<<10;
+        if op < 0xfd58 {
+            a64_emit(a,load|1);
+            a64_emit(a,store|lane_bits|(3<<5)|1);
+            a64_ldr64_uoff(a,0,3,8);
+            a64_ldr64_uoff(a,1,3,0);
+            a64_push_x22(a,0);
+            a64_push_x22(a,1);
+        } else {
+            a64_emit(a,load|lane_bits|(3<<5)|1);
+            a64_emit(a,store|1);
+        }
+    } else if op == 0xFD00 {
         a64_emit(a,0x3DC00000); // ldr q0,[x0]
         a64_sub_imm(a,true,22,22,16);
         a64_emit(a,0x3D8002C0); // str q0,[x22]
@@ -486,17 +527,15 @@ fn a64_copy(a: A64Asm&, fill: bool, overlap: bool) {
     a64_bind(a,done);
 }
 
-fn a64_bulk(a: A64Asm&, fill: bool, wide: bool, trap: i64) {
-    for i in 3 {
-        let reg: u32 = 2-(i as u32);
-        a64_pop_x22(a,reg);
-        if !wide { a64_mov_rr(a,false,reg,reg); }
-    }
-    a64_range(a,0,2,trap);
-    a64_add_rr(a,true,0,19,0);
-    if !fill {
-        a64_range(a,1,2,trap);
-        a64_add_rr(a,true,1,19,1);
-    }
+fn a64_bulk(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) {
+    let fill = ins.opcode == 0xfc0b;
+    a64_pop_x22(a,2);
+    a64_pop_x22(a,1);
+    a64_pop_x22(a,0);
+    if !wide || ins.a != 0 { a64_mov_rr(a,false,0,0); }
+    if !wide || ins.b != 0 { a64_mov_rr(a,false,1,1); }
+    if !wide || ins.a != 0 || (!fill && ins.b != 0) { a64_mov_rr(a,false,2,2); }
+    a64_address(a,ins.a,0,2,trap);
+    if !fill { a64_address(a,ins.b,1,2,trap); }
     a64_copy(a,fill,true);
 }

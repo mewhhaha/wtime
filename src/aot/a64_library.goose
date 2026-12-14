@@ -191,9 +191,12 @@ fn a64_library_stacks(a: A64Asm&) {
 
 // A callback sees a short-lived active context on the host stack. The
 // guest cannot supply or inspect any of these native addresses.
-fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u32, fail: i64) -> bool {
+fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u32, fail: i64, roles: const u8[:]) -> bool {
     let ft = m.subtypes[imp.type_idx];
     if ft.len1 > 2 || ft.len2 > 1 { return false; }
+    if wdec::mod_slice(m,imp.module_span) == "squid:par" && wdec::mod_slice(m,imp.name_span) == "dispatch" {
+        a64_check_rw(a,roles,26,fail);
+    }
     a64_ldr64_uoff(a,9,26,LIB_CALLBACK);
     a64_cmp(a,9,31,0,fail);
     a64_mov_imm64(a,3,0);
@@ -314,7 +317,7 @@ fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:]) -> b
 
 // All guest traps converge here with X16 holding the protocol code. A
 // failed constructor releases every mapping that was acquired so far.
-fn a64_library_failure(a: A64Asm&, landing: i64, release: i64) {
+fn a64_library_failure(a: A64Asm&, landing: i64, release: i64, cleanup: i64) {
     a64_bind(a,landing);
     a64_add_imm(a,true,31,28,0);
     a64_ldr64_uoff(a,6,28,104);
@@ -343,6 +346,9 @@ fn a64_library_failure(a: A64Asm&, landing: i64, release: i64) {
     a64_cmp(a,16,7,1,done);
     a64_mov_imm64(a,0,2);
     a64_bind(a,done);
+    a64_ldr64_uoff(a,7,28,112);
+    a64_mov_imm64(a,6,3);
+    a64_cmp(a,7,6,0,cleanup);
     a64_leave_api(a);
 }
 
@@ -463,11 +469,12 @@ fn a64_fixed_call(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], name:
     a64_status(a,1);
 }
 
-fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing: i64,
+fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing: i64, roles: const u8[:],
     names: u8[>..]&, syms: ElfSym[>..]&) -> bool {
     let release = a64_new_label(a);
     let entry = a64_new_label(a);
-    a64_library_failure(a,landing,release);
+    let cleanup = a64_new_label(a);
+    a64_library_failure(a,landing,release,cleanup);
     a64_metadata(a,m,names,syms);
     a64_symbol(a,names,syms,"wtime_aot_new");
     if !a64_library_new(a,m,funcs) { return false; }
@@ -497,6 +504,212 @@ fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing:
     a64_fixed_call(a,m,funcs,"wtime:reset",true);
     a64_symbol(a,names,syms,"wtime_aot_active_get_global");
     a64_global_api(a,m,true,false);
+    a64_symbol(a,names,syms,"wtime_aot_bind_ro_memory");
+    a64_bind_view(a,m,roles,VIEW_RO,true);
+    a64_symbol(a,names,syms,"wtime_aot_unbind_ro_memory");
+    a64_bind_view(a,m,roles,VIEW_RO,false);
+    a64_symbol(a,names,syms,"wtime_aot_bind_rw_memory");
+    a64_bind_view(a,m,roles,VIEW_RW,true);
+    a64_symbol(a,names,syms,"wtime_aot_unbind_rw_memory");
+    a64_bind_view(a,m,roles,VIEW_RW,false);
+    a64_symbol(a,names,syms,"wtime_aot_call_pure_worker");
+    a64_worker(a,m,funcs,roles,release,cleanup);
     syms[syms.len-1].size = (a.words.len as u64)*4-syms[syms.len-1].code_off;
     return true;
+}
+
+fn a64_check_rw(a: A64Asm&, roles: const u8[:], ctx: u32, fail: i64) {
+    for role,i in roles {
+        if role != VIEW_RW { continue; }
+        a64_ldr64_uoff(a,6,ctx,a64_view_offset(i as u32)+16);
+        a64_cmp(a,6,31,1,fail);
+    }
+}
+
+// X2..X8 is a nonempty interval. Compare against each live reservation
+// before publishing the chosen descriptor at X0+X5.
+fn a64_disjoint(a: A64Asm&, base: u32, length: u32, fail: i64) {
+    let next = a64_new_label(a);
+    a64_ldr64_uoff(a,9,0,length);
+    a64_cmp(a,9,31,0,next);
+    a64_ldr64_uoff(a,10,0,base);
+    a64_cmp(a,8,10,9,next);
+    a64_add_rr(a,true,9,9,10);
+    a64_cmp(a,2,9,3,fail);
+    a64_bind(a,next);
+}
+
+fn a64_bind_view(a: A64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8, bind: bool) {
+    let fail = a64_new_label(a);
+    let selected = a64_new_label(a);
+    let publish = a64_new_label(a);
+    a64_handle(a,false,fail);
+    a64_mov_rr(a,false,1,1);
+    for kind,i in roles {
+        if kind != role { continue; }
+        let next = a64_new_label(a);
+        a64_mov_imm64(a,6,i as u64);
+        a64_cmp(a,1,6,1,next);
+        a64_mov_imm64(a,5,a64_view_offset(i as u32));
+        if bind { a64_mov_imm64(a,6,m.memories[i].limits.max<<16); }
+        a64_b(a,selected);
+        a64_bind(a,next);
+    }
+    a64_bind(a,fail);
+    a64_status(a,1);
+    a64_bind(a,selected);
+    if bind {
+        a64_cmp(a,3,6,8,fail);
+        a64_cmp(a,3,31,0,publish);
+        a64_cmp(a,2,31,0,fail);
+        a64_add_rr(a,true,8,2,3);
+        a64_cmp(a,8,2,3,fail);
+        a64_disjoint(a,LIB_MEMORY,LIB_CAPACITY,fail);
+        for kind,i in roles {
+            if i == 0 || (kind == VIEW_RO && role == VIEW_RO) { continue; }
+            let next = a64_new_label(a);
+            a64_mov_imm64(a,6,i as u64);
+            a64_cmp(a,1,6,0,next);
+            let off = a64_view_offset(i as u32);
+            a64_disjoint(a,off,off+8,fail);
+            a64_bind(a,next);
+        }
+    } else {
+        a64_mov_imm64(a,2,0);
+        a64_mov_imm64(a,3,0);
+    }
+    a64_bind(a,publish);
+    a64_add_rr(a,true,5,0,5);
+    a64_str64_uoff(a,2,5,0);
+    a64_str64_uoff(a,3,5,8);
+    if role == VIEW_RW {
+        a64_mov_imm64(a,6,if bind { 1 } else { 0 });
+        a64_str64_uoff(a,6,5,16);
+    }
+    a64_status(a,0);
+}
+
+fn a64_worker_error(a: A64Asm&, trap: u32, code: u64) {
+    a64_mov_imm64(a,6,code);
+    a64_optional(a,trap,6,true);
+    a64_status(a,if code == 19 { 2 } else { 1 });
+}
+
+// Worker handles own the stacks, drop flags, globals and table snapshot.
+// Never release a parent allocation, even if a trap interrupts setup.
+fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: const u8[:],
+    release: i64, cleanup: i64) {
+    let fail = a64_new_label(a);
+    let bounds = a64_new_label(a);
+    let enter = a64_new_label(a);
+    let failed = a64_new_label(a);
+    let done = a64_new_label(a);
+    a64_handle(a,true,fail);
+    a64_cmp(a,2,31,0,fail);
+    a64_check_rw(a,roles,0,fail);
+    var slots: u32[>..] = [];
+    let size = library_workers(m,slots);
+    a64_mov_rr(a,false,1,1);
+    a64_mov_imm64(a,6,size);
+    a64_cmp(a,1,6,2,bounds);
+    var targets: i64[>..] = [];
+    for entry,i in slots {
+        if library_worker_width(m,entry) == 0 { continue; }
+        a64_mov_imm64(a,6,i as u64);
+        a64_cmp(a,1,6,0,enter);
+        targets.push(i);
+    }
+    a64_worker_error(a,4,4);
+    a64_bind(a,fail);
+    a64_worker_error(a,4,19);
+    a64_bind(a,bounds);
+    a64_worker_error(a,4,3);
+    if targets.len > 0 {
+        a64_bind(a,enter);
+        a64_enter_api(a,3,4);
+        a64_mov_imm64(a,6,3);
+        a64_str64_uoff(a,6,28,112);
+        a64_mov_rr(a,true,19,0);
+        a64_mov_rr(a,true,23,1);
+        a64_mov_rr(a,true,25,2);
+        a64_map(a,a64_lib_size(m),failed);
+        a64_mov_rr(a,true,26,0);
+        a64_mov_rr(a,true,1,19);
+        a64_mov_imm64(a,2,4096);
+        a64_copy(a,false,false);
+        a64_mov_imm64(a,2,LIB_GLOBALS);
+        a64_add_rr(a,true,0,26,2);
+        a64_add_rr(a,true,1,19,2);
+        a64_mov_imm64(a,2,a64_lib_size(m)-LIB_GLOBALS);
+        a64_copy(a,false,false);
+        a64_str64_uoff(a,31,26,LIB_CALLBACK);
+        a64_ldr64_uoff(a,12,26,LIB_TABLES);
+        a64_str64_uoff(a,31,26,LIB_TABLES);
+        a64_ldr64_uoff(a,19,26,LIB_MEMORY);
+        a64_ldr64_uoff(a,20,26,LIB_LENGTH);
+        a64_library_stacks(a);
+        // Recreate the descriptor array and copy the live entries of
+        // every table. The first table is static, others can be mutable.
+        a64_map(a,(m.tables.len as u64)*24,a.traps[12]);
+        a64_mov_rr(a,true,24,0);
+        a64_str64_uoff(a,24,26,LIB_TABLES);
+        for i in m.tables.len {
+            let off = (i as u32)*24;
+            let skip = a64_new_label(a);
+            a64_ldr64_uoff(a,1,12,off+16);
+            a64_cmp(a,1,31,0,skip);
+            a64_str64_uoff(a,1,24,off+16);
+            a64_emit(a,0xD37DF021); // lsl x1,x1,#3
+            a64_mov_imm64(a,0,0);
+            a64_map_length(a,a.traps[12]);
+            a64_str64_uoff(a,0,24,off);
+            a64_ldr64_uoff(a,1,12,off);
+            a64_ldr64_uoff(a,2,12,off+8);
+            a64_str64_uoff(a,2,24,off+8);
+            a64_emit(a,0xD37DF042); // lsl x2,x2,#3
+            a64_copy(a,false,false);
+            a64_bind(a,skip);
+        }
+        a64_mov_rr(a,true,11,23);
+        a64_mov_rr(a,true,23,20);
+        for slot,i in targets {
+            let next = a64_new_label(a);
+            let entry = slots[slot];
+            let wide = library_worker_width(m,entry) == 8;
+            if i+1 < targets.len {
+                a64_mov_imm64(a,6,slot as u64);
+                a64_cmp(a,11,6,1,next);
+            }
+            for arg in 4 {
+                a64_ldr64_uoff(a,0,25,(8*arg) as u32);
+                if !wide { a64_mov_rr(a,false,0,0); }
+                a64_push_x22(a,0);
+            }
+            a64_bl(a,funcs[entry-1]);
+            a64_cmp(a,15,31,1,a.traps[1]);
+            a64_pop_x22(a,0);
+            if !wide { a64_mov_rr(a,false,0,0); }
+            a64_b(a,done);
+            a64_bind(a,next);
+        }
+        a64_bind(a,done);
+        a64_ldr64_uoff(a,6,28,96);
+        a64_optional(a,6,0,false);
+        a64_mov_imm64(a,0,0);
+        a64_b(a,cleanup);
+        a64_bind(a,failed);
+        a64_ldr64_uoff(a,6,28,104);
+        a64_mov_imm64(a,7,19);
+        a64_optional(a,6,7,true);
+        a64_mov_imm64(a,0,2);
+        a64_leave_api(a);
+    }
+    a64_bind(a,cleanup);
+    a64_add_imm(a,true,31,28,0);
+    a64_mov_rr(a,true,25,0);
+    a64_str64_uoff(a,31,26,LIB_MEMORY);
+    a64_mov_rr(a,true,0,26);
+    a64_bl(a,release);
+    a64_mov_rr(a,true,0,25);
+    a64_leave_api(a);
 }
