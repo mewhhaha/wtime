@@ -28,7 +28,8 @@ let FRAME: u64 = 24;
 let CANON_COUNT: u64 = 32;
 let BINDINGS: u64 = 40;
 let EXTRA_MEMORIES: u64 = 48;
-let SLOT_SIZE: u64 = 56;
+let MEM_SHIFT: u64 = 56;
+let SLOT_SIZE: u64 = 64;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
@@ -70,7 +71,7 @@ fn acquire_memory(eng: u64) -> i64 {
 fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
     let count = load(eng+WARM_COUNT);
     if count >= 100 || count >= load(eng+POOL_LIMIT) { return false; }
-    let keep: u64 = if size < 262144 { size } else { 262144 };
+    let keep: u64 = if size < 262144 { size & ~4095 } else { 262144 };
     let zero: u8[4096] = [0;4096];
     for i in keep/4096 { copy_out(base+4096*i,zero); }
     if advise(base+keep,RESERVATION-keep,4) != 0 || protect(base,RESERVATION,0) != 0 { return false; }
@@ -149,21 +150,23 @@ fn arm_epoch(eng: u64, s: u64) -> bool {
 fn grow(frame: u64, slot: u64) -> u64 {
     let desc = load(frame+264);
     let no: u64 = 0xffffffffffffffff;
+    var shift = load(slot+MEM_SHIFT);
     if desc != frame+(wwasi::MEM_DESC as u64) {
         let extra = load(slot+EXTRA_MEMORIES);
         if extra == 0 { return no; }
         var found = false;
         for i in 1..load(extra) {
-            if load(extra+8+8*i) == desc { found = true; break; }
+            if load(extra+8+8*i) == desc { shift = load(desc+32); found = true; break; }
         }
         if !found { return no; }
     }
     let delta = load(frame+272);
     let mem = load(desc);
-    let pages = load(desc+8)>>16;
+    let pages = load(desc+8)>>shift;
     let max = load(desc+16);
-    if mem == 0 || pages > max || pages > 65536 || delta > 65536-pages || delta > max-pages { return no; }
-    let size = (pages+delta)<<16;
+    let cap = (4294967296 as u64)>>shift;
+    if mem == 0 || pages > max || pages > cap || delta > cap-pages || delta > max-pages { return no; }
+    let size = (pages+delta)<<shift;
     if delta > 0 && protect(mem,size,3) != 0 { return no; }
     save(desc+8,size);
     return pages;
@@ -273,7 +276,8 @@ fn link_provider(m: const wdec::Module&, provider: u64, group: const u8[:], refs
 // aliases it at index zero and owns each additional private mapping.
 fn extra_memories(slot: u64, frame: u64, m: const wdec::Module&, meta: const waot::StoreMeta&) -> u64 {
     let count = m.memories.len as u64;
-    let extra = alloc(8+8*count+32*(count-1));
+    // Keep the host page shift after each 32-byte ABI descriptor.
+    let extra = alloc(8+8*count+40*(count-1));
     if extra == 0 { return error("failed to allocate memory descriptors"); }
     save(slot+EXTRA_MEMORIES,extra);
     save(extra,count);
@@ -283,15 +287,16 @@ fn extra_memories(slot: u64, frame: u64, m: const wdec::Module&, meta: const wao
     for i in 1..count {
         let mt = m.memories[i];
         let pages = mt.limits.min;
-        if mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[i] {
+        if pages > ((4294967296 as u64)>>mt.page_size_log2) || pages > meta.memory_max[i] {
             return error("unsupported native memory layout");
         }
         let base = reserve(0,RESERVATION,0,0x22,-1,0);
         if base <= 0 { return error("failed to reserve linear memory"); }
-        let desc = table+8*count+32*(i-1);
+        let desc = table+8*count+40*(i-1);
         save(table+8*i,desc);
         save(desc,base as u64);
-        let size = pages<<16;
+        save(desc+32,mt.page_size_log2 as u64);
+        let size = pages<<mt.page_size_log2;
         if size > 0 && protect(base as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
         save(desc+8,size);
         save(desc+16,meta.memory_max[i]);
@@ -331,13 +336,14 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     if m.memories.len > 0 {
         let mt = m.memories[0];
         let pages = mt.limits.min;
-        if mt.page_size_log2 != 16 || pages > 65536 || pages > meta.memory_max[0] {
+        if pages > ((4294967296 as u64)>>mt.page_size_log2) || pages > meta.memory_max[0] {
             return error("unsupported native memory layout");
         }
         memory = acquire_memory(load(s+STORE_ENGINE));
         if memory <= 0 { return error("failed to reserve linear memory"); }
         save(slot+MEMORY,memory as u64);
-        let size = pages<<16;
+        save(slot+MEM_SHIFT,mt.page_size_log2 as u64);
+        let size = pages<<mt.page_size_log2;
         if size > 0 && protect(memory as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
         state.mems.push(wrt::MemInst { ty: mt,cur_pages: pages,byte_len: size,.. });
     }

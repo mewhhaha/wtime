@@ -534,6 +534,29 @@ fn x64_compile_func(
             if store { store_table_access(a,m,ins.a,op == 0x26,traps.table_bounds,spectre); }
             else { x64_table_access(a, m, ins.a, op == 0x26, traps.table_bounds); }
             if op == 0x25 { x64_push(a, RAX); }
+        } else if op == 0xFC13 || op == 0xFC14 {
+            // Stack order is a.lo, a.hi, b.lo, b.hi. Keep carry live across limbs.
+            x64_pop(a, RSI);
+            x64_pop(a, RCX);
+            x64_pop(a, RDX);
+            x64_pop(a, RAX);
+            if op == 0xFC13 {
+                x64_add_rr(a, true, RAX, RCX);
+                x64_alu_rr(a, true, 0x11, RDX, RSI); // adc
+            } else {
+                x64_sub_rr(a, true, RAX, RCX);
+                x64_alu_rr(a, true, 0x19, RDX, RSI); // sbb
+            }
+            x64_push(a, RAX);
+            x64_push(a, RDX);
+        } else if op == 0xFC15 || op == 0xFC16 {
+            x64_pop(a, RCX);
+            x64_pop(a, RAX);
+            // One-operand imul/mul rcx produces the full product in RDX:RAX.
+            a.code.append("\x48\xf7");
+            a.code.push(if op == 0xFC15 { 0xe9 } else { 0xe1 });
+            x64_push(a, RAX);
+            x64_push(a, RDX);
         } else if op == 0xFC10 {
             if store {
                 store_table_desc(a,ins.a,RDX);
@@ -724,7 +747,8 @@ fn x64_compile_func(
             else { x64_store_idx16(a, R12, RAX, RCX); }
         } else if store && op == 0x3F {
             x64_mov_rr(a,true,RAX,R13);
-            x64_shift_imm(a,true,5,RAX,16);
+            let mt,_ = wdec::mod_memory_type(m,memory);
+            if mt.page_size_log2 != 0 { x64_shift_imm(a,true,5,RAX,mt.page_size_log2); }
             x64_push(a,RAX);
         } else if store && op == 0x40 {
             store_grow(a,memory64,memory);
@@ -749,15 +773,20 @@ fn x64_compile_func(
                 x64_mov_rr(a, true, R8, RDX);
                 x64_mov_rr(a, true, R9, RAX);
                 x64_mov_rr(a, true, RDI, R12);
-                x64_add_rr(a, true, RDI, R13);
-                x64_mov_rr(a, true, RSI, RCX);
-                x64_shift_imm(a, true, 4, RSI, 16);
+                if first_memory.page_size_log2 == 0 {
+                    // The old byte length need not be host-page aligned.
+                    x64_mov_rr(a, true, RSI, RDX);
+                } else {
+                    x64_add_rr(a, true, RDI, R13);
+                    x64_mov_rr(a, true, RSI, RCX);
+                    x64_shift_imm(a, true, 4, RSI, 16);
+                }
                 x64_mprotect_rw(a, l_fail);
                 x64_mov_rr(a, true, RDX, R8);
                 x64_mov_rr(a, true, RAX, R9);
             }
             x64_mov_mr(a, true, R15, 0, RDX);
-            x64_shift_imm(a, true, 4, RDX, 16);
+            if first_memory.page_size_log2 != 0 { x64_shift_imm(a, true, 4, RDX, 16); }
             x64_mov_rr(a, true, R13, RDX);
             x64_push(a, RAX);
             x64_jmp(a, l_ok);
@@ -1152,9 +1181,32 @@ fn x64_mprotect_rw(a: X64Asm&, failure: i64) {
     x64_jcc(a, CC_NE, failure);
 }
 
+fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
+    for d in m.data {
+        if d.mode != wdec::SegmentModeKind.Active || d.mem_idx != 0 { continue; }
+        let bytes = wdec::mod_slice(m, d.bytes);
+        let start = eval_simple_const_u64(m, d.offset_expr);
+        // Check the logical length, including for a partial host page or an empty segment.
+        x64_mov_ri64(a, RDI, start);
+        x64_mov_rr(a, true, RAX, RDI);
+        x64_mov_ri64(a, RCX, bytes.len as u64);
+        x64_add_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_B, trap);
+        x64_cmp_rr(a, true, RAX, R13);
+        x64_jcc(a, CC_A, trap);
+        if bytes.len == 0 { continue; }
+        let ro = x64_add_rodata(a, bytes);
+        if pic { x64_lea_rip(a, RSI, 2, ro); }
+        else { x64_mov_rodata_addr(a, RSI, ro); }
+        x64_add_rr(a, true, RDI, R12);
+        a.code.append([0xf3,0xa4]); // rep movsb
+    }
+}
+
 fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i64) {
     var init_pages: u64 = 0;
-    var max_pages: u64 = 1024;
+    let shift: u8 = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
+    var max_pages: u64 = (67108864 as u64)>>shift;
     if m.memories.len > 0 {
         init_pages = m.memories[0].limits.min;
         // The Goose compiler partitions memory64 into regions across its
@@ -1162,11 +1214,16 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         // 16 GiB build limit, committing pages on demand for guarded builds.
         if m.memories[0].limits.has_max {
             max_pages = m.memories[0].limits.max;
-            if max_pages > 262144 { max_pages = 262144; }
+            let cap = (17179869184 as u64)>>shift;
+            if max_pages > cap { max_pages = cap; }
+        }
+        if init_pages > ((0xffffffffffffffff as u64)-131072)>>shift {
+            x64_jmp(a,trap_lbl);
+            return;
         }
         if init_pages > max_pages { max_pages = init_pages; }
     }
-    let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) * 65536;
+    let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) << shift;
     x64_mov_ri64(a, RAX, init_pages); x64_mov_mr(a, true, R15, 0, RAX);
     x64_mov_ri64(a, RAX, max_pages); x64_mov_mr(a, true, R15, 8, RAX);
     // With guards, reserve PROT_NONE on both sides and past the current
@@ -1182,7 +1239,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_cmp_ri(a, true, RAX, -4095);
     x64_jcc(a, CC_AE, trap_lbl);
     x64_mov_rr(a, true, R12, RAX);
-    x64_mov_ri64(a, R13, init_pages * 65536);
+    x64_mov_ri64(a, R13, init_pages << shift);
     if guards {
         x64_add_ri(a, true, R12, 65536);
         if init_pages > 0 {
@@ -1411,30 +1468,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_mov_mr(a, true, R15, 40, R13);
 
         x64_init_globals(a,m,vectors);
-        for d in m.data {
-            if d.mode == wdec::SegmentModeKind.Active && d.mem_idx == 0 {
-                let bytes = wdec::mod_slice(m, d.bytes);
-                if bytes.len > 0 {
-                    let ro_off = x64_add_rodata(a, bytes);
-                    let dst_off = eval_simple_const_u64(m, d.offset_expr);
-                    x64_lea_rip(a, RSI, 2, ro_off);
-                    x64_mov_ri64(a, RDI, dst_off);
-                    x64_mov_ri64(a, RCX, bytes.len as u64);
-                    x64_xor_rr(a, false, R8, R8);
-                    let l_cp = x64_new_label(a);
-                    let l_dn = x64_new_label(a);
-                    x64_bind(a, l_cp);
-                    x64_cmp_rr(a, true, R8, RCX);
-                    x64_jcc(a, CC_AE, l_dn);
-                    x64_load_idx8_zx(a, RAX, RSI, R8);
-                    x64_store_idx8(a, R12, RDI, RAX);
-                    x64_add_ri(a, true, R8, 1);
-                    x64_add_ri(a, true, RDI, 1);
-                    x64_jmp(a, l_cp);
-                    x64_bind(a, l_dn);
-                }
-            }
-        }
+        x64_init_data(a,m,true,trap_lbl);
         x64_mov_ri32(a, RAX, 1);
         x64_mov_mr(a, true, R15, 48, RAX);
         if m.has_start {
@@ -1561,31 +1595,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     // Initialize globals
     x64_init_globals(a,m,vectors);
 
-    // Copy active data segments into linear memory 0
-    for d in m.data {
-        if d.mode == wdec::SegmentModeKind.Active && d.mem_idx == 0 {
-            let bytes = wdec::mod_slice(m, d.bytes);
-            if bytes.len > 0 {
-                let ro_off = x64_add_rodata(a, bytes);
-                let dst_off = eval_simple_const_u64(m, d.offset_expr);
-                x64_mov_rodata_addr(a, RSI, ro_off);
-                x64_mov_ri64(a, RDI, dst_off);
-                x64_mov_ri64(a, RCX, bytes.len as u64);
-                x64_xor_rr(a, false, R8, R8);
-                let l_cp = x64_new_label(a);
-                let l_dn = x64_new_label(a);
-                x64_bind(a, l_cp);
-                x64_cmp_rr(a, true, R8, RCX);
-                x64_jcc(a, CC_AE, l_dn);
-                x64_load_idx8_zx(a, RAX, RSI, R8);
-                x64_store_idx8(a, R12, RDI, RAX);
-                x64_add_ri(a, true, R8, 1);
-                x64_add_ri(a, true, RDI, 1);
-                x64_jmp(a, l_cp);
-                x64_bind(a, l_dn);
-            }
-        }
-    }
+    x64_init_data(a,m,false,trap_lbl);
 
     // Find entry function: `start` section, or `_start` export, or `main` export, or first 0-arg export
     if pgo.path.len != 0 { x64_profile_init(a, pgo, trap_lbl); }

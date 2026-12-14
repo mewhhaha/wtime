@@ -423,15 +423,17 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
     put64(f,CTX+168,base+(at as u64));
     for mt,i in m.memories {
         let max = meta.memory_max[m.imported_memories+i];
-        if mt.page_size_log2 != 16 || mt.limits.min > (STORE_MIRROR_MAX>>16) || mt.limits.min > max {
+        if mt.limits.min > (STORE_MIRROR_MAX>>mt.page_size_log2) || mt.limits.min > max {
             return "unsupported native memory layout";
         }
         let addr,err = wrt::mem_alloc(s,mt);
         if !wtype::err_is_ok(err) { return "failed to allocate native memory"; }
         let size = s.mems[addr].byte_len;
         if addr == 0 {
-            s.mems[0].is_flat0 = true;
-            s.fast_mem0.resize((size>>2) as i64,0);
+            // A one-byte page can grow to a partial word. Mirror it in chunks.
+            s.mems[0].is_flat0 = mt.page_size_log2 == 16;
+            if s.mems[0].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
+            else { s.fast_mem0.clear(); }
         }
         let memory = native_store_memory(0,size as i64);
         if memory <= 0 { return "failed to reserve native linear memory"; }
@@ -459,12 +461,15 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
 // A write to an imported memory can be observed by a later invocation.
 fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) -> bool {
     for mem,i in memories {
-        if i == 0 {
+        if s.mems[i].is_flat0 {
             if native_store_sync(s.fast_mem0,mem.base,write) != 0 { return false; }
         } else {
-            for j in s.mems[i].cur_pages {
+            let size = s.mems[i].byte_len;
+            for j in ((size+65535)>>16) {
                 let at = wrt::mem_ensure_chunk(s,i as u32,j);
-                if native_store_sync_page(s.mem_chunks[at..at+65536],mem.base+65536*(j as i64),write) != 0 { return false; }
+                let offset = j<<16;
+                let n = if size-offset < 65536 { (size-offset) as i64 } else { 65536 };
+                if native_store_sync_page(s.mem_chunks[at..at+n],mem.base+(offset as i64),write) != 0 { return false; }
             }
         }
     }
@@ -512,13 +517,14 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
         let old = s.mems[i].cur_pages;
         let max = binary::u64le(frames,mem.descriptor+16);
         let declared = s.mems[i].ty.limits;
-        if old > max || delta > max-old || delta > (STORE_MIRROR_MAX>>16)-old ||
+        let shift = s.mems[i].ty.page_size_log2;
+        if old > max || delta > max-old || delta > (STORE_MIRROR_MAX>>shift)-old ||
             (declared.has_max && old+delta > declared.max) { return fail; }
-        let size = (old+delta)<<16;
-        let total = s.total_mem_bytes+(delta<<16);
+        let size = (old+delta)<<shift;
+        let total = s.total_mem_bytes+(delta<<shift);
         if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
-            old+delta > s.limits.max_memory_pages || native_store_memory(mem.base,size as i64) != mem.base { return fail; }
-        if i == 0 { s.fast_mem0.resize((size>>2) as i64,0); }
+            (shift == 16 && old+delta > s.limits.max_memory_pages) || native_store_memory(mem.base,size as i64) != mem.base { return fail; }
+        if s.mems[i].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
         s.mems[i].cur_pages = old+delta;
         s.mems[i].byte_len = size;
         s.total_mem_bytes = total;

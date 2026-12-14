@@ -138,9 +138,9 @@ fn store_name(out: u8[>..]&, name: const u8[:]) {
 }
 
 fn store_memory_type(out: u8[>..]&, mt: wtype::MemoryType) -> bool {
-    if mt.page_size_log2 != 16 { return false; }
+    if mt.page_size_log2 != 16 && mt.page_size_log2 != 0 { return false; }
     let wide = mt.index_type == wtype::IndexType.I64;
-    let limit: u64 = if wide { 281474976710656 } else { 65536 };
+    let limit: u64 = if !wide && mt.page_size_log2 == 0 { 4294967295 } else { wtype::memory_addressable_pages(mt) };
     binary::write_u64le(out,mt.limits.min);
     binary::write_u64le(out,if mt.limits.has_max { mt.limits.max } else { limit });
     out.push(if mt.limits.has_max { 1 } else { 0 });
@@ -402,5 +402,18 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     }
     sort(order) { a,b => compare(wdec::mod_slice(m,names[a]),wdec::mod_slice(m,names[b])) < 0 };
     for idx in order { binary::write_u32le(out,idx); }
+    // Store ABI 5 omits the page directory for all-default memories.
+    var pages: u8[>..] = [];
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Memory { pages.push(imp.mem_type.page_size_log2); }
+    }
+    for mt in m.memories { pages.push(mt.page_size_log2); }
+    for size in pages {
+        if size == 16 { continue; }
+        out.append("PS01");
+        binary::write_u32le(out,pages.len as u32);
+        out.append(pages);
+        break;
+    }
     return true;
 }

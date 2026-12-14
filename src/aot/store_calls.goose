@@ -455,10 +455,13 @@ fn store_grow(a: X64Asm&, wide: bool, index: u32) {
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     a.code.append("\x48\x83\xe4\xf0");
+    x64_sub_ri(a,true,RSP,96);
+    store_host_xmm(a,0,true);
     x64_mov_rm(a,true,RDI,R15,144);
     store_memory_desc(a,index,RSI);
     x64_mov_rm(a,true,RAX,RDI,144);
     a.code.append("\xff\xd0");
+    store_host_xmm(a,0,false);
     x64_mov_rr(a,true,RSP,RBP);
     x64_pop(a,RBP);
     store_mem_regs(a);

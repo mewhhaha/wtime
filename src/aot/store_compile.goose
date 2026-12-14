@@ -62,7 +62,8 @@ fn store_supported(m: const wdec::Module&) -> bool {
             if store_heap_tag(h.kind) == 255 { return false; }
         } else if op > 5 && op != 8 && op != 10 && (op < 0x0b || op > 0x15) && (op < 0x1a || op > 0x1c) &&
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
-            (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) && (op < 0xfd00 || op > 0xfdff) &&
+            (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) &&
+            (op < 0xfc13 || op > 0xfc16) && (op < 0xfd00 || op > 0xfdff) &&
             (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) &&
             (op < 0xfb20 || op > 0xfb26) && (op < 0xfe00 || op > 0xfe4e) { return false; }
     }

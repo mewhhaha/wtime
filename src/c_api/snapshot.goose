@@ -127,7 +127,10 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
         var count: u32 = 0;
         var offset: u64 = 0;
         while offset < size {
-            copy_in(base+offset,page);
+            if size-offset < 4096 {
+                page = [0;4096];
+                copy_in(base+offset,page[..(size-offset) as i64]);
+            } else { copy_in(base+offset,page); }
             if !all_zero(page) {
                 if out.len > SNAP_LIMIT-4104 { return fail(err,"snapshot exceeds embedding buffer limit"); }
                 binary::write_u64le(out,offset);
@@ -278,10 +281,11 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     }
     for slot,i in memories {
         let size = binary::u64le(data,index.memories[i]);
-        if (size&65535) != 0 {
+        let shift = load(slot+MEM_SHIFT);
+        if (size>>shift)<<shift != size {
             return error("StoreSnapshot linear memory size is not aligned to destination page size");
         }
-        if size > 4294967296 || (size>>16) > load(load(slot+FRAME)+MEM_MAX) {
+        if size > 4294967296 || (size>>shift) > load(load(slot+FRAME)+MEM_MAX) {
             return error("StoreSnapshot linear memory size exceeds destination StoreLimits");
         }
     }

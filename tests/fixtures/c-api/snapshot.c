@@ -18,7 +18,10 @@ static wtime_instance_t *instantiate(wtime_store_t *s, wtime_module_t *m) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
+    int byte_pages = argc == 3;
+    int32_t initial = byte_pages ? 3 : 1;
+    size_t offset = byte_pages ? 3 : 70000;
     FILE *f = fopen(argv[1], "rb");
     assert(f);
     uint8_t bytes[4096];
@@ -35,9 +38,9 @@ int main(int argc, char **argv) {
     wtime_instance_t *i = instantiate(s, m);
     wtime_instance_t *j = instantiate(s, m);
     assert(call(s, i, "next") == 6);
-    assert(call(s, j, "grow") == 1);
+    assert(call(s, j, "grow") == initial);
     uint8_t value = 81;
-    assert(!wtime_instance_memory_write(s, j, NULL, 70000, &value, 1));
+    assert(!wtime_instance_memory_write(s, j, NULL, offset, &value, 1));
     wtime_snapshot_t *snap = wtime_store_capture_snapshot(s, &e);
     assert(snap && !e && wtime_snapshot_heap_bytes(snap) == 0);
     wtime_instance_delete(i);
@@ -65,15 +68,20 @@ int main(int argc, char **argv) {
     assert(e && strstr(wtime_error_message(e), "instance count mismatch"));
     wtime_error_delete(e);
     assert(call(s, i, "next") == 6);
-    assert(call(s, i, "grow") == 1);
-    assert(!wtime_instance_memory_write(s, i, NULL, 70000, &value, 1));
+    assert(call(s, i, "grow") == initial);
+    assert(!wtime_instance_memory_write(s, i, NULL, offset, &value, 1));
     j = instantiate(s, m);
     wtime_module_delete(m);
     wtime_engine_delete(eng);
     assert(!wtime_store_restore_snapshot(s, snap));
     assert(call(s, i, "next") == 7 && call(s, j, "next") == 6);
-    assert(!wtime_instance_memory_read(s, i, NULL, 70000, &value, 1) && value == 0);
-    assert(!wtime_instance_memory_read(s, j, NULL, 70000, &value, 1) && value == 81);
+    assert(!wtime_instance_memory_read(s, i, NULL, offset, &value, 1) && value == 0);
+    assert(!wtime_instance_memory_read(s, j, NULL, offset, &value, 1) && value == 81);
+    if (byte_pages) {
+        e = wtime_instance_memory_read(s, j, NULL, 4, &value, 1);
+        assert(e);
+        wtime_error_delete(e);
+    }
     assert(!wtime_store_restore_snapshot(s, snap));
     assert(call(s, i, "next") == 7 && call(s, j, "next") == 6);
     wtime_instance_delete(i);

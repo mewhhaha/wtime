@@ -1,14 +1,16 @@
-"""Run locked multi-memory, tail-call and atomic scripts with both Store compilers and linkers."""
+"""Exercise native memory, tail calls, atomics and wide arithmetic on both Store implementations."""
 import argparse
 from collections import Counter
 import ctypes as c
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
+from check_native_descriptors import encode_script, forms
 from check_native_scalars import ROOT, KINDS, Val, bindings, build_store_client, message, replay, serialize
 from test import build_linux_test
 
@@ -29,10 +31,45 @@ SUITES = {
     "memory": ("spec/test/core/multi-memory/", [], 41, (120, 4, 0)),
     "tail": ("spec/test/core/return_call", ["--enable-all"], 3, (13, 46, 11)),
     "atomic": ("threads/test/core/threads/atomic.wast", ["--enable-threads"], 1, (5, 93, 0)),
+    "wide": ("wide-arithmetic/test/core/wide-arithmetic.wast", None, 1, (2, 8, 0)),
+    "pages": ("custom-page-sizes/test/core/custom-page-sizes/", None, 4, (23, 20, 4)),
 }
 
 
-def cases(tmp, cache, suite):
+def integer_commands(source, tmp, conf):
+    """Translate the two integer-only proposals missing in WABT 1.0.42."""
+    def values(text):
+        return [{"type": "i"+width, "value": str(int(n, 0) % (1 << int(width)))}
+                for width, n in re.findall(r'\(i(32|64)\.const ([^)]+)\)', text)]
+
+    counts = Counter()
+    for line, op, form, file in encode_script(source, source.read_bytes(), tmp, conf, counts):
+        cmd = {"line": line, "type": op}
+        if file:
+            cmd.update(filename=file.name, module_type="binary")
+            if form.startswith("(module definition"):
+                cmd["type"] = "compile_only"
+            if op == "assert_unlinkable":
+                cmd["text"] = re.findall(r'"([^"]+)"', form)[-1]
+        elif op == "register":
+            cmd["as"] = form.split('"')[1]
+        else:
+            assert op in ("assert_return", "assert_trap")
+            invoke = next(forms(form[1:-1]))[1]
+            assert invoke.startswith('(invoke "')
+            cmd["action"] = {"type": "invoke", "field": invoke.split('"')[1], "args": values(invoke)}
+            cmd["expected"] = values(form.split(invoke, 1)[1])
+            if op == "assert_trap":
+                cmd["text"] = form.split('"')[-2]
+                # All four traps in custom-page-sizes are single-result loads.
+                assert cmd["action"]["field"] == "load"
+                cmd["expected"] = [{"type": "i32"}]
+        yield cmd
+    for _ in range(counts["text"]):
+        yield {"line": 0, "module_type": "text", "type": "assert_malformed"}
+
+
+def cases(tmp, cache, suite, conf):
     prefix, flags, files, _ = SUITES[suite]
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     out = {}
@@ -42,6 +79,9 @@ def cases(tmp, cache, suite):
         source = cache / item["path"]
         if sha256(source.read_bytes()).hexdigest() != item["sha256"]:
             raise ValueError(f"unlocked spec file {source}")
+        if flags is None:
+            out[source.stem] = list(integer_commands(source, tmp, conf))
+            continue
         path = tmp / (source.stem + ".json")
         subprocess.run(["wast2json", *flags, source, "-o", path], check=True)
         out[source.stem] = json.loads(path.read_text())["commands"]
@@ -75,11 +115,11 @@ def compile_images(tmp, scripts, path, rust, suite):
         for name, commands in [("fixture", [{"filename": "spectest.wasm", "line": 0, "type": "module"}]),
                                *scripts.items()]:
             for cmd in commands:
-                if "filename" not in cmd:
-                    continue
                 if cmd.get("module_type") == "text":
                     assert cmd["type"] == "assert_malformed"
                     text_cases += 1
+                    continue
+                if "filename" not in cmd:
                     continue
                 file = tmp / cmd["filename"]
                 raw = file.read_bytes()
@@ -92,8 +132,11 @@ def compile_images(tmp, scripts, path, rust, suite):
                     if not mod:
                         failure = message(lib, err)
                         where = (name, cmd["line"])
-                        assert rust and where in GLOBAL_OFFSETS and "active data offset must be constant" in failure, (
-                            path, file, failure)
+                        if where in {("memory_max_i64", 4), ("memory_max_i64", 9)}:
+                            assert rust and "exceeds max (281474976710656)" in failure, failure
+                        else:
+                            assert rust and where in GLOBAL_OFFSETS and "active data offset must be constant" in failure, (
+                                path, file, failure)
                         blocked.add(where)
                         continue
                     image = file.with_suffix(".cwasm")
@@ -117,7 +160,7 @@ def plan(name, commands, images, blocked):
     current = None
     for cmd in commands:
         op = cmd["type"]
-        if op in ("assert_invalid", "assert_malformed") or (name, cmd["line"]) in blocked:
+        if op in ("compile_only", "assert_invalid", "assert_malformed") or (name, cmd["line"]) in blocked:
             continue
         if op in ("module", "assert_uninstantiable", "assert_unlinkable"):
             index += 1
@@ -202,21 +245,33 @@ def check_rollback(tmp, client, library, provider):
     print("Goose Store recovered the last page after a partial allocation failed")
 
 
-def run(tmp, cache, root, library, rust_client, goose_client, suite):
-    scripts = cases(tmp, cache, suite)
+def run(tmp, cache, root, library, rust_client, goose_client, suite, conf):
+    scripts = cases(tmp, cache, suite, conf)
     rust = root / "tools/wtime-c-api/target/debug/libwtime_c_api.so"
     for path in (rust, library):
         images, blocked = compile_images(tmp, scripts, path, path == rust, suite)
-        if suite == "atomic":
+        if suite in ("atomic", "wide", "pages"):
             blobs = {tmp / file: image.read_bytes() for file, image in images.items()}
+            if suite == "atomic":
+                fixture, modules, actions = tmp / "atomic.json", 5, 274
+            elif suite == "wide":
+                fixture, modules, actions = tmp / "wide.json", 2, 99
+                fixture.write_text(json.dumps({"commands": scripts["wide-arithmetic"]}))
+            else:
+                # The C API has no memory import linker. Replay every call
+                # and leave the four import checks to the Store clients.
+                fixture, modules, actions = tmp / "pages.json", 10, 31
+                fixture.write_text(json.dumps({"commands": [
+                    cmd for cmd in scripts["custom-page-sizes"] if cmd["type"] != "register"
+                    and cmd["line"] not in (102, 106)]}))
             for client in (rust, library):
                 lib = bindings(client)
                 err = c.c_void_p()
                 engine = lib.wtime_engine_new(None, c.byref(err))
                 assert engine, message(lib, err)
                 try:
-                    counts = replay(lib, engine, tmp / "atomic.json", blobs, load=True)
-                    assert counts == Counter(modules=5, passed=274, actions=274), (client, counts)
+                    counts = replay(lib, engine, fixture, blobs, load=True)
+                    assert counts == Counter(modules=modules, passed=actions, actions=actions), (client, counts)
                 finally:
                     lib.wtime_engine_delete(engine)
         diagnostics = {}
@@ -251,12 +306,20 @@ def run(tmp, cache, root, library, rust_client, goose_client, suite):
                 required = Counter(module=13, assert_return=110, assert_trap=11)
             if suite == "atomic":
                 required = Counter(module=5, assert_return=154, action=65, assert_trap=55)
+            if suite == "wide":
+                required = Counter(module=2, assert_return=99)
+            if suite == "pages":
+                required = Counter(module=13, assert_return=27, assert_trap=4, assert_unlinkable=2)
             for name, line in blocked:
                 command = next(c for c in scripts[name] if c["line"] == line)
-                required[command["type"]] -= 1
+                if command["type"] != "compile_only":
+                    required[command["type"]] -= 1
             if counts != required or failures:
                 raise AssertionError((client.name, counts, failures[:10]))
             host = "Rust" if client == rust_client else "Goose"
+            if suite in ("pages", "wide"):
+                print(f"{host} Store passed {suite} {dict(counts)}")
+                continue
             if suite == "tail":
                 print(f"{host} Store passed 119 locked tail-call actions including 11 traps, "
                       "plus 2 linked fixture checks")
@@ -275,6 +338,7 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     parser.add_argument("--rust-store", type=Path, required=True)
     parser.add_argument("--library", type=Path, default=ROOT / "build/libwtime_c_api.so")
+    parser.add_argument("--conformance", type=Path, default=ROOT / "build/wtime-conformance")
     parser.add_argument("--goosew", default="goosew")
     parser.add_argument("--wtime-aot", required=True)
     args = parser.parse_args()
@@ -290,7 +354,7 @@ def main():
             subprocess.run([sys.executable, "-B", ROOT / "scripts/check_store_wait.py", queue,
                             args.cache, lib], timeout=30, check=True)
         for suite in SUITES:
-            run(tmp, args.cache, args.rust_store, args.library, rust, goose, suite)
+            run(tmp, args.cache, args.rust_store, args.library, rust, goose, suite, args.conformance)
 
 
 if __name__ == "__main__":

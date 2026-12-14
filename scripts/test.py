@@ -759,6 +759,14 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     report = json.loads(timing.read_text())
     assert report["engine_total_ns"] == report["compile_instantiate_ns"] + report["start_function_ns"]
 
+    # A byte-sized memory can end in the middle of a host page.
+    guest = ROOT / "tests/fixtures/c-api/byte-pages.wat"
+    run([conf, "encode", str(guest), "-o", str(standalone_wasm)])
+    for flags in ([], ["--guard-pages"]):
+        run([aot, str(standalone_wasm), "--backend", "x64", *flags, "-o", str(standalone)])
+        result = run([str(standalone)], expect=1)
+        assert result.stderr == "Trap: out of bounds\n", result.stderr
+
     # 4. Compile --backend x64 --cdylib (.so) and dlopen it in-process with ctypes!
     # Also verifies persistent globals, linear memory, and active data segments across calls.
     add_so_wat = tmp / "add_so.wat"
@@ -1126,6 +1134,11 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
              str(fixture / f"{name}.c"), str(c_api_so), "-o", str(client)])
         # The core guest loops until the other thread advances the Engine epoch.
         subprocess.run([client, module], check=True, timeout=30)
+        if name == "snapshot":
+            small = tmp / "small-state.wat"
+            small.write_text((fixture / "state.wat").read_text().replace("1 4)", "3 4 (pagesize 1))"))
+            run([conf, "encode", str(small), "-o", str(small.with_suffix(".wasm"))])
+            subprocess.run([client, small.with_suffix(".wasm"), "bytes"], check=True, timeout=30)
     for name in ("pool", "start-trap"):
         run([conf, "encode", str(fixture / f"{name}.wat"), "-o", str(tmp / f"{name}.wasm")])
     run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Iinclude",

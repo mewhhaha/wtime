@@ -209,7 +209,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             }
             let mt = imp.mem_type;
             let stored = s.mems[ext.addr];
-            if mt.page_size_log2 != 16 || mt.shared != stored.ty.shared || mt.index_type != stored.ty.index_type ||
+            if mt.page_size_log2 != stored.ty.page_size_log2 || mt.shared != stored.ty.shared || mt.index_type != stored.ty.index_type ||
                 mt.limits.min > stored.cur_pages || (mt.limits.has_max &&
                 (!stored.ty.limits.has_max || stored.ty.limits.max > mt.limits.max)) {
                 return runtime_error(wrt::import_mismatch(imp.kind,group,name,position));

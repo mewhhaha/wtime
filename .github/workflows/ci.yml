@@ -137,6 +137,7 @@ jobs:
           python3 -B scripts/check_c_api.py .cache/rust-oracle
           python3 -B scripts/check_c_api.py .cache/rust-oracle --core
           python3 -B scripts/check_store_original.py .cache/rust-oracle --allow-known
+          python3 -B scripts/check_native_seeds.py .cache/rust-oracle --allow-known
           python3 -B scripts/check_native_scalars.py --exchange --rust-store .cache/rust-oracle \
             --library build/libwtime_c_api.so \
             --library .cache/rust-oracle/tools/wtime-c-api/target/debug/libwtime_c_api.so
