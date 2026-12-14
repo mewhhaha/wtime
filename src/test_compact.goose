@@ -7,6 +7,7 @@ import decode.module;
 import runtime.store;
 import runtime.plan;
 import runtime.compact;
+import runtime.compact_map;
 import runtime.exec;
 
 fn expect(e: wtype::Error) {
@@ -183,6 +184,68 @@ fn operands(path: const u8[:], c: wrt::CompactFunction&) {
     }
 }
 
+fn check_map(eng: wrt::Engine&, m: wrt::ModuleHandle, c: wrt::CompactFunction&, path: const u8[:], line: u8[>..]&) {
+    var map = wrt::CompactMap {};
+    let large: i64 = 0x7fffffffffffffff;
+    let status = wrt::prepare_compact_map(eng,m,c,map,large,large);
+    if status != wrt::CompactStatus.Ready {
+        assert(map.engine == 0 && map.successors.len == 0 && map.targets.len == 0 && map.source_to_compact.len == 0);
+        assert(status == wrt::CompactStatus.Unsupported || status == wrt::CompactStatus.Budget);
+        format(line,if status == wrt::CompactStatus.Unsupported { " Unsupported" } else { " Budget" });
+        return;
+    }
+    let valid = wrt::verify_compact_map(eng,m,c,map);
+    let n = c.ops.len;
+    assert(wrt::compact_destination(map,n) == n && wrt::compact_next_source(map,n) == n);
+    for edge in [n,n+1,large,-1] {
+        let _,_,event = wrt::compact_events(map,edge);
+        let _,present = wrt::compact_targets(map,edge);
+        assert(!event && !present);
+        if edge != n { assert(wrt::compact_destination(map,edge) == -1 && wrt::compact_next_source(map,edge) == -1); }
+    }
+    format(line," ",map.work," ",map.retained_bytes," ",if valid { 1 } else { 0 });
+    for pc in n {
+        let start,end,ok = wrt::compact_events(map,pc);
+        assert(ok && start == pc && end == pc+1);
+        assert(wrt::compact_next_source(map,pc) == pc && wrt::compact_destination(map,pc) == pc);
+        let targets,present = wrt::compact_targets(map,pc);
+        assert(present);
+        line.append(" /");
+        for t in targets { format(line,t,"."); }
+    }
+    let work = c.work+map.work;
+    let peak = c.retained_bytes+map.retained_bytes+24*n;
+    assert(!wrt::verify_compact_map(eng,m,c,map,map.work,map.retained_bytes));
+    assert(wrt::prepare_compact_map(eng,m,c,map,work-1,large) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_map(eng,m,c,map,large,peak-1) == wrt::CompactStatus.Budget);
+    assert(wrt::prepare_compact_map(eng,m,c,map,work,peak) == wrt::CompactStatus.Ready);
+    if ends_with(path,"/p037/control-edges.wasm") && c.body == 0 {
+        assert(n == 16 && valid);
+        for change in 6 {
+            assert(wrt::prepare_compact_map(eng,m,c,map) == wrt::CompactStatus.Ready);
+            if change == 0 { map.source_to_compact[0] = 1; }
+            if change == 1 { map.targets[0] = large; }
+            if change == 2 {
+                map.successors[0].first = large;
+                let _,present = wrt::compact_targets(map,0);
+                assert(!present);
+            }
+            if change == 3 { map.engine += 1; }
+            if change == 4 { map.source.index += 1; }
+            if change == 5 { map.compact_to_source.clear(); }
+            assert(!wrt::verify_compact_map(eng,m,c,map));
+        }
+        let saved = c.work;
+        c.work = wrt::COMPACT_WORK+1;
+        assert(wrt::prepare_compact_map(eng,m,c,map,large,large) == wrt::CompactStatus.Budget);
+        c.work = saved;
+        let size = c.retained_bytes;
+        c.retained_bytes = wrt::COMPACT_BYTES+1;
+        assert(wrt::prepare_compact_map(eng,m,c,map,large,large) == wrt::CompactStatus.Budget);
+        c.retained_bytes = size;
+    }
+}
+
 fn main() {
     wide();
     var pool = wdec::Module {};
@@ -217,6 +280,7 @@ fn main() {
             for op in c.ops {
                 format(line," ",op.opcode,".",op.form,".",op.aux,".",op.payload);
             }
+            check_map(eng,m,c,argv[i],line);
             print(line);
             operands(argv[i],c);
             if ends_with(argv[i],"/p025/memory64_boundary.wasm") && body == 1 { corrupt(eng,m,c,input); }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay P036 and compare compact operands and budget decisions for each body."""
+"""Replay P036 and P037 and compare compact storage, budgets and source maps."""
 import argparse
 import os
 from pathlib import Path
@@ -12,13 +12,14 @@ from test import build_test
 
 
 # Append one observer to the private Rust test module in a temporary
-# workspace. The thirteen original tests run unmodified alongside it.
+# workspace. The sixteen original tests run unmodified alongside it.
 CAPTURE = r"""
 #[test]
 fn p036_capture() {
     use std::io::Write;
     let base=std::path::PathBuf::from(std::env::var_os("WTIME_CASES").unwrap());
     let mut output=std::io::BufWriter::new(std::fs::File::create(base.join("reference")).unwrap());
+    // tiny modules
     for count in [10000, 40000] {
         std::fs::write(base.join(format!("table{count}.wasm")),p036_branch_table_bytes(count)).unwrap();
     }
@@ -38,6 +39,7 @@ fn p036_capture() {
                     for op in &c.ops {
                         write!(output," {}.{}.{}.{}",op.opcode,op.form,op.aux,op.payload).unwrap();
                     }
+                    source_map::capture(&mut output,&c,&module);
                     writeln!(output).unwrap();
                 }
             }
@@ -45,6 +47,38 @@ fn p036_capture() {
     }
 }
 """
+
+
+MAP_OBSERVER = r"""
+#[cfg(test)]
+pub(super) fn capture(out: &mut impl std::io::Write, c: &CompactFunction, m: &Module) {
+    match SourceMap::bounded(c,m,usize::MAX,usize::MAX) {
+        Err(e) => write!(out," {e:?}").unwrap(),
+        Ok(map) => {
+            write!(out," {} {} {}", map.work,map.retained_bytes,map.verify(c,m,MAX_WORK,MAX_BYTES) as u8).unwrap();
+            for pc in 0..c.ops.len() {
+                write!(out," /").unwrap();
+                for target in map.targets(pc).unwrap() {
+                    write!(out,"{target}.").unwrap();
+                }
+            }
+        }
+    }
+}
+"""
+
+
+def tiny_modules(source):
+    # Reuse the P037 no-else tail call and both typed reference branches.
+    # Return bytes so both runtimes admit them through normal validation.
+    builder = source[source.index("fn tiny("):source.index("fn fixture()")]
+    builder = builder.replace("-> Module", "-> Vec<u8>").replace("module(&bytes)", "bytes")
+    calls = [line.split(" = ", 1)[1].strip().removesuffix(";")
+             for line in source.splitlines() if " = tiny(" in line]
+    if len(calls) != 3:
+        raise AssertionError("expected three P037 generated modules")
+    return builder + "\n".join(f'std::fs::write(base.join("tiny{i}.wasm"), {call}).unwrap();'
+                               for i, call in enumerate(calls))
 
 
 def collect(root, tmp):
@@ -56,16 +90,22 @@ def collect(root, tmp):
         shutil.copytree(root / name, work / name, ignore=shutil.ignore_patterns("target"))
     crate = work / "crates/wtime-runtime"
     with (crate / "tests/performance/p036_private.rs").open("a") as f:
-        f.write(CAPTURE)
+        tiny = tiny_modules((crate / "tests/performance/p037_private.rs").read_text())
+        f.write(CAPTURE.replace("// tiny modules", tiny))
+    with (crate / "src/execution/compact/source_map.rs").open("a") as f:
+        f.write(MAP_OBSERVER)
     fixtures = root / "crates/wtime-runtime/tests/fixtures"
     paths = sorted((fixtures / "performance").rglob("*.wasm"))
     paths.append(fixtures / "feature_profiles/reference_types.wasm")
     paths += [tmp / f"table{size}.wasm" for size in (10_000, 40_000)]
+    paths += [tmp / f"tiny{i}.wasm" for i in range(3)]
     (tmp / "paths").write_text("".join(f"{p}\n" for p in paths))
     env = dict(os.environ, WTIME_CASES=str(tmp), CARGO_TARGET_DIR=str(work / "target"))
     tests = subprocess.check_output(["cargo", "test", "--locked", "--lib", "--all-features",
-                                     "--", "execution::compact::ir::tests::p036_"], text=True, cwd=crate, env=env)
-    if "14 passed; 0 failed; 0 ignored;" not in tests:
+                                     "--", "execution::compact::ir::tests::p036_",
+                                     "execution::compact::ir::source_map::tests::p037_"],
+                                    text=True, cwd=crate, env=env)
+    if "17 passed; 0 failed; 0 ignored;" not in tests:
         raise AssertionError(tests)
     return paths
 
@@ -87,20 +127,30 @@ def main():
         fixtures = root / "crates/wtime-runtime/tests/fixtures"
         goose = subprocess.check_output([exe, "--allow-files", fixtures, "--allow-files", tmp, "--", *paths],
                                         text=True, timeout=60).splitlines()
-        if len(rust) != 629 or len(goose) != len(rust) or len(paths) != 163:
-            raise AssertionError(f"expected 163 modules and 629 bodies, got {len(paths)}, {len(rust)}, {len(goose)}")
-        ops = sides = declines = 0
+        if len(rust) != 633 or len(goose) != len(rust) or len(paths) != 166:
+            raise AssertionError(f"expected 166 modules and 633 bodies, got {len(paths)}, {len(rust)}, {len(goose)}")
+        ops = sides = declines = maps = verified = edges = unsupported = 0
         for i, (r, g) in enumerate(zip(rust, goose, strict=True)):
             if r != g:
                 raise AssertionError(f"body record {i} differs, Rust {r[:240]} and Goose {g[:240]}")
-            if r.endswith(" Budget"):
+            fields = r.split()
+            if len(fields) == 2 and fields[1] == "Budget":
                 declines += 1
+                continue
+            n = int(fields[4])
+            ops += n
+            sides += int(fields[5])
+            rest = fields[6+n:]
+            if rest == ["Unsupported"]:
+                unsupported += 1
             else:
-                fields = r.split()
-                ops += int(fields[4])
-                sides += int(fields[5])
-        print(f"13 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
+                maps += 1
+                verified += int(rest[2])
+                edges += sum(targets.count(".") for targets in rest[3:])
+        print(f"16 Rust controls passed, {len(rust)} bodies matched with {ops} instructions, "
               f"{sides} side operands and {declines} budget declines")
+        print(f"{maps} maps matched with {edges} edges, {verified} within verification budget, "
+              f"{unsupported} unsupported")
 
 
 if __name__ == "__main__":
